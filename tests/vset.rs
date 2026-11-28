@@ -2009,7 +2009,10 @@ fn test_vsim_filter_complex_predicates() {
 
     // Compound boolean logic with parentheses, &&, ||, !, not
     assert_eq!(
-        filter(&mut c, r#"(.color == "red" || .color == "blue") && .ok && !(.size > 4)"#),
+        filter(
+            &mut c,
+            r#"(.color == "red" || .color == "blue") && .ok && !(.size > 4)"#
+        ),
         vec!["alpha"]
     );
     assert_eq!(
@@ -2027,7 +2030,10 @@ fn test_vsim_filter_complex_predicates() {
     // Arithmetic and right-associative power
     assert_eq!(filter(&mut c, ".size * 2 + 1 == 7"), vec!["alpha"]);
     assert_eq!(filter(&mut c, ".size ** 2 == 25"), vec!["gamma"]);
-    assert_eq!(filter(&mut c, "2 ** 3 ** 2 == 512 and .size == 3"), vec!["alpha"]);
+    assert_eq!(
+        filter(&mut c, "2 ** 3 ** 2 == 512 and .size == 3"),
+        vec!["alpha"]
+    );
 
     // Numeric/string equality and missing field short-circuiting to false
     assert_eq!(filter(&mut c, r#".size == "3""#), vec!["alpha"]);
@@ -2038,9 +2044,7 @@ fn test_vsim_filter_complex_predicates() {
 
     // Invalid filter expressions
     for bad in [".a ==", "== 1", "1 2", r#""unclosed"#] {
-        let err = c.cmds(&[
-            "VSIM", "items", "VALUES", "3", "1", "0", "0", "FILTER", bad,
-        ]);
+        let err = c.cmds(&["VSIM", "items", "VALUES", "3", "1", "0", "0", "FILTER", bad]);
         assert!(err.is_error(), "expected syntax error for {bad:?}: {err:?}");
     }
 }
@@ -2108,10 +2112,7 @@ fn test_vrange_boundary_edge_cases() {
         names(c.cmds(&["VRANGE", "vs", "-", "+", "100"])),
         vec!["a", "b", "c", "d"]
     );
-    assert_eq!(
-        names(c.cmds(&["VRANGE", "vs", "b", "c"])),
-        vec!["b", "c"]
-    );
+    assert_eq!(names(c.cmds(&["VRANGE", "vs", "b", "c"])), vec!["b", "c"]);
 
     // Wrong arity and WRONGTYPE
     assert!(c.cmds(&["VRANGE", "vs", "-"]).is_error());
@@ -2201,10 +2202,7 @@ fn test_vadd_vrem_replication_propagation() {
     let mut add_propagated = false;
     for _ in 0..100 {
         if replica.cmds(&["VCARD", "rep_vs"]).as_int() == 2
-            && replica
-                .cmds(&["VGETATTR", "rep_vs", "e1"])
-                .as_str()
-                == r#"{"tag":"updated"}"#
+            && replica.cmds(&["VGETATTR", "rep_vs", "e1"]).as_str() == r#"{"tag":"updated"}"#
         {
             add_propagated = true;
             break;
@@ -2252,7 +2250,10 @@ fn test_vadd_vrem_replication_propagation() {
         }
         thread::sleep(Duration::from_millis(30));
     }
-    assert!(rem_all, "final VREM key deletion did not propagate to replica");
+    assert!(
+        rem_all,
+        "final VREM key deletion did not propagate to replica"
+    );
 }
 
 // ── EXPIRE / PERSIST interaction ─────────────────────────────────────────────
@@ -2307,7 +2308,11 @@ fn test_vset_expire_and_persist() {
     assert_eq!(c.cmds(&["VCARD", "ttl_vs"]).as_int(), 0);
     assert_eq!(c.cmds(&["VISMEMBER", "ttl_vs", "a"]).as_int(), 0);
     assert!(c.cmds(&["VGETATTR", "ttl_vs", "a"]).is_nil());
-    assert!(c.cmds(&["VRANGE", "ttl_vs", "-", "+"]).as_array().is_empty());
+    assert!(
+        c.cmds(&["VRANGE", "ttl_vs", "-", "+"])
+            .as_array()
+            .is_empty()
+    );
     assert!(
         c.cmds(&["VSIM", "ttl_vs", "VALUES", "2", "1", "0"])
             .as_array()
