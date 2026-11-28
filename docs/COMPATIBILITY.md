@@ -30,7 +30,9 @@ other files:
 ## Tested with
 
 - Redis's own test suite: [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md).
-- BullMQ's and Sidekiq's own test suites, and kill-and-restart soaks
+- BullMQ's own test suite (its default config), on each release in the
+  [compatibility workflow](../.github/workflows/compat.yml) (`benchmarks/bullmq-compat/`).
+- Sidekiq's own test suite, and kill-and-restart soaks of BullMQ and Sidekiq
   (`scripts/client_compat/`).
 - LiteLLM's caches (exact and semantic), router counters and proxy rate limiter (the `lua` build for the
   proxy), with LiteLLM's own Redis tests: [benchmarks/litellm-compat/REPORT.md](../benchmarks/litellm-compat/REPORT.md)
