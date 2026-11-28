@@ -66,7 +66,7 @@ pub(crate) async fn send_one_round(state: &Arc<ClusterState>) {
 
     let pinged: Vec<String> = peers
         .iter()
-        .map(|(_, ip, port)| format!("{ip}:{port}"))
+        .map(|(_, ip, port)| crate::config::host_port(ip, *port))
         .collect();
     dialer::prune_ping_links(state, &pinged);
     for (peer_id, ip, bus_port) in peers {
@@ -1192,7 +1192,8 @@ async fn ask_whether_still_owner(state: &Arc<ClusterState>) -> Result<(), String
     for (id, ip, port) in masters.into_iter().chain(replicas.iter().cloned()) {
         let (state, ping) = (Arc::clone(state), ping.clone());
         asked.spawn(async move {
-            let reply = dialer::exchange(&state, &format!("{ip}:{port}"), &ping, wait).await;
+            let reply =
+                dialer::exchange(&state, &crate::config::host_port(&ip, port), &ping, wait).await;
             (id, ip, reply)
         });
     }

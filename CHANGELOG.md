@@ -9,6 +9,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrading
 
+- **The default `bind` is `* -::*`: every IPv4 address, and every IPv6
+  address where the host has IPv6 (#1085).** A server started without `bind`
+  takes connections over IPv6 as well as IPv4. A firewall that covers only
+  IPv4 leaves the IPv6 port open: cover both, or set `bind` to the addresses
+  wanted (`bind 0.0.0.0` for IPv4 only). Protected mode applies over both:
+  with no password and no `bind` set, only loopback clients (`127.0.0.1`,
+  `::1`) are served. A host without IPv6 starts with the default, IPv4
+  only, with one line in the log. An IPv6 address in `bind` listens on IPv6
+  only (`IPV6_V6ONLY`, as in Redis): `bind ::` takes IPv6 clients only, and
+  `bind * ::*` takes both.
+
 - **A `GEO` field is known only from this release on (#1004).** Create one
   once every node runs this release, replicas first:
   - a snapshot (or a full sync) that holds an index with a `GEO` field is
@@ -722,6 +733,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dataset digest lets the replica continue without a full sync.
 
 ### Changed
+
+- **`bind` takes a list of addresses, as in Redis (#1085).** `bind
+  127.0.0.1 -::1`, `--bind "* -::*"`: `*` is every IPv4 address, `::*`
+  every IPv6 address, and an address written with a `-` in front is passed
+  over where the host does not have it. Every address of the list is
+  listened on, on both I/O models, for the plaintext port, the TLS port and
+  the cluster bus; `CONFIG SET port` and `tls-port` move them together.
+  An address without the `-` that cannot be listened on stops the server at
+  start-up, with a message that says why. `CONFIG GET bind` answers the list.
+  IPv6 clients are shown in brackets (`addr=[::1]:51234`), as Redis shows
+  them, and `REPLICAOF`, `MIGRATE` and `CLUSTER MEET` take an IPv6 address.
 
 - **An idle connection holds a few kilobytes.** A connection's read buffer
   starts at a small read's room (4 KiB) and its reply buffers start empty,

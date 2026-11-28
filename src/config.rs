@@ -167,8 +167,11 @@ pub struct Config {
     #[arg(long, default_value_t = 6380)]
     pub port: u16,
 
-    /// Address to listen
-    #[arg(long, default_value = "0.0.0.0")]
+    /// Addresses to listen on, separated by spaces, as in Redis: `*` is
+    /// every IPv4 address, `::*` every IPv6 address, and a `-` in front
+    /// passes an address over where the host does not have it (`--bind
+    /// "127.0.0.1 -::1"`)
+    #[arg(long, default_value = crate::listen::DEFAULT_BIND)]
     pub bind: String,
 
     /// While the default user has no password, accept clients from this
@@ -788,7 +791,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             port: 6380,
-            bind: "0.0.0.0".into(),
+            bind: crate::listen::DEFAULT_BIND.into(),
             threads: 0,
             worker_cpu_affinity: crate::cpus::WorkerCpuAffinity::Off,
             search_index_threads: crate::vector::backlog::IndexThreads::Auto,
@@ -919,8 +922,19 @@ impl Config {
         }
     }
 
-    pub fn addr(&self) -> String {
-        host_port(&self.bind, self.port)
+    /// The addresses of `bind` ([`crate::listen::parse_bind`]); checked by
+    /// [`Config::validate`] at startup.
+    pub fn bind_addrs(&self) -> Result<Vec<crate::listen::BindAddr>, String> {
+        crate::listen::parse_bind(&self.bind)
+    }
+
+    /// The first address of `bind`, as an IP address is written (`0.0.0.0`
+    /// for `*`, `::` for `::*`); empty when `bind` is not one.
+    pub fn first_bind_ip(&self) -> String {
+        self.bind_addrs()
+            .ok()
+            .and_then(|addrs| addrs.first().map(|a| a.ip.to_string()))
+            .unwrap_or_default()
     }
 
     /// Returns (host, port) if this instance should run as a replica.
@@ -1059,6 +1073,10 @@ impl Config {
     /// it is a parameter so both outcomes are testable from one build.
     pub fn validate(&self, tls_compiled: bool) -> Result<Vec<String>, String> {
         let mut warnings = Vec::new();
+
+        // `--bind` on the command line is read as the config file's `bind`
+        // is, and checked there; this is for a `Config` made in code.
+        self.bind_addrs()?;
 
         // As Redis refuses it: one place for the users, not two.
         if !self.users.is_empty() && !self.aclfile.is_empty() {
@@ -1398,7 +1416,12 @@ impl Config {
 
         let mut out = String::new();
         out.push_str(&format!("port {}\n", self.port));
-        out.push_str(&format!("bind {}\n", quote(&self.bind)));
+        out.push_str("bind");
+        for word in self.bind.split_whitespace() {
+            out.push(' ');
+            out.push_str(&quote(word));
+        }
+        out.push('\n');
         // Where the data is, so that a restart from this file opens the
         // directory in use now: Sentinel's REPLICAOF is followed by
         // CONFIG REWRITE.
@@ -2033,18 +2056,15 @@ impl Config {
         match key {
             "port" => set!(port, number(key, one()?)?),
             "bind" => {
-                let Some(first) = args.first() else {
-                    return Err("'bind' needs an address".into());
-                };
+                // `bind 127.0.0.1 -::1`, or the list in one quoted word.
+                let words: Vec<&str> = args
+                    .iter()
+                    .flat_map(|arg| arg.split_whitespace())
+                    .collect();
+                let list = words.join(" ");
+                crate::listen::parse_bind(&list)?;
                 self.bind_explicit = true;
-                set!(bind, first.trim_start_matches('-').to_string());
-                if args.len() > 1 {
-                    return Ok(Some(format!(
-                        "'bind' lists {} addresses; KiviDB listens on one, and uses '{}'",
-                        args.len(),
-                        self.bind
-                    )));
-                }
+                set!(bind, list);
             }
             "threads" => set!(threads, number(key, one()?)?),
             "worker-cpu-affinity" => {
@@ -2895,10 +2915,13 @@ mod config_file_tests {
             ("cluster-bus-secret", odd),
             ("tls-key-file-pass", odd),
             ("cluster-announce-hostname", "#host"),
-            ("bind", config.bind.as_str()),
         ] {
             assert_eq!(line_of(&text, name), [name, value], "{text}");
         }
+        // `bind` as Redis writes it: one word for each address.
+        assert_eq!(line_of(&text, "bind"), ["bind", "*", "-::*"], "{text}");
+        let (read_back, _) = load(&text).unwrap();
+        assert_eq!(read_back.bind, config.bind);
 
         // A secret is taken as given, whatever its text.
         let unset = config.with_values(&[
@@ -3066,6 +3089,29 @@ mod config_file_tests {
         assert!(load("protected-mode yes\n").unwrap().0.protected_mode);
         assert!(load("protected-mode maybe\n").is_err());
         assert!(load("bind 0.0.0.0\n").unwrap().0.bind_explicit);
+    }
+
+    #[test]
+    fn bind_takes_a_list_of_addresses_as_redis_does() {
+        assert_eq!(Config::default().bind, "* -::*");
+        assert!(!Config::default().bind_explicit);
+        let (c, w) = load("bind 127.0.0.1 -::1\n").unwrap();
+        assert_eq!(c.bind, "127.0.0.1 -::1");
+        assert!(c.bind_explicit && w.is_empty(), "{w:?}");
+        assert_eq!(c.first_bind_ip(), "127.0.0.1");
+        let (c, _) = load("bind \"* -::*\"\n").unwrap();
+        assert_eq!(c.bind, "* -::*");
+        assert_eq!(c.first_bind_ip(), "0.0.0.0");
+        for bad in ["bind\n", "bind localhost\n", "bind 10.0.0.1 10.0.0.1\n", "bind 1.2.3\n"] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+        let seventeen: Vec<String> = (1..=17).map(|i| format!("10.0.0.{i}")).collect();
+        assert!(load(&format!("bind {}\n", seventeen.join(" "))).is_err());
+        let bad = Config {
+            bind: "nowhere".into(),
+            ..Config::default()
+        };
+        assert!(bad.validate(true).is_err());
     }
 
     #[test]

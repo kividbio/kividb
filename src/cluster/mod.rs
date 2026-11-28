@@ -1178,7 +1178,9 @@ impl ClusterState {
             ip: config.cluster_announce_ip.clone(),
             port: config.cluster_announce_port,
             bus_port: config.cluster_announce_bus_port,
-            bind: config.bind.clone(),
+            // Its first address: a wildcard (`*`, `::*`) says nothing of
+            // which address the node is reached on.
+            bind: config.first_bind_ip(),
             client_port,
             listen_bus_port: config.cluster_bus_port(),
         };

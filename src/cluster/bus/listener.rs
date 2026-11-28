@@ -15,21 +15,35 @@ use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Start the bus listener on `bind:port`. Returns when the listener fails
-/// to bind; otherwise loops forever spawning per-connection tasks.
+/// Start the bus listener on `port` at each address of `bind`, as Redis
+/// listens for its bus. Returns when it cannot listen; otherwise loops
+/// forever spawning per-connection tasks.
 pub async fn run_bus_listener(
     bind: String,
     bus_port: u16,
     state: Arc<ClusterState>,
 ) -> std::io::Result<()> {
-    let addr: SocketAddr = crate::config::host_port(&bind, bus_port)
-        .parse()
-        .map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad bind: {e}"))
-        })?;
-    let listener = TcpListener::bind(addr).await?;
-    log_info!("Cluster: Bus listener bound on {addr}");
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
+    let bind = crate::listen::parse_bind(&bind).map_err(invalid)?;
+    let mut listeners = Vec::new();
+    for opened in crate::listen::open_all(&bind, bus_port).map_err(invalid)? {
+        if let Some(socket) = opened.socket {
+            log_info!("Cluster: Bus listener bound on {}", opened.addr);
+            listeners.push(TcpListener::from_std(socket)?);
+        }
+    }
+    let Some(last) = listeners.pop() else {
+        return Err(invalid("no bus port to listen on".into()));
+    };
+    for listener in listeners {
+        tokio::spawn(accept_bus(listener, Arc::clone(&state)));
+    }
+    accept_bus(last, state).await;
+    Ok(())
+}
 
+/// Take the bus connections that come in on `listener`, forever.
+async fn accept_bus(listener: TcpListener, state: Arc<ClusterState>) {
     loop {
         let (sock, peer) = match listener.accept().await {
             Ok(v) => v,

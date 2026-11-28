@@ -1058,7 +1058,7 @@ where
     // The socket's own address, as Redis shows it (#566): not the bind
     // setting, which can be 0.0.0.0.
     client_info.laddr = stream.local_address().map_or_else(
-        || crate::config::host_port(&config.bind, config.port),
+        || crate::config::host_port(&config.first_bind_ip(), config.port),
         |a| a.to_string(),
     );
     let activity = Arc::clone(&client_info.activity);

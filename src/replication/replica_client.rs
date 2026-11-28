@@ -497,7 +497,8 @@ async fn run_replication_session(
     let timeout = repl_state.repl_timeout();
     let upstream = SlaveUpstreamGuard::connect(repl_state, my_generation);
 
-    let addr = format!("{host}:{port}");
+    // `[::1]:6379`: an IPv6 master's address in brackets.
+    let addr = crate::config::host_port(host, port);
     let stream = guarded(
         TcpStream::connect(&addr),
         timeout,

@@ -2301,7 +2301,7 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
     }
 
     // ── Send ─────────────────────────────────────────────────────────────
-    let addr = format!("{host}:{port}");
+    let addr = crate::config::host_port(host, port);
     // A connection kept from an earlier call to the same target, opened
     // with the same `AUTH` and TLS setup, and still open; else a new one
     // (#726). See `cluster::migrate_conns`: nothing written on it has been
