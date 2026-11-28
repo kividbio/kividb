@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CI entry point for this harness (the contract is in benchmarks/README.md).
 #   ci.sh setup DIR              fetch taskforcesh/bullmq at the commit in version.sh, install it from
-#                                its own yarn.lock and generate its scripts, in the pinned Node image
+#                                its own yarn.lock and build it, in the pinned Node image
 #   ci.sh run DIR PORT OUT.xml   its vitest suite against 127.0.0.1:6379, as JUnit XML
 # BullMQ's own suite in its default config (vitest.config.ts): the adapter-agnostic tests on
 # ioredis, about 1,130 of them, which is also all that BullMQ's Valkey CI job runs. The
@@ -10,9 +10,9 @@
 # which since #1039 KiviDB's INFO is not (BullMQ reads valkey_version, 9.0.1). Node is the LTS
 # BullMQ's CI uses. The suite connects to localhost:6379 in places, so it runs with host
 # networking on port 6379. Needs Docker, git and python3.
-# The tests not-compared.txt lists (ones that time themselves, ones BullMQ skips itself) are
-# reported as skipped on both servers, with its reason; the JUnit as vitest wrote it is kept next
-# to OUT.xml as OUT.raw.xml.
+# postprocess.py reports the tests not-compared.txt lists as skipped on both servers, with its
+# reason, and numbers the tests BullMQ gives the same name; the JUnit as vitest wrote it is kept
+# next to OUT.xml as OUT.raw.xml.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=version.sh
@@ -41,8 +41,9 @@ setup() {
   docker pull -q "$NODE_IMAGE" >/dev/null
   _node "$dir" npm install --silent --no-audit --no-fund --prefix /work/tools "yarn@$YARN_VERSION"
   _node "$dir" /work/tools/node_modules/.bin/yarn install --frozen-lockfile --non-interactive
-  # `yarn test` would rerun this for each server: it generates the script modules the tests load.
-  _node "$dir" /work/tools/node_modules/.bin/yarn pretest
+  # The build generates the script modules the tests load (`yarn test` would regenerate them for
+  # each server), and the child-pool tests run the built dist/ in child processes.
+  _node "$dir" /work/tools/node_modules/.bin/yarn build
 }
 
 # run DIR PORT OUT: the suite hardcodes port 6379 in places.
@@ -57,7 +58,7 @@ run() {
     --reporter=dot --reporter=junit --outputFile.junit=/work/junit.xml || true
   test -s "$dir/junit.xml" || return 1
   cp "$dir/junit.xml" "${out%.xml}.raw.xml"
-  python3 "$here/not_compared.py" "$here/not-compared.txt" "$dir/junit.xml" "$out"
+  python3 "$here/postprocess.py" "$here/not-compared.txt" "$dir/junit.xml" "$out"
 }
 
 cmd=${1:-}

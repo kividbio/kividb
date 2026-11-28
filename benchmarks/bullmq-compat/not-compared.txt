@@ -1,4 +1,4 @@
-# Tests of BullMQ's suite this harness does not compare (not_compared.py): each is reported as
+# Tests of BullMQ's suite this harness does not compare (postprocess.py): each is reported as
 # skipped on both servers. One check a line, classname::name as in the JUnit vitest writes,
 # under a one-line `# reason` that holds until the next blank line.
 
@@ -6,3 +6,6 @@
 tests/job_scheduler_stress.test.ts::Job Scheduler Stress > should upsert many times with different settings respecting the guarantees
 tests/script_loader.test.ts::scriptLoader > when using path mappings > mappings can be absolute based on project root
 tests/script_loader.test.ts::scriptLoader > when using path mappings > substitutes ~ with the project root
+
+# Fake timers jump up to an hour mid-test; a connection opened in teardown can be closed by the client before ioredis's ready check (EPIPE on its own socket).
+tests/metrics.test.ts::metrics > should only keep metrics for "maxDataPoints"
