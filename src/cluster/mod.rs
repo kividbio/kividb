@@ -2750,7 +2750,7 @@ impl ClusterState {
             nodes.retain(|_, n| {
                 !(n.flags.contains(NodeFlags::HANDSHAKE)
                     && now.saturating_sub(n.ping_sent_ms) > handshake_timeout
-                    && !meets.contains(&format!("{}:{}", n.ip, n.cluster_port)))
+                    && !meets.contains(&crate::config::host_port(&n.ip, n.cluster_port)))
             });
             drop(meets);
             for node in nodes.values_mut() {

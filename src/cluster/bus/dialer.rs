@@ -35,7 +35,12 @@ async fn connect(
     state.stats_bus_connects.fetch_add(1, Ordering::Relaxed);
     let local = tcp.local_addr().ok();
     let mut sock: Box<dyn crate::node_tls::AsyncStream> = if crate::node_tls::cluster() {
+        // The host bare, as a certificate names an IPv6 address (`::1`).
         let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
         let tls = tokio::time::timeout(timeout, crate::node_tls::connect_async(host, tcp))
             .await
             .map_err(|_| format!("TLS handshake with {addr} timed out"))?

@@ -2557,7 +2557,7 @@ pub(crate) fn peer_ip_port(peer_addr: &str) -> (String, u16) {
     if let Ok(sa) = peer_addr.parse::<SocketAddr>() {
         return match sa {
             SocketAddr::V4(v4) => (v4.ip().to_string(), v4.port()),
-            SocketAddr::V6(v6) => (format!("[{}]", v6.ip()), v6.port()),
+            SocketAddr::V6(v6) => (v6.ip().to_string(), v6.port()),
         };
     }
     if let Some((host, port_s)) = peer_addr.rsplit_once(':')

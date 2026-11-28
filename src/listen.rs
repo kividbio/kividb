@@ -159,6 +159,22 @@ pub fn cant_listen(addr: &SocketAddr, e: &std::io::Error) -> String {
     format!("Can't listen on {addr}: {e}. {hint}")
 }
 
+/// How long an accept loop waits after `e` before it accepts again: for an
+/// error that would come again at once (out of file descriptors or memory),
+/// a moment, so that the loop does not spin and the other addresses' loops
+/// keep their turn; for any other, not at all.
+pub fn accept_pause(e: &std::io::Error) -> Option<std::time::Duration> {
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error()
+        && [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM].contains(&code)
+    {
+        return Some(std::time::Duration::from_millis(50));
+    }
+    #[cfg(not(unix))]
+    let _ = e;
+    None
+}
+
 /// Log that an optional `bind` address is passed over, and why.
 pub fn passed_over(addr: &SocketAddr, e: &std::io::Error) {
     crate::log_info!("Not listening on {addr}: {e} (an optional bind address, passed over)");
@@ -580,6 +596,12 @@ impl Listener {
             let socket = match woke {
                 // Shut down by `move_to`.
                 Woke::Accepted(Err(_)) if self.watch.has_moved() => self.watch.next().await,
+                Woke::Accepted(Err(e)) => {
+                    if let Some(pause) = accept_pause(&e) {
+                        tokio::time::sleep(pause).await;
+                    }
+                    return Err(e);
+                }
                 Woke::Accepted(accepted) => return accepted,
                 Woke::Moved(socket) => socket,
             };
@@ -706,6 +728,12 @@ impl UringListener {
                     Woke::Accepted(Err(_)) if self.watch.has_moved() => {
                         (self.watch.next().await, None)
                     }
+                    Woke::Accepted(Err(e)) => {
+                        if let Some(pause) = accept_pause(&e) {
+                            tokio::time::sleep(pause).await;
+                        }
+                        return Err(e);
+                    }
                     Woke::Accepted(accepted) => return accepted,
                     Woke::Moved(socket) => {
                         shut_down(inner);
@@ -796,6 +824,9 @@ mod tests {
         )));
         assert!(!is_unavailable(&Error::from(ErrorKind::AddrInUse)));
         assert!(!is_unavailable(&Error::from(ErrorKind::PermissionDenied)));
+        #[cfg(unix)]
+        assert!(accept_pause(&Error::from_raw_os_error(libc::EMFILE)).is_some());
+        assert!(accept_pause(&Error::from(ErrorKind::ConnectionAborted)).is_none());
         // 192.0.2.0/24 is for documentation: no host has it.
         let e = open("192.0.2.1:0".parse().unwrap(), false).unwrap_err();
         assert!(is_unavailable(&e), "{e}");

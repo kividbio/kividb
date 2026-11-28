@@ -41,7 +41,7 @@ struct Server {
     child: Child,
     port: u16,
     log: PathBuf,
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl Drop for Server {
@@ -55,15 +55,29 @@ impl Server {
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
+
+    /// Whether it listens on IPv6 loopback: the host has it, and the server
+    /// did not pass its IPv6 address over (a host can list IPv6 addresses
+    /// and still be unable to listen on one).
+    fn listens_on_v6(&self) -> bool {
+        has_ipv6() && !self.log().contains("Not listening on [")
+    }
 }
 
 /// Start `kividb` with `args` on a free port.
 fn spawn(io: &str, args: &[&str]) -> Server {
-    let port = common::free_port();
     let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("server.log");
+    let mut server = spawn_in(io, args, dir.path().to_path_buf(), common::free_port());
+    server._dir = Some(dir);
+    server
+}
+
+/// Start `kividb` with `args` on `port`, in `dir`, where `kividb.conf` is
+/// its config file if there is one.
+fn spawn_in(io: &str, args: &[&str], dir: PathBuf, port: u16) -> Server {
+    let log = dir.join("server.log");
     let child = Command::new(env!("CARGO_BIN_EXE_kividb"))
-        .current_dir(dir.path())
+        .current_dir(&dir)
         .args([
             "--port",
             &port.to_string(),
@@ -83,7 +97,7 @@ fn spawn(io: &str, args: &[&str]) -> Server {
         child,
         port,
         log,
-        _dir: dir,
+        _dir: None,
     }
 }
 
@@ -196,7 +210,7 @@ fn the_default_listens_on_ipv4_and_ipv6() {
         let server = start(io, &[], v4);
         let mut c = Client::connect(v4(server.port)).unwrap();
         assert_eq!(c.cmd(&["CONFIG", "GET", "bind"]), "bind\n* -::*", "{io}");
-        if !has_ipv6() {
+        if !server.listens_on_v6() {
             continue;
         }
         let mut c6 = Client::connect(v6(server.port)).unwrap();
@@ -242,7 +256,7 @@ fn an_ipv4_bind_address_listens_on_ipv4_only() {
         let server = start(io, &["--bind", "127.0.0.1"], v4);
         let mut c = Client::connect(v4(server.port)).unwrap();
         assert_eq!(c.cmd(&["CONFIG", "GET", "bind"]), "bind\n127.0.0.1", "{io}");
-        if has_ipv6() {
+        if server.listens_on_v6() {
             assert!(refused(v6(server.port)), "{io}");
         }
     }
@@ -271,7 +285,7 @@ fn bind_lists_several_addresses() {
             "bind\n127.0.0.1 -::1",
             "{io}"
         );
-        if has_ipv6() {
+        if server.listens_on_v6() {
             let mut c6 = Client::connect(v6(server.port)).unwrap();
             assert_eq!(c6.cmd(&["PING"]), "+PONG", "{io}");
         }
@@ -285,7 +299,7 @@ fn bind_lists_several_addresses() {
         assert_eq!(c.cmd(&["CONFIG", "GET", "port"]), format!("port\n{moved}"));
         let mut c4 = Client::connect(v4(moved)).unwrap();
         assert_eq!(c4.cmd(&["PING"]), "+PONG", "{io}");
-        if has_ipv6() {
+        if server.listens_on_v6() {
             let mut c6 = Client::connect(v6(moved)).unwrap();
             assert_eq!(c6.cmd(&["PING"]), "+PONG", "{io}");
             assert!(refused(v6(server.port)), "{io}");
@@ -363,11 +377,11 @@ fn non_loopback_ipv4() -> Option<IpAddr> {
 fn protected_mode_serves_loopback_only_over_ipv4_and_ipv6() {
     for io in io_models() {
         let server = start(io, &[], v4);
-        if has_ipv6() {
+        if server.listens_on_v6() {
             let mut c6 = Client::connect(v6(server.port)).unwrap();
             assert_eq!(c6.cmd(&["PING"]), "+PONG", "{io}");
         }
-        if let Some(mut addr) = non_loopback_ipv6() {
+        if let Some(mut addr) = non_loopback_ipv6().filter(|_| server.listens_on_v6()) {
             addr.set_port(server.port);
             let mut c = Client::connect(SocketAddr::V6(addr)).unwrap();
             let reply = c.cmd(&["PING"]);
@@ -381,4 +395,145 @@ fn protected_mode_serves_loopback_only_over_ipv4_and_ipv6() {
             assert!(reply.starts_with("-DENIED"), "{io} {ip}: {reply}");
         }
     }
+}
+
+/// Wait until the server answers at `on(port)`.
+fn wait_for(server: &mut Server, on: fn(u16) -> SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            panic!("kividb exited ({status}):\n{}", server.log());
+        }
+        if let Ok(mut c) = Client::connect(on(server.port))
+            && c.cmd(&["PING"]) == "+PONG"
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no answer:\n{}", server.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `CONFIG REWRITE` writes `bind` when one was set: a server started with
+/// none starts again from the rewritten file with the default list, in
+/// protected mode; one started with a list keeps it.
+#[test]
+fn config_rewrite_writes_bind_when_one_was_set() {
+    for (args, bind) in [(&[][..], "* -::*"), (&["--bind", "127.0.0.1", "-::1"][..], "127.0.0.1 -::1")] {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().to_path_buf();
+        std::fs::write(keep.join("kividb.conf"), "").unwrap();
+        let port = common::free_port();
+        let mut server = spawn_in("tokio", args, keep.clone(), port);
+        wait_for(&mut server, v4);
+        let mut c = Client::connect(v4(port)).unwrap();
+        assert_eq!(c.cmd(&["CONFIG", "REWRITE"]), "+OK");
+        let text = std::fs::read_to_string(keep.join("kividb.conf")).unwrap();
+        assert_eq!(
+            text.lines().any(|l| l.starts_with("bind ")),
+            !args.is_empty(),
+            "{text}"
+        );
+        // Started again from the file alone.
+        drop(server);
+        let mut again = spawn_in("tokio", &[], keep.clone(), port);
+        wait_for(&mut again, v4);
+        let mut c = Client::connect(v4(port)).unwrap();
+        assert_eq!(c.cmd(&["CONFIG", "GET", "bind"]), format!("bind\n{bind}"));
+        if args.is_empty()
+            && let Some(ip) = non_loopback_ipv4()
+        {
+            let mut c = Client::connect(SocketAddr::new(ip, port)).unwrap();
+            let reply = c.cmd(&["PING"]);
+            assert!(reply.starts_with("-DENIED"), "{ip}: {reply}");
+        }
+    }
+}
+
+/// `MIGRATE` to a server written as an IPv6 address.
+#[test]
+fn migrate_takes_an_ipv6_address() {
+    if !has_ipv6() {
+        return;
+    }
+    let source = start("tokio", &["--bind", "127.0.0.1 ::1"], v4);
+    let target = start("tokio", &["--bind", "::1"], v6);
+    let mut s = Client::connect(v4(source.port)).unwrap();
+    assert_eq!(s.cmd(&["SET", "moving", "v"]), "+OK");
+    let reply = s.cmd(&[
+        "MIGRATE",
+        "::1",
+        &target.port.to_string(),
+        "moving",
+        "0",
+        "5000",
+    ]);
+    assert_eq!(reply, "+OK");
+    let mut t = Client::connect(v6(target.port)).unwrap();
+    assert_eq!(t.cmd(&["GET", "moving"]), "v");
+    assert_eq!(s.cmd(&["EXISTS", "moving"]), ":0");
+}
+
+/// A replica of a master at an IPv6 address: `INFO replication` writes the
+/// replica's address bare, as Redis does.
+#[test]
+fn a_replica_of_an_ipv6_master_is_listed_by_its_bare_address() {
+    if !has_ipv6() {
+        return;
+    }
+    for io in io_models() {
+        let master = start(io, &["--bind", "127.0.0.1 ::1"], v4);
+        let replica = start(io, &["--bind", "127.0.0.1 ::1"], v4);
+        let mut r = Client::connect(v4(replica.port)).unwrap();
+        assert_eq!(r.cmd(&["REPLICAOF", "::1", &master.port.to_string()]), "+OK");
+        let mut m = Client::connect(v4(master.port)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let info = loop {
+            let info = m.cmd(&["INFO", "replication"]);
+            if info.contains("slave0:") {
+                break info;
+            }
+            assert!(Instant::now() < deadline, "{io}: no replica:\n{info}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(info.contains("slave0:ip=::1,"), "{io}: {info}");
+    }
+}
+
+/// A node that still guesses its own address takes it only from a peer that
+/// has shown it is a node: a connection to its bus that sends nothing a
+/// node sends leaves it as it was.
+#[test]
+fn a_connection_to_the_bus_does_not_set_the_nodes_address() {
+    let Some(ip) = non_loopback_ipv4() else {
+        return;
+    };
+    let port = common::free_cluster_port();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("kividb.conf"), "").unwrap();
+    let mut node = spawn_in(
+        "tokio",
+        &["--cluster-enabled", "yes"],
+        dir.path().to_path_buf(),
+        port,
+    );
+    wait_for(&mut node, v4);
+    let mine = |c: &mut Client| {
+        c.cmd(&["CLUSTER", "NODES"])
+            .lines()
+            .find(|l| l.contains("myself"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut c = Client::connect(v4(port)).unwrap();
+    let before = mine(&mut c);
+    for _ in 0..3 {
+        let mut bus = TcpStream::connect(SocketAddr::new(ip, port + 10_000)).unwrap();
+        let _ = bus.write_all(b"*1\r\n$4\r\nPING\r\n");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let after = mine(&mut c);
+    assert!(!after.contains(&ip.to_string()), "{before}\n{after}");
+    assert_eq!(before, after);
 }

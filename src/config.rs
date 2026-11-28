@@ -1416,12 +1416,16 @@ impl Config {
 
         let mut out = String::new();
         out.push_str(&format!("port {}\n", self.port));
-        out.push_str("bind");
-        for word in self.bind.split_whitespace() {
-            out.push(' ');
-            out.push_str(&quote(word));
+        // `bind` when one was set (the config file, the command line), as
+        // Redis leaves the default out.
+        if self.bind_explicit {
+            out.push_str("bind");
+            for word in self.bind.split_whitespace() {
+                out.push(' ');
+                out.push_str(&quote(word));
+            }
+            out.push('\n');
         }
-        out.push('\n');
         // Where the data is, so that a restart from this file opens the
         // directory in use now: Sentinel's REPLICAOF is followed by
         // CONFIG REWRITE.
@@ -2882,6 +2886,36 @@ mod config_file_tests {
     /// non-ASCII included. `with_values` takes a secret whole, and empty
     /// unsets it.
     #[test]
+    fn rewrite_writes_bind_when_one_was_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kividb.conf");
+        std::fs::write(&path, "").unwrap();
+        let config = Config {
+            configfile: path.to_str().unwrap().to_string(),
+            configfile_loaded: true,
+            configfile_named: true,
+            ..Config::default()
+        };
+        assert!(config.rewrite_with(&[]).is_ok());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.lines().any(|l| l.starts_with("bind")), "{text}");
+        let (read_back, _) = load(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert!(!read_back.bind_explicit);
+        assert_eq!(read_back.bind, crate::listen::DEFAULT_BIND);
+
+        let (set, _) = load("bind 127.0.0.1 -::1\n").unwrap();
+        let config = Config {
+            configfile: path.to_str().unwrap().to_string(),
+            configfile_loaded: true,
+            configfile_named: true,
+            ..set
+        };
+        assert!(config.rewrite_with(&[]).is_ok());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(line_of(&text, "bind"), ["bind", "127.0.0.1", "-::1"], "{text}");
+    }
+
+    #[test]
     fn rewrite_writes_values_that_read_back_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kividb.conf");
@@ -2893,6 +2927,7 @@ mod config_file_tests {
             configfile_named: true,
             requirepass: "at start".into(),
             masterauth: "at start".into(),
+            bind_explicit: true,
             ..Config::default()
         };
         config = config.with_values(&[

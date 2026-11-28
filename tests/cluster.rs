@@ -20497,3 +20497,124 @@ fn switching_key_locks_off_waits_out_a_slot_handoff() {
         || !locked(&mut c),
     );
 }
+
+// ── Over IPv6 ─────────────────────────────────────────────────────────────────
+
+/// Three masters listening on IPv4 and IPv6 loopback, introduced in `meet`
+/// by the addresses given (one per node after the first).
+fn ipv6_cluster(extra: &[&str], meet: [&str; 2]) -> Vec<Node> {
+    let mut args = vec!["--bind", "127.0.0.1 ::1"];
+    args.extend_from_slice(extra);
+    let nodes: Vec<Node> = (0..3).map(|_| Node::start(&args)).collect();
+    let ranges = [(0u16, 5460u16), (5461, 10922), (10923, 16383)];
+    for (node, (a, b)) in nodes.iter().zip(&ranges) {
+        let r = node
+            .conn()
+            .cmd(&["CLUSTER", "ADDSLOTSRANGE", &a.to_string(), &b.to_string()]);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    for (node, ip) in nodes[1..].iter().zip(meet) {
+        let r = nodes[0]
+            .conn()
+            .cmd(&["CLUSTER", "MEET", ip, &node.port.to_string()]);
+        assert!(r.is_ok(), "MEET {ip}: {r:?}");
+    }
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 3);
+    nodes
+}
+
+fn host_has_ipv6() -> bool {
+    std::net::TcpListener::bind("[::1]:0").is_ok()
+}
+
+/// Nodes meet over IPv6 (and one pair over IPv4): `CLUSTER NODES` writes
+/// the IPv6 address bare (`::1:7000@17000`), as Redis does, a redirect to
+/// that node names it so, and the addresses are kept across a restart.
+#[test]
+fn a_cluster_forms_over_ipv6() {
+    if !host_has_ipv6() {
+        return;
+    }
+    let mut nodes = ipv6_cluster(&[], ["::1", "127.0.0.1"]);
+    let (p1, p2) = (nodes[1].port, nodes[2].port);
+    let at_v6 = format!("::1:{p1}@{}", p1 + 10_000);
+    for node in &nodes {
+        let view = node.conn().cmd(&["CLUSTER", "NODES"]).text();
+        if node.port != p1 {
+            assert!(view.contains(&at_v6), "{view}");
+        }
+        assert!(view.contains(&format!(":{p2}@{}", p2 + 10_000)), "{view}");
+    }
+    // A redirect to the node met over IPv6: its address bare, as Redis
+    // writes it; a client splits it at the last colon.
+    let key = key_in(5461..=10922, "six");
+    let r = nodes[0].conn().cmd(&["GET", &key]);
+    let moved = format!("MOVED {} ::1:{p1}", slot_of(&key));
+    assert_eq!(r.err(), Some(moved.as_str()), "{r:?}");
+    // The node answers there.
+    let mut there = Conn::connect_v6(p1);
+    assert!(there.cmd(&["SET", &key, "v"]).is_ok());
+    // nodes.conf keeps the address.
+    nodes[0].restart();
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 3);
+    let view = nodes[0].conn().cmd(&["CLUSTER", "NODES"]).text();
+    assert!(view.contains(&at_v6), "{view}");
+    let saved = std::fs::read_to_string(nodes[0].dir.join("nodes.conf")).unwrap();
+    assert!(saved.contains(&at_v6), "{saved}");
+}
+
+/// The same over TLS between the nodes.
+#[cfg(feature = "tls")]
+#[test]
+fn a_cluster_forms_over_ipv6_with_tls_between_its_nodes() {
+    if !host_has_ipv6() {
+        return;
+    }
+    let (_pki, [ca, cert, key]) = node_pki();
+    let tls_port = || cluster_port().to_string();
+    let (t0, t1, t2) = (tls_port(), tls_port(), tls_port());
+    let ports = [t0, t1, t2];
+    let mut args: Vec<Vec<String>> = Vec::new();
+    for port in &ports {
+        args.push(
+            [
+                "--tls-port",
+                port,
+                "--tls-cert-file",
+                &cert,
+                "--tls-key-file",
+                &key,
+                "--tls-ca-cert-file",
+                &ca,
+                "--tls-cluster",
+                "yes",
+                "--bind",
+                "127.0.0.1 ::1",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        );
+    }
+    let nodes: Vec<Node> = args
+        .iter()
+        .map(|a| Node::start(&a.iter().map(String::as_str).collect::<Vec<_>>()))
+        .collect();
+    let ranges = [(0u16, 5460u16), (5461, 10922), (10923, 16383)];
+    for (node, (a, b)) in nodes.iter().zip(&ranges) {
+        let r = node
+            .conn()
+            .cmd(&["CLUSTER", "ADDSLOTSRANGE", &a.to_string(), &b.to_string()]);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    for node in &nodes[1..] {
+        let r = nodes[0]
+            .conn()
+            .cmd(&["CLUSTER", "MEET", "::1", &node.port.to_string()]);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 3);
+    let view = nodes[0].conn().cmd(&["CLUSTER", "NODES"]).text();
+    assert!(view.contains(&format!("@{}", nodes[1].port + 10_000)), "{view}");
+    assert!(view.contains("::1:"), "{view}");
+}

@@ -53,8 +53,8 @@ pub(crate) fn is_local(peer_addr: &str) -> bool {
         // An IPv4-mapped address (`::ffff:a.b.c.d`) is judged as its IPv4
         // address.
         Some(ip) => ip.to_canonical().is_loopback(),
-        // Not an IP address (a Unix socket): on this machine.
-        None => true,
+        // Not an IP address: not known to be on this machine.
+        None => false,
     }
 }
 
@@ -84,7 +84,11 @@ mod tests {
         assert!(is_local("127.0.0.1:5000"));
         assert!(is_local("[::1]:5000"));
         assert!(is_local("[::ffff:127.0.0.1]:5000"));
-        assert!(is_local("/tmp/kividb.sock"));
+        // An address that cannot be read is not taken for this machine's.
+        assert!(!is_local("/tmp/kividb.sock"));
+        assert!(!is_local(""));
+        assert!(!is_local("not an address"));
+        assert!(!is_local("[::1]"));
         assert!(!is_local("10.0.0.7:5000"));
         assert!(!is_local("[::ffff:10.0.0.7]:5000"));
         assert!(!is_local("[2001:db8::1]:5000"));
