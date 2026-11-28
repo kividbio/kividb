@@ -611,7 +611,13 @@ impl Listeners {
                     .socket
                     .map(tokio::net::TcpListener::from_std)
                     .transpose()?;
-                Ok(Listener::new(inner, opened.addr, opened.optional, server, kind))
+                Ok(Listener::new(
+                    inner,
+                    opened.addr,
+                    opened.optional,
+                    server,
+                    kind,
+                ))
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         Ok(Listeners { each, next: 0 })
@@ -664,8 +670,7 @@ impl UringListener {
         addr: SocketAddr,
         optional: bool,
     ) -> Self {
-        let watch =
-            PortWatch::register(server, Kind::Plain, addr, optional, inner.is_some(), true);
+        let watch = PortWatch::register(server, Kind::Plain, addr, optional, inner.is_some(), true);
         if let Some(inner) = &inner {
             watch.server.hold(copy_of(inner));
         }
@@ -764,7 +769,15 @@ mod tests {
             [addr("::1", false), addr("10.0.0.1", true)]
         );
         assert_eq!(parse_bind("::*").unwrap(), [addr("::", false)]);
-        for bad in ["", "   ", "localhost", "-", "1.2.3.4.5", "::1 [::1]", "* 0.0.0.0"] {
+        for bad in [
+            "",
+            "   ",
+            "localhost",
+            "-",
+            "1.2.3.4.5",
+            "::1 [::1]",
+            "* 0.0.0.0",
+        ] {
             assert!(parse_bind(bad).is_err(), "{bad:?}");
         }
         let sixteen: Vec<String> = (1..=16).map(|i| format!("10.0.0.{i}")).collect();
@@ -778,7 +791,9 @@ mod tests {
         use std::io::{Error, ErrorKind};
         assert!(is_unavailable(&Error::from(ErrorKind::AddrNotAvailable)));
         #[cfg(unix)]
-        assert!(is_unavailable(&Error::from_raw_os_error(libc::EAFNOSUPPORT)));
+        assert!(is_unavailable(&Error::from_raw_os_error(
+            libc::EAFNOSUPPORT
+        )));
         assert!(!is_unavailable(&Error::from(ErrorKind::AddrInUse)));
         assert!(!is_unavailable(&Error::from(ErrorKind::PermissionDenied)));
         // 192.0.2.0/24 is for documentation: no host has it.

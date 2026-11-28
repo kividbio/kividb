@@ -64,7 +64,14 @@ fn spawn(io: &str, args: &[&str]) -> Server {
     let log = dir.path().join("server.log");
     let child = Command::new(env!("CARGO_BIN_EXE_kividb"))
         .current_dir(dir.path())
-        .args(["--port", &port.to_string(), "--io-model", io, "--threads", "2"])
+        .args([
+            "--port",
+            &port.to_string(),
+            "--io-model",
+            io,
+            "--threads",
+            "2",
+        ])
         .args(["--configfile", "kividb.conf"])
         .args(args)
         .stdin(Stdio::null())
@@ -88,10 +95,10 @@ fn start(io: &str, args: &[&str], on: fn(u16) -> SocketAddr) -> Server {
         if let Some(status) = server.child.try_wait().unwrap() {
             panic!("kividb exited ({status}):\n{}", server.log());
         }
-        if let Ok(mut c) = Client::connect(on(server.port)) {
-            if c.cmd(&["PING"]) == "+PONG" {
-                return server;
-            }
+        if let Ok(mut c) = Client::connect(on(server.port))
+            && c.cmd(&["PING"]) == "+PONG"
+        {
+            return server;
         }
         assert!(
             Instant::now() < deadline,
@@ -212,8 +219,20 @@ fn the_default_listens_on_ipv4_and_ipv6() {
             .to_string();
         assert_eq!(c.cmd(&["CLIENT", "KILL", "ADDR", &addr]), ":1", "{io}");
         let log = server.log();
-        assert!(log.contains(&format!("Ready to accept connections on 0.0.0.0:{}", server.port)), "{io}: {log}");
-        assert!(log.contains(&format!("Ready to accept connections on [::]:{}", server.port)), "{io}: {log}");
+        assert!(
+            log.contains(&format!(
+                "Ready to accept connections on 0.0.0.0:{}",
+                server.port
+            )),
+            "{io}: {log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "Ready to accept connections on [::]:{}",
+                server.port
+            )),
+            "{io}: {log}"
+        );
     }
 }
 
@@ -247,7 +266,11 @@ fn bind_lists_several_addresses() {
     for io in io_models() {
         let server = start(io, &["--bind", "127.0.0.1", "-::1"], v4);
         let mut c = Client::connect(v4(server.port)).unwrap();
-        assert_eq!(c.cmd(&["CONFIG", "GET", "bind"]), "bind\n127.0.0.1 -::1", "{io}");
+        assert_eq!(
+            c.cmd(&["CONFIG", "GET", "bind"]),
+            "bind\n127.0.0.1 -::1",
+            "{io}"
+        );
         if has_ipv6() {
             let mut c6 = Client::connect(v6(server.port)).unwrap();
             assert_eq!(c6.cmd(&["PING"]), "+PONG", "{io}");

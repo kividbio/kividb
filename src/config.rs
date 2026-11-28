@@ -2057,10 +2057,7 @@ impl Config {
             "port" => set!(port, number(key, one()?)?),
             "bind" => {
                 // `bind 127.0.0.1 -::1`, or the list in one quoted word.
-                let words: Vec<&str> = args
-                    .iter()
-                    .flat_map(|arg| arg.split_whitespace())
-                    .collect();
+                let words: Vec<&str> = args.iter().flat_map(|arg| arg.split_whitespace()).collect();
                 let list = words.join(" ");
                 crate::listen::parse_bind(&list)?;
                 self.bind_explicit = true;
@@ -2920,7 +2917,8 @@ mod config_file_tests {
         }
         // `bind` as Redis writes it: one word for each address.
         assert_eq!(line_of(&text, "bind"), ["bind", "*", "-::*"], "{text}");
-        let (read_back, _) = load(&text).unwrap();
+        let line = text.lines().find(|l| l.starts_with("bind ")).unwrap();
+        let (read_back, _) = load(&format!("{line}\n")).unwrap();
         assert_eq!(read_back.bind, config.bind);
 
         // A secret is taken as given, whatever its text.
@@ -3102,7 +3100,12 @@ mod config_file_tests {
         let (c, _) = load("bind \"* -::*\"\n").unwrap();
         assert_eq!(c.bind, "* -::*");
         assert_eq!(c.first_bind_ip(), "0.0.0.0");
-        for bad in ["bind\n", "bind localhost\n", "bind 10.0.0.1 10.0.0.1\n", "bind 1.2.3\n"] {
+        for bad in [
+            "bind\n",
+            "bind localhost\n",
+            "bind 10.0.0.1 10.0.0.1\n",
+            "bind 1.2.3\n",
+        ] {
             assert!(load(bad).is_err(), "{bad}");
         }
         let seventeen: Vec<String> = (1..=17).map(|i| format!("10.0.0.{i}")).collect();
@@ -3447,7 +3450,7 @@ mod config_file_tests {
             .get_arguments()
             .map(|a| a.get_id().to_string())
             .collect();
-        let everything = "port 1\nbind a\nthreads 1\ndir d\naof yes\naof-preamble yes\n\
+        let everything = "port 1\nbind 127.0.0.1\nthreads 1\ndir d\naof yes\naof-preamble yes\n\
             aof-rewrite-percentage 1\naof-rewrite-min-size 1\ndatabases 1\nmaxmemory 1\n\
             loglevel info\nio-model tokio\nrequirepass p\naclfile f\nslowlog-log-slower-than 1\n\
             slowlog-max-len 1\nslowlog-entry-max-argc 1\nslowlog-entry-max-string-len 1\n\

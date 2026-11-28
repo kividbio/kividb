@@ -743,7 +743,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   An address without the `-` that cannot be listened on stops the server at
   start-up, with a message that says why. `CONFIG GET bind` answers the list.
   IPv6 clients are shown in brackets (`addr=[::1]:51234`), as Redis shows
-  them, and `REPLICAOF`, `MIGRATE` and `CLUSTER MEET` take an IPv6 address.
+  them, and `REPLICAOF` takes an IPv6 master address (`REPLICAOF ::1 6379`).
 
 - **An idle connection holds a few kilobytes.** A connection's read buffer
   starts at a small read's room (4 KiB) and its reply buffers start empty,
