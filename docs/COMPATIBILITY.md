@@ -37,7 +37,9 @@ other files:
   RESP3 search replies, and reads KiviDB's (`search-resp3-reply auto`). The Client smoke suite
   workflow runs it by hand, against a server built from the branch it is started on unless it is given an image; the
   clients are pinned to exact versions.
-- BullMQ's and Sidekiq's own test suites, and kill-and-restart soaks
+- BullMQ's own test suite (its default config), on each release in the
+  [compatibility workflow](../.github/workflows/compat.yml) (`benchmarks/bullmq-compat/`).
+- Sidekiq's own test suite, and kill-and-restart soaks of BullMQ and Sidekiq
   (`scripts/client_compat/`).
 - LiteLLM's caches (exact and semantic), router counters and proxy rate limiter (the `lua` build for the
   proxy), with LiteLLM's own Redis tests: [benchmarks/litellm-compat/REPORT.md](../benchmarks/litellm-compat/REPORT.md)
