@@ -739,7 +739,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   index names are simple strings, and `FT.SYNDUMP` maps each term to its
   synonym groups. `FT.TAGVALS` and `FT.SYNDUMP` answer so in every
   `search-resp3-reply`; in the valkey shape `FT._LIST` stays an array of
-  simple strings. RESP2 replies are as they were.
+  simple strings. Over RESP2 `FT._LIST`'s names are simple strings too, as
+  Redis sends them; the other RESP2 replies are as they were.
 
 - **`bind` takes a list of addresses, as in Redis (#1085).** `bind
   127.0.0.1 -::1`, `--bind "* -::*"`: `*` is every IPv4 address, `::*`

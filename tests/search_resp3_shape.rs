@@ -1639,11 +1639,31 @@ fn same_as_redis(name: &str, got: &[u8]) {
     );
 }
 
+/// `got` is what Redis 8.10.3 answered to `FT._LIST` over RESP2: an array of
+/// simple strings, the indexes in any order.
+fn list_as_redis_resp2(got: &[u8]) {
+    let sorted = |node| match node {
+        Node::Array(mut names) => {
+            names.sort();
+            Node::Array(names)
+        }
+        other => other,
+    };
+    let want = fixture(SETS, "list_resp2");
+    assert_eq!(
+        sorted(parse(got)),
+        sorted(parse(&want)),
+        "list_resp2\n  got  {}\n  want {}",
+        show(got),
+        show(&want)
+    );
+}
+
 /// Over RESP3, `FT._LIST` and `FT.TAGVALS` answer a set and `FT.SYNDUMP` a
 /// map of each term to its groups, as Redis 8.10.3 does, down to the type of
 /// every element. `FT.TAGVALS` and `FT.SYNDUMP` do in valkey-search's shape
-/// too, where `FT._LIST` keeps its array. Over RESP2 all three answer the
-/// arrays they did.
+/// too, where `FT._LIST` answers the array of simple strings Redis answers
+/// over RESP2. Over RESP2 all three answer arrays, `FT._LIST`'s as Redis's.
 #[test]
 fn list_tagvals_and_syndump_answer_a_set_and_a_map() {
     let server = Server::start(&[]);
@@ -1657,7 +1677,11 @@ fn list_tagvals_and_syndump_answer_a_set_and_a_map() {
     let mut resp2 = server.conn();
     for (name, args) in SET_CASES {
         let got = resp2.cmd(args);
-        assert!(is_array(&got), "RESP2 {name}: {}", show(&got));
+        if name == "list" {
+            list_as_redis_resp2(&got);
+        } else {
+            assert!(is_array(&got), "RESP2 {name}: {}", show(&got));
+        }
     }
     let valkey = Server::start(&["--search-resp3-reply", "valkey"]);
     let mut v = valkey.conn();
@@ -1666,12 +1690,7 @@ fn list_tagvals_and_syndump_answer_a_set_and_a_map() {
     for (name, args) in SET_CASES {
         let got = v.cmd(args);
         if name == "list" {
-            let Node::Array(mut names) = parse(&got) else {
-                panic!("valkey {name}: {}", show(&got))
-            };
-            names.sort();
-            let simple = |s: &str| Node::Simple(s.into());
-            assert_eq!(names, [simple("empty"), simple("idx")], "valkey {name}");
+            list_as_redis_resp2(&got);
         } else {
             same_as_redis(name, &got);
         }

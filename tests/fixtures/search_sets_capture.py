@@ -1,5 +1,6 @@
 # Captures, over RESP3, the replies to FT._LIST, FT.TAGVALS and FT.SYNDUMP
-# that tests/search_resp3_shape.rs compares with: one line per case,
+# that tests/search_resp3_shape.rs compares with, and FT._LIST's over RESP2
+# (`list_resp2`): one line per case,
 # "name<TAB>hex of the reply's bytes". Usage: search_sets_capture.py <port>
 # redis_8_10_3_search_sets.hex is what redis:8.10.3 answered.
 import socket, sys
@@ -56,7 +57,10 @@ buf = [b""]
 call(s, buf, ["HELLO", "3"])
 for args in SETUP:
     call(s, buf, args)
-print("# What redis:8.10.3 answered over RESP3 to the cases of search_sets_capture.py.")
+print("# What redis:8.10.3 answered over RESP3 to the cases of search_sets_capture.py,")
+print("# and over RESP2 to FT._LIST (list_resp2).")
 print("# One line per case: name, a tab, the hex of the reply's bytes.")
 for name, args in CASES:
     print(f"{name}\t{call(s, buf, args).hex()}")
+call(s, buf, ["HELLO", "2"])
+print(f"list_resp2\t{call(s, buf, ['FT._LIST']).hex()}")

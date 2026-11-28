@@ -176,12 +176,13 @@ fn ft_list(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // The selected database's indexes, not the aliases that point at them.
     // Those of every database used to be listed (#447).
     let db = *ctx.selected_db;
-    // A set of simple strings over RESP3, as Redis sends it.
-    let (resp, valkey) = crate::commands::search::search_shape(ctx);
+    // Simple strings in every shape, as Redis and valkey-search send them:
+    // a set over RESP3, an array over RESP2.
+    let (resp, _) = crate::commands::search::search_shape(ctx);
     let items: Vec<Vec<u8>> = store
         .iter()
         .filter(|(key, def)| !crate::vector::is_alias(key, def) && def.db_index == db)
-        .map(|(key, _)| crate::commands::search::reply_name(key, valkey || resp >= 3))
+        .map(|(key, _)| crate::commands::search::reply_name(key, true))
         .collect();
     Some(resp_set_for(resp, items))
 }
