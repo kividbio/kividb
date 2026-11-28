@@ -198,6 +198,7 @@ enum Node {
     Double(String),
     Null,
     Array(Vec<Node>),
+    Set(Vec<Node>),
     Map(Vec<(Node, Node)>),
 }
 
@@ -229,9 +230,13 @@ fn parse_at(bytes: &[u8], at: &mut usize) -> Node {
             *at += len as usize + 2;
             Node::Bulk(data)
         }
-        b'*' | b'~' => {
+        b'*' => {
             let n: i64 = text.parse().unwrap();
             Node::Array((0..n.max(0)).map(|_| parse_at(bytes, at)).collect())
+        }
+        b'~' => {
+            let n: usize = text.parse().unwrap();
+            Node::Set((0..n).map(|_| parse_at(bytes, at)).collect())
         }
         b'%' => {
             let n: usize = text.parse().unwrap();
@@ -1561,4 +1566,133 @@ fn a_script_reads_redis_words_for_a_missing_index() {
     // The same connection, outside a script, is answered in valkey-search's.
     let reply = c.cmd(&["FT.INFO", "nx"]);
     assert_eq!(reply, b"-Index with name 'nx' not found in database 0\r\n");
+}
+
+const SETS: &str = include_str!("fixtures/redis_8_10_3_search_sets.hex");
+
+/// The data of search_sets_capture.py.
+fn load_sets(c: &mut Conn) {
+    let schema = ["ON", "HASH", "PREFIX", "1"];
+    c.ok(&[
+        &["FT.CREATE", "idx"],
+        &schema[..],
+        &["d:", "SCHEMA", "title", "TEXT", "t", "TAG"],
+    ]
+    .concat());
+    c.ok(&[
+        &["FT.CREATE", "empty"],
+        &schema[..],
+        &["none:", "SCHEMA", "t", "TAG"],
+    ]
+    .concat());
+    for (key, title, t) in [
+        ("d:1", "hello world", "a,b"),
+        ("d:2", "hello there", "b"),
+        ("d:3", "world peace", "c"),
+    ] {
+        c.cmd(&["HSET", key, "title", title, "t", t]);
+    }
+    c.ok(&["FT.SYNUPDATE", "idx", "g1", "hello", "hi"]);
+    c.ok(&["FT.SYNUPDATE", "idx", "g2", "world", "earth"]);
+}
+
+/// The cases of search_sets_capture.py.
+const SET_CASES: [(&str, &[&str]); 5] = [
+    ("list", &["FT._LIST"]),
+    ("tagvals", &["FT.TAGVALS", "idx", "t"]),
+    ("tagvals_empty", &["FT.TAGVALS", "empty", "t"]),
+    ("syndump", &["FT.SYNDUMP", "idx"]),
+    ("syndump_empty", &["FT.SYNDUMP", "empty"]),
+];
+
+/// A reply whose sets and maps are compared in no order: Redis lists them
+/// in the order of its own tables.
+fn unordered(node: Node) -> Node {
+    match node {
+        Node::Array(items) => Node::Array(items.into_iter().map(unordered).collect()),
+        Node::Set(items) => {
+            let mut items: Vec<Node> = items.into_iter().map(unordered).collect();
+            items.sort();
+            Node::Set(items)
+        }
+        Node::Map(pairs) => {
+            let mut pairs: Vec<(Node, Node)> = pairs
+                .into_iter()
+                .map(|(k, v)| (unordered(k), unordered(v)))
+                .collect();
+            pairs.sort();
+            Node::Map(pairs)
+        }
+        other => other,
+    }
+}
+
+/// `got` is what Redis 8.10.3 answered to `name` (search_sets_capture.py).
+fn same_as_redis(name: &str, got: &[u8]) {
+    let want = fixture(SETS, name);
+    assert_eq!(
+        unordered(parse(got)),
+        unordered(parse(&want)),
+        "{name}\n  got  {}\n  want {}",
+        show(got),
+        show(&want)
+    );
+}
+
+/// `got` is what Redis 8.10.3 answered to `FT._LIST` over RESP2: an array of
+/// simple strings, the indexes in any order.
+fn list_as_redis_resp2(got: &[u8]) {
+    let sorted = |node| match node {
+        Node::Array(mut names) => {
+            names.sort();
+            Node::Array(names)
+        }
+        other => other,
+    };
+    let want = fixture(SETS, "list_resp2");
+    assert_eq!(
+        sorted(parse(got)),
+        sorted(parse(&want)),
+        "list_resp2\n  got  {}\n  want {}",
+        show(got),
+        show(&want)
+    );
+}
+
+/// Over RESP3, `FT._LIST` and `FT.TAGVALS` answer a set and `FT.SYNDUMP` a
+/// map of each term to its groups, as Redis 8.10.3 does, down to the type of
+/// every element. `FT.TAGVALS` and `FT.SYNDUMP` do in valkey-search's shape
+/// too, where `FT._LIST` answers the array of simple strings Redis answers
+/// over RESP2. Over RESP2 all three answer arrays, `FT._LIST`'s as Redis's.
+#[test]
+fn list_tagvals_and_syndump_answer_a_set_and_a_map() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    load_sets(&mut c);
+    let r = c.cmd(&["HELLO", "3"]);
+    assert!(r.starts_with(b"%"), "{}", show(&r));
+    for (name, args) in SET_CASES {
+        same_as_redis(name, &c.cmd(args));
+    }
+    let mut resp2 = server.conn();
+    for (name, args) in SET_CASES {
+        let got = resp2.cmd(args);
+        if name == "list" {
+            list_as_redis_resp2(&got);
+        } else {
+            assert!(is_array(&got), "RESP2 {name}: {}", show(&got));
+        }
+    }
+    let valkey = Server::start(&["--search-resp3-reply", "valkey"]);
+    let mut v = valkey.conn();
+    load_sets(&mut v);
+    v.cmd(&["HELLO", "3"]);
+    for (name, args) in SET_CASES {
+        let got = v.cmd(args);
+        if name == "list" {
+            list_as_redis_resp2(&got);
+        } else {
+            same_as_redis(name, &got);
+        }
+    }
 }

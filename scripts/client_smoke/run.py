@@ -22,8 +22,10 @@ items are sorted before the comparison, inside the map or set the client gave, o
 
 reported.json lists the (client, protocol, case) where the client fails on Redis's reply and reads
 KiviDB's (valkey-glide reading Redis 8's RESP3 search replies, which KiviDB sends in the shape glide
-reads: see search-resp3-reply). Those are reported, not failed; a listed case that the client now
-reads the same from both, or that differs otherwise, fails, as does every case outside the list.
+reads: see search-resp3-reply), and, marked "both_read", where the client reads both and KiviDB
+answers in the shape of the client's own server (valkey-glide's FT._LIST: an array, as valkey-search
+sends it, where Redis 8 sends a set). Those are reported, not failed; a listed case that the client
+now reads the same from both, or that differs otherwise, fails, as does every case outside the list.
 
 Each runner's toolchain must be on the PATH: python3, node and npm, a JDK and Maven, Go, the .NET SDK,
 Cargo. --clients picks some; a name that is no client's is an error. The matrix goes to stdout, and to
@@ -102,12 +104,12 @@ def dbsize(host, port):
 
 
 def reported_cases():
-    """reported.json, as {(client, protocol): {case: why}}."""
+    """reported.json, as {(client, protocol): {case: entry}}."""
     out = {}
     for entry in json.load(open(os.path.join(HERE, "reported.json"), encoding="utf-8")):
         cases = out.setdefault((entry["client"], int(entry["protocol"])), {})
         for case in entry["cases"]:
-            cases[case] = entry["why"]
+            cases[case] = entry
     return out
 
 
@@ -215,7 +217,7 @@ def main():
                 continue
             version = kh.get("version", "?")
             listed = reported.get((name, protocol), {})
-            same, better, differ, stale = 0, [], [], []
+            same, better, shaped, differ, stale = 0, [], [], [], []
             for c in cases:
                 r, k = rres.get(c["name"]), kres.get(c["name"])
                 if r is None or k is None:
@@ -229,6 +231,11 @@ def main():
                 if c["name"] in listed:
                     if alike:
                         stale.append(c["name"])
+                    elif listed[c["name"]].get("both_read"):
+                        if "reply" in r and "reply" in k:
+                            shaped.append(c["name"])
+                        else:
+                            differ.append((c["name"], r, k))
                     elif str(r.get("error", "")).startswith("client") and "reply" in k:
                         better.append(c["name"])
                     else:
@@ -243,6 +250,10 @@ def main():
                 cell += f"; {len(better)} read on KiviDB only"
                 details.append(f"- **{name}, RESP{protocol}**: fails on Redis's reply and reads KiviDB's: "
                                + ", ".join(f"`{b}`" for b in better))
+            if shaped:
+                cell += f"; {len(shaped)} in the shape of the client's own server"
+                details.append(f"- **{name}, RESP{protocol}**: reads both, and KiviDB answers in the shape of the "
+                               "client's own server: " + ", ".join(f"`{s}`" for s in shaped))
             if stale:
                 cell += f"; {len(stale)} listed in reported.json and now the same"
                 details.append(f"- **{name}, RESP{protocol}**: listed in reported.json, and the same on both now "

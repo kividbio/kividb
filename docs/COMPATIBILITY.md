@@ -350,7 +350,9 @@ other files:
   `hash_indexing_failures`; FT.INFO reports the failures under `Index
   Errors`, not per field (`field statistics`). Query
   `TIMEOUT` (or `search-timeout`) cuts a query short; `ON_TIMEOUT` or
-  `search-on-timeout` chooses a partial reply with a warning, or an error. `INT8`
+  `search-on-timeout` chooses a partial reply with a warning, or an error.
+  With neither set a query has no time limit, where Redis's default is
+  500 ms, so `FT.CONFIG GET TIMEOUT` answers `0` and Redis `500`. `INT8`
   and `UINT8` vectors aren't supported. Scores, `NOFREQS`, `PHONETIC`
   (`dm:en`, `dm:fr`, `dm:pt`, `dm:es`: the codes and the scores), the `~` and
   `-` of dialect 1 and the way `FT.AGGREGATE` writes numbers (12 significant
@@ -388,6 +390,15 @@ other files:
     Redis gives for a small group, while for a group of thousands of values
     (4,000 were compared) Redis's answer is an estimate, close to it but not
     the same.
+  - `FT.SPELLCHECK` scores a suggestion by the documents that hold it over
+    the documents in the index. Redis counts each time the term was indexed,
+    so writing a document again raises the score: with `sp:1` holding
+    `hello` and `sp:2` `world`, `FT.SPELLCHECK sp helo` scores `hello` 0.5,
+    and after `HSET sp:1 t hello` twice more Redis scores it 1.5.
+  - Without `RETURN`, `FT.SEARCH` gives a hash's fields in the order of
+    their names. Redis gives the `SORTBY` field first, then the fields in
+    the order they first appear across the page's documents, so the order
+    of one document's fields depends on which documents share its page.
 - A Redis RDB with search index definitions loads without them: run
   `FT.CREATE` again. Bloom filters load (RedisBloom 2.4 and later: Redis
   Stack 6.2 to 7.4, Redis 8), and so do Cuckoo filters, Count-min sketches

@@ -373,7 +373,8 @@ In Redis 8's reply the names that are fixed (`attributes`, `format`, `results`, 
 `payload`, `sortkey`, `extra_attributes`, `values`, `total_results`, `warning`, and the value
 `STRING` of `FT.SEARCH` and `FT.AGGREGATE`; the names of `FT.HYBRID`, `FT.PROFILE` and
 `FT.CONFIG GET`) are simple strings, as Redis writes them. A document's key, its field names and
-values, and the values of a `GROUPBY` row are bulk strings.
+values, and the values of a `GROUPBY` row are bulk strings. `FT._LIST` answers a set of simple
+strings, `FT.TAGVALS` a set and `FT.SYNDUMP` a map of each term to its groups, as Redis does.
 
 valkey-search answers a RESP3 connection with the arrays it answers RESP2 with, and
 valkey-glide converts that reply itself: it reads `[total, key, [field, value, ...], ...]` and

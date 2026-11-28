@@ -104,6 +104,10 @@
   {"name": "ft.search nocontent", "cmd": ["FT.SEARCH", "idx:smoke", "red", "NOCONTENT", "SORTBY", "price", "DIALECT", "2"]},
   {"name": "ft.search no results", "cmd": ["FT.SEARCH", "idx:smoke", "@tag:{none}", "DIALECT", "2"]},
   {"name": "ft.aggregate", "cmd": ["FT.AGGREGATE", "idx:smoke", "*", "GROUPBY", "1", "@tag", "REDUCE", "COUNT", "0", "AS", "n", "SORTBY", "2", "@tag", "ASC", "DIALECT", "2"]},
+  {"name": "ft._list", "cmd": ["FT._LIST"], "sort": "items"},
+  {"name": "ft.tagvals", "cmd": ["FT.TAGVALS", "idx:smoke", "tag"], "sort": "items"},
+  {"name": "ft.synupdate", "cmd": ["FT.SYNUPDATE", "idx:smoke", "g1", "red", "crimson"]},
+  {"name": "ft.syndump", "cmd": ["FT.SYNDUMP", "idx:smoke"], "sort": "pairs"},
   {"name": "ft.dropindex", "cmd": ["FT.DROPINDEX", "idx:smoke"]},
 
   {"name": "unknown command: error", "cmd": ["NOSUCHCOMMAND"]},
