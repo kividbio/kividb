@@ -45,7 +45,8 @@ bind 10.0.0.5            # one address, IPv4 only
 - The plaintext port, the TLS port (`--tls-port`) and the cluster bus port listen at the same
   addresses. `CONFIG SET port` and `CONFIG SET tls-port` move every address together.
 - `CONFIG GET bind` answers the list as it was given (`* -::*`). `bind` is set at start-up;
-  `CONFIG SET bind` accepts only the value in effect.
+  `CONFIG SET bind` accepts only the value in effect. `CONFIG REWRITE` writes `bind` when one
+  was set.
 - `--bind a b` and `--bind "a b"` list two addresses, as `bind a b` does in the config file.
 
 [INSTALL.md](INSTALL.md) covers the packages, images and binaries;

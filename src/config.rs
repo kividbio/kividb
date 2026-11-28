@@ -1375,6 +1375,9 @@ impl Config {
             }
             let _ = config.apply_directive(&name.to_ascii_lowercase(), &args, &|_| false);
         }
+        // The values in effect include `bind` whether or not one was set:
+        // whether one was set stays as it was.
+        config.bind_explicit = self.bind_explicit;
         config
     }
 
@@ -1814,7 +1817,9 @@ impl Config {
             .collect();
         for (name, value) in values {
             let name = name.to_ascii_lowercase();
+            // `bind` is written above, when one was set.
             if written.contains(&name)
+                || name == "bind"
                 || setting_name(&name) != name
                 || NOT_REWRITTEN.iter().any(|(n, _)| *n == name)
                 || value.is_empty()
@@ -2896,7 +2901,11 @@ mod config_file_tests {
             configfile_named: true,
             ..Config::default()
         };
-        assert!(config.rewrite_with(&[]).is_ok());
+        // As CONFIG REWRITE calls it: with every value in effect, `bind`'s too.
+        let rows = [("bind".to_string(), config.bind.clone())];
+        let in_effect = config.with_values(&rows);
+        assert!(!in_effect.bind_explicit);
+        assert!(in_effect.rewrite_with(&rows).is_ok());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.lines().any(|l| l.starts_with("bind")), "{text}");
         let (read_back, _) = load(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
@@ -2912,7 +2921,11 @@ mod config_file_tests {
         };
         assert!(config.rewrite_with(&[]).is_ok());
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(line_of(&text, "bind"), ["bind", "127.0.0.1", "-::1"], "{text}");
+        assert_eq!(
+            line_of(&text, "bind"),
+            ["bind", "127.0.0.1", "-::1"],
+            "{text}"
+        );
     }
 
     #[test]
@@ -3177,10 +3190,11 @@ mod config_file_tests {
     }
 
     #[test]
-    fn local_debug_is_for_loopback_and_unix_socket_clients() {
+    fn local_debug_is_for_loopback_clients() {
         assert!(DebugCommand::Local.allows("127.0.0.1:5000"));
         assert!(DebugCommand::Local.allows("[::1]:5000"));
-        assert!(DebugCommand::Local.allows("/tmp/kividb.sock"));
+        // An address that cannot be read is not taken for a local one.
+        assert!(!DebugCommand::Local.allows("/tmp/kividb.sock"));
         assert!(!DebugCommand::Local.allows("10.0.0.7:5000"));
         assert!(DebugCommand::Yes.allows("10.0.0.7:5000"));
         assert!(!DebugCommand::No.allows("127.0.0.1:5000"));

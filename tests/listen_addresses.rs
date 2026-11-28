@@ -419,7 +419,10 @@ fn wait_for(server: &mut Server, on: fn(u16) -> SocketAddr) {
 /// protected mode; one started with a list keeps it.
 #[test]
 fn config_rewrite_writes_bind_when_one_was_set() {
-    for (args, bind) in [(&[][..], "* -::*"), (&["--bind", "127.0.0.1", "-::1"][..], "127.0.0.1 -::1")] {
+    for (args, bind) in [
+        (&[][..], "* -::*"),
+        (&["--bind", "127.0.0.1", "-::1"][..], "127.0.0.1 -::1"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let keep = dir.path().to_path_buf();
         std::fs::write(keep.join("kividb.conf"), "").unwrap();
@@ -485,7 +488,10 @@ fn a_replica_of_an_ipv6_master_is_listed_by_its_bare_address() {
         let master = start(io, &["--bind", "127.0.0.1 ::1"], v4);
         let replica = start(io, &["--bind", "127.0.0.1 ::1"], v4);
         let mut r = Client::connect(v4(replica.port)).unwrap();
-        assert_eq!(r.cmd(&["REPLICAOF", "::1", &master.port.to_string()]), "+OK");
+        assert_eq!(
+            r.cmd(&["REPLICAOF", "::1", &master.port.to_string()]),
+            "+OK"
+        );
         let mut m = Client::connect(v4(master.port)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         let info = loop {

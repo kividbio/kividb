@@ -1344,7 +1344,13 @@ mod tests {
     #[test]
     fn an_ipv6_endpoint_round_trips() {
         let id = generate_node_id();
-        for ip in ["::1", "fe80::20d:3aff:fef0:9a66", "2001:db8::7", "10.0.0.1", ""] {
+        for ip in [
+            "::1",
+            "fe80::20d:3aff:fef0:9a66",
+            "2001:db8::7",
+            "10.0.0.1",
+            "",
+        ] {
             let msg = BusMessage::Meet {
                 sender_id: id,
                 sender_ip: ip.into(),

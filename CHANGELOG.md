@@ -743,7 +743,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   An address without the `-` that cannot be listened on stops the server at
   start-up, with a message that says why. `CONFIG GET bind` answers the list.
   IPv6 clients are shown in brackets (`addr=[::1]:51234`), as Redis shows
-  them, and `REPLICAOF` takes an IPv6 master address (`REPLICAOF ::1 6379`).
+  them; `INFO replication` writes a replica's IPv6 address bare, as Redis
+  does. `REPLICAOF`, `MIGRATE` and `CLUSTER MEET` take an IPv6 address, and
+  cluster nodes talk over IPv6, with or without TLS; `CLUSTER NODES` and a
+  `MOVED` redirect write an IPv6 address bare (`::1:7000`), as Redis does. A
+  cluster node's own address is the first of its `bind` addresses when that
+  is not `*` or `::*`, unless `cluster-announce-ip` names one.
+  `CONFIG REWRITE` writes `bind` when one was set.
 
 - **An idle connection holds a few kilobytes.** A connection's read buffer
   starts at a small read's room (4 KiB) and its reply buffers start empty,

@@ -120,8 +120,7 @@ async fn handle_bus_connection(
                     state
                         .stats_messages_received
                         .fetch_add(1, Ordering::Relaxed);
-                    let from_member =
-                        local.is_some() && sender_is_member(&state, msg.sender_id());
+                    let from_member = local.is_some() && sender_is_member(&state, msg.sender_id());
                     let is_meet = matches!(msg, BusMessage::Meet { .. });
                     if let BusMessage::Ping {
                         sender_id,

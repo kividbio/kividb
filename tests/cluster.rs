@@ -4083,9 +4083,9 @@ fn reply_texts(r: &Resp) -> Vec<String> {
 /// change waits for it: the other nodes learn it at their own pace.
 #[test]
 fn nodes_announce_client_addresses_of_their_own() {
-    // Listening on `::`, so that a client can come over IPv6 too; an IPv4
-    // client arrives as an IPv4-mapped address, and is told the IPv4 one.
-    let args = ["--bind", "::", "--cluster-announce-ip", "127.0.0.1"];
+    // Listening on every IPv4 and every IPv6 address, so that a client can
+    // come over either; each is told the address for its own family.
+    let args = ["--bind", "* ::*", "--cluster-announce-ip", "127.0.0.1"];
     let nodes = vec![
         Node::start(&args),
         Node::start(&[&args[..], &["--cluster-announce-client-ipv4", "10.0.0.1"]].concat()),
@@ -20501,11 +20501,17 @@ fn switching_key_locks_off_waits_out_a_slot_handoff() {
 // ── Over IPv6 ─────────────────────────────────────────────────────────────────
 
 /// Three masters listening on IPv4 and IPv6 loopback, introduced in `meet`
-/// by the addresses given (one per node after the first).
+/// by the addresses given (one per node after the first). A node's own
+/// address is the first of its `bind`: `::1` for node 1.
 fn ipv6_cluster(extra: &[&str], meet: [&str; 2]) -> Vec<Node> {
-    let mut args = vec!["--bind", "127.0.0.1 ::1"];
-    args.extend_from_slice(extra);
-    let nodes: Vec<Node> = (0..3).map(|_| Node::start(&args)).collect();
+    let nodes: Vec<Node> = ["127.0.0.1 ::1", "::1 127.0.0.1", "127.0.0.1 ::1"]
+        .iter()
+        .map(|bind| {
+            let mut args = vec!["--bind", bind];
+            args.extend_from_slice(extra);
+            Node::start(&args)
+        })
+        .collect();
     let ranges = [(0u16, 5460u16), (5461, 10922), (10923, 16383)];
     for (node, (a, b)) in nodes.iter().zip(&ranges) {
         let r = node
@@ -20588,8 +20594,9 @@ fn a_cluster_forms_over_ipv6_with_tls_between_its_nodes() {
                 &ca,
                 "--tls-cluster",
                 "yes",
+                // Each node's own address is the first of its `bind`.
                 "--bind",
-                "127.0.0.1 ::1",
+                "::1 127.0.0.1",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -20615,6 +20622,9 @@ fn a_cluster_forms_over_ipv6_with_tls_between_its_nodes() {
     }
     wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 3);
     let view = nodes[0].conn().cmd(&["CLUSTER", "NODES"]).text();
-    assert!(view.contains(&format!("@{}", nodes[1].port + 10_000)), "{view}");
+    assert!(
+        view.contains(&format!("@{}", nodes[1].port + 10_000)),
+        "{view}"
+    );
     assert!(view.contains("::1:"), "{view}");
 }
