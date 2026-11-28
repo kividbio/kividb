@@ -18,9 +18,11 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=version.sh
 . "$here/version.sh"
 NODE_IMAGE=${NODE_IMAGE:-node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5}
-# BullMQ's packageManager. The Node 26 image has no yarn (nor corepack), so it is installed
-# into DIR/tools from npm.
+# BullMQ's packageManager. The Node 26 image has no yarn (nor corepack), so setup fetches its
+# tarball from npm, checks it against the sha512 npm publishes for it (`dist.integrity`), and
+# runs yarn from the unpacked copy in DIR/tools.
 YARN_VERSION=1.22.22
+YARN_INTEGRITY=sha512-prL3kGtyG7o9Z9Sv8IPfBNrWTDmXB4Qbes8A9rEzt6wkJV8mUvoirjU0Mp3GGAU06Y0XQyA3/2/RQFVuK7MTfg==
 
 _node() {
   local dir=$1
@@ -39,11 +41,19 @@ setup() {
   git -C "$dir/src" -c advice.detachedHead=false checkout -q FETCH_HEAD
   [ "$(git -C "$dir/src" rev-parse HEAD)" = "$BULLMQ_COMMIT" ] || return 1
   docker pull -q "$NODE_IMAGE" >/dev/null
-  _node "$dir" npm install --silent --no-audit --no-fund --prefix /work/tools "yarn@$YARN_VERSION"
-  _node "$dir" /work/tools/node_modules/.bin/yarn install --frozen-lockfile --non-interactive
+  mkdir -p "$dir/tools"
+  curl -fsSL -o "$dir/tools/yarn.tgz" "https://registry.npmjs.org/yarn/-/yarn-$YARN_VERSION.tgz"
+  local got
+  got=sha512-$(python3 -c 'import base64, hashlib, sys; print(base64.b64encode(hashlib.sha512(open(sys.argv[1], "rb").read()).digest()).decode())' "$dir/tools/yarn.tgz")
+  if [ "$got" != "$YARN_INTEGRITY" ]; then
+    echo "yarn $YARN_VERSION's tarball does not match its published sha512" >&2
+    return 1
+  fi
+  tar -xzf "$dir/tools/yarn.tgz" -C "$dir/tools"
+  _node "$dir" node /work/tools/package/bin/yarn.js install --frozen-lockfile --non-interactive
   # The build generates the script modules the tests load (`yarn test` would regenerate them for
   # each server), and the child-pool tests run the built dist/ in child processes.
-  _node "$dir" /work/tools/node_modules/.bin/yarn build
+  _node "$dir" node /work/tools/package/bin/yarn.js build
 }
 
 # run DIR PORT OUT: the suite hardcodes port 6379 in places.

@@ -7,5 +7,5 @@ tests/job_scheduler_stress.test.ts::Job Scheduler Stress > should upsert many ti
 tests/script_loader.test.ts::scriptLoader > when using path mappings > mappings can be absolute based on project root
 tests/script_loader.test.ts::scriptLoader > when using path mappings > substitutes ~ with the project root
 
-# Fails on KiviDB only (about 1 run in 6, never on Redis): under fake timers the client closes a new connection before ioredis's ready check and writes to its own closed socket (EPIPE); why only KiviDB is still open (#1072).
+# Fails on KiviDB only (about 1 run in 6) until it listens on IPv6 as well as IPv4 (#1085): ioredis's connect falls back from ::1 to 127.0.0.1, and the test's teardown can land in between (write EPIPE).
 tests/metrics.test.ts::metrics > should only keep metrics for "maxDataPoints"
