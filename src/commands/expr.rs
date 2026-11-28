@@ -182,6 +182,14 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn tokenize(&mut self) -> Vec<Token> {
+        self.tokenize_inner(false).unwrap_or_default()
+    }
+
+    fn tokenize_strict(&mut self) -> Result<Vec<Token>, String> {
+        self.tokenize_inner(true)
+    }
+
+    fn tokenize_inner(&mut self, strict: bool) -> Result<Vec<Token>, String> {
         let mut tokens = Vec::new();
         loop {
             self.skip_ws();
@@ -347,11 +355,14 @@ impl<'a> Tokenizer<'a> {
                     tokens.push(Token::Comma);
                 }
                 _ => {
+                    if strict {
+                        return Err("Invalid filter expression".into());
+                    }
                     self.pos += 1;
                 } // skip unknown chars
             }
         }
-        tokens
+        Ok(tokens)
     }
 }
 
@@ -417,6 +428,8 @@ struct Parser {
     depth: u32,
     /// The expression nests too deep, and the rest of it was skipped.
     too_deep: bool,
+    /// Strict parsing encountered an unexpected token, EOF, or missing `)`.
+    error: bool,
 }
 
 /// The most tokens an expression may have, and the deepest it may nest. The
@@ -433,6 +446,7 @@ impl Parser {
             pos: 0,
             depth: 0,
             too_deep: false,
+            error: false,
         }
     }
 
@@ -629,7 +643,9 @@ impl Parser {
                             break;
                         }
                     }
-                    self.eat(&Token::RParen);
+                    if !self.eat(&Token::RParen) {
+                        self.error = true;
+                    }
                     Expr::Call(name.to_lowercase(), args)
                 } else {
                     // Bare identifier — treat as string literal
@@ -641,12 +657,17 @@ impl Parser {
             Some(Token::LParen) => {
                 self.advance();
                 let inner = self.parse_expr();
-                self.eat(&Token::RParen);
+                if !self.eat(&Token::RParen) {
+                    self.error = true;
+                }
                 inner
             }
 
             // Unexpected token or end — return 0 as a safe default
-            _ => Expr::Literal(Value::Num(0.0)),
+            _ => {
+                self.error = true;
+                Expr::Literal(Value::Num(0.0))
+            }
         }
     }
 }
@@ -667,6 +688,25 @@ pub fn parse(expr: &str) -> Option<Expr> {
     let mut parser = Parser::new(tokens);
     let expr = parser.parse_expr();
     (!parser.too_deep).then_some(expr)
+}
+
+/// Strictly parse an expression string into an AST, rejecting unknown
+/// characters, missing operands/parentheses, and trailing tokens.
+pub fn parse_strict(expr: &str) -> Result<Expr, String> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Err("Invalid filter expression".into());
+    }
+    let tokens = Tokenizer::new(expr).tokenize_strict()?;
+    if tokens.is_empty() || tokens.len() > TOKENS_MAX {
+        return Err("Invalid filter expression".into());
+    }
+    let mut parser = Parser::new(tokens);
+    let ast = parser.parse_expr();
+    if parser.too_deep || parser.error || parser.pos != parser.tokens.len() {
+        return Err("Invalid filter expression".into());
+    }
+    Ok(ast)
 }
 
 // ── Evaluator ─────────────────────────────────────────────────────────────────

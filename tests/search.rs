@@ -5902,25 +5902,36 @@ fn drops_flushes_and_switching_right_after_the_flat_int8_build_is_set_off() {
 fn ft_create_filter_hash_and_json_and_vector_only() {
     let mut c = own_conn();
 
-    // Validation errors
+    // Validation errors (strict expression parsing)
     assert!(matches!(
         c.cmd(&["FT.CREATE", "f_bad1", "ON", "HASH", "FILTER"]),
         V::Err(_)
     ));
-    assert!(matches!(
-        c.cmd(&[
+    for bad_expr in [
+        "   ",
+        "@status = \"x\"",
+        "@a == 1 2",
+        "@a ==",
+        "(@a == 1",
+        "@a == 1)",
+    ] {
+        let reply = c.cmd(&[
             "FT.CREATE",
             "f_bad2",
             "ON",
             "HASH",
             "FILTER",
-            "   ",
+            bad_expr,
             "SCHEMA",
             "title",
-            "TEXT"
-        ]),
-        V::Err(_)
-    ));
+            "TEXT",
+        ]);
+        assert_eq!(
+            reply,
+            V::Err("Invalid filter expression".into()),
+            "expr={bad_expr}"
+        );
+    }
 
     // Pre-existing hashes: only matching documents should be backfilled.
     assert_eq!(
@@ -6058,6 +6069,12 @@ fn ft_create_filter_hash_and_json_and_vector_only() {
         c.cmd(&["FT.SEARCH", "idx_flt_json", "*", "NOCONTENT"]),
         V::Arr(vec![V::Int(1), V::Str("flt_j:1".into())])
     );
+    // JSON document leaves the index when updated so it no longer matches.
+    assert!(c.cmd(&["JSON.SET", "flt_j:1", "$.active", "0"]).ok());
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_json", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
 
     // VECTOR-only index (no postings -> exercises scan_docs fallback)
     hset_vector(&mut c, "flt_v:1", &[("keep", "1")], "vec", &[1.0, 0.0]);
@@ -6141,10 +6158,21 @@ fn ft_create_filter_hash_and_json_and_vector_only() {
         V::Int(2)
     );
 
-    // FT.ALTER respects the index filter
+    // FT.ALTER respects the index filter (TAG + NUMERIC + VECTOR)
     assert!(
         c.cmd(&["FT.ALTER", "idx_flt_hash", "SCHEMA", "ADD", "extra", "TAG"])
             .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.ALTER",
+            "idx_flt_hash",
+            "SCHEMA",
+            "ADD",
+            "score",
+            "NUMERIC"
+        ])
+        .ok()
     );
     assert_eq!(
         c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"])
@@ -6152,13 +6180,140 @@ fn ft_create_filter_hash_and_json_and_vector_only() {
         V::Int(2)
     );
 
-    // RESP3 FT.INFO includes filter under index_definition
+    // FT.ALTER ... SCHEMA ADD <field> VECTOR respects FILTER
+    hset_vector(&mut c, "flt_av:1", &[("keep", "1")], "v", &[1.0, 0.0]);
+    hset_vector(&mut c, "flt_av:2", &[("keep", "0")], "v", &[0.9, 0.1]);
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_alter_vec",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_av:",
+            "FILTER",
+            "@keep == 1",
+            "SCHEMA",
+            "keep",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.ALTER",
+            "idx_flt_alter_vec",
+            "SCHEMA",
+            "ADD",
+            "v",
+            "VECTOR",
+            "FLAT",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        search_with_vector(
+            &mut c,
+            "idx_flt_alter_vec",
+            "*=>[KNN 5 @v $q]",
+            &[1.0, 0.0],
+            &["NOCONTENT"],
+        ),
+        V::Arr(vec![V::Int(1), V::Str("flt_av:1".into())])
+    );
+    // Document stops matching -> leaves KNN results too
+    assert_eq!(c.cmd(&["HSET", "flt_av:1", "keep", "0"]), V::Int(0));
+    assert_eq!(
+        search_with_vector(
+            &mut c,
+            "idx_flt_alter_vec",
+            "*=>[KNN 5 @v $q]",
+            &[1.0, 0.0],
+            &["NOCONTENT"],
+        ),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // HDEL, HINCRBY, and HEXPIRE moving a document in and out
+    assert_eq!(
+        c.cmd(&["HSET", "flt_mut:1", "n", "10", "tag", "ok"]),
+        V::Int(2)
+    );
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_mut",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_mut:",
+            "FILTER",
+            "@n >= 15 && @tag == \"ok\"",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+    // HINCRBY pushes n to 15 -> enters index
+    assert_eq!(c.cmd(&["HINCRBY", "flt_mut:1", "n", "5"]), V::Int(15));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_mut:1".into())])
+    );
+    // HDEL removes tag -> leaves index
+    assert_eq!(c.cmd(&["HDEL", "flt_mut:1", "tag"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+    // Re-add tag with short HEXPIRE -> enters then expires out
+    assert_eq!(c.cmd(&["HSET", "flt_mut:1", "tag", "ok"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]).arr()[0],
+        V::Int(1)
+    );
+    assert_eq!(
+        c.cmd(&["HEXPIRE", "flt_mut:1", "1", "FIELDS", "1", "tag"]),
+        V::Arr(vec![V::Int(1)])
+    );
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // RESP3 FT.INFO: check exact values for index_definition.filter and num_docs
     assert!(matches!(c.cmd(&["HELLO", "3"]), V::Map(_)));
     let info3 = c.cmd(&["FT.INFO", "idx_flt_hash"]);
-    let info3_text = format!("{info3:?}");
-    assert!(
-        info3_text.contains("filter"),
-        "RESP3 FT.INFO missing filter: {info3_text}"
+    let V::Map(entries) = info3 else {
+        panic!("expected RESP3 map, got {info3:?}");
+    };
+    fn find_key<'a>(map: &'a [(V, V)], k: &str) -> Option<&'a V> {
+        map.iter()
+            .find(|(key, _)| matches!(key, V::Str(s) if s == k))
+            .map(|(_, v)| v)
+    }
+    assert_eq!(find_key(&entries, "num_docs"), Some(&V::Int(2)));
+    let Some(V::Map(def_map)) = find_key(&entries, "index_definition") else {
+        panic!("missing index_definition map");
+    };
+    assert_eq!(
+        find_key(def_map, "filter"),
+        Some(&V::Str("@status == \"published\" && @views >= 50".into()))
     );
     assert!(matches!(c.cmd(&["HELLO", "2"]), V::Arr(_)));
 }

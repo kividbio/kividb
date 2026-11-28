@@ -455,9 +455,7 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
                     .get(i + 1)
                     .map(|a| text(a))
                     .ok_or_else(|| "Bad arguments for FILTER: expected a value".to_string())?;
-                if crate::commands::expr::parse(raw).is_none() {
-                    return Err("Invalid filter expression".into());
-                }
+                crate::commands::expr::parse_strict(raw)?;
                 filter = Some(raw.to_string());
                 i += 2;
             }
@@ -628,6 +626,10 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
         reply_name("prefixes", valkey),
         resp_array(def.prefixes.iter().map(|p| resp_bulk_str(p)).collect()),
     ];
+    if let Some(filter) = &def.filter {
+        definition.push(resp_bulk_str("filter"));
+        definition.push(resp_bulk_str(filter));
+    }
     definition.extend(language_definition(&def.language));
     if def.default_score != 0.0 {
         definition.push(resp_bulk_str("default_score"));
@@ -636,10 +638,6 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
     if let Some(field) = &def.score_field {
         definition.push(resp_bulk_str("score_field"));
         definition.push(resp_bulk_str(field));
-    }
-    if let Some(filter) = &def.filter {
-        definition.push(resp_bulk_str("filter"));
-        definition.push(resp_bulk_str(filter));
     }
     put(
         "index_definition",

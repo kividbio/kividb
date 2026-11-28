@@ -1439,6 +1439,12 @@ fn read_filter_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::Re
         let expr = String::from_utf8(read_bytes(r)?).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "bad FILTER expression utf8")
         })?;
+        if crate::commands::expr::parse_strict(&expr).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad FILTER expression for index `{index}`"),
+            ));
+        }
         if let Some(schema) = schemas.iter_mut().find(|s| s.name == index) {
             schema.filter = Some(expr);
         }
@@ -8775,6 +8781,25 @@ mod field_option_tests {
             loaded.index_schemas[0].filter.as_deref(),
             Some("@active == 1")
         );
+
+        // A stored filter that does not parse must fail with InvalidData.
+        let mut bad_image = Vec::new();
+        write_kdb_image(
+            &mut bad_image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+        let needle = b"@active == 1";
+        let pos = bad_image
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        bad_image[pos..pos + needle.len()].copy_from_slice(b"@active =  1");
+        let Err(err) = load_snapshot_from(bad_image.as_slice()) else {
+            panic!("expected InvalidData for bad FILTER expression");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     /// An image of no keys with `section` after it.

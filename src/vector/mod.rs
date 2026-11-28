@@ -733,6 +733,9 @@ pub struct IndexDef {
     pub filter: Option<String>,
     /// Parsed AST of [`IndexDef::filter`].
     pub filter_expr: Option<Arc<crate::commands::expr::Expr>>,
+    /// Keeps [`FILTERED_ANYWHERE`] in sync with the number of live filtered indexes.
+    #[allow(dead_code)]
+    filter_count: Option<Arc<FilterCount>>,
     /// With `LANGUAGE_FIELD`: the documents whose words were stemmed in a
     /// language other than the index's, and that language. For a write of
     /// some fields of a hash that leaves its language field as it was.
@@ -763,6 +766,26 @@ pub struct IndexDef {
 /// some fields of a hash looks at no index's refusals
 /// (`refused_given_geo`).
 static REFUSED_ANYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of live indexes created with `FILTER`: while 0, partial hash
+/// writes never inspect `store` for missing filter fields.
+static FILTERED_ANYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct FilterCount;
+
+impl FilterCount {
+    fn new() -> Arc<Self> {
+        FILTERED_ANYWHERE.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Arc::new(Self)
+    }
+}
+
+impl Drop for FilterCount {
+    fn drop(&mut self) {
+        FILTERED_ANYWHERE.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// What [`IndexDef::refusals`] keeps. As Redis 8.10 counts them: each write
 /// of a document that is refused is a failure, the document's first and
@@ -1449,8 +1472,9 @@ impl IndexSchema {
         let filter_expr = self
             .filter
             .as_deref()
-            .and_then(crate::commands::expr::parse)
+            .and_then(|s| crate::commands::expr::parse_strict(s).ok())
             .map(Arc::new);
+        let filter_count = filter_expr.as_ref().map(|_| FilterCount::new());
         IndexDef {
             has_geo,
             name: self.name,
@@ -1467,6 +1491,7 @@ impl IndexSchema {
             nofreqs: self.nofreqs,
             filter: self.filter,
             filter_expr,
+            filter_count,
             doc_languages: Arc::new(RwLock::new(AHashMap::new())),
             text: Arc::new(RwLock::new(text::TextIndex::new())),
             postings,
@@ -2883,8 +2908,58 @@ pub enum Write {
 /// Some fields of a hash in database `db` were written: bring the `ON HASH`
 /// indexes of that database that cover its key up to date with them. `how`
 /// is [`Write::Whole`] for a hash the write created.
+#[cfg(test)]
 pub fn maybe_index(
     index_store: &IndexStore,
+    db: usize,
+    key: &(impl AsRef<[u8]> + ?Sized),
+    fields: &[(String, Arc<[u8]>)],
+    how: Write,
+) {
+    maybe_index_in(index_store, None, db, key, fields, how);
+}
+
+fn read_hash_fields(
+    store: &crate::store::Store,
+    db: usize,
+    key: &[u8],
+) -> Option<Vec<(String, Arc<[u8]>)>> {
+    let db_ref = store.get(db)?;
+    let value = crate::store::get_shard(db_ref, key)
+        .read()
+        .get(key)
+        .map(ValueRef::to_value)?;
+    match value {
+        crate::types::KiviDBValue::Hash(hash) => Some(
+            hash.read()
+                .iter()
+                .filter_map(|(field, value)| {
+                    Some((
+                        std::str::from_utf8(field).ok()?.to_owned(),
+                        value.to_shared(),
+                    ))
+                })
+                .collect(),
+        ),
+        crate::types::KiviDBValue::HashEx(hash) => Some(
+            hash.read()
+                .fields
+                .iter()
+                .filter_map(|(field, value)| {
+                    Some((
+                        std::str::from_utf8(field).ok()?.to_owned(),
+                        value.to_shared(),
+                    ))
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn maybe_index_in(
+    index_store: &IndexStore,
+    db_store: Option<&crate::store::Store>,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
     fields: &[(String, Arc<[u8]>)],
@@ -2901,6 +2976,9 @@ pub fn maybe_index(
         return;
     }
     let store = index_store.read();
+    let key_text = crate::key_bytes::text_of(key);
+    let mut full_fields: Option<Vec<(String, Arc<[u8]>)>> = None;
+    let mut full_loaded = false;
 
     for (name, def) in store.iter() {
         if is_alias(name, def)
@@ -2910,7 +2988,31 @@ pub fn maybe_index(
         {
             continue;
         }
-        index_fields(def, &crate::key_bytes::text_of(key), fields, how, &[], None);
+        if def.filter_expr.is_some()
+            && how == Write::Fields
+            && FILTERED_ANYWHERE.load(std::sync::atomic::Ordering::Acquire) > 0
+            && let Some(s) = db_store
+        {
+            if !full_loaded {
+                full_fields = read_hash_fields(s, db, key);
+                full_loaded = true;
+            }
+            if let Some(all_fields) = &full_fields {
+                let wrote_vector = def.fields.iter().any(|f| {
+                    matches!(f.field_type, FieldType::Vector { .. })
+                        && fields.iter().any(|(n, _)| n == &f.name)
+                });
+                let named: Vec<&[u8]> = fields.iter().map(|(n, _)| n.as_bytes()).collect();
+                let eff_how = if wrote_vector {
+                    Write::Whole
+                } else {
+                    Write::Refresh
+                };
+                index_fields(def, &key_text, all_fields, eff_how, &named, None);
+                continue;
+            }
+        }
+        index_fields(def, &key_text, fields, how, &[], None);
     }
 }
 
@@ -3060,19 +3162,6 @@ fn refused_given_geo(
     })
 }
 
-/// Whether an `ON HASH` index of database `db` covering `key` has a `FILTER`
-/// expression (so a partial `HSET` needs the whole hash to evaluate it).
-fn has_filtered_hash_index(index_store: &IndexStore, db: usize, key: &[u8]) -> bool {
-    let indexes = index_store.read();
-    indexes.iter().any(|(name, def)| {
-        !is_alias(name, def)
-            && matches!(def.on, IndexOn::Hash)
-            && def.db_index == db
-            && def.filter_expr.is_some()
-            && def.covers(key)
-    })
-}
-
 /// [`maybe_index`] of a command's own `[field, value]` pairs (`HSET`,
 /// `HSETEX`, `HIMPORT SET`), each field its bytes: copied only when an index
 /// may cover the key. A schema names its fields in UTF-8, so a field whose
@@ -3092,10 +3181,7 @@ pub fn maybe_index_pairs(
     // a value for that field: it may be one the index can hold now, and
     // then all its fields are to be indexed, not only those written. So the
     // whole document is read, for every index of its key.
-    if how == Write::Fields
-        && (refused_given_geo(index_store, db, key.as_ref(), pairs)
-            || has_filtered_hash_index(index_store, db, key.as_ref()))
-    {
+    if how == Write::Fields && refused_given_geo(index_store, db, key.as_ref(), pairs) {
         reindex_key(index_store, store, db, key, Write::Whole);
         return;
     }
@@ -3106,7 +3192,7 @@ pub fn maybe_index_pairs(
             Some((name.to_owned(), Arc::from(*value)))
         })
         .collect();
-    maybe_index(index_store, db, key, &fields, how);
+    maybe_index_in(index_store, Some(store), db, key, &fields, how);
 }
 
 /// Index `fields` of the document at `key` in `def`: the words of its TEXT
@@ -3335,14 +3421,6 @@ fn json_value_to_expr(val: &crate::json_tree::Value) -> crate::commands::expr::V
 }
 
 fn lookup_json_field(doc: &crate::json_tree::Value, name: &str) -> crate::commands::expr::Value {
-    if name.starts_with('$') {
-        if let Some(q) = json_path(name)
-            && let Some(first) = q.values(doc).into_iter().next()
-        {
-            return json_value_to_expr(first.as_ref());
-        }
-        return crate::commands::expr::Value::Nil;
-    }
     if let crate::json_tree::Value::Object(map) = doc
         && let Some(v) = map.get(name)
     {
