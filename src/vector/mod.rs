@@ -448,6 +448,10 @@ impl IndexDef {
         if self.nofreqs {
             a.push("NOFREQS".into());
         }
+        if let Some(filter) = &self.filter {
+            a.push("FILTER".into());
+            a.push(filter.clone());
+        }
         a.push("SCHEMA".into());
         for field in &self.fields {
             a.push(field.name.clone());
@@ -724,6 +728,11 @@ pub struct IndexDef {
     /// `NOFREQS`: a word counts once in a document however often it is in it,
     /// when relevance is worked out. What the TEXT index holds is unchanged.
     pub nofreqs: bool,
+    /// `FILTER <expr>`: index-time filter expression restricting which
+    /// documents are included in this index.
+    pub filter: Option<String>,
+    /// Parsed AST of [`IndexDef::filter`].
+    pub filter_expr: Option<Arc<crate::commands::expr::Expr>>,
     /// With `LANGUAGE_FIELD`: the documents whose words were stemmed in a
     /// language other than the index's, and that language. For a write of
     /// some fields of a hash that leaves its language field as it was.
@@ -1346,6 +1355,7 @@ pub fn set_alias(store: &mut AHashMap<String, IndexDef>, alias: &str, index: &In
         default_score: 1.0,
         score_field: None,
         nofreqs: false,
+        filter: None,
     }
     .into_def();
     store.insert(alias.to_string(), marker);
@@ -1408,6 +1418,8 @@ pub struct IndexSchema {
     pub score_field: Option<String>,
     /// See [`IndexDef::nofreqs`].
     pub nofreqs: bool,
+    /// See [`IndexDef::filter`].
+    pub filter: Option<String>,
 }
 
 impl IndexSchema {
@@ -1434,6 +1446,11 @@ impl IndexSchema {
             .fields
             .iter()
             .any(|f| matches!(f.field_type, FieldType::Geo));
+        let filter_expr = self
+            .filter
+            .as_deref()
+            .and_then(crate::commands::expr::parse)
+            .map(Arc::new);
         IndexDef {
             has_geo,
             name: self.name,
@@ -1448,6 +1465,8 @@ impl IndexSchema {
             default_score: self.default_score,
             score_field: self.score_field,
             nofreqs: self.nofreqs,
+            filter: self.filter,
+            filter_expr,
             doc_languages: Arc::new(RwLock::new(AHashMap::new())),
             text: Arc::new(RwLock::new(text::TextIndex::new())),
             postings,
@@ -1464,7 +1483,7 @@ impl IndexSchema {
 pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[String]) {
     walk_documents(db, def, |key, inner| {
         // A document the index left out stays out.
-        if def.refusals.refused(key) {
+        if def.refusals.refused(key) || !matches_filter_doc(def, &inner) {
             return;
         }
         let language = def.language_of(key, &inner);
@@ -1501,6 +1520,9 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
     def.postings.write().add_fields(added);
     let json = matches!(def.on, IndexOn::Json);
     walk_documents(db, def, |key, inner| {
+        if !matches_filter_doc(def, &inner) {
+            return;
+        }
         // A GEO field added whose value is no point: the document leaves the
         // index, as one written with it would (see `index_fields`).
         if scan {
@@ -1632,6 +1654,7 @@ pub fn rebuild_indexes(index_store: &IndexStore, store: &crate::store::Store) {
                 default_score: def.default_score,
                 score_field: def.score_field.clone(),
                 nofreqs: def.nofreqs,
+                filter: def.filter.clone(),
             }
             .into_def();
             indexes.insert(name, fresh.clone());
@@ -1739,6 +1762,9 @@ pub fn backfill_from_db_progress(
                 keys_matched
             );
         }
+        if !matches_filter_doc(def, &inner) {
+            return;
+        }
         // A GEO field whose value is no point: the document is left out, as
         // one written with it is (see `index_fields`).
         if let Some(why) = geo_fields
@@ -1823,6 +1849,9 @@ pub fn backfill_from_db_progress(
                     .peek(&*raw)
                     .and_then(|value| doc_fields(&def.on, &def.fields, value))
                     .and_then(|inner| {
+                        if !matches_filter_doc(def, &inner) {
+                            return None;
+                        }
                         inner
                             .get_bytes(&w.name)
                             .map(|raw| w.data_type.decode(raw, w.dim).is_some())
@@ -2671,6 +2700,7 @@ pub fn maybe_index_json(
             &fields,
             Write::Whole,
             &[],
+            Some(doc),
         );
     }
 }
@@ -2788,7 +2818,7 @@ pub fn reindex_key_naming(
                         ))
                     })
                     .collect();
-                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named);
+                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named, None);
             }
             (IndexOn::Hash, Some(crate::types::KiviDBValue::HashEx(hash))) => {
                 let pairs: Vec<(String, Arc<[u8]>)> = hash
@@ -2802,11 +2832,19 @@ pub fn reindex_key_naming(
                         ))
                     })
                     .collect();
-                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named);
+                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named, None);
             }
             (IndexOn::Json, Some(crate::types::KiviDBValue::Json(doc))) => {
-                let fields = schema_names(project_json(&def.fields, &doc.read()));
-                index_fields(def, &crate::key_bytes::text_of(key), &fields, how, named);
+                let doc = doc.read();
+                let fields = schema_names(project_json(&def.fields, &doc));
+                index_fields(
+                    def,
+                    &crate::key_bytes::text_of(key),
+                    &fields,
+                    how,
+                    named,
+                    Some(&doc),
+                );
             }
             _ => unindex_from(def, &crate::key_bytes::text_of(key)),
         }
@@ -2858,7 +2896,7 @@ pub fn maybe_index(
         {
             continue;
         }
-        index_fields(def, &crate::key_bytes::text_of(key), fields, how, &[]);
+        index_fields(def, &crate::key_bytes::text_of(key), fields, how, &[], None);
     }
 }
 
@@ -3008,6 +3046,19 @@ fn refused_given_geo(
     })
 }
 
+/// Whether an `ON HASH` index of database `db` covering `key` has a `FILTER`
+/// expression (so a partial `HSET` needs the whole hash to evaluate it).
+fn has_filtered_hash_index(index_store: &IndexStore, db: usize, key: &[u8]) -> bool {
+    let indexes = index_store.read();
+    indexes.iter().any(|(name, def)| {
+        !is_alias(name, def)
+            && matches!(def.on, IndexOn::Hash)
+            && def.db_index == db
+            && def.filter_expr.is_some()
+            && def.covers(key)
+    })
+}
+
 /// [`maybe_index`] of a command's own `[field, value]` pairs (`HSET`,
 /// `HSETEX`, `HIMPORT SET`), each field its bytes: copied only when an index
 /// may cover the key. A schema names its fields in UTF-8, so a field whose
@@ -3027,7 +3078,10 @@ pub fn maybe_index_pairs(
     // a value for that field: it may be one the index can hold now, and
     // then all its fields are to be indexed, not only those written. So the
     // whole document is read, for every index of its key.
-    if how == Write::Fields && refused_given_geo(index_store, db, key.as_ref(), pairs) {
+    if how == Write::Fields
+        && (refused_given_geo(index_store, db, key.as_ref(), pairs)
+            || has_filtered_hash_index(index_store, db, key.as_ref()))
+    {
         reindex_key(index_store, store, db, key, Write::Whole);
         return;
     }
@@ -3050,10 +3104,16 @@ fn index_fields(
     fields: &[(String, Arc<[u8]>)],
     how: Write,
     named: &[&[u8]],
+    json_doc: Option<&crate::json_tree::Value>,
 ) {
     #[cfg(test)]
     crate::test_hooks::at("index_fields: fields read");
     let whole = how != Write::Fields;
+
+    if !matches_filter_pairs(def, fields, json_doc) {
+        unindex_from(def, key);
+        return;
+    }
 
     // ── A document the index cannot hold ────────────────────────────────────
     //
@@ -3242,6 +3302,91 @@ fn unindex_vector(live: &LiveIndex, key: &str) {
 
 /// Why `fields` keep their document out of `def`, if they do: a GEO field
 /// whose value is no point (`geo::points`).
+fn bytes_to_expr_value(bytes: &[u8]) -> crate::commands::expr::Value {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => crate::commands::expr::Value::Str(s.to_owned()),
+        Err(_) => crate::commands::expr::Value::Nil,
+    }
+}
+
+fn json_value_to_expr(val: &crate::json_tree::Value) -> crate::commands::expr::Value {
+    use crate::commands::expr::Value as ExprVal;
+    use crate::json_tree::Value as JsonVal;
+    match val {
+        JsonVal::String(s) => ExprVal::Str(s.clone()),
+        JsonVal::Number(n) => ExprVal::Str(n.to_string()),
+        JsonVal::Bool(b) => ExprVal::Bool(*b),
+        _ => ExprVal::Nil,
+    }
+}
+
+fn lookup_json_field(
+    doc: &crate::json_tree::Value,
+    name: &str,
+) -> crate::commands::expr::Value {
+    if name.starts_with('$') {
+        if let Some(q) = json_path(name) {
+            if let Some(first) = q.values(doc).into_iter().next() {
+                return json_value_to_expr(first.as_ref());
+            }
+        }
+        return crate::commands::expr::Value::Nil;
+    }
+    if let crate::json_tree::Value::Object(map) = doc {
+        if let Some(v) = map.get(name) {
+            return json_value_to_expr(v);
+        }
+    }
+    crate::commands::expr::Value::Nil
+}
+
+/// Whether `doc` satisfies `def.filter_expr` (always `true` when no `FILTER` is set).
+pub fn matches_filter_doc(def: &IndexDef, doc: &DocFields<'_>) -> bool {
+    let Some(expr) = &def.filter_expr else {
+        return true;
+    };
+    crate::commands::expr::eval_with(expr, &|name| {
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            if let Some(bytes) = doc.get_bytes(&field.name) {
+                return bytes_to_expr_value(bytes);
+            }
+        }
+        if let Some(bytes) = doc.get_bytes(name) {
+            return bytes_to_expr_value(bytes);
+        }
+        if let Some(json_doc) = doc.json() {
+            return lookup_json_field(json_doc, name);
+        }
+        crate::commands::expr::Value::Nil
+    })
+    .is_truthy()
+}
+
+fn matches_filter_pairs(
+    def: &IndexDef,
+    fields: &[(String, Arc<[u8]>)],
+    json_doc: Option<&crate::json_tree::Value>,
+) -> bool {
+    let Some(expr) = &def.filter_expr else {
+        return true;
+    };
+    crate::commands::expr::eval_with(expr, &|name| {
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            if let Some((_, bytes)) = fields.iter().find(|(n, _)| n == &field.name) {
+                return bytes_to_expr_value(bytes);
+            }
+        }
+        if let Some((_, bytes)) = fields.iter().find(|(n, _)| n == name) {
+            return bytes_to_expr_value(bytes);
+        }
+        if let Some(doc) = json_doc {
+            return lookup_json_field(doc, name);
+        }
+        crate::commands::expr::Value::Nil
+    })
+    .is_truthy()
+}
+
 fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
     if !def.has_geo {
         return None;
@@ -3470,6 +3615,7 @@ mod indexes_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
@@ -5284,6 +5430,7 @@ mod flush_index_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         let graph = match def.indexes.get("vec") {
@@ -5322,6 +5469,7 @@ mod flush_index_tests {
             default_score: 0.5,
             score_field: Some("rank".into()),
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         let args: Vec<String> = def
@@ -5356,6 +5504,7 @@ mod flush_index_tests {
                 default_score: 1.0,
                 score_field: None,
                 nofreqs: false,
+                filter: None,
             }
             .into_def()
         };
@@ -5390,6 +5539,7 @@ mod alias_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
@@ -5453,6 +5603,7 @@ mod alias_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         };
         register_index_schemas(&store, &[schema], &Default::default());
         let g = store.read();
@@ -5809,6 +5960,7 @@ mod compaction_catch_up_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         indexes.write().insert("cmp".into(), def);

@@ -334,6 +334,7 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
     let mut default_score = 1.0;
     let mut score_field = None;
     let mut nofreqs = false;
+    let mut filter: Option<String> = None;
     let mut skip_initial_scan = false;
     let mut schema_found = false;
     let mut i = 2usize;
@@ -449,10 +450,17 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
                 i += 1;
             }
             "MAXTEXTFIELDS" | "NOOFFSETS" | "NOHL" | "NOFIELDS" => i += 1,
-            // This one would change results: an index of only the documents
-            // an expression accepts. Accepting it and indexing everything
-            // would be wrong.
-            "FILTER" => return Err("FILTER is not supported by FT.CREATE".into()),
+            "FILTER" => {
+                let raw = cmd
+                    .get(i + 1)
+                    .map(|a| text(a))
+                    .ok_or_else(|| "Bad arguments for FILTER: expected a value".to_string())?;
+                if crate::commands::expr::parse(raw).is_none() {
+                    return Err("Invalid filter expression".into());
+                }
+                filter = Some(raw.to_string());
+                i += 2;
+            }
             _ => {
                 return Err(format!(
                     "Unknown argument `{}` at position {i} for <main>",
@@ -482,6 +490,7 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
         default_score,
         score_field,
         nofreqs,
+        filter,
     }
     .into_def();
 
@@ -627,6 +636,10 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
     if let Some(field) = &def.score_field {
         definition.push(resp_bulk_str("score_field"));
         definition.push(resp_bulk_str(field));
+    }
+    if let Some(filter) = &def.filter {
+        definition.push(resp_bulk_str("filter"));
+        definition.push(resp_bulk_str(filter));
     }
     put(
         "index_definition",
@@ -1609,6 +1622,9 @@ pub(crate) fn filter_each(
                 if let Some(fields) =
                     crate::vector::query_doc_fields(&def.on, &def.fields, value, now)
                 {
+                    if !crate::vector::matches_filter_doc(def, &fields) {
+                        return;
+                    }
                     let json = fields.json();
                     consider(key, &fields, json);
                 }
@@ -3643,6 +3659,7 @@ mod tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         index_store.write().insert("i347".into(), def.clone());

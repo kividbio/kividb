@@ -90,6 +90,9 @@ const KDB_SCORE_MAGIC: &[u8; 8] = b"KIVISR1\0";
 /// the same reason as the score: an older release reads everything else, and
 /// stops here.
 const KDB_NOFREQS_MAGIC: &[u8; 8] = b"KIVINF1\0";
+/// The `FILTER` expression of each index that has one: a count, then each
+/// index's name and filter expression string.
+const KDB_FILTER_MAGIC: &[u8; 8] = b"KIVIFL1\0";
 /// The order of each index's documents, which `SORTBY` gives documents it
 /// finds level in, and a query without it (see `vector::postings`): a count,
 /// then each index's name, a count, and its documents' keys, first written
@@ -1110,6 +1113,7 @@ pub fn write_kdb_image<K: AsRef<[u8]>>(
     write_kdb_language_section(w, index_store)?;
     write_kdb_score_section(w, index_store)?;
     write_kdb_nofreqs_section(w, index_store)?;
+    write_kdb_filter_section(w, index_store)?;
     write_kdb_order_section(w, index_store)
 }
 
@@ -1207,6 +1211,33 @@ fn write_kdb_nofreqs_section(
     w.write_all(&(names.len() as u32).to_le_bytes())?;
     for name in names {
         write_bytes(w, name.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The `FILTER` section: `(index, expression)` for each index created with `FILTER`.
+fn write_kdb_filter_section(
+    w: &mut impl Write,
+    index_store: Option<&crate::vector::IndexStore>,
+) -> io::Result<()> {
+    let Some(store) = index_store else {
+        return Ok(());
+    };
+    let guard = store.read();
+    let mut entries: Vec<(&str, &str)> = guard
+        .iter()
+        .filter(|(key, def)| !crate::vector::is_alias(key, def))
+        .filter_map(|(_, def)| Some((def.name.as_str(), def.filter.as_deref()?)))
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    w.write_all(KDB_FILTER_MAGIC)?;
+    w.write_all(&(entries.len() as u32).to_le_bytes())?;
+    for (name, expr) in entries {
+        write_bytes(w, name.as_bytes())?;
+        write_bytes(w, expr.as_bytes())?;
     }
     Ok(())
 }
@@ -1394,6 +1425,22 @@ fn read_nofreqs_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::R
         })?;
         if let Some(schema) = schemas.iter_mut().find(|s| s.name == index) {
             schema.nofreqs = true;
+        }
+    }
+    Ok(())
+}
+
+/// Body of the `FILTER` section; the magic has already been consumed.
+fn read_filter_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::Result<()> {
+    for _ in 0..read_u32_le(r)? {
+        let index = String::from_utf8(read_bytes(r)?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "bad FILTER index name utf8")
+        })?;
+        let expr = String::from_utf8(read_bytes(r)?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "bad FILTER expression utf8")
+        })?;
+        if let Some(schema) = schemas.iter_mut().find(|s| s.name == index) {
+            schema.filter = Some(expr);
         }
     }
     Ok(())
@@ -3211,6 +3258,8 @@ fn read_image_body(
             whole_section("score", read_score_section(&mut r, &mut index_schemas))?;
         } else if &magic == KDB_NOFREQS_MAGIC {
             whole_section("NOFREQS", read_nofreqs_section(&mut r, &mut index_schemas))?;
+        } else if &magic == KDB_FILTER_MAGIC {
+            whole_section("FILTER", read_filter_section(&mut r, &mut index_schemas))?;
         } else if &magic == KDB_ORDER_MAGIC {
             document_orders = whole_section("document order", read_order_section(&mut r, keep))?;
         } else if strict {
@@ -3450,6 +3499,7 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
         default_score: 1.0,
         score_field: None,
         nofreqs: false,
+        filter: None,
     })
 }
 
@@ -5529,6 +5579,8 @@ pub struct FrozenDataset {
     score_section: Vec<u8>,
     /// The indexes made with `NOFREQS` (see [`write_kdb_nofreqs_section`]).
     nofreqs_section: Vec<u8>,
+    /// The indexes made with `FILTER` (see [`write_kdb_filter_section`]).
+    filter_section: Vec<u8>,
     /// The order of each index's documents, put in order and written after
     /// the capture (see [`write_kdb_order_section`]).
     order_section: OrderCapture,
@@ -6388,8 +6440,10 @@ fn freeze(
     let functions = function_libraries();
     let mut score_section = CapturedBuf::default();
     let mut nofreqs_section = CapturedBuf::default();
+    let mut filter_section = CapturedBuf::default();
     write_kdb_score_section(&mut score_section, index_store)?;
     write_kdb_nofreqs_section(&mut nofreqs_section, index_store)?;
+    write_kdb_filter_section(&mut filter_section, index_store)?;
     // A copy of the numbers and of the pointers to the keys: the sorting
     // and the writing come after writes go on.
     let order_section = OrderCapture::take(index_store);
@@ -6405,6 +6459,7 @@ fn freeze(
     let language_section = settle(language_section);
     let score_section = settle(score_section);
     let nofreqs_section = settle(nofreqs_section);
+    let filter_section = settle(filter_section);
     // Everything is laid out, and counted: a test reads memory here.
     crate::aof::failpoint("snapshot-captured");
 
@@ -6416,6 +6471,7 @@ fn freeze(
         language_section,
         score_section,
         nofreqs_section,
+        filter_section,
         order_section,
         not_counted,
         spills,
@@ -6664,6 +6720,7 @@ impl FrozenDataset {
         out.write_all(&self.language_section)?;
         out.write_all(&self.score_section)?;
         out.write_all(&self.nofreqs_section)?;
+        out.write_all(&self.filter_section)?;
         let held = self.order_section.bytes();
         std::mem::take(&mut self.order_section).write(out, &mut self.not_counted)?;
         self.not_counted.release(held);
@@ -8252,6 +8309,7 @@ mod field_option_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         let expected: Vec<(String, FieldOptions)> = def
@@ -8275,6 +8333,7 @@ mod field_option_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         store.write().insert("bare".into(), bare);
@@ -8344,6 +8403,7 @@ mod field_option_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         let store = crate::vector::new_index_store();
@@ -8416,6 +8476,7 @@ mod field_option_tests {
                 default_score: 1.0,
                 score_field: None,
                 nofreqs: false,
+                filter: None,
             }
             .into_def()
         };
@@ -8489,6 +8550,7 @@ mod field_option_tests {
             default_score,
             score_field: score_field.map(str::to_string),
             nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
@@ -8553,6 +8615,7 @@ mod field_option_tests {
             default_score: 0.25,
             score_field: Some("rank".into()),
             nofreqs: true,
+            filter: None,
         }
         .into_def();
         let store = crate::vector::new_index_store();
@@ -8670,8 +8733,48 @@ mod field_option_tests {
         .unwrap();
         assert!(!bare.windows(8).any(|w| w == KDB_SCORE_MAGIC));
         assert!(!bare.windows(8).any(|w| w == KDB_NOFREQS_MAGIC));
+        assert!(!bare.windows(8).any(|w| w == KDB_FILTER_MAGIC));
         // No index holds a document: no order to keep.
         assert!(!bare.windows(8).any(|w| w == KDB_ORDER_MAGIC));
+    }
+
+    #[test]
+    fn filter_section_roundtrips() {
+        let store = crate::vector::new_index_store();
+        let def = IndexSchema {
+            name: "filtered".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec!["f:".into()],
+            fields: vec![SchemaField {
+                name: "t".into(),
+                field_type: FieldType::Text,
+                options: FieldOptions::default(),
+            }],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: Some("@active == 1".into()),
+        }
+        .into_def();
+        store.write().insert("filtered".into(), def);
+        let mut image = Vec::new();
+        write_kdb_image(
+            &mut image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+        assert!(image.windows(8).any(|w| w == KDB_FILTER_MAGIC));
+        let loaded = load_snapshot_from(image.as_slice()).unwrap();
+        assert_eq!(
+            loaded.index_schemas[0].filter.as_deref(),
+            Some("@active == 1")
+        );
     }
 
     /// An image of no keys with `section` after it.
@@ -9597,6 +9700,7 @@ mod empty_key_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         };
         let store = crate::vector::new_index_store();
         store.write().insert("idx20".into(), schema.into_def());

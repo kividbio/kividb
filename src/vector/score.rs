@@ -927,6 +927,7 @@ mod tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         for (i, words) in [
@@ -939,7 +940,7 @@ mod tests {
         .enumerate()
         {
             let fields = [("t".to_string(), std::sync::Arc::from(words.as_bytes()))];
-            index_fields(&def, &format!("doc:{i}"), &fields, Write::Whole, &[]);
+            index_fields(&def, &format!("doc:{i}"), &fields, Write::Whole, &[], None);
         }
         let filter = super::super::filter::parse_query("apple", &Default::default(), &def)
             .unwrap()

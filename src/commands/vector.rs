@@ -1001,6 +1001,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 else {
                     return;
                 };
+                if !crate::vector::matches_filter_doc(&def, &inner) {
+                    return;
+                }
                 // The filter on the raw fields, before anything is turned into
                 // strings.
                 if crate::vector::filter::eval(&filter, &*inner) {
