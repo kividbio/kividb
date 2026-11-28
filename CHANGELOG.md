@@ -265,6 +265,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy adds about a quarter of the FLOAT32 vectors' memory. `FT.INFO` shows it under
   `flat_int8_indexes`. x86_64 only.
 
+- **A smoke suite across nine client libraries (`scripts/client_smoke`,
+  the Client smoke suite workflow).** redis-py, valkey-glide, ioredis,
+  node-redis, Jedis, Lettuce, go-redis, StackExchange.Redis and redis-rs
+  each send the 99 commands of `cases.json` through their own command API,
+  over RESP2 and RESP3, to Redis 8.10.3 and to KiviDB. A client's replies
+  from KiviDB are compared with its replies from Redis, kinds included (a
+  map against an array, `true` against `1`), so a case needs no expected
+  value. The cases a client reads from KiviDB only are listed in
+  `reported.json`; any other difference fails. The job summary is a matrix
+  of clients and protocols. The workflow runs by hand only.
+
 - **`search-resp3-reply`: the shape of the search commands' RESP3 replies (#1021).**
   `auto` (the default) answers `FT.SEARCH`, `FT.AGGREGATE` (and its cursor), `FT.HYBRID`,
   `FT.INFO` and `FT._LIST` over RESP3 as Redis 8 does, a map, and a valkey-glide client
@@ -278,6 +289,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command line, and with `CONFIG SET`, which acts on
   connections already open; it belongs to the node, so in a cluster set every node alike. RESP2
   replies, a script's, and what the masters of a cluster tell one another are the same in each.
+  In the Redis shape the fixed names of the `FT.SEARCH` and `FT.AGGREGATE` replies (`attributes`,
+  `format`, `results`, `id`, `score`, `payload`, `sortkey`, `extra_attributes`, `values`,
+  `total_results`, `warning`), the value `STRING` and a warning's text are simple strings, as
+  Redis writes them, and so are the names in the replies of `FT.HYBRID` and `FT.PROFILE` and of
+  `FT.CONFIG GET`; field names and values, which come from the data, are bulk strings.
+  Under `redis.setresp(3)` a script reads each of these names as a status reply (a table with
+  `ok`), as from Redis.
 
 - **`FT.SEARCH … INFIELDS n field …` (part of #1004).** The query's text
   clauses look only in the fields named (by the name `AS` gave them), as in

@@ -30,6 +30,13 @@ other files:
 ## Tested with
 
 - Redis's own test suite: [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md).
+- Nine client libraries, over RESP2 and RESP3: redis-py, valkey-glide, ioredis, node-redis, Jedis,
+  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 99 commands to Redis 8.10 and to
+  KiviDB, and must get the same replies back, of the same kinds (a map, a set, a double), except for
+  the cases listed in `scripts/client_smoke/reported.json`: valkey-glide 2.6 cannot read Redis 8's
+  RESP3 search replies, and reads KiviDB's (`search-resp3-reply auto`). The Client smoke suite
+  workflow runs it by hand, against a server built from the branch it is started on unless it is given an image; the
+  clients are pinned to exact versions.
 - BullMQ's own test suite (its default config), on each release in the
   [compatibility workflow](../.github/workflows/compat.yml) (`benchmarks/bullmq-compat/`).
 - Sidekiq's own test suite, and kill-and-restart soaks of BullMQ and Sidekiq
