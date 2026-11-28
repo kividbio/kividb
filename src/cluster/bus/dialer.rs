@@ -35,7 +35,12 @@ async fn connect(
     state.stats_bus_connects.fetch_add(1, Ordering::Relaxed);
     let local = tcp.local_addr().ok();
     let mut sock: Box<dyn crate::node_tls::AsyncStream> = if crate::node_tls::cluster() {
+        // The host bare, as a certificate names an IPv6 address (`::1`).
         let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
         let tls = tokio::time::timeout(timeout, crate::node_tls::connect_async(host, tcp))
             .await
             .map_err(|_| format!("TLS handshake with {addr} timed out"))?
@@ -200,7 +205,7 @@ pub(crate) fn prune_ping_links(state: &ClusterState, pinged: &[String]) {
 /// The address a reply from `peer_ip` should be attributed to when the peer
 /// does not state one itself.
 pub(crate) fn peer_socket_addr(peer_ip: &str) -> std::net::SocketAddr {
-    format!("{peer_ip}:0")
+    crate::config::host_port(peer_ip, 0)
         .parse()
         .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
 }
@@ -231,7 +236,7 @@ pub async fn send_meet(
     peer_ip: String,
     peer_bus_port: u16,
 ) -> Result<(), String> {
-    let key = format!("{peer_ip}:{peer_bus_port}");
+    let key = crate::config::host_port(&peer_ip, peer_bus_port);
     state.meets_given_up.lock().remove(&key);
     let give_up = tokio::time::Instant::now() + MEET_GIVE_UP;
     let mut reached = false;
@@ -262,7 +267,7 @@ pub async fn send_meet(
 /// does not have it (see [`send_meet`]). Only the address the MEET was sent
 /// to does this, and only for an hour after.
 pub(crate) fn resume_given_up_meet(state: &Arc<ClusterState>, ip: &str, bus_port: u16) {
-    let key = format!("{ip}:{bus_port}");
+    let key = crate::config::host_port(ip, bus_port);
     let resume = {
         let mut given_up = state.meets_given_up.lock();
         given_up.retain(|_, until| *until > now_ms());
@@ -435,7 +440,7 @@ pub async fn send_ping(
     peer_ip: String,
     peer_bus_port: u16,
 ) -> Result<(), String> {
-    let addr = format!("{peer_ip}:{peer_bus_port}");
+    let addr = crate::config::host_port(&peer_ip, peer_bus_port);
     let ping = our_ping(&state);
 
     // Stamp ping_sent_ms on the peer record (best-effort lookup by address)

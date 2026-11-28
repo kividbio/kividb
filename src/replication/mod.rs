@@ -5094,7 +5094,12 @@ fn replicas_at_shutdown(state: &ReplState) -> Vec<(String, Arc<ReplicaProgress>)
     let progress = state.replica_progress.lock();
     peers
         .into_iter()
-        .filter_map(|(id, ip, port)| Some((format!("{ip}:{port}"), Arc::clone(progress.get(&id)?))))
+        .filter_map(|(id, ip, port)| {
+            Some((
+                crate::config::host_port(&ip, port),
+                Arc::clone(progress.get(&id)?),
+            ))
+        })
         .collect()
 }
 

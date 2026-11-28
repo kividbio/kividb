@@ -37,8 +37,12 @@ workarounds, are in [SCRIPTS.md](SCRIPTS.md#lua-54-and-how-it-differs-from-redis
 - **KiviDB listens on 6380, not 6379**, so the two can run side by side
   while you move. Pass `--port 6379` (or `port 6379` in the config file) to
   take Redis's place.
+- **KiviDB listens on IPv4 and IPv6 by default**, as Redis does: `bind`
+  is `* -::*` unless it is set, and takes the same lists as Redis's
+  (`bind 127.0.0.1 -::1`, with `-` for an address the host may not have).
 - **Protected mode is on by default.** With no password and no explicit
-  `--bind`, only loopback clients are accepted, as in Redis. Set
+  `--bind`, only loopback clients (`127.0.0.1`, `::1`) are accepted, as in
+  Redis. Set
   `--requirepass` or an ACL file before you open it to the network. The
   Docker image starts with `--protected-mode no`, and any arguments you pass
   replace that default (see the README's Docker section).
