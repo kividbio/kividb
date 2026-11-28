@@ -3288,7 +3288,7 @@ impl Drop for Profiling {
 /// inside one, the client's otherwise. A shard's part is always RESP2,
 /// whatever the script says: the coordinator parses it as such.
 #[inline]
-fn search_resp(ctx: &Ctx) -> u8 {
+pub(crate) fn search_resp(ctx: &Ctx) -> u8 {
     if SHARD.with(|s| s.get()) {
         2
     } else {
