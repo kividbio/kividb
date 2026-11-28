@@ -2818,7 +2818,14 @@ pub fn reindex_key_naming(
                         ))
                     })
                     .collect();
-                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named, None);
+                index_fields(
+                    def,
+                    &crate::key_bytes::text_of(key),
+                    &pairs,
+                    how,
+                    named,
+                    None,
+                );
             }
             (IndexOn::Hash, Some(crate::types::KiviDBValue::HashEx(hash))) => {
                 let pairs: Vec<(String, Arc<[u8]>)> = hash
@@ -2832,7 +2839,14 @@ pub fn reindex_key_naming(
                         ))
                     })
                     .collect();
-                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named, None);
+                index_fields(
+                    def,
+                    &crate::key_bytes::text_of(key),
+                    &pairs,
+                    how,
+                    named,
+                    None,
+                );
             }
             (IndexOn::Json, Some(crate::types::KiviDBValue::Json(doc))) => {
                 let doc = doc.read();
@@ -3320,22 +3334,19 @@ fn json_value_to_expr(val: &crate::json_tree::Value) -> crate::commands::expr::V
     }
 }
 
-fn lookup_json_field(
-    doc: &crate::json_tree::Value,
-    name: &str,
-) -> crate::commands::expr::Value {
+fn lookup_json_field(doc: &crate::json_tree::Value, name: &str) -> crate::commands::expr::Value {
     if name.starts_with('$') {
-        if let Some(q) = json_path(name) {
-            if let Some(first) = q.values(doc).into_iter().next() {
-                return json_value_to_expr(first.as_ref());
-            }
+        if let Some(q) = json_path(name)
+            && let Some(first) = q.values(doc).into_iter().next()
+        {
+            return json_value_to_expr(first.as_ref());
         }
         return crate::commands::expr::Value::Nil;
     }
-    if let crate::json_tree::Value::Object(map) = doc {
-        if let Some(v) = map.get(name) {
-            return json_value_to_expr(v);
-        }
+    if let crate::json_tree::Value::Object(map) = doc
+        && let Some(v) = map.get(name)
+    {
+        return json_value_to_expr(v);
     }
     crate::commands::expr::Value::Nil
 }
@@ -3346,10 +3357,10 @@ pub fn matches_filter_doc(def: &IndexDef, doc: &DocFields<'_>) -> bool {
         return true;
     };
     crate::commands::expr::eval_with(expr, &|name| {
-        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
-            if let Some(bytes) = doc.get_bytes(&field.name) {
-                return bytes_to_expr_value(bytes);
-            }
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name)
+            && let Some(bytes) = doc.get_bytes(&field.name)
+        {
+            return bytes_to_expr_value(bytes);
         }
         if let Some(bytes) = doc.get_bytes(name) {
             return bytes_to_expr_value(bytes);
@@ -3371,10 +3382,10 @@ fn matches_filter_pairs(
         return true;
     };
     crate::commands::expr::eval_with(expr, &|name| {
-        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
-            if let Some((_, bytes)) = fields.iter().find(|(n, _)| n == &field.name) {
-                return bytes_to_expr_value(bytes);
-            }
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name)
+            && let Some((_, bytes)) = fields.iter().find(|(n, _)| n == &field.name)
+        {
+            return bytes_to_expr_value(bytes);
         }
         if let Some((_, bytes)) = fields.iter().find(|(n, _)| n == name) {
             return bytes_to_expr_value(bytes);

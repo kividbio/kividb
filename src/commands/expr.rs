@@ -705,8 +705,12 @@ pub fn eval_with(expr: &Expr, lookup: &dyn Fn(&str) -> Value) -> Value {
                 _ => Value::Num(lv.as_num() + rv.as_num()),
             }
         }
-        Expr::Sub(l, r) => Value::Num(eval_with(l, lookup).as_num() - eval_with(r, lookup).as_num()),
-        Expr::Mul(l, r) => Value::Num(eval_with(l, lookup).as_num() * eval_with(r, lookup).as_num()),
+        Expr::Sub(l, r) => {
+            Value::Num(eval_with(l, lookup).as_num() - eval_with(r, lookup).as_num())
+        }
+        Expr::Mul(l, r) => {
+            Value::Num(eval_with(l, lookup).as_num() * eval_with(r, lookup).as_num())
+        }
         // As a double divides: by zero, infinity or NaN.
         Expr::Div(l, r) => {
             let d = eval_with(r, lookup).as_num();
@@ -859,7 +863,10 @@ fn eval_fn_with(name: &str, args: &[Expr], lookup: &dyn Fn(&str) -> Value) -> Va
         "exists" => {
             // exists(@field) — true if field is present and non-nil
             // We need to re-eval the argument to check for Nil specifically
-            let inner = args.first().map(|a| eval_with(a, lookup)).unwrap_or(Value::Nil);
+            let inner = args
+                .first()
+                .map(|a| eval_with(a, lookup))
+                .unwrap_or(Value::Nil);
             Value::Bool(!matches!(inner, Value::Nil))
         }
         "isnum" | "isnumeric" => {

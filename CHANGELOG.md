@@ -169,6 +169,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`FT.CREATE … FILTER <expr>` index-time filter expressions (#1089).**
+  Restricts an index (`ON HASH` and `ON JSON`) to documents matching the
+  expression across initial backfill, live writes (`HSET`, `JSON.SET`),
+  `FT.ALTER`, `RENAME`/`COPY`/`RESTORE`, expiry, KDB snapshots, and AOF
+  rewrites; `FT.INFO` reports `filter` under `index_definition`.
+
 - **`INFO` fields that redis_exporter reads: client buffers, ACL denials,
   saves and rewrites, replication traffic, and the background expiry.**
   `INFO clients` has `client_recent_max_input_buffer` and

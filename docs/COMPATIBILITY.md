@@ -341,7 +341,7 @@ other files:
   `hash_indexing_failures`; FT.INFO reports the failures under `Index
   Errors`, not per field (`field statistics`). Query
   `TIMEOUT` (or `search-timeout`) cuts a query short; `ON_TIMEOUT` or
-  `search-on-timeout` chooses a partial reply with a warning, or an error. `INT8`
+  `search-on-timeout` chooses a partial reply with a warning, or an error. `FT.CREATE … FILTER <expr>` restricts an index to matching documents (using the same expression engine as `FT.AGGREGATE`). `INT8`
   and `UINT8` vectors aren't supported. Scores, `NOFREQS`, `PHONETIC`
   (`dm:en`, `dm:fr`, `dm:pt`, `dm:es`: the codes and the scores), the `~` and
   `-` of dialect 1 and the way `FT.AGGREGATE` writes numbers (12 significant
