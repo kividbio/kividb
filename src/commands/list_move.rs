@@ -65,7 +65,12 @@ pub(super) fn parse_end(arg: &[u8]) -> Option<bool> {
 /// Parse `<LEFT|RIGHT> <LEFT|RIGHT>` plus the optional
 /// `<COUNT n | EXACTLY n> <OBO | BULK>` block. The block is all-or-nothing:
 /// a selector without an ordering (or the reverse) is a syntax error.
-fn parse_spec(wherefrom: &[u8], whereto: &[u8], how_many: &[&[u8]]) -> Result<MoveSpec, Vec<u8>> {
+fn parse_spec(
+    wherefrom: &[u8],
+    whereto: &[u8],
+    how_many: &[&[u8]],
+    stream: bool,
+) -> Result<MoveSpec, Vec<u8>> {
     let syntax = || resp_error("ERR syntax error");
     let from_left = parse_end(wherefrom).ok_or_else(syntax)?;
     let to_left = parse_end(whereto).ok_or_else(syntax)?;
@@ -86,7 +91,7 @@ fn parse_spec(wherefrom: &[u8], whereto: &[u8], how_many: &[&[u8]]) -> Result<Mo
     } else {
         return Err(syntax());
     };
-    spec.count = crate::commands::login::strict_integer(count)
+    spec.count = crate::commands::helpers::integer_arg(count, stream)
         .filter(|n| *n >= 1)
         .ok_or_else(|| resp_error("ERR count should be greater than 0"))? as usize;
     spec.one_by_one = if ordering.eq_ignore_ascii_case(b"OBO") {
@@ -418,7 +423,12 @@ pub(super) fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
             let parsed = key_arg(ctx.cmd[1]).and_then(|src| {
                 let dst = key_arg(ctx.cmd[2])?;
-                let spec = parse_spec(ctx.cmd[3], ctx.cmd[4], &ctx.cmd[5..])?;
+                let spec = parse_spec(
+                    ctx.cmd[3],
+                    ctx.cmd[4],
+                    &ctx.cmd[5..],
+                    crate::commands::helpers::applying_stream(ctx),
+                )?;
                 Ok((src, dst, spec))
             });
             let (src, dst, spec) = match parsed {
@@ -449,7 +459,12 @@ pub(super) fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
             let parsed = key_arg(ctx.cmd[1]).and_then(|src| {
                 let dst = key_arg(ctx.cmd[2])?;
-                let spec = parse_spec(ctx.cmd[3], ctx.cmd[4], &ctx.cmd[6..])?;
+                let spec = parse_spec(
+                    ctx.cmd[3],
+                    ctx.cmd[4],
+                    &ctx.cmd[6..],
+                    crate::commands::helpers::applying_stream(ctx),
+                )?;
                 let timeout = blocking::parse_timeout(ctx.cmd[5])?;
                 Ok((src, dst, spec, timeout))
             });
@@ -562,7 +577,7 @@ mod tests {
 
     #[test]
     fn the_how_many_block_needs_both_halves() {
-        let ok = |args: &[&[u8]]| parse_spec(b"LEFT", b"right", args).is_ok();
+        let ok = |args: &[&[u8]]| parse_spec(b"LEFT", b"right", args, false).is_ok();
         assert!(ok(&[]));
         assert!(ok(&[b"COUNT", b"2", b"OBO"]));
         assert!(ok(&[b"exactly", b"2", b"bulk"]));
@@ -574,9 +589,9 @@ mod tests {
         // In Redis's order only.
         assert!(!ok(&[b"OBO", b"COUNT", b"2"]));
         assert!(!ok(&[b"COUNT", b"2", b"OBO", b"extra"]));
-        assert!(parse_spec(b"UP", b"LEFT", &[]).is_err());
+        assert!(parse_spec(b"UP", b"LEFT", &[], false).is_err());
 
-        let s = parse_spec(b"right", b"LEFT", &[b"EXACTLY", b"3", b"BULK"]).unwrap();
+        let s = parse_spec(b"right", b"LEFT", &[b"EXACTLY", b"3", b"BULK"], false).unwrap();
         assert!(!s.from_left && s.to_left && s.exactly && !s.one_by_one);
         assert_eq!(s.count, 3);
     }

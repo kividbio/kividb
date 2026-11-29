@@ -964,7 +964,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: &[u8] = cmd[1];
-            let delta: i64 = match strict_i64(cmd[2]) {
+            let delta: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -1037,7 +1037,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: &[u8] = cmd[1];
-            let delta: i64 = match strict_i64(cmd[2]) {
+            let delta: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };

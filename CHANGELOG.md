@@ -3035,8 +3035,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Redis's `string2ull` reads it: a non-negative integer in the strict form,
   or what `strtoull` takes (`+0`, `00`, `-0` and ` 0` are cursors, `-1` is
   not). From the AOF and from a master's stream the write commands among
-  these read `+5`, `007` and `-0` as numbers too, so that every record
-  already written is applied.
+  these (and `INCRBY`, `DECRBY` and `HINCRBY`) read `+5`, `007` and `-0` as
+  numbers too, and an `XADD` threshold that is no number trims nothing, so
+  that every record already written is applied.
 
 - **Scripts have the Lua 5.1 library functions Redis keeps (#898).**
   `table.getn`, `table.setn`, `table.maxn`, `table.foreach`, `table.foreachi`,

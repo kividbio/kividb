@@ -3475,6 +3475,28 @@ fn test_stream_integer_arguments_use_redis_integer_form() {
                 &["XDELEX", "x", "IDS", "{}", "1-1"],
                 "ERR Number of IDs must be a positive integer",
             ),
+            (
+                &["XNACK", "x", "g", "SILENT", "IDS", "{}", "1-1"],
+                "ERR numids must be a positive integer",
+            ),
+            (
+                &[
+                    "XNACK",
+                    "x",
+                    "g",
+                    "SILENT",
+                    "IDS",
+                    "1",
+                    "1-1",
+                    "RETRYCOUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XCFGSET", "x", "MAX-ENTRIES", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
         ],
     );
     // Nothing was added, trimmed or changed.

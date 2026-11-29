@@ -394,7 +394,14 @@ pub(crate) fn parse_xadd_options<'a>(cmd: &[&'a [u8]], stream: bool) -> XaddOpti
                     approx = *b == b"~";
                     i += 1;
                 }
-                if let Some(raw) = cmd.get(i) {
+                if stream {
+                    // From the AOF or a master's stream a threshold is what
+                    // `u64` reads, and one that is not a number trims nothing.
+                    maxlen = cmd
+                        .get(i)
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .and_then(|s| s.parse().ok());
+                } else if let Some(raw) = cmd.get(i) {
                     match integer_arg(raw, stream) {
                         Some(n) if n >= 0 => maxlen = Some(n as u64),
                         Some(_) => {
@@ -424,6 +431,7 @@ pub(crate) fn parse_xadd_options<'a>(cmd: &[&'a [u8]], stream: bool) -> XaddOpti
             "LIMIT" => {
                 match cmd.get(i + 1).and_then(|b| integer_arg(b, stream)) {
                     Some(n) => limit = Some(n),
+                    None if stream => limit = Some(-1),
                     None => {
                         refused.get_or_insert("ERR value is not an integer or out of range");
                         limit = Some(-1);
@@ -982,14 +990,14 @@ pub fn xread(ctx: &mut Ctx) -> Vec<u8> {
                 i += 2;
             }
             "MAXCOUNT" => {
-                match ReadCaps::parse_positive("MAXCOUNT", cmd.get(i + 1)) {
+                match ReadCaps::parse_positive("MAXCOUNT", cmd.get(i + 1), applying_stream(ctx)) {
                     Ok(n) => caps.max_count = Some(n),
                     Err(e) => return resp_error(&e),
                 }
                 i += 2;
             }
             "MAXSIZE" => {
-                match ReadCaps::parse_positive("MAXSIZE", cmd.get(i + 1)) {
+                match ReadCaps::parse_positive("MAXSIZE", cmd.get(i + 1), applying_stream(ctx)) {
                     Ok(n) => caps.max_size = Some(n),
                     Err(e) => return resp_error(&e),
                 }
@@ -1383,8 +1391,8 @@ fn capped_entries_read(n: u64, added: u64) -> u64 {
 }
 
 /// `ENTRIESREAD n`: a count, or -1 for "not known".
-fn entries_read_arg(raw: &[u8]) -> Result<u64, Vec<u8>> {
-    match crate::commands::login::strict_integer(raw) {
+fn entries_read_arg(raw: &[u8], stream: bool) -> Result<u64, Vec<u8>> {
+    match integer_arg(raw, stream) {
         Some(-1) => Ok(ConsumerGroup::NO_COUNT),
         Some(n) if n >= 0 => Ok(n as u64),
         Some(_) => Err(resp_error(
@@ -1444,7 +1452,7 @@ pub fn xgroup_create(ctx: &mut Ctx) -> Vec<u8> {
                 mkstream = true;
                 at += 1;
             } else if cmd[at].eq_ignore_ascii_case(b"ENTRIESREAD") && at + 1 < cmd.len() {
-                match entries_read_arg(cmd[at + 1]) {
+                match entries_read_arg(cmd[at + 1], applying_stream(ctx)) {
                     Ok(n) => entries_read = n,
                     Err(e) => return e,
                 }
@@ -1549,7 +1557,7 @@ pub fn xgroup_setid(ctx: &mut Ctx) -> Vec<u8> {
         if !cmd[5].eq_ignore_ascii_case(b"ENTRIESREAD") {
             return resp_error("ERR syntax error");
         }
-        match entries_read_arg(cmd[6]) {
+        match entries_read_arg(cmd[6], applying_stream(ctx)) {
             Ok(n) => Some(n),
             Err(e) => return e,
         }
@@ -1796,14 +1804,14 @@ pub fn xreadgroup(ctx: &mut Ctx) -> Vec<u8> {
                 i += 2;
             }
             "MAXCOUNT" => {
-                match ReadCaps::parse_positive("MAXCOUNT", cmd.get(i + 1)) {
+                match ReadCaps::parse_positive("MAXCOUNT", cmd.get(i + 1), applying_stream(ctx)) {
                     Ok(n) => caps.max_count = Some(n),
                     Err(e) => return resp_error(&e),
                 }
                 i += 2;
             }
             "MAXSIZE" => {
-                match ReadCaps::parse_positive("MAXSIZE", cmd.get(i + 1)) {
+                match ReadCaps::parse_positive("MAXSIZE", cmd.get(i + 1), applying_stream(ctx)) {
                     Ok(n) => caps.max_size = Some(n),
                     Err(e) => return resp_error(&e),
                 }
@@ -3366,10 +3374,11 @@ pub fn xdelex(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'xdelex' command");
     }
     let key: Vec<u8> = cmd[1].to_vec();
-    let (refs, ids) = match stream_extra::parse_policy_and_ids(&cmd[2..], false) {
-        Ok(parsed) => parsed,
-        Err(e) => return e,
-    };
+    let (refs, ids) =
+        match stream_extra::parse_policy_and_ids(&cmd[2..], false, applying_stream(ctx)) {
+            Ok(parsed) => parsed,
+            Err(e) => return e,
+        };
 
     let db_ref = &ctx.store[*ctx.selected_db];
     let shard = store::get_shard(db_ref, &key);
@@ -3428,10 +3437,11 @@ pub fn xackdel(ctx: &mut Ctx) -> Vec<u8> {
     }
     let key: Vec<u8> = cmd[1].to_vec();
     let group_name = crate::types::StreamName::from(cmd[2]);
-    let (refs, ids) = match stream_extra::parse_policy_and_ids(&cmd[3..], true) {
-        Ok(parsed) => parsed,
-        Err(e) => return e,
-    };
+    let (refs, ids) =
+        match stream_extra::parse_policy_and_ids(&cmd[3..], true, applying_stream(ctx)) {
+            Ok(parsed) => parsed,
+            Err(e) => return e,
+        };
 
     let db_ref = &ctx.store[*ctx.selected_db];
     let shard = store::get_shard(db_ref, &key);
@@ -3563,11 +3573,12 @@ pub fn xcfgset(ctx: &mut Ctx) -> Vec<u8> {
 
         match field.as_str() {
             "MAX-ENTRIES" => {
-                let n: u64 =
-                    match stream_extra::strict_integer(raw).and_then(|n| u64::try_from(n).ok()) {
-                        Some(n) => n,
-                        None => return resp_error("ERR value is not an integer or out of range"),
-                    };
+                let n: u64 = match integer_arg(raw, applying_stream(ctx))
+                    .and_then(|n| u64::try_from(n).ok())
+                {
+                    Some(n) => n,
+                    None => return resp_error("ERR value is not an integer or out of range"),
+                };
                 // 0 means "remove the policy" — stored as None
                 patch.max_entries = Some(if n == 0 { None } else { Some(n) });
             }
@@ -3726,7 +3737,7 @@ pub fn xnack(ctx: &mut Ctx) -> Vec<u8> {
     while i < cmd.len() {
         let more = i + 1 < cmd.len();
         if cmd[i].eq_ignore_ascii_case(b"IDS") && more {
-            let numids = match crate::commands::login::strict_integer(cmd[i + 1]) {
+            let numids = match integer_arg(cmd[i + 1], applying_stream(ctx)) {
                 Some(n) if (1..=i64::from(i32::MAX)).contains(&n) => n as usize,
                 _ => return resp_error("ERR numids must be a positive integer"),
             };
@@ -3739,7 +3750,7 @@ pub fn xnack(ctx: &mut Ctx) -> Vec<u8> {
             force = true;
             i += 1;
         } else if cmd[i].eq_ignore_ascii_case(b"RETRYCOUNT") && more {
-            match crate::commands::login::strict_integer(cmd[i + 1]) {
+            match integer_arg(cmd[i + 1], applying_stream(ctx)) {
                 Some(n) if n >= 0 => retrycount = Some(n as u64),
                 Some(_) => return resp_error("ERR Invalid RETRYCOUNT value, must be >= 0"),
                 None => return resp_error("ERR value is not an integer or out of range"),

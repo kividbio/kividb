@@ -408,7 +408,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
             let key: &[u8] = cmd[1];
             let field: &[u8] = cmd[2];
-            let incr: i64 = match crate::commands::login::strict_integer(cmd[3]) {
+            let incr: i64 = match integer_arg(cmd[3], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };

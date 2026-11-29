@@ -323,11 +323,15 @@ impl ReadCaps {
     }
 
     /// Parse the value of `MAXCOUNT` or `MAXSIZE`: a positive integer.
-    pub fn parse_positive(option: &str, arg: Option<&&[u8]>) -> Result<usize, String> {
+    pub fn parse_positive(
+        option: &str,
+        arg: Option<&&[u8]>,
+        stream: bool,
+    ) -> Result<usize, String> {
         // Not a number at all is Redis's integer error; a number that is not
         // positive is this one.
         let n = arg
-            .and_then(|b| strict_integer(b))
+            .and_then(|b| crate::commands::helpers::integer_arg(b, stream))
             .ok_or_else(|| "ERR value is not an integer or out of range".to_string())?;
         usize::try_from(n)
             .ok()
@@ -399,6 +403,7 @@ pub(super) fn acked_by_all_groups(stream: &StreamInner, id: &StreamId) -> bool {
 pub(super) fn parse_policy_and_ids(
     args: &[&[u8]],
     legacy_ids: bool,
+    stream: bool,
 ) -> Result<(TrimRefs, Vec<StreamId>), Vec<u8>> {
     use crate::resp::write::resp_error;
     let parse_id = |raw: &&[u8]| {
@@ -425,7 +430,7 @@ pub(super) fn parse_policy_and_ids(
         } else if args[i].eq_ignore_ascii_case(b"IDS") {
             let numids: usize = args
                 .get(i + 1)
-                .and_then(|n| strict_integer(n))
+                .and_then(|n| crate::commands::helpers::integer_arg(n, stream))
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n > 0)
                 .ok_or_else(|| resp_error("ERR Number of IDs must be a positive integer"))?;
@@ -1041,10 +1046,13 @@ mod tests {
         assert!(caps.check_against_count(Some(5)).is_ok());
         assert!(caps.check_against_count(None).is_ok());
         assert!(caps.check_against_count(Some(6)).is_err());
-        assert!(ReadCaps::parse_positive("MAXSIZE", Some(&&b"0"[..])).is_err());
-        assert!(ReadCaps::parse_positive("MAXSIZE", Some(&&b"x"[..])).is_err());
-        assert!(ReadCaps::parse_positive("MAXSIZE", None).is_err());
-        assert_eq!(ReadCaps::parse_positive("MAXSIZE", Some(&&b"7"[..])), Ok(7));
+        assert!(ReadCaps::parse_positive("MAXSIZE", Some(&&b"0"[..]), false).is_err());
+        assert!(ReadCaps::parse_positive("MAXSIZE", Some(&&b"x"[..]), false).is_err());
+        assert!(ReadCaps::parse_positive("MAXSIZE", None, false).is_err());
+        assert_eq!(
+            ReadCaps::parse_positive("MAXSIZE", Some(&&b"7"[..]), false),
+            Ok(7)
+        );
     }
 
     fn group(last: u64, pending: &[u64]) -> ConsumerGroup {

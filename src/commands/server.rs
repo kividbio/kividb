@@ -515,14 +515,18 @@ const MEMORY_SETTINGS: &[&str] = &[
 ];
 
 /// `CONFIG SET` of one setting.
-fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
+fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> Vec<u8> {
     let name = config_name(param);
-    if PLAIN_INTEGER_SETTINGS.contains(&name)
+    // A value put back is the one the setting had, in whatever form it was
+    // given; the forms a client may send are checked only for a client.
+    if !restoring
+        && PLAIN_INTEGER_SETTINGS.contains(&name)
         && crate::commands::login::strict_integer(value.as_bytes()).is_none()
     {
         return resp_error("ERR argument couldn't be parsed into an integer");
     }
-    if MEMORY_SETTINGS.contains(&name)
+    if !restoring
+        && MEMORY_SETTINGS.contains(&name)
         && (value.starts_with(['+', '-']) || value.contains(|c: char| c.is_ascii_whitespace()))
     {
         return resp_error("ERR argument must be a memory value");
@@ -5834,7 +5838,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         (user, ctx.repl_state.requirepass())
                     });
                     for (i, (param, value)) in settings.iter().enumerate() {
-                        let mut reply = config_set_one(ctx, param, value);
+                        let mut reply = config_set_one(ctx, param, value, false);
                         // Redis's own reply to a setting it does not know
                         // is not wrapped either.
                         if reply.starts_with(b"-")
@@ -5857,7 +5861,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                                 match before.iter().find(|(known, _)| known == param) {
                                     Some(_) if param == "requirepass" => {}
                                     Some((_, old)) => {
-                                        config_set_one(ctx, param, old);
+                                        config_set_one(ctx, param, old, true);
                                     }
                                     None => {
                                         REMEMBERED_CONFIG.lock().remove(param);

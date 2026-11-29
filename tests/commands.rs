@@ -2566,10 +2566,100 @@ fn test_server_and_client_integer_arguments_use_redis_integer_form() {
     let mut c = Conn::connect(port);
 
     c.cmds(&["SET", "s", "v"]);
+    c.cmds(&[
+        "GEOADD",
+        "geo",
+        "13.361389",
+        "38.115556",
+        "Palermo",
+        "15.087269",
+        "37.502669",
+        "Catania",
+    ]);
     let before = c.cmds(&["CONFIG", "GET", "maxmemory-samples"]);
     answers_the_error_for_each_form(
         &mut c,
         &[
+            (
+                &["GEORADIUS", "geo", "15", "37", "200", "km", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEORADIUS_RO",
+                    "geo",
+                    "15",
+                    "37",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEORADIUSBYMEMBER",
+                    "geo",
+                    "Palermo",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEORADIUSBYMEMBER_RO",
+                    "geo",
+                    "Palermo",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEOSEARCH",
+                    "geo",
+                    "FROMLONLAT",
+                    "15",
+                    "37",
+                    "BYRADIUS",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEOSEARCHSTORE",
+                    "dst",
+                    "geo",
+                    "FROMLONLAT",
+                    "15",
+                    "37",
+                    "BYRADIUS",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MIGRATE", "127.0.0.1", "1", "k", "{}", "100"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MIGRATE", "127.0.0.1", "1", "k", "0", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
             (
                 &["WAIT", "0", "{}"],
                 "ERR timeout is not an integer or out of range",
@@ -2679,6 +2769,7 @@ fn test_server_and_client_integer_arguments_use_redis_integer_form() {
         ],
     );
     assert_eq!(c.cmds(&["CONFIG", "GET", "maxmemory-samples"]), before);
+    assert_eq!(c.cmds(&["EXISTS", "dst"]), RespValue::Int(0));
     assert_eq!(c.cmds(&["ROLE"]).as_array()[0].as_str(), "master");
 
     // `HOTKEYS START` numbers: none of the forms starts a session.
