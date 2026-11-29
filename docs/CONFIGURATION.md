@@ -1,6 +1,7 @@
 # Running and configuring KiviDB
 
 - [Running KiviDB](#running-kividb)
+- [Listen addresses](#listen-addresses)
 - [Protected mode](#protected-mode)
 - [Configuration](#configuration)
 - [TLS](#tls)
@@ -11,14 +12,42 @@
 ## Running KiviDB
 
 ```bash
-./target/release/kividb                    # listens on 0.0.0.0:6380
+./target/release/kividb                    # listens on port 6380, IPv4 and IPv6
 redis-cli -p 6380 PING
 ```
 
 Any Redis client works; point it at port **6380**. KiviDB listens on **6380**, not Redis's
 6379, so the two can run side by side; point your client at that port, or pass
-`--port 6379`. The default listen address is `0.0.0.0:6380`, with
-[protected mode](#protected-mode) on.
+`--port 6379`. By default it listens at every IPv4 address and, where the host has IPv6,
+every IPv6 address (`bind * -::*`, as in Redis), with [protected mode](#protected-mode) on.
+
+## Listen addresses
+
+`bind` (`--bind`, or `bind` in the config file) lists the addresses to listen on, separated by
+spaces, as in Redis:
+
+```text
+bind * -::*              # the default: every IPv4 address, and every IPv6 address if the host has IPv6
+bind 127.0.0.1 -::1      # loopback only, over IPv4 and IPv6
+bind 10.0.0.5            # one address, IPv4 only
+```
+
+- `*` is every IPv4 address (`0.0.0.0`), `::*` every IPv6 address (`::`). An IPv6 address may
+  be written in brackets (`[::1]`). At most 16 addresses.
+- An address written with a `-` in front is passed over, with one line in the log, when the
+  host does not have it or has no IPv6. Without the `-`, an address that cannot be listened on
+  stops the server at start-up, with a message that says why.
+- Each address has a socket of its own. An IPv6 socket takes IPv6 connections only
+  (`IPV6_V6ONLY`), so IPv4 clients come in on the IPv4 address and are shown with their IPv4
+  address (`addr=10.0.0.7:51234` in `CLIENT LIST`); IPv6 ones are shown in brackets
+  (`addr=[::1]:51234`), as Redis shows them. `bind ::` therefore listens on IPv6 only; list
+  `* ::*` for both.
+- The plaintext port, the TLS port (`--tls-port`) and the cluster bus port listen at the same
+  addresses. `CONFIG SET port` and `CONFIG SET tls-port` move every address together.
+- `CONFIG GET bind` answers the list as it was given (`* -::*`). `bind` is set at start-up;
+  `CONFIG SET bind` accepts only the value in effect. `CONFIG REWRITE` writes `bind` when one
+  was set.
+- `--bind a b` and `--bind "a b"` list two addresses, as `bind a b` does in the config file.
 
 [INSTALL.md](INSTALL.md) covers the packages, images and binaries;
 [BUILDING.md](BUILDING.md) covers building from source.
@@ -26,9 +55,11 @@ Any Redis client works; point it at port **6380**. KiviDB listens on **6380**, n
 ## Protected mode
 
 Protected mode is **on by default**, as in Redis. While it is on, **no bind address has been
-set** (`--bind` or `bind` in the config file) and the **`default` user has no password**, only
-clients on the same machine (loopback) may connect. Any other client
-receives a `-DENIED` error that explains the options, and is disconnected.
+set** (`--bind` or `bind` in the config file; the default list `* -::*` applies) and the
+**`default` user has no password**, only clients on the same machine (loopback: `127.0.0.0/8`
+over IPv4, `::1` over IPv6) may connect. Any other client, over IPv4 or IPv6, a link-local
+IPv6 address included, receives a `-DENIED` error that explains the options, and is
+disconnected.
 
 To accept clients from other machines, do one of these:
 
@@ -71,8 +102,8 @@ closest known name, for a typo). A directive may have several values (`--save 90
 does not start with `-`, is a config file, and `-` as the first or the last argument reads config
 text from standard input (so `--dir -` as the last argument is an error, as in Redis). Names are
 not case-sensitive, and `--name=value` is taken too, with spaces in the value (`--dir=/my dir`);
-`redis-server` does not accept that form. `--bind a b` lists two addresses; KiviDB listens on
-one, and warns, as it does for the config file. A directive that KiviDB accepts but
+`redis-server` does not accept that form. `--bind a b` lists two addresses, as the config
+file's `bind a b` does (see [Listen addresses](#listen-addresses)). A directive that KiviDB accepts but
 does not act on (`--save 900 1`, `--tcp-keepalive`, `--io-threads`, ...) logs one warning.
 
 The order of precedence, strongest first: a flag of the table below, a directive on the command
@@ -83,7 +114,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--port` | `6380` | Port to listen on; `0` for none (TLS only, with `--tls-port`) |
-| `--bind` | `0.0.0.0` | Address to listen on. Setting it explicitly turns off [protected mode](#protected-mode) |
+| `--bind` | `* -::*` | Addresses to listen on, separated by spaces: `*` every IPv4 address, `::*` every IPv6 address, a `-` in front for one the host may not have (see [Listen addresses](#listen-addresses)). Setting it explicitly turns off [protected mode](#protected-mode) |
 | `--protected-mode <yes\|no>` | `yes` | See [Protected mode](#protected-mode) |
 | `--enable-debug-command <no\|yes\|local>` | `no` | Who may run `DEBUG`: nobody, any client its ACL user allows, or only clients on loopback; startup only (see below the table) |
 | `--threads` | `0` (auto) | Worker threads; auto is half the CPUs the process may use, rounded up (see [Worker threads](#worker-threads)) |
@@ -337,6 +368,13 @@ the replies of `FT.SEARCH`, `FT.AGGREGATE` (and its cursor), `FT.HYBRID`, `FT.IN
 | `auto` (default) | Redis 8's, a map, except to a client that named itself valkey-glide with `CLIENT SETINFO LIB-NAME`: valkey-search's |
 | `redis` | Redis 8's for every connection |
 | `valkey` | valkey-search's for every connection |
+
+In Redis 8's reply the names that are fixed (`attributes`, `format`, `results`, `id`, `score`,
+`payload`, `sortkey`, `extra_attributes`, `values`, `total_results`, `warning`, and the value
+`STRING` of `FT.SEARCH` and `FT.AGGREGATE`; the names of `FT.HYBRID`, `FT.PROFILE` and
+`FT.CONFIG GET`) are simple strings, as Redis writes them. A document's key, its field names and
+values, and the values of a `GROUPBY` row are bulk strings. `FT._LIST` answers a set of simple
+strings, `FT.TAGVALS` a set and `FT.SYNDUMP` a map of each term to its groups, as Redis does.
 
 valkey-search answers a RESP3 connection with the arrays it answers RESP2 with, and
 valkey-glide converts that reply itself: it reads `[total, key, [field, value, ...], ...]` and

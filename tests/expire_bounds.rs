@@ -681,3 +681,218 @@ fn getex_notifies_what_it_did() {
         ]
     );
 }
+
+/// An AOF holds the commands as clients typed them. A count, a time or a
+/// number of keys written as `+5`, `007` or `-0` is read as a number when
+/// the log is replayed, by every write command that takes one, and an `XADD`
+/// threshold that is no number trims nothing.
+#[test]
+fn an_aof_with_plus_and_zero_forms_is_applied_in_full() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let records: Vec<Vec<&str>> = vec![
+        vec!["SELECT", "0"],
+        vec!["SET", "s1", "v", "EX", "+3600"],
+        vec!["SETEX", "s2", "+3600", "v"],
+        vec!["PSETEX", "s3", "+3600000", "v"],
+        vec!["SET", "s4", "v", "EXAT", "+4102444800"],
+        vec!["SET", "s5", "v", "PX", "03600000"],
+        vec!["MSETEX", "+1", "s6", "v", "EX", "+3600"],
+        vec!["SET", "e1", "v"],
+        vec!["EXPIRE", "e1", "+3600"],
+        vec!["SET", "e2", "v"],
+        vec!["PEXPIRE", "e2", "+3600000"],
+        vec!["SET", "e3", "v"],
+        vec!["EXPIREAT", "e3", "+4102444800"],
+        vec!["SET", "e4", "v"],
+        vec!["PEXPIREAT", "e4", "+4102444800000"],
+        vec!["RPUSH", "l", "a", "b", "c", "d", "e", "f"],
+        vec!["LPOP", "l", "+1"],
+        vec!["RPOP", "l", "01"],
+        vec!["LREM", "l", "-0", "c"],
+        vec!["LTRIM", "l", "+0", "+1"],
+        vec!["LSET", "l", "01", "x"],
+        vec!["LMOVEM", "l", "l2", "LEFT", "RIGHT", "COUNT", "+1", "OBO"],
+        vec!["SET", "n", "1"],
+        vec!["INCRBY", "n", "+5"],
+        vec!["DECRBY", "n", "02"],
+        vec!["HSET", "h", "f", "1", "g", "w"],
+        vec!["HINCRBY", "h", "f", "+4"],
+        vec!["HEXPIRE", "h", "+3600", "FIELDS", "+1", "f"],
+        vec!["HPEXPIRE", "h", "03600000", "FIELDS", "01", "g"],
+        vec!["HPERSIST", "h", "FIELDS", "01", "g"],
+        vec!["HSETEX", "hs", "EX", "+3600", "FIELDS", "+1", "f", "v"],
+        vec!["HSET", "hd", "f", "v", "g", "w"],
+        vec!["HGETDEL", "hd", "FIELDS", "+1", "f"],
+        vec!["SET", "sr", "abc"],
+        vec!["SETRANGE", "sr", "+1", "x"],
+        vec!["SET", "m", "v"],
+        vec!["MOVE", "m", "01"],
+        vec!["SET", "c1", "v"],
+        vec!["COPY", "c1", "c2", "DB", "01"],
+        vec!["RPUSH", "nums", "3", "1", "2"],
+        vec!["SORT", "nums", "LIMIT", "+0", "01", "STORE", "sorted"],
+        vec![
+            "GEOADD",
+            "g",
+            "13.361389",
+            "38.115556",
+            "a",
+            "15.087269",
+            "37.502669",
+            "b",
+        ],
+        vec![
+            "GEOSEARCHSTORE",
+            "dst",
+            "g",
+            "FROMLONLAT",
+            "15",
+            "37",
+            "BYRADIUS",
+            "200",
+            "km",
+            "COUNT",
+            "+1",
+        ],
+        vec!["SETBIT", "bits", "+7", "01"],
+        vec!["BITFIELD", "bf", "SET", "u+8", "+0", "+5"],
+        vec!["BITFIELD", "bf", "INCRBY", "u08", "0", "007"],
+        vec![
+            "ZADD", "z", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e", "6", "f",
+        ],
+        vec!["ZPOPMIN", "z", "+1"],
+        vec!["ZPOPMAX", "z", "01"],
+        vec!["ZREMRANGEBYRANK", "z", "+0", "+0"],
+        // An index that is no number is 0.
+        vec!["ZREMRANGEBYRANK", "z", "x", "0"],
+        vec!["ZRANGESTORE", "zr", "z", "+0", "-0"],
+        vec!["ZUNIONSTORE", "zu", "01", "z"],
+        vec!["ZMPOP", "+1", "z", "MIN", "COUNT", "+1"],
+        vec!["RPUSH", "lm", "a", "b", "c"],
+        vec!["LMPOP", "+1", "lm", "LEFT", "COUNT", "+1"],
+        // Thresholds: a number, and what is no number, which trims nothing.
+        vec!["XADD", "x", "1-1", "f", "v"],
+        vec!["XADD", "x", "MAXLEN", "+2", "2-1", "f", "v"],
+        vec!["XADD", "x", "MAXLEN", "003", "3-1", "f", "v"],
+        vec!["XADD", "x", "MAXLEN", "abc", "4-1", "f", "v"],
+        vec!["XADD", "x", "MAXLEN", "-1", "5-1", "f", "v"],
+        vec![
+            "XADD",
+            "x",
+            "MAXLEN",
+            "18446744073709551615",
+            "6-1",
+            "f",
+            "v",
+        ],
+        vec!["XADD", "x", "MAXLEN", "~", "abc", "7-1", "f", "v"],
+        vec!["XTRIM", "x", "MAXLEN", "+6"],
+        vec!["XGROUP", "CREATE", "x", "g", "0", "ENTRIESREAD", "01"],
+        vec!["XSETID", "x", "7-1", "ENTRIESADDED", "+10"],
+        vec!["XACKDEL", "x", "g", "IDS", "+1", "3-1"],
+        vec!["XDELEX", "x", "IDS", "01", "4-1"],
+        vec![
+            "XNACK",
+            "x",
+            "g",
+            "SILENT",
+            "IDS",
+            "01",
+            "5-1",
+            "RETRYCOUNT",
+            "+2",
+        ],
+        // A delivery count past `i64::MAX`, as the pending list's own
+        // records give one.
+        vec![
+            "XCLAIM",
+            "x",
+            "g",
+            "c2",
+            "0",
+            "6-1",
+            "TIME",
+            "0",
+            "RETRYCOUNT",
+            "9223372036854775808",
+            "FORCE",
+            "JUSTID",
+        ],
+    ];
+    let mut aof = Vec::new();
+    for record in &records {
+        aof.extend_from_slice(format!("*{}\r\n", record.len()).as_bytes());
+        for part in record {
+            aof.extend_from_slice(format!("${}\r\n{part}\r\n", part.len()).as_bytes());
+        }
+    }
+    std::fs::write(dir.join("appendonly.aof"), aof).unwrap();
+    let server = Server::start_in(dir, None, &["--aof"]);
+    let mut c = server.conn();
+
+    for key in ["s1", "s2", "s6", "e1"] {
+        let left = ttl(&mut c, key);
+        assert!((3590..=3600).contains(&left), "TTL {key} {left}");
+    }
+    for key in ["s3", "s5", "e2"] {
+        let left = ttl(&mut c, key);
+        assert!((3590..=3600).contains(&left), "TTL {key} {left}");
+    }
+    for key in ["s4", "e3"] {
+        assert_eq!(
+            c.cmd(&["PEXPIRETIME", key]),
+            V::Int(4_102_444_800_000),
+            "{key}"
+        );
+    }
+    assert_eq!(c.cmd(&["PEXPIRETIME", "e4"]), V::Int(4_102_444_800_000));
+    let list = |c: &mut Conn, key: &str| c.cmd(&["LRANGE", key, "0", "-1"]);
+    assert_eq!(list(&mut c, "l"), V::Arr(vec![V::Str(b"x".to_vec())]));
+    assert_eq!(list(&mut c, "l2"), V::Arr(vec![V::Str(b"b".to_vec())]));
+    assert_eq!(c.cmd(&["GET", "n"]), V::Str(b"4".to_vec()));
+    assert_eq!(c.cmd(&["HGET", "h", "f"]), V::Str(b"5".to_vec()));
+    assert!(
+        matches!(c.cmd(&["HTTL", "h", "FIELDS", "1", "f"]), V::Arr(v) if matches!(v[0], V::Int(t) if (3590..=3600).contains(&t)))
+    );
+    assert_eq!(
+        c.cmd(&["HTTL", "h", "FIELDS", "1", "g"]),
+        V::Arr(vec![V::Int(-1)])
+    );
+    assert!(
+        matches!(c.cmd(&["HTTL", "hs", "FIELDS", "1", "f"]), V::Arr(v) if matches!(v[0], V::Int(t) if (3590..=3600).contains(&t)))
+    );
+    assert_eq!(c.cmd(&["HEXISTS", "hd", "f"]), V::Int(0));
+    assert_eq!(c.cmd(&["HEXISTS", "hd", "g"]), V::Int(1));
+    assert_eq!(c.cmd(&["GET", "sr"]), V::Str(b"axc".to_vec()));
+    assert_eq!(c.cmd(&["EXISTS", "m"]), V::Int(0));
+    assert_eq!(list(&mut c, "sorted"), V::Arr(vec![V::Str(b"1".to_vec())]));
+    assert_eq!(c.cmd(&["ZCARD", "dst"]), V::Int(1));
+    assert_eq!(c.cmd(&["GETBIT", "bits", "7"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["BITFIELD", "bf", "GET", "u8", "0"]),
+        V::Arr(vec![V::Int(12)])
+    );
+    let names = |c: &mut Conn, key: &str| c.cmd(&["ZRANGE", key, "0", "-1"]);
+    assert_eq!(names(&mut c, "z"), V::Arr(vec![V::Str(b"e".to_vec())]));
+    assert_eq!(names(&mut c, "zr"), V::Arr(vec![V::Str(b"d".to_vec())]));
+    assert_eq!(
+        names(&mut c, "zu"),
+        V::Arr(vec![V::Str(b"d".to_vec()), V::Str(b"e".to_vec())])
+    );
+    assert_eq!(
+        list(&mut c, "lm"),
+        V::Arr(vec![V::Str(b"b".to_vec()), V::Str(b"c".to_vec())])
+    );
+    // Streams: seven entries came in, no threshold trimmed any; `XTRIM`
+    // left six, and `XDELEX` took one more.
+    assert_eq!(c.cmd(&["XLEN", "x"]), V::Int(5));
+    assert!(matches!(c.cmd(&["XPENDING", "x", "g"]), V::Arr(v) if v[0] == V::Int(1)));
+    assert_eq!(
+        c.cmd(&["XGROUP", "CREATE", "x", "g", "0"]),
+        V::Err("BUSYGROUP Consumer Group name already exists".into())
+    );
+    // The other database.
+    assert_eq!(c.cmd(&["SELECT", "1"]), V::Str(b"OK".to_vec()));
+    assert_eq!(c.cmd(&["GET", "m"]), V::Str(b"v".to_vec()));
+    assert_eq!(c.cmd(&["GET", "c2"]), V::Str(b"v".to_vec()));
+}

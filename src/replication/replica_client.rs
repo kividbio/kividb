@@ -497,7 +497,8 @@ async fn run_replication_session(
     let timeout = repl_state.repl_timeout();
     let upstream = SlaveUpstreamGuard::connect(repl_state, my_generation);
 
-    let addr = format!("{host}:{port}");
+    // `[::1]:6379`: an IPv6 master's address in brackets.
+    let addr = crate::config::host_port(host, port);
     let stream = guarded(
         TcpStream::connect(&addr),
         timeout,
@@ -2556,7 +2557,7 @@ pub(crate) fn peer_ip_port(peer_addr: &str) -> (String, u16) {
     if let Ok(sa) = peer_addr.parse::<SocketAddr>() {
         return match sa {
             SocketAddr::V4(v4) => (v4.ip().to_string(), v4.port()),
-            SocketAddr::V6(v6) => (format!("[{}]", v6.ip()), v6.port()),
+            SocketAddr::V6(v6) => (v6.ip().to_string(), v6.port()),
         };
     }
     if let Some((host, port_s)) = peer_addr.rsplit_once(':')

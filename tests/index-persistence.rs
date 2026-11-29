@@ -4456,3 +4456,60 @@ fn a_loaded_hnsw_graph_drops_a_document_refused_after_the_checkpoint() {
     let _ = wait_for_exit(&mut srv2, Duration::from_secs(8));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn filter_survives_snapshot_and_aof_restart() {
+    let _serial = persist_serial();
+    let dir = temp_dir("filter_persist");
+    let port1 = free_port();
+    let mut srv1 = start_aof_server(port1, &dir, &[]);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+    {
+        let mut c = Conn::connect(port1);
+        c.cmds(&[
+            "FT.CREATE",
+            "fidx",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "fp:",
+            "FILTER",
+            "@keep == 1",
+            "SCHEMA",
+            "title",
+            "TEXT",
+        ]);
+        c.cmds(&["HSET", "fp:1", "title", "hello", "keep", "1"]);
+        c.cmds(&["HSET", "fp:2", "title", "hello", "keep", "0"]);
+        let r = c.cmds(&["FT.SEARCH", "fidx", "*", "NOCONTENT"]);
+        assert_eq!(found_keys(&r), ["fp:1"]);
+        c.cmds(&["SAVE"]);
+    }
+    send_shutdown_nosave(port1);
+    let _ = wait_for_exit(&mut srv1, Duration::from_secs(8));
+
+    // Restart from snapshot + AOF
+    let port2 = free_port();
+    let mut srv2 = start_aof_server(port2, &dir, &[]);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(10)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        let r = c.cmds(&["FT.SEARCH", "fidx", "*", "NOCONTENT"]);
+        assert_eq!(found_keys(&r), ["fp:1"]);
+        // A new write still respects the restored filter
+        c.cmds(&["HSET", "fp:3", "title", "hello", "keep", "0"]);
+        c.cmds(&["HSET", "fp:4", "title", "hello", "keep", "1"]);
+        let r = c.cmds(&["FT.SEARCH", "fidx", "*", "NOCONTENT"]);
+        assert_eq!(found_keys(&r), ["fp:1", "fp:4"]);
+    }
+    send_shutdown_nosave(port2);
+    let _ = wait_for_exit(&mut srv2, Duration::from_secs(8));
+    let _ = std::fs::remove_dir_all(&dir);
+}

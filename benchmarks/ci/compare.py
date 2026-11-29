@@ -11,8 +11,10 @@ classname::name a line, # for comments), for a harness whose checks Redis
 largely fails, so that comparing with Redis alone would miss most of them.
 
 Prints a Markdown section for the job summary. Exits 1 when a check passes
-on Redis and fails on KiviDB, or a listed check does not pass on KiviDB; a
-check KiviDB's results lack (its run stopped early) counts as failed there.
+on Redis and fails on KiviDB, when a check fails on KiviDB that Redis's
+results lack (an error outside any test, say), or a listed check does not
+pass on KiviDB; a check KiviDB's results lack (its run stopped early) counts
+as failed there.
 Exits 1 too when either file is missing: the harness could not run there,
 which the section says, rather than reading it as KiviDB failing.
 """
@@ -59,6 +61,7 @@ def main(name, redis_path, kividb_path, passes_path=None):
         return 1
 
     regressions = [c for c, s in redis.items() if s == "pass" and kividb.get(c, "missing") in ("fail", "missing")]
+    regressions += [c for c, s in kividb.items() if s == "fail" and c not in redis]
     differ = sorted(c for c in set(redis) | set(kividb) if redis.get(c, "missing") != kividb.get(c, "missing"))
 
     print(f"Redis: {tally(redis)}. KiviDB: {tally(kividb)}.\n")
@@ -88,7 +91,7 @@ def main(name, redis_path, kividb_path, passes_path=None):
         print()
 
     if regressions:
-        print(f"**{len(regressions)} check(s) pass on Redis and fail on KiviDB.**\n")
+        print(f"**{len(regressions)} check(s) fail on KiviDB and do not on Redis.**\n")
     return 1 if regressions or lost else 0
 
 

@@ -1058,7 +1058,7 @@ where
     // The socket's own address, as Redis shows it (#566): not the bind
     // setting, which can be 0.0.0.0.
     client_info.laddr = stream.local_address().map_or_else(
-        || crate::config::host_port(&config.bind, config.port),
+        || crate::config::host_port(&config.first_bind_ip(), config.port),
         |a| a.to_string(),
     );
     let activity = Arc::clone(&client_info.activity);
@@ -3117,6 +3117,8 @@ where
                 "WAITAOF" if !tx.active => {
                     if cmd.len() < 4 {
                         b"-ERR wrong number of arguments for 'waitaof' command\r\n".to_vec()
+                    } else if let Err(refusal) = crate::replication::waitaof_args(&cmd) {
+                        refusal
                     } else if !aof_enabled
                         && !crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
                     {

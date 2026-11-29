@@ -2200,3 +2200,39 @@ fn scores_past_the_range_of_a_double_are_read_as_redis_reads_them() {
     c.cmds(&["ZADD", "z3", "-0", "m"]);
     assert_eq!(c.cmds(&["ZSCORE", "z3", "m"]).as_str(), "0");
 }
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_zset_pop_counts_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["ZADD", "z", "1", "a", "2", "b", "3", "c"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["ZPOPMIN", "z", "{}"],
+                "ERR value is out of range, must be positive",
+            ),
+            (
+                &["ZPOPMAX", "z", "{}"],
+                "ERR value is out of range, must be positive",
+            ),
+        ],
+    );
+    assert_eq!(c.cmds(&["ZCARD", "z"]).as_int(), 3);
+}

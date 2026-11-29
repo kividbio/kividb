@@ -2952,10 +2952,12 @@ fn makes_the_switch(ctx: &Ctx) -> Option<usize> {
     if ctx.repl_state.several_databases.load(Ordering::Relaxed) || ctx.cmd.len() != 2 {
         return None;
     }
-    std::str::from_utf8(ctx.cmd[1])
-        .ok()
-        .and_then(|db| db.parse::<usize>().ok())
-        .filter(|db| *db != 0 && *db < ctx.config.databases)
+    crate::commands::helpers::db_index_arg(
+        ctx.cmd[1],
+        crate::commands::helpers::applying_stream(ctx),
+    )
+    .and_then(|db| usize::try_from(db).ok())
+    .filter(|db| *db != 0 && *db < ctx.config.databases)
 }
 
 /// Whether a write's reply says it changed nothing: `SET ... NX` on a key
@@ -3161,8 +3163,13 @@ fn touch_swapped_watches(ctx: &Ctx) {
     let db = |i: usize| {
         ctx.cmd
             .get(i)
-            .and_then(|arg| std::str::from_utf8(arg).ok())
-            .and_then(|arg| arg.parse::<usize>().ok())
+            .and_then(|arg| {
+                crate::commands::helpers::db_index_arg(
+                    arg,
+                    crate::commands::helpers::applying_stream(ctx),
+                )
+            })
+            .and_then(|db| usize::try_from(db).ok())
     };
     let (Some(db1), Some(db2)) = (db(1), db(2)) else {
         return;
@@ -3562,8 +3569,13 @@ fn database_written_too(ctx: &Ctx, name: &str) -> Option<usize> {
     let number = |i: usize| {
         ctx.cmd
             .get(i)
-            .and_then(|a| std::str::from_utf8(a).ok())
-            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|a| {
+                crate::commands::helpers::db_index_arg(
+                    a,
+                    crate::commands::helpers::applying_stream(ctx),
+                )
+            })
+            .and_then(|n| usize::try_from(n).ok())
     };
     if name == "MOVE" {
         return number(2);
@@ -3579,8 +3591,13 @@ fn reindex_copied(ctx: &Ctx, name: &str) {
     let number = |i: usize| {
         ctx.cmd
             .get(i)
-            .and_then(|a| std::str::from_utf8(a).ok())
-            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|a| {
+                crate::commands::helpers::db_index_arg(
+                    a,
+                    crate::commands::helpers::applying_stream(ctx),
+                )
+            })
+            .and_then(|n| usize::try_from(n).ok())
     };
     if name == "MOVE" {
         if let (Some(key), Some(to)) = (ctx.cmd.get(1), number(2)) {
