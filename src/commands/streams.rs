@@ -1221,7 +1221,10 @@ pub fn xtrim(ctx: &mut Ctx) -> Vec<u8> {
     // A threshold that does not parse is an error. It used to be read as 0,
     // so `XTRIM s MAXLEN 1O0` — a typo — emptied the stream.
     let to = if cmd[2].eq_ignore_ascii_case(b"MAXLEN") {
-        match integer_arg(threshold_str.as_bytes(), applying_stream(ctx)) {
+        match crate::commands::helpers::integer_arg_wide(
+            threshold_str.as_bytes(),
+            applying_stream(ctx),
+        ) {
             Some(max) if max >= 0 => TrimTo::MaxLen(max as u64),
             Some(_) => return resp_error("ERR The MAXLEN argument must be >= 0."),
             None => return resp_error("ERR value is not an integer or out of range"),
@@ -1312,11 +1315,12 @@ pub fn xsetid(ctx: &mut Ctx) -> Vec<u8> {
             return resp_error("ERR syntax error");
         };
         if cmd[i].eq_ignore_ascii_case(b"ENTRIESADDED") {
-            entries_added = match integer_arg(value, applying_stream(ctx)) {
-                Some(n) if n >= 0 => Some(n as u64),
-                Some(_) => return resp_error("ERR entries_added must be positive"),
-                None => return resp_error("ERR value is not an integer or out of range"),
-            };
+            entries_added =
+                match crate::commands::helpers::integer_arg_wide(value, applying_stream(ctx)) {
+                    Some(n) if n >= 0 => Some(n as u64),
+                    Some(_) => return resp_error("ERR entries_added must be positive"),
+                    None => return resp_error("ERR value is not an integer or out of range"),
+                };
         } else if cmd[i].eq_ignore_ascii_case(b"MAXDELETEDID") {
             max_deleted_id = match parse_utf8(value).and_then(StreamId::parse) {
                 Some(id) if new_last_id < id => {
@@ -2517,10 +2521,11 @@ pub fn xclaim(ctx: &mut Ctx) -> Vec<u8> {
     let key: &[u8] = cmd[1];
     let group = crate::types::StreamName::from(cmd[2]);
     let new_consumer = crate::types::StreamName::from(cmd[3]);
-    let min_idle: u64 = match integer_arg(cmd[4], applying_stream(ctx)) {
-        Some(ms) => ms.max(0) as u64,
-        None => return resp_error("ERR Invalid min-idle-time argument for XCLAIM"),
-    };
+    let min_idle: u64 =
+        match crate::commands::helpers::integer_arg_wide(cmd[4], applying_stream(ctx)) {
+            Some(ms) => ms.clamp(0, i128::from(u64::MAX)) as u64,
+            None => return resp_error("ERR Invalid min-idle-time argument for XCLAIM"),
+        };
 
     // Collect IDs — stop when we hit an option keyword
     let is_option = |tok: &[u8]| {
@@ -2556,7 +2561,7 @@ pub fn xclaim(ctx: &mut Ctx) -> Vec<u8> {
 
     let stream = applying_stream(ctx);
     let number = |arg: Option<&&[u8]>| -> Option<u64> {
-        arg.and_then(|b| integer_arg(b, stream))
+        arg.and_then(|b| crate::commands::helpers::integer_arg_wide(b, stream))
             .and_then(|n| u64::try_from(n).ok())
     };
     while i < cmd.len() {
@@ -2733,10 +2738,11 @@ pub fn xautoclaim(ctx: &mut Ctx) -> Vec<u8> {
     let key: &[u8] = cmd[1];
     let group = crate::types::StreamName::from(cmd[2]);
     let new_consumer = crate::types::StreamName::from(cmd[3]);
-    let min_idle: u64 = match integer_arg(cmd[4], applying_stream(ctx)) {
-        Some(ms) => ms.max(0) as u64,
-        None => return resp_error("ERR Invalid min-idle-time argument for XAUTOCLAIM"),
-    };
+    let min_idle: u64 =
+        match crate::commands::helpers::integer_arg_wide(cmd[4], applying_stream(ctx)) {
+            Some(ms) => ms.clamp(0, i128::from(u64::MAX)) as u64,
+            None => return resp_error("ERR Invalid min-idle-time argument for XAUTOCLAIM"),
+        };
     let start = match parse_range_id_lo(std::str::from_utf8(cmd[5]).unwrap_or("")) {
         Some(id) => id,
         None => {
@@ -3573,12 +3579,13 @@ pub fn xcfgset(ctx: &mut Ctx) -> Vec<u8> {
 
         match field.as_str() {
             "MAX-ENTRIES" => {
-                let n: u64 = match integer_arg(raw, applying_stream(ctx))
-                    .and_then(|n| u64::try_from(n).ok())
-                {
-                    Some(n) => n,
-                    None => return resp_error("ERR value is not an integer or out of range"),
-                };
+                let n: u64 =
+                    match crate::commands::helpers::integer_arg_wide(raw, applying_stream(ctx))
+                        .and_then(|n| u64::try_from(n).ok())
+                    {
+                        Some(n) => n,
+                        None => return resp_error("ERR value is not an integer or out of range"),
+                    };
                 // 0 means "remove the policy" — stored as None
                 patch.max_entries = Some(if n == 0 { None } else { Some(n) });
             }

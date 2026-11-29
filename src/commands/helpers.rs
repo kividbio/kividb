@@ -74,6 +74,22 @@ pub fn integer_arg(raw: &[u8], stream: bool) -> Option<i64> {
     }
 }
 
+/// [`integer_arg`] for a number our own records may write past `i64::MAX`
+/// (a delivery count, a limit, an entries count): from a stream or the AOF
+/// anything from `i64::MIN` to `u64::MAX`; from a client a `long long`.
+#[inline]
+pub fn integer_arg_wide(raw: &[u8], stream: bool) -> Option<i128> {
+    if stream {
+        std::str::from_utf8(raw)
+            .ok()?
+            .parse::<i128>()
+            .ok()
+            .filter(|n| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(n))
+    } else {
+        crate::commands::login::strict_integer(raw).map(i128::from)
+    }
+}
+
 /// A database number as Redis's `getIntFromObjectOrReply` reads it: an
 /// integer, and one that fits 32 bits. See [`integer_arg`] for `stream`.
 #[inline]

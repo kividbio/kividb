@@ -802,6 +802,22 @@ fn an_aof_with_plus_and_zero_forms_is_applied_in_full() {
             "RETRYCOUNT",
             "+2",
         ],
+        // A delivery count past `i64::MAX`, as the pending list's own
+        // records give one.
+        vec![
+            "XCLAIM",
+            "x",
+            "g",
+            "c2",
+            "0",
+            "6-1",
+            "TIME",
+            "0",
+            "RETRYCOUNT",
+            "9223372036854775808",
+            "FORCE",
+            "JUSTID",
+        ],
     ];
     let mut aof = Vec::new();
     for record in &records {
@@ -870,6 +886,7 @@ fn an_aof_with_plus_and_zero_forms_is_applied_in_full() {
     // Streams: seven entries came in, no threshold trimmed any; `XTRIM`
     // left six, and `XDELEX` took one more.
     assert_eq!(c.cmd(&["XLEN", "x"]), V::Int(5));
+    assert!(matches!(c.cmd(&["XPENDING", "x", "g"]), V::Arr(v) if v[0] == V::Int(1)));
     assert_eq!(
         c.cmd(&["XGROUP", "CREATE", "x", "g", "0"]),
         V::Err("BUSYGROUP Consumer Group name already exists".into())
