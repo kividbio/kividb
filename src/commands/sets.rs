@@ -1,5 +1,5 @@
 use crate::commands::ctx::Ctx;
-use crate::commands::helpers::{lazy_expire_on_read, parse_utf8};
+use crate::commands::helpers::{applying_stream, integer_arg, lazy_expire_on_read};
 use crate::commands::set_card::{collect_set, diff_each, inter_each, sets_at, union_of};
 use crate::keyspace_events::{KS_SET, notify};
 use crate::member_set::{MemberSet, after_write};
@@ -378,12 +378,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let key: &[u8] = cmd[1];
             let count: Option<usize> = match cmd.get(2) {
                 None => None,
-                Some(raw) => match parse_utf8(raw).and_then(|s| s.parse::<i64>().ok()) {
+                Some(raw) => match integer_arg(raw, applying_stream(ctx)) {
                     Some(n) if n >= 0 => Some(n as usize),
-                    Some(_) => {
+                    _ => {
                         return Some(resp_error("ERR value is out of range, must be positive"));
                     }
-                    None => return Some(resp_error("ERR value is not an integer or out of range")),
                 },
             };
 
@@ -445,7 +444,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let key: &[u8] = cmd[1];
             let count: Option<i64> = match cmd.get(2) {
                 None => None,
-                Some(raw) => match parse_utf8(raw).and_then(|s| s.parse::<i64>().ok()) {
+                Some(raw) => match crate::commands::login::strict_integer(raw) {
                     // The magnitude has to be a count.
                     Some(i64::MIN) => return Some(resp_error("ERR value is out of range")),
                     Some(n) => Some(n),
@@ -682,7 +681,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
         "SINTERCARD" => {
             // SINTERCARD numkeys key [key ...] [LIMIT limit]
-            let numkeys = match parse_utf8(cmd[1]).and_then(|s| s.parse::<i64>().ok()) {
+            let numkeys = match crate::commands::login::strict_integer(cmd[1]) {
                 Some(n) if n > 0 => n as usize,
                 _ => return Some(resp_error("ERR numkeys should be greater than 0")),
             };
@@ -696,7 +695,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let limit: usize = match &cmd[keys_end..] {
                 [] => 0,
                 [word, n] if word.eq_ignore_ascii_case(b"LIMIT") => {
-                    match parse_utf8(n).and_then(|s| s.parse::<i64>().ok()) {
+                    match crate::commands::login::strict_integer(n) {
                         Some(n) if n >= 0 => n as usize,
                         _ => return Some(resp_error("ERR LIMIT can't be negative")),
                     }

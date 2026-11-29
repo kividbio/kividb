@@ -181,7 +181,11 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
             ),
         },
         _ => {
-            if !crate::aof::AOF_ENABLED.load(Ordering::Relaxed) {
+            if cmd.len() == 4
+                && let Err(refusal) = crate::replication::waitaof_args(cmd)
+            {
+                refusal
+            } else if !crate::aof::AOF_ENABLED.load(Ordering::Relaxed) {
                 if number(1) != 0 {
                     crate::resp::write::resp_error(
                         "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",

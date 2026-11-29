@@ -3010,6 +3010,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and counts, `ZINTERCARD`'s `LIMIT` and `numkeys`: each now gets Redis's
   error.
 
+- **Integer arguments are read as Redis reads them, across the remaining
+  commands.** A count, an index, a time, a database number, a client id
+  or a number of keys is read in Redis's strict integer form: `+5`, `007`,
+  `-0`, a number with a space round it and `1.0` answer the integer error
+  of that argument, and the command does nothing. This covers the expiry
+  times of `SET`/`SETEX`/`PSETEX`/`GETEX`/`MSETEX` and of the `EXPIRE` and
+  `HEXPIRE` families, `HGETEX`/`HSETEX`/`HGETDEL`/`HPERSIST` and their
+  `numfields`, `LCS MINMATCHLEN`, the counts of `LPOP`/`RPOP`/`LREM`/`LPOS`/
+  `LMOVEM`/`SPOP`/`SRANDMEMBER`/`SINTERCARD`/`SUNIONCARD`/`SDIFFCARD`/`GEO*`
+  `COUNT`, `SELECT`/`MOVE`/`COPY ... DB`/`SWAPDB`, `RESTORE`'s time,
+  `IDLETIME` and `FREQ`, `SORT`'s `LIMIT`, `MIGRATE`'s database and timeout,
+  the streams commands (`XADD`/`XTRIM` thresholds and `LIMIT`, `COUNT` and
+  `BLOCK`, `XCLAIM`/`XAUTOCLAIM`/`XPENDING` idle times and counts,
+  `ENTRIESREAD`, `ENTRIESADDED`, `numids`), `WAIT`, `WAITAOF` (which reads
+  and checks all three arguments), `CLIENT KILL`/`LIST`/`UNBLOCK`/`PAUSE`/
+  `TRACKING`, `REPLICAOF`, `ACL GENPASS`, `LOLWUT`, `SLOWLOG GET`,
+  `MEMORY USAGE SAMPLES`, `HOTKEYS START`, the sizes, counts and limits of
+  `ARRING`/`ARLASTITEMS`/`ARSCAN`/`ARGREP`, the number of keys of
+  `EVAL`/`EVALSHA`/`FCALL`, the
+  slots of `CLUSTER ADDSLOTS`/`DELSLOTS`/`SETSLOT` and the port of `CLUSTER
+  MEET`, and the settings `CONFIG SET` reads as integers, whose error is
+  `argument couldn't be parsed into an integer`. A scan cursor is read as
+  Redis's `string2ull` reads it: a non-negative integer in the strict form,
+  or what `strtoull` takes (`+0`, `00`, `-0` and ` 0` are cursors, `-1` is
+  not). From the AOF and from a master's stream the write commands among
+  these (and `INCRBY`, `DECRBY`, `HINCRBY`, `SETBIT`, `BITFIELD`, `ZPOPMIN`/`ZPOPMAX`,
+  `ZMPOP`/`LMPOP`, `ZREMRANGEBYRANK`, `ZRANGESTORE`, `ZUNIONSTORE`/`ZINTERSTORE`/
+  `ZDIFFSTORE`) read `+5`, `007` and `-0` as
+  numbers too, and an `XADD` threshold that is no number trims nothing, so
+  that every record already written is applied.
+
 - **Scripts have the Lua 5.1 library functions Redis keeps (#898).**
   `table.getn`, `table.setn`, `table.maxn`, `table.foreach`, `table.foreachi`,
   `math.mod`, `string.gfind` and the global `gcinfo` were missing (scripts run

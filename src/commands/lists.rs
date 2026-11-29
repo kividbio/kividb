@@ -1,6 +1,8 @@
 use crate::commands::blocking;
 use crate::commands::ctx::Ctx;
-use crate::commands::helpers::{lazy_expire_key, lazy_expire_on_read, parse_utf8};
+use crate::commands::helpers::{
+    applying_stream, integer_arg, lazy_expire_key, lazy_expire_on_read,
+};
 use crate::commands::list_move;
 use crate::keyspace_events::{KS_LIST, notify};
 use crate::list_values::{ListValues, Popped};
@@ -187,12 +189,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let key: &[u8] = cmd[1];
             let count: Option<usize> = match cmd.get(2) {
                 None => None,
-                Some(raw) => match parse_utf8(raw).and_then(|s| s.parse::<i64>().ok()) {
+                Some(raw) => match integer_arg(raw, applying_stream(ctx)) {
                     Some(n) if n >= 0 => Some(n as usize),
-                    Some(_) => {
+                    _ => {
                         return Some(resp_error("ERR value is out of range, must be positive"));
                     }
-                    None => return Some(resp_error("ERR value is not an integer or out of range")),
                 },
             };
 
@@ -248,12 +249,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let key: &[u8] = cmd[1];
             let count: Option<usize> = match cmd.get(2) {
                 None => None,
-                Some(raw) => match parse_utf8(raw).and_then(|s| s.parse::<i64>().ok()) {
+                Some(raw) => match integer_arg(raw, applying_stream(ctx)) {
                     Some(n) if n >= 0 => Some(n as usize),
-                    Some(_) => {
+                    _ => {
                         return Some(resp_error("ERR value is out of range, must be positive"));
                     }
-                    None => return Some(resp_error("ERR value is not an integer or out of range")),
                 },
             };
 
@@ -430,12 +430,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
             let key: &[u8] = cmd[1];
 
-            let start: i64 = match crate::commands::login::strict_integer(cmd[2]) {
+            let start: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
 
-            let stop: i64 = match crate::commands::login::strict_integer(cmd[3]) {
+            let stop: i64 = match integer_arg(cmd[3], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -504,17 +504,21 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         i += 1;
                         rank = match cmd
                             .get(i)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                            .and_then(|s| s.parse::<i64>().ok())
+                            .and_then(|b| crate::commands::login::strict_integer(b))
                         {
                             // The magnitude is a count of matches.
                             Some(i64::MIN) => {
                                 return Some(resp_error("ERR value is out of range"));
                             }
                             Some(n) if n != 0 => n,
-                            _ => {
+                            Some(_) => {
                                 return Some(resp_error(
                                     "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list",
+                                ));
+                            }
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
                                 ));
                             }
                         };
@@ -523,14 +527,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         i += 1;
                         count = match cmd
                             .get(i)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                            .and_then(|s| s.parse::<usize>().ok())
+                            .and_then(|b| crate::commands::login::strict_integer(b))
+                            .and_then(|n| usize::try_from(n).ok())
                         {
                             Some(n) => Some(n),
                             None => {
-                                return Some(resp_error(
-                                    "ERR value is not an integer or out of range",
-                                ));
+                                return Some(resp_error("ERR COUNT can't be negative"));
                             }
                         };
                     }
@@ -538,14 +540,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         i += 1;
                         maxlen = match cmd
                             .get(i)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                            .and_then(|s| s.parse::<usize>().ok())
+                            .and_then(|b| crate::commands::login::strict_integer(b))
+                            .and_then(|n| usize::try_from(n).ok())
                         {
                             Some(n) => n,
                             None => {
-                                return Some(resp_error(
-                                    "ERR value is not an integer or out of range",
-                                ));
+                                return Some(resp_error("ERR MAXLEN can't be negative"));
                             }
                         };
                     }
@@ -747,7 +747,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: &[u8] = cmd[1];
-            let idx: i64 = match crate::commands::login::strict_integer(cmd[2]) {
+            let idx: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -826,7 +826,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: &[u8] = cmd[1];
-            let count: i64 = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
+            let count: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -940,11 +940,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
         "LMPOP" => {
             // LMPOP numkeys key [key ...] LEFT|RIGHT [COUNT count]
-            let (numkeys, right, count) =
-                match crate::commands::helpers::parse_mpop(cmd, 1, ["LEFT", "RIGHT"]) {
-                    Ok(parsed) => parsed,
-                    Err(e) => return Some(e),
-                };
+            let (numkeys, right, count) = match crate::commands::helpers::parse_mpop(
+                cmd,
+                1,
+                ["LEFT", "RIGHT"],
+                crate::commands::helpers::applying_stream(ctx),
+            ) {
+                Ok(parsed) => parsed,
+                Err(e) => return Some(e),
+            };
             // Up to `count` elements from the first key that has any; a key
             // that holds something other than a list is an error.
             for raw in &cmd[2..2 + numkeys] {
@@ -1013,11 +1017,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "ERR wrong number of arguments for 'blmpop' command",
                 ));
             }
-            let (numkeys, right, count) =
-                match crate::commands::helpers::parse_mpop(cmd, 2, ["LEFT", "RIGHT"]) {
-                    Ok(parsed) => parsed,
-                    Err(e) => return Some(e),
-                };
+            let (numkeys, right, count) = match crate::commands::helpers::parse_mpop(
+                cmd,
+                2,
+                ["LEFT", "RIGHT"],
+                crate::commands::helpers::applying_stream(ctx),
+            ) {
+                Ok(parsed) => parsed,
+                Err(e) => return Some(e),
+            };
             let left = !right;
             let timeout_secs = match blocking::parse_timeout(cmd[1]) {
                 Ok(secs) => secs,

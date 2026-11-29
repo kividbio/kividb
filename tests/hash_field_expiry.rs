@@ -1651,3 +1651,101 @@ fn ft_hybrid_leaves_out_due_numeric_tag_and_vector_fields() {
         }
     }
 }
+
+#[test]
+fn hash_times_and_field_counts_use_redis_integer_form() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    c.cmd(&["HSET", "h", "f", "v", "g", "w"]);
+
+    let numfields = "ERR Parameter `numFields` should be greater than 0";
+    let positive = "ERR Number of fields must be a positive integer";
+    let rows: &[(&[&str], &str)] = &[
+        (
+            &["HEXPIRE", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HPEXPIRE", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HEXPIREAT", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HPEXPIREAT", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (&["HEXPIRE", "h", "100", "FIELDS", "{}", "f"], numfields),
+        (&["HPEXPIRE", "h", "100000", "FIELDS", "{}", "f"], numfields),
+        (
+            &["HEXPIREAT", "h", "4000000000", "FIELDS", "{}", "f"],
+            numfields,
+        ),
+        (
+            &["HPEXPIREAT", "h", "4000000000000", "FIELDS", "{}", "f"],
+            numfields,
+        ),
+        (&["HTTL", "h", "FIELDS", "{}", "f"], positive),
+        (&["HPTTL", "h", "FIELDS", "{}", "f"], positive),
+        (&["HEXPIRETIME", "h", "FIELDS", "{}", "f"], positive),
+        (&["HPEXPIRETIME", "h", "FIELDS", "{}", "f"], positive),
+        (&["HPERSIST", "h", "FIELDS", "{}", "f"], positive),
+        (&["HGETDEL", "h", "FIELDS", "{}", "f"], positive),
+        (
+            &["HGETEX", "h", "EX", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "PX", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "EXAT", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "PXAT", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "FIELDS", "{}", "f"],
+            "ERR invalid number of fields",
+        ),
+        (
+            &["HSETEX", "h", "EX", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "PX", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "EXAT", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "PXAT", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "FIELDS", "{}", "f", "x"],
+            "ERR invalid number of fields",
+        ),
+    ];
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmd(&args), V::Err((*error).into()), "{args:?}");
+        }
+    }
+    // The fields are as they were: their values, and no time on either.
+    assert_eq!(c.cmd(&["HGET", "h", "f"]).s(), "v");
+    assert_eq!(c.cmd(&["HGET", "h", "g"]).s(), "w");
+    assert_eq!(
+        c.cmd(&["HTTL", "h", "FIELDS", "2", "f", "g"]),
+        V::Arr(vec![V::Int(-1), V::Int(-1)])
+    );
+}

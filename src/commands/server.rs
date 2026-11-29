@@ -451,8 +451,86 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
     resp_simple("OK")
 }
 
+/// The settings Redis reads as a plain integer (`string2ll`): `+5`, `005`,
+/// `-0` and a number with a space round it are not numbers to it.
+const PLAIN_INTEGER_SETTINGS: &[&str] = &[
+    "acllog-max-len",
+    "active-defrag-cycle-max",
+    "active-defrag-cycle-min",
+    "active-defrag-threshold-lower",
+    "active-defrag-threshold-upper",
+    "active-expire-effort",
+    "auto-aof-rewrite-percentage",
+    "busy-reply-threshold",
+    "cluster-node-timeout",
+    "cluster-replica-validity-factor",
+    "hash-max-listpack-entries",
+    "hz",
+    "key-load-delay",
+    "latency-monitor-threshold",
+    "lfu-decay-time",
+    "lfu-log-factor",
+    "list-compress-depth",
+    "list-max-listpack-size",
+    "lua-time-limit",
+    "max-new-connections-per-cycle",
+    "max-new-tls-connections-per-cycle",
+    "maxclients",
+    "maxmemory-eviction-tenacity",
+    "maxmemory-samples",
+    "min-replicas-max-lag",
+    "min-replicas-to-write",
+    "rdb-key-save-delay",
+    "repl-backlog-ttl",
+    "repl-diskless-sync-delay",
+    "repl-diskless-sync-max-replicas",
+    "repl-ping-replica-period",
+    "repl-timeout",
+    "replica-priority",
+    "search-default-dialect",
+    "search-timeout",
+    "set-max-intset-entries",
+    "set-max-listpack-entries",
+    "shutdown-timeout",
+    "slowlog-log-slower-than",
+    "slowlog-max-len",
+    "stream-node-max-entries",
+    "tcp-keepalive",
+    "timeout",
+    "tracking-table-max-keys",
+    "watchdog-period",
+    "zset-max-listpack-entries",
+];
+
+/// The settings Redis reads as a size (`memtoull`): digits and a unit, no
+/// sign and no space.
+const MEMORY_SETTINGS: &[&str] = &[
+    "auto-aof-rewrite-min-size",
+    "client-query-buffer-limit",
+    "hll-sparse-max-bytes",
+    "maxmemory",
+    "proto-max-bulk-len",
+    "repl-backlog-size",
+    "stream-node-max-bytes",
+];
+
 /// `CONFIG SET` of one setting.
-fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
+fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> Vec<u8> {
+    let name = config_name(param);
+    // A value put back is the one the setting had, in whatever form it was
+    // given; the forms a client may send are checked only for a client.
+    if !restoring
+        && PLAIN_INTEGER_SETTINGS.contains(&name)
+        && crate::commands::login::strict_integer(value.as_bytes()).is_none()
+    {
+        return resp_error("ERR argument couldn't be parsed into an integer");
+    }
+    if !restoring
+        && MEMORY_SETTINGS.contains(&name)
+        && (value.starts_with(['+', '-']) || value.contains(|c: char| c.is_ascii_whitespace()))
+    {
+        return resp_error("ERR argument must be a memory value");
+    }
     let param = param.to_string();
     let reply: Option<Vec<u8>> = (|| {
         match param.as_str() {
@@ -2631,11 +2709,9 @@ fn client_filter(
     listing: bool,
 ) -> Result<crate::client_registry::ClientFilter, Vec<u8>> {
     use crate::client_registry::{ClientFilter, ClientKind};
-    use crate::commands::helpers::parse_utf8;
     let syntax = || resp_error("ERR syntax error");
     let id = |raw: &[u8]| {
-        parse_utf8(raw)
-            .and_then(|s| s.parse::<i64>().ok())
+        crate::commands::login::strict_integer(raw)
             .filter(|id| *id > 0)
             .map(|id| id as u64)
     };
@@ -2653,8 +2729,13 @@ fn client_filter(
         i += 2;
         match option.as_slice() {
             b"ID" => {
-                let first = id(value)
-                    .ok_or_else(|| resp_error("ERR client-id should be greater than 0"))?;
+                let first = id(value).ok_or_else(|| {
+                    resp_error(if listing {
+                        "ERR Invalid client ID"
+                    } else {
+                        "ERR client-id should be greater than 0"
+                    })
+                })?;
                 let ids = filter.ids.get_or_insert_with(Vec::new);
                 ids.push(first);
                 // `CLIENT LIST ID a b c`
@@ -2687,9 +2768,8 @@ fn client_filter(
                 };
             }
             b"MAXAGE" => {
-                let age = parse_utf8(value)
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .ok_or_else(|| resp_error("ERR value is not an integer or out of range"))?;
+                let age = crate::commands::login::strict_integer(value)
+                    .ok_or_else(|| resp_error("ERR maxage is not an integer or out of range"))?;
                 if age <= 0 {
                     return Err(resp_error("ERR maxage should be greater than 0"));
                 }
@@ -5758,7 +5838,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         (user, ctx.repl_state.requirepass())
                     });
                     for (i, (param, value)) in settings.iter().enumerate() {
-                        let mut reply = config_set_one(ctx, param, value);
+                        let mut reply = config_set_one(ctx, param, value, false);
                         // Redis's own reply to a setting it does not know
                         // is not wrapped either.
                         if reply.starts_with(b"-")
@@ -5781,7 +5861,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                                 match before.iter().find(|(known, _)| known == param) {
                                     Some(_) if param == "requirepass" => {}
                                     Some((_, old)) => {
-                                        config_set_one(ctx, param, old);
+                                        config_set_one(ctx, param, old, true);
                                     }
                                     None => {
                                         REMEMBERED_CONFIG.lock().remove(param);
@@ -6086,12 +6166,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(resp_simple("OK"));
             }
 
-            let port: u16 = match std::str::from_utf8(cmd[2])
-                .ok()
-                .and_then(|s| s.parse().ok())
+            let port: u16 = match crate::commands::login::strict_integer(cmd[2])
+                .and_then(|n| u16::try_from(n).ok())
             {
                 Some(p) => p,
-                None => return Some(resp_error("ERR invalid port")),
+                None => return Some(resp_error("ERR Invalid master port")),
             };
 
             // Already following exactly this master — no-op, matching real Redis
@@ -6421,8 +6500,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     // CLIENT PAUSE timeout [WRITE | ALL]
                     let ms: i64 = match cmd
                         .get(2)
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .and_then(|s| s.parse().ok())
+                        .and_then(|b| crate::commands::login::strict_integer(b))
                     {
                         Some(ms) if ms >= 0 => ms,
                         Some(_) => return Some(resp_error("ERR timeout is negative")),
@@ -6522,11 +6600,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         let word = cmd[i].to_ascii_uppercase();
                         match (word.as_slice(), cmd.get(i + 1)) {
                             (b"REDIRECT", Some(id)) => {
-                                redirect = match std::str::from_utf8(id)
-                                    .ok()
-                                    .and_then(|s| s.parse::<u64>().ok())
-                                {
-                                    Some(id) => Some(id),
+                                redirect = match crate::commands::login::strict_integer(id) {
+                                    // A negative number names no client.
+                                    Some(id) => Some(id as u64),
                                     None => {
                                         return Some(resp_error(
                                             "ERR value is not an integer or out of range",
@@ -6755,8 +6831,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     use crate::commands::blocking::Unblock;
                     let Some(id) = cmd
                         .get(2)
-                        .and_then(|raw| std::str::from_utf8(raw).ok())
-                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(|raw| crate::commands::login::strict_integer(raw))
+                        .map(|id| id as u64)
                     else {
                         return Some(resp_error("ERR value is not an integer or out of range"));
                     };
@@ -6950,10 +7026,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let mut options = &cmd[1..];
             let mut asked = None;
             if options.len() >= 2 && options[0].eq_ignore_ascii_case(b"VERSION") {
-                match std::str::from_utf8(options[1])
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                {
+                match crate::commands::login::strict_integer(options[1]) {
                     Some(v) => asked = Some(v),
                     None => {
                         return Some(resp_error("ERR value is not an integer or out of range"));
@@ -6966,12 +7039,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Some(6) => 2,
                 _ => 0,
             };
-            if options.iter().take(numeric).any(|o| {
-                std::str::from_utf8(o)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .is_none()
-            }) {
+            if options
+                .iter()
+                .take(numeric)
+                .any(|o| crate::commands::login::strict_integer(o).is_none())
+            {
                 return Some(resp_error("ERR value is not an integer or out of range"));
             }
             let version = env!("CARGO_PKG_VERSION");

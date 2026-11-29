@@ -1,9 +1,9 @@
 use crate::commands::ctx::Ctx;
 use crate::commands::helpers::{
     ERR_INVALID_EXPIRE_EXPIREAT_CMD, ERR_INVALID_EXPIRE_PEXPIRE_CMD,
-    ERR_INVALID_EXPIRE_PEXPIREAT_CMD, ExpireModifierFlags, TimeArg, applying_stream, delete_key,
-    delete_key_if_expired, expire_deadline, expire_modifier_allows_set, expire_on_read,
-    from_unix_ms, get_expiry, is_expired, lazy_expire_on_read, ms_to_nearest_secs,
+    ERR_INVALID_EXPIRE_PEXPIREAT_CMD, ExpireModifierFlags, TimeArg, applying_stream, db_index_arg,
+    delete_key, delete_key_if_expired, expire_deadline, expire_modifier_allows_set, expire_on_read,
+    from_unix_ms, get_expiry, integer_arg, is_expired, lazy_expire_on_read, ms_to_nearest_secs,
     parse_expire_modifier_flags, parse_utf8, set_expiry, take_key, ttl_remaining_ms,
 };
 use crate::keyspace_events::{KS_GENERIC, notify};
@@ -1085,17 +1085,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         // A cluster node has database 0 alone (#484): any
                         // other is out of range, as in Redis 8, where it is
                         // the one database a cluster node has.
+                        let stream = applying_stream(ctx);
                         if ctx.cluster.enabled
-                            && parse_utf8(cmd.get(i).copied().unwrap_or(b""))
-                                .and_then(|s| s.parse::<i64>().ok())
+                            && db_index_arg(cmd.get(i).copied().unwrap_or(b""), stream)
                                 .is_some_and(|n| n != 0)
                         {
                             return Some(resp_error("ERR DB index is out of range"));
                         }
-                        dst_db = match parse_utf8(cmd.get(i).copied().unwrap_or(b""))
-                            .and_then(|s| s.parse().ok())
-                        {
-                            Some(n) => n,
+                        dst_db = match db_index_arg(cmd.get(i).copied().unwrap_or(b""), stream) {
+                            Some(n) if n >= 0 => n as usize,
+                            Some(_) => return Some(resp_error("ERR DB index is out of range")),
                             None => {
                                 return Some(resp_error(
                                     "ERR value is not an integer or out of range",
@@ -1241,9 +1240,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(resp_error("ERR MOVE is not allowed in cluster mode"));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let target_db: usize = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid DB index")),
+            let target_db: usize = match db_index_arg(cmd[2], applying_stream(ctx)) {
+                Some(n) if n >= 0 => n as usize,
+                Some(_) => return Some(resp_error("ERR DB index is out of range")),
+                None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
 
             let src_db = *ctx.selected_db;
@@ -1299,13 +1299,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             if ctx.cluster.enabled {
                 return Some(resp_error("ERR SWAPDB is not allowed in cluster mode"));
             }
-            let db1: usize = match parse_utf8(cmd[1]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid DB index")),
+            let stream = applying_stream(ctx);
+            let db1: usize = match db_index_arg(cmd[1], stream) {
+                Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                None => return Some(resp_error("ERR invalid first DB index")),
             };
-            let db2: usize = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid DB index")),
+            let db2: usize = match db_index_arg(cmd[2], stream) {
+                Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                None => return Some(resp_error("ERR invalid second DB index")),
             };
 
             if db1 >= ctx.store.len() || db2 >= ctx.store.len() {
@@ -1461,9 +1462,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let ttl_ms: u64 = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid TTL value")),
+            let stream = applying_stream(ctx);
+            let ttl_ms: u64 = match integer_arg(cmd[2], stream) {
+                Some(n) if n >= 0 => n as u64,
+                Some(_) => return Some(resp_error("ERR Invalid TTL value, must be >= 0")),
+                None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
             let payload = &cmd[3];
 
@@ -1480,22 +1483,32 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     Some("REPLACE") => replace = true,
                     Some("ABSTTL") => absttl = true,
                     Some("IDLETIME") if value.is_some() && freq.is_none() => {
-                        match value.and_then(|v| v.parse::<i64>().ok()) {
+                        match integer_arg(cmd[i + 1], stream) {
                             Some(seconds) if seconds >= 0 => idle = Some(seconds as u64),
-                            _ => {
+                            Some(_) => {
                                 return Some(resp_error(
                                     "ERR Invalid IDLETIME value, must be >= 0",
+                                ));
+                            }
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
                                 ));
                             }
                         }
                         i += 1;
                     }
                     Some("FREQ") if value.is_some() && idle.is_none() => {
-                        match value.and_then(|v| v.parse::<i64>().ok()) {
+                        match integer_arg(cmd[i + 1], stream) {
                             Some(count @ 0..=255) => freq = Some(count as u8),
-                            _ => {
+                            Some(_) => {
                                 return Some(resp_error(
                                     "ERR Invalid FREQ value, must be >= 0 and <= 255",
+                                ));
+                            }
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
                                 ));
                             }
                         }
@@ -1649,25 +1662,23 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                             return Some(resp_error("ERR syntax error"));
                         }
                         // Before the first element is the first element.
-                        limit_offset =
-                            match parse_utf8(cmd[i + 1]).and_then(|s| s.parse::<i64>().ok()) {
-                                Some(n) => n.max(0) as usize,
-                                None => {
-                                    return Some(resp_error(
-                                        "ERR value is not an integer or out of range",
-                                    ));
-                                }
-                            };
-                        limit_count =
-                            match parse_utf8(cmd[i + 2]).and_then(|s| s.parse::<i64>().ok()) {
-                                Some(n) if n >= 0 => Some(n as usize),
-                                Some(_) => None, // -1 means all
-                                None => {
-                                    return Some(resp_error(
-                                        "ERR value is not an integer or out of range",
-                                    ));
-                                }
-                            };
+                        limit_offset = match integer_arg(cmd[i + 1], applying_stream(ctx)) {
+                            Some(n) => n.max(0) as usize,
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
+                                ));
+                            }
+                        };
+                        limit_count = match integer_arg(cmd[i + 2], applying_stream(ctx)) {
+                            Some(n) if n >= 0 => Some(n as usize),
+                            Some(_) => None, // -1 means all
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
+                                ));
+                            }
+                        };
                         i += 2;
                     }
                     "STORE" => {

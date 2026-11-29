@@ -3650,3 +3650,127 @@ fn test_dump_and_restore_of_the_empty_key() {
     assert!(c.cmd(&[b"RESTORE", b"hcopy", b"0", &payload]).is_ok());
     assert_eq!(c.cmds(&["HGET", "hcopy", ""]).as_str(), "v");
 }
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_generic_integer_arguments_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SET", "s", "v"]);
+    c.cmds(&["RPUSH", "l", "a", "b", "c"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["EXPIRE", "s", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["PEXPIRE", "s", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["EXPIREAT", "s", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["PEXPIREAT", "s", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SELECT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MOVE", "s", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["COPY", "s", "s2", "DB", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (&["SWAPDB", "{}", "1"], "ERR invalid first DB index"),
+            (&["SWAPDB", "0", "{}"], "ERR invalid second DB index"),
+            (
+                &["RESTORE", "k", "{}", "abc"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["RESTORE", "k", "0", "abc", "IDLETIME", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["RESTORE", "k", "0", "abc", "FREQ", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SORT", "l", "LIMIT", "{}", "1"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SORT", "l", "LIMIT", "0", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SORT_RO", "l", "LIMIT", "{}", "1"],
+                "ERR value is not an integer or out of range",
+            ),
+        ],
+    );
+    // The key has no time, nothing was copied or moved, and the connection
+    // is still in database 0.
+    assert_eq!(c.cmds(&["TTL", "s"]).as_int(), -1);
+    assert_eq!(c.cmds(&["EXISTS", "s2", "k"]).as_int(), 0);
+    assert_eq!(c.cmds(&["DBSIZE"]).as_int(), 2);
+}
+
+#[test]
+fn test_scan_cursor_is_read_as_strtoull_reads_it() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SET", "s", "v"]);
+    // Redis reads a cursor with `strtoull`: a sign, leading zeros and white
+    // space in front are all numbers to it.
+    for cursor in ["0", "+0", "00", "-0", " 0", "-9223372036854775809"] {
+        for command in ["SCAN", "SSCAN", "HSCAN", "ZSCAN"] {
+            let args: Vec<&str> = if command == "SCAN" {
+                vec![command, cursor]
+            } else {
+                vec![command, "none", cursor]
+            };
+            assert!(matches!(c.cmds(&args), RespValue::Array(_)), "{args:?}");
+        }
+    }
+    for cursor in [
+        "0 ",
+        "1.0",
+        "",
+        "0x1",
+        "abc",
+        "-1",
+        "-2",
+        "18446744073709551616",
+    ] {
+        assert_eq!(
+            c.cmds(&["SCAN", cursor]),
+            RespValue::Error("ERR invalid cursor".into()),
+            "{cursor:?}"
+        );
+    }
+}

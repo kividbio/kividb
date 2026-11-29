@@ -20628,3 +20628,44 @@ fn a_cluster_forms_over_ipv6_with_tls_between_its_nodes() {
     );
     assert!(view.contains("::1:"), "{view}");
 }
+
+/// The slots, the epoch and the port of `CLUSTER` commands are read in
+/// Redis's integer form, and a refusal changes nothing.
+#[test]
+fn cluster_integer_arguments_use_redis_integer_form() {
+    let (nodes, _) = form_cluster(1);
+    let mut c = nodes[0].conn();
+    let slots_before = c.cmd(&["CLUSTER", "SLOTS"]);
+    let slot = "Invalid or out of range slot";
+    let not_integer = "value is not an integer or out of range";
+    let rows: &[(&[&str], &str)] = &[
+        (&["CLUSTER", "ADDSLOTS", "{}"], slot),
+        (&["CLUSTER", "DELSLOTS", "{}"], slot),
+        (&["CLUSTER", "ADDSLOTSRANGE", "{}", "5"], slot),
+        (&["CLUSTER", "DELSLOTSRANGE", "5", "{}"], slot),
+        (&["CLUSTER", "SETSLOT", "{}", "STABLE"], slot),
+        (&["CLUSTER", "COUNTKEYSINSLOT", "{}"], not_integer),
+        (&["CLUSTER", "GETKEYSINSLOT", "{}", "1"], not_integer),
+        (&["CLUSTER", "GETKEYSINSLOT", "0", "{}"], not_integer),
+        (&["CLUSTER", "SET-CONFIG-EPOCH", "{}"], not_integer),
+    ];
+    for (template, error) in rows {
+        for form in ["+5", "05", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(
+                c.cmd(&args),
+                Resp::Error(format!("ERR {error}")),
+                "{args:?}"
+            );
+        }
+    }
+    for form in ["+7000", "07000", "-0", " 7000"] {
+        assert_eq!(
+            c.cmd(&["CLUSTER", "MEET", "127.0.0.1", form]),
+            Resp::Error(format!("ERR Invalid base port specified: {form}")),
+            "{form}"
+        );
+    }
+    assert_eq!(c.cmd(&["CLUSTER", "SLOTS"]), slots_before);
+}
