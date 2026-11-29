@@ -515,7 +515,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // there were another process's.
         aof::remove_cut_short_dumps();
     }
-    // io_uring's workers hold open files of their own, kept from clients.
+    // io_uring's workers and the tokio loop's connection runtimes hold open
+    // files of their own, kept from clients.
     #[cfg(target_os = "linux")]
     let uring = match config.io_model {
         IoModel::Uring => true,
@@ -524,7 +525,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(not(target_os = "linux"))]
     let uring = false;
-    if let Err(e) = crate::client_registry::fit_max_clients(if uring { threads } else { 0 }) {
+    if let Err(e) = crate::client_registry::fit_max_clients(
+        if uring { threads } else { 0 },
+        if uring { 0 } else { threads },
+    ) {
         log_fatal!("{e}");
         std::process::exit(1);
     }

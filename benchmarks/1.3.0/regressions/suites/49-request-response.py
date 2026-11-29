@@ -33,7 +33,11 @@ rounds, points in turn.
 Gates, at 48 connections: at most 1.03x worse than Redis in the same
 session, at least 1.01x better than v1.2.2 in the same session, and within
 10 % of the recorded value; at 500 connections, at most 1.08x worse than
-Redis. Every other row is shown, not gated. Two runs on a Standard_D8s_v5
+Redis. Every other row is shown, not gated. The Tokio loop is two more
+configurations, `tokio4` (`--io-model tokio --threads 4`) and `tokio8`
+(`--threads 8` on the same four server CPUs: more workers than the load keeps
+busy), with the same gates but the one against v1.2.2, whose Tokio loop
+already runs at Redis's rate at 48 and 500 connections. Two runs on a Standard_D8s_v5
 measured the candidate at 1.014x and 1.023x worse than Redis at 48
 connections and 1.030x and 1.034x better than v1.2.2; at 500, 1.004x and
 1.060x worse than Redis, whose own samples there spread by 6 % (122-130k).
@@ -55,6 +59,8 @@ from nodes import Nodes  # noqa: E402
 
 S = Suite("49-request-response", [
     Config("uring4", io="uring", threads=4, self_hosted=True),
+    Config("tokio4", io="tokio", threads=4, self_hosted=True),
+    Config("tokio8", io="tokio", threads=8, self_hosted=True),  # 8 workers on the 4 server CPUs
 ], min_cpus=8)
 KEYS = scaled(200_000)
 VALUE = 1024
@@ -67,6 +73,13 @@ PREFIX = b"keyv:"
 BUCKETS = 200_000  # 1 us buckets up to 200 ms
 GATES = {
     48: [vs_redis(1.03), vs_v1_2_2(0.99), THROUGHPUT],
+    500: [vs_redis(1.08), THROUGHPUT],
+}
+# The Tokio loop (`tokio4`, `tokio8`): v1.2.2's Tokio loop already runs at
+# Redis's rate here, so there is no gain over it to keep; the same bounds
+# against Redis and against the recorded value.
+TOKIO_GATES = {
+    48: [vs_redis(1.03), THROUGHPUT],
     500: [vs_redis(1.08), THROUGHPUT],
 }
 
@@ -258,7 +271,7 @@ def run(ctx):
             r = rows[conns]
             ops = [x["ops"] for x in r]
             ctx.emit("c%d_ops_per_s" % conns, median(ops), "ops/s", "higher",
-                     gate=GATES.get(conns, info()), samples=ops)
+                     gate=(TOKIO_GATES if ctx.config.io == "tokio" else GATES).get(conns, info()), samples=ops)
             for k, unit in (("p50", "us"), ("p99", "us")):
                 ctx.emit("c%d_%s_us" % (conns, k), median([x[k] for x in r]), unit, "lower", gate=info())
             ctx.emit("c%d_server_cpus" % conns, median([x["server_cpus"] for x in r]), "cpus", "lower",

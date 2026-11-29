@@ -37945,6 +37945,1226 @@
           "abs": 20
         }
       ]
+    },
+    "49-request-response/tokio4/c16_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c16_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 4.0019,
+        "candidate": 4.002,
+        "redis": 3.9959,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c16_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c16_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 115786.25,
+        "candidate": 112631.25,
+        "redis": 112781.25,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c16_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c16_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 133.0,
+        "candidate": 136.0,
+        "redis": 137.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c16_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c16_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 162.0,
+        "candidate": 164.0,
+        "redis": 170.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c16_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c16_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.7043,
+        "candidate": 1.2535,
+        "redis": 2.2026,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c1_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c1_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 0.6791,
+        "candidate": 0.6868,
+        "redis": 0.4527,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c1_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c1_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 22116.25,
+        "candidate": 22562.5,
+        "redis": 14632.5,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c1_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c1_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 41.0,
+        "candidate": 41.0,
+        "redis": 63.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c1_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c1_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 56.0,
+        "candidate": 55.0,
+        "redis": 87.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c1_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c1_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 0.3047,
+        "candidate": 0.2898,
+        "redis": 0.4621,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c48_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c48_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 4.0026,
+        "candidate": 4.0028,
+        "redis": 4.0018,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c48_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c48_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 128597.5,
+        "candidate": 123046.25,
+        "redis": 126291.25,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.03
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "49-request-response/tokio4/c48_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c48_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 368.0,
+        "candidate": 385.0,
+        "redis": 373.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c48_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c48_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 402.0,
+        "candidate": 420.0,
+        "redis": 439.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c48_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c48_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.8713,
+        "candidate": 1.4766,
+        "redis": 2.3366,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c4_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c4_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 2.8007,
+        "candidate": 3.037,
+        "redis": 2.1431,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c4_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c4_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 60936.25,
+        "candidate": 63153.75,
+        "redis": 47382.5,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c4_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c4_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 59.0,
+        "candidate": 57.0,
+        "redis": 79.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c4_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c4_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 89.0,
+        "candidate": 75.0,
+        "redis": 103.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c4_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c4_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.0926,
+        "candidate": 0.904,
+        "redis": 1.4059,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c500_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c500_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 4.0116,
+        "candidate": 4.0114,
+        "redis": 4.0101,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c500_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c500_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 137812.5,
+        "candidate": 133281.25,
+        "redis": 136562.5,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.08
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "49-request-response/tokio4/c500_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c500_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 3644.0,
+        "candidate": 3745.0,
+        "redis": 3630.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c500_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c500_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 4101.0,
+        "candidate": 4237.0,
+        "redis": 4267.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio4/c500_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio4",
+      "metric": "c500_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.036,
+        "candidate": 1.5852,
+        "redis": 2.3298,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c16_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c16_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 4.0019,
+        "candidate": 4.0019,
+        "redis": 3.9965,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c16_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c16_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 117706.25,
+        "candidate": 110832.5,
+        "redis": 111965.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c16_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c16_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 130.0,
+        "candidate": 139.0,
+        "redis": 137.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c16_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c16_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 158.0,
+        "candidate": 166.0,
+        "redis": 179.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c16_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c16_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.7205,
+        "candidate": 1.4458,
+        "redis": 2.1763,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c1_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c1_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 0.6814,
+        "candidate": 0.6878,
+        "redis": 0.442,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c1_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c1_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 22267.5,
+        "candidate": 22545.0,
+        "redis": 14457.5,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c1_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c1_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 41.0,
+        "candidate": 41.0,
+        "redis": 64.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c1_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c1_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 55.0,
+        "candidate": 55.0,
+        "redis": 90.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c1_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c1_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 0.306,
+        "candidate": 0.291,
+        "redis": 0.4759,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c48_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c48_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 4.0024,
+        "candidate": 4.0029,
+        "redis": 4.0004,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c48_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c48_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 130132.5,
+        "candidate": 120910.0,
+        "redis": 125983.75,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.03
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "49-request-response/tokio8/c48_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c48_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 364.0,
+        "candidate": 392.0,
+        "redis": 373.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c48_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c48_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 397.0,
+        "candidate": 425.0,
+        "redis": 441.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c48_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c48_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.9051,
+        "candidate": 1.6091,
+        "redis": 2.3209,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c4_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c4_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 2.7831,
+        "candidate": 3.0417,
+        "redis": 2.124,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c4_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c4_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 61157.5,
+        "candidate": 63175.0,
+        "redis": 47033.75,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c4_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c4_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 58.0,
+        "candidate": 57.0,
+        "redis": 79.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c4_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c4_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 88.0,
+        "candidate": 75.0,
+        "redis": 106.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c4_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c4_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.105,
+        "candidate": 0.9028,
+        "redis": 1.3986,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c500_client_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c500_client_cpus",
+      "unit": "cpus",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 4.0148,
+        "candidate": 4.0103,
+        "redis": 4.0114,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c500_ops_per_s": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c500_ops_per_s",
+      "unit": "ops/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 139062.5,
+        "candidate": 130056.25,
+        "redis": 136718.75,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.08
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "49-request-response/tokio8/c500_p50_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c500_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 3591.0,
+        "candidate": 3845.0,
+        "redis": 3641.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c500_p99_us": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c500_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 3990.0,
+        "candidate": 4375.0,
+        "redis": 4240.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "49-request-response/tokio8/c500_server_cpus": {
+      "suite": "49-request-response",
+      "config": "tokio8",
+      "metric": "c500_server_cpus",
+      "unit": "cpus",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.8154,
+        "candidate": 1.7395,
+        "redis": 2.3219,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "601ea0b8",
+        "label": "pr-1095-49-tokio-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
     }
   }
 }

@@ -818,13 +818,23 @@ pub fn max_clients() -> usize {
 /// io_uring workers, set at startup: each holds open files of its own.
 static URING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Tokio connection runtimes (`conn_runtimes`), set at startup: each holds
+/// open files of its own.
+static TOKIO_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
 /// Open files kept for everything but clients: Redis's 32, about twice what
-/// the tokio loop holds. io_uring holds 7 more, and 7 a worker (its ring,
-/// epolls, eventfd and listener), so it keeps 8 more and 8 a worker.
+/// the tokio loop's main runtime holds (16). io_uring holds 7 more, and 7 a
+/// worker (its ring, epolls, eventfd and listener), so it keeps 8 more and 8
+/// a worker. A tokio connection runtime holds 4 (two epolls, an eventfd and
+/// a socket), so each keeps 5.
 fn reserved_fds() -> usize {
-    match URING_WORKERS.load(Ordering::Relaxed) {
-        0 => 32,
-        workers => workers.saturating_mul(8).saturating_add(40),
+    match (
+        URING_WORKERS.load(Ordering::Relaxed),
+        TOKIO_WORKERS.load(Ordering::Relaxed),
+    ) {
+        (0, 0) => 32,
+        (0, runtimes) => runtimes.saturating_mul(5).saturating_add(32),
+        (workers, _) => workers.saturating_mul(8).saturating_add(40),
     }
 }
 
@@ -887,8 +897,9 @@ pub fn clients_that_fit(max: usize) -> std::io::Result<usize> {
 /// At startup, makes room under the open-file limit for `maxclients`, or
 /// lowers it to what fits. `Err` when not even one client would, or the
 /// limit can't be read.
-pub fn fit_max_clients(uring_workers: usize) -> Result<(), String> {
+pub fn fit_max_clients(uring_workers: usize, tokio_workers: usize) -> Result<(), String> {
     URING_WORKERS.store(uring_workers, Ordering::Relaxed);
+    TOKIO_WORKERS.store(tokio_workers, Ordering::Relaxed);
     let max = max_clients();
     let reserved = reserved_fds();
     let fits = clients_that_fit(max).map_err(|e| format!("Can't read the open-file limit: {e}"))?;

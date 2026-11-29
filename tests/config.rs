@@ -1787,27 +1787,27 @@ fn the_soft_limit_is_raised_up_to_the_hard_limit_for_maxclients() {
 fn maxclients_is_lowered_to_the_hard_limit_and_not_set_past_it() {
     let server = start_with_open_files(40, 60, "io-model tokio\nthreads 1\nmaxclients 100");
     let mut c = Conn::connect(server.port);
-    assert_eq!(maxclients(&mut c), "28");
+    assert_eq!(maxclients(&mut c), "23");
     let info = c.cmds(&["INFO", "clients"]);
-    assert!(info.as_str().contains("maxclients:28\r\n"), "{info:?}");
+    assert!(info.as_str().contains("maxclients:23\r\n"), "{info:?}");
     let log = server.log();
     assert!(
-        log.contains("maxclients 100 needs 132 open files, but the limit (ulimit -n) allows 60: maxclients is 28"),
+        log.contains("maxclients 100 needs 137 open files, but the limit (ulimit -n) allows 60: maxclients is 23"),
         "{log}"
     );
 
     for refused in [
-        &["maxclients", "29"][..],
+        &["maxclients", "24"][..],
         &["hz", "20", "maxclients", "1000"],
     ] {
         let reply = c.cmds(&[&["CONFIG", "SET"][..], refused].concat());
         assert!(
             matches!(&reply, RespValue::Error(e) if e.ends_with(
-                "The operating system is not able to handle the specified number of clients, try with 28"
+                "The operating system is not able to handle the specified number of clients, try with 23"
             )),
             "{reply:?}"
         );
-        assert_eq!(maxclients(&mut c), "28");
+        assert_eq!(maxclients(&mut c), "23");
     }
     assert_eq!(
         c.cmds(&["CONFIG", "GET", "hz"]).as_array()[1].as_str(),
@@ -1818,10 +1818,10 @@ fn maxclients_is_lowered_to_the_hard_limit_and_not_set_past_it() {
         c.cmds(&["CONFIG", "SET", "maxclients", "5", "bogus-name", "1"])
             .is_error()
     );
-    assert_eq!(maxclients(&mut c), "28");
+    assert_eq!(maxclients(&mut c), "23");
     assert!(c.cmds(&["CONFIG", "SET", "maxclients", "10"]).is_ok());
-    assert!(c.cmds(&["CONFIG", "SET", "maxclients", "28"]).is_ok());
-    assert_eq!(maxclients(&mut c), "28");
+    assert!(c.cmds(&["CONFIG", "SET", "maxclients", "23"]).is_ok());
+    assert_eq!(maxclients(&mut c), "23");
 }
 
 #[cfg(unix)]
@@ -1846,11 +1846,11 @@ fn a_limit_with_no_room_for_a_client_stops_the_server() {
 
 /// With 150 open files, `maxclients` clients connect and are answered, and
 /// one more is turned away: on io_uring, whose 4 workers keep 72 files back,
-/// and on tokio, which keeps 32 whatever its threads.
+/// and on tokio, whose 4 connection runtimes keep 52 (32 and 5 a runtime).
 #[cfg(target_os = "linux")]
 #[test]
 fn maxclients_leaves_room_for_what_the_io_model_holds() {
-    for (io_model, fits) in [("uring", 78), ("tokio", 118)] {
+    for (io_model, fits) in [("uring", 78), ("tokio", 98)] {
         let server = start_with_open_files(
             150,
             150,

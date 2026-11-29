@@ -763,7 +763,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   waiting for every reply) gets more operations a second for less server
   CPU, most where the server shares its CPUs with other processes or runs
   more workers than the load keeps busy; pipelined loads and an idle
-  server's CPU use are as before.
+  server's CPU use are as before. Each worker keeps 5 open files back from
+  `maxclients`, beside the 32 the server keeps.
 
 - **`XINFO STREAM` counts a stream's nodes with binary searches over the
   recorded node starts, once a call; `XSETID … ENTRIESADDED` moves those
