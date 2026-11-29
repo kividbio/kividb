@@ -4391,3 +4391,43 @@ fn a_coroutine_a_finalizer_made_is_the_script_s_when_called_after() {
         assert_script_error(&mut c, &script, &["0"], expected);
     }
 }
+
+#[test]
+fn test_script_numkeys_uses_redis_integer_form() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    let sha = c.cmds(&["SCRIPT", "LOAD", "return 1"]).as_str().to_string();
+    for form in ["+0", "00", "-0"] {
+        for args in [
+            vec!["EVAL", "return 1", form],
+            vec!["EVAL_RO", "return 1", form],
+            vec!["EVALSHA", sha.as_str(), form],
+        ] {
+            assert_eq!(
+                c.cmds(&args),
+                RespValue::Error("ERR value is not an integer or out of range".into()),
+                "{args:?}"
+            );
+        }
+    }
+    assert_eq!(c.cmds(&["EVAL", "return 1", "0"]), RespValue::Int(1));
+
+    c.cmds(&[
+        "FUNCTION",
+        "LOAD",
+        "REPLACE",
+        "#!lua name=numkeys_form\nredis.register_function('numkeys_form_f', function() return 1 end)",
+    ]);
+    for form in ["+0", "00", "-0"] {
+        for command in ["FCALL", "FCALL_RO"] {
+            assert_eq!(
+                c.cmds(&[command, "numkeys_form_f", form]),
+                RespValue::Error("ERR Bad number of keys provided".into()),
+                "{command} {form}"
+            );
+        }
+    }
+}

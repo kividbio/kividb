@@ -4267,10 +4267,10 @@ fn eval(ctx: &mut Ctx, use_sha: bool, read_only: bool) -> Vec<u8> {
         }
     };
 
-    let numkeys_raw: i64 = match std::str::from_utf8(ctx.cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let numkeys_raw: i64 = match crate::commands::helpers::integer_arg(
+        ctx.cmd[2],
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Some(n) => n,
         None => return resp_error("ERR value is not an integer or out of range"),
     };
@@ -5508,10 +5508,10 @@ fn fcall(ctx: &mut Ctx, read_only: bool) -> Vec<u8> {
     ));
     let _running = Running;
 
-    let numkeys_raw: i64 = match std::str::from_utf8(ctx.cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let numkeys_raw: i64 = match crate::commands::helpers::integer_arg(
+        ctx.cmd[2],
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Some(n) => n,
         None => return resp_error("ERR Bad number of keys provided"),
     };

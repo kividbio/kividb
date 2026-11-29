@@ -726,91 +726,188 @@ pub fn eval(expr: &Expr, row: &AHashMap<String, String>) -> Value {
 
 /// Evaluate `expr` using a custom field lookup function.
 pub fn eval_with(expr: &Expr, lookup: &dyn Fn(&str) -> Value) -> Value {
+    eval_with_mode(expr, lookup, false)
+}
+
+/// Evaluate an index-time `FILTER` expression.
+///
+/// Unlike `FT.AGGREGATE`, any comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
+/// against a missing field (`Nil`), or a numeric comparison (`<`, `<=`, `>`,
+/// `>=`) involving non-numeric text, evaluates to `false` so the document
+/// stays out of the index.
+pub fn eval_index_filter(expr: &Expr, lookup: &dyn Fn(&str) -> Value) -> bool {
+    eval_with_mode(expr, lookup, true).is_truthy()
+}
+
+fn eval_with_mode(expr: &Expr, lookup: &dyn Fn(&str) -> Value, index_filter: bool) -> Value {
     match expr {
         Expr::Literal(v) => v.clone(),
 
         Expr::Field(name) => lookup(name.as_str()),
 
-        Expr::Neg(inner) => Value::Num(-eval_with(inner, lookup).as_num()),
-        Expr::Not(inner) => Value::Bool(!eval_with(inner, lookup).is_truthy()),
+        Expr::Neg(inner) => {
+            let v = eval_with_mode(inner, lookup, index_filter);
+            if index_filter {
+                match v.number() {
+                    Some(n) => Value::Num(-n),
+                    None => Value::Nil,
+                }
+            } else {
+                Value::Num(-v.as_num())
+            }
+        }
+        Expr::Not(inner) => Value::Bool(!eval_with_mode(inner, lookup, index_filter).is_truthy()),
 
         Expr::Add(l, r) => {
-            let lv = eval_with(l, lookup);
-            let rv = eval_with(r, lookup);
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
             // If either side is a non-numeric string, concatenate
             match (&lv, &rv) {
                 (Value::Str(a), _) | (_, Value::Str(a)) if a.parse::<f64>().is_err() => {
                     Value::Str(format!("{}{}", lv.as_str(), rv.as_str()))
                 }
+                _ if index_filter => match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a + b),
+                    _ => Value::Nil,
+                },
                 _ => Value::Num(lv.as_num() + rv.as_num()),
             }
         }
         Expr::Sub(l, r) => {
-            Value::Num(eval_with(l, lookup).as_num() - eval_with(r, lookup).as_num())
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a - b),
+                    _ => Value::Nil,
+                }
+            } else {
+                Value::Num(lv.as_num() - rv.as_num())
+            }
         }
         Expr::Mul(l, r) => {
-            Value::Num(eval_with(l, lookup).as_num() * eval_with(r, lookup).as_num())
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a * b),
+                    _ => Value::Nil,
+                }
+            } else {
+                Value::Num(lv.as_num() * rv.as_num())
+            }
         }
         // As a double divides: by zero, infinity or NaN.
         Expr::Div(l, r) => {
-            let d = eval_with(r, lookup).as_num();
-            Value::Num(eval_with(l, lookup).as_num() / d)
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a / b),
+                    _ => Value::Nil,
+                }
+            } else {
+                Value::Num(lv.as_num() / rv.as_num())
+            }
         }
         Expr::Mod(l, r) => {
-            let d = eval_with(r, lookup).as_num();
-            if d == 0.0 {
-                Value::Nil
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) if b != 0.0 => Value::Num(a % b),
+                    _ => Value::Nil,
+                }
             } else {
-                Value::Num(eval_with(l, lookup).as_num() % d)
+                let d = rv.as_num();
+                if d == 0.0 {
+                    Value::Nil
+                } else {
+                    Value::Num(lv.as_num() % d)
+                }
             }
         }
 
-        Expr::Eq(l, r) => Value::Bool(eval_with(l, lookup).same_as(&eval_with(r, lookup))),
-        Expr::Ne(l, r) => Value::Bool(!eval_with(l, lookup).same_as(&eval_with(r, lookup))),
-        Expr::Lt(l, r) => {
-            let (lv, rv) = (eval_with(l, lookup), eval_with(r, lookup));
-            Value::Bool(lv.as_num() < rv.as_num())
+        Expr::Eq(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter && (matches!(lv, Value::Nil) || matches!(rv, Value::Nil)) {
+                Value::Bool(false)
+            } else {
+                Value::Bool(lv.same_as(&rv))
+            }
         }
-        Expr::Le(l, r) => {
-            let (lv, rv) = (eval_with(l, lookup), eval_with(r, lookup));
-            Value::Bool(lv.as_num() <= rv.as_num())
+        Expr::Ne(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter && (matches!(lv, Value::Nil) || matches!(rv, Value::Nil)) {
+                Value::Bool(false)
+            } else {
+                Value::Bool(!lv.same_as(&rv))
+            }
         }
-        Expr::Gt(l, r) => {
-            let (lv, rv) = (eval_with(l, lookup), eval_with(r, lookup));
-            Value::Bool(lv.as_num() > rv.as_num())
-        }
-        Expr::Ge(l, r) => {
-            let (lv, rv) = (eval_with(l, lookup), eval_with(r, lookup));
-            Value::Bool(lv.as_num() >= rv.as_num())
+        Expr::Lt(l, r) | Expr::Le(l, r) | Expr::Gt(l, r) | Expr::Ge(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            let cmp = if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) if !a.is_nan() && !b.is_nan() => match expr {
+                        Expr::Lt(..) => a < b,
+                        Expr::Le(..) => a <= b,
+                        Expr::Gt(..) => a > b,
+                        Expr::Ge(..) => a >= b,
+                        _ => unreachable!(),
+                    },
+                    _ => false,
+                }
+            } else {
+                let (a, b) = (lv.as_num(), rv.as_num());
+                match expr {
+                    Expr::Lt(..) => a < b,
+                    Expr::Le(..) => a <= b,
+                    Expr::Gt(..) => a > b,
+                    Expr::Ge(..) => a >= b,
+                    _ => unreachable!(),
+                }
+            };
+            Value::Bool(cmp)
         }
 
         Expr::And(l, r) => {
             // Short-circuit: if left is falsy, don't eval right
-            let lv = eval_with(l, lookup);
+            let lv = eval_with_mode(l, lookup, index_filter);
             if !lv.is_truthy() {
                 Value::Bool(false)
             } else {
-                Value::Bool(eval_with(r, lookup).is_truthy())
+                Value::Bool(eval_with_mode(r, lookup, index_filter).is_truthy())
             }
         }
         Expr::Or(l, r) => {
-            let lv = eval_with(l, lookup);
+            let lv = eval_with_mode(l, lookup, index_filter);
             if lv.is_truthy() {
                 Value::Bool(true)
             } else {
-                Value::Bool(eval_with(r, lookup).is_truthy())
+                Value::Bool(eval_with_mode(r, lookup, index_filter).is_truthy())
             }
         }
 
-        Expr::Call(name, args) => eval_fn_with(name.as_str(), args, lookup),
+        Expr::Call(name, args) => eval_fn_with(name.as_str(), args, lookup, index_filter),
     }
 }
 
 // ── Built-in functions ────────────────────────────────────────────────────────
 
-fn eval_fn_with(name: &str, args: &[Expr], lookup: &dyn Fn(&str) -> Value) -> Value {
+fn eval_fn_with(
+    name: &str,
+    args: &[Expr],
+    lookup: &dyn Fn(&str) -> Value,
+    index_filter: bool,
+) -> Value {
     // Evaluate all arguments eagerly (except exists() which checks for Nil)
-    let eargs: Vec<Value> = args.iter().map(|a| eval_with(a, lookup)).collect();
+    let eargs: Vec<Value> = args
+        .iter()
+        .map(|a| eval_with_mode(a, lookup, index_filter))
+        .collect();
 
     match name {
         // String functions
@@ -905,7 +1002,7 @@ fn eval_fn_with(name: &str, args: &[Expr], lookup: &dyn Fn(&str) -> Value) -> Va
             // We need to re-eval the argument to check for Nil specifically
             let inner = args
                 .first()
-                .map(|a| eval_with(a, lookup))
+                .map(|a| eval_with_mode(a, lookup, index_filter))
                 .unwrap_or(Value::Nil);
             Value::Bool(!matches!(inner, Value::Nil))
         }

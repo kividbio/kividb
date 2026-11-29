@@ -15,7 +15,9 @@
 # Runs two configs, as `yarn coverage` on BullMQ's CI does: the default one
 # (adapter-agnostic, ioredis factory) and vitest.ioredis.config.ts
 # (connection, sandboxed processes, worker.ioredis) minus tests/cluster.test.ts,
-# which needs a Redis Cluster.
+# which needs a Redis Cluster. In the ioredis config, "Relay on ioredis > requires
+# Redis 6.2" fails on KiviDB since #1039: BullMQ reads valkey_version and so skips
+# the version check that test expects (benchmarks/bullmq-compat/ci.sh).
 set -uo pipefail
 HOST=${1:?host}
 PORT=${2:?port}

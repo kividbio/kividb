@@ -15,7 +15,9 @@
 //!     otherwise let `ARGETRANGE key 0 9223372036854775806` exhaust memory.
 
 use crate::commands::ctx::Ctx;
-use crate::commands::helpers::{ERR_VALUE_NOT_INTEGER, glob_match, parse_utf8};
+use crate::commands::helpers::{
+    ERR_VALUE_NOT_INTEGER, applying_stream, glob_match, integer_arg, parse_utf8,
+};
 use crate::resp::write::{
     resp_array, resp_bignum_resp3, resp_bulk, resp_bulk_str, resp_error, resp_integer, resp_map,
     resp_null_bulk, resp_null_for,
@@ -132,9 +134,11 @@ fn parse_index_up_to(raw: &[u8], max: u64) -> Result<u64, Vec<u8>> {
         .ok_or_else(|| resp_error("ERR invalid array index"))
 }
 
-fn parse_count(raw: &[u8]) -> Result<i64, Vec<u8>> {
-    let s = parse_utf8(raw).ok_or_else(|| resp_error(ERR_VALUE_NOT_INTEGER))?;
-    s.parse().map_err(|_| resp_error(ERR_VALUE_NOT_INTEGER))
+/// A count, a size or a limit, in Redis's integer form (see
+/// [`integer_arg`] for `stream`): anything else is the error `invalid` the
+/// command gives.
+fn parse_count(raw: &[u8], invalid: &str, stream: bool) -> Result<i64, Vec<u8>> {
+    integer_arg(raw, stream).ok_or_else(|| resp_error(invalid))
 }
 
 fn wrong_args(cmd: &str) -> Vec<u8> {
@@ -632,7 +636,7 @@ fn cmd_arring(ctx: &mut Ctx) -> Vec<u8> {
         return wrong_args("ARRING");
     }
     let key: Vec<u8> = ctx.cmd[1].to_vec();
-    let size = match parse_count(ctx.cmd[2]) {
+    let size = match parse_count(ctx.cmd[2], "ERR invalid size", applying_stream(ctx)) {
         Ok(n) if n > 0 => n as u64,
         Ok(_) => return resp_error("ERR ring size must be a positive integer"),
         Err(e) => return e,
@@ -737,7 +741,7 @@ fn cmd_arscan(ctx: &mut Ctx) -> Vec<u8> {
         if !ctx.cmd[4].eq_ignore_ascii_case(b"LIMIT") {
             return resp_error("ERR syntax error");
         }
-        match parse_count(ctx.cmd[5]) {
+        match parse_count(ctx.cmd[5], ERR_VALUE_NOT_INTEGER, false) {
             Ok(n) if n > 0 => limit = Some(n as u64),
             Ok(_) => return resp_error("ERR LIMIT must be a positive integer"),
             Err(e) => return e,
@@ -904,7 +908,7 @@ fn cmd_argrep(ctx: &mut Ctx) -> Vec<u8> {
             if !needs_arg(i) {
                 return resp_error("ERR syntax error");
             }
-            match parse_count(ctx.cmd[i + 1]) {
+            match parse_count(ctx.cmd[i + 1], ERR_VALUE_NOT_INTEGER, false) {
                 Ok(n) if n > 0 => limit = Some(n as u64),
                 Ok(_) => return resp_error("ERR LIMIT must be positive"),
                 Err(e) => return e,
@@ -1170,7 +1174,7 @@ fn cmd_arlastitems(ctx: &mut Ctx) -> Vec<u8> {
     }
     let key: Vec<u8> = ctx.cmd[1].to_vec();
     // Zero or less is nothing to give, as in Redis.
-    let count = match parse_count(ctx.cmd[2]) {
+    let count = match parse_count(ctx.cmd[2], "ERR invalid COUNT", false) {
         Ok(n) => n.max(0) as u64,
         Err(e) => return e,
     };

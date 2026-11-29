@@ -163,26 +163,23 @@ pub mod acceptor {
     /// The listener of the TLS port of the server `config` starts, with its
     /// acceptor: listening when TLS is set up, and on no port otherwise,
     /// until `CONFIG SET tls-port` opens one. Call it in a Tokio runtime.
-    pub fn listener(config: &crate::config::Config) -> Result<crate::listen::Listener, String> {
-        use crate::listen::{Kind, Listener};
+    pub fn listener(config: &crate::config::Config) -> Result<crate::listen::Listeners, String> {
+        use crate::listen::{Kind, Listeners};
         let server = crate::listen::server_of(config);
         let files = Files::of(config);
-        let addr: std::net::SocketAddr = crate::config::host_port(&config.bind, config.tls_port)
-            .parse()
-            .map_err(|_| format!("invalid TLS bind address '{}'", config.bind))?;
+        // At each address of `bind`, as the plaintext port.
+        let bind = config.bind_addrs()?;
         if !config.tls_enabled() {
             keep(server, &files);
-            return Ok(Listener::new(None, addr, server, Kind::Tls));
+            let none = crate::listen::open_all(&bind, 0)?;
+            return Listeners::new(none, server, Kind::Tls).map_err(|e| e.to_string());
         }
         install(server, &files)?;
-        let socket = std::net::TcpListener::bind(addr)
-            .and_then(|socket| {
-                socket.set_nonblocking(true)?;
-                tokio::net::TcpListener::from_std(socket)
-            })
-            .map_err(|e| format!("can't listen on {addr}: {e}"))?;
-        crate::log_info!("TLS listener   : {addr}");
-        Ok(Listener::new(Some(socket), addr, server, Kind::Tls))
+        let opened = crate::listen::open_all(&bind, config.tls_port)?;
+        for each in &opened {
+            crate::log_info!("TLS listener   : {}", each.addr);
+        }
+        Listeners::new(opened, server, Kind::Tls).map_err(|e| e.to_string())
     }
 
     /// Build a `TlsAcceptor` from the PEM cert and key files of `files`.

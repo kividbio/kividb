@@ -83,10 +83,7 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let samples = match &cmd[3..] {
         [] => 5,
         [opt, count] if opt.eq_ignore_ascii_case(b"SAMPLES") => {
-            match std::str::from_utf8(count)
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-            {
+            match crate::commands::login::strict_integer(count) {
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
                 Some(n) if n < 0 => return Some(resp_error("ERR syntax error")),
                 Some(0) => usize::MAX,

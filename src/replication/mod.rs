@@ -5094,7 +5094,12 @@ fn replicas_at_shutdown(state: &ReplState) -> Vec<(String, Arc<ReplicaProgress>)
     let progress = state.replica_progress.lock();
     peers
         .into_iter()
-        .filter_map(|(id, ip, port)| Some((format!("{ip}:{port}"), Arc::clone(progress.get(&id)?))))
+        .filter_map(|(id, ip, port)| {
+            Some((
+                crate::config::host_port(&ip, port),
+                Arc::clone(progress.get(&id)?),
+            ))
+        })
         .collect()
 }
 
@@ -6215,7 +6220,7 @@ pub fn wait_args(cmd: &[&[u8]], on_replica: bool) -> Result<(i64, u64), Vec<u8>>
     if on_replica {
         return Err(WAIT_ON_REPLICA.to_vec());
     }
-    let int = |arg: &[u8]| std::str::from_utf8(arg).ok()?.parse::<i64>().ok();
+    let int = crate::commands::login::strict_integer;
     let replicas =
         int(cmd[1]).ok_or_else(|| b"-ERR value is not an integer or out of range\r\n".to_vec())?;
     let timeout = int(cmd[2])
@@ -6224,6 +6229,27 @@ pub fn wait_args(cmd: &[&[u8]], on_replica: bool) -> Result<(i64, u64), Vec<u8>>
         return Err(b"-ERR timeout is negative\r\n".to_vec());
     }
     Ok((replicas, timeout as u64))
+}
+
+/// The arguments of `WAITAOF numlocal numreplicas timeout`, read as Redis
+/// reads them: `numlocal` 0 or 1, `numreplicas` not negative, `timeout` in
+/// milliseconds, not negative. `cmd` has its four words.
+pub fn waitaof_args(cmd: &[&[u8]]) -> Result<(i64, i64, u64), Vec<u8>> {
+    let int = crate::commands::login::strict_integer;
+    let numlocal =
+        int(cmd[1]).ok_or_else(|| b"-ERR value is not an integer or out of range\r\n".to_vec())?;
+    if !(0..=1).contains(&numlocal) {
+        return Err(b"-ERR value is out of range, value must between 0 and 1\r\n".to_vec());
+    }
+    let numreplicas = int(cmd[2])
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| b"-ERR value is out of range, must be positive\r\n".to_vec())?;
+    let timeout = int(cmd[3])
+        .ok_or_else(|| b"-ERR timeout is not an integer or out of range\r\n".to_vec())?;
+    if timeout < 0 {
+        return Err(b"-ERR timeout is negative\r\n".to_vec());
+    }
+    Ok((numlocal, numreplicas, timeout as u64))
 }
 
 /// Redis's reply to a client blocked in `WAIT` when this master becomes a

@@ -17,12 +17,9 @@ src/commands/cluster.rs|String::from_utf8_lossy(ctx.cmd[1])|the subcommand name 
 src/commands/cluster.rs|let Ok(host) = std::str::from_utf8(cmd[1]) else|a cluster node's host name, not a key
 src/commands/cluster.rs|let key = String::from_utf8_lossy(key)|the key's bytes in a serialise-error message only
 src/commands/cluster.rs|.map(|k| format!("'{}'", String::from_utf8_lossy(k)))|key names quoted in an error message only
-src/commands/connection.rs|let idx_str = match std::str::from_utf8(cmd[1])|a database index, not a key
 src/commands/debug_cmd.rs|let sub = String::from_utf8_lossy(ctx.cmd[1]).to_ascii_lowercase()|DEBUG's first argument is a subcommand name, not a key
 src/commands/generics.rs|let subcommand = String::from_utf8_lossy(cmd[1]).to_ascii_uppercase()|a container's subcommand name, not a key
-src/commands/generics.rs|let db1: usize = match parse_utf8(cmd[1]).and_then(|s| s.parse().ok())|SWAPDB's first argument is a database number, not a key
 src/commands/handler.rs|String::from_utf8_lossy(key)|the key's bytes in an error message only; the key itself stays bytes
-src/commands/handler.rs|std::str::from_utf8(ctx.cmd[1])|SELECT's database number, not a key
 src/commands/hash_import.rs|let sub = String::from_utf8_lossy(cmd[1]).to_ascii_uppercase()|HIMPORT's first argument is a subcommand name, not a key
 src/commands/hotkeys.rs|let sub = String::from_utf8_lossy(cmd[1]).to_ascii_uppercase()|a subcommand name, not a key
 src/commands/hybrid.rs|k = std::str::from_utf8(cmd[at + 1])|the KNN K count, not a key
@@ -45,15 +42,12 @@ src/commands/server.rs|String::from_utf8_lossy(cmd[1])|the subcommand name in an
 src/commands/server.rs|let host = match std::str::from_utf8(cmd[1])|REPLICAOF's host name, not a key
 src/commands/server.rs|String::from_utf8_lossy(cmd.get(1).copied().unwrap_or_default())|MODULE's subcommand name in an error message
 src/commands/server.rs|std::str::from_utf8(args[1])|a set-cardinality command's count of keys, not a key
-src/commands/set_card.rs|let numkeys: i64 = parse_utf8(cmd[1])|the count of keys, not a key
-src/commands/sets.rs|let numkeys = match parse_utf8(cmd[1]).and_then(|s| s.parse::<i64>().ok())|the count of keys, not a key
 src/commands/slowlog.rs|let sub = String::from_utf8_lossy(cmd[1]).to_ascii_uppercase()|SLOWLOG's first argument is a subcommand name, not a key
 src/commands/slowlog.rs|String::from_utf8_lossy(ctx.cmd[1])|the subcommand name in an error message
 src/commands/streams.rs|String::from_utf8_lossy(cmd[1])|the subcommand name in an error message
 src/commands/streams.rs|if !std::str::from_utf8(cmd[1])|XREADGROUP's GROUP token, not a key
 src/commands/streams.rs|let subcommand = std::str::from_utf8(cmd[1])|a stream container's subcommand name, not a key
 src/commands/streams.rs|match std::str::from_utf8(cmd[1])|XGROUP's subcommand name, not a key
-src/commands/strings.rs|let numkeys: usize = match parse_utf8(cmd[1]).and_then(|s| s.parse::<i64>().ok())|MSETEX's count of keys, not a key
 src/commands/ts_query.rs|String::from_utf8_lossy(&crate::key_bytes::bytes_of(k))|a series name in a reply label; the series key itself stays bytes
 src/commands/vector.rs|let name = match std::str::from_utf8(cmd[1])|FT.DROPINDEX's index name, not a key
 src/commands/vector.rs|let index_name = match std::str::from_utf8(cmd[1])|an FT index name, not a key

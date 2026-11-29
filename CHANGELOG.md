@@ -9,6 +9,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrading
 
+- **The default `bind` is `* -::*`: every IPv4 address, and every IPv6
+  address where the host has IPv6 (#1085).** A server started without `bind`
+  takes connections over IPv6 as well as IPv4. A firewall that covers only
+  IPv4 leaves the IPv6 port open: cover both, or set `bind` to the addresses
+  wanted (`bind 0.0.0.0` for IPv4 only). Protected mode applies over both:
+  with no password and no `bind` set, only loopback clients (`127.0.0.1`,
+  `::1`) are served. A host without IPv6 starts with the default, IPv4
+  only, with one line in the log. An IPv6 address in `bind` listens on IPv6
+  only (`IPV6_V6ONLY`, as in Redis): `bind ::` takes IPv6 clients only, and
+  `bind * ::*` takes both.
+
 - **A `GEO` field is known only from this release on (#1004).** Create one
   once every node runs this release, replicas first:
   - a snapshot (or a full sync) that holds an index with a `GEO` field is
@@ -271,6 +282,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy adds about a quarter of the FLOAT32 vectors' memory. `FT.INFO` shows it under
   `flat_int8_indexes`. x86_64 only.
 
+- **A smoke suite across nine client libraries (`scripts/client_smoke`,
+  the Client smoke suite workflow).** redis-py, valkey-glide, ioredis,
+  node-redis, Jedis, Lettuce, go-redis, StackExchange.Redis and redis-rs
+  each send the 99 commands of `cases.json` through their own command API,
+  over RESP2 and RESP3, to Redis 8.10.3 and to KiviDB. A client's replies
+  from KiviDB are compared with its replies from Redis, kinds included (a
+  map against an array, `true` against `1`), so a case needs no expected
+  value. The cases a client reads from KiviDB only are listed in
+  `reported.json`; any other difference fails. The job summary is a matrix
+  of clients and protocols. The workflow runs by hand only.
+
 - **`search-resp3-reply`: the shape of the search commands' RESP3 replies (#1021).**
   `auto` (the default) answers `FT.SEARCH`, `FT.AGGREGATE` (and its cursor), `FT.HYBRID`,
   `FT.INFO` and `FT._LIST` over RESP3 as Redis 8 does, a map, and a valkey-glide client
@@ -284,6 +306,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command line, and with `CONFIG SET`, which acts on
   connections already open; it belongs to the node, so in a cluster set every node alike. RESP2
   replies, a script's, and what the masters of a cluster tell one another are the same in each.
+  In the Redis shape the fixed names of the `FT.SEARCH` and `FT.AGGREGATE` replies (`attributes`,
+  `format`, `results`, `id`, `score`, `payload`, `sortkey`, `extra_attributes`, `values`,
+  `total_results`, `warning`), the value `STRING` and a warning's text are simple strings, as
+  Redis writes them, and so are the names in the replies of `FT.HYBRID` and `FT.PROFILE` and of
+  `FT.CONFIG GET`; field names and values, which come from the data, are bulk strings.
+  Under `redis.setresp(3)` a script reads each of these names as a status reply (a table with
+  `ok`), as from Redis.
 
 - **`FT.SEARCH … INFIELDS n field …` (part of #1004).** The query's text
   clauses look only in the fields named (by the name `AS` gave them), as in
@@ -711,6 +740,31 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`FT._LIST` and `FT.TAGVALS` answer a set, and `FT.SYNDUMP` a map,
+  over RESP3 (part of #1004).** As Redis 8.10.3 answers them: `FT._LIST`'s
+  index names are simple strings, and `FT.SYNDUMP` maps each term to its
+  synonym groups. `FT.TAGVALS` and `FT.SYNDUMP` answer so in every
+  `search-resp3-reply`; in the valkey shape `FT._LIST` stays an array of
+  simple strings. Over RESP2 `FT._LIST`'s names are simple strings too, as
+  Redis sends them; the other RESP2 replies are as they were.
+
+- **`bind` takes a list of addresses, as in Redis (#1085).** `bind
+  127.0.0.1 -::1`, `--bind "* -::*"`: `*` is every IPv4 address, `::*`
+  every IPv6 address, and an address written with a `-` in front is passed
+  over where the host does not have it. Every address of the list is
+  listened on, on both I/O models, for the plaintext port, the TLS port and
+  the cluster bus; `CONFIG SET port` and `tls-port` move them together.
+  An address without the `-` that cannot be listened on stops the server at
+  start-up, with a message that says why. `CONFIG GET bind` answers the list.
+  IPv6 clients are shown in brackets (`addr=[::1]:51234`), as Redis shows
+  them; `INFO replication` writes a replica's IPv6 address bare, as Redis
+  does. `REPLICAOF`, `MIGRATE` and `CLUSTER MEET` take an IPv6 address, and
+  cluster nodes talk over IPv6, with or without TLS; `CLUSTER NODES` and a
+  `MOVED` redirect write an IPv6 address bare (`::1:7000`), as Redis does. A
+  cluster node's own address is the first of its `bind` addresses when that
+  is not `*` or `::*`, unless `cluster-announce-ip` names one.
+  `CONFIG REWRITE` writes `bind` when one was set.
+
 - **An idle connection holds a few kilobytes.** A connection's read buffer
   starts at a small read's room (4 KiB) and its reply buffers start empty,
   on both I/O models. A read buffer grown for a burst goes back to that size
@@ -718,6 +772,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and on the Tokio loop also once the connection has been quiet for
   `query-buffer-idle-resize-after`. A pool of many idle connections counts
   that much less against `maxmemory`.
+
+- **`daemonize yes` in a configuration file is accepted (#1075).** A file
+  brought from Redis with `daemonize yes` starts the server, which reports
+  that the line has no effect: KiviDB runs in the foreground, under systemd,
+  Docker or a process supervisor. `daemonize no` is read quietly.
 
 - **A script's error reply begins `ERR`, as in Redis (#1054).** Redis
   makes `ERR` and the message of whatever a script raises with `error`.
@@ -2956,6 +3015,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ZPOPMIN`/`ZPOPMAX`/`ZRANDMEMBER`/`ZMPOP` (and `LMPOP`), `LIMIT` offsets
   and counts, `ZINTERCARD`'s `LIMIT` and `numkeys`: each now gets Redis's
   error.
+
+- **Integer arguments are read as Redis reads them, across the remaining
+  commands.** A count, an index, a time, a database number, a client id
+  or a number of keys is read in Redis's strict integer form: `+5`, `007`,
+  `-0`, a number with a space round it and `1.0` answer the integer error
+  of that argument, and the command does nothing. This covers the expiry
+  times of `SET`/`SETEX`/`PSETEX`/`GETEX`/`MSETEX` and of the `EXPIRE` and
+  `HEXPIRE` families, `HGETEX`/`HSETEX`/`HGETDEL`/`HPERSIST` and their
+  `numfields`, `LCS MINMATCHLEN`, the counts of `LPOP`/`RPOP`/`LREM`/`LPOS`/
+  `LMOVEM`/`SPOP`/`SRANDMEMBER`/`SINTERCARD`/`SUNIONCARD`/`SDIFFCARD`/`GEO*`
+  `COUNT`, `SELECT`/`MOVE`/`COPY ... DB`/`SWAPDB`, `RESTORE`'s time,
+  `IDLETIME` and `FREQ`, `SORT`'s `LIMIT`, `MIGRATE`'s database and timeout,
+  the streams commands (`XADD`/`XTRIM` thresholds and `LIMIT`, `COUNT` and
+  `BLOCK`, `XCLAIM`/`XAUTOCLAIM`/`XPENDING` idle times and counts,
+  `ENTRIESREAD`, `ENTRIESADDED`, `numids`), `WAIT`, `WAITAOF` (which reads
+  and checks all three arguments), `CLIENT KILL`/`LIST`/`UNBLOCK`/`PAUSE`/
+  `TRACKING`, `REPLICAOF`, `ACL GENPASS`, `LOLWUT`, `SLOWLOG GET`,
+  `MEMORY USAGE SAMPLES`, `HOTKEYS START`, the sizes, counts and limits of
+  `ARRING`/`ARLASTITEMS`/`ARSCAN`/`ARGREP`, the number of keys of
+  `EVAL`/`EVALSHA`/`FCALL`, the
+  slots of `CLUSTER ADDSLOTS`/`DELSLOTS`/`SETSLOT` and the port of `CLUSTER
+  MEET`, and the settings `CONFIG SET` reads as integers, whose error is
+  `argument couldn't be parsed into an integer`. A scan cursor is read as
+  Redis's `string2ull` reads it: a non-negative integer in the strict form,
+  or what `strtoull` takes (`+0`, `00`, `-0` and ` 0` are cursors, `-1` is
+  not). From the AOF and from a master's stream the write commands among
+  these (and `INCRBY`, `DECRBY`, `HINCRBY`, `SETBIT`, `BITFIELD`, `ZPOPMIN`/`ZPOPMAX`,
+  `ZMPOP`/`LMPOP`, `ZREMRANGEBYRANK`, `ZRANGESTORE`, `ZUNIONSTORE`/`ZINTERSTORE`/
+  `ZDIFFSTORE`) read `+5`, `007` and `-0` as
+  numbers too, and an `XADD` threshold that is no number trims nothing, so
+  that every record already written is applied.
 
 - **Scripts have the Lua 5.1 library functions Redis keeps (#898).**
   `table.getn`, `table.setn`, `table.maxn`, `table.foreach`, `table.foreachi`,

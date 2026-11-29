@@ -176,13 +176,15 @@ fn ft_list(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // The selected database's indexes, not the aliases that point at them.
     // Those of every database used to be listed (#447).
     let db = *ctx.selected_db;
-    let valkey = crate::commands::search::valkey_shape(ctx);
+    // Simple strings in every shape, as Redis and valkey-search send them:
+    // a set over RESP3, an array over RESP2.
+    let (resp, _) = crate::commands::search::search_shape(ctx);
     let items: Vec<Vec<u8>> = store
         .iter()
         .filter(|(key, def)| !crate::vector::is_alias(key, def) && def.db_index == db)
-        .map(|(key, _)| crate::commands::search::reply_name(key, valkey))
+        .map(|(key, _)| crate::commands::search::reply_name(key, true))
         .collect();
-    Some(resp_array(items))
+    Some(resp_set_for(resp, items))
 }
 
 fn ft_dropindex(ctx: &mut Ctx) -> Option<Vec<u8>> {
@@ -1001,7 +1003,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 else {
                     return;
                 };
-                if !crate::vector::matches_filter_doc(&def, &inner) {
+                if !crate::vector::matches_filter_doc(&def, key, &inner) {
                     return;
                 }
                 // The filter on the raw fields, before anything is turned into
@@ -1417,7 +1419,9 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
     values.sort_unstable();
 
     let items: Vec<Vec<u8>> = values.iter().map(|v| resp_bulk_str(v)).collect();
-    Some(resp_array(items))
+    // A set over RESP3, as Redis sends it, in every `search-resp3-reply`.
+    let resp = crate::commands::search::search_resp(ctx);
+    Some(resp_set_for(resp, items))
 }
 
 // ── FT.SYNUPDATE ─────────────────────────────────────────────────────────────
@@ -1532,8 +1536,11 @@ fn ft_syndump(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
     };
 
+    // A map of each term to its groups over RESP3, as Redis sends it, in
+    // every `search-resp3-reply`.
+    let resp = crate::commands::search::search_resp(ctx);
     if def.synonyms.is_empty() {
-        return Some(resp_array(vec![]));
+        return Some(resp_map_for(resp, vec![]));
     }
 
     // Invert: group_id → [term] becomes term → [group_id]
@@ -1560,7 +1567,7 @@ fn ft_syndump(ctx: &mut Ctx) -> Option<Vec<u8>> {
         out.push(resp_array(group_items));
     }
 
-    Some(resp_array(out))
+    Some(resp_map_for(resp, out))
 }
 
 // ── FT.SPELLCHECK ─────────────────────────────────────────────────────────────
@@ -2496,7 +2503,7 @@ fn backfill_new_vector_fields(ctx: &Ctx, index_name: &str, new_field_names: &[St
     let keeps_keys = !def.gives_ids();
     crate::vector::walk_documents(&ctx.store[def.db_index], &def, |key, inner| {
         // A document the index left out stays out.
-        if def.refusals.refused(key) || !crate::vector::matches_filter_doc(&def, &inner) {
+        if def.refusals.refused(key) || !crate::vector::matches_filter_doc(&def, key, &inner) {
             return;
         }
         if keeps_keys {

@@ -1,0 +1,8 @@
+# Tests of BullMQ's suite this harness does not compare (postprocess.py): each is reported as
+# skipped on both servers. One check a line, classname::name as in the JUnit vitest writes,
+# under a one-line `# reason` that holds until the next blank line.
+
+# BullMQ skips it itself (it.skip), on every server.
+tests/job_scheduler_stress.test.ts::Job Scheduler Stress > should upsert many times with different settings respecting the guarantees
+tests/script_loader.test.ts::scriptLoader > when using path mappings > mappings can be absolute based on project root
+tests/script_loader.test.ts::scriptLoader > when using path mappings > substitutes ~ with the project root

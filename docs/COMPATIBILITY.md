@@ -30,7 +30,16 @@ other files:
 ## Tested with
 
 - Redis's own test suite: [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md).
-- BullMQ's and Sidekiq's own test suites, and kill-and-restart soaks
+- Nine client libraries, over RESP2 and RESP3: redis-py, valkey-glide, ioredis, node-redis, Jedis,
+  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 99 commands to Redis 8.10 and to
+  KiviDB, and must get the same replies back, of the same kinds (a map, a set, a double), except for
+  the cases listed in `scripts/client_smoke/reported.json`: valkey-glide 2.6 cannot read Redis 8's
+  RESP3 search replies, and reads KiviDB's (`search-resp3-reply auto`). The Client smoke suite
+  workflow runs it by hand, against a server built from the branch it is started on unless it is given an image; the
+  clients are pinned to exact versions.
+- BullMQ's own test suite (its default config), on each release in the
+  [compatibility workflow](../.github/workflows/compat.yml) (`benchmarks/bullmq-compat/`).
+- Sidekiq's own test suite, and kill-and-restart soaks of BullMQ and Sidekiq
   (`scripts/client_compat/`).
 - LiteLLM's caches (exact and semantic), router counters and proxy rate limiter (the `lua` build for the
   proxy), with LiteLLM's own Redis tests: [benchmarks/litellm-compat/REPORT.md](../benchmarks/litellm-compat/REPORT.md)
@@ -341,7 +350,11 @@ other files:
   `hash_indexing_failures`; FT.INFO reports the failures under `Index
   Errors`, not per field (`field statistics`). Query
   `TIMEOUT` (or `search-timeout`) cuts a query short; `ON_TIMEOUT` or
-  `search-on-timeout` chooses a partial reply with a warning, or an error. `FT.CREATE … FILTER <expr>` restricts an index to matching documents (using the same expression engine as `FT.AGGREGATE`). `INT8`
+  `search-on-timeout` chooses a partial reply with a warning, or an error.
+  With neither set a query has no time limit, where Redis's default is
+  500 ms, so `FT.CONFIG GET TIMEOUT` answers `0` and Redis `500`.
+  `FT.CREATE … FILTER <expr>` restricts an index to matching documents
+  (using the same expression engine as `FT.AGGREGATE`). `INT8`
   and `UINT8` vectors aren't supported. Scores, `NOFREQS`, `PHONETIC`
   (`dm:en`, `dm:fr`, `dm:pt`, `dm:es`: the codes and the scores), the `~` and
   `-` of dialect 1 and the way `FT.AGGREGATE` writes numbers (12 significant
@@ -379,6 +392,15 @@ other files:
     Redis gives for a small group, while for a group of thousands of values
     (4,000 were compared) Redis's answer is an estimate, close to it but not
     the same.
+  - `FT.SPELLCHECK` scores a suggestion by the documents that hold it over
+    the documents in the index. Redis counts each time the term was indexed,
+    so writing a document again raises the score: with `sp:1` holding
+    `hello` and `sp:2` `world`, `FT.SPELLCHECK sp helo` scores `hello` 0.5,
+    and after `HSET sp:1 t hello` twice more Redis scores it 1.5.
+  - Without `RETURN`, `FT.SEARCH` gives a hash's fields in the order of
+    their names. Redis gives the `SORTBY` field first, then the fields in
+    the order they first appear across the page's documents, so the order
+    of one document's fields depends on which documents share its page.
 - A Redis RDB with search index definitions loads without them: run
   `FT.CREATE` again. Bloom filters load (RedisBloom 2.4 and later: Redis
   Stack 6.2 to 7.4, Redis 8), and so do Cuckoo filters, Count-min sketches

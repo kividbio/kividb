@@ -438,10 +438,7 @@ fn cmd_getkeysinslot(ctx: &Ctx) -> Vec<u8> {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let count: i64 = match std::str::from_utf8(ctx.cmd[3])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let count: i64 = match crate::commands::login::strict_integer(ctx.cmd[3]) {
         Some(n) => n,
         None => return resp_error("ERR value is not an integer or out of range"),
     };
@@ -791,10 +788,8 @@ fn node_description(
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
 fn parse_slot_arg(arg: &[u8]) -> Result<u16, Vec<u8>> {
-    let s = std::str::from_utf8(arg).map_err(|_| resp_error("ERR invalid slot"))?;
-    let n: i64 = s
-        .parse()
-        .map_err(|_| resp_error("ERR value is not an integer or out of range"))?;
+    let n: i64 = crate::commands::login::strict_integer(arg)
+        .ok_or_else(|| resp_error("ERR value is not an integer or out of range"))?;
     if !(0..CLUSTER_SLOTS as i64).contains(&n) {
         return Err(resp_error(&format!(
             "ERR Invalid slot {n}, must be between 0 and {}",
@@ -802,6 +797,16 @@ fn parse_slot_arg(arg: &[u8]) -> Result<u16, Vec<u8>> {
         )));
     }
     Ok(n as u16)
+}
+
+/// A slot as Redis's `getSlotOrReply` reads it, for the commands that name
+/// slots to take or give up: an integer from 0 to 16383, or `Invalid or out
+/// of range slot`.
+fn parse_slot_of_command(arg: &[u8]) -> Result<u16, Vec<u8>> {
+    crate::commands::login::strict_integer(arg)
+        .filter(|n| (0..CLUSTER_SLOTS as i64).contains(n))
+        .map(|n| n as u16)
+        .ok_or_else(|| resp_error("ERR Invalid or out of range slot"))
 }
 
 fn format_flags_for_nodes(f: NodeFlags) -> String {
@@ -890,7 +895,7 @@ fn cmd_addslots(ctx: &mut Ctx) -> Vec<u8> {
     // state on a parse error.
     let mut slots: Vec<u16> = Vec::with_capacity(cmd.len() - 2);
     for arg in &cmd[2..] {
-        match parse_slot_arg(arg) {
+        match parse_slot_of_command(arg) {
             Ok(s) => slots.push(s),
             Err(e) => return e,
         }
@@ -926,7 +931,7 @@ fn cmd_delslots(state: &ClusterState, cmd: &[&[u8]]) -> Vec<u8> {
     }
     let mut slots: Vec<u16> = Vec::with_capacity(cmd.len() - 2);
     for arg in &cmd[2..] {
-        match parse_slot_arg(arg) {
+        match parse_slot_of_command(arg) {
             Ok(s) => slots.push(s),
             Err(e) => return e,
         }
@@ -965,11 +970,11 @@ fn cmd_addslotsrange(ctx: &mut Ctx) -> Vec<u8> {
     let mut ranges: Vec<(u16, u16)> = Vec::new();
     let mut i = 2;
     while i + 1 < cmd.len() {
-        let start = match parse_slot_arg(cmd[i]) {
+        let start = match parse_slot_of_command(cmd[i]) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let end = match parse_slot_arg(cmd[i + 1]) {
+        let end = match parse_slot_of_command(cmd[i + 1]) {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -1017,11 +1022,11 @@ fn cmd_delslotsrange(state: &ClusterState, cmd: &[&[u8]]) -> Vec<u8> {
     let mut ranges: Vec<(u16, u16)> = Vec::new();
     let mut i = 2;
     while i + 1 < cmd.len() {
-        let start = match parse_slot_arg(cmd[i]) {
+        let start = match parse_slot_of_command(cmd[i]) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let end = match parse_slot_arg(cmd[i + 1]) {
+        let end = match parse_slot_of_command(cmd[i + 1]) {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -1125,10 +1130,7 @@ fn cmd_set_config_epoch(state: &ClusterState, cmd: &[&[u8]]) -> Vec<u8> {
     if cmd.len() != 3 {
         return resp_error("ERR wrong number of arguments for 'cluster|set-config-epoch' command");
     }
-    let new_epoch: i64 = match std::str::from_utf8(cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let new_epoch: i64 = match crate::commands::login::strict_integer(cmd[2]) {
         Some(n) => n,
         None => return resp_error("ERR value is not an integer or out of range"),
     };
@@ -1171,12 +1173,17 @@ fn cmd_meet(ctx: &mut Ctx) -> Vec<u8> {
         Ok(s) => s.to_string(),
         Err(_) => return resp_error("ERR invalid IP"),
     };
-    let client_port: u16 = match std::str::from_utf8(cmd[3])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(p) => p,
-        None => return resp_error("ERR invalid port"),
+    let client_port: u16 = match crate::commands::login::strict_integer(cmd[3]) {
+        Some(p) => match u16::try_from(p) {
+            Ok(p) => p,
+            Err(_) => return resp_error("ERR invalid port"),
+        },
+        None => {
+            return resp_error(&format!(
+                "ERR Invalid base port specified: {}",
+                String::from_utf8_lossy(cmd[3])
+            ));
+        }
     };
     let bus_port: u16 = if cmd.len() == 5 {
         match std::str::from_utf8(cmd[4])
@@ -1600,7 +1607,7 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
     if cmd.len() < 4 {
         return resp_error("ERR wrong number of arguments for 'cluster|setslot' command");
     }
-    let slot: u16 = match parse_slot_arg(cmd[2]) {
+    let slot: u16 = match parse_slot_of_command(cmd[2]) {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -2162,16 +2169,12 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
     else {
         return resp_error("ERR invalid port");
     };
-    let Some(dest_db) = std::str::from_utf8(cmd[4])
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+    let Some(dest_db) =
+        crate::commands::login::strict_integer(cmd[4]).and_then(|n| usize::try_from(n).ok())
     else {
         return resp_error("ERR value is not an integer or out of range");
     };
-    let timeout = match std::str::from_utf8(cmd[5])
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-    {
+    let timeout = match crate::commands::login::strict_integer(cmd[5]) {
         // Redis treats a non-positive timeout as one second.
         Some(ms) if ms > 0 => Duration::from_millis(ms as u64),
         Some(_) => Duration::from_secs(1),
@@ -2301,7 +2304,7 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
     }
 
     // ── Send ─────────────────────────────────────────────────────────────
-    let addr = format!("{host}:{port}");
+    let addr = crate::config::host_port(host, port);
     // A connection kept from an earlier call to the same target, opened
     // with the same `AUTH` and TLS setup, and still open; else a new one
     // (#726). See `cluster::migrate_conns`: nothing written on it has been

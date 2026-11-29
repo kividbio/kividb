@@ -89,9 +89,11 @@ fn start_with(args: &[&str], stdin: Option<&str>) -> Server {
         command
             .current_dir(&path)
             .args(args)
-            .args(["--port", &p.to_string(), "--bind", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .stderr(log);
+            .args(["--port", &p.to_string()]);
+        if !args.contains(&"--bind") {
+            command.args(["--bind", "127.0.0.1"]);
+        }
+        command.stdout(Stdio::null()).stderr(log);
         if stdin.is_some() {
             command.stdin(Stdio::piped());
         } else {
@@ -410,11 +412,10 @@ fn no_refusal_prints_a_password() {
 }
 
 #[test]
-fn bind_with_several_addresses_warns_as_the_config_file_does() {
-    let server = start_with(&["--bind", "127.0.0.1", "::1"], None);
+fn bind_lists_several_addresses_as_the_config_file_does() {
+    let server = start_with(&["--bind", "127.0.0.1", "-::1"], None);
+    let bind = server.config(None, "bind");
+    assert!(bind.contains("127.0.0.1 -::1"), "{bind}");
     let log = server.log();
-    assert!(
-        log.contains("'bind' lists 2 addresses; KiviDB listens on one, and uses '127.0.0.1'"),
-        "{log}"
-    );
+    assert!(!log.contains("'bind'"), "{log}");
 }

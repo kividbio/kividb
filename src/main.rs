@@ -748,25 +748,6 @@ fn run_tokio(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
         .block_on(async_main_tokio(config, started_at))
 }
 
-/// What to tell the operator when the client port cannot be listened on.
-fn cant_listen(addr: &SocketAddr, e: &std::io::Error) -> String {
-    let hint = match e.kind() {
-        std::io::ErrorKind::AddrInUse => {
-            "Another process — often another KiviDB or Redis — is using the port. Stop it, or \
-             start this server with another --port"
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            "Ports below 1024 need privileges; use a higher --port, or grant \
-             CAP_NET_BIND_SERVICE"
-        }
-        std::io::ErrorKind::AddrNotAvailable => {
-            "The bind address is not an address of this machine; check --bind"
-        }
-        _ => "Check --bind and --port",
-    };
-    format!("Can't listen on {addr}: {e}. {hint}")
-}
-
 /// Make sure nothing else is listening on `addr`, and keep other KiviDBs off
 /// it for as long as the returned claim lives (the life of the process).
 ///
@@ -805,13 +786,9 @@ fn claim_port(addr: &SocketAddr) -> std::io::Result<Option<std::os::unix::net::U
     };
     let started = Instant::now();
     loop {
-        let probe = socket2::Socket::new(
-            socket2::Domain::for_address(*addr),
-            socket2::Type::STREAM,
-            None,
-        )?;
-        // As the workers' sockets: a port in TIME_WAIT after a restart is free.
-        probe.set_reuse_address(true)?;
+        // As the workers' sockets: a port in TIME_WAIT after a restart is
+        // free, and an IPv6 one takes IPv6 only.
+        let probe = crate::listen::socket(*addr)?;
         match probe.bind(&(*addr).into()) {
             Ok(()) => return Ok(claim),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && started.elapsed() < patience => {
@@ -822,22 +799,16 @@ fn claim_port(addr: &SocketAddr) -> std::io::Result<Option<std::os::unix::net::U
     }
 }
 
-/// Log that clients are taken on `addr`, or with port 0 that they are not.
-fn ready(addr: &SocketAddr) {
-    if addr.port() == 0 {
+/// Log that clients are taken on each of `addrs`, or with port 0 that they
+/// are not.
+fn ready(addrs: &[SocketAddr], port: u16) {
+    if port == 0 {
         log_info!("No plaintext port (port 0): accepting TLS connections only");
     } else {
-        log_info!("Ready to accept connections on {addr}");
+        for addr in addrs {
+            log_info!("Ready to accept connections on {addr}");
+        }
     }
-}
-
-/// The client listener, or a fatal error that says what to do about it.
-#[allow(dead_code)]
-async fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    TcpListener::bind(addr).await.map_err(|e| {
-        let message = cant_listen(&addr, &e);
-        std::io::Error::new(e.kind(), message)
-    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1227,24 +1198,40 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     );
     start_configured_replication(&config, &cluster_state, &replica_starter);
 
-    let addr: SocketAddr = config.addr().parse::<SocketAddr>()?;
-
     // The workers share the port with SO_REUSEPORT, and so could a second
     // KiviDB started on it by mistake: it would come up "ready", and the
     // kernel would hand each of the two a share of the clients. Claim the
-    // port first, and refuse to start if it is taken — as Redis would.
+    // port first, at each address of `bind`, and refuse to start if it is
+    // taken — as Redis would. An optional address the host does not have is
+    // passed over here, once, and the workers listen on the others.
     // Port 0: no plaintext port, until `CONFIG SET port` opens one.
-    let _port_claim = if addr.port() == 0 {
-        None
-    } else {
-        match claim_port(&addr) {
-            Ok(claim) => claim,
-            Err(e) => {
-                log_fatal!("{}", cant_listen(&addr, &e));
-                std::process::exit(1);
+    let mut addrs: Vec<(SocketAddr, bool)> = Vec::new();
+    let mut _port_claims = Vec::new();
+    for each in config.bind_addrs()? {
+        let addr = SocketAddr::new(each.ip, config.port);
+        if config.port != 0 {
+            match claim_port(&addr) {
+                Ok(claim) => _port_claims.push(claim),
+                Err(e) if each.optional && crate::listen::is_unavailable(&e) => {
+                    crate::listen::passed_over(&addr, &e);
+                    continue;
+                }
+                Err(e) => {
+                    log_fatal!("{}", crate::listen::cant_listen(&addr, &e));
+                    std::process::exit(1);
+                }
             }
         }
-    };
+        addrs.push((addr, each.optional));
+    }
+    if addrs.is_empty() {
+        log_fatal!(
+            "Can't listen on any address of bind '{}': each was passed over",
+            config.bind
+        );
+        std::process::exit(1);
+    }
+    let addrs = Arc::new(addrs);
 
     // Spawn one OS thread per worker. Each thread runs its own
     // tokio_uring runtime — single-threaded, no cross-thread task stealing.
@@ -1317,6 +1304,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
             let cluster_state = Arc::clone(&cluster_state);
             let monitor_registry = Arc::clone(&monitor_registry);
             let tracking_table = Arc::clone(&tracking_table);
+            let addrs = Arc::clone(&addrs);
             crate::cpus::spawn(move || {
                 // Its connections wait for long work sent off it (#762).
                 crate::deferred::mark_ring_thread();
@@ -1328,28 +1316,34 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     server_uring::worker_runtime().start(async move {
-                        // Port 0: none, until `CONFIG SET port` opens one.
-                        let listener = (addr.port() != 0).then(|| {
-                            let socket =
-                                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                                    .unwrap();
-                            socket.set_reuse_address(true).unwrap();
-                            socket.set_reuse_port(true).unwrap();
-                            socket.set_nonblocking(true).unwrap();
-                            if let Err(e) = socket.bind(&addr.into()).and_then(|()| socket.listen(1024)) {
-                                log_fatal!("{}", cant_listen(&addr, &e));
-                                std::process::exit(1);
-                            }
-                            tokio_uring::net::TcpListener::from_std(socket.into())
-                        });
-                        // `CONFIG SET port` moves it.
-                        let mut listener = crate::listen::UringListener::new(
-                            listener,
-                            crate::listen::server_of(&config),
-                            addr,
-                        );
+                        // A socket of this worker's at each address. Port 0:
+                        // none, until `CONFIG SET port` opens one, which moves
+                        // them.
+                        let listeners: Vec<_> = addrs
+                            .iter()
+                            .map(|&(addr, optional)| {
+                                let socket = (addr.port() != 0).then(|| {
+                                    match crate::listen::open(addr, true) {
+                                        Ok(socket) => tokio_uring::net::TcpListener::from_std(socket),
+                                        Err(e) => {
+                                            log_fatal!("{}", crate::listen::cant_listen(&addr, &e));
+                                            std::process::exit(1);
+                                        }
+                                    }
+                                });
+                                crate::listen::UringListener::new(
+                                    socket,
+                                    crate::listen::server_of(&config),
+                                    addr,
+                                    optional,
+                                )
+                            })
+                            .collect();
                         static READY: std::sync::Once = std::sync::Once::new();
-                        READY.call_once(|| ready(&addr));
+                        READY.call_once(|| {
+                            let listed: Vec<SocketAddr> = addrs.iter().map(|&(addr, _)| addr).collect();
+                            ready(&listed, config.port);
+                        });
 
                         /// One connection in a worker's count, until it is dropped.
                         struct Counted(Arc<Vec<std::sync::atomic::AtomicUsize>>, usize);
@@ -1446,81 +1440,101 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                             });
                         }
 
-                        loop {
-                            // Shutting down: accept nothing more, and keep
-                            // serving the connections this worker has until
-                            // the process ends. Returning ended this worker's
-                            // runtime and every connection on it, a replica's
-                            // among them, before the shutdown had sent that
-                            // replica the end of the stream (#306).
-                            if shutdown.load(Ordering::Relaxed) {
-                                std::future::pending::<()>().await;
-                                return;
-                            }
+                        // One accept loop for each address of `bind`: the first
+                        // runs here, the others beside it on this worker. Each
+                        // has a socket of its own on the port (SO_REUSEPORT).
+                        let accept_on = move |mut listener: crate::listen::UringListener| {
+                            let shutdown = Arc::clone(&shutdown);
+                            let admitting = Arc::clone(&admitting);
+                            let loads = Arc::clone(&loads);
+                            let inboxes = Arc::clone(&inboxes);
+                            let start_client = std::rc::Rc::clone(&start_client);
+                            async move {
+                                loop {
+                                    // Shutting down: accept nothing more, and keep
+                                    // serving the connections this worker has until
+                                    // the process ends. Returning ended this worker's
+                                    // runtime and every connection on it, a replica's
+                                    // among them, before the shutdown had sent that
+                                    // replica the end of the stream (#306).
+                                    if shutdown.load(Ordering::Relaxed) {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
 
-                            let (stream, peer_addr) = match listener.accept().await {
-                                Ok(v) => v,
-                                // Its port was stopped for the shutdown.
-                                // The connections open here are served, as
-                                // the final snapshot lets them, until the
-                                // process ends.
-                                Err(_) if shutdown.load(Ordering::Relaxed) => {
-                                    std::future::pending::<()>().await;
-                                    return;
-                                }
-                                Err(e) => {
-                                    log_throttled!(10, crate::loglevel::WARN, "Accept error: {e} — if this is \"Too many open files\", raise the open-file limit (ulimit -n, or LimitNOFILE= under systemd)");
-                                    continue;
-                                }
-                            };
-                            let Some(mut slot) = crate::client_registry::admit(&admitting) else {
-                                tokio_uring::spawn(async move {
-                                    let _ = stream
-                                        .write_all(crate::client_registry::TOO_MANY_CLIENTS.to_vec())
-                                        .await;
-                                });
-                                continue;
-                            };
-                            crate::stats::TOTAL_CONNECTIONS_RECEIVED
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let (stream, peer_addr) = match listener.accept().await {
+                                        Ok(v) => v,
+                                        // Its port was stopped for the shutdown.
+                                        // The connections open here are served, as
+                                        // the final snapshot lets them, until the
+                                        // process ends.
+                                        Err(_) if shutdown.load(Ordering::Relaxed) => {
+                                            std::future::pending::<()>().await;
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            log_throttled!(10, crate::loglevel::WARN, "Accept error: {e} — if this is \"Too many open files\", raise the open-file limit (ulimit -n, or LimitNOFILE= under systemd)");
+                                            continue;
+                                        }
+                                    };
+                                    let Some(mut slot) = crate::client_registry::admit(&admitting) else {
+                                        tokio_uring::spawn(async move {
+                                            let _ = stream
+                                                .write_all(crate::client_registry::TOO_MANY_CLIENTS.to_vec())
+                                                .await;
+                                        });
+                                        continue;
+                                    };
+                                    crate::stats::TOTAL_CONNECTIONS_RECEIVED
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                            if shutdown.load(Ordering::Relaxed) {
-                                std::future::pending::<()>().await;
-                                return;
-                            }
+                                    if shutdown.load(Ordering::Relaxed) {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
 
-                            let mut peer_addr_str = peer_addr.to_string();
-                            let mine = loads[worker].fetch_add(1, Ordering::Relaxed) + 1;
-                            let (least, fewest) = loads
-                                .iter()
-                                .map(|load| load.load(Ordering::Relaxed))
-                                .enumerate()
-                                .min_by_key(|(_, load)| *load)
-                                .unwrap_or((worker, mine));
-                            if least != worker && fewest + 1 < mine {
-                                use std::os::fd::{AsRawFd, FromRawFd};
-                                // The other worker is given a second handle
-                                // on the socket, and this one's is closed.
-                                // SAFETY: the stream's descriptor is open, and
-                                // the copy is owned by nothing else.
-                                let copy = unsafe { libc::dup(stream.as_raw_fd()) };
-                                if copy >= 0 {
-                                    let passed = unsafe { std::net::TcpStream::from_raw_fd(copy) };
-                                    loads[worker].fetch_sub(1, Ordering::Relaxed);
-                                    loads[least].fetch_add(1, Ordering::Relaxed);
-                                    match inboxes[least].send((passed, peer_addr_str, slot)) {
-                                        Ok(()) => continue,
-                                        Err(tokio::sync::mpsc::error::SendError((_, peer, back))) => {
-                                            // That worker has gone: it stays here.
-                                            loads[least].fetch_sub(1, Ordering::Relaxed);
-                                            loads[worker].fetch_add(1, Ordering::Relaxed);
-                                            peer_addr_str = peer;
-                                            slot = back;
+                                    let mut peer_addr_str = peer_addr.to_string();
+                                    let mine = loads[worker].fetch_add(1, Ordering::Relaxed) + 1;
+                                    let (least, fewest) = loads
+                                        .iter()
+                                        .map(|load| load.load(Ordering::Relaxed))
+                                        .enumerate()
+                                        .min_by_key(|(_, load)| *load)
+                                        .unwrap_or((worker, mine));
+                                    if least != worker && fewest + 1 < mine {
+                                        use std::os::fd::{AsRawFd, FromRawFd};
+                                        // The other worker is given a second handle
+                                        // on the socket, and this one's is closed.
+                                        // SAFETY: the stream's descriptor is open, and
+                                        // the copy is owned by nothing else.
+                                        let copy = unsafe { libc::dup(stream.as_raw_fd()) };
+                                        if copy >= 0 {
+                                            let passed = unsafe { std::net::TcpStream::from_raw_fd(copy) };
+                                            loads[worker].fetch_sub(1, Ordering::Relaxed);
+                                            loads[least].fetch_add(1, Ordering::Relaxed);
+                                            match inboxes[least].send((passed, peer_addr_str, slot)) {
+                                                Ok(()) => continue,
+                                                Err(tokio::sync::mpsc::error::SendError((_, peer, back))) => {
+                                                    // That worker has gone: it stays here.
+                                                    loads[least].fetch_sub(1, Ordering::Relaxed);
+                                                    loads[worker].fetch_add(1, Ordering::Relaxed);
+                                                    peer_addr_str = peer;
+                                                    slot = back;
+                                                }
+                                            }
                                         }
                                     }
+                                    start_client(stream, peer_addr_str, slot);
                                 }
                             }
-                            start_client(stream, peer_addr_str, slot);
+                        };
+                        let mut listeners = listeners.into_iter();
+                        let first = listeners.next();
+                        for other in listeners {
+                            tokio_uring::spawn(accept_on(other));
+                        }
+                        if let Some(first) = first {
+                            accept_on(first).await;
                         }
                     });
                 }));
@@ -1716,7 +1730,7 @@ async fn async_main_tokio(
     started_at: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     log_info!("Shards per DB  : {}", store::num_shards());
-    log_info!("Bind address   : {}", config.addr());
+    log_info!("Bind address   : {} (port {})", config.bind, config.port);
 
     // Before the store holds a key: from here on a key's shard is its slot's.
     if config.cluster_enabled {
@@ -1806,8 +1820,8 @@ async fn async_main_tokio(
         std::process::exit(1);
     }
 
-    let addr: SocketAddr = config.addr().parse()?;
-    let mut listener_early: Option<TcpListener> = None;
+    let bind = config.bind_addrs()?;
+    let mut listener_early: Option<Vec<crate::listen::Opened>> = None;
 
     // Try native KDB format first, fall back to Redis RDB. Replicas load
     // too — see the note at the same point in `run_uring`.
@@ -1884,16 +1898,23 @@ async fn async_main_tokio(
         }
         if !loaded.index_names.is_empty() {
             vector::SNAPSHOT_INDEX_REBUILD.store(true, std::sync::atomic::Ordering::Release);
-            if addr.port() != 0 {
-                listener_early = Some(bind_listener(addr).await?);
+            let mut listening = String::new();
+            if config.port != 0 {
+                let opened = crate::listen::open_all(&bind, config.port)?;
+                listening = opened
+                    .iter()
+                    .map(|each| each.addr.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                listener_early = Some(opened);
             }
             if loaded.hnsw_loaded {
                 log_info!(
-                    "Listening on {addr} — HNSW graph(s) loaded from snapshot; running text/numeric index pass in background"
+                    "Listening on {listening} — HNSW graph(s) loaded from snapshot; running text/numeric index pass in background"
                 );
             } else {
                 log_info!(
-                    "Listening on {addr} — rebuilding {} search index(es) in the background (most commands return LOADING until rebuild finishes; see INFO logs for progress)",
+                    "Listening on {listening} — rebuilding {} search index(es) in the background (most commands return LOADING until rebuild finishes; see INFO logs for progress)",
                     loaded.index_names.len()
                 );
             }
@@ -1959,19 +1980,19 @@ async fn async_main_tokio(
 
     // ONE listener — tokio's multi-thread runtime handles distribution
     // Port 0: none, until `CONFIG SET port` opens one.
-    let listener = match listener_early {
-        Some(l) => Some(l),
-        None if addr.port() == 0 => None,
-        None => Some(bind_listener(addr).await?),
+    // A socket at each address of `bind`.
+    let opened = match listener_early {
+        Some(opened) => opened,
+        None => crate::listen::open_all(&bind, config.port)?,
     };
-    // `CONFIG SET port` moves it.
-    let mut listener = crate::listen::Listener::new(
-        listener,
-        addr,
+    let listed: Vec<SocketAddr> = opened.iter().map(|each| each.addr).collect();
+    // `CONFIG SET port` moves them.
+    let mut listener = crate::listen::Listeners::new(
+        opened,
         crate::listen::server_of(&config),
         crate::listen::Kind::Plain,
-    );
-    ready(&addr);
+    )?;
+    ready(&listed, config.port);
 
     // Also with no TLS port: `CONFIG SET tls-port` opens one.
     #[cfg(feature = "tls")]

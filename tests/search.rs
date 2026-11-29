@@ -6033,18 +6033,33 @@ fn ft_create_filter_hash_and_json_and_vector_only() {
         V::Arr(vec![V::Int(1), V::Str("flt_doc:2".into())])
     );
 
-    // ON JSON with alias and unindexed field
+    // ON JSON with alias and schema TAG boolean
     assert!(
-        c.cmd(&["JSON.SET", "flt_j:1", "$", r#"{"price": 25, "active": 1}"#])
-            .ok()
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:1",
+            "$",
+            r#"{"price": 25, "active": true}"#
+        ])
+        .ok()
     );
     assert!(
-        c.cmd(&["JSON.SET", "flt_j:2", "$", r#"{"price": 5, "active": 1}"#])
-            .ok()
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:2",
+            "$",
+            r#"{"price": 5, "active": true}"#
+        ])
+        .ok()
     );
     assert!(
-        c.cmd(&["JSON.SET", "flt_j:3", "$", r#"{"price": 30, "active": 0}"#])
-            .ok()
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:3",
+            "$",
+            r#"{"price": 30, "active": false}"#
+        ])
+        .ok()
     );
     assert!(
         c.cmd(&[
@@ -6062,6 +6077,10 @@ fn ft_create_filter_hash_and_json_and_vector_only() {
             "AS",
             "price",
             "NUMERIC",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
         ])
         .ok()
     );
@@ -6070,7 +6089,7 @@ fn ft_create_filter_hash_and_json_and_vector_only() {
         V::Arr(vec![V::Int(1), V::Str("flt_j:1".into())])
     );
     // JSON document leaves the index when updated so it no longer matches.
-    assert!(c.cmd(&["JSON.SET", "flt_j:1", "$.active", "0"]).ok());
+    assert!(c.cmd(&["JSON.SET", "flt_j:1", "$.active", "false"]).ok());
     assert_eq!(
         c.cmd(&["FT.SEARCH", "idx_flt_json", "*", "NOCONTENT"]),
         V::Arr(vec![V::Int(0)])
@@ -6316,4 +6335,166 @@ fn ft_create_filter_hash_and_json_and_vector_only() {
         Some(&V::Str("@status == \"published\" && @views >= 50".into()))
     );
     assert!(matches!(c.cmd(&["HELLO", "2"]), V::Arr(_)));
+}
+
+#[test]
+fn ft_create_filter_redis_8_10_3_edge_cases() {
+    let mut c = own_conn();
+
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "r8:1",
+            "status",
+            "published",
+            "views",
+            "100",
+            "title",
+            "a"
+        ]),
+        V::Int(3)
+    );
+    assert!(
+        c.cmd(&["JSON.SET", "rj:1", "$", r#"{"active": true, "n": 5}"#])
+            .ok()
+    );
+
+    let check_hash = |c: &mut Conn, idx: &str, filter: &str, expected: &[&str]| {
+        assert!(
+            c.cmd(&[
+                "FT.CREATE",
+                idx,
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "r8:",
+                "FILTER",
+                filter,
+                "SCHEMA",
+                "title",
+                "TEXT",
+            ])
+            .ok(),
+            "create {idx}"
+        );
+        let res = c.cmd(&["FT.SEARCH", idx, "*", "NOCONTENT"]);
+        let mut want = vec![V::Int(expected.len() as i64)];
+        want.extend(expected.iter().map(|k| V::Str((*k).into())));
+        assert_eq!(res, V::Arr(want), "filter={filter}");
+    };
+
+    // 1. @x != 1 when no document has x -> 0 documents; exists / !exists still work.
+    check_hash(&mut c, "r8_ne_missing", "@x != 1", &[]);
+    check_hash(&mut c, "r8_exists_missing", "exists(@x)", &[]);
+    check_hash(&mut c, "r8_not_exists_missing", "!exists(@x)", &["r8:1"]);
+
+    // 2. @status <= 50 when status holds text -> 0 documents
+    check_hash(&mut c, "r8_text_le_num", "@status <= 50", &[]);
+
+    // 3. @views > "abc" -> 0 documents
+    check_hash(&mut c, "r8_num_gt_text", "@views > \"abc\"", &[]);
+
+    // 8. @__key == "r8:1" -> r8:1
+    check_hash(&mut c, "r8_key", "@__key == \"r8:1\"", &["r8:1"]);
+
+    // 4. JSON, @active == 1, active not in the schema -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_no_schema",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == 1",
+            "SCHEMA",
+            "$.n",
+            "AS",
+            "n",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_no_schema", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // 5. JSON, @active == 1, $.active AS active TAG -> rj:1
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_tag_one",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == 1",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_tag_one", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("rj:1".into())])
+    );
+
+    // 6. JSON, @active == "true", active as TAG -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_tag_true_str",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == \"true\"",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_tag_true_str", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // 7. JSON, @n > 2, n not in the schema -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_n_no_schema",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@n > 2",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_n_no_schema", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
 }

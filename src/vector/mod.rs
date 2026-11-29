@@ -1508,7 +1508,7 @@ impl IndexSchema {
 pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[String]) {
     walk_documents(db, def, |key, inner| {
         // A document the index left out stays out.
-        if def.refusals.refused(key) || !matches_filter_doc(def, &inner) {
+        if def.refusals.refused(key) || !matches_filter_doc(def, key, &inner) {
             return;
         }
         let language = def.language_of(key, &inner);
@@ -1545,7 +1545,7 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
     def.postings.write().add_fields(added);
     let json = matches!(def.on, IndexOn::Json);
     walk_documents(db, def, |key, inner| {
-        if !matches_filter_doc(def, &inner) {
+        if !matches_filter_doc(def, key, &inner) {
             return;
         }
         // A GEO field added whose value is no point: the document leaves the
@@ -1787,7 +1787,7 @@ pub fn backfill_from_db_progress(
                 keys_matched
             );
         }
-        if !matches_filter_doc(def, &inner) {
+        if !matches_filter_doc(def, key, &inner) {
             return;
         }
         // A GEO field whose value is no point: the document is left out, as
@@ -1874,7 +1874,7 @@ pub fn backfill_from_db_progress(
                     .peek(&*raw)
                     .and_then(|value| doc_fields(&def.on, &def.fields, value))
                     .and_then(|inner| {
-                        if !matches_filter_doc(def, &inner) {
+                        if !matches_filter_doc(def, &key, &inner) {
                             return None;
                         }
                         inner
@@ -2725,7 +2725,6 @@ pub fn maybe_index_json(
             &fields,
             Write::Whole,
             &[],
-            Some(doc),
         );
     }
 }
@@ -2843,14 +2842,7 @@ pub fn reindex_key_naming(
                         ))
                     })
                     .collect();
-                index_fields(
-                    def,
-                    &crate::key_bytes::text_of(key),
-                    &pairs,
-                    how,
-                    named,
-                    None,
-                );
+                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named);
             }
             (IndexOn::Hash, Some(crate::types::KiviDBValue::HashEx(hash))) => {
                 let pairs: Vec<(String, Arc<[u8]>)> = hash
@@ -2864,26 +2856,11 @@ pub fn reindex_key_naming(
                         ))
                     })
                     .collect();
-                index_fields(
-                    def,
-                    &crate::key_bytes::text_of(key),
-                    &pairs,
-                    how,
-                    named,
-                    None,
-                );
+                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named);
             }
             (IndexOn::Json, Some(crate::types::KiviDBValue::Json(doc))) => {
-                let doc = doc.read();
-                let fields = schema_names(project_json(&def.fields, &doc));
-                index_fields(
-                    def,
-                    &crate::key_bytes::text_of(key),
-                    &fields,
-                    how,
-                    named,
-                    Some(&doc),
-                );
+                let fields = schema_names(project_json(&def.fields, &doc.read()));
+                index_fields(def, &crate::key_bytes::text_of(key), &fields, how, named);
             }
             _ => unindex_from(def, &crate::key_bytes::text_of(key)),
         }
@@ -3008,11 +2985,11 @@ fn maybe_index_in(
                 } else {
                     Write::Refresh
                 };
-                index_fields(def, &key_text, all_fields, eff_how, &named, None);
+                index_fields(def, &key_text, all_fields, eff_how, &named);
                 continue;
             }
         }
-        index_fields(def, &key_text, fields, how, &[], None);
+        index_fields(def, &key_text, fields, how, &[]);
     }
 }
 
@@ -3204,13 +3181,12 @@ fn index_fields(
     fields: &[(String, Arc<[u8]>)],
     how: Write,
     named: &[&[u8]],
-    json_doc: Option<&crate::json_tree::Value>,
 ) {
     #[cfg(test)]
     crate::test_hooks::at("index_fields: fields read");
     let whole = how != Write::Fields;
 
-    if !matches_filter_pairs(def, fields, json_doc) {
+    if !matches_filter_pairs(def, key, fields) {
         unindex_from(def, key);
         return;
     }
@@ -3402,78 +3378,58 @@ fn unindex_vector(live: &LiveIndex, key: &str) {
 
 /// Why `fields` keep their document out of `def`, if they do: a GEO field
 /// whose value is no point (`geo::points`).
-fn bytes_to_expr_value(bytes: &[u8]) -> crate::commands::expr::Value {
+fn bytes_to_expr_value(bytes: &[u8], json: bool) -> crate::commands::expr::Value {
     match std::str::from_utf8(bytes) {
+        Ok("true") if json => crate::commands::expr::Value::Bool(true),
+        Ok("false") if json => crate::commands::expr::Value::Bool(false),
         Ok(s) => crate::commands::expr::Value::Str(s.to_owned()),
         Err(_) => crate::commands::expr::Value::Nil,
     }
 }
 
-fn json_value_to_expr(val: &crate::json_tree::Value) -> crate::commands::expr::Value {
-    use crate::commands::expr::Value as ExprVal;
-    use crate::json_tree::Value as JsonVal;
-    match val {
-        JsonVal::String(s) => ExprVal::Str(s.clone()),
-        JsonVal::Number(n) => ExprVal::Str(n.to_string()),
-        JsonVal::Bool(b) => ExprVal::Bool(*b),
-        _ => ExprVal::Nil,
-    }
-}
-
-fn lookup_json_field(doc: &crate::json_tree::Value, name: &str) -> crate::commands::expr::Value {
-    if let crate::json_tree::Value::Object(map) = doc
-        && let Some(v) = map.get(name)
-    {
-        return json_value_to_expr(v);
-    }
-    crate::commands::expr::Value::Nil
-}
-
 /// Whether `doc` satisfies `def.filter_expr` (always `true` when no `FILTER` is set).
-pub fn matches_filter_doc(def: &IndexDef, doc: &DocFields<'_>) -> bool {
+pub fn matches_filter_doc(def: &IndexDef, key: &str, doc: &DocFields<'_>) -> bool {
     let Some(expr) = &def.filter_expr else {
         return true;
     };
-    crate::commands::expr::eval_with(expr, &|name| {
-        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name)
-            && let Some(bytes) = doc.get_bytes(&field.name)
-        {
-            return bytes_to_expr_value(bytes);
+    let json = matches!(def.on, IndexOn::Json);
+    crate::commands::expr::eval_index_filter(expr, &|name| {
+        if name == "__key" {
+            return crate::commands::expr::Value::Str(key.to_owned());
         }
-        if let Some(bytes) = doc.get_bytes(name) {
-            return bytes_to_expr_value(bytes);
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            return match doc.get_bytes(&field.name) {
+                Some(bytes) => bytes_to_expr_value(bytes, json),
+                None => crate::commands::expr::Value::Nil,
+            };
         }
-        if let Some(json_doc) = doc.json() {
-            return lookup_json_field(json_doc, name);
+        if !json && let Some(bytes) = doc.get_bytes(name) {
+            return bytes_to_expr_value(bytes, false);
         }
         crate::commands::expr::Value::Nil
     })
-    .is_truthy()
 }
 
-fn matches_filter_pairs(
-    def: &IndexDef,
-    fields: &[(String, Arc<[u8]>)],
-    json_doc: Option<&crate::json_tree::Value>,
-) -> bool {
+fn matches_filter_pairs(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)]) -> bool {
     let Some(expr) = &def.filter_expr else {
         return true;
     };
-    crate::commands::expr::eval_with(expr, &|name| {
-        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name)
-            && let Some((_, bytes)) = fields.iter().find(|(n, _)| n == &field.name)
-        {
-            return bytes_to_expr_value(bytes);
+    let json = matches!(def.on, IndexOn::Json);
+    crate::commands::expr::eval_index_filter(expr, &|name| {
+        if name == "__key" {
+            return crate::commands::expr::Value::Str(key.to_owned());
         }
-        if let Some((_, bytes)) = fields.iter().find(|(n, _)| n == name) {
-            return bytes_to_expr_value(bytes);
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            return match fields.iter().find(|(n, _)| n == &field.name) {
+                Some((_, bytes)) => bytes_to_expr_value(bytes, json),
+                None => crate::commands::expr::Value::Nil,
+            };
         }
-        if let Some(doc) = json_doc {
-            return lookup_json_field(doc, name);
+        if !json && let Some((_, bytes)) = fields.iter().find(|(n, _)| n == name) {
+            return bytes_to_expr_value(bytes, false);
         }
         crate::commands::expr::Value::Nil
     })
-    .is_truthy()
 }
 
 fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
