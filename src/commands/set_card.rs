@@ -11,7 +11,7 @@
 //! size of the others (#759).
 
 use crate::commands::ctx::Ctx;
-use crate::commands::helpers::{lazy_expire_on_read, long_work, parse_utf8};
+use crate::commands::helpers::{lazy_expire_on_read, long_work};
 use crate::member_set::{Member, MemberSet};
 use crate::read_lock;
 use crate::resp::write::*;
@@ -33,8 +33,7 @@ struct CardArgs<'a> {
 /// recognised when `allow_approx` is set (`SUNIONCARD`).
 fn parse_args<'a>(cmd: &'a [&'a [u8]], allow_approx: bool) -> Result<CardArgs<'a>, Vec<u8>> {
     // Not a number is the same error as not a positive one, as in Redis.
-    let numkeys: i64 = parse_utf8(cmd[1])
-        .and_then(|s| s.parse().ok())
+    let numkeys: i64 = crate::commands::login::strict_integer(cmd[1])
         .filter(|n| *n > 0)
         .ok_or_else(|| resp_error("ERR numkeys should be greater than 0"))?;
     let keys_end = 2 + numkeys as usize;
@@ -48,8 +47,7 @@ fn parse_args<'a>(cmd: &'a [&'a [u8]], allow_approx: bool) -> Result<CardArgs<'a
     let mut i = keys_end;
     while i < cmd.len() {
         if cmd[i].eq_ignore_ascii_case(b"LIMIT") && i + 1 < cmd.len() {
-            let n: i64 = parse_utf8(cmd[i + 1])
-                .and_then(|s| s.parse().ok())
+            let n: i64 = crate::commands::login::strict_integer(cmd[i + 1])
                 .filter(|n| *n >= 0)
                 .ok_or_else(|| resp_error("ERR LIMIT can't be negative"))?;
             limit = n as usize;

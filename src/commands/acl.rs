@@ -267,15 +267,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         // Generates a cryptographically random hex string.
         "GENPASS" => {
             let bits: usize = if cmd.len() >= 3 {
-                match std::str::from_utf8(cmd[2])
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    Some(n) if n > 0 && n <= 4096 => n.div_ceil(4) * 4,
-                    _ => {
+                match crate::commands::login::strict_integer(cmd[2]) {
+                    Some(n) if n > 0 && n <= 4096 => (n as usize).div_ceil(4) * 4,
+                    Some(_) => {
                         return Some(resp_error(
                             "ERR The optional argument must be between 1 and 4096, and divisible by 4",
                         ));
+                    }
+                    None => {
+                        return Some(resp_error("ERR value is not an integer or out of range"));
                     }
                 }
             } else {

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     if matches!(name, "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT") {
-        match canonical_field_args(&ctx.cmd, FieldArgs::Expire) {
+        match canonical_field_args(&ctx.cmd, FieldArgs::Expire, applying_stream(ctx)) {
             Ok(Some(ordered)) => ctx.cmd = ordered,
             Ok(None) => {}
             Err(e) => return Some(e),
@@ -814,7 +814,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let secs: i64 = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
+            let secs: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -829,6 +829,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let (flag, fields) = match parse_hfe_tail(
                 &cmd.iter().map(|v| v.to_vec()).collect::<Vec<Vec<u8>>>(),
                 3,
+                applying_stream(ctx),
             ) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
@@ -851,7 +852,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let ms: i64 = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
+            let ms: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -866,6 +867,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let (flag, fields) = match parse_hfe_tail(
                 &cmd.iter().map(|v| v.to_vec()).collect::<Vec<Vec<u8>>>(),
                 3,
+                applying_stream(ctx),
             ) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
@@ -889,7 +891,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let unix_secs: i64 = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
+            let unix_secs: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -899,6 +901,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let (flag, fields) = match parse_hfe_tail(
                 &cmd.iter().map(|v| v.to_vec()).collect::<Vec<Vec<u8>>>(),
                 3,
+                applying_stream(ctx),
             ) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
@@ -932,7 +935,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let unix_ms: i64 = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
+            let unix_ms: i64 = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) => n,
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
@@ -942,6 +945,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let (flag, fields) = match parse_hfe_tail(
                 &cmd.iter().map(|v| v.to_vec()).collect::<Vec<Vec<u8>>>(),
                 3,
+                applying_stream(ctx),
             ) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
@@ -1355,7 +1359,11 @@ impl HfeFlag {
 ///
 /// Returns (flag, fields) on success. On error returns a RESP error to send
 /// straight back to the client.
-fn parse_hfe_tail(cmd: &[Vec<u8>], start_idx: usize) -> Result<(HfeFlag, Vec<Vec<u8>>), Vec<u8>> {
+fn parse_hfe_tail(
+    cmd: &[Vec<u8>],
+    start_idx: usize,
+    stream: bool,
+) -> Result<(HfeFlag, Vec<Vec<u8>>), Vec<u8>> {
     let mut idx = start_idx;
     let mut flag = HfeFlag::None;
 
@@ -1389,14 +1397,15 @@ fn parse_hfe_tail(cmd: &[Vec<u8>], start_idx: usize) -> Result<(HfeFlag, Vec<Vec
     if idx >= cmd.len() {
         return Err(resp_error("ERR syntax error"));
     }
-    let numfields: usize = match parse_utf8(&cmd[idx]).and_then(|s| s.parse().ok()) {
-        Some(n) if n > 0 => n,
-        _ => {
-            return Err(resp_error(
-                "ERR Parameter `numFields` should be greater than 0",
-            ));
-        }
-    };
+    let numfields: usize =
+        match integer_arg(&cmd[idx], stream).and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n > 0 => n,
+            _ => {
+                return Err(resp_error(
+                    "ERR Parameter `numFields` should be greater than 0",
+                ));
+            }
+        };
     idx += 1;
 
     if cmd.len() - idx != numfields {
@@ -1670,7 +1679,11 @@ enum HfeReadMode {
 
 /// Parse the `... FIELDS numfields field [field ...]` tail used by all four
 /// readers. No NX/XX/GT/LT for these commands.
-fn parse_hfe_read_tail<'a>(cmd: &[&'a [u8]], start_idx: usize) -> Result<Vec<&'a [u8]>, Vec<u8>> {
+fn parse_hfe_read_tail<'a>(
+    cmd: &[&'a [u8]],
+    start_idx: usize,
+    stream: bool,
+) -> Result<Vec<&'a [u8]>, Vec<u8>> {
     let mut idx = start_idx;
     if idx >= cmd.len() {
         return Err(resp_error("ERR syntax error"));
@@ -1685,7 +1698,7 @@ fn parse_hfe_read_tail<'a>(cmd: &[&'a [u8]], start_idx: usize) -> Result<Vec<&'a
     if idx >= cmd.len() {
         return Err(resp_error("ERR syntax error"));
     }
-    let numfields = match parse_utf8(cmd[idx]).and_then(|s| s.parse::<i64>().ok()) {
+    let numfields = match integer_arg(cmd[idx], stream) {
         Some(n) if n > 0 => n as usize,
         _ => {
             return Err(resp_error(
@@ -1748,7 +1761,7 @@ fn run_hfe_read(ctx: &mut Ctx, cmd_name: &str, mode: HfeReadMode) -> Option<Vec<
         )));
     }
     let key: Vec<u8> = cmd[1].to_vec();
-    let fields = match parse_hfe_read_tail(cmd, 2) {
+    let fields = match parse_hfe_read_tail(cmd, 2, false) {
         Ok(f) => f,
         Err(e) => return Some(e),
     };
@@ -1814,7 +1827,7 @@ fn run_hpersist(ctx: &mut Ctx) -> Option<Vec<u8>> {
         ));
     }
     let key: Vec<u8> = cmd[1].to_vec();
-    let fields = match parse_hfe_read_tail(cmd, 2) {
+    let fields = match parse_hfe_read_tail(cmd, 2, applying_stream(ctx)) {
         Ok(f) => f,
         Err(e) => return Some(e),
     };
@@ -1893,7 +1906,7 @@ fn run_hgetdel(ctx: &mut Ctx) -> Option<Vec<u8>> {
         ));
     }
     let key: Vec<u8> = cmd[1].to_vec();
-    let fields = match parse_hfe_read_tail(cmd, 2) {
+    let fields = match parse_hfe_read_tail(cmd, 2, applying_stream(ctx)) {
         Ok(f) => f,
         Err(e) => return Some(e),
     };
@@ -1985,7 +1998,7 @@ enum HgetexAction {
 }
 
 fn run_hgetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
-    match canonical_field_args(&ctx.cmd, FieldArgs::GetEx) {
+    match canonical_field_args(&ctx.cmd, FieldArgs::GetEx, applying_stream(ctx)) {
         Ok(Some(ordered)) => ctx.cmd = ordered,
         Ok(None) => {}
         Err(e) => return Some(e),
@@ -2024,7 +2037,7 @@ fn run_hgetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 if idx + 1 >= cmd.len() {
                     return Some(resp_error("ERR syntax error"));
                 }
-                let n: i64 = match parse_utf8(cmd[idx + 1]).and_then(|s| s.parse().ok()) {
+                let n: i64 = match integer_arg(cmd[idx + 1], applying_stream(ctx)) {
                     Some(n) => n,
                     None => {
                         return Some(resp_error("ERR value is not an integer or out of range"));
@@ -2069,7 +2082,7 @@ fn run_hgetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
     };
 
-    let fields = match parse_hfe_read_tail(cmd, idx) {
+    let fields = match parse_hfe_read_tail(cmd, idx, applying_stream(ctx)) {
         Ok(f) => f,
         Err(e) => return Some(e),
     };
@@ -2301,6 +2314,7 @@ enum FieldArgs {
 fn canonical_field_args<'a>(
     cmd: &[&'a [u8]],
     kind: FieldArgs,
+    stream: bool,
 ) -> Result<Option<Vec<&'a [u8]>>, Vec<u8>> {
     let name = String::from_utf8_lossy(cmd[0]).to_ascii_lowercase();
     let arity = || {
@@ -2314,10 +2328,7 @@ fn canonical_field_args<'a>(
         if cmd.len() < 3 {
             return Err(arity());
         }
-        if parse_utf8(cmd[2])
-            .and_then(|s| s.parse::<i64>().ok())
-            .is_none()
-        {
+        if integer_arg(cmd[2], stream).is_none() {
             return Err(resp_error("ERR value is not an integer or out of range"));
         }
         3
@@ -2347,8 +2358,7 @@ fn canonical_field_args<'a>(
                             "ERR FIELDS requires at least numfields and one field argument",
                         ));
                     }
-                    parse_utf8(cmd[i + 1])
-                        .and_then(|s| s.parse::<i64>().ok())
+                    integer_arg(cmd[i + 1], stream)
                         .filter(|n| (1..=i32::MAX as i64).contains(n))
                         .ok_or_else(|| {
                             resp_error("ERR Parameter `numFields` should be greater than 0")
@@ -2357,8 +2367,7 @@ fn canonical_field_args<'a>(
                     let Some(raw) = cmd.get(i + 1) else {
                         return Err(arity());
                     };
-                    parse_utf8(raw)
-                        .and_then(|s| s.parse::<i64>().ok())
+                    integer_arg(raw, stream)
                         .filter(|n| (1..=i32::MAX as i64).contains(n))
                         .ok_or_else(|| resp_error("ERR invalid number of fields"))?
                 } as usize;
@@ -2442,10 +2451,9 @@ fn run_hsetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let legacy = ctx
         .cmd
         .get(2)
-        .and_then(|a| parse_utf8(a))
-        .is_some_and(|s| s.parse::<i64>().is_ok());
+        .is_some_and(|a| integer_arg(a, applying_stream(ctx)).is_some());
     if !legacy {
-        match canonical_field_args(&ctx.cmd, FieldArgs::SetEx) {
+        match canonical_field_args(&ctx.cmd, FieldArgs::SetEx, applying_stream(ctx)) {
             Ok(Some(ordered)) => ctx.cmd = ordered,
             Ok(None) => {}
             Err(e) => return Some(e),
@@ -2458,7 +2466,8 @@ fn run_hsetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
         ));
     }
     let key: Vec<u8> = cmd[1].to_vec();
-    let integer = |arg: &[u8]| parse_utf8(arg).and_then(|s| s.parse::<i64>().ok());
+    let stream = applying_stream(ctx);
+    let integer = |arg: &[u8]| integer_arg(arg, stream);
 
     let mut idx = 2usize;
     // Legacy form: the TTL in seconds comes straight after the key.
@@ -2565,7 +2574,7 @@ fn run_hsetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
     if idx >= cmd.len() {
         return Some(resp_error("ERR syntax error"));
     }
-    let numfields: usize = match parse_utf8(cmd[idx]).and_then(|s| s.parse().ok()) {
+    let numfields: usize = match integer(cmd[idx]).and_then(|n| usize::try_from(n).ok()) {
         Some(n) if n > 0 => n,
         _ => {
             return Some(resp_error(

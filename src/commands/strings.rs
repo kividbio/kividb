@@ -1206,7 +1206,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: &[u8] = cmd[1];
-            let offset: usize = match strict_i64(cmd[2]) {
+            let offset: usize = match integer_arg(cmd[2], applying_stream(ctx)) {
                 Some(n) if n >= 0 => n as usize,
                 Some(_) => return Some(resp_error("ERR offset is out of range")),
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
@@ -1442,13 +1442,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     }
                     "MINMATCHLEN" => {
                         i += 1;
-                        min_match_len = match cmd
-                            .get(i)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                            .and_then(|s| s.parse().ok())
-                        {
-                            Some(n) => n,
-                            None => return Some(resp_error("ERR MINMATCHLEN requires an integer")),
+                        min_match_len = match cmd.get(i).and_then(|b| strict_i64(b)) {
+                            // Less than nothing is nothing, as in Redis.
+                            Some(n) => usize::try_from(n).unwrap_or(0),
+                            None => return Some(resp_error(ERR_VALUE_NOT_INTEGER)),
                         };
                     }
                     _ => {}
@@ -1773,7 +1770,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "ERR wrong number of arguments for 'msetex' command",
                 ));
             }
-            let numkeys: usize = match parse_utf8(cmd[1]).and_then(|s| s.parse::<i64>().ok()) {
+            let numkeys: usize = match integer_arg(cmd[1], applying_stream(ctx)) {
                 Some(n) if (1..=i32::MAX as i64).contains(&n) => n as usize,
                 _ => return Some(resp_error("ERR invalid numkeys value")),
             };

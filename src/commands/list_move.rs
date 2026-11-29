@@ -10,7 +10,7 @@
 
 use crate::commands::blocking;
 use crate::commands::ctx::Ctx;
-use crate::commands::helpers::{lazy_expire_key, parse_utf8};
+use crate::commands::helpers::lazy_expire_key;
 use crate::commands::lists::Taken;
 use crate::keyspace_events::{KS_GENERIC, KS_LIST, notify};
 use crate::list_values::ListValues;
@@ -86,8 +86,7 @@ fn parse_spec(wherefrom: &[u8], whereto: &[u8], how_many: &[&[u8]]) -> Result<Mo
     } else {
         return Err(syntax());
     };
-    spec.count = parse_utf8(count)
-        .and_then(|s| s.parse::<i64>().ok())
+    spec.count = crate::commands::login::strict_integer(count)
         .filter(|n| *n >= 1)
         .ok_or_else(|| resp_error("ERR count should be greater than 0"))? as usize;
     spec.one_by_one = if ordering.eq_ignore_ascii_case(b"OBO") {

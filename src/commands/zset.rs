@@ -1526,8 +1526,7 @@ fn zset_pop(ctx: &mut Ctx, max: bool) -> Vec<u8> {
         None => 1,
         Some(raw) => match crate::member_set::canonical_i64(raw) {
             Some(n) if n >= 0 => n as usize,
-            Some(_) => return resp_error("ERR value is out of range, must be positive"),
-            None => return resp_error("ERR value is not an integer or out of range"),
+            _ => return resp_error("ERR value is out of range, must be positive"),
         },
     };
 

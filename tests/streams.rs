@@ -3308,3 +3308,176 @@ fn test_renack_goes_to_the_back() {
         "{r:?}"
     );
 }
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_stream_integer_arguments_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["XADD", "x", "1-1", "a", "1"]);
+    c.cmds(&["XADD", "x", "2-1", "b", "2"]);
+    c.cmds(&["XGROUP", "CREATE", "x", "g", "0"]);
+    c.cmds(&[
+        "XREADGROUP",
+        "GROUP",
+        "g",
+        "c",
+        "COUNT",
+        "1",
+        "STREAMS",
+        "x",
+        ">",
+    ]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["XADD", "x", "MAXLEN", "{}", "*", "a", "1"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XADD", "x", "MAXLEN", "~", "{}", "*", "a", "1"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XADD", "x", "MAXLEN", "~", "10", "LIMIT", "{}", "*", "a", "1",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XTRIM", "x", "MAXLEN", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XTRIM", "x", "MAXLEN", "~", "1", "LIMIT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XRANGE", "x", "-", "+", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XREVRANGE", "x", "+", "-", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XREAD", "COUNT", "{}", "STREAMS", "x", "0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XREAD", "BLOCK", "{}", "STREAMS", "x", "0"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g",
+                    "c",
+                    "COUNT",
+                    "{}",
+                    "STREAMS",
+                    "x",
+                    ">",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g",
+                    "c",
+                    "BLOCK",
+                    "{}",
+                    "STREAMS",
+                    "x",
+                    "0",
+                ],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "{}", "1-1"],
+                "ERR Invalid min-idle-time argument for XCLAIM",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "0", "1-1", "IDLE", "{}"],
+                "ERR Invalid IDLE option argument for XCLAIM",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "0", "1-1", "TIME", "{}"],
+                "ERR Invalid TIME option argument for XCLAIM",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "0", "1-1", "RETRYCOUNT", "{}"],
+                "ERR Invalid RETRYCOUNT option argument for XCLAIM",
+            ),
+            (
+                &["XAUTOCLAIM", "x", "g", "c", "{}", "0"],
+                "ERR Invalid min-idle-time argument for XAUTOCLAIM",
+            ),
+            (
+                &["XAUTOCLAIM", "x", "g", "c", "0", "0", "COUNT", "{}"],
+                "ERR COUNT must be > 0",
+            ),
+            (
+                &["XPENDING", "x", "g", "IDLE", "{}", "-", "+", "10"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XPENDING", "x", "g", "-", "+", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XGROUP", "CREATE", "x", "g2", "$", "ENTRIESREAD", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XGROUP", "SETID", "x", "g", "$", "ENTRIESREAD", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XSETID",
+                    "x",
+                    "5-0",
+                    "ENTRIESADDED",
+                    "{}",
+                    "MAXDELETEDID",
+                    "1-0",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XINFO", "STREAM", "x", "FULL", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XACKDEL", "x", "g", "IDS", "{}", "1-1"],
+                "ERR Number of IDs must be a positive integer",
+            ),
+            (
+                &["XDELEX", "x", "IDS", "{}", "1-1"],
+                "ERR Number of IDs must be a positive integer",
+            ),
+        ],
+    );
+    // Nothing was added, trimmed or changed.
+    assert_eq!(c.cmds(&["XLEN", "x"]).as_int(), 2);
+    assert_eq!(c.cmds(&["XPENDING", "x", "g"]).as_array()[0].as_int(), 1);
+}

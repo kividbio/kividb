@@ -327,8 +327,7 @@ impl ReadCaps {
         // Not a number at all is Redis's integer error; a number that is not
         // positive is this one.
         let n = arg
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|b| strict_integer(b))
             .ok_or_else(|| "ERR value is not an integer or out of range".to_string())?;
         usize::try_from(n)
             .ok()
@@ -426,8 +425,8 @@ pub(super) fn parse_policy_and_ids(
         } else if args[i].eq_ignore_ascii_case(b"IDS") {
             let numids: usize = args
                 .get(i + 1)
-                .and_then(|n| std::str::from_utf8(n).ok())
-                .and_then(|n| n.parse().ok())
+                .and_then(|n| strict_integer(n))
+                .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n > 0)
                 .ok_or_else(|| resp_error("ERR Number of IDs must be a positive integer"))?;
             let Some(raw) = args.get(i + 2..(i + 2).saturating_add(numids)) else {

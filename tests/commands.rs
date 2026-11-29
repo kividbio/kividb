@@ -2545,3 +2545,156 @@ fn test_script_commands_without_lua_name_the_build() {
         );
     }
 }
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_server_and_client_integer_arguments_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SET", "s", "v"]);
+    let before = c.cmds(&["CONFIG", "GET", "maxmemory-samples"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["WAIT", "0", "{}"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &["WAIT", "{}", "0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["WAITAOF", "{}", "0", "0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["WAITAOF", "0", "{}", "0"],
+                "ERR value is out of range, must be positive",
+            ),
+            (
+                &["WAITAOF", "0", "0", "{}"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &["CLIENT", "KILL", "ID", "{}"],
+                "ERR client-id should be greater than 0",
+            ),
+            (
+                &["CLIENT", "KILL", "MAXAGE", "{}"],
+                "ERR maxage is not an integer or out of range",
+            ),
+            (
+                &["CLIENT", "UNBLOCK", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["CLIENT", "PAUSE", "{}"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (&["CLIENT", "LIST", "ID", "{}"], "ERR Invalid client ID"),
+            (
+                &["CLIENT", "TRACKING", "ON", "REDIRECT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["ACL", "GENPASS", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["LOLWUT", "VERSION", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (&["REPLICAOF", "127.0.0.1", "{}"], "ERR Invalid master port"),
+            (
+                &["SLOWLOG", "GET", "{}"],
+                "ERR count should be greater than or equal to -1",
+            ),
+            (
+                &["MEMORY", "USAGE", "s", "SAMPLES", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["CONFIG", "SET", "maxmemory-samples", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "slowlog-max-len", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'slowlog-max-len') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "slowlog-log-slower-than", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'slowlog-log-slower-than') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "hz", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'hz') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "maxclients", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "timeout", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'timeout') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "tcp-keepalive", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'tcp-keepalive') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "lfu-log-factor", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'lfu-log-factor') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "latency-monitor-threshold", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'latency-monitor-threshold') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "min-replicas-to-write", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'min-replicas-to-write') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "repl-timeout", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'repl-timeout') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "list-max-listpack-size", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'list-max-listpack-size') - argument couldn't be parsed into an integer",
+            ),
+        ],
+    );
+    assert_eq!(c.cmds(&["CONFIG", "GET", "maxmemory-samples"]), before);
+    assert_eq!(c.cmds(&["ROLE"]).as_array()[0].as_str(), "master");
+
+    // `HOTKEYS START` numbers: none of the forms starts a session.
+    for form in ["+5", "05", "-0"] {
+        for args in [
+            &["HOTKEYS", "START", "METRICS", form, "CPU"][..],
+            &["HOTKEYS", "START", "METRICS", "1", "CPU", "COUNT", form][..],
+            &["HOTKEYS", "START", "METRICS", "1", "CPU", "DURATION", form][..],
+            &["HOTKEYS", "START", "METRICS", "1", "CPU", "SAMPLE", form][..],
+        ] {
+            assert!(c.cmds(args).is_error(), "{args:?}");
+        }
+    }
+    assert_eq!(
+        c.cmds(&["HOTKEYS", "START", "METRICS", "1", "CPU", "COUNT", "5"]),
+        RespValue::SimpleStr("OK".into())
+    );
+    c.cmds(&["HOTKEYS", "STOP"]);
+}

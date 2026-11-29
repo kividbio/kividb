@@ -2,7 +2,7 @@
 
 use crate::commands::blocking::{self, ParkOutcome};
 use crate::commands::ctx::Ctx;
-use crate::commands::helpers::{lazy_expire_on_read, parse_utf8};
+use crate::commands::helpers::{applying_stream, integer_arg, lazy_expire_on_read, parse_utf8};
 use crate::commands::stream_extra::{
     self, Approx, IdmpArg, ReadCaps, TrimRefs, TrimTo, claim_effect, setid_effect, trim_stream,
     trim_stream_approx,
@@ -335,9 +335,15 @@ pub(crate) struct XaddOptions<'a> {
     pub approx: bool,
     /// `LIMIT`'s argument, if it was given; negative if it was not a count.
     pub limit: Option<i64>,
+    /// The first threshold or `LIMIT` that is not a number, as the error
+    /// that answers it.
+    pub refused: Option<&'static str>,
 }
 
-pub(crate) fn parse_xadd_options<'a>(cmd: &[&'a [u8]]) -> XaddOptions<'a> {
+/// `stream`: the command comes from a stream or the AOF, where `+5` and
+/// `007` are numbers too (see [`integer_arg`]).
+pub(crate) fn parse_xadd_options<'a>(cmd: &[&'a [u8]], stream: bool) -> XaddOptions<'a> {
+    let mut refused: Option<&'static str> = None;
     let mut i = 2usize;
     let mut nomkstream = false;
     let mut maxlen: Option<u64> = None;
@@ -388,10 +394,17 @@ pub(crate) fn parse_xadd_options<'a>(cmd: &[&'a [u8]]) -> XaddOptions<'a> {
                     approx = *b == b"~";
                     i += 1;
                 }
-                maxlen = cmd
-                    .get(i)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse().ok());
+                if let Some(raw) = cmd.get(i) {
+                    match integer_arg(raw, stream) {
+                        Some(n) if n >= 0 => maxlen = Some(n as u64),
+                        Some(_) => {
+                            refused.get_or_insert("ERR The MAXLEN argument must be >= 0.");
+                        }
+                        None => {
+                            refused.get_or_insert("ERR value is not an integer or out of range");
+                        }
+                    }
+                }
                 i += 1;
             }
             "MINID" => {
@@ -409,12 +422,13 @@ pub(crate) fn parse_xadd_options<'a>(cmd: &[&'a [u8]]) -> XaddOptions<'a> {
                 i += 1;
             }
             "LIMIT" => {
-                limit = Some(
-                    cmd.get(i + 1)
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(-1),
-                );
+                match cmd.get(i + 1).and_then(|b| integer_arg(b, stream)) {
+                    Some(n) => limit = Some(n),
+                    None => {
+                        refused.get_or_insert("ERR value is not an integer or out of range");
+                        limit = Some(-1);
+                    }
+                }
                 i += 2;
             }
             _ => break,
@@ -422,6 +436,7 @@ pub(crate) fn parse_xadd_options<'a>(cmd: &[&'a [u8]]) -> XaddOptions<'a> {
     }
 
     XaddOptions {
+        refused,
         id_index: i,
         idmp_twice,
         nomkstream,
@@ -474,7 +489,11 @@ pub fn xadd(ctx: &mut Ctx) -> Vec<u8> {
             idmp,
             approx,
             limit,
-        } = parse_xadd_options(cmd);
+            refused,
+        } = parse_xadd_options(cmd, applying_stream(ctx));
+        if let Some(refusal) = refused {
+            return resp_error(refusal);
+        }
         let approx = match approx_of(approx, limit) {
             Ok(approx) => approx,
             Err(e) => return e,
@@ -756,11 +775,14 @@ pub fn xrange(ctx: &mut Ctx) -> Vec<u8> {
             .unwrap_or("")
             .eq_ignore_ascii_case("COUNT")
         {
-            count = cmd
+            // Less than nothing is nothing, as in Redis.
+            count = match cmd
                 .get(i + 1)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(usize::MAX);
+                .and_then(|b| crate::commands::login::strict_integer(b))
+            {
+                Some(n) => usize::try_from(n).unwrap_or(0),
+                None => return resp_error("ERR value is not an integer or out of range"),
+            };
             i += 2;
         } else {
             i += 1;
@@ -814,11 +836,14 @@ pub fn xrevrange(ctx: &mut Ctx) -> Vec<u8> {
             .unwrap_or("")
             .eq_ignore_ascii_case("COUNT")
         {
-            count = cmd
+            // Less than nothing is nothing, as in Redis.
+            count = match cmd
                 .get(i + 1)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(usize::MAX);
+                .and_then(|b| crate::commands::login::strict_integer(b))
+            {
+                Some(n) => usize::try_from(n).unwrap_or(0),
+                None => return resp_error("ERR value is not an integer or out of range"),
+            };
             i += 2;
         } else {
             i += 1;
@@ -947,10 +972,13 @@ pub fn xread(ctx: &mut Ctx) -> Vec<u8> {
             .to_ascii_uppercase();
         match tok.as_str() {
             "COUNT" => {
-                count = cmd
+                count = match cmd
                     .get(i + 1)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse().ok());
+                    .and_then(|b| crate::commands::login::strict_integer(b))
+                {
+                    Some(n) => usize::try_from(n).ok(),
+                    None => return resp_error("ERR value is not an integer or out of range"),
+                };
                 i += 2;
             }
             "MAXCOUNT" => {
@@ -968,10 +996,14 @@ pub fn xread(ctx: &mut Ctx) -> Vec<u8> {
                 i += 2;
             }
             "BLOCK" => {
-                block_ms = cmd
+                block_ms = match cmd
                     .get(i + 1)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse().ok());
+                    .and_then(|b| crate::commands::login::strict_integer(b))
+                {
+                    Some(ms) if ms < 0 => return resp_error("ERR timeout is negative"),
+                    Some(ms) => Some(ms as u64),
+                    None => return resp_error("ERR timeout is not an integer or out of range"),
+                };
                 i += 2;
             }
             "CLAIM" if i + 1 < cmd.len() => {
@@ -1181,9 +1213,10 @@ pub fn xtrim(ctx: &mut Ctx) -> Vec<u8> {
     // A threshold that does not parse is an error. It used to be read as 0,
     // so `XTRIM s MAXLEN 1O0` — a typo — emptied the stream.
     let to = if cmd[2].eq_ignore_ascii_case(b"MAXLEN") {
-        match threshold_str.parse::<u64>() {
-            Ok(max) => TrimTo::MaxLen(max),
-            Err(_) => return resp_error("ERR value is not an integer or out of range"),
+        match integer_arg(threshold_str.as_bytes(), applying_stream(ctx)) {
+            Some(max) if max >= 0 => TrimTo::MaxLen(max as u64),
+            Some(_) => return resp_error("ERR The MAXLEN argument must be >= 0."),
+            None => return resp_error("ERR value is not an integer or out of range"),
         }
     } else if cmd[2].eq_ignore_ascii_case(b"MINID") {
         match StreamId::parse(threshold_str) {
@@ -1201,11 +1234,10 @@ pub fn xtrim(ctx: &mut Ctx) -> Vec<u8> {
     let mut limit: Option<i64> = None;
     while i < cmd.len() {
         if cmd[i].eq_ignore_ascii_case(b"LIMIT") && i + 1 < cmd.len() {
-            limit = Some(
-                parse_utf8(cmd[i + 1])
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(-1),
-            );
+            limit = match integer_arg(cmd[i + 1], applying_stream(ctx)) {
+                Some(n) => Some(n),
+                None => return resp_error("ERR value is not an integer or out of range"),
+            };
             i += 2;
         } else if let Some(mode) = TrimRefs::parse(cmd[i]) {
             refs = mode;
@@ -1272,7 +1304,7 @@ pub fn xsetid(ctx: &mut Ctx) -> Vec<u8> {
             return resp_error("ERR syntax error");
         };
         if cmd[i].eq_ignore_ascii_case(b"ENTRIESADDED") {
-            entries_added = match parse_utf8(value).and_then(|s| s.parse::<i64>().ok()) {
+            entries_added = match integer_arg(value, applying_stream(ctx)) {
                 Some(n) if n >= 0 => Some(n as u64),
                 Some(_) => return resp_error("ERR entries_added must be positive"),
                 None => return resp_error("ERR value is not an integer or out of range"),
@@ -1352,7 +1384,7 @@ fn capped_entries_read(n: u64, added: u64) -> u64 {
 
 /// `ENTRIESREAD n`: a count, or -1 for "not known".
 fn entries_read_arg(raw: &[u8]) -> Result<u64, Vec<u8>> {
-    match parse_utf8(raw).and_then(|s| s.parse::<i64>().ok()) {
+    match crate::commands::login::strict_integer(raw) {
         Some(-1) => Ok(ConsumerGroup::NO_COUNT),
         Some(n) if n >= 0 => Ok(n as u64),
         Some(_) => Err(resp_error(
@@ -1756,7 +1788,7 @@ pub fn xreadgroup(ctx: &mut Ctx) -> Vec<u8> {
         match tok.as_str() {
             "COUNT" if has_arg => {
                 // 0, or less, is no limit, as in Redis.
-                count = match parse_utf8(cmd[i + 1]).and_then(|s| s.parse::<i64>().ok()) {
+                count = match integer_arg(cmd[i + 1], applying_stream(ctx)) {
                     Some(n) if n > 0 => Some(n as usize),
                     Some(_) => None,
                     None => return resp_error("ERR value is not an integer or out of range"),
@@ -1778,7 +1810,7 @@ pub fn xreadgroup(ctx: &mut Ctx) -> Vec<u8> {
                 i += 2;
             }
             "BLOCK" if has_arg => {
-                block_ms = match parse_utf8(cmd[i + 1]).and_then(|s| s.parse::<i64>().ok()) {
+                block_ms = match integer_arg(cmd[i + 1], applying_stream(ctx)) {
                     Some(ms) if ms < 0 => return resp_error("ERR timeout is negative"),
                     Some(ms) => Some(ms as u64),
                     None => return resp_error("ERR timeout is not an integer or out of range"),
@@ -2394,10 +2426,13 @@ pub fn xpending(ctx: &mut Ctx) -> Vec<u8> {
                     .unwrap_or("")
                     .eq_ignore_ascii_case("IDLE")
                 {
-                    min_idle = cmd
+                    min_idle = match cmd
                         .get(i + 1)
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .and_then(|s| s.parse().ok());
+                        .and_then(|b| crate::commands::login::strict_integer(b))
+                    {
+                        Some(n) => Some(n.max(0) as u64),
+                        None => return resp_error("ERR value is not an integer or out of range"),
+                    };
                     i += 2;
                 }
 
@@ -2405,11 +2440,13 @@ pub fn xpending(ctx: &mut Ctx) -> Vec<u8> {
                     std::str::from_utf8(cmd.get(i).copied().unwrap_or(b"-")).unwrap_or("-");
                 let end_str =
                     std::str::from_utf8(cmd.get(i + 1).copied().unwrap_or(b"+")).unwrap_or("+");
-                let count: usize = cmd
-                    .get(i + 2)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(10);
+                let count: usize = match cmd.get(i + 2) {
+                    None => 10,
+                    Some(b) => match crate::commands::login::strict_integer(b) {
+                        Some(n) => usize::try_from(n).unwrap_or(0),
+                        None => return resp_error("ERR value is not an integer or out of range"),
+                    },
+                };
                 let filter_consumer: Option<&[u8]> = cmd.get(i + 3).copied();
 
                 let (lo, hi, count) = match id_interval(start_str, end_str) {
@@ -2472,8 +2509,8 @@ pub fn xclaim(ctx: &mut Ctx) -> Vec<u8> {
     let key: &[u8] = cmd[1];
     let group = crate::types::StreamName::from(cmd[2]);
     let new_consumer = crate::types::StreamName::from(cmd[3]);
-    let min_idle: u64 = match parse_utf8(cmd[4]).and_then(|s| s.parse().ok()) {
-        Some(ms) => ms,
+    let min_idle: u64 = match integer_arg(cmd[4], applying_stream(ctx)) {
+        Some(ms) => ms.max(0) as u64,
         None => return resp_error("ERR Invalid min-idle-time argument for XCLAIM"),
     };
 
@@ -2509,9 +2546,10 @@ pub fn xclaim(ctx: &mut Ctx) -> Vec<u8> {
     let mut retry_count: Option<u64> = None;
     let mut last_id: Option<StreamId> = None;
 
+    let stream = applying_stream(ctx);
     let number = |arg: Option<&&[u8]>| -> Option<u64> {
-        arg.and_then(|b| std::str::from_utf8(b).ok())
-            .and_then(|s| s.parse().ok())
+        arg.and_then(|b| integer_arg(b, stream))
+            .and_then(|n| u64::try_from(n).ok())
     };
     while i < cmd.len() {
         let tok = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
@@ -2526,7 +2564,7 @@ pub fn xclaim(ctx: &mut Ctx) -> Vec<u8> {
             }
             "IDLE" | "TIME" | "RETRYCOUNT" => {
                 let Some(n) = number(cmd.get(i + 1)) else {
-                    return resp_error("ERR value is not an integer or out of range");
+                    return resp_error(&format!("ERR Invalid {tok} option argument for XCLAIM"));
                 };
                 match tok.as_str() {
                     "IDLE" => idle = Some(n),
@@ -2687,8 +2725,8 @@ pub fn xautoclaim(ctx: &mut Ctx) -> Vec<u8> {
     let key: &[u8] = cmd[1];
     let group = crate::types::StreamName::from(cmd[2]);
     let new_consumer = crate::types::StreamName::from(cmd[3]);
-    let min_idle: u64 = match parse_utf8(cmd[4]).and_then(|s| s.parse().ok()) {
-        Some(ms) => ms,
+    let min_idle: u64 = match integer_arg(cmd[4], applying_stream(ctx)) {
+        Some(ms) => ms.max(0) as u64,
         None => return resp_error("ERR Invalid min-idle-time argument for XAUTOCLAIM"),
     };
     let start = match parse_range_id_lo(std::str::from_utf8(cmd[5]).unwrap_or("")) {
@@ -2705,8 +2743,8 @@ pub fn xautoclaim(ctx: &mut Ctx) -> Vec<u8> {
         if cmd[i].eq_ignore_ascii_case(b"COUNT") {
             count = match cmd
                 .get(i + 1)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|b| integer_arg(b, applying_stream(ctx)))
+                .and_then(|n| usize::try_from(n).ok())
             {
                 // The reply is built in one piece, and the scan below looks
                 // at ten pending entries for each one asked for.
@@ -2907,7 +2945,7 @@ fn xinfo_stream(ctx: &mut Ctx) -> Vec<u8> {
                 let count = match cmd.len() {
                     4 => 10,
                     6 if cmd[4].eq_ignore_ascii_case(b"COUNT") => {
-                        match parse_utf8(cmd[5]).and_then(|s| s.parse::<i64>().ok()) {
+                        match crate::commands::login::strict_integer(cmd[5]) {
                             // Zero is "all of them".
                             Some(0) => usize::MAX,
                             Some(n) if n > 0 => n as usize,
@@ -3525,10 +3563,11 @@ pub fn xcfgset(ctx: &mut Ctx) -> Vec<u8> {
 
         match field.as_str() {
             "MAX-ENTRIES" => {
-                let n: u64 = match value.parse() {
-                    Ok(n) => n,
-                    Err(_) => return resp_error("ERR value is not an integer or out of range"),
-                };
+                let n: u64 =
+                    match stream_extra::strict_integer(raw).and_then(|n| u64::try_from(n).ok()) {
+                        Some(n) => n,
+                        None => return resp_error("ERR value is not an integer or out of range"),
+                    };
                 // 0 means "remove the policy" — stored as None
                 patch.max_entries = Some(if n == 0 { None } else { Some(n) });
             }
@@ -3687,7 +3726,7 @@ pub fn xnack(ctx: &mut Ctx) -> Vec<u8> {
     while i < cmd.len() {
         let more = i + 1 < cmd.len();
         if cmd[i].eq_ignore_ascii_case(b"IDS") && more {
-            let numids = match parse_utf8(cmd[i + 1]).and_then(|s| s.parse::<i64>().ok()) {
+            let numids = match crate::commands::login::strict_integer(cmd[i + 1]) {
                 Some(n) if (1..=i64::from(i32::MAX)).contains(&n) => n as usize,
                 _ => return resp_error("ERR numids must be a positive integer"),
             };
@@ -3700,7 +3739,7 @@ pub fn xnack(ctx: &mut Ctx) -> Vec<u8> {
             force = true;
             i += 1;
         } else if cmd[i].eq_ignore_ascii_case(b"RETRYCOUNT") && more {
-            match parse_utf8(cmd[i + 1]).and_then(|s| s.parse::<i64>().ok()) {
+            match crate::commands::login::strict_integer(cmd[i + 1]) {
                 Some(n) if n >= 0 => retrycount = Some(n as u64),
                 Some(_) => return resp_error("ERR Invalid RETRYCOUNT value, must be >= 0"),
                 None => return resp_error("ERR value is not an integer or out of range"),

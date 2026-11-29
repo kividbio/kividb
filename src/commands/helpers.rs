@@ -60,6 +60,27 @@ pub fn applying_stream(ctx: &crate::commands::ctx::Ctx) -> bool {
     ctx.apply_replication || crate::expiry::replaying()
 }
 
+/// An integer argument of a command that writes, as Redis reads one
+/// (`string2ll`): digits with a `-` before them at most, no `+`, no leading
+/// zero, no space. From a master's stream or the AOF (`stream`) `+5`, `007`
+/// and `-0` are numbers too, so that a record that is there is applied as it
+/// is.
+#[inline]
+pub fn integer_arg(raw: &[u8], stream: bool) -> Option<i64> {
+    if stream {
+        std::str::from_utf8(raw).ok()?.parse().ok()
+    } else {
+        crate::commands::login::strict_integer(raw)
+    }
+}
+
+/// A database number as Redis's `getIntFromObjectOrReply` reads it: an
+/// integer, and one that fits 32 bits. See [`integer_arg`] for `stream`.
+#[inline]
+pub fn db_index_arg(raw: &[u8], stream: bool) -> Option<i64> {
+    integer_arg(raw, stream).filter(|n| i32::try_from(*n).is_ok())
+}
+
 /// The deadline, in Unix milliseconds, of the time `n` a command gave a key,
 /// checked as Redis's `getExpireMillisecondsOrReply` and
 /// `expireGenericCommand` check it: past `i64::MAX` milliseconds,
@@ -110,6 +131,9 @@ pub fn deadline_ms_of(
 /// looked at. From a stream, up to `u64::MAX`, which 1.2.0 wrote.
 #[inline]
 pub fn time_arg_of(arg: &[u8], lenient: bool) -> Result<i128, &'static str> {
+    if !lenient && crate::commands::login::strict_integer(arg).is_none() {
+        return Err(ERR_VALUE_NOT_INTEGER);
+    }
     match parse_bytes_as_i128(arg) {
         Some(n) if i64::try_from(n).is_ok() => Ok(n),
         Some(n) if lenient && (0..=u64::MAX as i128).contains(&n) => Ok(n),
@@ -1531,9 +1555,40 @@ pub struct ScanOptions {
 /// up, and call `scan_options` once the key is a collection of theirs.
 pub fn scan_cursor(cmd: &[&[u8]], at: usize) -> Result<u64, Vec<u8>> {
     cmd.get(at)
-        .and_then(|raw| parse_utf8(raw))
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|raw| cursor_of(raw))
         .ok_or_else(|| crate::resp::write::resp_error("ERR invalid cursor"))
+}
+
+/// A cursor as Redis's `string2ull` reads one: an integer in its strict form
+/// that is not negative, or else what `strtoull` takes: leading white space,
+/// a sign that may be `+` or `-`, digits, and nothing after them. A `-` takes
+/// the number the other way round in 64 bits, as `strtoull` does; one past 64
+/// bits is no cursor.
+fn cursor_of(raw: &[u8]) -> Option<u64> {
+    if let Some(n) = crate::commands::login::strict_integer(raw) {
+        return u64::try_from(n).ok();
+    }
+    let mut at = 0;
+    while raw
+        .get(at)
+        .is_some_and(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+    {
+        at += 1;
+    }
+    let negative = raw.get(at) == Some(&b'-');
+    if matches!(raw.get(at), Some(b'-' | b'+')) {
+        at += 1;
+    }
+    let digits = &raw[at..];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    })
 }
 
 /// A `COUNT` as Redis reads a 64-bit integer: no sign but `-`, no spaces, no

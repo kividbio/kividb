@@ -584,7 +584,7 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
             b"ASC" => descending = Some(false),
             b"DESC" => descending = Some(true),
             b"COUNT" if left >= 1 => {
-                count = match parse_utf8(args[i + 1]).and_then(|s| s.parse::<i64>().ok()) {
+                count = match crate::commands::login::strict_integer(args[i + 1]) {
                     Some(n) if n > 0 => Some(n as usize),
                     Some(_) => return resp_error("ERR COUNT must be > 0"),
                     None => return resp_error("ERR value is not an integer or out of range"),

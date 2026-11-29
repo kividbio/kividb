@@ -1141,3 +1141,32 @@ fn arring_rebuilds_as_redis_does() {
     assert_eq!(c.cmds(&["OBJECT", "ENCODING", k]).as_str(), "sliced-array");
     c.cmds(&["DEL", k]);
 }
+
+/// The sizes, counts and limits of the array commands are read in Redis's
+/// integer form (an index is read as Redis reads one, with `strtoull`).
+#[test]
+fn array_counts_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["ARSET", "a", "0", "v0"]);
+    let not_integer = "ERR value is not an integer or out of range";
+    let rows: &[(&[&str], &str)] = &[
+        (&["ARRING", "a", "{}", "x"], "ERR invalid size"),
+        (&["ARLASTITEMS", "a", "{}"], "ERR invalid COUNT"),
+        (&["ARSCAN", "a", "0", "5", "LIMIT", "{}"], not_integer),
+        (
+            &["ARGREP", "a", "-", "+", "EXACT", "v0", "LIMIT", "{}"],
+            not_integer,
+        ),
+    ];
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+    assert_eq!(c.cmds(&["ARLEN", "a"]), RespValue::Int(1));
+}
