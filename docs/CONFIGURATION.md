@@ -333,6 +333,22 @@ starts 2. The startup banner says how the number was chosen:
   * Worker threads : 2 (auto: half the available CPUs, at least 2 unless 1 CPU)
 ```
 
+On the tokio I/O model each worker is a runtime of its own with one thread (`conn-worker` in
+`top`). A plaintext connection goes, when it is accepted, to the worker with the fewest
+connections and stays there, with the tasks it starts (its pub/sub, `MONITOR` and push
+forwarders, the stream to a replica that synced through it). Placement is by connection count,
+not by load, and a worker serves its connections in turn: a long pipeline on one connection is
+served before that worker's other connections. A command that goes through 65,536 keys or
+elements or more (`KEYS`, `SCAN`, `SORT`, `LRANGE`, `SMEMBERS`, `HGETALL`, set intersections
+and unions, freeing a large value) or waits inline (`CLIENT PAUSE` waiting out writes, a slot handoff), and a
+script running on the worker once it has run 5 ms, hand the worker's other connections to a
+thread of that runtime's blocking pool, which serves them meanwhile: they are told `BUSY` past
+the script's time limit and can `SCRIPT KILL` it. A script runs on the worker once it has
+shown itself quick (a run under 1 ms); until then, and after a run over 5 ms, it runs on the
+blocking pool and does not hold the worker. Other work that runs long on the worker, such as a
+smaller command of those kinds or a search over many documents, holds the worker's other
+connections until it ends. TLS connections run on the main runtime, whose workers share them.
+
 The server's other threads (the AOF writer, the replication hub, expiry, a background save,
 the accept and timer threads) run beside the workers; none is given a CPU of its own, and the
 CPUs the workers leave are what they, the application and the load generator use. Measured on

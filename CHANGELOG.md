@@ -744,13 +744,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The tokio I/O model (`--io-model tokio`, and `auto` where io_uring is not
   there: kernels before 5.1, Docker's default seccomp profile) runs its
   plaintext client connections on `--threads` runtimes of one worker thread
-  each, a connection on the one with the fewest when it is accepted. A worker
-  waits on its own connections' sockets only, so a request that comes while
-  it waits wakes that worker alone, and no worker wakes another to hand it
-  part of what one wait returned. A long command still hands the worker's
-  other connections to another thread, which serves them meanwhile. TLS
-  connections, the accept loop and the background tasks stay where they
-  were. A request-reply load at low concurrency (tens of connections, each
+  each (threads named `conn-worker`). A connection goes, when it is
+  accepted, to the worker with the fewest connections, and stays there with
+  the tasks it starts: its pub/sub, `MONITOR` and push forwarders, and the
+  stream to a replica that synced through it. A worker waits on its own
+  connections' sockets only, so a request that comes while it waits wakes
+  that worker alone, and no worker wakes another to hand it part of what one
+  wait returned. A worker serves its connections in turn: a long pipeline
+  on one of them is served before that worker's other connections, and
+  placement is by connection count, not by load. A command that goes
+  through many keys or elements, and a script running on the worker (one
+  that has shown itself quick) once it runs long, hand the worker's other
+  connections to a thread of its runtime's blocking pool, which serves them
+  meanwhile: they are told `BUSY` past the script's time limit and can
+  `SCRIPT KILL` it. Other long work holds the worker's other connections
+  until it ends. TLS connections, the accept loop and the background tasks
+  stay on the main runtime. A request-reply load at low concurrency (tens of connections, each
   waiting for every reply) gets more operations a second for less server
   CPU, most where the server shares its CPUs with other processes or runs
   more workers than the load keeps busy; pipelined loads and an idle

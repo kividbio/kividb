@@ -1,15 +1,26 @@
 //! Where the tokio I/O model runs its plaintext client connections.
 //!
 //! Each connection runs on one of a fixed set of runtimes of one worker
-//! thread each, the one with the fewest connections when it is accepted, and
-//! stays there. A worker waits on its own connections' sockets and nothing
+//! thread each (named `conn-worker`), the one with the fewest connections
+//! when it is accepted, and stays there. Placement is by connection count,
+//! not by load. A worker waits on its own connections' sockets and nothing
 //! else, so a request that arrives while it waits wakes that worker alone,
-//! once, and the reply goes out from the thread that read the request.
+//! once, and the reply goes out from the thread that read the request. It
+//! serves its connections in turn: a long pipeline on one of them is served
+//! before the worker's other connections.
+//!
+//! What a connection's task spawns runs on its worker's runtime too: its
+//! pub/sub, `MONITOR` and push forwarders, and the stream to a replica that
+//! synced through it.
 //!
 //! A runtime of one worker is still tokio's multi-thread kind, so a command
-//! that runs long (`helpers::long_work`, `block_in_place`) hands that
-//! worker's other connections to a thread of the runtime's blocking pool,
-//! which serves them meanwhile: no other connection waits for it.
+//! that runs long through `helpers::long_work` or `block_in_place` hands
+//! that worker's other connections to a thread of the runtime's blocking
+//! pool, which serves them meanwhile. So does a script running on the
+//! worker (one that has shown itself quick, `lua_vm_blocking`) once it has
+//! run a few milliseconds: the script hook hands the runtime's core over
+//! (`commands::lua`, `keep_the_runtime_listening`). Other synchronous work
+//! that runs long holds the worker's other connections until it ends.
 //!
 //! The server's other tasks (the accept loop, expiry, the replication hub,
 //! TLS connections) stay on the main runtime.
