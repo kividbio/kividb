@@ -1374,6 +1374,14 @@ pub fn xsetid(ctx: &mut Ctx) -> Vec<u8> {
     }
     inner.last_id = new_last_id;
     if let Some(n) = entries_added {
+        // The recorded node starts are ordinals of `entries_added`, in
+        // ascending order. A count set below the newest of them would put the
+        // next start before it: the nodes are then taken as a loaded stream's
+        // are (`stream-node-max-entries` long) until new entries record their own.
+        if inner.node_starts.back().is_some_and(|&last| last >= n) {
+            inner.node_starts.clear();
+            inner.node_fill = Default::default();
+        }
         inner.entries_added = n;
     }
     if let Some(id) = max_deleted_id.filter(|id| *id != StreamId::min()) {

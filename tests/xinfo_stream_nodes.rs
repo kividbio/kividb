@@ -312,3 +312,32 @@ fn xinfo_stream_counts_the_nodes_of_a_stream() {
     add_ids(&mut c, "big_r", 401, 450, &big);
     check(&mut c, "big_r added to", "big_r", 450, 17, 18);
 }
+
+#[test]
+fn xsetid_entriesadded_keeps_the_node_counts_in_step() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    // 1,000 entries added, 250 kept: the nodes begin at 750 or later.
+    add_ids(&mut c, "s", 1, 1000, "v");
+    c.cmds(&["XTRIM", "s", "MAXLEN", "250"]);
+    check(&mut c, "trimmed", "s", 250, 3, 4);
+    // A count set below where the newest node began, then more entries.
+    assert!(c
+        .cmds(&["XSETID", "s", "1000-0", "ENTRIESADDED", "300"])
+        .is_ok());
+    let info = info_map(&c.cmds(&["XINFO", "STREAM", "s"]));
+    assert_eq!(info["entries-added"], 300);
+    check(&mut c, "after XSETID", "s", 250, 3, 4);
+    add_ids(&mut c, "s", 1001, 1005, "v");
+    assert_eq!(c.cmds(&["XLEN", "s"]).as_int(), 255);
+    let all = c.cmds(&["XRANGE", "s", "-", "+"]);
+    assert_eq!(all.as_array().len(), 255);
+    check(&mut c, "added to", "s", 255, 4, 5);
+    // A count set higher: the recorded starts stay in order, below it.
+    assert!(c
+        .cmds(&["XSETID", "s", "1005-0", "ENTRIESADDED", "5000"])
+        .is_ok());
+    check(&mut c, "raised", "s", 255, 1, 2);
+}
