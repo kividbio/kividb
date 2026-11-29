@@ -1350,11 +1350,12 @@ pub fn parse_mpop(
     cmd: &[&[u8]],
     at: usize,
     words: [&str; 2],
+    stream: bool,
 ) -> Result<(usize, bool, usize), Vec<u8>> {
     use crate::resp::write::resp_error;
     let num_keys =
         cmd.get(at)
-            .and_then(|raw| crate::member_set::canonical_i64(raw))
+            .and_then(|raw| integer_arg(raw, stream))
             .filter(|n| *n > 0)
             .ok_or_else(|| resp_error("ERR numkeys should be greater than 0"))? as usize;
     let which = at + 1 + num_keys;
@@ -1370,7 +1371,7 @@ pub fn parse_mpop(
     };
     let count = match &cmd[which + 1..] {
         [] => 1,
-        [option, n] if option.eq_ignore_ascii_case(b"COUNT") => crate::member_set::canonical_i64(n)
+        [option, n] if option.eq_ignore_ascii_case(b"COUNT") => integer_arg(n, stream)
             .filter(|n| *n > 0)
             .ok_or_else(|| resp_error("ERR count should be greater than 0"))?
             as usize,

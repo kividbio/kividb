@@ -347,7 +347,12 @@ fn parse_limit(offset: &[u8], count: &[u8]) -> Result<(usize, usize), Vec<u8>> {
 /// `[BYSCORE | BYLEX] [REV] [LIMIT offset count] [WITHSCORES]` from
 /// `cmd[from]` on. `storing`: the command stores its result, and has no
 /// scores to return.
-fn range_options(cmd: &[&[u8]], from: usize, storing: bool) -> Result<RangeOptions, Vec<u8>> {
+fn range_options(
+    cmd: &[&[u8]],
+    from: usize,
+    storing: bool,
+    stream: bool,
+) -> Result<RangeOptions, Vec<u8>> {
     let mut options = RangeOptions {
         by_score: false,
         by_lex: false,
@@ -367,7 +372,7 @@ fn range_options(cmd: &[&[u8]], from: usize, storing: bool) -> Result<RangeOptio
             "WITHSCORES" if !storing => options.with_scores = true,
             "LIMIT" if i + 2 < cmd.len() => {
                 let number = |raw: &[u8]| {
-                    crate::member_set::canonical_i64(raw)
+                    crate::commands::helpers::integer_arg(raw, stream)
                         .ok_or_else(|| resp_error("ERR value is not an integer or out of range"))
                 };
                 let (offset, count) = (number(cmd[i + 1])?, number(cmd[i + 2])?);
@@ -407,6 +412,8 @@ fn range_options(cmd: &[&[u8]], from: usize, storing: bool) -> Result<RangeOptio
 }
 
 struct RangeParams<'a> {
+    /// The command comes from the AOF or a master's stream: see `integer_arg`.
+    stream: bool,
     start: &'a [u8],
     stop: &'a [u8],
     by_score: bool,
@@ -506,7 +513,8 @@ fn zrange_pairs<'a>(inner: &'a SortedSetInner, p: &RangeParams) -> Vec<(Member<'
             return vec![];
         }
 
-        let parse_idx = |b: &[u8]| -> i64 { crate::member_set::canonical_i64(b).unwrap_or(0) };
+        let parse_idx =
+            |b: &[u8]| -> i64 { crate::commands::helpers::integer_arg(b, p.stream).unwrap_or(0) };
         let mut start = parse_idx(p.start);
         let mut stop = parse_idx(p.stop);
 
@@ -1149,7 +1157,7 @@ fn range_error(p: &RangeParams) -> Option<Vec<u8>> {
         }
     } else {
         for end in [p.start, p.stop] {
-            if crate::member_set::canonical_i64(end).is_none() {
+            if crate::commands::helpers::integer_arg(end, p.stream).is_none() {
                 return Some(resp_error("ERR value is not an integer or out of range"));
             }
         }
@@ -1465,12 +1473,13 @@ fn zrange(ctx: &mut Ctx) -> Vec<u8> {
         with_scores,
         limit_offset,
         limit_count,
-    } = match range_options(cmd, 4, false) {
+    } = match range_options(cmd, 4, false, false) {
         Ok(options) => options,
         Err(e) => return e,
     };
 
     let params = RangeParams {
+        stream: false,
         start: cmd[2],
         stop: cmd[3],
         by_score,
@@ -1524,7 +1533,10 @@ fn zset_pop(ctx: &mut Ctx, max: bool) -> Vec<u8> {
     let key: &[u8] = cmd[1];
     let count = match cmd.get(2) {
         None => 1,
-        Some(raw) => match crate::member_set::canonical_i64(raw) {
+        Some(raw) => match crate::commands::helpers::integer_arg(
+            raw,
+            crate::commands::helpers::applying_stream(ctx),
+        ) {
             Some(n) if n >= 0 => n as usize,
             _ => return resp_error("ERR value is out of range, must be positive"),
         },
@@ -1652,7 +1664,12 @@ fn zunion(ctx: &mut Ctx) -> Vec<u8> {
     if cmd.len() < 3 {
         return resp_error("ERR wrong number of arguments for 'zunion' command");
     }
-    let num_keys = match numkeys(cmd, 1, "zunion") {
+    let num_keys = match numkeys(
+        cmd,
+        1,
+        "zunion",
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1711,7 +1728,12 @@ fn zunionstore(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'zunionstore' command");
     }
     let dst: Vec<u8> = cmd[1].to_vec();
-    let num_keys = match numkeys(cmd, 2, "zunionstore") {
+    let num_keys = match numkeys(
+        cmd,
+        2,
+        "zunionstore",
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1753,7 +1775,12 @@ fn zinter(ctx: &mut Ctx) -> Vec<u8> {
     if cmd.len() < 3 {
         return resp_error("ERR wrong number of arguments for 'zinter' command");
     }
-    let num_keys = match numkeys(cmd, 1, "zinter") {
+    let num_keys = match numkeys(
+        cmd,
+        1,
+        "zinter",
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1807,7 +1834,12 @@ fn zinterstore(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'zinterstore' command");
     }
     let dst: Vec<u8> = cmd[1].to_vec();
-    let num_keys = match numkeys(cmd, 2, "zinterstore") {
+    let num_keys = match numkeys(
+        cmd,
+        2,
+        "zinterstore",
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1853,7 +1885,12 @@ fn zintercard(ctx: &mut Ctx) -> Vec<u8> {
     if cmd.len() < 3 {
         return resp_error("ERR wrong number of arguments for 'zintercard' command");
     }
-    let num_keys = match numkeys(cmd, 1, "zintercard") {
+    let num_keys = match numkeys(
+        cmd,
+        1,
+        "zintercard",
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1907,7 +1944,12 @@ fn zdiff(ctx: &mut Ctx) -> Vec<u8> {
     if cmd.len() < 3 {
         return resp_error("ERR wrong number of arguments for 'zdiff' command");
     }
-    let num_keys = match numkeys(cmd, 1, "zdiff") {
+    let num_keys = match numkeys(
+        cmd,
+        1,
+        "zdiff",
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1964,7 +2006,12 @@ fn zdiffstore(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'zdiffstore' command");
     }
     let dst: Vec<u8> = cmd[1].to_vec();
-    let num_keys = match numkeys(cmd, 2, "zdiffstore") {
+    let num_keys = match numkeys(
+        cmd,
+        2,
+        "zdiffstore",
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -2045,9 +2092,11 @@ fn zremrangebyrank(ctx: &mut Ctx) -> Vec<u8> {
     let key: &[u8] = cmd[1];
     // Integers as Redis reads them, before the key is looked at: anything
     // else is an error, where it used to be taken as 0.
+    // From the AOF or a stream an index that is no number is 0.
+    let stream = crate::commands::helpers::applying_stream(ctx);
     let (Some(mut start), Some(mut stop)) = (
-        crate::member_set::canonical_i64(cmd[2]),
-        crate::member_set::canonical_i64(cmd[3]),
+        crate::commands::helpers::integer_arg(cmd[2], stream).or(stream.then_some(0)),
+        crate::commands::helpers::integer_arg(cmd[3], stream).or(stream.then_some(0)),
     ) else {
         return resp_error("ERR value is not an integer or out of range");
     };
@@ -2282,12 +2331,13 @@ fn zrangestore(ctx: &mut Ctx) -> Vec<u8> {
         limit_offset,
         limit_count,
         ..
-    } = match range_options(cmd, 5, true) {
+    } = match range_options(cmd, 5, true, crate::commands::helpers::applying_stream(ctx)) {
         Ok(options) => options,
         Err(e) => return e,
     };
 
     let params = RangeParams {
+        stream: crate::commands::helpers::applying_stream(ctx),
         start: cmd[3],
         stop: cmd[4],
         by_score,
@@ -2442,10 +2492,10 @@ fn intersect_weighted(
 /// weight rather than the weighted score (see [`contribution`]).
 /// `numkeys` at `cmd[at]`, with the keys after it: at least one key, and
 /// no more than there are arguments left.
-fn numkeys(cmd: &[&[u8]], at: usize, command: &str) -> Result<usize, Vec<u8>> {
+fn numkeys(cmd: &[&[u8]], at: usize, command: &str, stream: bool) -> Result<usize, Vec<u8>> {
     let n = cmd
         .get(at)
-        .and_then(|raw| crate::member_set::canonical_i64(raw))
+        .and_then(|raw| crate::commands::helpers::integer_arg(raw, stream))
         .ok_or_else(|| resp_error("ERR value is not an integer or out of range"))?;
     if n < 1 {
         return Err(resp_error(&format!(
@@ -2577,6 +2627,7 @@ fn zrangebyscore(ctx: &mut Ctx) -> Vec<u8> {
     }
 
     let params = RangeParams {
+        stream: false,
         start: cmd[2], // min
         stop: cmd[3],  // max
         by_score: true,
@@ -2624,6 +2675,7 @@ fn zrevrangebyscore(ctx: &mut Ctx) -> Vec<u8> {
     }
 
     let params = RangeParams {
+        stream: false,
         start: cmd[2], // this is max in ZREVRANGEBYSCORE syntax
         stop: cmd[3],  // this is min
         by_score: true,
@@ -2650,6 +2702,7 @@ fn zrevrange(ctx: &mut Ctx) -> Vec<u8> {
     };
 
     let params = RangeParams {
+        stream: false,
         start: cmd[2],
         stop: cmd[3],
         by_score: false,
@@ -2691,6 +2744,7 @@ fn zrangebylex(ctx: &mut Ctx) -> Vec<u8> {
     }
 
     let params = RangeParams {
+        stream: false,
         start: cmd[2],
         stop: cmd[3],
         by_score: false,
@@ -2734,6 +2788,7 @@ fn zrevrangebylex(ctx: &mut Ctx) -> Vec<u8> {
     }
 
     let params = RangeParams {
+        stream: false,
         start: cmd[2], // max in ZREVRANGEBYLEX syntax
         stop: cmd[3],  // min
         by_score: false,
@@ -2867,11 +2922,15 @@ fn zmpop(ctx: &mut Ctx) -> Vec<u8> {
     if cmd.len() < 4 {
         return resp_error("ERR wrong number of arguments for 'zmpop' command");
     }
-    let (num_keys, want_max, count) =
-        match crate::commands::helpers::parse_mpop(cmd, 1, ["MIN", "MAX"]) {
-            Ok(parsed) => parsed,
-            Err(e) => return e,
-        };
+    let (num_keys, want_max, count) = match crate::commands::helpers::parse_mpop(
+        cmd,
+        1,
+        ["MIN", "MAX"],
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
 
     // Try each key in order, pop from the first non-empty one
     for key_bytes in &cmd[2..2 + num_keys] {
@@ -2927,11 +2986,15 @@ fn bzmpop(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'bzmpop' command");
     }
 
-    let (num_keys, want_max, count) =
-        match crate::commands::helpers::parse_mpop(cmd, 2, ["MIN", "MAX"]) {
-            Ok(parsed) => parsed,
-            Err(e) => return e,
-        };
+    let (num_keys, want_max, count) = match crate::commands::helpers::parse_mpop(
+        cmd,
+        2,
+        ["MIN", "MAX"],
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
     let timeout_secs = match blocking::parse_timeout(cmd[1]) {
         Ok(secs) => secs,
         Err(e) => return e,
@@ -3313,6 +3376,7 @@ mod limit_and_lex_tests {
                 let max = (SCORES[rng.below(7) as usize], rng.below(3) == 0);
                 let (min_raw, max_raw) = (score_text(min.0, min.1), score_text(max.0, max.1));
                 let p = RangeParams {
+                    stream: false,
                     start: if rev { &max_raw } else { &min_raw },
                     stop: if rev { &min_raw } else { &max_raw },
                     by_score: true,
@@ -3339,6 +3403,7 @@ mod limit_and_lex_tests {
                     parse_lex_bound(&hi_raw).unwrap(),
                 );
                 let p = RangeParams {
+                    stream: false,
                     start: if rev { &hi_raw } else { &lo_raw },
                     stop: if rev { &lo_raw } else { &hi_raw },
                     by_score: false,

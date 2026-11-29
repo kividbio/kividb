@@ -940,11 +940,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
         "LMPOP" => {
             // LMPOP numkeys key [key ...] LEFT|RIGHT [COUNT count]
-            let (numkeys, right, count) =
-                match crate::commands::helpers::parse_mpop(cmd, 1, ["LEFT", "RIGHT"]) {
-                    Ok(parsed) => parsed,
-                    Err(e) => return Some(e),
-                };
+            let (numkeys, right, count) = match crate::commands::helpers::parse_mpop(
+                cmd,
+                1,
+                ["LEFT", "RIGHT"],
+                crate::commands::helpers::applying_stream(ctx),
+            ) {
+                Ok(parsed) => parsed,
+                Err(e) => return Some(e),
+            };
             // Up to `count` elements from the first key that has any; a key
             // that holds something other than a list is an error.
             for raw in &cmd[2..2 + numkeys] {
@@ -1013,11 +1017,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "ERR wrong number of arguments for 'blmpop' command",
                 ));
             }
-            let (numkeys, right, count) =
-                match crate::commands::helpers::parse_mpop(cmd, 2, ["LEFT", "RIGHT"]) {
-                    Ok(parsed) => parsed,
-                    Err(e) => return Some(e),
-                };
+            let (numkeys, right, count) = match crate::commands::helpers::parse_mpop(
+                cmd,
+                2,
+                ["LEFT", "RIGHT"],
+                crate::commands::helpers::applying_stream(ctx),
+            ) {
+                Ok(parsed) => parsed,
+                Err(e) => return Some(e),
+            };
             let left = !right;
             let timeout_secs = match blocking::parse_timeout(cmd[1]) {
                 Ok(secs) => secs,

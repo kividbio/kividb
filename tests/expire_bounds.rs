@@ -754,6 +754,22 @@ fn an_aof_with_plus_and_zero_forms_is_applied_in_full() {
             "COUNT",
             "+1",
         ],
+        vec!["SETBIT", "bits", "+7", "01"],
+        vec!["BITFIELD", "bf", "SET", "u+8", "+0", "+5"],
+        vec!["BITFIELD", "bf", "INCRBY", "u08", "0", "007"],
+        vec![
+            "ZADD", "z", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e", "6", "f",
+        ],
+        vec!["ZPOPMIN", "z", "+1"],
+        vec!["ZPOPMAX", "z", "01"],
+        vec!["ZREMRANGEBYRANK", "z", "+0", "+0"],
+        // An index that is no number is 0.
+        vec!["ZREMRANGEBYRANK", "z", "x", "0"],
+        vec!["ZRANGESTORE", "zr", "z", "+0", "-0"],
+        vec!["ZUNIONSTORE", "zu", "01", "z"],
+        vec!["ZMPOP", "+1", "z", "MIN", "COUNT", "+1"],
+        vec!["RPUSH", "lm", "a", "b", "c"],
+        vec!["LMPOP", "+1", "lm", "LEFT", "COUNT", "+1"],
         // Thresholds: a number, and what is no number, which trims nothing.
         vec!["XADD", "x", "1-1", "f", "v"],
         vec!["XADD", "x", "MAXLEN", "+2", "2-1", "f", "v"],
@@ -835,6 +851,22 @@ fn an_aof_with_plus_and_zero_forms_is_applied_in_full() {
     assert_eq!(c.cmd(&["EXISTS", "m"]), V::Int(0));
     assert_eq!(list(&mut c, "sorted"), V::Arr(vec![V::Str(b"1".to_vec())]));
     assert_eq!(c.cmd(&["ZCARD", "dst"]), V::Int(1));
+    assert_eq!(c.cmd(&["GETBIT", "bits", "7"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["BITFIELD", "bf", "GET", "u8", "0"]),
+        V::Arr(vec![V::Int(12)])
+    );
+    let names = |c: &mut Conn, key: &str| c.cmd(&["ZRANGE", key, "0", "-1"]);
+    assert_eq!(names(&mut c, "z"), V::Arr(vec![V::Str(b"e".to_vec())]));
+    assert_eq!(names(&mut c, "zr"), V::Arr(vec![V::Str(b"d".to_vec())]));
+    assert_eq!(
+        names(&mut c, "zu"),
+        V::Arr(vec![V::Str(b"d".to_vec()), V::Str(b"e".to_vec())])
+    );
+    assert_eq!(
+        list(&mut c, "lm"),
+        V::Arr(vec![V::Str(b"b".to_vec()), V::Str(b"c".to_vec())])
+    );
     // Streams: seven entries came in, no threshold trimmed any; `XTRIM`
     // left six, and `XDELEX` took one more.
     assert_eq!(c.cmd(&["XLEN", "x"]), V::Int(5));

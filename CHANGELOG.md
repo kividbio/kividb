@@ -3035,7 +3035,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Redis's `string2ull` reads it: a non-negative integer in the strict form,
   or what `strtoull` takes (`+0`, `00`, `-0` and ` 0` are cursors, `-1` is
   not). From the AOF and from a master's stream the write commands among
-  these (and `INCRBY`, `DECRBY` and `HINCRBY`) read `+5`, `007` and `-0` as
+  these (and `INCRBY`, `DECRBY`, `HINCRBY`, `SETBIT`, `BITFIELD`, `ZPOPMIN`/`ZPOPMAX`,
+  `ZMPOP`/`LMPOP`, `ZREMRANGEBYRANK`, `ZRANGESTORE`, `ZUNIONSTORE`/`ZINTERSTORE`/
+  `ZDIFFSTORE`) read `+5`, `007` and `-0` as
   numbers too, and an `XADD` threshold that is no number trims nothing, so
   that every record already written is applied.
 
