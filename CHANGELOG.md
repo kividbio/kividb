@@ -740,6 +740,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`XINFO STREAM` counts a stream's nodes in one pass (#1086).** The
+  `radix-tree-keys` and `radix-tree-nodes` of a large stream are counted once,
+  from the recorded node starts by a binary search, so the read lock a writer
+  to the key waits for is held for a short time. The counts are the same.
+
 - **`FT._LIST` and `FT.TAGVALS` answer a set, and `FT.SYNDUMP` a map,
   over RESP3 (part of #1004).** As Redis 8.10.3 answers them: `FT._LIST`'s
   index names are simple strings, and `FT.SYNDUMP` maps each term to its

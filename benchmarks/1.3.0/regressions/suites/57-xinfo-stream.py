@@ -119,7 +119,9 @@ def run(ctx):
     idle.sort()
     busy.sort()
     ctx.raw["shape"] = {"entries": entries, "window_s": WINDOW_S, "xinfo_ms": times,
-                        "xinfo_full_ms": full, "busy_xinfo_ms": busy_xinfo,
+                        "xinfo_full_ms": full,
+                        "busy_xinfo": {"count": len(busy_xinfo), "median_ms": median(busy_xinfo),
+                                       "max_ms": max(busy_xinfo)},
                         "idle_xadds": len(idle), "busy_xadds": len(busy)}
     ctx.emit("xinfo_ms", median(times), "ms", "lower",
              gate=[rel(50, abs=2), vs_v1_2_2(0.1)], samples=times)

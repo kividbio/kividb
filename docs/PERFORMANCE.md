@@ -1074,6 +1074,17 @@ depend on their order). The writes behind Redis's here are not chased yet.
 | `TDIGEST.ADD` of one value | 0.67M | 0.92M | -27% |
 | `TDIGEST.QUANTILE` of one quantile | 0.85M | 0.81M | +5% |
 
+## XINFO STREAM of a large stream
+
+`XINFO STREAM` reports `radix-tree-keys` and `radix-tree-nodes`, the nodes
+Redis's tree would hold for the stream. It counts them in one pass over the
+stream's recorded node starts, once for both fields, and a writer to the same
+key waits for the count only as long as that takes: a stream of 1,000,000
+entries answers `XINFO STREAM` in about 0.1 ms, and an `XADD` to it beside a
+loop of `XINFO STREAM` waits about 0.5 ms at most. Suite `57-xinfo-stream` of
+[the regression suite](../benchmarks/1.3.0/regressions/README.md) measures
+both and fails a build that loses them.
+
 ## Earlier runs
 
 KiviDB 1.1 was also measured on AWS Graviton3 bare metal in October 2026, against
