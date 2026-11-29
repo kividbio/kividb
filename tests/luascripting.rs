@@ -1530,6 +1530,68 @@ fn a_quick_function_that_turns_endless_does_not_stop_the_server() {
     c.cmds(&["FUNCTION", "DELETE", "turnslib"]);
 }
 
+/// A script that has shown itself quick runs on the worker of the
+/// connection that sent it, and on the tokio loop that worker is a runtime of
+/// one thread serving its own connections. Made to spin, it must not keep
+/// the other connections of its worker waiting: each of them is told `BUSY`
+/// promptly, and `SCRIPT KILL` from any of them ends the script.
+#[test]
+fn a_quick_script_that_spins_leaves_its_workers_other_connections_answered() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let script = "if ARGV[1] == 'spin' then while true do end end return 1";
+    let sha = c.cmds(&["SCRIPT", "LOAD", script]).as_str().to_string();
+    // Run once on the pool, then inline on the worker.
+    for _ in 0..3 {
+        assert_eq!(c.cmds(&["EVALSHA", &sha, "0", "quick"]).as_int(), 1);
+    }
+    c.cmds(&["CONFIG", "SET", "busy-reply-threshold", "100"]);
+
+    // A connection goes to the worker with the fewest: with the server's two
+    // workers, half of these share the spinning script's worker, whichever
+    // that is.
+    let mut others: Vec<Conn> = (0..8).map(|_| Conn::connect(port)).collect();
+    for other in &mut others {
+        assert_eq!(other.cmds(&["PING"]).as_str(), "PONG");
+    }
+    let mut runner = Conn::connect(port);
+    let spin = format!(
+        "*4\r\n$7\r\nEVALSHA\r\n${}\r\n{sha}\r\n$1\r\n0\r\n$4\r\nspin\r\n",
+        sha.len()
+    );
+    runner.stream.write_all(spin.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(300));
+
+    for (i, other) in others.iter_mut().enumerate() {
+        other
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let asked = std::time::Instant::now();
+        let reply = other.cmds(&["PING"]);
+        assert!(
+            matches!(&reply, RespValue::Error(e) if e.starts_with("BUSY")),
+            "connection {i}: {reply:?}"
+        );
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "connection {i} answered after {:?}",
+            asked.elapsed()
+        );
+    }
+    // From one on the script's own worker: `c` and every other one of these
+    // went to the first worker, the others and the script's to the second.
+    assert_eq!(others[6].cmds(&["SCRIPT", "KILL"]).as_str(), "OK");
+    let killed = runner.read_value();
+    assert!(killed.as_error().contains("killed"), "{killed:?}");
+    for other in &mut others {
+        assert_eq!(other.cmds(&["PING"]).as_str(), "PONG");
+    }
+    c.cmds(&["CONFIG", "SET", "busy-reply-threshold", "5000"]);
+}
+
 /// A script that waits for `TIME` to move ends, as in Redis 8.10.3: `TIME`
 /// holds the script's start until the script has run past
 /// `busy-reply-threshold`, then moves. Expiry doesn't: a key's `PTTL` is

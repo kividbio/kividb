@@ -45,6 +45,10 @@ impl ConnRuntimes {
         for _ in 0..workers.max(1) {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
+                // Told from the main runtime's threads in `top`; a thread
+                // of its blocking pool that takes the worker over (a long
+                // command) carries the name too.
+                .thread_name("conn-worker")
                 .thread_keep_alive(crate::commands::helpers::RUNTIME_THREAD_KEEP_ALIVE)
                 .enable_all()
                 .build()?;

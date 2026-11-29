@@ -1287,45 +1287,101 @@ thread_local! {
     /// When the script this thread is running started, while it runs.
     static VM_RUN_STARTED: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
-    /// When [`keep_the_runtime_listening`] may next wake a worker.
+    /// When [`keep_the_runtime_listening`] may next try to hand the worker
+    /// over.
     static NEXT_NUDGE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    /// Whether this thread runs scripts inline, on the tokio worker of the
+    /// connection that sent them (`on_the_worker`).
+    static ON_THE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The start of the script whose worker another thread has taken over:
+    /// for that script, nothing more to hand over.
+    static HANDED_OVER: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// A script that has run this long on a tokio worker has other connections
 /// waiting on it (see [`keep_the_runtime_listening`]).
 const NUDGE_AFTER: std::time::Duration = std::time::Duration::from_millis(5);
-/// How often, after that, another worker is woken.
+/// How often, after that, the worker is handed over again, if it may not
+/// have been.
 const NUDGE_EVERY: std::time::Duration = std::time::Duration::from_millis(10);
+/// How long a hand-over waits for another thread to run the runtime's
+/// tasks: a thread of the blocking pool, started or woken, takes far less.
+const HAND_OVER_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Run `f`, a quick script (`lua_vm_blocking`), inline on the thread of the
+/// connection that sent it: if it turns out slow, the script hook hands the
+/// thread's other connections to another thread
+/// ([`keep_the_runtime_listening`]).
+pub(crate) fn on_the_worker<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ON_THE_WORKER.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ON_THE_WORKER.with(|c| c.replace(true)));
+    f()
+}
 
 /// Called from the script hook. A script that has shown itself quick runs on
 /// the tokio worker that read it (`lua_vm_blocking`), and one that turns out
-/// not to be holds that worker. If the worker had last been the one waiting
-/// on the sockets, nobody is any more: the other workers sleep until they are
-/// woken, and every connection goes unanswered — not told `BUSY`, not able to
-/// `SCRIPT KILL` the script — until it ends, however long that is. So while
-/// a script runs long, another worker is woken now and then, by a task sent
-/// from outside the workers (sent from here, it would wait behind the script
-/// on this worker's own queue); woken, it takes over the sockets. io_uring
-/// workers each run on their own and have nothing to hand over.
+/// not to be holds that worker. A connection's worker is a runtime of one
+/// thread (`conn_runtimes`): while the script holds it, nothing else serves
+/// that worker's other connections, which are not told `BUSY` and cannot
+/// `SCRIPT KILL` the script. So once a script has run `NUDGE_AFTER`, the
+/// worker is handed over, as `block_in_place` does for a long command: the
+/// runtime's core goes to a thread of its blocking pool, which serves the
+/// other connections from then on, and the script goes on here without it.
+/// The rest of the script is not inside `block_in_place`'s closure, so the
+/// hand-over is made to stick: the closure waits until another thread has run
+/// a task of the runtime (spawned here, it is in the core's own queue), and
+/// that thread, holding the core, keeps it when the closure returns. On a
+/// runtime of several workers (the main one's TLS connections) another
+/// worker may run the task instead, the core coming back here: it is tried
+/// again every `NUDGE_EVERY`. io_uring workers run on runtimes of their own
+/// kind and are left alone, as are the threads of the blocking pool.
 fn keep_the_runtime_listening() {
+    if !ON_THE_WORKER.with(|c| c.get()) {
+        return;
+    }
     let Some(started) = VM_RUN_STARTED.with(|c| c.get()) else {
         return;
     };
     let now = std::time::Instant::now();
     if now.duration_since(started) < NUDGE_AFTER
+        || HANDED_OVER.with(|c| c.get()) == Some(started)
         || NEXT_NUDGE.with(|c| c.get()).is_some_and(|next| now < next)
     {
         return;
     }
     NEXT_NUDGE.with(|c| c.set(Some(now + NUDGE_EVERY)));
-    if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        let remote = handle.clone();
-        crate::cpus::spawn_blocking_on(&handle, move || {
-            remote.spawn(async {});
-        });
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return;
+    }
+    let ran = Arc::new(AtomicBool::new(false));
+    let waiter = std::thread::current();
+    let marker = Arc::clone(&ran);
+    drop(handle.spawn(async move {
+        marker.store(true, Ordering::Release);
+        waiter.unpark();
+    }));
+    tokio::task::block_in_place(|| {
+        let until = std::time::Instant::now() + HAND_OVER_WAIT;
+        while !ran.load(Ordering::Acquire) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::park_timeout(left);
+        }
+    });
+    if ran.load(Ordering::Acquire) && handle.metrics().num_workers() == 1 {
+        HANDED_OVER.with(|c| c.set(Some(started)));
     }
 }
 

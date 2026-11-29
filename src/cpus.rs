@@ -423,9 +423,10 @@ where
     })
 }
 
-/// `tokio::runtime::Handle::spawn_blocking`, released (scripts use it).
+/// `tokio::runtime::Handle::spawn_blocking`, released: the one to use in
+/// its place (`clippy.toml`).
 #[allow(clippy::disallowed_methods)]
-#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn spawn_blocking_on<F, R>(handle: &tokio::runtime::Handle, f: F) -> tokio::task::JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,

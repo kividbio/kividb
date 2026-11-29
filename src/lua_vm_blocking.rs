@@ -237,7 +237,9 @@ fn ran_quick(key: u64, db: usize, run: impl FnOnce() -> (Vec<u8>, usize)) -> Don
     {
         let t0 = std::time::Instant::now();
         // A panic must not take the runner thread, or a worker, with it.
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::commands::lua_on_the_worker(run)
+        }));
         let elapsed_us = t0.elapsed().as_micros() as u64;
         // By the time it ran for, not the time it took: a quick script that
         // waited for the gate behind other commands is still a quick script.
