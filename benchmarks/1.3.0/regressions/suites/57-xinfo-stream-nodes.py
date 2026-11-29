@@ -30,7 +30,7 @@ Each runs:
 
 `radix_tree_keys` is `XINFO STREAM s`'s count after the load.
 
-Gates, in the same session where an engine is named, with fixed margins: for
+Gates, in the same session where an engine is named, with margins set here: for
 `s1m`, `xinfo_srv_us` at most 0.05x v1.2.2's, `xinfo_avg_ms` at most 0.1x
 v1.2.2's (the round trip from Python bounds what can be seen) and at most 3x
 Redis's, `xadd_beside_p99_ms` at most 0.2x v1.2.2's. For both, `xinfo_srv_us`
