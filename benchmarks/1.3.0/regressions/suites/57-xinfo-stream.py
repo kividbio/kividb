@@ -24,10 +24,9 @@ pipelines of 5,000), one configuration (`--threads 2`). Then:
   keys, nodes    the reply's radix-tree-keys and radix-tree-nodes
 
 Gates (the candidate): `xinfo_ms` within 50 % of recorded (or 2 ms) and at
-least 60 % of the recorded gain over v1.2.2 in the same session; `xadd_busy_max`
-at most the recorded value plus 5 ms; `keys` and `nodes` as recorded (the
-count is the same as Redis's tree would hold for the stream, to the entry).
-v1.2.2 and Redis are shown.
+most 0.1x v1.2.2's in the same session; `xadd_busy_max_us` within 5 ms of
+recorded; `keys` and `nodes` as recorded. v1.2.2 and Redis are shown (Redis's
+`radix-tree-keys` is the same count; its `radix-tree-nodes` is its tree's own).
 """
 import os
 import sys
@@ -35,7 +34,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
-from suite import Suite, Config, rel, ratio, info, bound, jitter, scaled, median  # noqa: E402
+from suite import Suite, Config, rel, vs_v1_2_2, info, bound, jitter, scaled, median  # noqa: E402
 
 S = Suite("57-xinfo-stream", [
     Config("tokio", io="tokio", threads=2),
@@ -123,7 +122,7 @@ def run(ctx):
                         "xinfo_full_ms": full, "busy_xinfo_ms": busy_xinfo,
                         "idle_xadds": len(idle), "busy_xadds": len(busy)}
     ctx.emit("xinfo_ms", median(times), "ms", "lower",
-             gate=[rel(50, abs=2), ratio(0.6)], samples=times)
+             gate=[rel(50, abs=2), vs_v1_2_2(0.1)], samples=times)
     ctx.emit("xinfo_full_ms", median(full), "ms", "lower", gate=info(), samples=full)
     ctx.emit("xinfo_busy_ms", median(busy_xinfo), "ms", "lower", gate=info())
     ctx.emit("xadd_idle_p50_us", pct(idle, 0.5), "us", "lower", gate=info())

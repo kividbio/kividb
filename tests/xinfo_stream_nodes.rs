@@ -220,7 +220,10 @@ fn check(c: &mut Conn, name: &str, key: &str, len: i64, keys: i64, nodes: i64) {
     for (form, m) in [("plain", &plain), ("full", &full)] {
         assert_eq!(m["length"], len, "{name} {form}: length");
         assert_eq!(m["radix-tree-keys"], keys, "{name} {form}: radix-tree-keys");
-        assert_eq!(m["radix-tree-nodes"], nodes, "{name} {form}: radix-tree-nodes");
+        assert_eq!(
+            m["radix-tree-nodes"], nodes,
+            "{name} {form}: radix-tree-nodes"
+        );
     }
 }
 
