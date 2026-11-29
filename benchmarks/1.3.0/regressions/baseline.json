@@ -37351,6 +37351,281 @@
           "kind": "info"
         }
       ]
+    },
+    "57-xinfo-stream/tokio/keys": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "keys",
+      "unit": "nodes",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 10000.0,
+        "candidate": 10000.0,
+        "redis": 10000.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/nodes": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "nodes",
+      "unit": "nodes",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 10001.0,
+        "candidate": 10001.0,
+        "redis": 13924.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xadd_busy_max_us": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xadd_busy_max_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 34288.961,
+        "candidate": 874.264,
+        "redis": 1003.02,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 100,
+          "abs": 5000,
+          "speed": false
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xadd_busy_p50_us": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xadd_busy_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 32686.49,
+        "candidate": 141.829,
+        "redis": 143.351,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xadd_busy_p99_us": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xadd_busy_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 33089.564,
+        "candidate": 254.601,
+        "redis": 248.801,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xadd_idle_max_us": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xadd_idle_max_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 711.86,
+        "candidate": 511.976,
+        "redis": 775.269,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xadd_idle_p50_us": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xadd_idle_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 60.035,
+        "candidate": 52.363,
+        "redis": 50.4,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xadd_idle_p99_us": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xadd_idle_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 85.936,
+        "candidate": 84.609,
+        "redis": 88.634,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xinfo_busy_ms": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xinfo_busy_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 32.7002,
+        "candidate": 0.1378,
+        "redis": 0.1378,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xinfo_full_ms": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xinfo_full_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 29.1415,
+        "candidate": 0.0799,
+        "redis": 0.08,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "57-xinfo-stream/tokio/xinfo_ms": {
+      "suite": "57-xinfo-stream",
+      "config": "tokio",
+      "metric": "xinfo_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 29.3778,
+        "candidate": 0.0816,
+        "redis": 0.0827,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-11-29",
+        "commit": "5bbeaef8",
+        "label": "xinfo-stream-57-d4s_v5",
+        "rustc": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 50,
+          "abs": 2
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.1
+        }
+      ]
     }
   }
 }

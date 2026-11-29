@@ -1080,8 +1080,8 @@ depend on their order). The writes behind Redis's here are not chased yet.
 Redis's tree would hold for the stream. It counts them in one pass over the
 stream's recorded node starts, once for both fields, and a writer to the same
 key waits for the count only as long as that takes: a stream of 1,000,000
-entries answers `XINFO STREAM` in about 0.1 ms, and an `XADD` to it beside a
-loop of `XINFO STREAM` waits about 0.5 ms at most. Suite `57-xinfo-stream` of
+entries answers `XINFO STREAM` in about 0.08 ms, and an `XADD` to it beside a
+loop of `XINFO STREAM` waits under 1 ms at most. Suite `57-xinfo-stream` of
 [the regression suite](../benchmarks/1.3.0/regressions/README.md) measures
 both and fails a build that loses them.
 

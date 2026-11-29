@@ -6,7 +6,7 @@ NOTE: v1.2.2 has no usable value for the speed metrics of 1 gate(s): speed gates
 
 - Machine: Standard_D4s_v5, 4 vCPU, Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz, kernel 7.0.0-1017-azure, glibc 2.39
 - CPU: recorded on INTEL(R) XEON(R) PLATINUM 8573C / Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz / Intel(R) Xeon(R) Platinum 8473C; now Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
-- calibration (indicative only): 92.6 ms for a fixed sha256 loop, 4 cores
+- calibration (indicative only): 92.5 ms for a fixed sha256 loop, 4 cores
 - Client: Python 3.12.3, redis-py 5.2.1
 - v1_2_2: `kividb 1.2.2`, sha256 `38fc2cea40c131e041f4914527a98719e5d34dffdfe2abdc1f07ecb86aa6723e`, rustc 1.100.0
 - candidate: `kividb 1.2.1 (default build: no Lua, no TLS)`, sha256 `6ee4d7c353b902e4d4667e544a32b41fa9daf1961a3846a5023a5ba72dfe4b38`, rustc 1.100.0
@@ -14,7 +14,7 @@ NOTE: v1.2.2 has no usable value for the speed metrics of 1 gate(s): speed gates
 - v1_2_2_full: `kividb 1.2.2`, sha256 `ac5e05fe1274fd1167780e512bc03aa103340f42525a2cef4a2a762e47317ad5`, rustc 1.100.0
 - candidate commit: `5bbeaef8`
 - date: 2026-11-29; FULL=0, SCALE=1
-- run time: 57-xinfo-stream 43s
+- run time: 57-xinfo-stream 42s
 
 ## 57-xinfo-stream
 
@@ -22,15 +22,15 @@ NOTE: v1.2.2 has no usable value for the speed metrics of 1 gate(s): speed gates
 |---|---|---|---:|---:|---:|---:|---|---|
 | tokio | keys | nodes | 10,000 | 10,000 | 10,000 | - | bound: eq: nothing recorded | new |
 | tokio | nodes | nodes | 10,001 | 10,001 | 13,924 | - | bound: eq: nothing recorded | new |
-| tokio | xadd_busy_max_us | us | 34,062 | 395.0 | 1,164 | - | rel: rel 100%: nothing recorded | new |
-| tokio | xadd_busy_p50_us | us | 32,985 | 143.7 | 140.0 | - | info | info |
-| tokio | xadd_busy_p99_us | us | 34,062 | 247.5 | 251.4 | - | info | info |
-| tokio | xadd_idle_max_us | us | 536.9 | 818.8 | 441.2 | - | info | info |
-| tokio | xadd_idle_p50_us | us | 49.63 | 56.18 | 49.49 | - | info | info |
-| tokio | xadd_idle_p99_us | us | 82.00 | 89.93 | 84.80 | - | info | info |
-| tokio | xinfo_busy_ms | ms | 32.99 | 0.133 | 0.136 | - | info | info |
-| tokio | xinfo_full_ms | ms | 29.12 | 0.0806 | 0.082 | - | info | info |
-| tokio | xinfo_ms | ms | 29.39 | 0.0829 | 0.0834 | - | rel: rel 50%: nothing recorded<br>vs_v1_2_2: 0.00x v1.2.2 <= 0.1x | new<br>pass |
+| tokio | xadd_busy_max_us | us | 34,289 | 874.3 | 1,003 | - | rel: rel 100%: nothing recorded | new |
+| tokio | xadd_busy_p50_us | us | 32,686 | 141.8 | 143.4 | - | info | info |
+| tokio | xadd_busy_p99_us | us | 33,090 | 254.6 | 248.8 | - | info | info |
+| tokio | xadd_idle_max_us | us | 711.9 | 512.0 | 775.3 | - | info | info |
+| tokio | xadd_idle_p50_us | us | 60.03 | 52.36 | 50.40 | - | info | info |
+| tokio | xadd_idle_p99_us | us | 85.94 | 84.61 | 88.63 | - | info | info |
+| tokio | xinfo_busy_ms | ms | 32.70 | 0.138 | 0.138 | - | info | info |
+| tokio | xinfo_full_ms | ms | 29.14 | 0.0799 | 0.08 | - | info | info |
+| tokio | xinfo_ms | ms | 29.38 | 0.0816 | 0.0827 | - | rel: rel 50%: nothing recorded<br>vs_v1_2_2: 0.00x v1.2.2 <= 0.1x | new<br>pass |
 
 ## Not run this time
 
