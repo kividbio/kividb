@@ -208,6 +208,8 @@ impl VectorType {
     }
 }
 
+pub use crate::geoshape::CoordinateSystem;
+
 #[derive(Debug, Clone)]
 pub enum FieldType {
     Text,
@@ -215,6 +217,10 @@ pub enum FieldType {
     Numeric,
     /// A point, `"lon,lat"` (#1004): on JSON, a string or an array of them.
     Geo,
+    /// A WKT geometry (`POINT`, `POLYGON`, etc.): on JSON, a string or an array of them.
+    GeoShape {
+        coordinate_system: CoordinateSystem,
+    },
     Vector {
         algo: VectorAlgo,
         dim: usize,
@@ -245,6 +251,7 @@ impl SchemaField {
             FieldType::Tag => "TAG",
             FieldType::Numeric => "NUMERIC",
             FieldType::Geo => "GEO",
+            FieldType::GeoShape { .. } => "GEOSHAPE",
             FieldType::Vector { .. } => "VECTOR",
         }
     }
@@ -386,7 +393,7 @@ impl FieldOptions {
                     out.push("CASESENSITIVE".into());
                 }
             }
-            FieldType::Numeric | FieldType::Geo | FieldType::Vector { .. } => {}
+            FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. } | FieldType::Vector { .. } => {}
         }
         if self.with_suffix_trie {
             out.push("WITHSUFFIXTRIE".into());
@@ -456,6 +463,10 @@ impl IndexDef {
                 a.push(alias.clone());
             }
             a.push(field.type_name().into());
+            if let FieldType::GeoShape { coordinate_system } = &field.field_type {
+                a.push("COORDSYSTEM".into());
+                a.push(coordinate_system.name().into());
+            }
             if let FieldType::Vector {
                 algo,
                 dim,
@@ -517,6 +528,7 @@ pub fn field_option_owner(word: &str) -> Option<&'static str> {
     match word.to_ascii_uppercase().as_str() {
         "WEIGHT" | "NOSTEM" | "PHONETIC" => Some("TEXT"),
         "SEPARATOR" | "CASESENSITIVE" => Some("TAG"),
+        "COORDSYSTEM" => Some("GEOSHAPE"),
         "SORTABLE" | "UNF" | "NOINDEX" => Some("TEXT, TAG and NUMERIC"),
         "WITHSUFFIXTRIE" | "INDEXEMPTY" => Some("TEXT and TAG"),
         "INDEXMISSING" => Some("every type of"),
@@ -893,7 +905,7 @@ impl IndexDef {
     #[inline]
     pub fn gives_ids(&self) -> bool {
         self.fields.iter().any(|f| match f.field_type {
-            FieldType::Tag | FieldType::Numeric | FieldType::Geo => true,
+            FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. } => true,
             FieldType::Text => !f.options.noindex,
             _ => false,
         })
@@ -1433,7 +1445,7 @@ impl IndexSchema {
         let has_geo = self
             .fields
             .iter()
-            .any(|f| matches!(f.field_type, FieldType::Geo));
+            .any(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }));
         IndexDef {
             has_geo,
             name: self.name,
@@ -1506,8 +1518,7 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
         if scan {
             let refused = added
                 .iter()
-                .filter(|f| matches!(f.field_type, FieldType::Geo))
-                .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err());
+                .find_map(|f| validate_geo_field(f, inner.get_bytes(&f.name)?, json).err());
             if let Some(why) = refused {
                 unindex_from(def, key);
                 def.refusals.refuse(key, why);
@@ -1721,7 +1732,7 @@ pub fn backfill_from_db_progress(
     let geo_fields: Vec<&SchemaField> = def
         .fields
         .iter()
-        .filter(|f| matches!(f.field_type, FieldType::Geo))
+        .filter(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }))
         .collect();
     let json = matches!(def.on, IndexOn::Json);
 
@@ -1739,11 +1750,11 @@ pub fn backfill_from_db_progress(
                 keys_matched
             );
         }
-        // A GEO field whose value is no point: the document is left out, as
+        // A GEO/GEOSHAPE field whose value is invalid: the document is left out, as
         // one written with it is (see `index_fields`).
         if let Some(why) = geo_fields
             .iter()
-            .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err())
+            .find_map(|f| validate_geo_field(f, inner.get_bytes(&f.name)?, json).err())
         {
             def.refusals.refuse(key, why);
             return;
@@ -2590,6 +2601,9 @@ fn json_field_bytes(
             Some(Arc::from(number.to_string().into_bytes()))
         }
         FieldType::Geo => geo::json_bytes(values),
+        FieldType::GeoShape { coordinate_system } => {
+            crate::geoshape::json_bytes(values, *coordinate_system)
+        }
         // The blob a hash would hold, in the field's type, so that one
         // decoder reads both.
         FieldType::Vector { dim, data_type, .. } => {
@@ -3003,7 +3017,7 @@ fn refused_given_geo(
             && def
                 .fields
                 .iter()
-                .filter(|f| matches!(f.field_type, FieldType::Geo))
+                .filter(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }))
                 .any(|f| pairs.iter().any(|[field, _]| *field == f.name.as_bytes()))
     })
 }
@@ -3240,8 +3254,18 @@ fn unindex_vector(live: &LiveIndex, key: &str) {
     }
 }
 
-/// Why `fields` keep their document out of `def`, if they do: a GEO field
-/// whose value is no point (`geo::points`).
+fn validate_geo_field(field: &SchemaField, raw: &[u8], json: bool) -> Result<(), String> {
+    match &field.field_type {
+        FieldType::Geo => geo::points(raw, json).map(|_| ()),
+        FieldType::GeoShape { coordinate_system } => {
+            crate::geoshape::geometries(raw, json, *coordinate_system).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Why `fields` keep their document out of `def`, if they do: a GEO/GEOSHAPE field
+/// whose value is invalid.
 fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
     if !def.has_geo {
         return None;
@@ -3249,10 +3273,10 @@ fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
     let json = matches!(def.on, IndexOn::Json);
     def.fields
         .iter()
-        .filter(|f| matches!(f.field_type, FieldType::Geo))
+        .filter(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }))
         .find_map(|f| {
             let (_, raw) = fields.iter().find(|(name, _)| name == &f.name)?;
-            geo::points(raw, json).err()
+            validate_geo_field(f, raw, json).err()
         })
 }
 

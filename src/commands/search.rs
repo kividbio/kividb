@@ -30,6 +30,22 @@ fn is(arg: &[u8], word: &str) -> bool {
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 
+/// `GEOSHAPE [COORDSYSTEM SPHERICAL|FLAT]`, after the word GEOSHAPE.
+fn parse_geoshape_spec(field: &str, cmd: &[&[u8]], i: &mut usize) -> Result<FieldType, String> {
+    let mut coordinate_system = crate::geoshape::CoordinateSystem::Spherical;
+    if cmd.get(*i).is_some_and(|a| is(a, "COORDSYSTEM")) {
+        let raw = cmd
+            .get(*i + 1)
+            .map(|a| text(a))
+            .ok_or_else(|| format!("COORDSYSTEM of field `{field}` needs a value"))?;
+        coordinate_system = crate::geoshape::CoordinateSystem::parse(raw).ok_or_else(|| {
+            format!("GEOSHAPE field `{field}`: invalid COORDSYSTEM `{raw}` (use SPHERICAL or FLAT)")
+        })?;
+        *i += 2;
+    }
+    Ok(FieldType::GeoShape { coordinate_system })
+}
+
 /// `VECTOR <algo> <attr_count> [attr value …]`, after the word VECTOR.
 fn parse_vector_spec(field: &str, cmd: &[&[u8]], i: &mut usize) -> Result<FieldType, String> {
     let algo_name = cmd
@@ -154,11 +170,7 @@ pub(crate) fn parse_schema_fields(
             "NUMERIC" => FieldType::Numeric,
             "VECTOR" => parse_vector_spec(&name, cmd, i)?,
             "GEO" => FieldType::Geo,
-            "GEOSHAPE" => {
-                return Err(format!(
-                    "Field `{name}`: {type_word} fields are not supported"
-                ));
-            }
+            "GEOSHAPE" => parse_geoshape_spec(&name, cmd, i)?,
             other => {
                 // The usual cause: an option that the previous field's type
                 // does not take was read as a field name, and what followed
@@ -211,6 +223,10 @@ fn describe_field(field: &SchemaField, valkey: bool) -> Vec<Vec<u8>> {
         resp_bulk_str("type"),
         resp_bulk_str(field.type_name()),
     ];
+    if let FieldType::GeoShape { coordinate_system } = &field.field_type {
+        out.push(resp_bulk_str("COORDSYSTEM"));
+        out.push(resp_bulk_str(coordinate_system.name()));
+    }
     if valkey
         && let FieldType::Vector {
             algo,
@@ -1241,7 +1257,7 @@ fn resolve(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
             Some((ids, false)) => Cand::Superset(ids),
             None => Cand::Unknown,
         },
-        Filter::VectorRange { .. } => Cand::Unknown,
+        Filter::VectorRange { .. } | Filter::GeoShape { .. } => Cand::Unknown,
         Filter::And(l, r) => match (resolve(l, def, p), resolve(r, def, p)) {
             (Cand::Exact(mut a), Cand::Exact(b)) => {
                 a.and_with(&b);
@@ -2660,9 +2676,11 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
     if let Some((name, _)) = &args.sortby
         && def
             .field_by_attribute(name)
-            .is_some_and(|f| matches!(f.field_type, FieldType::Geo))
+            .is_some_and(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }))
     {
-        return Err(format!("SORTBY on GEO field `{name}` is not supported"));
+        return Err(format!("SORTBY on {} field `{name}` is not supported",
+            if matches!(def.field_by_attribute(name).map(|f| &f.field_type), Some(FieldType::Geo)) { "GEO" } else { "GEOSHAPE" }
+        ));
     }
     let mut query = filter::parse_query_with(query_text, &args.params, &def, options)?;
     // Ordered by distance rather than relevance. Judged by the query as it
@@ -3891,11 +3909,10 @@ mod tests {
                 .unwrap_err()
                 .contains("single")
         );
-        assert!(
-            words(&["f", "GEOSHAPE"])
-                .unwrap_err()
-                .contains("not supported")
-        );
+        assert!(words(&["f", "GEOSHAPE"]).is_ok());
+        assert!(words(&["f", "GEOSHAPE", "COORDSYSTEM", "SPHERICAL"]).is_ok());
+        assert!(words(&["f", "GEOSHAPE", "COORDSYSTEM", "FLAT"]).is_ok());
+        assert!(words(&["f", "GEOSHAPE", "COORDSYSTEM", "INVALID"]).is_err());
         assert!(words(&["f", "GEO"]).is_ok());
     }
 
@@ -4227,5 +4244,24 @@ mod tests {
         ));
         assert!(is_no_such_index("ERR no such index"));
         assert!(!is_no_such_index("ERR wrong number of arguments"));
+    }
+
+    #[test]
+    fn geoshape_describe_and_create_args() {
+        let fields = words(&["shape", "GEOSHAPE", "COORDSYSTEM", "FLAT"]).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert!(matches!(
+            fields[0].field_type,
+            FieldType::GeoShape {
+                coordinate_system: crate::geoshape::CoordinateSystem::Flat
+            }
+        ));
+        let desc: Vec<String> = describe_field(&fields[0], false)
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        assert!(desc.iter().any(|s| s.contains("GEOSHAPE")));
+        assert!(desc.iter().any(|s| s.contains("COORDSYSTEM")));
+        assert!(desc.iter().any(|s| s.contains("FLAT")));
     }
 }

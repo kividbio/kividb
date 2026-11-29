@@ -726,6 +726,7 @@ impl<'q> Scoring<'q> {
             Filter::Numeric { .. }
             | Filter::NumericNot { .. }
             | Filter::Geo { .. }
+            | Filter::GeoShape { .. }
             | Filter::VectorRange { .. } => super::filter::eval(filter, fields)
                 .then(|| Res::leaf(Kind::Numeric, self.numeric_value(), Vec::new())),
             Filter::Not(inner) => match self.node(def, postings, text, inner, doc, fields) {

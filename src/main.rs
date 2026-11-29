@@ -34,6 +34,7 @@ pub mod eviction;
 pub mod expiry;
 pub mod field_expiry;
 mod geohash;
+mod geoshape;
 mod give_back;
 mod hash_fields;
 mod json_tree;

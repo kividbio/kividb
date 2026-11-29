@@ -112,6 +112,35 @@ impl TextMatch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoShapePredicate {
+    Within,
+    Contains,
+    Intersects,
+    Disjoint,
+}
+
+impl GeoShapePredicate {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "WITHIN" => Some(Self::Within),
+            "CONTAINS" => Some(Self::Contains),
+            "INTERSECTS" => Some(Self::Intersects),
+            "DISJOINT" => Some(Self::Disjoint),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Within => "WITHIN",
+            Self::Contains => "CONTAINS",
+            Self::Intersects => "INTERSECTS",
+            Self::Disjoint => "DISJOINT",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Filter {
     /// `@field:{a | b}` — the field holds any of the values (or, for a value
@@ -143,6 +172,14 @@ pub enum Filter {
         json: bool,
         /// The unit the radius was given in, lower case: for `FT.EXPLAIN`.
         unit: String,
+    },
+    /// `@field:[WITHIN|CONTAINS|INTERSECTS|DISJOINT shape]`: spatial predicate on a GEOSHAPE field.
+    GeoShape {
+        field: String,
+        predicate: GeoShapePredicate,
+        shape: crate::geoshape::Geometry,
+        coordinate_system: crate::geoshape::CoordinateSystem,
+        json: bool,
     },
     /// `@field != v`
     NumericNot {
@@ -922,6 +959,39 @@ impl<'a> Parser<'a> {
         self.pos += len + 1;
         let tokens: Vec<&str> = inner.split_whitespace().collect();
 
+        // `[WITHIN|CONTAINS|INTERSECTS|DISJOINT <wkt|$param>]`: a GEOSHAPE field's syntax.
+        if let Some(first) = tokens.first()
+            && let Some(predicate) = GeoShapePredicate::parse(first)
+        {
+            let FieldType::GeoShape { coordinate_system } = &field.field_type else {
+                return Err(format!(
+                    "Expected a GEOSHAPE field at offset {start} near {}",
+                    field.attribute()
+                ));
+            };
+            let (_, rest) = inner
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| self.syntax_error_at(inner_start))?;
+            let wkt_arg = rest.trim();
+            if wkt_arg.is_empty() {
+                return Err(self.syntax_error_at(inner_start));
+            }
+            let wkt = match wkt_arg.strip_prefix('$') {
+                Some(name) => self.param_text(name)?,
+                None => wkt_arg.to_string(),
+            };
+            let shape = crate::geoshape::parse_wkt_for(&wkt, *coordinate_system)
+                .map_err(|e| format!("Invalid shape at offset {inner_start}: {e}"))?;
+            return Ok(Filter::GeoShape {
+                field: field.name.clone(),
+                predicate,
+                shape,
+                coordinate_system: *coordinate_system,
+                json: matches!(self.def.on, IndexOn::Json),
+            });
+        }
+
         // `[lon lat radius unit]`: a GEO field's syntax, and no other's.
         if let [lon, lat, radius, unit] = tokens.as_slice() {
             if !matches!(field.field_type, FieldType::Geo) {
@@ -1602,6 +1672,32 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
                 })
         }
 
+        Filter::GeoShape {
+            field,
+            predicate,
+            shape,
+            coordinate_system,
+            json,
+        } => doc.field_bytes(field).is_some_and(|raw| {
+            crate::geoshape::geometries(raw, *json, *coordinate_system).is_ok_and(|geoms| {
+                match predicate {
+                    GeoShapePredicate::Within => geoms
+                        .iter()
+                        .any(|g| crate::geoshape::within(g, shape, *coordinate_system)),
+                    GeoShapePredicate::Contains => geoms
+                        .iter()
+                        .any(|g| crate::geoshape::contains(g, shape, *coordinate_system)),
+                    GeoShapePredicate::Intersects => geoms
+                        .iter()
+                        .any(|g| crate::geoshape::intersects(g, shape, *coordinate_system)),
+                    GeoShapePredicate::Disjoint => !geoms.is_empty()
+                        && geoms
+                            .iter()
+                            .all(|g| !crate::geoshape::intersects(g, shape, *coordinate_system)),
+                }
+            })
+        }),
+
         Filter::Text {
             fields,
             term: TextMatch::Stem(stem),
@@ -2033,6 +2129,51 @@ mod tests {
         assert!(rejected(&"-".repeat(100_000)).contains("too deep"));
         assert!(rejected(&vec!["hello"; 100_000].join(" ")).contains("too long"));
         assert!(rejected(&vec!["hello"; 100_000].join("|")).contains("too long"));
+    }
+
+    #[test]
+    fn geoshape_queries() {
+        let mut def = schema();
+        def.fields.push(field(
+            "shape",
+            FieldType::GeoShape {
+                coordinate_system: crate::geoshape::CoordinateSystem::Spherical,
+            },
+        ));
+        let mut params = Params::new();
+        params.insert(
+            "poly".into(),
+            b"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))".to_vec(),
+        );
+        let inside = doc(&[("shape", "POINT(5 5)")]);
+        let outside = doc(&[("shape", "POINT(15 5)")]);
+        let box_poly = doc(&[("shape", "POLYGON((2 2, 8 2, 8 8, 2 8, 2 2))")]);
+
+        for q in [
+            "@shape:[WITHIN POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))]",
+            "@shape:[WITHIN $poly]",
+            "@shape:[INTERSECTS POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))]",
+        ] {
+            let parsed = parse_query(q, &params, &def).unwrap();
+            assert!(eval(&parsed.filter, &inside), "{q}");
+            assert!(!eval(&parsed.filter, &outside), "{q}");
+            assert!(eval(&parsed.filter, &box_poly), "{q}");
+        }
+
+        let contains = parse_query("@shape:[CONTAINS POINT(5 5)]", &params, &def).unwrap();
+        assert!(eval(&contains.filter, &box_poly));
+        assert!(!eval(&contains.filter, &outside));
+
+        let disjoint = parse_query("@shape:[DISJOINT $poly]", &params, &def).unwrap();
+        assert!(!eval(&disjoint.filter, &inside));
+        assert!(eval(&disjoint.filter, &outside));
+
+        // Non-geoshape field rejected.
+        assert!(parse_query("@title:[WITHIN POINT(0 0)]", &params, &def).is_err());
+        // Invalid WKT rejected.
+        assert!(parse_query("@shape:[WITHIN NOT_WKT]", &params, &def).is_err());
+        // Spherical out-of-range rejected.
+        assert!(parse_query("@shape:[WITHIN POINT(200 10)]", &params, &def).is_err());
     }
 
     #[test]

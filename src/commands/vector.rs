@@ -525,7 +525,10 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .filter(|f| {
             matches!(
                 f.field_type,
-                FieldType::Tag | FieldType::Numeric | FieldType::Geo
+                FieldType::Tag
+                    | FieldType::Numeric
+                    | FieldType::Geo
+                    | FieldType::GeoShape { .. }
             )
         })
         .cloned()
@@ -556,7 +559,7 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
     def.has_geo = def
         .fields
         .iter()
-        .any(|f| matches!(f.field_type, FieldType::Geo));
+        .any(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }));
     // An index of vectors alone that is given its first TEXT, TAG or
     // NUMERIC field counts its documents by their ids from here on: each
     // is given one below, whatever was added and with SKIPINITIALSCAN too.

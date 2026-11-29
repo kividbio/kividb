@@ -764,6 +764,18 @@ fn explain_filter(filter: &Filter, text_fields: usize, depth: usize, out: &mut V
             "{pad}GEO {field}:{{{lon:.6},{lat:.6} --> {:.6} {unit}}}",
             crate::geohash::from_meters(*radius_m, unit)
         )),
+        Filter::GeoShape {
+            field,
+            predicate,
+            shape,
+            coordinate_system,
+            ..
+        } => out.push(format!(
+            "{pad}GEOSHAPE {field}:{{{} {} [{}]}}",
+            predicate.name(),
+            shape.to_wkt(),
+            coordinate_system.name()
+        )),
         Filter::NumericNot { field, value } => {
             out.push(format!("{pad}NOT{{"));
             out.push(format!(
@@ -947,6 +959,13 @@ fn iterator_profile(filter: &Filter, reads: i64) -> Vec<u8> {
         Filter::Geo { lon, lat, .. } => {
             node("GEO", Some(format!("{lon},{lat} - {lon},{lat}")), vec![])
         }
+        Filter::GeoShape {
+            predicate, shape, ..
+        } => node(
+            "GEOSHAPE",
+            Some(format!("{} {}", predicate.name(), shape.to_wkt())),
+            vec![],
+        ),
         Filter::MatchAll => node("WILDCARD", None, vec![]),
         Filter::MatchNone => node("EMPTY", None, vec![]),
     }
