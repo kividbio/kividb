@@ -1,0 +1,9 @@
+# What redis:8.10.3 answered over RESP3 to the cases of search_sets_capture.py,
+# and over RESP2 to FT._LIST (list_resp2).
+# One line per case: name, a tab, the hex of the reply's bytes.
+list	7e320d0a2b656d7074790d0a2b6964780d0a
+tagvals	7e330d0a24310d0a610d0a24310d0a620d0a24310d0a630d0a
+tagvals_empty	7e300d0a
+syndump	25340d0a24350d0a776f726c640d0a2a310d0a24320d0a67320d0a24320d0a68690d0a2a310d0a24320d0a67310d0a24350d0a65617274680d0a2a310d0a24320d0a67320d0a24350d0a68656c6c6f0d0a2a310d0a24320d0a67310d0a
+syndump_empty	25300d0a
+list_resp2	2a320d0a2b656d7074790d0a2b6964780d0a

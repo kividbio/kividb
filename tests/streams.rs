@@ -3113,6 +3113,123 @@ fn test_approximate_trim_ends_nodes_at_stream_node_max_bytes() {
     assert_eq!(r.as_array()[1].as_str(), "4096");
 }
 
+/// `XINFO STREAM` and its `FULL` form count the nodes `MAXLEN ~` trims by.
+#[test]
+fn test_xinfo_stream_counts_the_nodes_approximate_trimming_uses() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let nodes = |c: &mut Conn| {
+        let counts: Vec<(i64, i64)> = [
+            &["XINFO", "STREAM", "s"][..],
+            &["XINFO", "STREAM", "s", "FULL"],
+        ]
+        .iter()
+        .map(|args| {
+            let r = c.cmds(args);
+            let field = |name: &str| {
+                let pair = r.as_array().chunks(2).find(|p| p[0].as_str() == name);
+                pair.unwrap()[1].as_int()
+            };
+            (field("radix-tree-keys"), field("radix-tree-nodes"))
+        })
+        .collect();
+        assert_eq!(counts[0], counts[1], "XINFO STREAM and XINFO STREAM FULL");
+        counts[0]
+    };
+
+    c.cmds(&["XGROUP", "CREATE", "s", "g", "$", "MKSTREAM"]);
+    assert_eq!(nodes(&mut c), (0, 1));
+    c.cmds(&["XADD", "s", "3-0", "f", "v"]);
+    assert_eq!(nodes(&mut c), (1, 2));
+    for i in 2..=1000 {
+        c.cmds(&["XADD", "s", &format!("{}-0", i * 3), "f", "v"]);
+    }
+    assert_eq!(nodes(&mut c), (10, 11));
+    for i in 401..=450 {
+        assert_eq!(c.cmds(&["XDEL", "s", &format!("{}-0", i * 3)]).as_int(), 1);
+    }
+    assert_eq!(nodes(&mut c), (10, 11));
+    c.cmds(&["XTRIM", "s", "MAXLEN", "~", "500"]);
+    assert_eq!(c.cmds(&["XLEN", "s"]).as_int(), 500);
+    assert_eq!(nodes(&mut c), (5, 6));
+    c.cmds(&["XSETID", "s", "9999999999999-0", "ENTRIESADDED", "5000"]);
+    assert_eq!(nodes(&mut c), (5, 6));
+    c.cmds(&["XTRIM", "s", "MAXLEN", "0"]);
+    assert_eq!(nodes(&mut c), (0, 1));
+    c.cmds(&["XADD", "s", "*", "f", "v"]);
+    assert_eq!(nodes(&mut c), (1, 2));
+}
+
+/// `XSETID … ENTRIESADDED` leaves each entry in its node, as Redis 8.10.3 does.
+#[test]
+fn test_xsetid_entries_added_leaves_each_entry_in_its_node() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let keys = |c: &mut Conn, key: &str| {
+        let r = c.cmds(&["XINFO", "STREAM", key]);
+        let pair = r
+            .as_array()
+            .chunks(2)
+            .find(|p| p[0].as_str() == "radix-tree-keys");
+        pair.unwrap()[1].as_int()
+    };
+    let adds = |c: &mut Conn, key: &str, ids: std::ops::RangeInclusive<u64>| {
+        for i in ids {
+            c.cmds(&["XADD", key, &format!("{i}-0"), "f", "v"]);
+        }
+    };
+
+    adds(&mut c, "l", 1..=300);
+    assert_eq!(c.cmds(&["XTRIM", "l", "MAXLEN", "10"]).as_int(), 290);
+    assert!(
+        c.cmds(&["XSETID", "l", "300-0", "ENTRIESADDED", "10"])
+            .is_ok()
+    );
+    assert_eq!(keys(&mut c, "l"), 1);
+    adds(&mut c, "l", 301..=450);
+    assert_eq!(keys(&mut c, "l"), 3);
+    assert_eq!(c.cmds(&["XTRIM", "l", "MAXLEN", "~", "100"]).as_int(), 10);
+    assert_eq!(c.cmds(&["XLEN", "l"]).as_int(), 150);
+    assert_eq!(keys(&mut c, "l"), 2);
+
+    adds(&mut c, "d", 1..=250);
+    for i in 1..=30 {
+        assert_eq!(c.cmds(&["XDEL", "d", &format!("{i}-0")]).as_int(), 1);
+    }
+    assert!(
+        c.cmds(&["XSETID", "d", "250-0", "ENTRIESADDED", "220"])
+            .is_ok()
+    );
+    assert_eq!(keys(&mut c, "d"), 3);
+    adds(&mut c, "d", 251..=280);
+    assert_eq!(keys(&mut c, "d"), 3);
+    assert_eq!(c.cmds(&["XTRIM", "d", "MAXLEN", "~", "150"]).as_int(), 70);
+    assert_eq!(keys(&mut c, "d"), 2);
+    let max = i64::MAX.to_string();
+    for _ in 0..2 {
+        assert!(
+            c.cmds(&["XSETID", "d", "280-0", "ENTRIESADDED", &max])
+                .is_ok()
+        );
+        assert_eq!(keys(&mut c, "d"), 2);
+    }
+    adds(&mut c, "d", 281..=400);
+    assert_eq!(keys(&mut c, "d"), 3);
+    assert_eq!(c.cmds(&["XTRIM", "d", "MAXLEN", "~", "100"]).as_int(), 200);
+    assert_eq!(keys(&mut c, "d"), 1);
+
+    c.cmds(&["XTRIM", "d", "MAXLEN", "0"]);
+    assert!(
+        c.cmds(&["XSETID", "d", "400-0", "ENTRIESADDED", "0"])
+            .is_ok()
+    );
+    assert_eq!(keys(&mut c, "d"), 0);
+    adds(&mut c, "d", 401..=401);
+    assert_eq!(keys(&mut c, "d"), 1);
+}
+
 /// `XTRIM … ACKED`, with `~` or without, passes over an entry a group still
 /// needs and goes on to the next, as Redis does (8.10's unit/type/stream).
 #[test]
@@ -3307,4 +3424,199 @@ fn test_renack_goes_to_the_back() {
         format!("{r:?}").contains("min-idle-time is not an integer"),
         "{r:?}"
     );
+}
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_stream_integer_arguments_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["XADD", "x", "1-1", "a", "1"]);
+    c.cmds(&["XADD", "x", "2-1", "b", "2"]);
+    c.cmds(&["XGROUP", "CREATE", "x", "g", "0"]);
+    c.cmds(&[
+        "XREADGROUP",
+        "GROUP",
+        "g",
+        "c",
+        "COUNT",
+        "1",
+        "STREAMS",
+        "x",
+        ">",
+    ]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["XADD", "x", "MAXLEN", "{}", "*", "a", "1"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XADD", "x", "MAXLEN", "~", "{}", "*", "a", "1"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XADD", "x", "MAXLEN", "~", "10", "LIMIT", "{}", "*", "a", "1",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XTRIM", "x", "MAXLEN", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XTRIM", "x", "MAXLEN", "~", "1", "LIMIT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XRANGE", "x", "-", "+", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XREVRANGE", "x", "+", "-", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XREAD", "COUNT", "{}", "STREAMS", "x", "0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XREAD", "BLOCK", "{}", "STREAMS", "x", "0"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g",
+                    "c",
+                    "COUNT",
+                    "{}",
+                    "STREAMS",
+                    "x",
+                    ">",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g",
+                    "c",
+                    "BLOCK",
+                    "{}",
+                    "STREAMS",
+                    "x",
+                    "0",
+                ],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "{}", "1-1"],
+                "ERR Invalid min-idle-time argument for XCLAIM",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "0", "1-1", "IDLE", "{}"],
+                "ERR Invalid IDLE option argument for XCLAIM",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "0", "1-1", "TIME", "{}"],
+                "ERR Invalid TIME option argument for XCLAIM",
+            ),
+            (
+                &["XCLAIM", "x", "g", "c", "0", "1-1", "RETRYCOUNT", "{}"],
+                "ERR Invalid RETRYCOUNT option argument for XCLAIM",
+            ),
+            (
+                &["XAUTOCLAIM", "x", "g", "c", "{}", "0"],
+                "ERR Invalid min-idle-time argument for XAUTOCLAIM",
+            ),
+            (
+                &["XAUTOCLAIM", "x", "g", "c", "0", "0", "COUNT", "{}"],
+                "ERR COUNT must be > 0",
+            ),
+            (
+                &["XPENDING", "x", "g", "IDLE", "{}", "-", "+", "10"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XPENDING", "x", "g", "-", "+", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XGROUP", "CREATE", "x", "g2", "$", "ENTRIESREAD", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XGROUP", "SETID", "x", "g", "$", "ENTRIESREAD", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "XSETID",
+                    "x",
+                    "5-0",
+                    "ENTRIESADDED",
+                    "{}",
+                    "MAXDELETEDID",
+                    "1-0",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XINFO", "STREAM", "x", "FULL", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XACKDEL", "x", "g", "IDS", "{}", "1-1"],
+                "ERR Number of IDs must be a positive integer",
+            ),
+            (
+                &["XDELEX", "x", "IDS", "{}", "1-1"],
+                "ERR Number of IDs must be a positive integer",
+            ),
+            (
+                &["XNACK", "x", "g", "SILENT", "IDS", "{}", "1-1"],
+                "ERR numids must be a positive integer",
+            ),
+            (
+                &[
+                    "XNACK",
+                    "x",
+                    "g",
+                    "SILENT",
+                    "IDS",
+                    "1",
+                    "1-1",
+                    "RETRYCOUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["XCFGSET", "x", "MAX-ENTRIES", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+        ],
+    );
+    // Nothing was added, trimmed or changed.
+    assert_eq!(c.cmds(&["XLEN", "x"]).as_int(), 2);
+    assert_eq!(c.cmds(&["XPENDING", "x", "g"]).as_array()[0].as_int(), 1);
 }

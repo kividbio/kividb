@@ -153,7 +153,8 @@ pub(crate) fn parse_schema_fields(
             "TAG" => FieldType::Tag,
             "NUMERIC" => FieldType::Numeric,
             "VECTOR" => parse_vector_spec(&name, cmd, i)?,
-            "GEO" | "GEOSHAPE" => {
+            "GEO" => FieldType::Geo,
+            "GEOSHAPE" => {
                 return Err(format!(
                     "Field `{name}`: {type_word} fields are not supported"
                 ));
@@ -333,6 +334,7 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
     let mut default_score = 1.0;
     let mut score_field = None;
     let mut nofreqs = false;
+    let mut filter: Option<String> = None;
     let mut skip_initial_scan = false;
     let mut schema_found = false;
     let mut i = 2usize;
@@ -448,10 +450,15 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
                 i += 1;
             }
             "MAXTEXTFIELDS" | "NOOFFSETS" | "NOHL" | "NOFIELDS" => i += 1,
-            // This one would change results: an index of only the documents
-            // an expression accepts. Accepting it and indexing everything
-            // would be wrong.
-            "FILTER" => return Err("FILTER is not supported by FT.CREATE".into()),
+            "FILTER" => {
+                let raw = cmd
+                    .get(i + 1)
+                    .map(|a| text(a))
+                    .ok_or_else(|| "Bad arguments for FILTER: expected a value".to_string())?;
+                crate::commands::expr::parse_strict(raw)?;
+                filter = Some(raw.to_string());
+                i += 2;
+            }
             _ => {
                 return Err(format!(
                     "Unknown argument `{}` at position {i} for <main>",
@@ -481,6 +488,7 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
         default_score,
         score_field,
         nofreqs,
+        filter,
     }
     .into_def();
 
@@ -541,8 +549,10 @@ pub(crate) fn count_docs(def: &IndexDef, cluster: Option<&crate::cluster::Cluste
 
 /// Whether the index covers the document named `key` (a name: see
 /// `key_bytes::text_of`).
+/// Whether the document at `key` is one of `def`'s: its key is covered,
+/// and the index did not leave it out (a GEO field that holds no point).
 fn covers(def: &IndexDef, key: &str) -> bool {
-    def.covers(&crate::key_bytes::bytes_of(key))
+    def.covers(&crate::key_bytes::bytes_of(key)) && !def.refusals.refused(key)
 }
 
 pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
@@ -561,6 +571,8 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let cluster = ctx.cluster.enabled.then_some(&**ctx.cluster);
     // The index's own database, whichever the client has selected.
     let mut num_docs = count_docs(def, cluster);
+    // The other masters' indexing failures (#1004), as their documents.
+    let mut other_failures = 0u64;
     // In a cluster, the documents of every master.
     if crate::cluster::search::coordinates(ctx) {
         let owned: Vec<Vec<u8>> = ctx.cmd.iter().map(|a| a.to_vec()).collect();
@@ -575,6 +587,14 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
                             at.and_then(|at| items.get(at + 1))
                         {
                             num_docs += (*n).max(0) as usize;
+                        }
+                        let at = items.iter().position(|item| {
+                            item.text().as_deref() == Some("hash_indexing_failures")
+                        });
+                        if let Some(crate::cluster::search::Reply::Int(n)) =
+                            at.and_then(|at| items.get(at + 1))
+                        {
+                            other_failures += (*n).max(0) as u64;
                         }
                     }
                 }
@@ -606,6 +626,10 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
         reply_name("prefixes", valkey),
         resp_array(def.prefixes.iter().map(|p| resp_bulk_str(p)).collect()),
     ];
+    if let Some(filter) = &def.filter {
+        definition.push(resp_bulk_str("filter"));
+        definition.push(resp_bulk_str(filter));
+    }
     definition.extend(language_definition(&def.language));
     if def.default_score != 0.0 {
         definition.push(resp_bulk_str("default_score"));
@@ -653,9 +677,37 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
         put("postings_tag_bytes", resp_integer(bytes.tags as i64));
         put("postings_numeric_bytes", resp_integer(bytes.numbers as i64));
     }
+    // The documents left out (a GEO field holding no point), and what
+    // keeping their keys costs. A GEO field's postings are counted in
+    // `postings_numeric_bytes`.
+    if def.has_geo {
+        put("refused_docs", resp_integer(def.refusals.len() as i64));
+        put(
+            "refused_docs_bytes",
+            resp_integer(def.refusals.bytes() as i64),
+        );
+    }
     put("indexing", resp_integer(0));
     put("percent_indexed", resp_bulk_str("1"));
-    put("hash_indexing_failures", resp_integer(0));
+    // As Redis 8.10 counts them: a document's write that was refused (a GEO
+    // field holding no point) is a failure, and it is left out of the index.
+    let (failures, last) = def.refusals.report();
+    let failures = failures + other_failures;
+    put("hash_indexing_failures", resp_integer(failures as i64));
+    let (last_error, last_key) = last.unwrap_or_else(|| ("N/A".into(), "N/A".into()));
+    put(
+        "Index Errors",
+        resp_array(vec![
+            resp_bulk_str("indexing failures"),
+            resp_integer(failures as i64),
+            resp_bulk_str("last indexing error"),
+            resp_bulk_str(&last_error),
+            resp_bulk_str("last indexing error key"),
+            resp_bulk_str(&last_key),
+            resp_bulk_str("background indexing status"),
+            resp_bulk_str("OK"),
+        ]),
+    );
     if let Some(words) = &def.stopwords {
         put(
             "stopwords_list",
@@ -1188,6 +1240,13 @@ fn resolve(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
             hi_exclusive,
         } => known(p.range(field, *lo, *lo_exclusive, *hi, *hi_exclusive)),
         Filter::NumericNot { field, value } => known(p.not_equal(field, *value)),
+        Filter::Geo {
+            field,
+            lon,
+            lat,
+            radius_m,
+            ..
+        } => known(p.geo_within(field, *lon, *lat, *radius_m)),
         Filter::Text { .. } | Filter::Phrase { .. } => match candidates(filter, def) {
             Some((ids, true)) => Cand::Exact(ids),
             Some((ids, false)) => Cand::Superset(ids),
@@ -1561,6 +1620,9 @@ pub(crate) fn filter_each(
                 if let Some(fields) =
                     crate::vector::query_doc_fields(&def.on, &def.fields, value, now)
                 {
+                    if !crate::vector::matches_filter_doc(def, key, &fields) {
+                        return;
+                    }
                     let json = fields.json();
                     consider(key, &fields, json);
                 }
@@ -2134,6 +2196,8 @@ struct SearchArgs {
     count: usize,
     /// `FILTER field min max`.
     numeric_filters: Vec<(String, String, String)>,
+    /// `GEOFILTER field lon lat radius unit` (#1004).
+    geo_filters: Vec<GeoFilterArg>,
     inkeys: Option<AHashSet<String>>,
     /// `INFIELDS`: the fields (as the schema names them, `AS` if given) the
     /// query's text clauses look in. `None`: every TEXT field.
@@ -2152,6 +2216,17 @@ struct SearchArgs {
 /// (the ones after the query), if it is given: for `FT.PROFILE`'s plan.
 pub(crate) fn infields_arg(cmd: &[&[u8]], start: usize) -> Option<Vec<String>> {
     parse_search_args(cmd, start).ok()?.infields
+}
+
+/// A `GEOFILTER` of FT.SEARCH, as read.
+#[derive(Debug, Clone)]
+struct GeoFilterArg {
+    field: String,
+    /// `None`: a NaN, which no point is near.
+    centre: Option<(f64, f64)>,
+    radius_m: f64,
+    /// As given, lower case: for `FT.EXPLAIN`.
+    unit: String,
 }
 
 fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> {
@@ -2380,7 +2455,42 @@ fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> 
             }
             // These would change which documents match, and are not
             // implemented. Ignoring them would return the wrong documents.
-            "GEOFILTER" | "EXPLAINSCORE" => {
+            "GEOFILTER" => {
+                if cmd.len() < i + 6 {
+                    return Err("GEOFILTER requires 5 arguments".into());
+                }
+                let field = arg(i + 1, "GEOFILTER")?.to_string();
+                let number = |at: usize, what: &str| -> Result<f64, String> {
+                    arg(at, "GEOFILTER")?.parse::<f64>().map_err(|_| {
+                        format!("Bad arguments for GEOFILTER {what}: expected a number")
+                    })
+                };
+                let (lon, lat) = (number(i + 2, "<lon>")?, number(i + 3, "<lat>")?);
+                let radius = number(i + 4, "<radius>")?;
+                // As Redis 8.10 reads it: an infinite radius is no number.
+                if !radius.is_finite() {
+                    return Err("Bad arguments for GEOFILTER <radius>: expected a number".into());
+                }
+                let unit = cmd.get(i + 5).map(|a| text(a)).unwrap_or_default();
+                let radius_m = crate::geohash::to_meters(radius, unit)
+                    .ok_or_else(|| format!("Unknown distance unit {unit}"))?;
+                if radius <= 0.0 {
+                    return Err("Invalid GeoFilter radius".into());
+                }
+                let centre = if lon.is_nan() || lat.is_nan() {
+                    None
+                } else {
+                    Some(filter::geo_lon_lat(lon, lat)?)
+                };
+                args.geo_filters.push(GeoFilterArg {
+                    field,
+                    centre,
+                    radius_m,
+                    unit: unit.to_ascii_lowercase(),
+                });
+                i += 6;
+            }
+            "EXPLAINSCORE" => {
                 return Err(format!("{word} is not supported"));
             }
             _ => {
@@ -2560,6 +2670,14 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
         .ok_or_else(|| no_such_index(index_name))?;
     let mut options = args.query;
     options.dialect = crate::commands::search_tools::dialect_or_default(options.dialect);
+    // Redis orders by a GEO field's geohash; not done here yet (#1004).
+    if let Some((name, _)) = &args.sortby
+        && def
+            .field_by_attribute(name)
+            .is_some_and(|f| matches!(f.field_type, FieldType::Geo))
+    {
+        return Err(format!("SORTBY on GEO field `{name}` is not supported"));
+    }
     let mut query = filter::parse_query_with(query_text, &args.params, &def, options)?;
     // Ordered by distance rather than relevance. Judged by the query as it
     // is written: a text clause `INFIELDS` leaves no field to look in still
@@ -2606,6 +2724,34 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
             lo_exclusive,
             hi,
             hi_exclusive,
+        };
+        filter = match filter {
+            Filter::MatchAll => clause,
+            other => Filter::And(Box::new(other), Box::new(clause)),
+        };
+    }
+    // Each `GEOFILTER` narrows the query further; on a field that is not
+    // GEO, or with a NaN centre, nothing is near (as in Redis, not an error).
+    for GeoFilterArg {
+        field: name,
+        centre,
+        radius_m,
+        unit,
+    } in &args.geo_filters
+    {
+        let field = def
+            .field_by_attribute(name)
+            .filter(|f| matches!(f.field_type, FieldType::Geo));
+        let clause = match (field, centre) {
+            (Some(field), Some((lon, lat))) => Filter::Geo {
+                field: field.name.clone(),
+                lon: *lon,
+                lat: *lat,
+                radius_m: *radius_m,
+                json: matches!(def.on, crate::vector::IndexOn::Json),
+                unit: unit.clone(),
+            },
+            _ => Filter::MatchNone,
         };
         filter = match filter {
             Filter::MatchAll => clause,
@@ -3049,19 +3195,23 @@ fn encode_page(
             .iter()
             .map(|hit| {
                 let mut entry = vec![
-                    resp_bulk_str("id"),
+                    resp_simple("id"),
                     resp_bulk(&crate::key_bytes::bytes_of(&hit.key)),
                 ];
                 if args.withscores {
-                    entry.push(resp_bulk_str("score"));
+                    entry.push(resp_simple("score"));
                     entry.push(resp3_score(hit.score));
                 }
+                if args.withpayloads {
+                    entry.push(resp_simple("payload"));
+                    entry.push(resp_null_for(3));
+                }
                 if args.withsortkeys {
-                    entry.push(resp_bulk_str("sortkey"));
+                    entry.push(resp_simple("sortkey"));
                     entry.push(sort_key_reply(hit));
                 }
                 if !nocontent {
-                    entry.push(resp_bulk_str("extra_attributes"));
+                    entry.push(resp_simple("extra_attributes"));
                     entry.push(resp_map_for(
                         3,
                         fields_of(hit)
@@ -3070,7 +3220,7 @@ fn encode_page(
                             .collect(),
                     ));
                 }
-                entry.push(resp_bulk_str("values"));
+                entry.push(resp_simple("values"));
                 entry.push(resp_array(vec![]));
                 resp_map_for(3, entry)
             })
@@ -3078,17 +3228,17 @@ fn encode_page(
         return resp_map_for(
             3,
             vec![
-                resp_bulk_str("attributes"),
+                resp_simple("attributes"),
                 resp_array(vec![]),
-                resp_bulk_str("format"),
-                resp_bulk_str("STRING"),
-                resp_bulk_str("results"),
+                resp_simple("format"),
+                resp_simple("STRING"),
+                resp_simple("results"),
                 resp_array(results),
-                resp_bulk_str("total_results"),
+                resp_simple("total_results"),
                 resp_integer(total as i64),
-                resp_bulk_str("warning"),
+                resp_simple("warning"),
                 resp_array(if timed_out {
-                    vec![resp_bulk_str("Timeout limit was reached")]
+                    vec![resp_simple("Timeout limit was reached")]
                 } else {
                     vec![]
                 }),
@@ -3152,7 +3302,7 @@ impl Drop for Profiling {
 /// inside one, the client's otherwise. A shard's part is always RESP2,
 /// whatever the script says: the coordinator parses it as such.
 #[inline]
-fn search_resp(ctx: &Ctx) -> u8 {
+pub(crate) fn search_resp(ctx: &Ctx) -> u8 {
     if SHARD.with(|s| s.get()) {
         2
     } else {
@@ -3265,6 +3415,17 @@ pub(crate) fn simple_names(items: Vec<Vec<u8>>, valkey: bool) -> Vec<Vec<u8>> {
 #[inline]
 pub(crate) fn reply_name(name: &str, valkey: bool) -> Vec<u8> {
     if valkey && !name.contains(['\r', '\n']) {
+        resp_simple(name)
+    } else {
+        resp_bulk_str(name)
+    }
+}
+
+/// A fixed name in the map of a reply that Redis sends as a RESP3 map: a
+/// simple string over RESP3, as Redis writes it, a bulk string over RESP2.
+#[inline]
+pub(crate) fn map_name(resp: u8, name: &str) -> Vec<u8> {
+    if resp >= 3 {
         resp_simple(name)
     } else {
         resp_bulk_str(name)
@@ -3511,6 +3672,7 @@ mod tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         index_store.write().insert("i347".into(), def.clone());
@@ -3759,7 +3921,12 @@ mod tests {
                 .unwrap_err()
                 .contains("single")
         );
-        assert!(words(&["f", "GEO"]).unwrap_err().contains("not supported"));
+        assert!(
+            words(&["f", "GEOSHAPE"])
+                .unwrap_err()
+                .contains("not supported")
+        );
+        assert!(words(&["f", "GEO"]).is_ok());
     }
 
     #[test]

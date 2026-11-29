@@ -497,7 +497,8 @@ async fn run_replication_session(
     let timeout = repl_state.repl_timeout();
     let upstream = SlaveUpstreamGuard::connect(repl_state, my_generation);
 
-    let addr = format!("{host}:{port}");
+    // `[::1]:6379`: an IPv6 master's address in brackets.
+    let addr = crate::config::host_port(host, port);
     let stream = guarded(
         TcpStream::connect(&addr),
         timeout,
@@ -1131,6 +1132,7 @@ async fn run_replication_session(
                 )));
             }
             filled += n;
+            crate::stats::TOTAL_NET_REPL_INPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
             repl_state.note_master_io();
         }
 
@@ -1350,6 +1352,8 @@ async fn run_replication_session(
                         }
                         repl_buf.extend_from_slice(&temp[..n]);
                         offset += n as u64;
+                        crate::stats::TOTAL_NET_REPL_INPUT_BYTES
+                            .fetch_add(n as u64, Ordering::Relaxed);
                         repl_state.note_master_io();
                     }
                 }
@@ -1498,6 +1502,7 @@ async fn run_replication_session(
                 Some(n) => {
                     repl_buf.extend_from_slice(&temp[..n]);
                     offset += n as u64;
+                    crate::stats::TOTAL_NET_REPL_INPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                     last_io = Instant::now();
                     repl_state.note_master_io();
                     master_link.touch();
@@ -2552,7 +2557,7 @@ pub(crate) fn peer_ip_port(peer_addr: &str) -> (String, u16) {
     if let Ok(sa) = peer_addr.parse::<SocketAddr>() {
         return match sa {
             SocketAddr::V4(v4) => (v4.ip().to_string(), v4.port()),
-            SocketAddr::V6(v6) => (format!("[{}]", v6.ip()), v6.port()),
+            SocketAddr::V6(v6) => (v6.ip().to_string(), v6.port()),
         };
     }
     if let Some((host, port_s)) = peer_addr.rsplit_once(':')
@@ -2640,6 +2645,8 @@ where
         async move {
             use tokio::io::AsyncWriteExt;
             crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
             crate::stats::record_write();
             writer.lock().await.write_all(&batch).await.is_ok()
         }
@@ -2800,6 +2807,8 @@ where
         let write_frames = async {
             for frame in frames {
                 crate::stats::TOTAL_NET_OUTPUT_BYTES
+                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
                     .fetch_add(frame.len() as u64, Ordering::Relaxed);
                 if out.write_all(&frame).await.is_err() {
                     return false;

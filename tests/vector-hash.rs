@@ -326,6 +326,28 @@ fn test_hincrby_hincrbyfloat() {
 }
 
 #[test]
+fn test_hincrby_uses_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    for stored in ["01", "+1", "-0", " 1", "1 "] {
+        c.cmds(&["HSET", "h", "f", stored]);
+        let reply = c.cmds(&["HINCRBY", "h", "f", "1"]);
+        assert!(matches!(&reply, RespValue::Error(e) if e == "ERR hash value is not an integer"));
+        assert_eq!(c.cmds(&["HGET", "h", "f"]).as_str(), stored);
+    }
+
+    for delta in ["01", "+1", "-0"] {
+        let reply = c.cmds(&["HINCRBY", "h", "new", delta]);
+        assert!(
+            matches!(&reply, RespValue::Error(e) if e == "ERR value is not an integer or out of range")
+        );
+        assert_eq!(c.cmds(&["HEXISTS", "h", "new"]).as_int(), 0);
+    }
+}
+
+#[test]
 fn test_hsetnx() {
     let port = free_port();
     start_server(port);
@@ -3904,15 +3926,15 @@ fn test_ft_hybrid_resp3_maps() {
         &v,
     ];
     let raw = raw_replies(port, &[vec![b"HELLO", b"3"], hybrid], "execution_time\r\n");
-    let reply = &raw[raw.find("%4\r\n$13\r\ntotal_results").expect(&raw)..];
+    let reply = &raw[raw.find("%4\r\n+total_results").expect(&raw)..];
     assert!(
         reply.starts_with(
-            "%4\r\n$13\r\ntotal_results\r\n:1\r\n$7\r\nresults\r\n*1\r\n%2\r\n$5\r\n__key\r\n$3\r\nd:1\r\n$7\r\n__score\r\n"
+            "%4\r\n+total_results\r\n:1\r\n+results\r\n*1\r\n%2\r\n$5\r\n__key\r\n$3\r\nd:1\r\n$7\r\n__score\r\n"
         ),
         "{reply}"
     );
     assert!(
-        reply.contains("$8\r\nwarnings\r\n*0\r\n$14\r\nexecution_time\r\n,"),
+        reply.contains("+warnings\r\n*0\r\n+execution_time\r\n,"),
         "{reply}"
     );
 }

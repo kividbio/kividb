@@ -167,8 +167,11 @@ pub struct Config {
     #[arg(long, default_value_t = 6380)]
     pub port: u16,
 
-    /// Address to listen
-    #[arg(long, default_value = "0.0.0.0")]
+    /// Addresses to listen on, separated by spaces, as in Redis: `*` is
+    /// every IPv4 address, `::*` every IPv6 address, and a `-` in front
+    /// passes an address over where the host does not have it (`--bind
+    /// "127.0.0.1 -::1"`)
+    #[arg(long, default_value = crate::listen::DEFAULT_BIND)]
     pub bind: String,
 
     /// While the default user has no password, accept clients from this
@@ -788,7 +791,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             port: 6380,
-            bind: "0.0.0.0".into(),
+            bind: crate::listen::DEFAULT_BIND.into(),
             threads: 0,
             worker_cpu_affinity: crate::cpus::WorkerCpuAffinity::Off,
             search_index_threads: crate::vector::backlog::IndexThreads::Auto,
@@ -919,8 +922,19 @@ impl Config {
         }
     }
 
-    pub fn addr(&self) -> String {
-        host_port(&self.bind, self.port)
+    /// The addresses of `bind` ([`crate::listen::parse_bind`]); checked by
+    /// [`Config::validate`] at startup.
+    pub fn bind_addrs(&self) -> Result<Vec<crate::listen::BindAddr>, String> {
+        crate::listen::parse_bind(&self.bind)
+    }
+
+    /// The first address of `bind`, as an IP address is written (`0.0.0.0`
+    /// for `*`, `::` for `::*`); empty when `bind` is not one.
+    pub fn first_bind_ip(&self) -> String {
+        self.bind_addrs()
+            .ok()
+            .and_then(|addrs| addrs.first().map(|a| a.ip.to_string()))
+            .unwrap_or_default()
     }
 
     /// Returns (host, port) if this instance should run as a replica.
@@ -1059,6 +1073,10 @@ impl Config {
     /// it is a parameter so both outcomes are testable from one build.
     pub fn validate(&self, tls_compiled: bool) -> Result<Vec<String>, String> {
         let mut warnings = Vec::new();
+
+        // `--bind` on the command line is read as the config file's `bind`
+        // is, and checked there; this is for a `Config` made in code.
+        self.bind_addrs()?;
 
         // As Redis refuses it: one place for the users, not two.
         if !self.users.is_empty() && !self.aclfile.is_empty() {
@@ -1357,6 +1375,9 @@ impl Config {
             }
             let _ = config.apply_directive(&name.to_ascii_lowercase(), &args, &|_| false);
         }
+        // The values in effect include `bind` whether or not one was set:
+        // whether one was set stays as it was.
+        config.bind_explicit = self.bind_explicit;
         config
     }
 
@@ -1398,7 +1419,16 @@ impl Config {
 
         let mut out = String::new();
         out.push_str(&format!("port {}\n", self.port));
-        out.push_str(&format!("bind {}\n", quote(&self.bind)));
+        // `bind` when one was set (the config file, the command line), as
+        // Redis leaves the default out.
+        if self.bind_explicit {
+            out.push_str("bind");
+            for word in self.bind.split_whitespace() {
+                out.push(' ');
+                out.push_str(&quote(word));
+            }
+            out.push('\n');
+        }
         // Where the data is, so that a restart from this file opens the
         // directory in use now: Sentinel's REPLICAOF is followed by
         // CONFIG REWRITE.
@@ -1787,7 +1817,9 @@ impl Config {
             .collect();
         for (name, value) in values {
             let name = name.to_ascii_lowercase();
+            // `bind` is written above, when one was set.
             if written.contains(&name)
+                || name == "bind"
                 || setting_name(&name) != name
                 || NOT_REWRITTEN.iter().any(|(n, _)| *n == name)
                 || value.is_empty()
@@ -2033,18 +2065,12 @@ impl Config {
         match key {
             "port" => set!(port, number(key, one()?)?),
             "bind" => {
-                let Some(first) = args.first() else {
-                    return Err("'bind' needs an address".into());
-                };
+                // `bind 127.0.0.1 -::1`, or the list in one quoted word.
+                let words: Vec<&str> = args.iter().flat_map(|arg| arg.split_whitespace()).collect();
+                let list = words.join(" ");
+                crate::listen::parse_bind(&list)?;
                 self.bind_explicit = true;
-                set!(bind, first.trim_start_matches('-').to_string());
-                if args.len() > 1 {
-                    return Ok(Some(format!(
-                        "'bind' lists {} addresses; KiviDB listens on one, and uses '{}'",
-                        args.len(),
-                        self.bind
-                    )));
-                }
+                set!(bind, list);
             }
             "threads" => set!(threads, number(key, one()?)?),
             "worker-cpu-affinity" => {
@@ -2381,9 +2407,7 @@ impl Config {
             }
             "daemonize" => {
                 if yes_no(key, one()?)? {
-                    return Err(
-                        "'daemonize yes' is not supported: KiviDB runs in the foreground".into(),
-                    );
+                    return no_effect("KiviDB runs in the foreground");
                 }
             }
             // When the AOF is synced (#513). It used to be read and warned
@@ -2867,6 +2891,44 @@ mod config_file_tests {
     /// non-ASCII included. `with_values` takes a secret whole, and empty
     /// unsets it.
     #[test]
+    fn rewrite_writes_bind_when_one_was_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kividb.conf");
+        std::fs::write(&path, "").unwrap();
+        let config = Config {
+            configfile: path.to_str().unwrap().to_string(),
+            configfile_loaded: true,
+            configfile_named: true,
+            ..Config::default()
+        };
+        // As CONFIG REWRITE calls it: with every value in effect, `bind`'s too.
+        let rows = [("bind".to_string(), config.bind.clone())];
+        let in_effect = config.with_values(&rows);
+        assert!(!in_effect.bind_explicit);
+        assert!(in_effect.rewrite_with(&rows).is_ok());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.lines().any(|l| l.starts_with("bind")), "{text}");
+        let (read_back, _) = load(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert!(!read_back.bind_explicit);
+        assert_eq!(read_back.bind, crate::listen::DEFAULT_BIND);
+
+        let (set, _) = load("bind 127.0.0.1 -::1\n").unwrap();
+        let config = Config {
+            configfile: path.to_str().unwrap().to_string(),
+            configfile_loaded: true,
+            configfile_named: true,
+            ..set
+        };
+        assert!(config.rewrite_with(&[]).is_ok());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            line_of(&text, "bind"),
+            ["bind", "127.0.0.1", "-::1"],
+            "{text}"
+        );
+    }
+
+    #[test]
     fn rewrite_writes_values_that_read_back_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kividb.conf");
@@ -2878,6 +2940,7 @@ mod config_file_tests {
             configfile_named: true,
             requirepass: "at start".into(),
             masterauth: "at start".into(),
+            bind_explicit: true,
             ..Config::default()
         };
         config = config.with_values(&[
@@ -2897,10 +2960,14 @@ mod config_file_tests {
             ("cluster-bus-secret", odd),
             ("tls-key-file-pass", odd),
             ("cluster-announce-hostname", "#host"),
-            ("bind", config.bind.as_str()),
         ] {
             assert_eq!(line_of(&text, name), [name, value], "{text}");
         }
+        // `bind` as Redis writes it: one word for each address.
+        assert_eq!(line_of(&text, "bind"), ["bind", "*", "-::*"], "{text}");
+        let line = text.lines().find(|l| l.starts_with("bind ")).unwrap();
+        let (read_back, _) = load(&format!("{line}\n")).unwrap();
+        assert_eq!(read_back.bind, config.bind);
 
         // A secret is taken as given, whatever its text.
         let unset = config.with_values(&[
@@ -3071,6 +3138,34 @@ mod config_file_tests {
     }
 
     #[test]
+    fn bind_takes_a_list_of_addresses_as_redis_does() {
+        assert_eq!(Config::default().bind, "* -::*");
+        assert!(!Config::default().bind_explicit);
+        let (c, w) = load("bind 127.0.0.1 -::1\n").unwrap();
+        assert_eq!(c.bind, "127.0.0.1 -::1");
+        assert!(c.bind_explicit && w.is_empty(), "{w:?}");
+        assert_eq!(c.first_bind_ip(), "127.0.0.1");
+        let (c, _) = load("bind \"* -::*\"\n").unwrap();
+        assert_eq!(c.bind, "* -::*");
+        assert_eq!(c.first_bind_ip(), "0.0.0.0");
+        for bad in [
+            "bind\n",
+            "bind localhost\n",
+            "bind 10.0.0.1 10.0.0.1\n",
+            "bind 1.2.3\n",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+        let seventeen: Vec<String> = (1..=17).map(|i| format!("10.0.0.{i}")).collect();
+        assert!(load(&format!("bind {}\n", seventeen.join(" "))).is_err());
+        let bad = Config {
+            bind: "nowhere".into(),
+            ..Config::default()
+        };
+        assert!(bad.validate(true).is_err());
+    }
+
+    #[test]
     fn enable_debug_command_is_no_unless_set_at_startup() {
         use clap::Parser;
         assert_eq!(Config::default().enable_debug_command, DebugCommand::No);
@@ -3095,10 +3190,11 @@ mod config_file_tests {
     }
 
     #[test]
-    fn local_debug_is_for_loopback_and_unix_socket_clients() {
+    fn local_debug_is_for_loopback_clients() {
         assert!(DebugCommand::Local.allows("127.0.0.1:5000"));
         assert!(DebugCommand::Local.allows("[::1]:5000"));
-        assert!(DebugCommand::Local.allows("/tmp/kividb.sock"));
+        // An address that cannot be read is not taken for a local one.
+        assert!(!DebugCommand::Local.allows("/tmp/kividb.sock"));
         assert!(!DebugCommand::Local.allows("10.0.0.7:5000"));
         assert!(DebugCommand::Yes.allows("10.0.0.7:5000"));
         assert!(!DebugCommand::No.allows("127.0.0.1:5000"));
@@ -3137,7 +3233,7 @@ mod config_file_tests {
             "requirepass \"unterminated",
             "maxmemory-policy allkeys-mru",
             "maxmemory-samples 0",
-            "daemonize yes",
+            "daemonize maybe",
             "dbfilename other.rdb",
         ] {
             let err = load(bad).unwrap_err();
@@ -3366,9 +3462,15 @@ mod config_file_tests {
 
     #[test]
     fn redis_directives_with_no_effect_are_reported_and_not_fatal() {
-        let (_, warnings) = load("save 900 1\ntcp-keepalive 300\nappendfsync no\n").unwrap();
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let (_, warnings) =
+            load("save 900 1\ntcp-keepalive 300\nappendfsync no\ndaemonize yes\n").unwrap();
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         assert!(warnings[0].contains("line 1") && warnings[0].contains("'save'"));
+        assert!(
+            warnings[3].contains("line 4")
+                && warnings[3].contains("'daemonize'")
+                && warnings[3].contains("foreground")
+        );
         // The values KiviDB already behaves as are not worth a warning.
         let (_, warnings) =
             load("save \"\"\nappendfsync everysec\ndaemonize no\ndbfilename dump.kdb\n").unwrap();
@@ -3397,7 +3499,7 @@ mod config_file_tests {
             .get_arguments()
             .map(|a| a.get_id().to_string())
             .collect();
-        let everything = "port 1\nbind a\nthreads 1\ndir d\naof yes\naof-preamble yes\n\
+        let everything = "port 1\nbind 127.0.0.1\nthreads 1\ndir d\naof yes\naof-preamble yes\n\
             aof-rewrite-percentage 1\naof-rewrite-min-size 1\ndatabases 1\nmaxmemory 1\n\
             loglevel info\nio-model tokio\nrequirepass p\naclfile f\nslowlog-log-slower-than 1\n\
             slowlog-max-len 1\nslowlog-entry-max-argc 1\nslowlog-entry-max-string-len 1\n\

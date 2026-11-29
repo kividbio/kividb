@@ -3,6 +3,7 @@ pub mod doc_keys;
 pub mod filter;
 pub mod flat;
 pub mod flat_int8;
+pub mod geo;
 pub mod phonetic;
 pub mod postings;
 pub mod quant;
@@ -212,6 +213,8 @@ pub enum FieldType {
     Text,
     Tag,
     Numeric,
+    /// A point, `"lon,lat"` (#1004): on JSON, a string or an array of them.
+    Geo,
     Vector {
         algo: VectorAlgo,
         dim: usize,
@@ -241,6 +244,7 @@ impl SchemaField {
             FieldType::Text => "TEXT",
             FieldType::Tag => "TAG",
             FieldType::Numeric => "NUMERIC",
+            FieldType::Geo => "GEO",
             FieldType::Vector { .. } => "VECTOR",
         }
     }
@@ -382,7 +386,7 @@ impl FieldOptions {
                     out.push("CASESENSITIVE".into());
                 }
             }
-            FieldType::Numeric | FieldType::Vector { .. } => {}
+            FieldType::Numeric | FieldType::Geo | FieldType::Vector { .. } => {}
         }
         if self.with_suffix_trie {
             out.push("WITHSUFFIXTRIE".into());
@@ -443,6 +447,10 @@ impl IndexDef {
         }
         if self.nofreqs {
             a.push("NOFREQS".into());
+        }
+        if let Some(filter) = &self.filter {
+            a.push("FILTER".into());
+            a.push(filter.clone());
         }
         a.push("SCHEMA".into());
         for field in &self.fields {
@@ -720,6 +728,14 @@ pub struct IndexDef {
     /// `NOFREQS`: a word counts once in a document however often it is in it,
     /// when relevance is worked out. What the TEXT index holds is unchanged.
     pub nofreqs: bool,
+    /// `FILTER <expr>`: index-time filter expression restricting which
+    /// documents are included in this index.
+    pub filter: Option<String>,
+    /// Parsed AST of [`IndexDef::filter`].
+    pub filter_expr: Option<Arc<crate::commands::expr::Expr>>,
+    /// Keeps [`FILTERED_ANYWHERE`] in sync with the number of live filtered indexes.
+    #[allow(dead_code)]
+    filter_count: Option<Arc<FilterCount>>,
     /// With `LANGUAGE_FIELD`: the documents whose words were stemmed in a
     /// language other than the index's, and that language. For a write of
     /// some fields of a hash that leaves its language field as it was.
@@ -737,6 +753,145 @@ pub struct IndexDef {
     /// ([`IndexDef::gives_ids`]) are under: how it knows how many it holds
     /// (see [`doc_keys`]).
     pub docs: Arc<doc_keys::DocKeys>,
+    /// The documents left out of the index because a field's value could
+    /// not be indexed (a GEO field that holds no point, #1004), and the
+    /// indexing failures counted, for FT.INFO.
+    pub refusals: Arc<Refusals>,
+    /// Whether the schema has a GEO field: the only kind that refuses a
+    /// document. Without one, a write pays one branch for refusals.
+    pub has_geo: bool,
+}
+
+/// Documents left out, over every index: while there are none, a write of
+/// some fields of a hash looks at no index's refusals
+/// (`refused_given_geo`).
+static REFUSED_ANYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of live indexes created with `FILTER`: while 0, partial hash
+/// writes never inspect `store` for missing filter fields.
+static FILTERED_ANYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct FilterCount;
+
+impl FilterCount {
+    fn new() -> Arc<Self> {
+        FILTERED_ANYWHERE.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Arc::new(Self)
+    }
+}
+
+impl Drop for FilterCount {
+    fn drop(&mut self) {
+        FILTERED_ANYWHERE.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What [`IndexDef::refusals`] keeps. As Redis 8.10 counts them: each write
+/// of a document that is refused is a failure, the document's first and
+/// every one after, until a write makes it one the index can hold.
+#[derive(Debug, Default)]
+pub struct Refusals {
+    /// By key, why the document is left out.
+    keys: parking_lot::Mutex<AHashMap<String, String>>,
+    /// How many keys `keys` holds, read without its lock: while it is 0,
+    /// [`Refusals::refused`] takes no lock.
+    count: std::sync::atomic::AtomicUsize,
+    failures: std::sync::atomic::AtomicU64,
+    /// The last failure's error and key.
+    last: parking_lot::Mutex<Option<(String, String)>>,
+}
+
+impl Refusals {
+    /// Whether the document at `key` is left out.
+    #[inline]
+    pub fn refused(&self, key: &str) -> bool {
+        // A key's writes are ordered by its write order, so a refusal of
+        // this key happened before, or happens after, this read of it.
+        if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.keys.lock().contains_key(key)
+    }
+
+    /// Whether no document is left out.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many documents are left out.
+    pub fn len(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The bytes the keys left out take, for FT.INFO's sizes.
+    pub fn bytes(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let keys = self.keys.lock();
+        keys.capacity() * (std::mem::size_of::<(String, String)>() + 1)
+            + keys
+                .iter()
+                .map(|(k, why)| k.capacity() + why.capacity())
+                .sum::<usize>()
+    }
+
+    /// A write of only some fields of the document at `key`, which is left
+    /// out: refused again, for the reason it was.
+    pub fn refuse_again(&self, key: &str) {
+        let why = self.keys.lock().get(key).cloned();
+        if let Some(why) = why {
+            self.refuse(key, why);
+        }
+    }
+
+    /// A write of the document at `key` was refused, for `why`.
+    pub fn refuse(&self, key: &str, why: String) {
+        if self
+            .keys
+            .lock()
+            .insert(key.to_string(), why.clone())
+            .is_none()
+        {
+            self.count
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            REFUSED_ANYWHERE.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        self.failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.last.lock() = Some((why, key.to_string()));
+    }
+
+    /// The document at `key` is indexed, or gone: no longer left out.
+    pub fn admit(&self, key: &str) {
+        if self.is_empty() {
+            return;
+        }
+        if self.keys.lock().remove(key).is_some() {
+            self.count
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            REFUSED_ANYWHERE.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The failures counted, and the last one's error and key.
+    pub fn report(&self) -> (u64, Option<(String, String)>) {
+        (
+            self.failures.load(std::sync::atomic::Ordering::Relaxed),
+            self.last.lock().clone(),
+        )
+    }
+}
+
+impl Drop for Refusals {
+    /// The index is gone: its documents are no longer left out anywhere.
+    fn drop(&mut self) {
+        let n = *self.count.get_mut();
+        if n > 0 {
+            REFUSED_ANYWHERE.fetch_sub(n, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl IndexDef {
@@ -770,7 +925,7 @@ impl IndexDef {
     #[inline]
     pub fn gives_ids(&self) -> bool {
         self.fields.iter().any(|f| match f.field_type {
-            FieldType::Tag | FieldType::Numeric => true,
+            FieldType::Tag | FieldType::Numeric | FieldType::Geo => true,
             FieldType::Text => !f.options.noindex,
             _ => false,
         })
@@ -1223,6 +1378,7 @@ pub fn set_alias(store: &mut AHashMap<String, IndexDef>, alias: &str, index: &In
         default_score: 1.0,
         score_field: None,
         nofreqs: false,
+        filter: None,
     }
     .into_def();
     store.insert(alias.to_string(), marker);
@@ -1285,6 +1441,8 @@ pub struct IndexSchema {
     pub score_field: Option<String>,
     /// See [`IndexDef::nofreqs`].
     pub nofreqs: bool,
+    /// See [`IndexDef::filter`].
+    pub filter: Option<String>,
 }
 
 impl IndexSchema {
@@ -1303,8 +1461,22 @@ impl IndexSchema {
                 indexes.insert(f.name.clone(), live);
             }
         }
-        let postings = postings::PostingsLock::new(postings::Postings::new(&self.fields));
+        let postings = postings::PostingsLock::new(postings::Postings::new_for(
+            &self.fields,
+            matches!(self.on, IndexOn::Json),
+        ));
+        let has_geo = self
+            .fields
+            .iter()
+            .any(|f| matches!(f.field_type, FieldType::Geo));
+        let filter_expr = self
+            .filter
+            .as_deref()
+            .and_then(|s| crate::commands::expr::parse_strict(s).ok())
+            .map(Arc::new);
+        let filter_count = filter_expr.as_ref().map(|_| FilterCount::new());
         IndexDef {
+            has_geo,
             name: self.name,
             db_index: self.db_index,
             on: self.on,
@@ -1317,10 +1489,14 @@ impl IndexSchema {
             default_score: self.default_score,
             score_field: self.score_field,
             nofreqs: self.nofreqs,
+            filter: self.filter,
+            filter_expr,
+            filter_count,
             doc_languages: Arc::new(RwLock::new(AHashMap::new())),
             text: Arc::new(RwLock::new(text::TextIndex::new())),
             postings,
             docs: Arc::default(),
+            refusals: Arc::default(),
         }
     }
 }
@@ -1331,6 +1507,10 @@ impl IndexSchema {
 /// written after the field was added.
 pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[String]) {
     walk_documents(db, def, |key, inner| {
+        // A document the index left out stays out.
+        if def.refusals.refused(key) || !matches_filter_doc(def, key, &inner) {
+            return;
+        }
         let language = def.language_of(key, &inner);
         let mut changes = Vec::new();
         for field in fields {
@@ -1363,7 +1543,29 @@ pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[Str
 /// field `added`, for an index that gave its documents no ids until now.
 pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaField], scan: bool) {
     def.postings.write().add_fields(added);
+    let json = matches!(def.on, IndexOn::Json);
     walk_documents(db, def, |key, inner| {
+        if !matches_filter_doc(def, key, &inner) {
+            return;
+        }
+        // A GEO field added whose value is no point: the document leaves the
+        // index, as one written with it would (see `index_fields`).
+        if scan {
+            let refused = added
+                .iter()
+                .filter(|f| matches!(f.field_type, FieldType::Geo))
+                .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err());
+            if let Some(why) = refused {
+                unindex_from(def, key);
+                def.refusals.refuse(key, why);
+                return;
+            }
+        }
+        // A document the index left out stays out: no postings, and no id
+        // for `*` to find it by, with SKIPINITIALSCAN too.
+        if def.refusals.refused(key) {
+            return;
+        }
         let mut postings = def.postings.write();
         if scan {
             postings.write_doc(key, &inner);
@@ -1477,6 +1679,7 @@ pub fn rebuild_indexes(index_store: &IndexStore, store: &crate::store::Store) {
                 default_score: def.default_score,
                 score_field: def.score_field.clone(),
                 nofreqs: def.nofreqs,
+                filter: def.filter.clone(),
             }
             .into_def();
             indexes.insert(name, fresh.clone());
@@ -1563,6 +1766,12 @@ pub fn backfill_from_db_progress(
 
     let text_fields: Vec<&SchemaField> = def.text_fields().collect();
     let gives_ids = def.gives_ids();
+    let geo_fields: Vec<&SchemaField> = def
+        .fields
+        .iter()
+        .filter(|f| matches!(f.field_type, FieldType::Geo))
+        .collect();
+    let json = matches!(def.on, IndexOn::Json);
 
     let mut keys_matched: usize = 0;
 
@@ -1577,6 +1786,18 @@ pub fn backfill_from_db_progress(
                 def.name,
                 keys_matched
             );
+        }
+        if !matches_filter_doc(def, key, &inner) {
+            return;
+        }
+        // A GEO field whose value is no point: the document is left out, as
+        // one written with it is (see `index_fields`).
+        if let Some(why) = geo_fields
+            .iter()
+            .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err())
+        {
+            def.refusals.refuse(key, why);
+            return;
         }
         let doc = if gives_ids {
             let mut postings = def.postings.write();
@@ -1645,11 +1866,17 @@ pub fn backfill_from_db_progress(
             // A document's key is kept as text (`key_bytes::text_of`).
             let raw = crate::key_bytes::bytes_of(&key);
             let map = crate::store::get_shard(db, &*raw).read();
+            // A document left out (a GEO field that holds no point, written
+            // after the checkpoint) holds nothing the index keeps.
             let holds = def.covers(&raw)
+                && !def.refusals.refused(&key)
                 && map
                     .peek(&*raw)
                     .and_then(|value| doc_fields(&def.on, &def.fields, value))
                     .and_then(|inner| {
+                        if !matches_filter_doc(def, &key, &inner) {
+                            return None;
+                        }
                         inner
                             .get_bytes(&w.name)
                             .map(|raw| w.data_type.decode(raw, w.dim).is_some())
@@ -2416,6 +2643,7 @@ fn json_field_bytes(
             })?;
             Some(Arc::from(number.to_string().into_bytes()))
         }
+        FieldType::Geo => geo::json_bytes(values),
         // The blob a hash would hold, in the field's type, so that one
         // decoder reads both.
         FieldType::Vector { dim, data_type, .. } => {
@@ -2657,8 +2885,58 @@ pub enum Write {
 /// Some fields of a hash in database `db` were written: bring the `ON HASH`
 /// indexes of that database that cover its key up to date with them. `how`
 /// is [`Write::Whole`] for a hash the write created.
+#[cfg(test)]
 pub fn maybe_index(
     index_store: &IndexStore,
+    db: usize,
+    key: &(impl AsRef<[u8]> + ?Sized),
+    fields: &[(String, Arc<[u8]>)],
+    how: Write,
+) {
+    maybe_index_in(index_store, None, db, key, fields, how);
+}
+
+fn read_hash_fields(
+    store: &crate::store::Store,
+    db: usize,
+    key: &[u8],
+) -> Option<Vec<(String, Arc<[u8]>)>> {
+    let db_ref = store.get(db)?;
+    let value = crate::store::get_shard(db_ref, key)
+        .read()
+        .get(key)
+        .map(ValueRef::to_value)?;
+    match value {
+        crate::types::KiviDBValue::Hash(hash) => Some(
+            hash.read()
+                .iter()
+                .filter_map(|(field, value)| {
+                    Some((
+                        std::str::from_utf8(field).ok()?.to_owned(),
+                        value.to_shared(),
+                    ))
+                })
+                .collect(),
+        ),
+        crate::types::KiviDBValue::HashEx(hash) => Some(
+            hash.read()
+                .fields
+                .iter()
+                .filter_map(|(field, value)| {
+                    Some((
+                        std::str::from_utf8(field).ok()?.to_owned(),
+                        value.to_shared(),
+                    ))
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn maybe_index_in(
+    index_store: &IndexStore,
+    db_store: Option<&crate::store::Store>,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
     fields: &[(String, Arc<[u8]>)],
@@ -2675,6 +2953,9 @@ pub fn maybe_index(
         return;
     }
     let store = index_store.read();
+    let key_text = crate::key_bytes::text_of(key);
+    let mut full_fields: Option<Vec<(String, Arc<[u8]>)>> = None;
+    let mut full_loaded = false;
 
     for (name, def) in store.iter() {
         if is_alias(name, def)
@@ -2684,7 +2965,31 @@ pub fn maybe_index(
         {
             continue;
         }
-        index_fields(def, &crate::key_bytes::text_of(key), fields, how, &[]);
+        if def.filter_expr.is_some()
+            && how == Write::Fields
+            && FILTERED_ANYWHERE.load(std::sync::atomic::Ordering::Acquire) > 0
+            && let Some(s) = db_store
+        {
+            if !full_loaded {
+                full_fields = read_hash_fields(s, db, key);
+                full_loaded = true;
+            }
+            if let Some(all_fields) = &full_fields {
+                let wrote_vector = def.fields.iter().any(|f| {
+                    matches!(f.field_type, FieldType::Vector { .. })
+                        && fields.iter().any(|(n, _)| n == &f.name)
+                });
+                let named: Vec<&[u8]> = fields.iter().map(|(n, _)| n.as_bytes()).collect();
+                let eff_how = if wrote_vector {
+                    Write::Whole
+                } else {
+                    Write::Refresh
+                };
+                index_fields(def, &key_text, all_fields, eff_how, &named);
+                continue;
+            }
+        }
+        index_fields(def, &key_text, fields, how, &[]);
     }
 }
 
@@ -2806,18 +3111,55 @@ fn schema_names(projected: Fields) -> Vec<(String, Arc<[u8]>)> {
         .collect()
 }
 
+/// Whether an `ON HASH` index of database `db` left the document at `key`
+/// out, and `pairs` write one of that index's GEO fields.
+fn refused_given_geo(
+    index_store: &IndexStore,
+    db: usize,
+    key: &[u8],
+    pairs: &[[&[u8]; 2]],
+) -> bool {
+    if REFUSED_ANYWHERE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let indexes = index_store.read();
+    let text = crate::key_bytes::text_of(key);
+    indexes.iter().any(|(name, def)| {
+        def.has_geo
+            && !def.refusals.is_empty()
+            && !is_alias(name, def)
+            && def.db_index == db
+            && def.covers(key)
+            && def.refusals.refused(&text)
+            && def
+                .fields
+                .iter()
+                .filter(|f| matches!(f.field_type, FieldType::Geo))
+                .any(|f| pairs.iter().any(|[field, _]| *field == f.name.as_bytes()))
+    })
+}
+
 /// [`maybe_index`] of a command's own `[field, value]` pairs (`HSET`,
 /// `HSETEX`, `HIMPORT SET`), each field its bytes: copied only when an index
 /// may cover the key. A schema names its fields in UTF-8, so a field whose
 /// name is not UTF-8 is no field of any index, and is not passed on.
 pub fn maybe_index_pairs(
     index_store: &IndexStore,
+    store: &crate::store::Store,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
     pairs: &[[&[u8]; 2]],
     how: Write,
 ) {
     if index_store.none() {
+        return;
+    }
+    // A document an index left out (a GEO field that held no point), given
+    // a value for that field: it may be one the index can hold now, and
+    // then all its fields are to be indexed, not only those written. So the
+    // whole document is read, for every index of its key.
+    if how == Write::Fields && refused_given_geo(index_store, db, key.as_ref(), pairs) {
+        reindex_key(index_store, store, db, key, Write::Whole);
         return;
     }
     let fields: Vec<(String, Arc<[u8]>)> = pairs
@@ -2827,7 +3169,7 @@ pub fn maybe_index_pairs(
             Some((name.to_owned(), Arc::from(*value)))
         })
         .collect();
-    maybe_index(index_store, db, key, &fields, how);
+    maybe_index_in(index_store, Some(store), db, key, &fields, how);
 }
 
 /// Index `fields` of the document at `key` in `def`: the words of its TEXT
@@ -2843,6 +3185,35 @@ fn index_fields(
     #[cfg(test)]
     crate::test_hooks::at("index_fields: fields read");
     let whole = how != Write::Fields;
+
+    if !matches_filter_pairs(def, key, fields) {
+        unindex_from(def, key);
+        return;
+    }
+
+    // ── A document the index cannot hold ────────────────────────────────────
+    //
+    // A GEO field whose value is no point keeps the whole document out, as
+    // in Redis: it is taken out of everything and counted as a failure. A
+    // document left out stays out until a write makes it whole again; a
+    // write of its other fields alone is refused again, and counted
+    // (`maybe_index_pairs` indexes the whole document when a write gives it
+    // a GEO field's value). The check is general: a NUMERIC field could be
+    // made to refuse its document the same way.
+    if def.has_geo {
+        if let Some(why) = refusal(def, fields) {
+            unindex_from(def, key);
+            def.refusals.refuse(key, why);
+            return;
+        }
+        if def.refusals.refused(key) {
+            if !whole {
+                def.refusals.refuse_again(key);
+                return;
+            }
+            def.refusals.admit(key);
+        }
+    }
 
     // ── The words of the TEXT fields written ────────────────────────────────
     //
@@ -3005,6 +3376,76 @@ fn unindex_vector(live: &LiveIndex, key: &str) {
     }
 }
 
+/// Why `fields` keep their document out of `def`, if they do: a GEO field
+/// whose value is no point (`geo::points`).
+fn bytes_to_expr_value(bytes: &[u8], json: bool) -> crate::commands::expr::Value {
+    match std::str::from_utf8(bytes) {
+        Ok("true") if json => crate::commands::expr::Value::Bool(true),
+        Ok("false") if json => crate::commands::expr::Value::Bool(false),
+        Ok(s) => crate::commands::expr::Value::Str(s.to_owned()),
+        Err(_) => crate::commands::expr::Value::Nil,
+    }
+}
+
+/// Whether `doc` satisfies `def.filter_expr` (always `true` when no `FILTER` is set).
+pub fn matches_filter_doc(def: &IndexDef, key: &str, doc: &DocFields<'_>) -> bool {
+    let Some(expr) = &def.filter_expr else {
+        return true;
+    };
+    let json = matches!(def.on, IndexOn::Json);
+    crate::commands::expr::eval_index_filter(expr, &|name| {
+        if name == "__key" {
+            return crate::commands::expr::Value::Str(key.to_owned());
+        }
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            return match doc.get_bytes(&field.name) {
+                Some(bytes) => bytes_to_expr_value(bytes, json),
+                None => crate::commands::expr::Value::Nil,
+            };
+        }
+        if !json && let Some(bytes) = doc.get_bytes(name) {
+            return bytes_to_expr_value(bytes, false);
+        }
+        crate::commands::expr::Value::Nil
+    })
+}
+
+fn matches_filter_pairs(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)]) -> bool {
+    let Some(expr) = &def.filter_expr else {
+        return true;
+    };
+    let json = matches!(def.on, IndexOn::Json);
+    crate::commands::expr::eval_index_filter(expr, &|name| {
+        if name == "__key" {
+            return crate::commands::expr::Value::Str(key.to_owned());
+        }
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            return match fields.iter().find(|(n, _)| n == &field.name) {
+                Some((_, bytes)) => bytes_to_expr_value(bytes, json),
+                None => crate::commands::expr::Value::Nil,
+            };
+        }
+        if !json && let Some((_, bytes)) = fields.iter().find(|(n, _)| n == name) {
+            return bytes_to_expr_value(bytes, false);
+        }
+        crate::commands::expr::Value::Nil
+    })
+}
+
+fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
+    if !def.has_geo {
+        return None;
+    }
+    let json = matches!(def.on, IndexOn::Json);
+    def.fields
+        .iter()
+        .filter(|f| matches!(f.field_type, FieldType::Geo))
+        .find_map(|f| {
+            let (_, raw) = fields.iter().find(|(name, _)| name == &f.name)?;
+            geo::points(raw, json).err()
+        })
+}
+
 /// The document at `key` has left `def`: its vectors, then its words, then
 /// its postings and its id (the order a filtered search relies on: see
 /// [`HnswNode::doc`]; the words are in terms of the id).
@@ -3019,6 +3460,7 @@ fn unindex_from(def: &IndexDef, key: &str) {
         def.docs.remove(key);
     }
     def.forget_language(key);
+    def.refusals.admit(key);
 }
 
 // ── Keys that expire on being read ───────────────────────────────────────────
@@ -3218,6 +3660,7 @@ mod indexes_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
@@ -5032,6 +5475,7 @@ mod flush_index_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         let graph = match def.indexes.get("vec") {
@@ -5070,6 +5514,7 @@ mod flush_index_tests {
             default_score: 0.5,
             score_field: Some("rank".into()),
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         let args: Vec<String> = def
@@ -5104,6 +5549,7 @@ mod flush_index_tests {
                 default_score: 1.0,
                 score_field: None,
                 nofreqs: false,
+                filter: None,
             }
             .into_def()
         };
@@ -5138,6 +5584,7 @@ mod alias_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
@@ -5201,6 +5648,7 @@ mod alias_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         };
         register_index_schemas(&store, &[schema], &Default::default());
         let g = store.read();
@@ -5557,6 +6005,7 @@ mod compaction_catch_up_tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         indexes.write().insert("cmp".into(), def);

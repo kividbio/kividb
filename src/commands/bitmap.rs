@@ -31,11 +31,17 @@ fn popcount(data: &[u8]) -> u64 {
 }
 
 #[inline]
-fn parse_i64_arg(arg: &[u8]) -> Result<i64, ()> {
-    std::str::from_utf8(arg)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(())
+fn parse_i64_arg(arg: &[u8], stream: bool) -> Result<i64, ()> {
+    crate::commands::helpers::integer_arg(arg, stream).ok_or(())
+}
+
+#[inline]
+fn parse_bit_offset_arg(arg: &[u8], stream: bool) -> Result<u64, ()> {
+    let offset = u64::try_from(parse_i64_arg(arg, stream)?).map_err(|_| ())?;
+    if offset >= 1 << 32 {
+        return Err(());
+    }
+    Ok(offset)
 }
 
 // ── GETBIT ────────────────────────────────────────────────────────────────────
@@ -45,12 +51,9 @@ fn cmd_getbit(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'getbit' command");
     }
     let key: &[u8] = cmd[1];
-    let offset: u64 = match std::str::from_utf8(cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(n) => n,
-        None => return resp_error("ERR bit offset is not an integer or out of range"),
+    let offset: u64 = match parse_bit_offset_arg(cmd[2], false) {
+        Ok(n) => n,
+        Err(()) => return resp_error("ERR bit offset is not an integer or out of range"),
     };
 
     if is_expired(ctx.store, *ctx.selected_db, key) {
@@ -88,18 +91,14 @@ fn cmd_setbit(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'setbit' command");
     }
     let key: &[u8] = cmd[1];
-    let offset: u64 = match std::str::from_utf8(cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(n) if n < 2u64.pow(32) => n, // Redis limit: 2^32 - 1
-        _ => return resp_error("ERR bit offset is not an integer or out of range"),
+    let stream = crate::commands::helpers::applying_stream(ctx);
+    let offset: u64 = match parse_bit_offset_arg(cmd[2], stream) {
+        Ok(n) => n,
+        Err(()) => return resp_error("ERR bit offset is not an integer or out of range"),
     };
-    let bit_val: u8 = match std::str::from_utf8(cmd[3])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(v @ 0) | Some(v @ 1) => v,
+    let bit_val: u8 = match parse_i64_arg(cmd[3], stream) {
+        Ok(0) => 0,
+        Ok(1) => 1,
         _ => return resp_error("ERR bit is not an integer or out of range"),
     };
 
@@ -183,19 +182,13 @@ fn cmd_bitcount(ctx: &mut Ctx) -> Vec<u8> {
             _ => resp_error("WRONGTYPE Operation against a key holding the wrong kind of value"),
         }
     } else {
-        let start: i64 = match std::str::from_utf8(cmd[2])
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            Some(n) => n,
-            None => return resp_error("ERR value is not an integer or out of range"),
+        let start: i64 = match parse_i64_arg(cmd[2], false) {
+            Ok(n) => n,
+            Err(()) => return resp_error("ERR value is not an integer or out of range"),
         };
-        let end: i64 = match std::str::from_utf8(cmd[3])
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            Some(n) => n,
-            None => return resp_error("ERR value is not an integer or out of range"),
+        let end: i64 = match parse_i64_arg(cmd[3], false) {
+            Ok(n) => n,
+            Err(()) => return resp_error("ERR value is not an integer or out of range"),
         };
 
         let bit_mode = if cmd.len() == 5 {
@@ -305,7 +298,7 @@ fn cmd_bitpos(ctx: &mut Ctx) -> Vec<u8> {
 
     let key: &[u8] = cmd[1];
 
-    let bit_ll: i64 = match parse_i64_arg(cmd[2]) {
+    let bit_ll: i64 = match parse_i64_arg(cmd[2], false) {
         Ok(v) => v,
         Err(()) => return resp_error("ERR value is not an integer or out of range"),
     };
@@ -317,25 +310,25 @@ fn cmd_bitpos(ctx: &mut Ctx) -> Vec<u8> {
     let (start_byte, end_byte, end_given, bit_mode) = match cmd.len() {
         3 => (0i64, -1i64, false, false),
         4 => {
-            let s = match parse_i64_arg(cmd[3]) {
+            let s = match parse_i64_arg(cmd[3], false) {
                 Ok(v) => v,
                 Err(()) => return resp_error("ERR value is not an integer or out of range"),
             };
             (s, -1, false, false)
         }
         5 => {
-            let s = match parse_i64_arg(cmd[3]) {
+            let s = match parse_i64_arg(cmd[3], false) {
                 Ok(v) => v,
                 Err(()) => return resp_error("ERR value is not an integer or out of range"),
             };
-            let e = match parse_i64_arg(cmd[4]) {
+            let e = match parse_i64_arg(cmd[4], false) {
                 Ok(v) => v,
                 Err(()) => return resp_error("ERR value is not an integer or out of range"),
             };
             (s, e, true, false)
         }
         6 => {
-            let s = match parse_i64_arg(cmd[3]) {
+            let s = match parse_i64_arg(cmd[3], false) {
                 Ok(v) => v,
                 Err(()) => return resp_error("ERR value is not an integer or out of range"),
             };
@@ -349,7 +342,7 @@ fn cmd_bitpos(ctx: &mut Ctx) -> Vec<u8> {
             } else {
                 return resp_error("ERR syntax error");
             };
-            let e = match parse_i64_arg(cmd[4]) {
+            let e = match parse_i64_arg(cmd[4], false) {
                 Ok(v) => v,
                 Err(()) => return resp_error("ERR value is not an integer or out of range"),
             };
@@ -587,7 +580,11 @@ fn cmd_bitfield(ctx: &mut Ctx, readonly: bool) -> Vec<u8> {
     let shard = store::get_shard(db, key);
     // Parsed before the key is locked; another type is still refused before
     // a malformed operation is.
-    let ops = parse_bitfield(cmd, readonly);
+    let ops = parse_bitfield(
+        cmd,
+        readonly,
+        crate::commands::helpers::applying_stream(ctx),
+    );
     // Only GETs (or `BITFIELD_RO`): a read, counted as Redis counts one.
     let writes = cmd[2..]
         .iter()
@@ -812,7 +809,11 @@ impl Overflow {
 }
 
 /// `cmd`'s operations, checked in order: the first error is the reply.
-fn parse_bitfield<'a>(cmd: &[&'a [u8]], readonly: bool) -> Result<Vec<FieldOp<'a>>, Vec<u8>> {
+fn parse_bitfield<'a>(
+    cmd: &[&'a [u8]],
+    readonly: bool,
+    stream: bool,
+) -> Result<Vec<FieldOp<'a>>, Vec<u8>> {
     const BAD_TYPE: &str = "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.";
     // Each takes three arguments or more.
     let mut ops = Vec::with_capacity(cmd.len().saturating_sub(2) / 3);
@@ -862,27 +863,28 @@ fn parse_bitfield<'a>(cmd: &[&'a [u8]], readonly: bool) -> Result<Vec<FieldOp<'a
         };
         let encoding = std::str::from_utf8(cmd[i]).unwrap_or("");
         i += 1;
-        let Some((_, bits)) = parse_encoding(encoding) else {
+        let Some((_, bits)) = parse_encoding_with(encoding, stream) else {
             return Err(resp_error(BAD_TYPE));
         };
-        let Ok(offset) = parse_bitfield_offset(cmd[i], bits) else {
+        let Ok(offset) = parse_bitfield_offset(cmd[i], bits, stream) else {
             return Err(resp_error(
                 "ERR bit offset is not an integer or out of range",
             ));
         };
         i += 1;
-        let write = incrby.map(|incrby| {
-            let value: i128 = std::str::from_utf8(cmd[i])
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+        let write = if let Some(incrby) = incrby {
+            let Ok(value) = parse_i64_arg(cmd[i], stream) else {
+                return Err(resp_error("ERR value is not an integer or out of range"));
+            };
             i += 1;
-            FieldWrite {
-                value,
+            Some(FieldWrite {
+                value: i128::from(value),
                 incrby,
                 overflow,
-            }
-        });
+            })
+        } else {
+            None
+        };
         ops.push(FieldOp {
             encoding,
             offset,
@@ -899,35 +901,42 @@ fn parse_bitfield<'a>(cmd: &[&'a [u8]], readonly: bool) -> Result<Vec<FieldOp<'a
 /// `#N` means bit offset `N * encoding_bits` (Redis-compatible successive field layout).
 /// A bit offset, as SETBIT's: below 2^32, so that a string is never made
 /// bigger than 512 MB (Redis's `proto-max-bulk-len`).
-fn parse_bitfield_offset(arg: &[u8], encoding_bits: u8) -> Result<usize, ()> {
-    let s = std::str::from_utf8(arg).map_err(|_| ())?;
-    let offset = if let Some(rest) = s.strip_prefix('#') {
-        if rest.is_empty() {
-            return Err(());
-        }
-        let idx: u64 = rest.parse().map_err(|_| ())?;
-        (idx as u128).checked_mul(encoding_bits as u128).ok_or(())?
+fn parse_bitfield_offset(arg: &[u8], encoding_bits: u8, stream: bool) -> Result<usize, ()> {
+    let (raw, scale) = if let Some(rest) = arg.strip_prefix(b"#") {
+        (rest, encoding_bits as u128)
     } else {
-        s.parse::<u64>().map_err(|_| ())? as u128
+        (arg, 1)
     };
+    let idx = parse_i64_arg(raw, stream)?;
+    if idx < 0 {
+        return Err(());
+    }
+    let offset = (idx as u128).checked_mul(scale).ok_or(())?;
     if offset >= 1 << 32 {
         return Err(());
     }
     usize::try_from(offset).map_err(|_| ())
 }
 
+/// The type of an operation already read by [`parse_encoding_with`].
 fn parse_encoding(enc: &str) -> Option<(bool, u8)> {
+    parse_encoding_with(enc, true)
+}
+
+/// `i16`, `u8`, ...: the bits as Redis reads an integer (see
+/// `integer_arg` for `stream`).
+fn parse_encoding_with(enc: &str, stream: bool) -> Option<(bool, u8)> {
     let (signed, rest) = if let Some(rest) = enc.strip_prefix('i') {
         (true, rest)
     } else {
         let rest = enc.strip_prefix('u')?;
         (false, rest)
     };
-    let bits: u8 = rest.parse().ok()?;
-    if bits == 0 || bits > 64 || !signed && bits > 63 {
+    let bits = crate::commands::helpers::integer_arg(rest.as_bytes(), stream)?;
+    if !(1..=64).contains(&bits) || (!signed && bits > 63) {
         return None;
     }
-    Some((signed, bits))
+    Some((signed, bits as u8))
 }
 
 fn bitfield_get(bytes: &[u8], encoding: &str, bit_offset: usize) -> Option<i64> {

@@ -136,7 +136,7 @@ pub fn split(cmd: &clap::Command, args: Vec<OsString>) -> Result<Split, String> 
         }
         let name = name.to_ascii_lowercase();
         // `bind` lists addresses, which a flag cannot: it goes the way of the
-        // config file's, with its warning when KiviDB uses only one.
+        // config file's.
         let native = if name == "bind" {
             None
         } else {
@@ -717,19 +717,17 @@ mod tests {
             &["--bind", "127.0.0.1 ::1"][..],
         ] {
             let (c, w) = config_of(args).unwrap();
-            assert_eq!(c.bind, "127.0.0.1");
-            assert_eq!(w.len(), 1, "{w:?}");
-            assert!(
-                w[0].contains(
-                    "'bind' lists 2 addresses; KiviDB listens on one, and uses '127.0.0.1'"
-                ),
-                "{w:?}"
-            );
+            assert_eq!(c.bind, "127.0.0.1 ::1");
+            assert!(c.bind_explicit && w.is_empty(), "{w:?}");
         }
         // The optional-address prefix, as in the config file.
-        let (c, w) = config_of(&["--bind", "-::1"]).unwrap();
-        assert_eq!(c.bind, "::1");
+        let (c, w) = config_of(&["--bind", "127.0.0.1", "-::1"]).unwrap();
+        assert_eq!(c.bind, "127.0.0.1 -::1");
         assert!(w.is_empty(), "{w:?}");
+        let (c, w) = config_of(&["--bind", "*", "-::*"]).unwrap();
+        assert_eq!(c.bind, "* -::*");
+        assert!(c.bind_explicit && w.is_empty(), "{w:?}");
+        assert!(config_of(&["--bind", "no-such-address"]).is_err());
         let (c, w) = config_of(&["--bind=10.0.0.1"]).unwrap();
         assert_eq!(c.bind, "10.0.0.1");
         assert!(c.bind_explicit && w.is_empty());

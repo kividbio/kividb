@@ -60,6 +60,43 @@ pub fn applying_stream(ctx: &crate::commands::ctx::Ctx) -> bool {
     ctx.apply_replication || crate::expiry::replaying()
 }
 
+/// An integer argument of a command that writes, as Redis reads one
+/// (`string2ll`): digits with a `-` before them at most, no `+`, no leading
+/// zero, no space. From a master's stream or the AOF (`stream`) `+5`, `007`
+/// and `-0` are numbers too, so that a record that is there is applied as it
+/// is.
+#[inline]
+pub fn integer_arg(raw: &[u8], stream: bool) -> Option<i64> {
+    if stream {
+        std::str::from_utf8(raw).ok()?.parse().ok()
+    } else {
+        crate::commands::login::strict_integer(raw)
+    }
+}
+
+/// [`integer_arg`] for a number our own records may write past `i64::MAX`
+/// (a delivery count, a limit, an entries count): from a stream or the AOF
+/// anything from `i64::MIN` to `u64::MAX`; from a client a `long long`.
+#[inline]
+pub fn integer_arg_wide(raw: &[u8], stream: bool) -> Option<i128> {
+    if stream {
+        std::str::from_utf8(raw)
+            .ok()?
+            .parse::<i128>()
+            .ok()
+            .filter(|n| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(n))
+    } else {
+        crate::commands::login::strict_integer(raw).map(i128::from)
+    }
+}
+
+/// A database number as Redis's `getIntFromObjectOrReply` reads it: an
+/// integer, and one that fits 32 bits. See [`integer_arg`] for `stream`.
+#[inline]
+pub fn db_index_arg(raw: &[u8], stream: bool) -> Option<i64> {
+    integer_arg(raw, stream).filter(|n| i32::try_from(*n).is_ok())
+}
+
 /// The deadline, in Unix milliseconds, of the time `n` a command gave a key,
 /// checked as Redis's `getExpireMillisecondsOrReply` and
 /// `expireGenericCommand` check it: past `i64::MAX` milliseconds,
@@ -110,6 +147,9 @@ pub fn deadline_ms_of(
 /// looked at. From a stream, up to `u64::MAX`, which 1.2.0 wrote.
 #[inline]
 pub fn time_arg_of(arg: &[u8], lenient: bool) -> Result<i128, &'static str> {
+    if !lenient && crate::commands::login::strict_integer(arg).is_none() {
+        return Err(ERR_VALUE_NOT_INTEGER);
+    }
     match parse_bytes_as_i128(arg) {
         Some(n) if i64::try_from(n).is_ok() => Ok(n),
         Some(n) if lenient && (0..=u64::MAX as i128).contains(&n) => Ok(n),
@@ -391,6 +431,39 @@ pub fn active_expire_cycle(
     cursor: &mut ExpireCursor,
     target: Option<&crate::expiry::Target>,
 ) -> bool {
+    let started = std::time::Instant::now();
+    let mut tally = CycleTally::default();
+    let behind = expire_cycle(store, index_store, cursor, target, &mut tally);
+    // For `INFO`: once a cycle, never by a command.
+    if tally.ran {
+        crate::stats::note_expire_cycle(
+            started.elapsed().as_micros() as u64,
+            tally.capped,
+            tally.seen,
+            tally.due,
+        );
+    }
+    behind
+}
+
+/// What one [`active_expire_cycle`] did, for `INFO`: whether it looked at
+/// any shard, whether its time ran out, the keys it looked at and those
+/// past their time.
+#[derive(Default)]
+struct CycleTally {
+    ran: bool,
+    capped: bool,
+    seen: usize,
+    due: usize,
+}
+
+fn expire_cycle(
+    store: &Store,
+    index_store: &IndexStore,
+    cursor: &mut ExpireCursor,
+    target: Option<&crate::expiry::Target>,
+    tally: &mut CycleTally,
+) -> bool {
     // A replica expires nothing itself: its master's `DEL`s say what has
     // gone (see `expiry`). Its clients are told a key past its time is not
     // there all the same. Unless its master sends no `DEL`s (before 1.1.3).
@@ -407,10 +480,9 @@ pub fn active_expire_cycle(
     if shards == 0 {
         return false;
     }
+    tally.ran = true;
     let started = std::time::Instant::now();
     let mut visited = 0usize;
-    // Keys looked at, and of them those past their time.
-    let (mut seen, mut due_total) = (0usize, 0usize);
     let behind = stale;
     while visited < shards {
         if cursor.db >= store.len() {
@@ -443,12 +515,13 @@ pub fn active_expire_cycle(
             // the thread spent its time copying and deleted 5,000 a second.
             loop {
                 let (looked, due) = expire_pass(store, index_store, db, shard, now, told);
-                seen += looked;
-                due_total += due;
+                tally.seen += looked;
+                tally.due += due;
                 if started.elapsed() >= ACTIVE_EXPIRE_BUDGET {
                     // This shard is gone through again next time: what is
                     // left of it, and what has come due since.
-                    return behind(seen, due_total);
+                    tally.capped = true;
+                    return behind(tally.seen, tally.due);
                 }
                 if due < ACTIVE_EXPIRE_BATCH {
                     break;
@@ -458,7 +531,8 @@ pub fn active_expire_cycle(
         cursor.shard += 1;
         visited += 1;
         if visited.is_multiple_of(64) && started.elapsed() >= ACTIVE_EXPIRE_BUDGET {
-            return visited < shards && behind(seen, due_total);
+            tally.capped = visited < shards;
+            return visited < shards && behind(tally.seen, tally.due);
         }
     }
     false
@@ -1292,11 +1366,12 @@ pub fn parse_mpop(
     cmd: &[&[u8]],
     at: usize,
     words: [&str; 2],
+    stream: bool,
 ) -> Result<(usize, bool, usize), Vec<u8>> {
     use crate::resp::write::resp_error;
     let num_keys =
         cmd.get(at)
-            .and_then(|raw| crate::member_set::canonical_i64(raw))
+            .and_then(|raw| integer_arg(raw, stream))
             .filter(|n| *n > 0)
             .ok_or_else(|| resp_error("ERR numkeys should be greater than 0"))? as usize;
     let which = at + 1 + num_keys;
@@ -1312,7 +1387,7 @@ pub fn parse_mpop(
     };
     let count = match &cmd[which + 1..] {
         [] => 1,
-        [option, n] if option.eq_ignore_ascii_case(b"COUNT") => crate::member_set::canonical_i64(n)
+        [option, n] if option.eq_ignore_ascii_case(b"COUNT") => integer_arg(n, stream)
             .filter(|n| *n > 0)
             .ok_or_else(|| resp_error("ERR count should be greater than 0"))?
             as usize,
@@ -1497,9 +1572,40 @@ pub struct ScanOptions {
 /// up, and call `scan_options` once the key is a collection of theirs.
 pub fn scan_cursor(cmd: &[&[u8]], at: usize) -> Result<u64, Vec<u8>> {
     cmd.get(at)
-        .and_then(|raw| parse_utf8(raw))
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|raw| cursor_of(raw))
         .ok_or_else(|| crate::resp::write::resp_error("ERR invalid cursor"))
+}
+
+/// A cursor as Redis's `string2ull` reads one: an integer in its strict form
+/// that is not negative, or else what `strtoull` takes: leading white space,
+/// a sign that may be `+` or `-`, digits, and nothing after them. A `-` takes
+/// the number the other way round in 64 bits, as `strtoull` does; one past 64
+/// bits is no cursor.
+fn cursor_of(raw: &[u8]) -> Option<u64> {
+    if let Some(n) = crate::commands::login::strict_integer(raw) {
+        return u64::try_from(n).ok();
+    }
+    let mut at = 0;
+    while raw
+        .get(at)
+        .is_some_and(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+    {
+        at += 1;
+    }
+    let negative = raw.get(at) == Some(&b'-');
+    if matches!(raw.get(at), Some(b'-' | b'+')) {
+        at += 1;
+    }
+    let digits = &raw[at..];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    })
 }
 
 /// A `COUNT` as Redis reads a 64-bit integer: no sign but `-`, no spaces, no

@@ -405,6 +405,71 @@ fn test_incr_decr_variants() {
     assert_eq!(c.cmds(&["GET", "max"]).as_str(), "9223372036854775807");
 }
 
+#[test]
+fn test_integer_counters_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    let value_error = "ERR value is not an integer or out of range";
+    for stored in ["01", "+1", "-0", " 1", "1 "] {
+        c.cmds(&["SET", "n", stored]);
+        assert_eq!(c.cmds(&["INCR", "n"]).error_str(), value_error);
+        assert_eq!(c.cmds(&["INCRBY", "n", "5"]).error_str(), value_error);
+        assert_eq!(c.cmds(&["DECR", "n"]).error_str(), value_error);
+        assert_eq!(c.cmds(&["DECRBY", "n", "5"]).error_str(), value_error);
+        assert_eq!(c.cmds(&["GET", "n"]).as_str(), stored);
+    }
+
+    for delta in ["01", "+1", "-0"] {
+        assert_eq!(c.cmds(&["INCRBY", "n", delta]).error_str(), value_error);
+        assert_eq!(c.cmds(&["DECRBY", "n", delta]).error_str(), value_error);
+    }
+
+    assert_eq!(
+        c.cmds(&["DECRBY", "fresh", "-9223372036854775808"])
+            .error_str(),
+        "ERR decrement would overflow"
+    );
+    assert!(c.cmds(&["GET", "fresh"]).is_nil());
+}
+
+#[test]
+fn test_increx_integers_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    for stored in ["01", "+1", "-0"] {
+        c.cmds(&["SET", "ix", stored]);
+        assert_eq!(
+            c.cmds(&["INCREX", "ix"]).error_str(),
+            "ERR value is not an integer or out of range"
+        );
+        assert_eq!(c.cmds(&["GET", "ix"]).as_str(), stored);
+    }
+
+    for increment in ["01", "+1", "-0"] {
+        assert_eq!(
+            c.cmds(&["INCREX", "ix", "BYINT", increment]).error_str(),
+            "ERR Increment is not an integer or out of range"
+        );
+    }
+    for (option, error) in [
+        ("LBOUND", "ERR LBOUND is not an integer or out of range"),
+        ("UBOUND", "ERR UBOUND is not an integer or out of range"),
+    ] {
+        assert_eq!(c.cmds(&["INCREX", "ix", option, "01"]).error_str(), error);
+    }
+    for expire in ["010", "+10", "-0"] {
+        assert_eq!(
+            c.cmds(&["INCREX", "ix", "BYINT", "1", "EX", expire])
+                .error_str(),
+            "ERR value is not an integer or out of range"
+        );
+    }
+}
+
 // Manual test scenario:
 //   SET k 10.5
 //   INCRBYFLOAT k 0.1        → "10.6"
@@ -568,6 +633,29 @@ fn test_setrange() {
     // Zero-padding when offset > current length
     assert_eq!(c.cmds(&["SETRANGE", "newkey", "5", "abc"]).as_int(), 8);
     assert_eq!(c.cmds(&["STRLEN", "newkey"]).as_int(), 8);
+}
+
+#[test]
+fn test_string_ranges_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SET", "k", "Hello World"]);
+    for args in [
+        ["GETRANGE", "k", "01", "1"],
+        ["GETRANGE", "k", "0", "+1"],
+        ["SUBSTR", "k", "-0", "1"],
+        ["SETRANGE", "k", "01", "x"],
+        ["SETRANGE", "k", "+1", "x"],
+        ["SETRANGE", "k", "-0", "x"],
+    ] {
+        assert_eq!(
+            c.cmds(&args).error_str(),
+            "ERR value is not an integer or out of range"
+        );
+    }
+    assert_eq!(c.cmds(&["GET", "k"]).as_str(), "Hello World");
 }
 
 // Manual test scenario:
@@ -3335,4 +3423,96 @@ fn test_json_mset_triples_see_the_ones_before() {
     assert!(c.cmds(&["JSON.MSET", "e", "$", "1", "e", "$", "5"]).is_ok());
     assert_eq!(json_doc(&mut c, "e"), Some(serde_json::json!(5)));
     assert!(c.cmds(&["TTL", "e"]).as_int() > 0);
+}
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_string_times_and_lengths_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SET", "s", "Hello World"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["SETEX", "k", "{}", "v"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["PSETEX", "k", "{}", "v"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SET", "k", "v", "EX", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SET", "k", "v", "PX", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SET", "k", "v", "EXAT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SET", "k", "v", "PXAT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["GETEX", "s", "EX", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["GETEX", "s", "PX", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["GETEX", "s", "EXAT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["GETEX", "s", "PXAT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["LCS", "s", "s", "MINMATCHLEN", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (&["MSETEX", "{}", "k", "v"], "ERR invalid numkeys value"),
+            (
+                &["MSETEX", "1", "k", "v", "EX", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MSETEX", "1", "k", "v", "PX", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MSETEX", "1", "k", "v", "EXAT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MSETEX", "1", "k", "v", "PXAT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+        ],
+    );
+    // Nothing was written, and the key has no time.
+    assert_eq!(c.cmds(&["EXISTS", "k"]).as_int(), 0);
+    assert_eq!(c.cmds(&["GET", "s"]).as_str(), "Hello World");
+    assert_eq!(c.cmds(&["TTL", "s"]).as_int(), -1);
 }

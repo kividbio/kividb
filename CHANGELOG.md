@@ -9,6 +9,31 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrading
 
+- **The default `bind` is `* -::*`: every IPv4 address, and every IPv6
+  address where the host has IPv6 (#1085).** A server started without `bind`
+  takes connections over IPv6 as well as IPv4. A firewall that covers only
+  IPv4 leaves the IPv6 port open: cover both, or set `bind` to the addresses
+  wanted (`bind 0.0.0.0` for IPv4 only). Protected mode applies over both:
+  with no password and no `bind` set, only loopback clients (`127.0.0.1`,
+  `::1`) are served. A host without IPv6 starts with the default, IPv4
+  only, with one line in the log. An IPv6 address in `bind` listens on IPv6
+  only (`IPV6_V6ONLY`, as in Redis): `bind ::` takes IPv6 clients only, and
+  `bind * ::*` takes both.
+
+- **A `GEO` field is known only from this release on (#1004).** Create one
+  once every node runs this release, replicas first:
+  - a snapshot (or a full sync) that holds an index with a `GEO` field is
+    refused by an earlier version, whole, rather than loaded with the field
+    read as TEXT;
+  - an earlier replica refuses the `FT.CREATE … GEO` it is sent, and
+    answers without that index while the master has it;
+  - an earlier version replaying an AOF skips the refused `FT.CREATE`, as
+    it skips any record it cannot apply: the data is all there, the index
+    is not;
+  - in a cluster with an earlier master, a query with a `GEO` clause or
+    `GEOFILTER` is an error (that master refuses its part), not a partial
+    reply.
+
 - **Cluster: masters vote on when the slots a replica claims came to its
   master.** Asked for its vote, a master refuses it to a replica that claims
   a slot of its master at an older epoch than the slot came to the master
@@ -155,6 +180,43 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`FT.CREATE … FILTER <expr>` index-time filter expressions (#1089).**
+  Restricts an index (`ON HASH` and `ON JSON`) to documents matching the
+  expression across initial backfill, live writes (`HSET`, `JSON.SET`),
+  `FT.ALTER`, `RENAME`/`COPY`/`RESTORE`, expiry, KDB snapshots, and AOF
+  rewrites; `FT.INFO` reports `filter` under `index_definition`.
+
+- **`INFO` fields that redis_exporter reads: client buffers, ACL denials,
+  saves and rewrites, replication traffic, and the background expiry.**
+  `INFO clients` has `client_recent_max_input_buffer` and
+  `client_recent_max_output_buffer` (the largest query buffer, and the most
+  output waiting to be written, of one client among those connected).
+  `INFO stats` has `client_query_buffer_limit_disconnections`,
+  `evicted_clients` (0: `maxmemory-clients` is kept, not enforced),
+  `acl_access_denied_auth`, `_cmd`, `_key` and `_channel`,
+  `total_net_repl_input_bytes` and `total_net_repl_output_bytes`,
+  `expire_cycle_cpu_milliseconds`, `expired_time_cap_reached_count`,
+  `expired_stale_perc`, and `latest_fork_usec` (0: nothing is forked).
+  `INFO persistence` has `rdb_current_bgsave_time_sec` and
+  `aof_current_rewrite_time_sec` (-1 when none runs); `INFO memory` has
+  `mem_total_replication_buffers`. Each is counted off the command path,
+  and `CONFIG RESETSTAT` clears the counters.
+
+- **`GEO` fields in `FT.CREATE`, `@field:[lon lat radius unit]` and
+  `GEOFILTER` (part of #1004).** As in Redis 8.10: a HASH field holds
+  `"lon,lat"`, a JSON one a string of that form or an array of them; the
+  radius is in `m`, `km`, `mi` or `ft`, and several `GEOFILTER`s narrow the
+  query together. A point is found as `GEOSEARCH … BYRADIUS` finds a member:
+  the cells around the centre are read off postings kept as a NUMERIC
+  field's are, with the geohash as the value, and each point is measured by
+  the centre of its geohash's cell. A document whose `GEO` field holds no
+  point is left out of the index, every field of it, and each such write is
+  counted in FT.INFO's `hash_indexing_failures`, with the last error and key
+  under `Index Errors`. `SORTBY` on a `GEO` field and `GEOSHAPE` fields are
+  still refused. `FT.INFO` shows `Index Errors` for every index, `N/A` where
+  nothing was refused, as Redis does, and for an index with a `GEO` field,
+  `refused_docs` and `refused_docs_bytes`.
+
 - **`CONFIG REWRITE` writes the ACL users when no `aclfile` is set, as
   Redis does; the config file takes `user` lines.** A `user <name>
   <rule>...` line in the config file is read as a line of an ACL file is,
@@ -220,6 +282,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy adds about a quarter of the FLOAT32 vectors' memory. `FT.INFO` shows it under
   `flat_int8_indexes`. x86_64 only.
 
+- **A smoke suite across nine client libraries (`scripts/client_smoke`,
+  the Client smoke suite workflow).** redis-py, valkey-glide, ioredis,
+  node-redis, Jedis, Lettuce, go-redis, StackExchange.Redis and redis-rs
+  each send the 99 commands of `cases.json` through their own command API,
+  over RESP2 and RESP3, to Redis 8.10.3 and to KiviDB. A client's replies
+  from KiviDB are compared with its replies from Redis, kinds included (a
+  map against an array, `true` against `1`), so a case needs no expected
+  value. The cases a client reads from KiviDB only are listed in
+  `reported.json`; any other difference fails. The job summary is a matrix
+  of clients and protocols. The workflow runs by hand only.
+
 - **`search-resp3-reply`: the shape of the search commands' RESP3 replies (#1021).**
   `auto` (the default) answers `FT.SEARCH`, `FT.AGGREGATE` (and its cursor), `FT.HYBRID`,
   `FT.INFO` and `FT._LIST` over RESP3 as Redis 8 does, a map, and a valkey-glide client
@@ -233,6 +306,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command line, and with `CONFIG SET`, which acts on
   connections already open; it belongs to the node, so in a cluster set every node alike. RESP2
   replies, a script's, and what the masters of a cluster tell one another are the same in each.
+  In the Redis shape the fixed names of the `FT.SEARCH` and `FT.AGGREGATE` replies (`attributes`,
+  `format`, `results`, `id`, `score`, `payload`, `sortkey`, `extra_attributes`, `values`,
+  `total_results`, `warning`), the value `STRING` and a warning's text are simple strings, as
+  Redis writes them, and so are the names in the replies of `FT.HYBRID` and `FT.PROFILE` and of
+  `FT.CONFIG GET`; field names and values, which come from the data, are bulk strings.
+  Under `redis.setresp(3)` a script reads each of these names as a status reply (a table with
+  `ok`), as from Redis.
 
 - **`FT.SEARCH … INFIELDS n field …` (part of #1004).** The query's text
   clauses look only in the fields named (by the name `AS` gave them), as in
@@ -670,16 +750,100 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   part of what one wait returned. A long command still hands the worker's
   other connections to another thread, which serves them meanwhile. TLS
   connections, the accept loop and the background tasks stay where they
-  were. Measured with `@keyv/redis`'s benchmark (48 connections, each waiting
-  for every reply; server on 4 CPUs, client on 4 others, all in Docker, on an
-  8-vCPU AWS host with Linux 4.14): `--threads 8` from 134,900-136,500 to
-  170,300-171,100 operations a second (Redis 8.10.2: 162,100-164,000),
-  `--threads 2` 3.9-5.0 % up, `--threads 4` -1.7 % to +4.1 % by run (1.6 %
-  on average, with 11 % less server CPU), `--threads 1` level; at 500
-  connections `--threads 4` -0.3 % to +7.2 %, `--threads 2` -2.3 % to
-  +0.2 %, `--threads 8` -3.0 % and +1.0 %. Pipelined (`redis-benchmark`
-  `-P 16`, 50 connections, 1 KB) is level or up to 4 %, and an idle server
-  uses what it did (0.13 % of a CPU).
+  were. A request-reply load at low concurrency (tens of connections, each
+  waiting for every reply) gets more operations a second for less server
+  CPU, most where the server shares its CPUs with other processes or runs
+  more workers than the load keeps busy; pipelined loads and an idle
+  server's CPU use are as before.
+
+- **`XINFO STREAM` counts a stream's nodes with binary searches over the
+  recorded node starts, once a call; `XSETID … ENTRIESADDED` moves those
+  starts with the count, so `radix-tree-keys`, `radix-tree-nodes` and
+  `XTRIM … ~` after it answer as Redis does (#1086).**
+
+- **`FT._LIST` and `FT.TAGVALS` answer a set, and `FT.SYNDUMP` a map,
+  over RESP3 (part of #1004).** As Redis 8.10.3 answers them: `FT._LIST`'s
+  index names are simple strings, and `FT.SYNDUMP` maps each term to its
+  synonym groups. `FT.TAGVALS` and `FT.SYNDUMP` answer so in every
+  `search-resp3-reply`; in the valkey shape `FT._LIST` stays an array of
+  simple strings. Over RESP2 `FT._LIST`'s names are simple strings too, as
+  Redis sends them; the other RESP2 replies are as they were.
+
+- **`bind` takes a list of addresses, as in Redis (#1085).** `bind
+  127.0.0.1 -::1`, `--bind "* -::*"`: `*` is every IPv4 address, `::*`
+  every IPv6 address, and an address written with a `-` in front is passed
+  over where the host does not have it. Every address of the list is
+  listened on, on both I/O models, for the plaintext port, the TLS port and
+  the cluster bus; `CONFIG SET port` and `tls-port` move them together.
+  An address without the `-` that cannot be listened on stops the server at
+  start-up, with a message that says why. `CONFIG GET bind` answers the list.
+  IPv6 clients are shown in brackets (`addr=[::1]:51234`), as Redis shows
+  them; `INFO replication` writes a replica's IPv6 address bare, as Redis
+  does. `REPLICAOF`, `MIGRATE` and `CLUSTER MEET` take an IPv6 address, and
+  cluster nodes talk over IPv6, with or without TLS; `CLUSTER NODES` and a
+  `MOVED` redirect write an IPv6 address bare (`::1:7000`), as Redis does. A
+  cluster node's own address is the first of its `bind` addresses when that
+  is not `*` or `::*`, unless `cluster-announce-ip` names one.
+  `CONFIG REWRITE` writes `bind` when one was set.
+
+- **An idle connection holds a few kilobytes.** A connection's read buffer
+  starts at a small read's room (4 KiB) and its reply buffers start empty,
+  on both I/O models. A read buffer grown for a burst goes back to that size
+  once the connection's requests are small again, with its reply buffers,
+  and on the Tokio loop also once the connection has been quiet for
+  `query-buffer-idle-resize-after`. A pool of many idle connections counts
+  that much less against `maxmemory`.
+
+- **`daemonize yes` in a configuration file is accepted (#1075).** A file
+  brought from Redis with `daemonize yes` starts the server, which reports
+  that the line has no effect: KiviDB runs in the foreground, under systemd,
+  Docker or a process supervisor. `daemonize no` is read quietly.
+
+- **A script's error reply begins `ERR`, as in Redis (#1054).** Redis
+  makes `ERR` and the message of whatever a script raises with `error`.
+  `error('MYERR bad')` replied `-MYERR bad`, and now replies
+  `-ERR user_script:1: MYERR bad script: <sha>, on @user_script:1.`;
+  `error('MYERR bad', 0)` replies `-ERR MYERR bad script: …`, and a
+  `redis.call` error caught and raised again with `error(e, 0)` replies
+  `-ERR ERR value is not an integer or out of range script: …`. A client
+  that reads such a reply's code reads `ERR` now. `redis.error_reply` and
+  `error({err = ...})` keep the code they give.
+
+- **A script's error counts in `errorstat_ERR` and `total_error_replies`,
+  once, as in Redis (#1054).** A runtime error such as `attempt to perform
+  arithmetic on a nil value` was not counted at all.
+
+- **`error` reads a number as Lua 5.1 does (#1054).** Raised with a level,
+  a number gets the place before it, as a string does, and is written
+  `%.14g`, as Redis's Lua writes it: `error(42)` on line 2 is
+  `user_script:2: 42`, and `error(10/2)` is `user_script:2: 5`, not `5.0`;
+  `error(10/2, 0)` replies `ERR 5`. A number a table raises as its `err`
+  is written so too: `error({err = -0.0})` replies `-0`, and
+  `error({err = 1e15})` replies `1e+15`. What a script catches is what it
+  would catch in Redis: `pcall(error, 42)` gives the string `"42"`, where
+  it gave the number; `pcall(error, 42, 0)` still gives the number.
+
+- **`error` of a value that is not a string replies it with no place of its
+  own (#1054).** `error(nil)`, `error(true)`, `error(false)`, `error()` and
+  `error(42, 0)` reply `ERR nil`, `ERR true`, `ERR false`, `ERR nil` and
+  `ERR 42`, then `script: <sha>, on @user_script:N.` with the line they
+  were raised on, as in Redis; they replied `ERR user_script:1: nil …`
+  whatever the line. Inside `coroutine.wrap`, `N` is the line in the
+  coroutine, where Redis names the line of the call: Lua 5.4's `wrap`
+  places a string only and raises anything else as it is (Redis's, Lua
+  5.1's, places a number too, so that `error(42, 0)` there replies
+  `ERR user_script:4: 42 …`).
+
+- **A nil index error reads `attempt to index a nil value` however it is
+  raised (#1054).** Caught and raised again with `error(e, 0)`, it replied
+  the whole of Lua 5.4's message (`attempt to index a nil value (local
+  't')`); it is cut now as the one raised where it happened is. Only
+  Lua's own note is cut: a message a script wrote itself, as
+  `attempt to index a nil value: bad key x`, is replied whole.
+
+- **A function library's lines are counted from its `#!lua` line, under
+  Redis's name `user_function` (#1054).** A `FUNCTION LOAD` error says
+  `user_function:4:` where it said `library:3:`.
 
 - **Rows with equal `SORTBY` values come in the order their documents were
   written, as in Redis (#1043).** `SORTBY … ASC` gives documents with the
@@ -988,6 +1152,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A write counts one change, as any write command does. A signed
   `INCRBY` that wraps past the field's largest value replies with the
   value it stores (`127 + 1` on an `i8` is `-128`), as Redis does.
+- **A `SETRANGE` written from a string's end grows it as an `APPEND`
+  does (part of #1016).** When the key holds a string and the value is
+  written at or past its end, the string grows into the room its block
+  keeps; a block with no room left is grown with `realloc`, which the
+  allocator may do by moving it, and a string held elsewhere is copied
+  once, each into a block with room for a quarter more, at most 16 MiB.
+  Before this change such a `SETRANGE` copied a string of more than
+  26,208 bytes whole on every call. A missing key is made at its
+  length, and a value that starts inside the string is written as
+  before. The room is allocated memory: `used_memory`, `maxmemory` and
+  `MEMORY USAGE` count it. Replies, time to live, `WATCH`, keyspace
+  events, the dirty count, the AOF and replication are unchanged.
 - **A save keeps about 8 MiB of collections in memory a capture thread
   while the disk keeps up (#825).** A save lays out the values that are not strings when it
   captures the dataset, with writes held. For `dump.kdb` each capture thread
@@ -1849,6 +2025,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     its text), and `JSON.DEBUG MEMORY` reports the new sizes. The
     analysis of where the bytes went, and suite 45, are IIITManjeet's.
 
+- **Small hashes and sets whose elements are too long to stay packed take
+  less memory (#782).** A table that fits one group takes that group's
+  64 bytes from a slab class, without the 56 bytes previously reserved to
+  align it. A six-field hash with a JSON-encoded 1,800-byte payload and
+  five small values takes 2,176 bytes, down from 2,232, including its shared
+  allocation but not its key or keyspace table. Arrays above 8 KiB keep the padded
+  allocation that lets the system allocator use `calloc`. The
+  `small-table` case of regression suite `19-hash-memory` gates
+  `used_memory` and RSS a key for this shape.
+
 - **Small hashes take less than half the memory.** A hash of up to 512
   fields, no field or value longer than 64 bytes, is kept in one block, each
   field next to its value, where it was a table with two allocations for
@@ -2551,6 +2737,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A script's error says where in the script it happened, as in Redis
+  (#1054).** A runtime error keeps the `user_script:N:` Lua gives it, and
+  its reply ends `script: <sha>, on @user_script:N.`, `N` being the line
+  it left the script from (`=[C]:-1` when `error` was called by a C
+  function, as with `string.gsub(s, p, error)`, as Redis has it). An
+  `EVAL`'d script that does not compile is reported as `SCRIPT LOAD`
+  reports it, `Error compiling script (new function): user_script:N: …`,
+  where it said `user_script:1` whatever the line. `error(nil)`,
+  `error(true)`, `error(false)`, `error()` and `error(42, 0)` name the line
+  they were raised on.
+  `FCALL` names `user_function` and the function, a table error too.
+
 - **`CONFIG REWRITE` writes every setting the server runs with, and no
   `replicaof` after `REPLICAOF NO ONE`.** It writes each setting
   `CONFIG GET` lists, `dir`, `io-model`, `replica-announced-port`,
@@ -2838,6 +3036,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ZPOPMIN`/`ZPOPMAX`/`ZRANDMEMBER`/`ZMPOP` (and `LMPOP`), `LIMIT` offsets
   and counts, `ZINTERCARD`'s `LIMIT` and `numkeys`: each now gets Redis's
   error.
+
+- **Integer arguments are read as Redis reads them, across the remaining
+  commands.** A count, an index, a time, a database number, a client id
+  or a number of keys is read in Redis's strict integer form: `+5`, `007`,
+  `-0`, a number with a space round it and `1.0` answer the integer error
+  of that argument, and the command does nothing. This covers the expiry
+  times of `SET`/`SETEX`/`PSETEX`/`GETEX`/`MSETEX` and of the `EXPIRE` and
+  `HEXPIRE` families, `HGETEX`/`HSETEX`/`HGETDEL`/`HPERSIST` and their
+  `numfields`, `LCS MINMATCHLEN`, the counts of `LPOP`/`RPOP`/`LREM`/`LPOS`/
+  `LMOVEM`/`SPOP`/`SRANDMEMBER`/`SINTERCARD`/`SUNIONCARD`/`SDIFFCARD`/`GEO*`
+  `COUNT`, `SELECT`/`MOVE`/`COPY ... DB`/`SWAPDB`, `RESTORE`'s time,
+  `IDLETIME` and `FREQ`, `SORT`'s `LIMIT`, `MIGRATE`'s database and timeout,
+  the streams commands (`XADD`/`XTRIM` thresholds and `LIMIT`, `COUNT` and
+  `BLOCK`, `XCLAIM`/`XAUTOCLAIM`/`XPENDING` idle times and counts,
+  `ENTRIESREAD`, `ENTRIESADDED`, `numids`), `WAIT`, `WAITAOF` (which reads
+  and checks all three arguments), `CLIENT KILL`/`LIST`/`UNBLOCK`/`PAUSE`/
+  `TRACKING`, `REPLICAOF`, `ACL GENPASS`, `LOLWUT`, `SLOWLOG GET`,
+  `MEMORY USAGE SAMPLES`, `HOTKEYS START`, the sizes, counts and limits of
+  `ARRING`/`ARLASTITEMS`/`ARSCAN`/`ARGREP`, the number of keys of
+  `EVAL`/`EVALSHA`/`FCALL`, the
+  slots of `CLUSTER ADDSLOTS`/`DELSLOTS`/`SETSLOT` and the port of `CLUSTER
+  MEET`, and the settings `CONFIG SET` reads as integers, whose error is
+  `argument couldn't be parsed into an integer`. A scan cursor is read as
+  Redis's `string2ull` reads it: a non-negative integer in the strict form,
+  or what `strtoull` takes (`+0`, `00`, `-0` and ` 0` are cursors, `-1` is
+  not). From the AOF and from a master's stream the write commands among
+  these (and `INCRBY`, `DECRBY`, `HINCRBY`, `SETBIT`, `BITFIELD`, `ZPOPMIN`/`ZPOPMAX`,
+  `ZMPOP`/`LMPOP`, `ZREMRANGEBYRANK`, `ZRANGESTORE`, `ZUNIONSTORE`/`ZINTERSTORE`/
+  `ZDIFFSTORE`) read `+5`, `007` and `-0` as
+  numbers too, and an `XADD` threshold that is no number trims nothing, so
+  that every record already written is applied.
 
 - **Scripts have the Lua 5.1 library functions Redis keeps (#898).**
   `table.getn`, `table.setn`, `table.maxn`, `table.foreach`, `table.foreachi`,

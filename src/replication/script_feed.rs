@@ -288,7 +288,7 @@ fn rewritten_for_propagation(
 fn xadd_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
     let verbatim = || vec![cmd.iter().map(|b| b.to_vec()).collect::<Vec<Vec<u8>>>()];
 
-    let opts = crate::commands::streams::parse_xadd_options(cmd);
+    let opts = crate::commands::streams::parse_xadd_options(cmd, true);
     // An idempotent XADD may have added nothing — a recognised retry replies
     // with the original entry's ID, which looks exactly like a fresh one. The
     // handler recorded what, if anything, it added.
@@ -933,7 +933,7 @@ mod tests {
         ];
         for (parts, want) in cases {
             let owned = cmd(parts);
-            let got = parse_xadd_options(&refs(&owned)).id_index;
+            let got = parse_xadd_options(&refs(&owned), true).id_index;
             assert_eq!(got, *want, "wrong ID index for {parts:?}");
             // And that index really is the ID-looking token.
             let tok = std::str::from_utf8(&owned[got]).unwrap();

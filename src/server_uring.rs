@@ -227,16 +227,23 @@ pub async fn handle_replica_connection_uring(
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                         pending_bytes.taken(batch.len(), held);
                         if !pending_bytes.abandoned() {
-                            let _ = stream_fwd.write_all(batch).await;
+                            let len = batch.len() as u64;
+                            if stream_fwd.write_all(batch).await.0.is_ok() {
+                                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                                    .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         return;
                     }
                 }
             }
             pending_bytes.taken(batch.len(), held);
+            let len = batch.len() as u64;
             if stream_fwd.write_all(batch).await.0.is_err() {
                 break;
             }
+            crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
         }
     });
 
@@ -366,8 +373,15 @@ async fn write_unless_let_go(
     repl_state: &crate::replication::ReplState,
     replica_id: u64,
 ) -> Option<std::io::Result<()>> {
+    let len = buf.len() as u64;
     tokio::select! {
-        (res, _) = stream.write_all(buf) => Some(res),
+        (res, _) = stream.write_all(buf) => {
+            if res.is_ok() {
+                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                    .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(res)
+        },
         _ = repl_state.replica_timed_out(replica_id) => None,
     }
 }
@@ -1177,6 +1191,23 @@ const READ_BUFFER: usize = 32 * 1024;
 /// capacity left. Below it, another `READ_BUFFER`-sized chunk is reserved
 /// first, so a read never lands in a sliver of free space.
 const READ_MIN: usize = 8 * 1024;
+/// The room a connection's reads start with, and what its read buffer goes
+/// back to once it has gone `UNUSED_TURNS` turns without needing more: a
+/// read is always in flight, with its buffer in the kernel, so an idle
+/// connection holds this much for reading. A read that fills it makes the
+/// next one `READ_BUFFER`'s room.
+const READ_SIZE: usize = 4 * 1024;
+/// Turns in a row that did not need more than `READ_SIZE` of the read
+/// buffer before a grown, empty one goes back to `READ_SIZE`, and the reply
+/// buffers with it. A turn needs more when its read fills the room it was
+/// given, when the buffer holds more than `READ_SIZE` after the read, or
+/// when a request is still partly held at the turn's end. So a client whose
+/// requests arrive across several small reads, or that sends a pipelined
+/// burst between a few single commands, keeps the size it uses from one
+/// request or burst to the next, rather than growing and giving it back
+/// each time; one that sends only small requests for this many turns gives
+/// it back.
+const UNUSED_TURNS: u32 = 16;
 
 /// A connection's subscriptions, made at its first SUBSCRIBE, with the task
 /// that writes its messages. On this thread: the stream is not `Send`. It
@@ -1300,7 +1331,7 @@ pub async fn handle_client(
     // The socket's own address, as Redis shows it (#566): not the bind
     // setting, which can be 0.0.0.0.
     client_info.laddr = local_address(&stream).map_or_else(
-        || crate::config::host_port(&config.bind, config.port),
+        || crate::config::host_port(&config.first_bind_ip(), config.port),
         |a| a.to_string(),
     );
     let activity = Arc::clone(&client_info.activity);
@@ -1330,7 +1361,18 @@ pub async fn handle_client(
     };
 
     // ── Connection state ─────────────────────────────────────────────────
-    let mut parse_buf: Vec<u8> = Vec::with_capacity(READ_BUFFER);
+    // Small to start with, as a connection that is opened and left idle
+    // holds it: see `READ_SIZE`.
+    let mut parse_buf: Vec<u8> = Vec::with_capacity(READ_SIZE);
+    // Whether the next read is given `READ_SIZE`'s room rather than
+    // `READ_BUFFER`'s; and the turns in a row that did not need more than
+    // `READ_SIZE` of the read buffer (see `UNUSED_TURNS`).
+    let mut read_small = true;
+    let mut unused_turns = 0u32;
+    // The capacity past which the reply buffer just written is let go of
+    // rather than kept: `BIG_BUFFER`, or none when the buffers are given
+    // back while a reply larger than `READ_SIZE` waits to be written.
+    let mut keep_written = BIG_BUFFER;
     let mut private_query_buffer = false;
     let mut last_query_buffer_activity = Instant::now();
     let query_buffer_idle_resize_after =
@@ -1340,8 +1382,10 @@ pub async fn handle_client(
     let mut parse_start = 0usize;
     // How far the request still arriving has been read.
     let mut progress = resp::parse::Progress::default();
-    let mut out_buf: Vec<u8> = Vec::with_capacity(65536);
-    let mut spare_buf: Vec<u8> = Vec::with_capacity(65536);
+    // The reply buffers grow with the replies they are given, and keep that
+    // size: a connection that has sent nothing holds none.
+    let mut out_buf: Vec<u8> = Vec::new();
+    let mut spare_buf: Vec<u8> = Vec::new();
     // Push channel for out-of-band invalidation messages (CLIENT TRACKING).
     let (push_tx, mut push_rx) =
         tokio::sync::mpsc::channel::<Vec<u8>>(crate::client_registry::PUSH_QUEUE_FRAMES);
@@ -1586,13 +1630,30 @@ pub async fn handle_client(
         // whichever finishes first. Reading straight into
         // `parse_buf` — the same zero-copy path an ordinary client uses — keeps
         // the buffer owned by this loop for exactly the duration of the read.
-        // Query-buffer shrinking therefore happens *between* batches: right
-        // after a read completes (the buffer is then owned by this loop, with
-        // no operation in flight), before the next read is submitted. An idle
-        // client whose oversized buffer is not followed by another read keeps
-        // that buffer until the next read opportunity; that is the accepted
-        // io_uring tradeoff for not racing the read (Redis shrinks such buffers
-        // from its client cron instead).
+        // The buffers are therefore rebuilt only *between* batches, when this
+        // loop owns them and no read or write that points into them is in
+        // flight:
+        //
+        // - a private buffer past the resize threshold, right after a read
+        //   completes, once the client was idle for
+        //   `query-buffer-idle-resize-after` or its recent peak is under
+        //   half of it (below);
+        // - a read buffer past `BIG_BUFFER`, at the end of the turn that
+        //   leaves it empty;
+        // - a grown read buffer, back to `READ_SIZE`, at the end of a turn
+        //   that leaves it empty once `UNUSED_TURNS` turns in a row have not
+        //   needed more than `READ_SIZE` of it; the reply buffers with it,
+        //   the spare one at once (no write is in flight then) and the one
+        //   holding this turn's replies at once if those fit in `READ_SIZE`,
+        //   or else after they are written, so that a large reply is not
+        //   copied just before it is sent.
+        //
+        // The read submitted with a write takes `parse_buf` with it, so none
+        // of these happens while it is pending: it is awaited at the top of
+        // the next turn first. An idle client whose oversized buffer is not
+        // followed by another read keeps that buffer until the next read
+        // opportunity; that is the accepted io_uring tradeoff for not racing
+        // the read (Redis shrinks such buffers from its client cron instead).
         //
         // Whether this turn's bytes were moved out of `carried`, already
         // held, rather than read: what is already held is not reserved for
@@ -1663,15 +1724,39 @@ pub async fn handle_client(
                 (unparsed, n)
             }
         } else {
-            if parse_buf.capacity().saturating_sub(parse_buf.len()) < READ_MIN {
+            let spare = parse_buf.capacity() - parse_buf.len();
+            if read_small {
+                if spare < READ_SIZE / 4 {
+                    parse_buf.reserve(READ_SIZE);
+                }
+            } else if spare < READ_MIN {
                 parse_buf.reserve(READ_BUFFER);
             }
             let unparsed = parse_buf.len();
+            let room = parse_buf.capacity() - unparsed;
             let (res, buffer) = stream.read(parse_buf.slice(unparsed..)).await;
             parse_buf = buffer.into_inner();
             match res {
                 Ok(0) => break,
-                Ok(n) => (unparsed, n),
+                Ok(n) => {
+                    // A full read means more is waiting: the next has
+                    // `READ_BUFFER`'s room.
+                    if n == room {
+                        read_small = false;
+                        unused_turns = 0;
+                        // As the Tokio loop does: the room a read brings the
+                        // rest of a burst in, whatever a request cut inside
+                        // a bulk string reserved.
+                        if parse_buf.capacity() < READ_BUFFER {
+                            parse_buf.reserve(READ_BUFFER - parse_buf.len());
+                        }
+                    } else if parse_buf.len() > READ_SIZE {
+                        unused_turns = 0;
+                    } else {
+                        unused_turns = unused_turns.saturating_add(1);
+                    }
+                    (unparsed, n)
+                }
                 // cleanup runs below via the break path
                 Err(_) => break,
             }
@@ -3386,6 +3471,8 @@ pub async fn handle_client(
                 "WAITAOF" if !tx.active => {
                     if cmd.len() < 4 {
                         b"-ERR wrong number of arguments for 'waitaof' command\r\n".to_vec()
+                    } else if let Err(refusal) = crate::replication::waitaof_args(&cmd) {
+                        refusal
                     } else if !aof_enabled
                         && !crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
                     {
@@ -3853,11 +3940,38 @@ pub async fn handle_client(
                 parse_buf = Vec::with_capacity(READ_BUFFER);
                 query_buffer_peak = 0;
             }
-        } else if parse_start > 0 && parse_start > parse_buf.len() / 2 {
-            let remaining = parse_buf.len() - parse_start;
-            parse_buf.copy_within(parse_start.., 0);
-            parse_buf.truncate(remaining);
-            parse_start = 0;
+            // `UNUSED_TURNS` turns without needing more than `READ_SIZE`,
+            // and nothing left to parse: the read buffer goes back to
+            // `READ_SIZE`, and the reply buffers with it, so a connection
+            // that went quiet after a burst does not keep the burst's
+            // buffers in its reads. Once: a connection whose buffers are
+            // small already does no more than the comparison.
+            if unused_turns >= UNUSED_TURNS && parse_buf.capacity() > READ_SIZE {
+                parse_buf = Vec::with_capacity(READ_SIZE);
+                read_small = true;
+                private_query_buffer = false;
+                query_buffer_peak = 0;
+                // The spare buffer is empty: the last write is done.
+                if out_buf.len() <= READ_SIZE {
+                    out_buf.shrink_to(READ_SIZE);
+                    spare_buf = Vec::new();
+                } else {
+                    // This turn's replies are left where they are: the
+                    // buffer that holds them is let go of once they are
+                    // written, and this one takes the next turn's.
+                    spare_buf = Vec::with_capacity(READ_SIZE);
+                    keep_written = 0;
+                }
+            }
+        } else {
+            // A request partly held: the buffer is in use.
+            unused_turns = 0;
+            if parse_start > 0 && parse_start > parse_buf.len() / 2 {
+                let remaining = parse_buf.len() - parse_start;
+                parse_buf.copy_within(parse_start.., 0);
+                parse_buf.truncate(remaining);
+                parse_start = 0;
+            }
         }
         query_buffer.update(
             parse_buf.len().saturating_sub(parse_start) + carried.len() - carried_from,
@@ -4105,9 +4219,11 @@ pub async fn handle_client(
             reply_limit.drained();
             spare_buf = returned;
             spare_buf.clear();
-            // Nor is one that grew to hold one large reply.
-            if spare_buf.capacity() > BIG_BUFFER {
-                spare_buf = Vec::with_capacity(65536);
+            // Nor is one that grew to hold one large reply, or one written
+            // after the buffers were given back (`keep_written`).
+            if spare_buf.capacity() > keep_written {
+                spare_buf = Vec::with_capacity(keep_written.min(65536));
+                keep_written = BIG_BUFFER;
             }
             // Out of the loop rather than returned from, so that what the
             // connection holds after it is let go of too.
