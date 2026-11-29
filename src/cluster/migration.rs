@@ -3887,7 +3887,7 @@ fn take_over_now(
             }
             let at = wanted
                 .and_then(|w| w.ips.first().zip(w.ports.first()))
-                .map(|(ip, port)| format!("{ip}:{port}"))
+                .map(|(ip, port)| crate::config::host_port(ip, *port))
                 .unwrap_or_default();
             return not_yet(
                 &format!(

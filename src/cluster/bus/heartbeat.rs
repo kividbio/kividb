@@ -66,7 +66,7 @@ pub(crate) async fn send_one_round(state: &Arc<ClusterState>) {
 
     let pinged: Vec<String> = peers
         .iter()
-        .map(|(_, ip, port)| format!("{ip}:{port}"))
+        .map(|(_, ip, port)| crate::config::host_port(ip, *port))
         .collect();
     dialer::prune_ping_links(state, &pinged);
     for (peer_id, ip, bus_port) in peers {
@@ -194,7 +194,7 @@ pub(crate) fn broadcast(
                 && n.cluster_port != 0
                 && wanted(n)
         })
-        .map(|n| format!("{}:{}", n.ip, n.cluster_port))
+        .map(|n| crate::config::host_port(&n.ip, n.cluster_port))
         .collect();
     if targets.is_empty() {
         return;
@@ -614,7 +614,7 @@ async fn replica_rank(
                     && !n.ip.is_empty()
                     && n.cluster_port != 0
             })
-            .map(|n| format!("{}:{}", n.ip, n.cluster_port))
+            .map(|n| crate::config::host_port(&n.ip, n.cluster_port))
             .collect()
     };
     let mut asked = tokio::task::JoinSet::new();
@@ -749,7 +749,7 @@ pub(crate) async fn broadcast_auth_request(
         let mut msg = request(&peer_id);
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            let addr = format!("{ip}:{bus_port}");
+            let addr = crate::config::host_port(&ip, bus_port);
             // A master saves its vote, synced, before it answers, which on a
             // busy or slow disk takes seconds. The candidate waits for votes
             // for the life of the election, so a vote saved slowly still
@@ -1011,7 +1011,7 @@ pub async fn run_manual_failover(
         let m = nodes
             .get(&master_id)
             .ok_or("master is not in the node table")?;
-        format!("{}:{}", m.ip, m.cluster_port)
+        crate::config::host_port(&m.ip, m.cluster_port)
     };
 
     // From before the master is asked: it holds writes from a moment later,
@@ -1192,7 +1192,8 @@ async fn ask_whether_still_owner(state: &Arc<ClusterState>) -> Result<(), String
     for (id, ip, port) in masters.into_iter().chain(replicas.iter().cloned()) {
         let (state, ping) = (Arc::clone(state), ping.clone());
         asked.spawn(async move {
-            let reply = dialer::exchange(&state, &format!("{ip}:{port}"), &ping, wait).await;
+            let reply =
+                dialer::exchange(&state, &crate::config::host_port(&ip, port), &ping, wait).await;
             (id, ip, reply)
         });
     }

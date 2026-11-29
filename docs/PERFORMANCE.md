@@ -1074,6 +1074,20 @@ depend on their order). The writes behind Redis's here are not chased yet.
 | `TDIGEST.ADD` of one value | 0.67M | 0.92M | -27% |
 | `TDIGEST.QUANTILE` of one quantile | 0.85M | 0.81M | +5% |
 
+## XINFO STREAM on a long stream
+
+`XINFO STREAM` counts the nodes behind `radix-tree-keys` and `radix-tree-nodes`
+with two binary searches over the recorded node starts, once a call, so a call
+costs the same on a stream of 10,000 nodes as on one of 100,000, and an `XADD`
+to the stream does not wait for it. One D4s_v5 VM, `--threads 4`, a fresh
+stream of 1,000,000 entries `f v` (2026-11-29): the server spends 6.2 us a call
+(Redis 8.10.2 2.7 us), the client sees 0.107 ms a call (Redis 0.082 ms), and
+an `XADD` sent while another connection calls `XINFO STREAM` back to back has
+a p99 of 0.063 ms (Redis 0.063 ms). A stream of 100,000 entries of 2 KiB, one
+node each, takes 7.1 us a call. Suite `57-xinfo-stream-nodes` of
+[the regression suite](../benchmarks/1.3.0/regressions/README.md) measures it
+again and fails a build whose call time grows with the number of nodes.
+
 ## Earlier runs
 
 KiviDB 1.1 was also measured on AWS Graviton3 bare metal in October 2026, against

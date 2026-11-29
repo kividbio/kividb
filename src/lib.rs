@@ -142,9 +142,7 @@ async fn server_tokio(
     started_at: std::time::Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use parking_lot::RwLock;
-    use std::net::SocketAddr;
     use std::sync::Arc;
-    use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
     // Never `store::shard_by_slot()` here, even with `cluster_enabled`: the
@@ -281,13 +279,9 @@ async fn server_tokio(
         replica_starter.repl_state.become_slave();
     }
 
-    let addr: SocketAddr = config.addr().parse()?;
-    // Port 0: no plaintext port, until `CONFIG SET port` opens one.
-    let listener = if addr.port() == 0 {
-        None
-    } else {
-        Some(TcpListener::bind(addr).await?)
-    };
+    // A socket at each address of `bind`. Port 0: no plaintext port, until
+    // `CONFIG SET port` opens one.
+    let opened = crate::listen::open_all(&config.bind_addrs()?, config.port)?;
 
     // Also with no TLS port: `CONFIG SET tls-port` opens one.
     #[cfg(feature = "tls")]
@@ -411,12 +405,11 @@ async fn server_tokio(
         });
     }
 
-    let mut listener = crate::listen::Listener::new(
-        listener,
-        addr,
+    let mut listener = crate::listen::Listeners::new(
+        opened,
         crate::listen::server_of(&config),
         crate::listen::Kind::Plain,
-    );
+    )?;
     loop {
         let (socket, peer_addr) = match listener.accept().await {
             Ok(v) => v,

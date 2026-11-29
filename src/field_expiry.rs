@@ -684,6 +684,7 @@ mod tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def();
         index_store.write().insert(prefix.into(), def.clone());

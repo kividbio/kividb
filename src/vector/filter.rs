@@ -1808,6 +1808,7 @@ mod tests {
             default_score: 1.0,
             score_field: None,
             nofreqs: false,
+            filter: None,
         }
         .into_def()
     }

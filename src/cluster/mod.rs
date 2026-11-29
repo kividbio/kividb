@@ -1178,7 +1178,9 @@ impl ClusterState {
             ip: config.cluster_announce_ip.clone(),
             port: config.cluster_announce_port,
             bus_port: config.cluster_announce_bus_port,
-            bind: config.bind.clone(),
+            // Its first address: a wildcard (`*`, `::*`) says nothing of
+            // which address the node is reached on.
+            bind: config.first_bind_ip(),
             client_port,
             listen_bus_port: config.cluster_bus_port(),
         };
@@ -2748,7 +2750,7 @@ impl ClusterState {
             nodes.retain(|_, n| {
                 !(n.flags.contains(NodeFlags::HANDSHAKE)
                     && now.saturating_sub(n.ping_sent_ms) > handshake_timeout
-                    && !meets.contains(&format!("{}:{}", n.ip, n.cluster_port)))
+                    && !meets.contains(&crate::config::host_port(&n.ip, n.cluster_port)))
             });
             drop(meets);
             for node in nodes.values_mut() {

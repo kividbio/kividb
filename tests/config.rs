@@ -556,6 +556,8 @@ fn config_rewrite_round_trip_keeps_every_setting() {
             !(in_file(name)
                 || kividb::config::setting_name(name) != name.as_str()
                 || value.is_empty()
+                // `bind` is written when one was set: this file sets none.
+                || (name.as_str() == "bind" && value.as_str() == "* -::*")
                 || kividb::config::NOT_REWRITTEN.iter().any(|(n, _)| n == name)
                 || kividb::redis_settings::remembered_default(name).as_ref() == Some(*value))
         })

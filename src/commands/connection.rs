@@ -35,19 +35,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
 
-            let idx_str = match std::str::from_utf8(cmd[1]) {
-                Ok(s) => s,
-                Err(_) => return Some(resp_error("ERR invalid DB index")),
+            let idx: usize = match crate::commands::helpers::db_index_arg(
+                cmd[1],
+                crate::commands::helpers::applying_stream(ctx),
+            ) {
+                Some(n) if n >= 0 && (n as usize) < ctx.config.databases => n as usize,
+                Some(_) => return Some(resp_error("ERR DB index is out of range")),
+                None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
-
-            let idx: usize = match idx_str.parse() {
-                Ok(s) => s,
-                Err(_) => return Some(resp_error("ERR invalid DB index")),
-            };
-
-            if idx >= ctx.config.databases {
-                return Some(resp_error("ERR DB index is out of range"));
-            }
 
             // Before the first write that could be made there.
             ctx.repl_state.note_database_selected(idx);

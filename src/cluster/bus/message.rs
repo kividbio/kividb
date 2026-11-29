@@ -1008,13 +1008,14 @@ pub fn decode(buf: &[u8]) -> Result<Option<(BusMessage, usize)>, String> {
 }
 
 fn parse_endpoint(s: &str) -> Result<(String, u16, u16, u64), String> {
-    // Format: "ip:client_port:cluster_port:config_epoch"
-    // We use rsplitn so the IP can contain colons (it can't here since we're
-    // IPv4 only, but the code is structured to be safe).
-    let parts: Vec<&str> = s.splitn(4, ':').collect();
+    // Format: "ip:client_port:cluster_port:config_epoch", the IP as it is
+    // written bare (`::1` for IPv6): split from the right, as only the IP
+    // can hold a colon.
+    let mut parts: Vec<&str> = s.rsplitn(4, ':').collect();
     if parts.len() != 4 {
         return Err(format!("bad endpoint: {s}"));
     }
+    parts.reverse();
     let ip = parts[0].to_string();
     let cp: u16 = parts[1]
         .parse()
@@ -1337,6 +1338,52 @@ mod tests {
             }
             other => panic!("expected Meet, got {:?}", other),
         }
+    }
+
+    /// An IPv6 address in an endpoint is written bare and read back whole.
+    #[test]
+    fn an_ipv6_endpoint_round_trips() {
+        let id = generate_node_id();
+        for ip in [
+            "::1",
+            "fe80::20d:3aff:fef0:9a66",
+            "2001:db8::7",
+            "10.0.0.1",
+            "",
+        ] {
+            let msg = BusMessage::Meet {
+                sender_id: id,
+                sender_ip: ip.into(),
+                sender_client_port: 6380,
+                sender_cluster_port: 16380,
+                sender_config_epoch: 9,
+            };
+            let (decoded, _) = decode(&encode(&msg)).unwrap().unwrap();
+            let BusMessage::Meet {
+                sender_ip,
+                sender_client_port,
+                sender_cluster_port,
+                sender_config_epoch,
+                ..
+            } = decoded
+            else {
+                panic!("expected Meet");
+            };
+            assert_eq!(
+                (
+                    sender_ip.as_str(),
+                    sender_client_port,
+                    sender_cluster_port,
+                    sender_config_epoch
+                ),
+                (ip, 6380, 16380, 9)
+            );
+        }
+        assert_eq!(
+            parse_endpoint("::1:7000:17000:3").unwrap(),
+            ("::1".to_string(), 7000, 17000, 3)
+        );
+        assert!(parse_endpoint("7000:17000:3").is_err());
     }
 
     #[test]

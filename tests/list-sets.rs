@@ -339,6 +339,32 @@ fn test_lset() {
     assert!(c.cmds(&["LSET", "l", "10", "x"]).is_error());
 }
 
+#[test]
+fn test_list_indexes_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["RPUSH", "l", "a", "b", "c"]);
+    for args in [
+        &["LINDEX", "l", "01"][..],
+        &["LINDEX", "l", "+1"][..],
+        &["LINDEX", "l", "-0"][..],
+        &["LSET", "l", "01", "x"][..],
+        &["LSET", "l", "+1", "x"][..],
+        &["LSET", "l", "-0", "x"][..],
+    ] {
+        assert_eq!(
+            c.cmds(args),
+            RespValue::Error("ERR value is not an integer or out of range".into())
+        );
+    }
+
+    let binding = c.cmds(&["LRANGE", "l", "0", "-1"]);
+    let items: Vec<&str> = binding.as_array().iter().map(|v| v.as_str()).collect();
+    assert_eq!(items, vec!["a", "b", "c"]);
+}
+
 // Manual test scenario:
 //   RPUSH l a b c
 //   LINSERT l BEFORE b "X"  → 4
@@ -1655,4 +1681,110 @@ fn test_set_algebra_over_many_keys() {
     );
     assert_eq!(run(&mut c, &["SUNION"], &aliased).as_array().len(), 5);
     assert_eq!(run(&mut c, &["SINTERSTORE", "dst"], &aliased).as_int(), 1);
+}
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_list_counts_and_positions_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["RPUSH", "l", "a", "b", "c"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["LPOP", "l", "{}"],
+                "ERR value is out of range, must be positive",
+            ),
+            (
+                &["RPOP", "l", "{}"],
+                "ERR value is out of range, must be positive",
+            ),
+            (
+                &["LREM", "l", "{}", "a"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["LPOS", "l", "a", "RANK", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["LPOS", "l", "a", "COUNT", "{}"],
+                "ERR COUNT can't be negative",
+            ),
+            (
+                &["LPOS", "l", "a", "MAXLEN", "{}"],
+                "ERR MAXLEN can't be negative",
+            ),
+            (
+                &["LMOVEM", "l", "l2", "LEFT", "RIGHT", "COUNT", "{}", "OBO"],
+                "ERR count should be greater than 0",
+            ),
+        ],
+    );
+    let binding = c.cmds(&["LRANGE", "l", "0", "-1"]);
+    let items: Vec<&str> = binding.as_array().iter().map(|v| v.as_str()).collect();
+    assert_eq!(items, vec!["a", "b", "c"]);
+    assert_eq!(c.cmds(&["EXISTS", "l2"]).as_int(), 0);
+}
+
+#[test]
+fn test_set_counts_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SADD", "st", "a", "b", "c"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["SPOP", "st", "{}"],
+                "ERR value is out of range, must be positive",
+            ),
+            (
+                &["SRANDMEMBER", "st", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["SINTERCARD", "{}", "st"],
+                "ERR numkeys should be greater than 0",
+            ),
+            (
+                &["SINTERCARD", "1", "st", "LIMIT", "{}"],
+                "ERR LIMIT can't be negative",
+            ),
+            (
+                &["SUNIONCARD", "{}", "st"],
+                "ERR numkeys should be greater than 0",
+            ),
+            (
+                &["SUNIONCARD", "1", "st", "LIMIT", "{}"],
+                "ERR LIMIT can't be negative",
+            ),
+            (
+                &["SDIFFCARD", "{}", "st"],
+                "ERR numkeys should be greater than 0",
+            ),
+            (
+                &["SDIFFCARD", "1", "st", "LIMIT", "{}"],
+                "ERR LIMIT can't be negative",
+            ),
+        ],
+    );
+    assert_eq!(c.cmds(&["SCARD", "st"]).as_int(), 3);
 }

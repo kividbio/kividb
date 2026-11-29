@@ -15,21 +15,35 @@ use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Start the bus listener on `bind:port`. Returns when the listener fails
-/// to bind; otherwise loops forever spawning per-connection tasks.
+/// Start the bus listener on `port` at each address of `bind`, as Redis
+/// listens for its bus. Returns when it cannot listen; otherwise loops
+/// forever spawning per-connection tasks.
 pub async fn run_bus_listener(
     bind: String,
     bus_port: u16,
     state: Arc<ClusterState>,
 ) -> std::io::Result<()> {
-    let addr: SocketAddr = crate::config::host_port(&bind, bus_port)
-        .parse()
-        .map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad bind: {e}"))
-        })?;
-    let listener = TcpListener::bind(addr).await?;
-    log_info!("Cluster: Bus listener bound on {addr}");
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
+    let bind = crate::listen::parse_bind(&bind).map_err(invalid)?;
+    let mut listeners = Vec::new();
+    for opened in crate::listen::open_all(&bind, bus_port).map_err(invalid)? {
+        if let Some(socket) = opened.socket {
+            log_info!("Cluster: Bus listener bound on {}", opened.addr);
+            listeners.push(TcpListener::from_std(socket)?);
+        }
+    }
+    let Some(last) = listeners.pop() else {
+        return Err(invalid("no bus port to listen on".into()));
+    };
+    for listener in listeners {
+        tokio::spawn(accept_bus(listener, Arc::clone(&state)));
+    }
+    accept_bus(last, state).await;
+    Ok(())
+}
 
+/// Take the bus connections that come in on `listener`, forever.
+async fn accept_bus(listener: TcpListener, state: Arc<ClusterState>) {
     loop {
         let (sock, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -44,10 +58,10 @@ pub async fn run_bus_listener(
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let _ = sock.set_nodelay(true);
-            // The address the peer reached us on is, by construction, one of ours.
-            if let Ok(local) = sock.local_addr() {
-                state.learn_self_ip(local.ip());
-            }
+            // The address the peer reached us on is, by construction, one of
+            // ours: taken as the node's own once the peer has shown it is a
+            // node of the cluster (see `handle_bus_connection`).
+            let local = sock.local_addr().ok().map(|local| local.ip());
             let sock: Box<dyn crate::node_tls::AsyncStream> = if crate::node_tls::cluster() {
                 match crate::node_tls::accept_bus(sock).await {
                     Ok(tls) => Box::new(tls),
@@ -61,7 +75,7 @@ pub async fn run_bus_listener(
             } else {
                 Box::new(sock)
             };
-            if let Err(e) = handle_bus_connection(sock, peer, state).await {
+            if let Err(e) = handle_bus_connection(sock, peer, local, state).await {
                 let s = e.to_string();
                 if !s.contains("unexpected end of file") && !s.contains("Connection reset") {
                     log_verbose!("Cluster: Bus connection error from {peer}: {e}");
@@ -71,9 +85,14 @@ pub async fn run_bus_listener(
     }
 }
 
+/// Serve one peer's bus connection. `local` is the address it reached this
+/// node on: the node takes it as its own address (`learn_self_ip`) once the
+/// peer has answered the bus secret's challenge, or, with no secret, once it
+/// is a member that writes, or a MEET this node accepts.
 async fn handle_bus_connection(
     mut sock: Box<dyn crate::node_tls::AsyncStream>,
     peer: SocketAddr,
+    mut local: Option<std::net::IpAddr>,
     state: Arc<ClusterState>,
 ) -> std::io::Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
@@ -84,6 +103,9 @@ async fn handle_bus_connection(
                 note_refused(peer, &e);
                 return Ok(());
             }
+        }
+        if let Some(ip) = local.take() {
+            state.learn_self_ip(ip);
         }
     }
     let mut tmp = [0u8; 16 * 1024];
@@ -98,6 +120,8 @@ async fn handle_bus_connection(
                     state
                         .stats_messages_received
                         .fetch_add(1, Ordering::Relaxed);
+                    let from_member = local.is_some() && sender_is_member(&state, msg.sender_id());
+                    let is_meet = matches!(msg, BusMessage::Meet { .. });
                     if let BusMessage::Ping {
                         sender_id,
                         ref sender_ip,
@@ -153,6 +177,11 @@ async fn handle_bus_connection(
                         }
                         other => process_message(&state, other, peer),
                     };
+                    if (from_member || (is_meet && reply.is_some()))
+                        && let Some(ip) = local.take()
+                    {
+                        state.learn_self_ip(ip);
+                    }
                     buf.drain(0..consumed);
                     if let Some(bytes) = reply
                         && !crate::cluster::bus::heartbeat::test_bus_muted()
