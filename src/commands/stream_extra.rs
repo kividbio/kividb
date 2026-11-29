@@ -594,11 +594,15 @@ fn node_len(stream: &StreamInner, first: u64, len: u64, per_node: u64) -> u64 {
     // taken to be `stream-node-max-entries` long.
     let fixed = per_node - first % per_node;
     let end = match stream.node_starts.front() {
-        Some(&recorded) if first >= recorded => stream
-            .node_starts
-            .iter()
-            .find(|&&start| start > first)
-            .map_or(len, |&start| start - first),
+        Some(&recorded) if first >= recorded => {
+            // The starts are in ascending order: the first one past `first`
+            // is found by a binary search.
+            let after = stream.node_starts.partition_point(|&start| start <= first);
+            stream
+                .node_starts
+                .get(after)
+                .map_or(len, |&start| start - first)
+        }
         Some(&recorded) => fixed.min(recorded - first),
         None => fixed,
     };
@@ -637,16 +641,36 @@ impl Approx {
     }
 }
 
-/// How many nodes `stream` comes to (see `record_append`).
+/// How many nodes `stream` comes to (see `record_append`), counted in one
+/// pass over the recorded starts: the nodes before the first recorded start
+/// are `stream-node-max-entries` long (a count by arithmetic), and from there
+/// on each recorded start inside the stream begins one more node (a binary
+/// search for where they begin and end).
 pub(super) fn node_count(stream: &StreamInner) -> u64 {
     let per_node = Approx::new(None).node;
-    let len = stream.entries.len() as u64;
-    let mut at = stream.entries_added.saturating_sub(len);
-    let mut nodes = 0;
-    while at < stream.entries_added {
-        at += node_len(stream, at, stream.entries_added - at, per_node).max(1);
-        nodes += 1;
+    let end = stream.entries_added;
+    let first = end.saturating_sub(stream.entries.len() as u64);
+    if first >= end {
+        return 0;
     }
+    // Nodes in `[from, to)` cut at multiples of `per_node`.
+    let fixed = |from: u64, to: u64| (to - 1) / per_node - from / per_node + 1;
+    let starts = &stream.node_starts;
+    let (mut nodes, at) = match starts.front() {
+        None => return fixed(first, end),
+        Some(&recorded) if first < recorded => {
+            let to = recorded.min(end);
+            if to == end {
+                return fixed(first, end);
+            }
+            (fixed(first, to), to)
+        }
+        Some(_) => (0, first),
+    };
+    // The node `at` is in, and one for each start after it inside the stream.
+    let from = starts.partition_point(|&start| start <= at);
+    let to = starts.partition_point(|&start| start < end);
+    nodes += 1 + to.saturating_sub(from) as u64;
     nodes
 }
 
@@ -1290,5 +1314,124 @@ mod tests {
             text(setid_effect(b"s", b"g", &StreamId::new(7, 1), 9)),
             "XGROUP SETID s g 7-1 ENTRIESREAD 9"
         );
+    }
+
+    /// What `node_count` was before it was counted in one pass: node by node,
+    /// each node's length found by a search from the front.
+    fn node_count_by_nodes(stream: &StreamInner) -> u64 {
+        let per_node = Approx::new(None).node;
+        let len = stream.entries.len() as u64;
+        let mut at = stream.entries_added.saturating_sub(len);
+        let mut nodes = 0;
+        while at < stream.entries_added {
+            let fixed = per_node - at % per_node;
+            let end = match stream.node_starts.front() {
+                Some(&recorded) if at >= recorded => stream
+                    .node_starts
+                    .iter()
+                    .find(|&&start| start > at)
+                    .map_or(stream.entries_added - at, |&start| start - at),
+                Some(&recorded) => fixed.min(recorded - at),
+                None => fixed,
+            };
+            at += end.min(stream.entries_added - at).max(1);
+            nodes += 1;
+        }
+        nodes
+    }
+
+    fn append(s: &mut StreamInner, value_len: usize) {
+        let value = vec![b'v'; value_len];
+        let fields: &[(&[u8], &[u8])] = &[(b"f", &value)];
+        record_append(s, fields);
+        s.entries_added += 1;
+        s.entries.push_tail(id(s.entries_added), fields);
+        s.last_id = id(s.entries_added);
+    }
+
+    #[test]
+    fn nodes_are_counted_as_node_by_node_counting_did() {
+        // Empty, one entry, a node full, one over.
+        let mut s = StreamInner::new();
+        assert_eq!(node_count(&s), 0);
+        for (n, nodes) in [(1, 1), (99, 1), (100, 1), (101, 2), (250, 3)] {
+            while s.entries_added < n {
+                append(&mut s, 3);
+            }
+            assert_eq!(node_count(&s), nodes, "after {n} appends");
+            assert_eq!(node_count(&s), node_count_by_nodes(&s));
+        }
+        // A stream with no recorded starts (as one loaded from disk).
+        let mut loaded = stream_with(250);
+        loaded.entries_added = 250;
+        assert!(loaded.node_starts.is_empty());
+        assert_eq!(node_count(&loaded), 3);
+        assert_eq!(node_count(&loaded), node_count_by_nodes(&loaded));
+        // Trimmed from the front: the first node is a part of one.
+        trim_stream(&mut loaded, &TrimTo::MaxLen(149), TrimRefs::KeepRef);
+        assert_eq!(node_count(&loaded), 2);
+        assert_eq!(node_count(&loaded), node_count_by_nodes(&loaded));
+        // Entries large enough to end a node by bytes, trimmed with `~`
+        // and with entries deleted from the middle.
+        let mut s = StreamInner::new();
+        for _ in 0..400 {
+            append(&mut s, 1000);
+        }
+        let whole = node_count(&s);
+        assert!(whole > 4, "{whole}");
+        assert_eq!(whole, node_count_by_nodes(&s));
+        let to = TrimTo::MaxLen(150);
+        trim_stream_approx(&mut s, &to, TrimRefs::KeepRef, Approx::new(None));
+        assert_eq!(node_count(&s), node_count_by_nodes(&s));
+        for ms in (200..260).step_by(3) {
+            s.entries.remove(&id(ms));
+        }
+        assert_eq!(node_count(&s), node_count_by_nodes(&s));
+        trim_stream(&mut s, &TrimTo::MaxLen(0), TrimRefs::KeepRef);
+        assert_eq!(node_count(&s), 0);
+    }
+
+    #[test]
+    fn nodes_counted_in_one_pass_match_the_count_node_by_node() {
+        // Streams of mixed entry sizes, trimmed and added to in turn, with
+        // starts both before and after the first entry and recorded ones
+        // dropped off the front.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for round in 0..60 {
+            let mut s = if round % 3 == 0 {
+                // No recorded starts at the front: a loaded stream.
+                let n = next(500);
+                let mut s = stream_with(n);
+                s.entries_added = n;
+                s
+            } else {
+                StreamInner::new()
+            };
+            for _ in 0..40 {
+                match next(4) {
+                    0 | 1 => {
+                        for _ in 0..next(120) {
+                            append(&mut s, [3, 40, 700, 2500][next(4) as usize]);
+                        }
+                    }
+                    2 => {
+                        let keep = next(s.entries.len() as u64 + 1);
+                        trim_stream(&mut s, &TrimTo::MaxLen(keep), TrimRefs::KeepRef);
+                    }
+                    _ => {
+                        let keep = next(s.entries.len() as u64 + 1);
+                        let to = TrimTo::MaxLen(keep);
+                        trim_stream_approx(&mut s, &to, TrimRefs::KeepRef, Approx::new(None));
+                    }
+                }
+                assert_eq!(node_count(&s), node_count_by_nodes(&s), "round {round}");
+            }
+        }
     }
 }

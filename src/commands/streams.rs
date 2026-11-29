@@ -2991,6 +2991,7 @@ fn xinfo_stream(ctx: &mut Ctx) -> Vec<u8> {
                 stream_extra::idmp_defaults(ctx.config),
                 now_ms(),
             );
+            let nodes = stream_extra::node_count(&inner);
 
             resp_map_for(
                 resp,
@@ -3001,12 +3002,9 @@ fn xinfo_stream(ctx: &mut Ctx) -> Vec<u8> {
                     // would hold: a key for each node of entries (see
                     // `Approx`), and a node or so above them.
                     resp_bulk_str("radix-tree-keys"),
-                    resp_integer(stream_extra::node_count(&inner) as i64),
+                    resp_integer(nodes as i64),
                     resp_bulk_str("radix-tree-nodes"),
-                    resp_integer(match stream_extra::node_count(&inner) {
-                        0 => 1,
-                        nodes => nodes as i64 + 1,
-                    }),
+                    resp_integer(if nodes == 0 { 1 } else { nodes as i64 + 1 }),
                     resp_bulk_str("last-generated-id"),
                     resp_bulk_str(&inner.last_id.to_string()),
                     resp_bulk_str("max-deleted-entry-id"),
