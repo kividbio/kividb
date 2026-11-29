@@ -5897,3 +5897,604 @@ fn drops_flushes_and_switching_right_after_the_flat_int8_build_is_set_off() {
     assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
     assert_eq!(search(&mut c), exact);
 }
+
+#[test]
+fn ft_create_filter_hash_and_json_and_vector_only() {
+    let mut c = own_conn();
+
+    // Validation errors (strict expression parsing)
+    assert!(matches!(
+        c.cmd(&["FT.CREATE", "f_bad1", "ON", "HASH", "FILTER"]),
+        V::Err(_)
+    ));
+    for bad_expr in [
+        "   ",
+        "@status = \"x\"",
+        "@a == 1 2",
+        "@a ==",
+        "(@a == 1",
+        "@a == 1)",
+    ] {
+        let reply = c.cmd(&[
+            "FT.CREATE",
+            "f_bad2",
+            "ON",
+            "HASH",
+            "FILTER",
+            bad_expr,
+            "SCHEMA",
+            "title",
+            "TEXT",
+        ]);
+        assert_eq!(
+            reply,
+            V::Err("Invalid filter expression".into()),
+            "expr={bad_expr}"
+        );
+    }
+
+    // Pre-existing hashes: only matching documents should be backfilled.
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:1",
+            "title",
+            "rust guide",
+            "status",
+            "published",
+            "views",
+            "100"
+        ]),
+        V::Int(3)
+    );
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:2",
+            "title",
+            "rust draft",
+            "status",
+            "draft",
+            "views",
+            "200"
+        ]),
+        V::Int(3)
+    );
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:3",
+            "title",
+            "rust low",
+            "status",
+            "published",
+            "views",
+            "5"
+        ]),
+        V::Int(3)
+    );
+
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_hash",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_doc:",
+            "FILTER",
+            "@status == \"published\" && @views >= 50",
+            "SCHEMA",
+            "title",
+            "TEXT",
+            "views",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+
+    // FT.INFO reports num_docs = 1 and index_definition.filter
+    let info = c.cmd(&["FT.INFO", "idx_flt_hash"]);
+    let info_text = format!("{info:?}");
+    assert!(
+        info_text.contains("filter"),
+        "FT.INFO missing filter: {info_text}"
+    );
+    assert!(
+        info_text.contains("@status == \\\"published\\\" && @views >= 50")
+            || info_text.contains("@status == \"published\" && @views >= 50"),
+        "FT.INFO missing filter expr: {info_text}"
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:1".into())])
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "@title:rust", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:1".into())])
+    );
+
+    // Partial HSET makes flt_doc:2 match -> enters index
+    assert_eq!(
+        c.cmd(&["HSET", "flt_doc:2", "status", "published"]),
+        V::Int(0)
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"])
+            .arr()[0],
+        V::Int(2)
+    );
+
+    // Partial HSET makes flt_doc:1 stop matching -> leaves index
+    assert_eq!(c.cmd(&["HSET", "flt_doc:1", "views", "10"]), V::Int(0));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:2".into())])
+    );
+
+    // ON JSON with alias and schema TAG boolean
+    assert!(
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:1",
+            "$",
+            r#"{"price": 25, "active": true}"#
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:2",
+            "$",
+            r#"{"price": 5, "active": true}"#
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:3",
+            "$",
+            r#"{"price": 30, "active": false}"#
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_json",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "flt_j:",
+            "FILTER",
+            "@price > 10 && @active == 1",
+            "SCHEMA",
+            "$.price",
+            "AS",
+            "price",
+            "NUMERIC",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_json", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_j:1".into())])
+    );
+    // JSON document leaves the index when updated so it no longer matches.
+    assert!(c.cmd(&["JSON.SET", "flt_j:1", "$.active", "false"]).ok());
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_json", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // VECTOR-only index (no postings -> exercises scan_docs fallback)
+    hset_vector(&mut c, "flt_v:1", &[("keep", "1")], "vec", &[1.0, 0.0]);
+    hset_vector(&mut c, "flt_v:2", &[("keep", "0")], "vec", &[0.9, 0.1]);
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_vec",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_v:",
+            "FILTER",
+            "@keep == 1",
+            "SCHEMA",
+            "vec",
+            "VECTOR",
+            "FLAT",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_vec", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_v:1".into())])
+    );
+    let agg = c.cmd(&["FT.AGGREGATE", "idx_flt_vec", "*"]);
+    assert_eq!(agg.arr()[0], V::Int(1));
+
+    // Missing field and non-numeric value in numeric comparison
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:4",
+            "title",
+            "no views",
+            "status",
+            "published"
+        ]),
+        V::Int(2)
+    );
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:5",
+            "title",
+            "bad views",
+            "status",
+            "published",
+            "views",
+            "notanumber"
+        ]),
+        V::Int(3)
+    );
+    // Neither missing nor non-numeric matches @views >= 50 (0 >= 50 is false)
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:2".into())])
+    );
+
+    // RENAME and COPY keep/remove based on filter
+    assert!(c.cmd(&["RENAME", "flt_doc:2", "flt_doc:2_renamed"]).ok());
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:2_renamed".into())])
+    );
+    assert_eq!(
+        c.cmd(&["COPY", "flt_doc:2_renamed", "flt_doc:2_copy"]),
+        V::Int(1)
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"])
+            .arr()[0],
+        V::Int(2)
+    );
+
+    // FT.ALTER respects the index filter (TAG + NUMERIC + VECTOR)
+    assert!(
+        c.cmd(&["FT.ALTER", "idx_flt_hash", "SCHEMA", "ADD", "extra", "TAG"])
+            .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.ALTER",
+            "idx_flt_hash",
+            "SCHEMA",
+            "ADD",
+            "score",
+            "NUMERIC"
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"])
+            .arr()[0],
+        V::Int(2)
+    );
+
+    // FT.ALTER ... SCHEMA ADD <field> VECTOR respects FILTER
+    hset_vector(&mut c, "flt_av:1", &[("keep", "1")], "v", &[1.0, 0.0]);
+    hset_vector(&mut c, "flt_av:2", &[("keep", "0")], "v", &[0.9, 0.1]);
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_alter_vec",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_av:",
+            "FILTER",
+            "@keep == 1",
+            "SCHEMA",
+            "keep",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.ALTER",
+            "idx_flt_alter_vec",
+            "SCHEMA",
+            "ADD",
+            "v",
+            "VECTOR",
+            "FLAT",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        search_with_vector(
+            &mut c,
+            "idx_flt_alter_vec",
+            "*=>[KNN 5 @v $q]",
+            &[1.0, 0.0],
+            &["NOCONTENT"],
+        ),
+        V::Arr(vec![V::Int(1), V::Str("flt_av:1".into())])
+    );
+    // Document stops matching -> leaves KNN results too
+    assert_eq!(c.cmd(&["HSET", "flt_av:1", "keep", "0"]), V::Int(0));
+    assert_eq!(
+        search_with_vector(
+            &mut c,
+            "idx_flt_alter_vec",
+            "*=>[KNN 5 @v $q]",
+            &[1.0, 0.0],
+            &["NOCONTENT"],
+        ),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // HDEL, HINCRBY, and HEXPIRE moving a document in and out
+    assert_eq!(
+        c.cmd(&["HSET", "flt_mut:1", "n", "10", "tag", "ok"]),
+        V::Int(2)
+    );
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_mut",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_mut:",
+            "FILTER",
+            "@n >= 15 && @tag == \"ok\"",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+    // HINCRBY pushes n to 15 -> enters index
+    assert_eq!(c.cmd(&["HINCRBY", "flt_mut:1", "n", "5"]), V::Int(15));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_mut:1".into())])
+    );
+    // HDEL removes tag -> leaves index
+    assert_eq!(c.cmd(&["HDEL", "flt_mut:1", "tag"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+    // Re-add tag with short HEXPIRE -> enters then expires out
+    assert_eq!(c.cmd(&["HSET", "flt_mut:1", "tag", "ok"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]).arr()[0],
+        V::Int(1)
+    );
+    assert_eq!(
+        c.cmd(&["HEXPIRE", "flt_mut:1", "1", "FIELDS", "1", "tag"]),
+        V::Arr(vec![V::Int(1)])
+    );
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // RESP3 FT.INFO: check exact values for index_definition.filter and num_docs
+    assert!(matches!(c.cmd(&["HELLO", "3"]), V::Map(_)));
+    let info3 = c.cmd(&["FT.INFO", "idx_flt_hash"]);
+    let V::Map(entries) = info3 else {
+        panic!("expected RESP3 map, got {info3:?}");
+    };
+    fn find_key<'a>(map: &'a [(V, V)], k: &str) -> Option<&'a V> {
+        map.iter()
+            .find(|(key, _)| matches!(key, V::Str(s) if s == k))
+            .map(|(_, v)| v)
+    }
+    assert_eq!(find_key(&entries, "num_docs"), Some(&V::Int(2)));
+    let Some(V::Map(def_map)) = find_key(&entries, "index_definition") else {
+        panic!("missing index_definition map");
+    };
+    assert_eq!(
+        find_key(def_map, "filter"),
+        Some(&V::Str("@status == \"published\" && @views >= 50".into()))
+    );
+    assert!(matches!(c.cmd(&["HELLO", "2"]), V::Arr(_)));
+}
+
+#[test]
+fn ft_create_filter_redis_8_10_3_edge_cases() {
+    let mut c = own_conn();
+
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "r8:1",
+            "status",
+            "published",
+            "views",
+            "100",
+            "title",
+            "a"
+        ]),
+        V::Int(3)
+    );
+    assert!(
+        c.cmd(&["JSON.SET", "rj:1", "$", r#"{"active": true, "n": 5}"#])
+            .ok()
+    );
+
+    let check_hash = |c: &mut Conn, idx: &str, filter: &str, expected: &[&str]| {
+        assert!(
+            c.cmd(&[
+                "FT.CREATE",
+                idx,
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "r8:",
+                "FILTER",
+                filter,
+                "SCHEMA",
+                "title",
+                "TEXT",
+            ])
+            .ok(),
+            "create {idx}"
+        );
+        let res = c.cmd(&["FT.SEARCH", idx, "*", "NOCONTENT"]);
+        let mut want = vec![V::Int(expected.len() as i64)];
+        want.extend(expected.iter().map(|k| V::Str((*k).into())));
+        assert_eq!(res, V::Arr(want), "filter={filter}");
+    };
+
+    // 1. @x != 1 when no document has x -> 0 documents; exists / !exists still work.
+    check_hash(&mut c, "r8_ne_missing", "@x != 1", &[]);
+    check_hash(&mut c, "r8_exists_missing", "exists(@x)", &[]);
+    check_hash(&mut c, "r8_not_exists_missing", "!exists(@x)", &["r8:1"]);
+
+    // 2. @status <= 50 when status holds text -> 0 documents
+    check_hash(&mut c, "r8_text_le_num", "@status <= 50", &[]);
+
+    // 3. @views > "abc" -> 0 documents
+    check_hash(&mut c, "r8_num_gt_text", "@views > \"abc\"", &[]);
+
+    // 8. @__key == "r8:1" -> r8:1
+    check_hash(&mut c, "r8_key", "@__key == \"r8:1\"", &["r8:1"]);
+
+    // 4. JSON, @active == 1, active not in the schema -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_no_schema",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == 1",
+            "SCHEMA",
+            "$.n",
+            "AS",
+            "n",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_no_schema", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // 5. JSON, @active == 1, $.active AS active TAG -> rj:1
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_tag_one",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == 1",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_tag_one", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("rj:1".into())])
+    );
+
+    // 6. JSON, @active == "true", active as TAG -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_tag_true_str",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == \"true\"",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_tag_true_str", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // 7. JSON, @n > 2, n not in the schema -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_n_no_schema",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@n > 2",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_n_no_schema", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+}
