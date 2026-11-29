@@ -343,8 +343,13 @@ other files:
   removed elements are used again), and `vset-uid` numbers the sets a
   process has made, loaded, restored or copied: a `COPY` has a number of
   its own. A set that shrinks under 2,048 elements lets go of its graph.
-- Search: `GEOSHAPE` fields are refused, and so is `SORTBY` on a `GEO` field
-  (Redis orders by the geohash). `GEO` fields, `@field:[lon lat radius unit]`
+- Search: `SORTBY` on a `GEO` or `GEOSHAPE` field is refused
+  (Redis orders `GEO` by the geohash). `GEOSHAPE` fields (`FLAT` and
+  `SPHERICAL`) support WKT `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`,
+  `MULTILINESTRING`, and `MULTIPOLYGON` (up to 10,000 vertices; `FLAT`
+  coordinates bounded to ±1e100) with `WITHIN`, `CONTAINS`, `INTERSECTS`, and
+  `DISJOINT`; `SPHERICAL` is evaluated as planar on lon/lat (without
+  antimeridian wrapping). `GEO` fields, `@field:[lon lat radius unit]`
   and `GEOFILTER` answer as in Redis 8.10, a document whose `GEO` field holds
   no point being left out of the index and counted in
   `hash_indexing_failures`; FT.INFO reports the failures under `Index

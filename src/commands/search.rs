@@ -30,18 +30,14 @@ fn is(arg: &[u8], word: &str) -> bool {
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 
-/// `GEOSHAPE [COORDSYSTEM SPHERICAL|FLAT]`, after the word GEOSHAPE.
-fn parse_geoshape_spec(field: &str, cmd: &[&[u8]], i: &mut usize) -> Result<FieldType, String> {
+/// `GEOSHAPE [FLAT|SPHERICAL]`, after the word GEOSHAPE.
+fn parse_geoshape_spec(cmd: &[&[u8]], i: &mut usize) -> Result<FieldType, String> {
     let mut coordinate_system = crate::geoshape::CoordinateSystem::Spherical;
-    if cmd.get(*i).is_some_and(|a| is(a, "COORDSYSTEM")) {
-        let raw = cmd
-            .get(*i + 1)
-            .map(|a| text(a))
-            .ok_or_else(|| format!("COORDSYSTEM of field `{field}` needs a value"))?;
-        coordinate_system = crate::geoshape::CoordinateSystem::parse(raw).ok_or_else(|| {
-            format!("GEOSHAPE field `{field}`: invalid COORDSYSTEM `{raw}` (use SPHERICAL or FLAT)")
-        })?;
-        *i += 2;
+    if let Some(arg) = cmd.get(*i)
+        && let Some(cs) = crate::geoshape::CoordinateSystem::parse(text(arg))
+    {
+        coordinate_system = cs;
+        *i += 1;
     }
     Ok(FieldType::GeoShape { coordinate_system })
 }
@@ -170,7 +166,7 @@ pub(crate) fn parse_schema_fields(
             "NUMERIC" => FieldType::Numeric,
             "VECTOR" => parse_vector_spec(&name, cmd, i)?,
             "GEO" => FieldType::Geo,
-            "GEOSHAPE" => parse_geoshape_spec(&name, cmd, i)?,
+            "GEOSHAPE" => parse_geoshape_spec(cmd, i)?,
             other => {
                 // The usual cause: an option that the previous field's type
                 // does not take was read as a field name, and what followed
@@ -223,10 +219,6 @@ fn describe_field(field: &SchemaField, valkey: bool) -> Vec<Vec<u8>> {
         resp_bulk_str("type"),
         resp_bulk_str(field.type_name()),
     ];
-    if let FieldType::GeoShape { coordinate_system } = &field.field_type {
-        out.push(resp_bulk_str("COORDSYSTEM"));
-        out.push(resp_bulk_str(coordinate_system.name()));
-    }
     if valkey
         && let FieldType::Vector {
             algo,
@@ -1528,7 +1520,19 @@ pub(crate) fn filter_each(
     mut accept: impl FnMut(&str, &Fields, Option<&crate::json_tree::Value>),
 ) -> bool {
     let db = &ctx.store[*ctx.selected_db];
-    let mut timed_out = false;
+    let timed_out = std::cell::Cell::new(false);
+
+    let shapes_guard = filter.has_geoshape().then(|| def.shapes.read());
+    let eval_doc = |key: &str, fields: &Fields| -> bool {
+        let cached = shapes_guard.as_ref().and_then(|s| s.get(key));
+        match filter::eval_with_shapes(filter, fields, cached, deadline) {
+            Ok(matched) => matched,
+            Err(crate::geoshape::TimedOut) => {
+                timed_out.set(true);
+                false
+            }
+        }
+    };
 
     // From postings, if they narrow the filter: the documents they name, each
     // read only to hand it over, or to try it where they are not exact.
@@ -1540,16 +1544,22 @@ pub(crate) fn filter_each(
                 return true;
             }
             with_doc(db, def, &key, now, |fields, json| {
-                if exact || filter::eval(filter, fields) {
+                if exact || eval_doc(&key, fields) {
                     accept(&key, fields, json);
                 }
             });
+            if timed_out.get() {
+                return true;
+            }
         }
         return false;
     }
 
     let mut consider = |key: &str, fields: &Fields, json: Option<&crate::json_tree::Value>| {
-        if filter::eval(filter, fields) {
+        if timed_out.get() {
+            return;
+        }
+        if eval_doc(key, fields) {
             accept(key, fields, json);
         }
     };
@@ -1615,22 +1625,25 @@ pub(crate) fn filter_each(
             for (key, matches) in &keys {
                 let key: &str = key;
                 if deadline_due(deadline, &mut seen) {
-                    timed_out = true;
+                    timed_out.set(true);
                     break;
                 }
                 if !covers(def, key) {
                     continue;
                 }
                 with_doc(db, def, key, now, |fields, json| {
-                    if *matches || filter::eval(filter, fields) {
+                    if *matches || eval_doc(key, fields) {
                         accept(key, fields, json);
                     }
                 });
+                if timed_out.get() {
+                    break;
+                }
             }
         }
         None => {
-            timed_out = scan_docs(db, deadline, |key, value| {
-                if !covers(def, key) {
+            let scan_timed_out = scan_docs(db, deadline, |key, value| {
+                if timed_out.get() || !covers(def, key) {
                     return;
                 }
                 if let Some(fields) =
@@ -1643,11 +1656,14 @@ pub(crate) fn filter_each(
                     consider(key, &fields, json);
                 }
             });
+            if scan_timed_out {
+                timed_out.set(true);
+            }
         }
     }
     // A scan that reached the end is whole, however long it took: only one
     // that stopped early has timed out.
-    timed_out
+    timed_out.get()
 }
 
 /// Whether a nearest-neighbour search leaves out its hit at `key`: the key
@@ -2688,12 +2704,15 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
     options.dialect = crate::commands::search_tools::dialect_or_default(options.dialect);
     // Redis orders by a GEO field's geohash; not done here yet (#1004).
     if let Some((name, _)) = &args.sortby
-        && def
-            .field_by_attribute(name)
-            .is_some_and(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }))
+        && let Some(field) = def.field_by_attribute(name)
+        && matches!(
+            field.field_type,
+            FieldType::Geo | FieldType::GeoShape { .. }
+        )
     {
-        return Err(format!("SORTBY on {} field `{name}` is not supported",
-            if matches!(def.field_by_attribute(name).map(|f| &f.field_type), Some(FieldType::Geo)) { "GEO" } else { "GEOSHAPE" }
+        return Err(format!(
+            "SORTBY on {} field `{name}` is not supported",
+            field.type_name()
         ));
     }
     let mut query = filter::parse_query_with(query_text, &args.params, &def, options)?;
@@ -3940,9 +3959,9 @@ mod tests {
                 .contains("single")
         );
         assert!(words(&["f", "GEOSHAPE"]).is_ok());
-        assert!(words(&["f", "GEOSHAPE", "COORDSYSTEM", "SPHERICAL"]).is_ok());
-        assert!(words(&["f", "GEOSHAPE", "COORDSYSTEM", "FLAT"]).is_ok());
-        assert!(words(&["f", "GEOSHAPE", "COORDSYSTEM", "INVALID"]).is_err());
+        assert!(words(&["f", "GEOSHAPE", "SPHERICAL"]).is_ok());
+        assert!(words(&["f", "GEOSHAPE", "FLAT"]).is_ok());
+        assert!(words(&["f", "GEOSHAPE", "FLAT", "n", "TEXT"]).is_ok());
         assert!(words(&["f", "GEO"]).is_ok());
     }
 
@@ -4278,7 +4297,7 @@ mod tests {
 
     #[test]
     fn geoshape_describe_and_create_args() {
-        let fields = words(&["shape", "GEOSHAPE", "COORDSYSTEM", "FLAT"]).unwrap();
+        let fields = words(&["shape", "GEOSHAPE", "FLAT"]).unwrap();
         assert_eq!(fields.len(), 1);
         assert!(matches!(
             fields[0].field_type,
@@ -4291,7 +4310,7 @@ mod tests {
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .collect();
         assert!(desc.iter().any(|s| s.contains("GEOSHAPE")));
-        assert!(desc.iter().any(|s| s.contains("COORDSYSTEM")));
         assert!(desc.iter().any(|s| s.contains("FLAT")));
+        assert!(!desc.iter().any(|s| s.contains("COORDSYSTEM")));
     }
 }

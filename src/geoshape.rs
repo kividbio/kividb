@@ -2,9 +2,19 @@
 //!
 //! Supports `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`,
 //! and `MULTIPOLYGON` in Well-Known Text (WKT), evaluated in either `SPHERICAL`
-//! (lon/lat) or `FLAT` (planar) coordinate systems.
+//! (planar approximation on lon/lat) or `FLAT` (planar) coordinate systems.
 
 use std::sync::Arc;
+use std::time::Instant;
+
+/// Maximum number of vertices allowed in a single WKT geometry (both on write
+/// and in a query). Documents exceeding this are refused; queries exceeding it
+/// return an error.
+pub const MAX_VERTICES: usize = 10_000;
+
+/// Maximum coordinate magnitude for `FLAT` geometries so cross products and
+/// segment calculations never overflow `f64`.
+pub const MAX_FLAT_COORD: f64 = 1e100;
 
 /// Separator used when projecting a JSON array of WKT strings into bytes,
 /// matching `vector::geo::JSON_SEPARATOR`. A leading NUL marks a refusal reason.
@@ -57,15 +67,24 @@ pub enum Geometry {
 impl Geometry {
     /// Validate coordinates against the given `CoordinateSystem`.
     pub fn validate(&self, cs: CoordinateSystem) -> Result<(), String> {
-        if cs == CoordinateSystem::Flat {
-            return Ok(());
-        }
         let check = |c: &Coord| -> Result<(), String> {
-            if !(-180.0..=180.0).contains(&c.x) || !(-90.0..=90.0).contains(&c.y) {
-                return Err(format!(
-                    "SEARCH_GEO_COORDINATES_INVALID Invalid spherical coordinates: {}, {}",
-                    c.x, c.y
-                ));
+            match cs {
+                CoordinateSystem::Spherical => {
+                    if !(-180.0..=180.0).contains(&c.x) || !(-90.0..=90.0).contains(&c.y) {
+                        return Err(format!(
+                            "SEARCH_GEO_COORDINATES_INVALID Invalid spherical coordinates: {}, {}",
+                            c.x, c.y
+                        ));
+                    }
+                }
+                CoordinateSystem::Flat => {
+                    if c.x.abs() > MAX_FLAT_COORD || c.y.abs() > MAX_FLAT_COORD {
+                        return Err(format!(
+                            "SEARCH_GEO_COORDINATES_INVALID Flat coordinates exceed ±{MAX_FLAT_COORD}: {}, {}",
+                            c.x, c.y
+                        ));
+                    }
+                }
             }
             Ok(())
         };
@@ -117,11 +136,16 @@ impl Geometry {
 struct WktParser<'a> {
     src: &'a str,
     pos: usize,
+    vertices: usize,
 }
 
 impl<'a> WktParser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            vertices: 0,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -198,6 +222,12 @@ impl<'a> WktParser<'a> {
     }
 
     fn parse_coord(&mut self) -> Result<Coord, String> {
+        self.vertices += 1;
+        if self.vertices > MAX_VERTICES {
+            return Err(format!(
+                "WKT geometry exceeds maximum vertex limit ({MAX_VERTICES})"
+            ));
+        }
         let x = self.parse_f64()?;
         let y = self.parse_f64()?;
         Ok(Coord { x, y })
@@ -282,7 +312,9 @@ impl<'a> WktParser<'a> {
                 let lines = self.parse_rings()?;
                 for line in &lines {
                     if line.len() < 2 {
-                        return Err("MULTILINESTRING component requires at least 2 points".to_string());
+                        return Err(
+                            "MULTILINESTRING component requires at least 2 points".to_string()
+                        );
                     }
                 }
                 Ok(Geometry::MultiLineString(lines))
@@ -294,7 +326,9 @@ impl<'a> WktParser<'a> {
                     let rings = self.parse_rings()?;
                     for ring in &rings {
                         if ring.len() < 4 || ring.first() != ring.last() {
-                            return Err("MULTIPOLYGON ring must be closed with >= 4 points".to_string());
+                            return Err(
+                                "MULTIPOLYGON ring must be closed with >= 4 points".to_string()
+                            );
                         }
                     }
                     polys.push(rings);
@@ -360,14 +394,18 @@ pub(crate) fn json_bytes(
             Value::Array(Array::Items(items)) => items.iter().try_for_each(|item| match item {
                 Value::Null => Ok(()),
                 Value::String(s) => take(s, &mut out),
-                _ => Err("SEARCH_VALUE_BAD GEOSHAPE fields can only contain strings or nulls".to_string()),
+                _ => Err(
+                    "SEARCH_VALUE_BAD GEOSHAPE fields can only contain strings or nulls".to_string(),
+                ),
             }),
             Value::Array(Array::Packed(packed)) if packed.is_empty() => Ok(()),
             Value::Number(_) | Value::Array(Array::Packed(_)) => Err(
                 "SEARCH_JSON_TYPE_INVALID Invalid JSON type: Numeric type can represent only NUMERIC field"
                     .to_string(),
             ),
-            _ => Err("SEARCH_VALUE_BAD GEOSHAPE fields can only contain strings or nulls".to_string()),
+            _ => Err(
+                "SEARCH_VALUE_BAD GEOSHAPE fields can only contain strings or nulls".to_string(),
+            ),
         };
         if let Err(why) = taken {
             return refused(&why);
@@ -401,17 +439,64 @@ pub(crate) fn geometries(
 
 // ── Spatial Predicates ────────────────────────────────────────────────────────
 
-const EPS: f64 = 1e-12;
+const REL_EPS: f64 = 1e-9;
+
+/// Error returned when a spatial predicate exceeds the query deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedOut;
+
+struct DeadlineClock {
+    deadline: Option<Instant>,
+    ticks: u32,
+}
+
+impl DeadlineClock {
+    fn new(deadline: Option<Instant>) -> Self {
+        Self { deadline, ticks: 0 }
+    }
+
+    #[inline]
+    fn tick(&mut self) -> Result<(), TimedOut> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks & 0xff == 0 && Instant::now() >= deadline {
+            return Err(TimedOut);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn points_equal(a: Coord, b: Coord) -> bool {
+    let scale =
+        a.x.abs()
+            .max(a.y.abs())
+            .max(b.x.abs())
+            .max(b.y.abs())
+            .max(1e-12);
+    let tol = REL_EPS * scale;
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+}
 
 fn point_on_segment(p: Coord, a: Coord, b: Coord) -> bool {
-    let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-    if cross.abs() > EPS * ((b.x - a.x).abs() + (b.y - a.y).abs() + 1.0) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let seg_len = dx.abs() + dy.abs();
+    if seg_len == 0.0 {
+        return points_equal(p, a);
+    }
+    let cross = dx * (p.y - a.y) - dy * (p.x - a.x);
+    let tol_area = REL_EPS * seg_len * seg_len;
+    if cross.abs() > tol_area {
         return false;
     }
-    p.x >= a.x.min(b.x) - EPS
-        && p.x <= a.x.max(b.x) + EPS
-        && p.y >= a.y.min(b.y) - EPS
-        && p.y <= a.y.max(b.y) + EPS
+    let tol_coord = REL_EPS * seg_len;
+    p.x >= a.x.min(b.x) - tol_coord
+        && p.x <= a.x.max(b.x) + tol_coord
+        && p.y >= a.y.min(b.y) - tol_coord
+        && p.y <= a.y.max(b.y) + tol_coord
 }
 
 /// Ray-casting point-in-ring test. Returns `true` if `p` is inside or on the boundary of `ring`.
@@ -455,7 +540,19 @@ fn point_in_polygon(p: Coord, rings: &[Vec<Coord>]) -> bool {
         return false;
     }
     // Must not be strictly inside any hole.
-    !rings[1..].iter().any(|hole| point_strictly_in_ring(p, hole))
+    !rings[1..]
+        .iter()
+        .any(|hole| point_strictly_in_ring(p, hole))
+}
+
+fn point_strictly_in_polygon(p: Coord, rings: &[Vec<Coord>]) -> bool {
+    let Some(outer) = rings.first() else {
+        return false;
+    };
+    if !point_strictly_in_ring(p, outer) {
+        return false;
+    }
+    !rings[1..].iter().any(|hole| point_in_ring(p, hole))
 }
 
 fn orient(a: Coord, b: Coord, c: Coord) -> f64 {
@@ -464,12 +561,15 @@ fn orient(a: Coord, b: Coord, c: Coord) -> f64 {
 
 /// True if segments `(a1, a2)` and `(b1, b2)` properly cross each other (interior intersection).
 fn segments_properly_intersect(a1: Coord, a2: Coord, b1: Coord, b2: Coord) -> bool {
+    let sa = (a2.x - a1.x).abs() + (a2.y - a1.y).abs();
+    let sb = (b2.x - b1.x).abs() + (b2.y - b1.y).abs();
+    let eps = 1e-12 * sa * sb;
     let o1 = orient(a1, a2, b1);
     let o2 = orient(a1, a2, b2);
     let o3 = orient(b1, b2, a1);
     let o4 = orient(b1, b2, a2);
-    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
-        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
+    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
+        && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
 }
 
 /// True if segments `(a1, a2)` and `(b1, b2)` intersect anywhere (including endpoints).
@@ -483,151 +583,461 @@ fn segments_intersect(a1: Coord, a2: Coord, b1: Coord, b2: Coord) -> bool {
         || point_on_segment(a2, b1, b2)
 }
 
-fn polygon_within_polygon(inner: &[Vec<Coord>], outer: &[Vec<Coord>]) -> bool {
-    let Some(inner_outer) = inner.first() else {
-        return false;
-    };
-    // Every vertex of `inner`'s outer ring must be inside `outer`.
-    if !inner_outer.iter().all(|&p| point_in_polygon(p, outer)) {
-        return false;
+/// Collect parameter values `t in [0, 1]` where segment `(a, b)` meets segment `(c, d)`.
+fn push_segment_split_params(a: Coord, b: Coord, c: Coord, d: Coord, ts: &mut Vec<f64>) {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let cdx = d.x - c.x;
+    let cdy = d.y - c.y;
+    let sa = abx.abs() + aby.abs();
+    let sb = cdx.abs() + cdy.abs();
+    if sa == 0.0 || sb == 0.0 {
+        return;
     }
-    // No edge of `inner` may properly cross any edge of `outer` (outer or holes).
-    for iw in inner_outer.windows(2) {
-        for ring in outer {
-            for ow in ring.windows(2) {
-                if segments_properly_intersect(iw[0], iw[1], ow[0], ow[1]) {
-                    return false;
-                }
-            }
+    let denom = abx * cdy - aby * cdx;
+    if denom.abs() > 1e-12 * sa * sb {
+        let acx = c.x - a.x;
+        let acy = c.y - a.y;
+        let t = (acx * cdy - acy * cdx) / denom;
+        let u = (acx * aby - acy * abx) / denom;
+        if (-REL_EPS..=1.0 + REL_EPS).contains(&t) && (-REL_EPS..=1.0 + REL_EPS).contains(&u) {
+            ts.push(t.clamp(0.0, 1.0));
         }
-        // Also check midpoint of each edge in case both endpoints lie on boundary
-        // while the segment cuts across a concavity or hole.
-        let mid = Coord {
-            x: (iw[0].x + iw[1].x) * 0.5,
-            y: (iw[0].y + iw[1].y) * 0.5,
-        };
-        if !point_in_polygon(mid, outer) {
-            return false;
+    } else {
+        // Collinear or parallel: project endpoints of `(c, d)` onto `(a, b)` if on line.
+        let len_sq = abx * abx + aby * aby;
+        if point_on_segment(c, a, b) {
+            let t = ((c.x - a.x) * abx + (c.y - a.y) * aby) / len_sq;
+            ts.push(t.clamp(0.0, 1.0));
         }
-    }
-    // No hole of `outer` may lie strictly inside `inner`.
-    for hole in &outer[1..] {
-        if hole.iter().any(|&p| {
-            point_strictly_in_ring(p, inner_outer)
-                && !inner[1..].iter().any(|ih| point_in_ring(p, ih))
-        }) {
-            return false;
+        if point_on_segment(d, a, b) {
+            let t = ((d.x - a.x) * abx + (d.y - a.y) * aby) / len_sq;
+            ts.push(t.clamp(0.0, 1.0));
         }
     }
-    true
 }
 
-fn linestring_within_polygon(pts: &[Coord], poly: &[Vec<Coord>]) -> bool {
-    if !pts.iter().all(|&p| point_in_polygon(p, poly)) {
-        return false;
+/// Check that every sub-segment of `(a, b)` split by `rings` satisfies `pred` at its midpoint.
+fn segment_sub_midpoints_satisfy(
+    a: Coord,
+    b: Coord,
+    rings: &[Vec<Coord>],
+    clock: &mut DeadlineClock,
+    mut pred: impl FnMut(Coord) -> bool,
+) -> Result<bool, TimedOut> {
+    let mut ts = vec![0.0_f64, 1.0_f64];
+    for ring in rings {
+        for rw in ring.windows(2) {
+            clock.tick()?;
+            if segments_properly_intersect(a, b, rw[0], rw[1]) {
+                return Ok(false);
+            }
+            push_segment_split_params(a, b, rw[0], rw[1], &mut ts);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    for pair in ts.windows(2) {
+        if pair[1] - pair[0] > 1e-9 {
+            let t_mid = 0.5 * (pair[0] + pair[1]);
+            let mid = Coord {
+                x: a.x + t_mid * (b.x - a.x),
+                y: a.y + t_mid * (b.y - a.y),
+            };
+            if !pred(mid) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn polygon_within_polygon(
+    inner: &[Vec<Coord>],
+    outer: &[Vec<Coord>],
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    let Some(inner_outer) = inner.first() else {
+        return Ok(false);
+    };
+    for &p in inner_outer {
+        clock.tick()?;
+        if !point_in_polygon(p, outer) {
+            return Ok(false);
+        }
+    }
+    for iw in inner_outer.windows(2) {
+        if !segment_sub_midpoints_satisfy(iw[0], iw[1], outer, clock, |mid| {
+            point_in_polygon(mid, outer)
+        })? {
+            return Ok(false);
+        }
+    }
+    // No hole of `outer` may intrude strictly inside `inner`.
+    for hole in &outer[1..] {
+        for &p in hole {
+            clock.tick()?;
+            if point_strictly_in_polygon(p, inner) {
+                return Ok(false);
+            }
+        }
+        for hw in hole.windows(2) {
+            if !segment_sub_midpoints_satisfy(hw[0], hw[1], inner, clock, |mid| {
+                !point_strictly_in_polygon(mid, inner)
+            })? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn linestring_within_polygon(
+    pts: &[Coord],
+    poly: &[Vec<Coord>],
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    for &p in pts {
+        clock.tick()?;
+        if !point_in_polygon(p, poly) {
+            return Ok(false);
+        }
     }
     for w in pts.windows(2) {
+        if !segment_sub_midpoints_satisfy(w[0], w[1], poly, clock, |mid| {
+            point_in_polygon(mid, poly)
+        })? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn point_within_geom(p: Coord, b: &Geometry, clock: &mut DeadlineClock) -> Result<bool, TimedOut> {
+    clock.tick()?;
+    Ok(match b {
+        Geometry::Point(pb) => points_equal(p, *pb),
+        Geometry::LineString(line) => line.windows(2).any(|w| point_on_segment(p, w[0], w[1])),
+        Geometry::Polygon(rings) => point_in_polygon(p, rings),
+        Geometry::MultiPoint(pts) => pts.iter().any(|&pb| points_equal(p, pb)),
+        Geometry::MultiLineString(lines) => lines
+            .iter()
+            .any(|line| line.windows(2).any(|w| point_on_segment(p, w[0], w[1]))),
+        Geometry::MultiPolygon(polys) => polys.iter().any(|rings| point_in_polygon(p, rings)),
+    })
+}
+
+fn linestring_within_geom(
+    pts: &[Coord],
+    b: &Geometry,
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    match b {
+        Geometry::Polygon(rings) => linestring_within_polygon(pts, rings, clock),
+        Geometry::MultiPolygon(polys) => {
+            for rings in polys {
+                if linestring_within_polygon(pts, rings, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn polygon_within_geom(
+    rings: &[Vec<Coord>],
+    b: &Geometry,
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    match b {
+        Geometry::Polygon(pb) => polygon_within_polygon(rings, pb, clock),
+        Geometry::MultiPolygon(polys) => {
+            for pb in polys {
+                if polygon_within_polygon(rings, pb, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn within_clock(a: &Geometry, b: &Geometry, clock: &mut DeadlineClock) -> Result<bool, TimedOut> {
+    match a {
+        Geometry::Point(pa) => point_within_geom(*pa, b, clock),
+        Geometry::LineString(pts) => linestring_within_geom(pts, b, clock),
+        Geometry::Polygon(pa) => polygon_within_geom(pa, b, clock),
+        Geometry::MultiPoint(pts) => {
+            for &p in pts {
+                if !point_within_geom(p, b, clock)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Geometry::MultiLineString(lines) => {
+            for l in lines {
+                if !linestring_within_geom(l, b, clock)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Geometry::MultiPolygon(polys) => {
+            for p in polys {
+                if !polygon_within_geom(p, b, clock)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn linestring_intersects_linestring(
+    la: &[Coord],
+    lb: &[Coord],
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    for wa in la.windows(2) {
+        for wb in lb.windows(2) {
+            clock.tick()?;
+            if segments_intersect(wa[0], wa[1], wb[0], wb[1]) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn linestring_intersects_polygon(
+    line: &[Coord],
+    poly: &[Vec<Coord>],
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    for &p in line {
+        clock.tick()?;
+        if point_in_polygon(p, poly) {
+            return Ok(true);
+        }
+    }
+    for w in line.windows(2) {
         for ring in poly {
             for rw in ring.windows(2) {
-                if segments_properly_intersect(w[0], w[1], rw[0], rw[1]) {
-                    return false;
+                clock.tick()?;
+                if segments_intersect(w[0], w[1], rw[0], rw[1]) {
+                    return Ok(true);
                 }
             }
         }
-        let mid = Coord {
-            x: (w[0].x + w[1].x) * 0.5,
-            y: (w[0].y + w[1].y) * 0.5,
-        };
-        if !point_in_polygon(mid, poly) {
-            return false;
+    }
+    Ok(false)
+}
+
+fn polygon_intersects_polygon(
+    pa: &[Vec<Coord>],
+    pb: &[Vec<Coord>],
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    if let Some(ra) = pa.first() {
+        for &p in ra {
+            clock.tick()?;
+            if point_in_polygon(p, pb) {
+                return Ok(true);
+            }
         }
     }
-    true
+    if let Some(rb) = pb.first() {
+        for &p in rb {
+            clock.tick()?;
+            if point_in_polygon(p, pa) {
+                return Ok(true);
+            }
+        }
+    }
+    for ra in pa {
+        for wa in ra.windows(2) {
+            for rb in pb {
+                for wb in rb.windows(2) {
+                    clock.tick()?;
+                    if segments_intersect(wa[0], wa[1], wb[0], wb[1]) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn linestring_intersects_geom(
+    line: &[Coord],
+    b: &Geometry,
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    match b {
+        Geometry::Point(p) => {
+            clock.tick()?;
+            Ok(line.windows(2).any(|w| point_on_segment(*p, w[0], w[1])))
+        }
+        Geometry::LineString(lb) => linestring_intersects_linestring(line, lb, clock),
+        Geometry::Polygon(poly) => linestring_intersects_polygon(line, poly, clock),
+        Geometry::MultiPoint(pts) => {
+            for &p in pts {
+                clock.tick()?;
+                if line.windows(2).any(|w| point_on_segment(p, w[0], w[1])) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Geometry::MultiLineString(lines) => {
+            for lb in lines {
+                if linestring_intersects_linestring(line, lb, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Geometry::MultiPolygon(polys) => {
+            for poly in polys {
+                if linestring_intersects_polygon(line, poly, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn polygon_intersects_geom(
+    poly: &[Vec<Coord>],
+    b: &Geometry,
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    match b {
+        Geometry::Point(p) => {
+            clock.tick()?;
+            Ok(point_in_polygon(*p, poly))
+        }
+        Geometry::LineString(line) => linestring_intersects_polygon(line, poly, clock),
+        Geometry::Polygon(pb) => polygon_intersects_polygon(poly, pb, clock),
+        Geometry::MultiPoint(pts) => {
+            for &p in pts {
+                clock.tick()?;
+                if point_in_polygon(p, poly) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Geometry::MultiLineString(lines) => {
+            for line in lines {
+                if linestring_intersects_polygon(line, poly, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Geometry::MultiPolygon(polys) => {
+            for pb in polys {
+                if polygon_intersects_polygon(poly, pb, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn intersects_clock(
+    a: &Geometry,
+    b: &Geometry,
+    clock: &mut DeadlineClock,
+) -> Result<bool, TimedOut> {
+    match a {
+        Geometry::Point(p) => point_within_geom(*p, b, clock),
+        Geometry::LineString(line) => linestring_intersects_geom(line, b, clock),
+        Geometry::Polygon(poly) => polygon_intersects_geom(poly, b, clock),
+        Geometry::MultiPoint(pts) => {
+            for &p in pts {
+                if point_within_geom(p, b, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Geometry::MultiLineString(lines) => {
+            for line in lines {
+                if linestring_intersects_geom(line, b, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Geometry::MultiPolygon(polys) => {
+            for poly in polys {
+                if polygon_intersects_geom(poly, b, clock)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// Returns `true` if `a` is spatially within `b`.
+#[allow(dead_code)]
 pub fn within(a: &Geometry, b: &Geometry, _cs: CoordinateSystem) -> bool {
-    match (a, b) {
-        (Geometry::Point(pa), Geometry::Point(pb)) => {
-            (pa.x - pb.x).abs() <= EPS && (pa.y - pb.y).abs() <= EPS
-        }
-        (Geometry::Point(p), Geometry::LineString(line)) => {
-            line.windows(2).any(|w| point_on_segment(*p, w[0], w[1]))
-        }
-        (Geometry::Point(p), Geometry::Polygon(rings)) => point_in_polygon(*p, rings),
-        (Geometry::Point(p), Geometry::MultiPoint(pts)) => pts
-            .iter()
-            .any(|pb| (p.x - pb.x).abs() <= EPS && (p.y - pb.y).abs() <= EPS),
-        (Geometry::Point(p), Geometry::MultiPolygon(polys)) => {
-            polys.iter().any(|rings| point_in_polygon(*p, rings))
-        }
-        (Geometry::LineString(pts), Geometry::Polygon(rings)) => {
-            linestring_within_polygon(pts, rings)
-        }
-        (Geometry::LineString(pts), Geometry::MultiPolygon(polys)) => {
-            polys.iter().any(|rings| linestring_within_polygon(pts, rings))
-        }
-        (Geometry::Polygon(pa), Geometry::Polygon(pb)) => polygon_within_polygon(pa, pb),
-        (Geometry::Polygon(pa), Geometry::MultiPolygon(polys)) => {
-            polys.iter().any(|pb| polygon_within_polygon(pa, pb))
-        }
-        (Geometry::MultiPoint(pts), other) => pts
-            .iter()
-            .all(|&p| within(&Geometry::Point(p), other, _cs)),
-        (Geometry::MultiLineString(lines), other) => lines
-            .iter()
-            .all(|l| within(&Geometry::LineString(l.clone()), other, _cs)),
-        (Geometry::MultiPolygon(polys), other) => polys
-            .iter()
-            .all(|p| within(&Geometry::Polygon(p.clone()), other, _cs)),
-        _ => false,
-    }
+    let mut clock = DeadlineClock::new(None);
+    within_clock(a, b, &mut clock).unwrap_or(false)
+}
+
+/// Returns `true` if `a` is spatially within `b`, aborting with `Err(())` if `deadline` passes.
+pub fn within_deadline(
+    a: &Geometry,
+    b: &Geometry,
+    _cs: CoordinateSystem,
+    deadline: Option<Instant>,
+) -> Result<bool, TimedOut> {
+    let mut clock = DeadlineClock::new(deadline);
+    within_clock(a, b, &mut clock)
 }
 
 /// Returns `true` if `a` spatially contains `b`.
+#[allow(dead_code)]
 pub fn contains(a: &Geometry, b: &Geometry, cs: CoordinateSystem) -> bool {
     within(b, a, cs)
 }
 
+/// Returns `true` if `a` spatially contains `b`, aborting with `Err(())` if `deadline` passes.
+pub fn contains_deadline(
+    a: &Geometry,
+    b: &Geometry,
+    cs: CoordinateSystem,
+    deadline: Option<Instant>,
+) -> Result<bool, TimedOut> {
+    within_deadline(b, a, cs, deadline)
+}
+
 /// Returns `true` if `a` and `b` share at least one point.
-pub fn intersects(a: &Geometry, b: &Geometry, cs: CoordinateSystem) -> bool {
-    match (a, b) {
-        (Geometry::Point(p), _) => within(&Geometry::Point(*p), b, cs),
-        (_, Geometry::Point(p)) => within(&Geometry::Point(*p), a, cs),
-        (Geometry::LineString(la), Geometry::LineString(lb)) => la
-            .windows(2)
-            .any(|wa| lb.windows(2).any(|wb| segments_intersect(wa[0], wa[1], wb[0], wb[1]))),
-        (Geometry::LineString(line), Geometry::Polygon(poly))
-        | (Geometry::Polygon(poly), Geometry::LineString(line)) => {
-            line.iter().any(|&p| point_in_polygon(p, poly))
-                || line.windows(2).any(|w| {
-                    poly.iter()
-                        .any(|ring| ring.windows(2).any(|rw| segments_intersect(w[0], w[1], rw[0], rw[1])))
-                })
-        }
-        (Geometry::Polygon(pa), Geometry::Polygon(pb)) => {
-            pa.first().is_some_and(|r| r.iter().any(|&p| point_in_polygon(p, pb)))
-                || pb.first().is_some_and(|r| r.iter().any(|&p| point_in_polygon(p, pa)))
-                || pa.iter().any(|ra| {
-                    ra.windows(2).any(|wa| {
-                        pb.iter().any(|rb| {
-                            rb.windows(2).any(|wb| segments_intersect(wa[0], wa[1], wb[0], wb[1]))
-                        })
-                    })
-                })
-        }
-        (Geometry::MultiPoint(pts), other) | (other, Geometry::MultiPoint(pts)) => {
-            pts.iter().any(|&p| intersects(&Geometry::Point(p), other, cs))
-        }
-        (Geometry::MultiLineString(lines), other) | (other, Geometry::MultiLineString(lines)) => {
-            lines
-                .iter()
-                .any(|l| intersects(&Geometry::LineString(l.clone()), other, cs))
-        }
-        (Geometry::MultiPolygon(polys), other) | (other, Geometry::MultiPolygon(polys)) => polys
-            .iter()
-            .any(|p| intersects(&Geometry::Polygon(p.clone()), other, cs)),
-    }
+#[allow(dead_code)]
+pub fn intersects(a: &Geometry, b: &Geometry, _cs: CoordinateSystem) -> bool {
+    let mut clock = DeadlineClock::new(None);
+    intersects_clock(a, b, &mut clock).unwrap_or(false)
+}
+
+/// Returns `true` if `a` and `b` share at least one point, aborting with `Err(())` if `deadline` passes.
+pub fn intersects_deadline(
+    a: &Geometry,
+    b: &Geometry,
+    _cs: CoordinateSystem,
+    deadline: Option<Instant>,
+) -> Result<bool, TimedOut> {
+    let mut clock = DeadlineClock::new(deadline);
+    intersects_clock(a, b, &mut clock)
 }
 
 #[cfg(test)]
@@ -652,15 +1062,63 @@ mod tests {
 
     #[test]
     fn polygon_with_hole() {
-        let poly = parse_wkt(
-            "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))",
-        )
-        .unwrap();
+        let poly =
+            parse_wkt("POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))").unwrap();
         let in_hole = parse_wkt("POINT(5 5)").unwrap();
         let in_shell = parse_wkt("POINT(1 1)").unwrap();
 
         assert!(!within(&in_hole, &poly, CoordinateSystem::Flat));
         assert!(within(&in_shell, &poly, CoordinateSystem::Flat));
+    }
+
+    #[test]
+    fn polygon_covering_half_hole_is_not_within() {
+        let outer =
+            parse_wkt("POLYGON((0 0, 20 0, 20 20, 0 20, 0 0), (4 5, 5 6, 6 5, 5 4, 4 5))").unwrap();
+        let inner = parse_wkt("POLYGON((0.5 5, 19 5, 5 6, 0.5 5))").unwrap();
+        assert!(!within(&inner, &outer, CoordinateSystem::Flat));
+    }
+
+    #[test]
+    fn point_against_multilinestring() {
+        let pt = parse_wkt("POINT(1 0)").unwrap();
+        let mls = parse_wkt("MULTILINESTRING((0 0, 2 0))").unwrap();
+        assert!(within(&pt, &mls, CoordinateSystem::Flat));
+        assert!(intersects(&pt, &mls, CoordinateSystem::Flat));
+    }
+
+    #[test]
+    fn flat_bounds_and_relative_tolerance() {
+        assert!(parse_wkt_for("POINT(1e200 0)", CoordinateSystem::Flat).is_err());
+        let poly = parse_wkt_for(
+            "POLYGON((0 0, 1e12 1e12, 0 1e12, 0 0))",
+            CoordinateSystem::Flat,
+        )
+        .unwrap();
+        let outside = parse_wkt_for("POINT(9e11 1e11)", CoordinateSystem::Flat).unwrap();
+        assert!(!within(&outside, &poly, CoordinateSystem::Flat));
+
+        // Tiny scale: 1e-12
+        let tiny_poly = parse_wkt_for(
+            "POLYGON((0 0, 1e-12 0, 1e-12 1e-12, 0 1e-12, 0 0))",
+            CoordinateSystem::Flat,
+        )
+        .unwrap();
+        let tiny_out = parse_wkt_for("POINT(2e-12 2e-12)", CoordinateSystem::Flat).unwrap();
+        assert!(!within(&tiny_out, &tiny_poly, CoordinateSystem::Flat));
+    }
+
+    #[test]
+    fn vertex_limit_enforced() {
+        let mut wkt = String::from("LINESTRING(");
+        for i in 0..=MAX_VERTICES {
+            if i > 0 {
+                wkt.push(',');
+            }
+            wkt.push_str(&format!("{i} 0"));
+        }
+        wkt.push(')');
+        assert!(parse_wkt(&wkt).is_err());
     }
 
     #[test]
@@ -670,4 +1128,3 @@ mod tests {
         assert!(parse_wkt_for("POINT(2.35 48.85)", CoordinateSystem::Spherical).is_ok());
     }
 }
-

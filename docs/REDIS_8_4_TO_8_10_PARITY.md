@@ -377,7 +377,7 @@ Beyond the report:
 |---|---|---|
 | Compact hash encoding | 8.10 | An internal memory optimisation with nothing a client can observe. `HIMPORT` works; hashes are stored as before. |
 | Stemming, including the Malay and Tagalog stemmers; phonetic matching | 8.10 / — | TEXT matches whole words, prefixes, suffixes, infixes and fuzzily, and stems words (Snowball's stemmers; Malay, Tagalog and the other languages without one are indexed as they are). `PHONETIC` indexes each word's Double Metaphone code and a query word finds the words of the same code, as in Redis. |
-| `GEOSHAPE` fields, `SORTBY` on a `GEO` field, `EXPLAINSCORE` | — | Refused with an error rather than ignored. `GEO` fields and `GEOFILTER` are implemented (#1004). |
+| `SORTBY` on a `GEO` or `GEOSHAPE` field, `EXPLAINSCORE` | — | Refused with an error rather than ignored. `GEO` fields and `GEOFILTER` are implemented (#1004). `GEOSHAPE` fields (`FLAT` and `SPHERICAL`) are implemented for WKT `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, and `MULTIPOLYGON` (max 10,000 vertices; `FLAT` coordinates bounded to ±1e100) with `WITHIN`, `CONTAINS`, `INTERSECTS`, and `DISJOINT` predicates; `SPHERICAL` uses planar lon/lat evaluation without antimeridian wrapping (#1096). |
 | `search-global-timeout` | 8.10 | Not implemented. Query `TIMEOUT` and `ON_TIMEOUT` cut a query short. |
 | `FT.HYBRID` shard ratio, `EXPLAINSCORE` | 8.10 | |
 | Per-iterator timings in `FT.PROFILE` | — | The times reported are the query's as a whole. |

@@ -288,6 +288,16 @@ impl Filter {
             _ => false,
         }
     }
+
+    /// Whether any clause is a `GEOSHAPE` clause.
+    pub fn has_geoshape(&self) -> bool {
+        match self {
+            Filter::GeoShape { .. } => true,
+            Filter::And(l, r) | Filter::Or(l, r) => l.has_geoshape() || r.has_geoshape(),
+            Filter::Not(inner) | Filter::Optional(inner) => inner.has_geoshape(),
+            _ => false,
+        }
+    }
 }
 
 /// A GEO clause's radius in metres: positive, in `m`, `km`, `mi` or `ft`
@@ -1601,7 +1611,18 @@ pub fn split_tags(value: &str, separator: char) -> impl Iterator<Item = &str> {
 
 /// Evaluate a filter against a document's fields.
 pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
-    match filter {
+    eval_with_shapes(filter, doc, None, None).unwrap_or(false)
+}
+
+/// Evaluate a filter against a document's fields, using pre-parsed `GEOSHAPE`
+/// geometries when available and aborting with `Err(())` if `deadline` passes.
+pub fn eval_with_shapes(
+    filter: &Filter,
+    doc: &dyn Doc,
+    cached: Option<&AHashMap<String, std::sync::Arc<Vec<crate::geoshape::Geometry>>>>,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool, crate::geoshape::TimedOut> {
+    Ok(match filter {
         Filter::MatchAll => true,
         Filter::MatchNone => false,
 
@@ -1616,7 +1637,7 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
                 .field_bytes(field)
                 .and_then(|b| std::str::from_utf8(b).ok())
             else {
-                return false;
+                return Ok(false);
             };
             split_tags(text, *separator).any(|tag| {
                 let lowered;
@@ -1639,7 +1660,7 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
             hi_exclusive,
         } => {
             let Some(n) = numeric_value(doc, field) else {
-                return false;
+                return Ok(false);
             };
             (if *lo_exclusive { n > *lo } else { n >= *lo })
                 && (if *hi_exclusive { n < *hi } else { n <= *hi })
@@ -1678,25 +1699,84 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
             shape,
             coordinate_system,
             json,
-        } => doc.field_bytes(field).is_some_and(|raw| {
-            crate::geoshape::geometries(raw, *json, *coordinate_system).is_ok_and(|geoms| {
-                match predicate {
-                    GeoShapePredicate::Within => geoms
-                        .iter()
-                        .any(|g| crate::geoshape::within(g, shape, *coordinate_system)),
-                    GeoShapePredicate::Contains => geoms
-                        .iter()
-                        .any(|g| crate::geoshape::contains(g, shape, *coordinate_system)),
-                    GeoShapePredicate::Intersects => geoms
-                        .iter()
-                        .any(|g| crate::geoshape::intersects(g, shape, *coordinate_system)),
-                    GeoShapePredicate::Disjoint => !geoms.is_empty()
-                        && geoms
-                            .iter()
-                            .all(|g| !crate::geoshape::intersects(g, shape, *coordinate_system)),
+        } => {
+            let parsed;
+            let geoms: &[crate::geoshape::Geometry] =
+                if let Some(c) = cached.and_then(|m| m.get(field)) {
+                    c.as_slice()
+                } else {
+                    let Some(raw) = doc.field_bytes(field) else {
+                        return Ok(false);
+                    };
+                    let Ok(v) = crate::geoshape::geometries(raw, *json, *coordinate_system) else {
+                        return Ok(false);
+                    };
+                    parsed = v;
+                    &parsed
+                };
+            match predicate {
+                GeoShapePredicate::Within => {
+                    let mut matched = false;
+                    for g in geoms {
+                        if crate::geoshape::within_deadline(g, shape, *coordinate_system, deadline)?
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched
                 }
-            })
-        }),
+                GeoShapePredicate::Contains => {
+                    let mut matched = false;
+                    for g in geoms {
+                        if crate::geoshape::contains_deadline(
+                            g,
+                            shape,
+                            *coordinate_system,
+                            deadline,
+                        )? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched
+                }
+                GeoShapePredicate::Intersects => {
+                    let mut matched = false;
+                    for g in geoms {
+                        if crate::geoshape::intersects_deadline(
+                            g,
+                            shape,
+                            *coordinate_system,
+                            deadline,
+                        )? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched
+                }
+                GeoShapePredicate::Disjoint => {
+                    if geoms.is_empty() {
+                        false
+                    } else {
+                        let mut all_disjoint = true;
+                        for g in geoms {
+                            if crate::geoshape::intersects_deadline(
+                                g,
+                                shape,
+                                *coordinate_system,
+                                deadline,
+                            )? {
+                                all_disjoint = false;
+                                break;
+                            }
+                        }
+                        all_disjoint
+                    }
+                }
+            }
+        }
 
         Filter::Text {
             fields,
@@ -1743,11 +1823,17 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
             range_distance(filter, doc).is_some_and(|distance| f64::from(distance) <= *radius)
         }
 
-        Filter::And(l, r) => eval(l, doc) && eval(r, doc),
-        Filter::Or(l, r) => eval(l, doc) || eval(r, doc),
-        Filter::Not(inner) => !eval(inner, doc),
+        Filter::And(l, r) => {
+            eval_with_shapes(l, doc, cached, deadline)?
+                && eval_with_shapes(r, doc, cached, deadline)?
+        }
+        Filter::Or(l, r) => {
+            eval_with_shapes(l, doc, cached, deadline)?
+                || eval_with_shapes(r, doc, cached, deadline)?
+        }
+        Filter::Not(inner) => !eval_with_shapes(inner, doc, cached, deadline)?,
         Filter::Optional(_) => true,
-    }
+    })
 }
 
 fn numeric_value(doc: &dyn Doc, field: &str) -> Option<f64> {

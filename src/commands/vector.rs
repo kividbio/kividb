@@ -527,10 +527,7 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .filter(|f| {
             matches!(
                 f.field_type,
-                FieldType::Tag
-                    | FieldType::Numeric
-                    | FieldType::Geo
-                    | FieldType::GeoShape { .. }
+                FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. }
             )
         })
         .cloned()

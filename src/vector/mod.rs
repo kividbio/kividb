@@ -393,7 +393,10 @@ impl FieldOptions {
                     out.push("CASESENSITIVE".into());
                 }
             }
-            FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. } | FieldType::Vector { .. } => {}
+            FieldType::GeoShape { coordinate_system } => {
+                out.push(coordinate_system.name().to_string());
+            }
+            FieldType::Numeric | FieldType::Geo | FieldType::Vector { .. } => {}
         }
         if self.with_suffix_trie {
             out.push("WITHSUFFIXTRIE".into());
@@ -467,10 +470,6 @@ impl IndexDef {
                 a.push(alias.clone());
             }
             a.push(field.type_name().into());
-            if let FieldType::GeoShape { coordinate_system } = &field.field_type {
-                a.push("COORDSYSTEM".into());
-                a.push(coordinate_system.name().into());
-            }
             if let FieldType::Vector {
                 algo,
                 dim,
@@ -532,7 +531,6 @@ pub fn field_option_owner(word: &str) -> Option<&'static str> {
     match word.to_ascii_uppercase().as_str() {
         "WEIGHT" | "NOSTEM" | "PHONETIC" => Some("TEXT"),
         "SEPARATOR" | "CASESENSITIVE" => Some("TAG"),
-        "COORDSYSTEM" => Some("GEOSHAPE"),
         "SORTABLE" | "UNF" | "NOINDEX" => Some("TEXT, TAG and NUMERIC"),
         "WITHSUFFIXTRIE" | "INDEXEMPTY" => Some("TEXT and TAG"),
         "INDEXMISSING" => Some("every type of"),
@@ -769,10 +767,15 @@ pub struct IndexDef {
     /// not be indexed (a GEO field that holds no point, #1004), and the
     /// indexing failures counted, for FT.INFO.
     pub refusals: Arc<Refusals>,
-    /// Whether the schema has a GEO field: the only kind that refuses a
-    /// document. Without one, a write pays one branch for refusals.
+    /// Whether the schema has a GEO or GEOSHAPE field: the only kinds that
+    /// refuse a document. Without one, a write pays one branch for refusals.
     pub has_geo: bool,
+    /// Pre-parsed geometries for `GEOSHAPE` fields: `doc_key -> field_name -> geometries`.
+    pub shapes: ShapeCache,
 }
+
+pub type DocShapes = AHashMap<String, Arc<Vec<crate::geoshape::Geometry>>>;
+pub type ShapeCache = Arc<RwLock<AHashMap<String, DocShapes>>>;
 
 /// Documents left out, over every index: while there are none, a write of
 /// some fields of a hash looks at no index's refusals
@@ -937,7 +940,9 @@ impl IndexDef {
     #[inline]
     pub fn gives_ids(&self) -> bool {
         self.fields.iter().any(|f| match f.field_type {
-            FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. } => true,
+            FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. } => {
+                true
+            }
             FieldType::Text => !f.options.noindex,
             _ => false,
         })
@@ -1509,6 +1514,7 @@ impl IndexSchema {
             postings,
             docs: Arc::default(),
             refusals: Arc::default(),
+            shapes: Arc::default(),
         }
     }
 }
@@ -1563,13 +1569,32 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
         // A GEO field added whose value is no point: the document leaves the
         // index, as one written with it would (see `index_fields`).
         if scan {
-            let refused = added
-                .iter()
-                .find_map(|f| validate_geo_field(f, inner.get_bytes(&f.name)?, json).err());
+            let mut parsed_shapes: Vec<(String, Arc<Vec<crate::geoshape::Geometry>>)> = Vec::new();
+            let mut refused = None;
+            for f in added {
+                let Some(raw) = inner.get_bytes(&f.name) else {
+                    continue;
+                };
+                match parse_geo_field(f, raw, json) {
+                    Ok(Some(geoms)) => parsed_shapes.push((f.name.clone(), Arc::new(geoms))),
+                    Ok(None) => {}
+                    Err(why) => {
+                        refused = Some(why);
+                        break;
+                    }
+                }
+            }
             if let Some(why) = refused {
                 unindex_from(def, key);
                 def.refusals.refuse(key, why);
                 return;
+            }
+            if !parsed_shapes.is_empty() && !def.refusals.refused(key) {
+                let mut shapes = def.shapes.write();
+                let entry = shapes.entry(key.to_owned()).or_default();
+                for (name, geoms) in parsed_shapes {
+                    entry.insert(name, geoms);
+                }
             }
         }
         // A document the index left out stays out: no postings, and no id
@@ -1803,12 +1828,30 @@ pub fn backfill_from_db_progress(
         }
         // A GEO/GEOSHAPE field whose value is invalid: the document is left out, as
         // one written with it is (see `index_fields`).
-        if let Some(why) = geo_fields
-            .iter()
-            .find_map(|f| validate_geo_field(f, inner.get_bytes(&f.name)?, json).err())
-        {
+        let mut parsed_shapes: AHashMap<String, Arc<Vec<crate::geoshape::Geometry>>> =
+            AHashMap::new();
+        let mut refused = None;
+        for f in &geo_fields {
+            let Some(raw) = inner.get_bytes(&f.name) else {
+                continue;
+            };
+            match parse_geo_field(f, raw, json) {
+                Ok(Some(geoms)) => {
+                    parsed_shapes.insert(f.name.clone(), Arc::new(geoms));
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    refused = Some(why);
+                    break;
+                }
+            }
+        }
+        if let Some(why) = refused {
             def.refusals.refuse(key, why);
             return;
+        }
+        if !parsed_shapes.is_empty() {
+            def.shapes.write().insert(key.to_owned(), parsed_shapes);
         }
         let doc = if gives_ids {
             let mut postings = def.postings.write();
@@ -3215,7 +3258,30 @@ fn index_fields(
     // a GEO field's value). The check is general: a NUMERIC field could be
     // made to refuse its document the same way.
     if def.has_geo {
-        if let Some(why) = refusal(def, fields) {
+        let json = matches!(def.on, IndexOn::Json);
+        let mut parsed_shapes: Vec<(String, Option<Arc<Vec<crate::geoshape::Geometry>>>)> =
+            Vec::new();
+        let mut refused = None;
+        for f in &def.fields {
+            if !matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }) {
+                continue;
+            }
+            let Some((_, raw)) = fields.iter().find(|(name, _)| name == &f.name) else {
+                if whole && matches!(f.field_type, FieldType::GeoShape { .. }) {
+                    parsed_shapes.push((f.name.clone(), None));
+                }
+                continue;
+            };
+            match parse_geo_field(f, raw, json) {
+                Ok(Some(geoms)) => parsed_shapes.push((f.name.clone(), Some(Arc::new(geoms)))),
+                Ok(None) => {}
+                Err(why) => {
+                    refused = Some(why);
+                    break;
+                }
+            }
+        }
+        if let Some(why) = refused {
             unindex_from(def, key);
             def.refusals.refuse(key, why);
             return;
@@ -3226,6 +3292,23 @@ fn index_fields(
                 return;
             }
             def.refusals.admit(key);
+        }
+        if !parsed_shapes.is_empty() {
+            let mut shapes = def.shapes.write();
+            let entry = shapes.entry(key.to_owned()).or_default();
+            for (name, geoms) in parsed_shapes {
+                match geoms {
+                    Some(g) => {
+                        entry.insert(name, g);
+                    }
+                    None => {
+                        entry.remove(&name);
+                    }
+                }
+            }
+            if entry.is_empty() {
+                shapes.remove(key);
+            }
         }
     }
 
@@ -3444,36 +3527,27 @@ fn matches_filter_pairs(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)
     })
 }
 
-fn validate_geo_field(field: &SchemaField, raw: &[u8], json: bool) -> Result<(), String> {
+fn parse_geo_field(
+    field: &SchemaField,
+    raw: &[u8],
+    json: bool,
+) -> Result<Option<Vec<crate::geoshape::Geometry>>, String> {
     match &field.field_type {
-        FieldType::Geo => geo::points(raw, json).map(|_| ()),
+        FieldType::Geo => geo::points(raw, json).map(|_| None),
         FieldType::GeoShape { coordinate_system } => {
-            crate::geoshape::geometries(raw, json, *coordinate_system).map(|_| ())
+            crate::geoshape::geometries(raw, json, *coordinate_system).map(Some)
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
-}
-
-/// Why `fields` keep their document out of `def`, if they do: a GEO/GEOSHAPE field
-/// whose value is invalid.
-fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
-    if !def.has_geo {
-        return None;
-    }
-    let json = matches!(def.on, IndexOn::Json);
-    def.fields
-        .iter()
-        .filter(|f| matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. }))
-        .find_map(|f| {
-            let (_, raw) = fields.iter().find(|(name, _)| name == &f.name)?;
-            validate_geo_field(f, raw, json).err()
-        })
 }
 
 /// The document at `key` has left `def`: its vectors, then its words, then
 /// its postings and its id (the order a filtered search relies on: see
 /// [`HnswNode::doc`]; the words are in terms of the id).
 fn unindex_from(def: &IndexDef, key: &str) {
+    if def.has_geo {
+        def.shapes.write().remove(key);
+    }
     for live in def.indexes.values() {
         unindex_vector(live, key);
     }

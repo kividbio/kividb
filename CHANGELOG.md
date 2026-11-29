@@ -7,6 +7,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`GEOSHAPE` field type in full-text search (#1096).**
+  - `FT.CREATE` / `FT.ALTER` / `FT.INFO` support `GEOSHAPE [SPHERICAL|FLAT]`
+    (default `SPHERICAL`) on both `HASH` and `JSON` (single WKT string or
+    array of WKT strings) indexes, with snapshot and AOF persistence.
+  - Supports WKT `POINT`, `LINESTRING`, `POLYGON` (with holes), `MULTIPOINT`,
+    `MULTILINESTRING`, and `MULTIPOLYGON`, and `FT.SEARCH` spatial predicates
+    `@field:[WITHIN|CONTAINS|INTERSECTS|DISJOINT <wkt|$param>]`.
+  - **Coordinate systems & limits:** `FLAT` bounds coordinates to ±1e100;
+    `SPHERICAL` validates lon/lat (`±180`, `±90`) and currently evaluates
+    predicates as planar on lon/lat (shapes crossing the antimeridian are not
+    wrapped). Both write and query paths enforce a 10,000-vertex limit per
+    geometry (documents exceeding it are refused and counted in
+    `hash_indexing_failures`; queries exceeding it return an error), and
+    predicate loops honour query `TIMEOUT` deadlines.
+
 ### Upgrading
 
 - **The default `bind` is `* -::*`: every IPv4 address, and every IPv6

@@ -111,10 +111,17 @@ const SCHEMA_FIELD_VECTOR: u8 = 3;
 /// know, which makes them refuse the image rather than load the field as
 /// TEXT.
 const SCHEMA_FIELD_GEO: u8 = 4;
+/// A GEOSHAPE field. Every reader before it takes a type byte it does not
+/// know for TEXT, so the field-options section also carries
+/// [`GEOSHAPE_FIELD_MARKER`] for each GEOSHAPE field: an option those readers
+/// do not know, which makes them refuse the image rather than load the field
+/// as TEXT.
 const SCHEMA_FIELD_GEOSHAPE: u8 = 5;
 /// The first option word, after `AS name`, of a GEO field in the
 /// field-options section (see [`SCHEMA_FIELD_GEO`]).
 const GEO_FIELD_MARKER: &str = "GEO";
+/// The first option word, after `AS name`, of a GEOSHAPE field in the
+/// field-options section (see [`SCHEMA_FIELD_GEOSHAPE`]).
 const GEOSHAPE_FIELD_MARKER: &str = "GEOSHAPE";
 
 const VECTOR_ALGO_FLAT: u8 = 0;
@@ -1877,10 +1884,7 @@ fn write_kdb_field_options_section(
         .map(|(_, def)| def)
         .filter(|def| {
             def.stopwords.is_some()
-                || def
-                    .fields
-                    .iter()
-                    .any(|f| {
+                || def.fields.iter().any(|f| {
                     f.options != plain
                         || matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. })
                 })
@@ -1909,8 +1913,7 @@ fn write_kdb_field_options_section(
             let mut words = field.options.words(&field.field_type);
             if matches!(field.field_type, FieldType::Geo) {
                 words.insert(0, GEO_FIELD_MARKER.to_string());
-            } else if let FieldType::GeoShape { coordinate_system } = &field.field_type {
-                words.insert(0, coordinate_system.name().to_string());
+            } else if matches!(field.field_type, FieldType::GeoShape { .. }) {
                 words.insert(0, GEOSHAPE_FIELD_MARKER.to_string());
             }
             if let Some(alias) = &field.options.alias {
@@ -1989,8 +1992,11 @@ fn read_field_options_section(r: &mut impl Read, schemas: &mut [IndexSchema]) ->
                     && words.len() >= 2
                 {
                     let cs_str = std::str::from_utf8(words[1]).unwrap_or("");
-                    let cs = crate::geoshape::CoordinateSystem::parse(cs_str)
-                        .ok_or_else(|| bad(format!("GEOSHAPE field `{field_name}` invalid coordinate system")))?;
+                    let cs = crate::geoshape::CoordinateSystem::parse(cs_str).ok_or_else(|| {
+                        bad(format!(
+                            "GEOSHAPE field `{field_name}` invalid coordinate system"
+                        ))
+                    })?;
                     field.field_type = FieldType::GeoShape {
                         coordinate_system: cs,
                     };
@@ -8487,6 +8493,66 @@ mod field_option_tests {
         let mut unmarked = image.clone();
         unmarked[at..at + 3].copy_from_slice(b"XYZ");
         assert!(load_snapshot_from(unmarked.as_slice()).is_err());
+    }
+
+    #[test]
+    fn geoshape_field_round_trips_through_snapshot() {
+        let mut flat = SchemaField {
+            name: "area".into(),
+            field_type: FieldType::GeoShape {
+                coordinate_system: crate::geoshape::CoordinateSystem::Flat,
+            },
+            options: FieldOptions::default(),
+        };
+        flat.options.alias = Some("region".into());
+        let spherical = SchemaField {
+            name: "geo".into(),
+            field_type: FieldType::GeoShape {
+                coordinate_system: crate::geoshape::CoordinateSystem::Spherical,
+            },
+            options: FieldOptions::default(),
+        };
+        let def = IndexSchema {
+            name: "shapes".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec![],
+            fields: vec![flat, spherical],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        let store = crate::vector::new_index_store();
+        store.write().insert("shapes".into(), def);
+        let mut image = Vec::new();
+        write_kdb_image(
+            &mut image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+
+        let loaded = load_snapshot_from(image.as_slice()).unwrap();
+        let schema = &loaded.index_schemas[0];
+        assert!(matches!(
+            schema.fields[0].field_type,
+            FieldType::GeoShape {
+                coordinate_system: crate::geoshape::CoordinateSystem::Flat
+            }
+        ));
+        assert_eq!(schema.fields[0].options.alias.as_deref(), Some("region"));
+        assert!(matches!(
+            schema.fields[1].field_type,
+            FieldType::GeoShape {
+                coordinate_system: crate::geoshape::CoordinateSystem::Spherical
+            }
+        ));
     }
 
     /// `LANGUAGE` and `LANGUAGE_FIELD` come back with the index; an index
