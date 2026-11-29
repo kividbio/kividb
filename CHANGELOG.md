@@ -740,12 +740,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **`XINFO STREAM` counts a stream's nodes without walking them.** The
-  count behind `radix-tree-keys` and `radix-tree-nodes` went from node to
-  node, searched the recorded node boundaries from the first at every
-  node, and was taken twice a call, with the stream held: an `XADD` to a
-  long stream waited for it. It is now two binary searches over the
-  boundaries, taken once; a `~` trim finds where a node ends the same way.
+- **`XINFO STREAM` counts a stream's nodes with binary searches over the
+  recorded node starts, once a call; `XSETID … ENTRIESADDED` moves those
+  starts with the count, so `radix-tree-keys`, `radix-tree-nodes` and
+  `XTRIM … ~` after it answer as Redis does (#1086).**
 
 - **`FT._LIST` and `FT.TAGVALS` answer a set, and `FT.SYNDUMP` a map,
   over RESP3 (part of #1004).** As Redis 8.10.3 answers them: `FT._LIST`'s
@@ -2722,13 +2720,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   move (callgrind, 0.1%).
 
 ### Fixed
-
-- **`XSETID … ENTRIESADDED` no longer regroups a stream's entries into
-  other nodes.** KiviDB places node boundaries by the entry count, which
-  `XSETID` changes: raised, every entry fell into one node; lowered, nodes
-  opened later could start before older ones. The boundaries now move with
-  the count, so `radix-tree-keys`, `radix-tree-nodes` and `XTRIM … ~` match
-  Redis, whose nodes `XSETID` leaves alone.
 
 - **A script's error says where in the script it happened, as in Redis
   (#1054).** A runtime error keeps the `user_script:N:` Lua gives it, and
