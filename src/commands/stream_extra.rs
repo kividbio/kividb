@@ -587,17 +587,39 @@ pub(crate) fn record_append(stream: &mut StreamInner, fields: &[Field]) {
     }
 }
 
+/// `XSETID … ENTRIESADDED n`: the count changes, and every entry stays in its node.
+pub(super) fn set_entries_added(stream: &mut StreamInner, n: u64) {
+    let old = std::mem::replace(&mut stream.entries_added, n);
+    let len = stream.entries.len() as u64;
+    let first = old.saturating_sub(len);
+    let per_node = Approx::new(None).node;
+    // The nodes `node_len` assumes before the first start must move too.
+    let mut start = stream.node_starts.front().map_or(old, |&start| start);
+    while start > first {
+        start = ((start - 1) / per_node * per_node).max(first);
+        stream.node_starts.push_front(start);
+    }
+    // No start is above `old`, so this cannot underflow.
+    for start in &mut stream.node_starts {
+        *start = n.saturating_sub(old - *start);
+    }
+    // Clamped starts were all behind the oldest entry; only the last one matters.
+    let first = n.saturating_sub(len);
+    while stream.node_starts.len() > 1 && stream.node_starts[1] <= first {
+        stream.node_starts.pop_front();
+    }
+}
+
 /// How many entries are left in the node that holds the entry with ordinal
 /// `first`, out of `len` from there on.
 fn node_len(stream: &StreamInner, first: u64, len: u64, per_node: u64) -> u64 {
     // Nodes from before any were recorded (a stream loaded from disk) are
     // taken to be `stream-node-max-entries` long.
     let fixed = per_node - first % per_node;
-    let end = match stream.node_starts.front() {
-        Some(&recorded) if first >= recorded => stream
-            .node_starts
-            .iter()
-            .find(|&&start| start > first)
+    let starts = &stream.node_starts;
+    let end = match starts.front() {
+        Some(&recorded) if first >= recorded => starts
+            .get(starts.partition_point(|&start| start <= first))
             .map_or(len, |&start| start - first),
         Some(&recorded) => fixed.min(recorded - first),
         None => fixed,
@@ -640,12 +662,19 @@ impl Approx {
 /// How many nodes `stream` comes to (see `record_append`).
 pub(super) fn node_count(stream: &StreamInner) -> u64 {
     let per_node = Approx::new(None).node;
-    let len = stream.entries.len() as u64;
-    let mut at = stream.entries_added.saturating_sub(len);
+    let end = stream.entries_added;
+    let first = end.saturating_sub(stream.entries.len() as u64);
+    let starts = &stream.node_starts;
+    let recorded = starts.front().map_or(end, |&start| start.clamp(first, end));
+    // Nodes before the first recorded start are `per_node` long, as in `node_len`.
     let mut nodes = 0;
-    while at < stream.entries_added {
-        at += node_len(stream, at, stream.entries_added - at, per_node).max(1);
-        nodes += 1;
+    if first < recorded {
+        nodes += (recorded - 1) / per_node - first / per_node + 1;
+    }
+    if recorded < end {
+        let after = starts.partition_point(|&start| start <= recorded);
+        let inside = starts.partition_point(|&start| start < end);
+        nodes += 1 + inside.saturating_sub(after) as u64;
     }
     nodes
 }
@@ -1290,5 +1319,302 @@ mod tests {
             text(setid_effect(b"s", b"g", &StreamId::new(7, 1), 9)),
             "XGROUP SETID s g 7-1 ENTRIESREAD 9"
         );
+    }
+
+    fn node_len_by_scan(stream: &StreamInner, first: u64, len: u64, per_node: u64) -> u64 {
+        let fixed = per_node - first % per_node;
+        let end = match stream.node_starts.front() {
+            Some(&recorded) if first >= recorded => stream
+                .node_starts
+                .iter()
+                .find(|&&start| start > first)
+                .map_or(len, |&start| start - first),
+            Some(&recorded) => fixed.min(recorded - first),
+            None => fixed,
+        };
+        end.min(len)
+    }
+
+    fn node_count_by_walk(stream: &StreamInner) -> u64 {
+        let per_node = Approx::new(None).node;
+        let len = stream.entries.len() as u64;
+        let mut at = stream.entries_added.saturating_sub(len);
+        let mut nodes = 0;
+        while at < stream.entries_added {
+            at += node_len_by_scan(stream, at, stream.entries_added - at, per_node).max(1);
+            nodes += 1;
+        }
+        nodes
+    }
+
+    /// One `XADD`, recorded as `streams::xadd` records it.
+    fn add(s: &mut StreamInner, name: &[u8], value: &[u8]) {
+        let fields: &[Field] = &[(name, value)];
+        record_append(s, fields);
+        let next = id(s.last_id.ms + 1);
+        s.entries.push_tail(next.clone(), fields);
+        s.last_id = next;
+        s.entries_added += 1;
+    }
+
+    fn reloaded(s: &StreamInner) -> StreamInner {
+        let value =
+            crate::types::KiviDBValue::Stream(Arc::new(parking_lot::RwLock::new(s.clone())));
+        let mut out = Vec::new();
+        crate::snapshot::serialize_value(&value, &mut out).unwrap();
+        match crate::snapshot::deserialize_value(&out) {
+            Some(crate::types::KiviDBValue::Stream(loaded)) => loaded.read().clone(),
+            _ => panic!("not a stream"),
+        }
+    }
+
+    fn checked_node_count(s: &StreamInner) -> u64 {
+        let starts = &s.node_starts;
+        let added = s.entries_added;
+        // An empty stream may hold a start at the count; its next `XADD` drops it.
+        let below = |start| start < added || (start == added && s.entries.is_empty());
+        assert!(
+            starts.iter().is_sorted_by(|a, b| a < b) && starts.iter().all(|&start| below(start)),
+            "starts {starts:?}, entries added {added}"
+        );
+        let nodes = node_count(s);
+        assert_eq!(nodes, node_count_by_walk(s), "starts {:?}", s.node_starts);
+        let first = added.saturating_sub(s.entries.len() as u64);
+        let k = s.node_starts.len();
+        let near = [0, 1, k / 2, k.saturating_sub(1)]
+            .into_iter()
+            .filter_map(|i| s.node_starts.get(i))
+            .flat_map(|&start| [start.saturating_sub(1), start, start + 1]);
+        for at in std::iter::once(first).chain(near) {
+            if at < first || at >= added {
+                continue;
+            }
+            for per_node in [1, 7, 100] {
+                assert_eq!(
+                    node_len(s, at, added - at, per_node),
+                    node_len_by_scan(s, at, added - at, per_node),
+                    "at {at}, per_node {per_node}, starts {:?}",
+                    s.node_starts
+                );
+            }
+        }
+        nodes
+    }
+
+    #[test]
+    fn node_count_is_the_count_of_the_nodes_node_len_steps_through() {
+        let mut s = StreamInner::new();
+        assert_eq!(checked_node_count(&s), 0);
+        add(&mut s, b"f", b"v");
+        assert_eq!(checked_node_count(&s), 1);
+        for _ in 1..250 {
+            add(&mut s, b"f", b"v");
+        }
+        assert_eq!(s.node_starts, [0, 100, 200]);
+        assert_eq!(checked_node_count(&s), 3);
+
+        for ms in 101..=150 {
+            assert!(delete_entry(&mut s, &id(ms), TrimRefs::KeepRef));
+        }
+        assert_eq!((s.entries.len(), s.entries_added), (200, 250));
+        assert_eq!(checked_node_count(&s), 3);
+
+        // `~` takes what is left of the first node, and no more.
+        let to = TrimTo::MaxLen(120);
+        let removed = trim_stream_approx(&mut s, &to, TrimRefs::KeepRef, Approx::new(None));
+        assert_eq!((removed, s.entries.len()), (50, 150));
+        assert_eq!(s.node_starts, [0, 100, 200]);
+        assert_eq!(checked_node_count(&s), 2);
+
+        // An exact trim leaves starts behind the first entry until the next `XADD`.
+        trim_stream(&mut s, &TrimTo::MaxLen(30), TrimRefs::KeepRef);
+        assert_eq!(checked_node_count(&s), 1);
+        trim_stream(&mut s, &TrimTo::MaxLen(0), TrimRefs::KeepRef);
+        assert_eq!(checked_node_count(&s), 0);
+
+        // An emptied stream starts a node at its next entry, wherever the last one was.
+        add(&mut s, b"f", b"v");
+        assert_eq!(s.node_starts, [250]);
+        assert_eq!(checked_node_count(&s), 1);
+
+        // Entries of 300 bytes end nodes at `stream-node-max-bytes`, not at 100 entries.
+        for _ in 0..100 {
+            add(&mut s, b"f", &[b'x'; 300]);
+        }
+        assert_eq!(s.node_starts.len(), 8);
+        assert_eq!(checked_node_count(&s), 8);
+
+        // Redis keeps all 8 nodes through both `XSETID`s.
+        let starts: Vec<u64> = s.node_starts.iter().map(|&start| start + 1000).collect();
+        let raised = s.entries_added + 1000;
+        set_entries_added(&mut s, raised);
+        assert_eq!(s.node_starts, starts);
+        assert_eq!(checked_node_count(&s), 8);
+        let len = s.entries.len() as u64;
+        set_entries_added(&mut s, len);
+        assert_eq!(s.node_starts, [0, 14, 27, 40, 53, 66, 79, 92]);
+        assert_eq!(checked_node_count(&s), 8);
+    }
+
+    #[test]
+    fn set_entries_added_moves_every_start_with_the_count() {
+        let mut s = StreamInner::new();
+        for _ in 0..250 {
+            add(&mut s, b"f", b"v");
+        }
+        set_entries_added(&mut s, 250);
+        assert_eq!(s.node_starts, [0, 100, 200]);
+        set_entries_added(&mut s, 1000);
+        assert_eq!(s.node_starts, [750, 850, 950]);
+        assert_eq!(checked_node_count(&s), 3);
+
+        set_entries_added(&mut s, u64::MAX);
+        assert_eq!(
+            s.node_starts,
+            [u64::MAX - 250, u64::MAX - 150, u64::MAX - 50]
+        );
+        assert_eq!(checked_node_count(&s), 3);
+        set_entries_added(&mut s, 250);
+        assert_eq!(s.node_starts, [0, 100, 200]);
+        assert_eq!(checked_node_count(&s), 3);
+
+        trim_stream(&mut s, &TrimTo::MaxLen(0), TrimRefs::KeepRef);
+        set_entries_added(&mut s, 0);
+        assert_eq!(checked_node_count(&s), 0);
+        add(&mut s, b"f", b"v");
+        assert_eq!(s.node_starts, [0]);
+        assert_eq!(checked_node_count(&s), 1);
+    }
+
+    #[test]
+    fn a_reloaded_stream_counts_fixed_nodes_until_it_records_its_own() {
+        let mut s = StreamInner::new();
+        for i in 0..1050u32 {
+            add(&mut s, b"f", &i.to_le_bytes());
+        }
+        assert_eq!(checked_node_count(&s), 11);
+        for ms in 1..=30 {
+            delete_entry(&mut s, &id(ms), TrimRefs::KeepRef);
+        }
+        let mut s = reloaded(&s);
+        assert!(s.node_starts.is_empty());
+        assert_eq!((s.entries.len(), s.entries_added), (1020, 1050));
+        // Ordinals 30 to 1050 in nodes of 100: 30..100, ..., 1000..1050.
+        assert_eq!(checked_node_count(&s), 11);
+
+        add(&mut s, b"f", b"v");
+        assert_eq!(s.node_starts, [1050]);
+        assert_eq!(checked_node_count(&s), 12);
+        for _ in 0..150 {
+            add(&mut s, b"f", b"v");
+        }
+        assert_eq!(s.node_starts, [1050, 1150]);
+        assert_eq!(checked_node_count(&s), 13);
+
+        // Fixed nodes 30..100 and 100..200 go whole; the next would leave too few.
+        let to = TrimTo::MaxLen(1000);
+        let removed = trim_stream_approx(&mut s, &to, TrimRefs::KeepRef, Approx::new(None));
+        assert_eq!((removed, s.entries.len()), (170, 1001));
+        assert_eq!(checked_node_count(&s), 11);
+    }
+
+    #[test]
+    fn set_entries_added_keeps_the_nodes_a_reloaded_stream_assumes() {
+        let mut s = StreamInner::new();
+        for _ in 0..300 {
+            add(&mut s, b"f", b"v");
+        }
+        for ms in 1..=30 {
+            assert!(delete_entry(&mut s, &id(ms), TrimRefs::KeepRef));
+        }
+        let mut s = reloaded(&s);
+        assert!(s.node_starts.is_empty());
+        assert_eq!(checked_node_count(&s), 3);
+
+        // Values from Redis 8.10.3, through `DEBUG RELOAD`, which keeps its nodes.
+        set_entries_added(&mut s, 270);
+        assert_eq!(s.node_starts, [0, 70, 170]);
+        assert_eq!(checked_node_count(&s), 3);
+        for _ in 0..100 {
+            add(&mut s, b"f", b"v");
+        }
+        assert_eq!(checked_node_count(&s), 4);
+        let to = TrimTo::MaxLen(300);
+        let removed = trim_stream_approx(&mut s, &to, TrimRefs::KeepRef, Approx::new(None));
+        assert_eq!((removed, s.entries.len()), (70, 300));
+        assert_eq!(checked_node_count(&s), 3);
+        set_entries_added(&mut s, 5000);
+        assert_eq!(checked_node_count(&s), 3);
+        let to = TrimTo::MaxLen(150);
+        let removed = trim_stream_approx(&mut s, &to, TrimRefs::KeepRef, Approx::new(None));
+        assert_eq!((removed, s.entries.len()), (100, 200));
+        assert_eq!(checked_node_count(&s), 2);
+    }
+
+    #[test]
+    fn set_entries_added_moves_no_node_over_seeded_histories() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let value = [b'x'; 400];
+        for seed in 0..24 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            // `t` has the history of `s` without its `XSETID`s.
+            let (mut s, mut t) = (StreamInner::new(), StreamInner::new());
+            for _ in 0..300 {
+                match rng.gen_range(0..100) {
+                    0..50 => {
+                        let name: &[u8] = if rng.gen_bool(0.8) { b"f" } else { b"g" };
+                        for _ in 0..rng.gen_range(1..40) {
+                            let value = &value[..rng.gen_range(0..400)];
+                            add(&mut s, name, value);
+                            add(&mut t, name, value);
+                        }
+                    }
+                    50..62 => {
+                        let len = s.entries.len();
+                        if len > 0 {
+                            let victim = s.entries.nth_id(rng.gen_range(0..len)).unwrap();
+                            assert!(delete_entry(&mut s, &victim, TrimRefs::KeepRef));
+                            assert!(delete_entry(&mut t, &victim, TrimRefs::KeepRef));
+                        }
+                    }
+                    62..75 => {
+                        let to = TrimTo::MaxLen(rng.gen_range(0..=s.entries.len() as u64));
+                        let limit =
+                            [None, Some(0), Some(rng.gen_range(1..300))][rng.gen_range(0..3)];
+                        let approx = Approx::new(limit);
+                        assert_eq!(
+                            trim_stream_approx(&mut s, &to, TrimRefs::KeepRef, approx),
+                            trim_stream_approx(&mut t, &to, TrimRefs::KeepRef, approx)
+                        );
+                    }
+                    75..81 => {
+                        let to = TrimTo::MaxLen(rng.gen_range(0..=s.entries.len() as u64));
+                        trim_stream(&mut s, &to, TrimRefs::KeepRef);
+                        trim_stream(&mut t, &to, TrimRefs::KeepRef);
+                    }
+                    81..95 => {
+                        let (len, added) = (s.entries.len() as u64, s.entries_added);
+                        let n = match rng.gen_range(0..4) {
+                            0 => len,
+                            1 => added,
+                            2 => rng.gen_range(len..added + 500),
+                            _ => i64::MAX as u64 - rng.gen_range(0..1000),
+                        };
+                        set_entries_added(&mut s, n);
+                    }
+                    95..98 => {
+                        // A reload realigns nodes to the count, so `t` restarts from `s`.
+                        s = reloaded(&s);
+                        t = s.clone();
+                    }
+                    _ => {
+                        trim_stream(&mut s, &TrimTo::MaxLen(0), TrimRefs::KeepRef);
+                        trim_stream(&mut t, &TrimTo::MaxLen(0), TrimRefs::KeepRef);
+                    }
+                }
+                assert_eq!(s.entries.len(), t.entries.len());
+                assert_eq!(checked_node_count(&s), checked_node_count(&t));
+            }
+        }
     }
 }
