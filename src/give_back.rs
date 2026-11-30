@@ -88,10 +88,7 @@ const MIN_DRIFT: usize = 16 << 20;
 const IDLE_OPS: u64 = 100;
 /// The builds with mimalloc: commands and new connections in the last
 /// second from which the server counts as busy (see [`idle_after_busy`]).
-#[cfg_attr(
-    not(all(target_os = "linux", feature = "mimalloc")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
 const BUSY_OPS: u64 = 1_000;
 
 /// `allocator-give-back`.
@@ -147,10 +144,7 @@ pub fn idle(ops_last_second: u64, lazyfree_pending: u64) -> bool {
 /// idle once more. One that serves between the two all the time, 150
 /// commands a second say, never hands back this way: each worker serving it
 /// calls into mimalloc often, which then gives the pages back itself.
-#[cfg_attr(
-    not(all(target_os = "linux", feature = "mimalloc")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
 pub fn idle_after_busy(busy: &mut bool, ops: u64, lazyfree_pending: u64) -> bool {
     if ops >= BUSY_OPS {
         *busy = true;
@@ -397,7 +391,11 @@ mod mimalloc_workers {
         let round = told << 16;
         let mut met = MET.load(Ordering::Acquire);
         loop {
-            let next = if (met & !0xffff) == round { met + 1 } else { round | 1 };
+            let next = if (met & !0xffff) == round {
+                met + 1
+            } else {
+                round | 1
+            };
             match MET.compare_exchange_weak(met, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     met = next;
@@ -407,7 +405,10 @@ mod mimalloc_workers {
             }
         }
         let until = Instant::now() + MEET_FOR;
-        while (met & !0xffff) == round && ((met & 0xffff) as usize) < workers && Instant::now() < until {
+        while (met & !0xffff) == round
+            && ((met & 0xffff) as usize) < workers
+            && Instant::now() < until
+        {
             std::thread::sleep(Duration::from_micros(50));
             met = MET.load(Ordering::Acquire);
         }

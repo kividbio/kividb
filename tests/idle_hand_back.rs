@@ -19,7 +19,7 @@ use common::start_verified;
 
 const KEYS: usize = 2_000;
 const VALUE: usize = 12_000;
-const CONNS: usize = 250;
+const CONNS: usize = 500;
 const GETS: usize = 20;
 const ROUNDS: usize = 3;
 
@@ -31,6 +31,19 @@ fn io_models() -> &'static [&'static str] {
     }
 }
 
+/// A directory of its own for each server: nothing loaded at start.
+fn fresh_dir() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "kividb-idle-hand-back-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn spawn(port: u16, model: &str, give_back: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_kividb"))
         .args([
@@ -39,12 +52,14 @@ fn spawn(port: u16, model: &str, give_back: &str) -> Child {
             "--bind",
             "127.0.0.1",
             "--threads",
-            "2",
+            "4",
             "--io-model",
             model,
             "--allocator-give-back",
             give_back,
         ])
+        .arg("--dir")
+        .arg(fresh_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -175,8 +190,13 @@ fn burst(pid: u32, port: u16) -> (u64, u64) {
     (before, after)
 }
 
+/// One test at a time: each holds 500 connections open, and RSS is
+/// measured against what the other's server does not take.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn idle_workers_hand_their_free_pages_back() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for model in io_models() {
         let (mut child, port) = start_verified(|port| spawn(port, model, "yes"));
         let pid = child.id();
@@ -197,6 +217,7 @@ fn idle_workers_hand_their_free_pages_back() {
 
 #[test]
 fn memory_purge_hands_back_on_every_worker() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for model in io_models() {
         let (mut child, port) = start_verified(|port| spawn(port, model, "no"));
         let pid = child.id();
