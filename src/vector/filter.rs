@@ -1146,6 +1146,7 @@ impl<'a> Parser<'a> {
                 &query,
                 budget,
                 &mut self.shapes.room,
+                self.shapes.allowance.bytes,
             )?
         };
         Ok(Filter::GeoShape {

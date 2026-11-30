@@ -471,6 +471,17 @@ done when the index is not busiest.
 A scan the query's timeout cuts returns the nearest of the candidates it reached, as it
 does without the pass.
 
+### GEOSHAPE query work
+
+`search-geoshape-max-steps` (in the configuration file; `CONFIG GET` and `CONFIG SET` take it)
+is how many steps the GEOSHAPE clauses of one query may take together: shapes looked at,
+pairs of segments compared, and segments a point is located by. The default, 134,217,728, is
+about a second of one worker for the costliest shapes measured (a release build on a 4-CPU
+Azure D4s_v5). It applies at `TIMEOUT 0` too: a query that needs more answers an error. `FT.HYBRID`
+gives each of its two queries half, and `MULTI`/`EXEC` or a script run alone a sixteenth, since
+every other command waits for those. It takes 1 to 1,099,511,627,776. See
+[SEARCH.md](SEARCH.md#geoshape-fields).
+
 ### Search index threads
 
 `--search-index-threads` (`search-index-threads` in the configuration file; read at startup,

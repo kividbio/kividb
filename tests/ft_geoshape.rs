@@ -1042,16 +1042,39 @@ fn a_shape_clause_is_bounded() {
         failures(&mut c, "l").2,
         "SEARCH_VALUE_BAD Error indexing geoshape: a shape may have at most 32768 points"
     );
-    // 300 documents of 1000 points, measured against a query of 1000: more
-    // than a query's 2^28 steps, refused at TIMEOUT 0 as without it; a short
-    // TIMEOUT stops it sooner.
-    let doc = circle(1000, 10.0);
-    for i in 0..300 {
+    // 20 documents of 200 points, measured against a query of 200: some
+    // 320,000 steps each, more than the 1,000,000 a query is let take here
+    // (`search-geoshape-max-steps`), refused at TIMEOUT 0 as without it; a
+    // short TIMEOUT stops it sooner.
+    let doc = circle(200, 10.0);
+    for i in 0..20 {
         c.cmds(&["HSET", &format!("l:{i}"), "g", &doc]);
     }
-    let query = circle(1000, 30.0);
+    let query = circle(200, 30.0);
+    assert_eq!(
+        c.cmds(&["CONFIG", "GET", "search-geoshape-max-steps"])
+            .arr()[1]
+            .s(),
+        "134217728"
+    );
+    assert!(matches!(
+        c.cmds(&["CONFIG", "SET", "search-geoshape-max-steps", "0"]),
+        R::Error(_)
+    ));
+    assert_eq!(
+        c.cmds(&["CONFIG", "SET", "search-geoshape-max-steps", "1000000"]),
+        R::Str("OK".into())
+    );
     let reply = shape_query(&mut c, "l", "@g:[WITHIN $q]", &query);
-    assert!(reply.err().contains("steps"), "{reply:?}");
+    assert_eq!(
+        reply.err(),
+        "SEARCH_GENERIC Geoshape query needs more than 1000000 steps: use a smaller shape or \
+         narrow the query"
+    );
+    // With the default again, the documents are measured whole; a TIMEOUT
+    // of 1 ms ends that first.
+    c.cmds(&["CONFIG", "SET", "search-geoshape-max-steps", "134217728"]);
+    assert_eq!(found(&mut c, "l", "WITHIN", &query).len(), 20);
     let timed = c.cmds(&[
         "FT.SEARCH",
         "l",
@@ -1068,7 +1091,7 @@ fn a_shape_clause_is_bounded() {
     assert_eq!(timed.err(), "Timeout limit was reached");
     // A query its shapes' boxes settle costs no measuring.
     assert_eq!(found(&mut c, "l", "WITHIN", "POINT(0 0)").len(), 0);
-    assert_eq!(found(&mut c, "l", "DISJOINT", "POINT(0 0)").len(), 300);
+    assert_eq!(found(&mut c, "l", "DISJOINT", "POINT(0 0)").len(), 20);
     // And a server that answered those still answers.
     assert_eq!(c.cmds(&["PING"]), R::Str("PONG".into()));
 }
@@ -1092,12 +1115,16 @@ fn a_query_s_shape_clauses_share_one_budget() {
         "GEOSHAPE",
         "FLAT",
     ]);
-    let doc = circle(1000, 10.0);
-    for i in 0..25 {
+    // Five documents of 200 points against a query of 200: some 1,600,000
+    // steps a clause, within the 2,500,000 a query is let take here once,
+    // and not twice.
+    let doc = circle(200, 10.0);
+    for i in 0..5 {
         c.cmds(&["HSET", &format!("m:{i}"), "g", &doc]);
     }
-    let query = circle(1000, 30.0);
-    assert_eq!(found(&mut c, "m", "WITHIN", &query).len(), 25);
+    c.cmds(&["CONFIG", "SET", "search-geoshape-max-steps", "2500000"]);
+    let query = circle(200, 30.0);
+    assert_eq!(found(&mut c, "m", "WITHIN", &query).len(), 5);
     let twice = shape_query(&mut c, "m", "@g:[WITHIN $q] @g:[WITHIN $q]", &query);
     assert!(twice.err().contains("steps"), "{twice:?}");
     let many = vec!["@g:[INTERSECTS $q]"; 17].join(" ");
@@ -1108,7 +1135,7 @@ fn a_query_s_shape_clauses_share_one_budget() {
     let sixteen = vec!["@g:[DISJOINT $q]"; 16].join(" ");
     assert_eq!(
         keys(&shape_query(&mut c, "m", &sixteen, "POINT(0 0)")).len(),
-        25
+        5
     );
     // FT.HYBRID and FT.AGGREGATE read theirs within the same limits.
     let agg = c.cmds(&[

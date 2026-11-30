@@ -1725,6 +1725,21 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
                      - argument must be between 2 and 4294967295 inclusive",
                 )),
             },
+            // The steps one query's GEOSHAPE clauses may take together
+            // (see `vector::shape::MAX_STEPS`).
+            "search-geoshape-max-steps" => match value.parse::<u64>() {
+                Ok(steps) if crate::vector::shape::MAX_STEPS_RANGE.contains(&steps) => {
+                    crate::vector::shape::MAX_STEPS
+                        .store(steps, std::sync::atomic::Ordering::Relaxed);
+                    Some(resp_simple("OK"))
+                }
+                _ => Some(resp_error(&format!(
+                    "ERR CONFIG SET failed (possibly related to argument \
+                     'search-geoshape-max-steps') - argument must be between {} and {} inclusive",
+                    crate::vector::shape::MAX_STEPS_RANGE.start(),
+                    crate::vector::shape::MAX_STEPS_RANGE.end()
+                ))),
+            },
             // The dialect a query that names none is read in: `FT.CONFIG`'s
             // `DEFAULT_DIALECT` under Redis 8's name.
             "search-default-dialect" => match value.parse::<u64>() {
@@ -2570,6 +2585,12 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         (
             "search-min-stem-len",
             crate::commands::search_tools::config_value("MINSTEMLEN"),
+        ),
+        (
+            "search-geoshape-max-steps",
+            crate::vector::shape::MAX_STEPS
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
         ),
         (
             "hll-write-format",

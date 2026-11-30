@@ -130,9 +130,12 @@ FT.SEARCH shapes "@geom:[WITHIN $area]" PARAMS 2 area "POLYGON((-1 -1, 11 -1, 11
 - **Limits:** a shape has at most 32,768 points. Checking a polygon takes at
   most 16,777,216 steps (pairs of its segments, and the points its holes
   are located by). A query has at most 16 shape clauses. Its shape clauses
-  together take at most 268,435,456 steps (shapes looked at, segment pairs,
+  together take at most 134,217,728 steps (shapes looked at, segment pairs,
   point tests) over the documents they measure, `TIMEOUT 0` too, and the
-  query answers an error past that; a `TIMEOUT` ends them sooner, with
+  query answers an error past that. That is about a second of one worker
+  for the costliest shapes (a release build on a 4-CPU Azure D4s_v5), and
+  `search-geoshape-max-steps` (`CONFIG SET`, the configuration file) sets
+  it; a `TIMEOUT` ends them sooner, with
   `Timeout limit was reached`. In `MULTI`/`EXEC` and in a script run alone,
   where every other command waits for it, the steps are a sixteenth of
   that. `FT.HYBRID` gives each of its two queries half. What the clauses

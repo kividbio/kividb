@@ -29,9 +29,15 @@ pub const MAX_POINTS: usize = 32_768;
 /// compared, and segments a hole's point is located by.
 const CHECK_STEPS: u64 = 1 << 24;
 /// The most steps one query's shape clauses together may take over all the
-/// shapes they measure: shapes looked at, segment pairs compared, and
-/// segments a point is located by.
-pub const QUERY_STEPS: u64 = 1 << 28;
+/// shapes they measure, by default: shapes looked at, segment pairs
+/// compared, and segments a point is located by. `search-geoshape-max-steps`
+/// sets it ([`MAX_STEPS`]). About a second of one worker in a release
+/// build on a 4-CPU Azure D4s_v5, for the costliest shapes measured.
+pub const QUERY_STEPS: u64 = 1 << 27;
+/// What `search-geoshape-max-steps` holds: a query's steps.
+pub static MAX_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(QUERY_STEPS);
+/// The least and the most `search-geoshape-max-steps` takes.
+pub const MAX_STEPS_RANGE: std::ops::RangeInclusive<u64> = 1..=(1 << 40);
 /// The most shape clauses one query may have.
 pub const MAX_CLAUSES: usize = 16;
 /// The most bytes one query's shape clauses may keep of their answers
@@ -1041,7 +1047,7 @@ pub struct Allowance {
 impl Default for Allowance {
     fn default() -> Self {
         Self {
-            steps: QUERY_STEPS,
+            steps: MAX_STEPS.load(std::sync::atomic::Ordering::Relaxed),
             clauses: MAX_CLAUSES,
             bytes: VERDICT_BYTES,
         }
@@ -1179,8 +1185,14 @@ fn relate(
                 .unwrap_or(*c1)
             };
             if reach(centre) > REACH {
-                // Not met with the limits `parse` keeps: decided as apart.
-                return Ok(predicate == Predicate::Disjoint);
+                // Not met with the limits `parse` keeps on every SPHERICAL
+                // shape; were it, the pair could not be decided, and the
+                // query says so rather than guess.
+                return Err(
+                    "SEARCH_VALUE_BAD Error querying geoshape index: two SPHERICAL shapes too \
+                     far apart to compare"
+                        .into(),
+                );
             }
             let plane = Gnomonic::at(centre);
             if let (Spherical::Point(p), Spherical::Point(q)) = (d, q) {
@@ -1237,8 +1249,8 @@ impl Verdicts {
     }
 }
 
-/// The answer when a query's shape clauses would keep more than
-/// [`VERDICT_BYTES`] (or its share of them).
+/// The answer when a query's shape clauses would keep more than the
+/// `bytes` of answers its allowance gives them.
 pub fn too_many(bytes: usize) -> String {
     format!(
         "SEARCH_GENERIC Geoshape query matches more documents than its {bytes} bytes of answers \
@@ -1265,6 +1277,7 @@ pub fn resolve(
     query: &Shape,
     budget: &mut Budget,
     room: &mut usize,
+    limit: usize,
 ) -> Result<Verdicts, String> {
     let mut out = Verdicts::default();
     let mut start = 0usize;
@@ -1297,7 +1310,7 @@ pub fn resolve(
             }
         }
         if out.ids.bytes() + out.digests.len() * std::mem::size_of::<u128>() > *room {
-            return Err(too_many(VERDICT_BYTES));
+            return Err(too_many(limit));
         }
     }
     out.digests.sort_unstable();
@@ -1803,6 +1816,7 @@ mod tests {
             &query,
             &mut Budget::new(None),
             &mut room,
+            1 << 20,
         )
         .unwrap();
         assert_eq!(found.ids().count(), 11);
@@ -1816,6 +1830,7 @@ mod tests {
             &query,
             &mut Budget::new(None),
             &mut room,
+            1 << 20,
         );
         assert!(refused.unwrap_err().contains("narrow the query"));
         // The budget is the query's, over its clauses: spent, it stays spent.
@@ -1828,7 +1843,8 @@ mod tests {
                 Predicate::Intersects,
                 &query,
                 &mut budget,
-                &mut room
+                &mut room,
+                1 << 20,
             )
             .is_ok()
         );
@@ -1839,7 +1855,8 @@ mod tests {
                 Predicate::Intersects,
                 &query,
                 &mut budget,
-                &mut room
+                &mut room,
+                1 << 20,
             )
             .unwrap_err()
             .contains("steps")
