@@ -400,7 +400,8 @@ fn split_quoted(line: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// it runs, so the loop cannot look at the buffer again until it is done;
 /// and putting a quoted inline request into the other form where it stands
 /// (see [`next_request`]) makes it longer, or with escapes shorter, and
-/// moves what is behind it. [`Progress::next_request`] moves these with it.
+/// moves what is behind it. [`Progress::next_inline_request`] moves these
+/// with it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lengths {
     /// The buffer's length.
@@ -469,14 +470,14 @@ pub struct Progress {
 impl Progress {
     /// [`next_request`], from where the last look at this request stopped.
     /// A client that has not `authenticated` is held to Redis's limits for one.
-    /// `lengths`, the caller's of `buf`, are moved with what a quoted inline
-    /// request's other form moves.
+    /// A caller that keeps [`Lengths`] of `buf` reads an inline request
+    /// (one that does not begin with `*`) with
+    /// [`next_inline_request`](Self::next_inline_request) instead.
     pub fn next_request<'a>(
         &mut self,
         buf: &'a mut Vec<u8>,
         at: usize,
         authenticated: bool,
-        lengths: &mut Lengths,
     ) -> Result<Option<Request<'a>>, ProtocolError> {
         if buf.get(at) == Some(&b'*') {
             if self.waiting || !authenticated {
@@ -503,19 +504,31 @@ impl Progress {
             }
             Ok(request)
         } else {
-            let has_request_bytes = at < buf.len();
-            if let Some((line, framed)) = frame_quoted(buf, at)? {
-                lengths.rewritten(at, line, framed, buf.len(), buf.capacity());
-            }
-            let request = parse_request(&buf[at..]);
-            if matches!(request, Ok(None)) && has_request_bytes {
-                self.waiting = true;
-                self.private_query_buffer = true;
-            } else {
-                self.clear_request_scan();
-            }
-            request
+            self.next_inline_request(buf, at, &mut Lengths::default())
         }
+    }
+
+    /// [`next_request`](Self::next_request) of the inline request at `at`.
+    /// `lengths`, the caller's of `buf`, are moved with what putting a
+    /// quoted request into the other form moves.
+    pub fn next_inline_request<'a>(
+        &mut self,
+        buf: &'a mut Vec<u8>,
+        at: usize,
+        lengths: &mut Lengths,
+    ) -> Result<Option<Request<'a>>, ProtocolError> {
+        let has_request_bytes = at < buf.len();
+        if let Some((line, framed)) = frame_quoted(buf, at)? {
+            lengths.rewritten(at, line, framed, buf.len(), buf.capacity());
+        }
+        let request = parse_request(&buf[at..]);
+        if matches!(request, Ok(None)) && has_request_bytes {
+            self.waiting = true;
+            self.private_query_buffer = true;
+        } else {
+            self.clear_request_scan();
+        }
+        request
     }
 
     fn waiting_for(&mut self, at: usize, left: i64) {
@@ -976,7 +989,7 @@ mod inline_line_ending_tests {
             for chunk in request.chunks(piece) {
                 buf.extend_from_slice(chunk);
                 while let Some((consumed, args)) =
-                    progress.next_request(&mut buf, at, true, &mut Lengths::default()).unwrap()
+                    progress.next_request(&mut buf, at, true).unwrap()
                 {
                     got.push(args.iter().map(|a| a.to_vec()).collect::<Vec<_>>());
                     at += consumed;
@@ -1015,9 +1028,12 @@ mod inline_line_ending_tests {
         let mut at = 0;
         let mut got = Vec::new();
         while at < lengths.presented
-            && let Some((consumed, args)) = progress
-                .next_request(&mut buf, at, true, &mut lengths)
-                .unwrap()
+            && let Some((consumed, args)) = if buf[at] == b'*' {
+                progress.next_request(&mut buf, at, true)
+            } else {
+                progress.next_inline_request(&mut buf, at, &mut lengths)
+            }
+            .unwrap()
         {
             got.push(args.iter().map(|a| a.to_vec()).collect::<Vec<_>>());
             at += consumed;
@@ -1051,7 +1067,7 @@ mod inline_line_ending_tests {
                 free: buf.capacity() - buf.len(),
             };
             let (consumed, _) = Progress::default()
-                .next_request(&mut buf, 0, true, &mut lengths)
+                .next_inline_request(&mut buf, 0, &mut lengths)
                 .unwrap()
                 .unwrap();
             assert!(lengths.presented <= consumed, "{line}");
@@ -1064,21 +1080,21 @@ mod inline_line_ending_tests {
     fn a_client_that_has_not_authenticated_is_held_to_redis_limits() {
         let mut progress = Progress::default();
         let mut buf = b"*11\r\n".to_vec();
-        let err = progress.next_request(&mut buf, 0, false, &mut Lengths::default()).unwrap_err();
+        let err = progress.next_request(&mut buf, 0, false).unwrap_err();
         assert!(err.contains("unauthenticated multibulk length"), "{err}");
 
         let mut progress = Progress::default();
         let mut buf = b"*2\r\n$4\r\nAUTH\r\n$16385\r\n".to_vec();
-        let err = progress.next_request(&mut buf, 0, false, &mut Lengths::default()).unwrap_err();
+        let err = progress.next_request(&mut buf, 0, false).unwrap_err();
         assert!(err.contains("unauthenticated bulk length"), "{err}");
 
         // Once authenticated, neither is a limit.
         let mut progress = Progress::default();
         let mut buf = b"*11\r\n".to_vec();
-        assert!(progress.next_request(&mut buf, 0, true, &mut Lengths::default()).unwrap().is_none());
+        assert!(progress.next_request(&mut buf, 0, true).unwrap().is_none());
         let mut buf = b"*2\r\n$4\r\nAUTH\r\n$3\r\npwd\r\n".to_vec();
         let mut progress = Progress::default();
-        assert!(progress.next_request(&mut buf, 0, false, &mut Lengths::default()).unwrap().is_some());
+        assert!(progress.next_request(&mut buf, 0, false).unwrap().is_some());
     }
 
     #[test]
@@ -1186,7 +1202,7 @@ mod inline_line_ending_tests {
 
         assert!(
             progress
-                .next_request(&mut buffer, 0, true, &mut Lengths::default())
+                .next_request(&mut buffer, 0, true)
                 .unwrap()
                 .is_none()
         );
@@ -1197,7 +1213,7 @@ mod inline_line_ending_tests {
         // must not ask the caller to reserve that same span again.
         assert!(
             progress
-                .next_request(&mut buffer, 0, true, &mut Lengths::default())
+                .next_request(&mut buffer, 0, true)
                 .unwrap()
                 .is_none()
         );
@@ -1213,7 +1229,7 @@ mod inline_line_ending_tests {
         let mut progress = Progress::default();
 
         let (_, args) = progress
-            .next_request(&mut request, 0, true, &mut Lengths::default())
+            .next_request(&mut request, 0, true)
             .unwrap()
             .expect("complete request");
 
