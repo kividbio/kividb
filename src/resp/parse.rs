@@ -470,9 +470,11 @@ pub struct Progress {
 impl Progress {
     /// [`next_request`], from where the last look at this request stopped.
     /// A client that has not `authenticated` is held to Redis's limits for one.
-    /// A caller that keeps [`Lengths`] of `buf` looks at the first byte
-    /// itself, and reads with [`next_resp_request`](Self::next_resp_request)
-    /// or [`next_inline_request`](Self::next_inline_request).
+    /// The connection loops, which keep [`Lengths`] of `buf`, look at the
+    /// first byte themselves, and read with
+    /// [`next_resp_request`](Self::next_resp_request) or
+    /// [`next_inline_request`](Self::next_inline_request).
+    #[cfg(test)]
     pub fn next_request<'a>(
         &mut self,
         buf: &'a mut Vec<u8>,
@@ -486,8 +488,9 @@ impl Progress {
         }
     }
 
-    /// [`next_request`](Self::next_request) of the request at `at`, which
-    /// begins with `*`.
+    /// The request at `at`, which begins with `*`, from where the last look
+    /// at it stopped. A client that has not `authenticated` is held to
+    /// Redis's limits for one.
     #[inline]
     pub fn next_resp_request<'a>(
         &mut self,
@@ -520,7 +523,7 @@ impl Progress {
         Ok(request)
     }
 
-    /// [`next_request`](Self::next_request) of the inline request at `at`.
+    /// The inline request at `at` (see [`next_request`]).
     /// `lengths`, the caller's of `buf`, are moved with what putting a
     /// quoted request into the other form moves.
     pub fn next_inline_request<'a>(
