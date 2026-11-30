@@ -18,6 +18,7 @@ pub mod digest;
 pub(crate) mod keydb;
 pub mod replica_client; // Step 4 lives here
 pub mod script_feed;
+pub mod stale;
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -1442,6 +1443,7 @@ impl ReplState {
         // or not: the markers its hub has kept must be this node's own.
         self.slot_imports_event(SlotImportsEvent::Promoted);
         self.slave_mode.store(false, Ordering::Release);
+        stale::note_role(false);
         *self.master_addr.write() = None;
         *self.role.write() = "master".into();
         // A master has no upstream link. Leaving these set would have a later
@@ -1547,6 +1549,7 @@ impl ReplState {
             }
         }
         self.slave_mode.store(true, Ordering::Release);
+        stale::note_role(true);
         // Unknown until this replica's handshake reads its master's INFO.
         self.master_keeps_vset_quant.store(false, Ordering::Relaxed);
         *self.role.write() = "slave".into();

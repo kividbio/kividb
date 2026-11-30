@@ -771,6 +771,55 @@ fn shut_down(listener: &tokio_uring::net::TcpListener) {
     }
 }
 
+/// `tcp-keepalive`: how many seconds a client's connection may be silent
+/// before the kernel starts to probe it, 300 as in Redis; 0 leaves the
+/// kernel's keepalive off. Read as each connection is accepted, so a
+/// `CONFIG SET` applies to the connections accepted after it, as in Redis.
+pub static TCP_KEEPALIVE_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(300);
+
+/// TCP keepalive on a client's socket just accepted, as Redis sets it: the
+/// first probe after `tcp-keepalive` seconds of silence and, where the
+/// system lets them be set, the next ones a third of that apart, and the
+/// connection given up after three unanswered. A peer that has gone without
+/// closing its connection is then found, and the connection closed. Nothing
+/// is set with `tcp-keepalive 0`.
+pub fn keep_alive(socket: socket2::SockRef<'_>) {
+    let secs = TCP_KEEPALIVE_SECS.load(Ordering::Relaxed);
+    if secs == 0 {
+        return;
+    }
+    let keepalive = socket2::TcpKeepalive::new().with_time(std::time::Duration::from_secs(secs));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive.with_interval(std::time::Duration::from_secs((secs / 3).max(1)));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "macos",
+        target_os = "ios",
+    ))]
+    let keepalive = keepalive.with_retries(3);
+    if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
+        crate::log_throttled!(
+            60,
+            crate::loglevel::WARN,
+            "tcp-keepalive {secs}: cannot set it on a client's connection: {e}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

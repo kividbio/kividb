@@ -1521,10 +1521,30 @@ fn refused_while_loading(name: &str) -> bool {
 }
 
 /// With a restricted user connected: the refusal of the command if its user
-/// may not run it, or touch its keys or channels.
+/// may not run it, or touch its keys or channels. And on a replica with
+/// `replica-serve-stale-data no`, which counts as one more such client
+/// (`replication::stale`): `-MASTERDOWN` while its link to its master is
+/// not up, for a command that is not answered then. The ACL is asked first,
+/// as Redis asks it first.
 #[cold]
 #[inline(never)]
 fn acl_refusal(ctx: &Ctx, name: &str) -> Option<Vec<u8>> {
+    if (crate::acl::RESTRICTED_CMD_CLIENTS.load(Ordering::Relaxed)
+        > crate::replication::stale::counted()
+        || crate::acl::RESTRICTED_KEY_CLIENTS.load(Ordering::Relaxed) > 0)
+        && let Some(refusal) = acl_denial(ctx, name)
+    {
+        return Some(refusal);
+    }
+    if ctx.apply_replication {
+        return None;
+    }
+    crate::replication::stale::refusal(ctx.repl_state, name, ctx.cmd.as_slice())
+}
+
+/// The refusal of the command if its user may not run it, or touch its keys
+/// or channels.
+fn acl_denial(ctx: &Ctx, name: &str) -> Option<Vec<u8>> {
     // The command, every key it names (`keyspec` knows where they are)
     // and every channel, under the user's rules or one of its selectors.
     let denied = ctx

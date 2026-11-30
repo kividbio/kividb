@@ -64,6 +64,12 @@ pub struct Activity {
     /// Written only by the connection's own loop (or the script it is
     /// waiting on), so each is a load and a store, no locked instruction.
     io: [AtomicU64; 7],
+    /// When the idle sweep ([`ClientRegistryInner::close_idle`]) last saw
+    /// the connection in a command (blocked in one included), on the clock
+    /// of `last_interaction`. Written only by the sweep: a command that runs
+    /// longer than `timeout` is not idle, and its client is given the full
+    /// `timeout` from the end of it.
+    busy_seen: AtomicU64,
     /// `CLIENT LIST`'s `multi` and `watch` (#158): the commands queued in the
     /// transaction, plus one (0 outside one), in the high half; the keys
     /// watched in the low. Written by the connection's loop as its replies go
@@ -89,6 +95,11 @@ pub const REPLY_OUTPUT_SHOWN_FROM: usize = 64 * 1024;
 
 /// Clients blocked in a command with a timeout: `clients_in_timeout_table`.
 static IN_TIMEOUT_TABLE: AtomicU64 = AtomicU64::new(0);
+
+/// `timeout`: the seconds a normal client may stay idle before it is
+/// closed; 0 (the default) never closes one. See
+/// [`ClientRegistryInner::close_idle`].
+pub static IDLE_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(0);
 
 const IO_NET_IN: usize = 0;
 const IO_NET_OUT: usize = 1;
@@ -459,6 +470,22 @@ impl Activity {
     /// elapsed-time arithmetic can be checked without waiting on a clock.
     fn idle_seconds_at(&self, now: u64) -> u64 {
         now.saturating_sub(self.last_interaction.load(Ordering::Relaxed))
+    }
+
+    /// Whether `timeout` closes the connection at clock reading `now`: idle
+    /// for more than `limit` seconds, counted from its last read or from the
+    /// last time the sweep saw it in a command, whichever is later. A
+    /// connection in a command now is not idle, and is noted as seen so.
+    fn idle_past(&self, now: u64, limit: u64) -> bool {
+        if self.io(IO_RUNNING) != 0 {
+            self.busy_seen.store(now, Ordering::Relaxed);
+            return false;
+        }
+        let since = self
+            .last_interaction
+            .load(Ordering::Relaxed)
+            .max(self.busy_seen.load(Ordering::Relaxed));
+        now.saturating_sub(since) > limit
     }
 
     /// The monotonic reading this activity last recorded, for tests and for
@@ -1412,6 +1439,51 @@ impl ClientRegistryInner {
         }
     }
 
+    /// `timeout`: close the clients idle for more than `limit` seconds, as
+    /// `CLIENT KILL` closes them, and say how many. As in Redis, not a
+    /// replica, a master's link or a `MONITOR`, nor a client blocked in a
+    /// command, subscribed to anything, or in the middle of a command; a
+    /// client in a transaction or watching keys is closed like any other.
+    /// Asked under the read lock, and again under the write lock for those
+    /// it found, so that one that has woken meanwhile is left alone.
+    pub fn close_idle(&self, limit: u64) -> usize {
+        fn closes(client: &ClientInfo, now: u64, limit: u64) -> bool {
+            client.flags == "N"
+                && !client.blocked
+                && client.subscriptions.iter().all(|n| *n == 0)
+                && client.kill_tx.is_some()
+                && client.activity.idle_past(now, limit)
+        }
+        let now = now_seconds();
+        let idle: Vec<u64> = self
+            .clients
+            .read()
+            .values()
+            .filter(|client| closes(client, now, limit))
+            .map(|client| client.id)
+            .collect();
+        if idle.is_empty() {
+            return 0;
+        }
+        let mut clients = self.clients.write();
+        let mut closed = 0;
+        for id in idle {
+            let Some(client) = clients.get_mut(&id) else {
+                continue;
+            };
+            if !closes(client, now, limit) {
+                continue;
+            }
+            if let Some(tx) = client.kill_tx.take() {
+                log_verbose!("Closing idle client id={} ({})", client.id, client.addr);
+                let _ = tx.send(());
+                closed += 1;
+            }
+            Self::no_longer_tracking(clients.remove(&id));
+        }
+        closed
+    }
+
     pub fn kill_matching(&self, filter: &ClientFilter, me: u64) -> (usize, bool) {
         let mut clients = self.clients.write();
         let ids: Vec<u64> = clients
@@ -1464,6 +1536,32 @@ impl ClientRegistryInner {
 
 pub fn new_client_registry() -> ClientRegistry {
     Arc::new(ClientRegistryInner::new())
+}
+
+/// Start the `timeout` sweep for `registry`: once a second, while
+/// `timeout` is set, the clients idle for longer are closed
+/// ([`ClientRegistryInner::close_idle`]). On a thread of its own, which
+/// ends once the registry has gone.
+pub fn start_idle_sweep(registry: &ClientRegistry) {
+    use crate::cpus::BuilderExt;
+    let registry = Arc::downgrade(registry);
+    let spawned = std::thread::Builder::new()
+        .name("kividb-idle".into())
+        .spawn_released(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                let limit = IDLE_TIMEOUT_SECS.load(Ordering::Relaxed);
+                if limit > 0 {
+                    registry.close_idle(limit);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        crate::log_warn!("timeout: cannot start the idle client sweep: {e}");
+    }
 }
 
 impl Default for ClientRegistryInner {

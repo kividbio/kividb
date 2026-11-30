@@ -2531,13 +2531,10 @@ impl Config {
             | "repl-disable-tcp-nodelay"
             | "repl-diskless-sync"
             | "repl-diskless-sync-delay"
-            | "replica-serve-stale-data"
             | "set-proc-title"
             | "stop-writes-on-bgsave-error"
             | "supervised"
-            | "tcp-backlog"
-            | "tcp-keepalive"
-            | "timeout" => {
+            | "tcp-backlog" => {
                 if args.is_empty() {
                     return Err(format!("'{key}' needs a value"));
                 }
@@ -2574,6 +2571,10 @@ impl Config {
                         if matches!(
                             key,
                             "latency-monitor-threshold"
+                                | "timeout"
+                                | "tcp-keepalive"
+                                | "replica-serve-stale-data"
+                                | "slave-serve-stale-data"
                                 | "ts-duplicate-policy"
                                 | "aof-ack-after-write"
                                 | "maxclients"
@@ -3463,7 +3464,7 @@ mod config_file_tests {
     #[test]
     fn redis_directives_with_no_effect_are_reported_and_not_fatal() {
         let (_, warnings) =
-            load("save 900 1\ntcp-keepalive 300\nappendfsync no\ndaemonize yes\n").unwrap();
+            load("save 900 1\ntcp-backlog 511\nappendfsync no\ndaemonize yes\n").unwrap();
         assert_eq!(warnings.len(), 4, "{warnings:?}");
         assert!(warnings[0].contains("line 1") && warnings[0].contains("'save'"));
         assert!(

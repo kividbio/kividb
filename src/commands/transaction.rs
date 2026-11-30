@@ -57,6 +57,7 @@ pub fn queue_refusal(
     cmd: &[&[u8]],
     debug: crate::config::DebugCommand,
     peer_addr: &str,
+    repl_state: &crate::replication::ReplState,
 ) -> Option<Vec<u8>> {
     if !crate::commands::server::is_command(name) {
         return Some(crate::commands::handler::unknown_command(cmd));
@@ -74,6 +75,11 @@ pub fn queue_refusal(
     // when `EXEC` runs it: see `connection_reply_in_exec`.)
     if not_allowed_in_multi(name) {
         return Some(crate::resp::write::resp_error(NOT_IN_MULTI));
+    }
+    // A replica that does not serve stale data, with its link down
+    // (`replica-serve-stale-data no`).
+    if let Some(refusal) = crate::replication::stale::refusal(repl_state, name, cmd) {
+        return Some(refusal);
     }
     if busy(cmd) {
         return Some(crate::resp::write::resp_error(BUSY));
@@ -216,9 +222,11 @@ fn no_room(name: &str, cmd: &[&[u8]]) -> bool {
 
 /// The reply to an `EXEC` that cannot run its transaction: the server is
 /// busy with a script, out of memory with a write among the commands
-/// queued, or a master with too few good replicas (`min-replicas-to-write`)
-/// with a write among them. The transaction is discarded whole, as Redis
-/// discards it: none of it runs.
+/// queued, a master with too few good replicas (`min-replicas-to-write`)
+/// with a write among them, or a replica with its link down that does not
+/// serve stale data with a command among them that it does not answer then.
+/// The transaction is discarded whole, as Redis discards it: none of it
+/// runs.
 pub fn exec_refusal(
     cmd: &[&[u8]],
     queue: &[Vec<Vec<u8>>],
@@ -262,7 +270,7 @@ pub fn exec_refusal(
     } else if repl_state.lacks_good_replicas() && writes() {
         crate::replication::NOREPLICAS
     } else {
-        return None;
+        crate::replication::stale::exec_refusal(repl_state, queue)?
     };
     Some(crate::resp::write::resp_error(&format!(
         "EXECABORT Transaction discarded because of: {why}"

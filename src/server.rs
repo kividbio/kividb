@@ -32,6 +32,7 @@ pub trait PrepareIoStream {
 
 impl PrepareIoStream for TcpStream {
     fn prepare_io(&mut self) -> std::io::Result<()> {
+        crate::listen::keep_alive(socket2::SockRef::from(&*self));
         self.set_nodelay(true)
     }
 
@@ -48,6 +49,7 @@ impl PrepareIoStream for TcpStream {
 #[cfg(feature = "tls")]
 impl PrepareIoStream for tokio_rustls::server::TlsStream<TcpStream> {
     fn prepare_io(&mut self) -> std::io::Result<()> {
+        crate::listen::keep_alive(socket2::SockRef::from(self.get_ref().0));
         self.get_mut().0.set_nodelay(true)
     }
 
@@ -3121,6 +3123,10 @@ where
                 "WAITAOF" if !tx.active => {
                     if cmd.len() < 4 {
                         b"-ERR wrong number of arguments for 'waitaof' command\r\n".to_vec()
+                    } else if let Some(refusal) =
+                        crate::replication::stale::refusal(&repl_state, "WAITAOF", &cmd)
+                    {
+                        refusal
                     } else if let Err(refusal) = crate::replication::waitaof_args(&cmd) {
                         refusal
                     } else if !aof_enabled
@@ -3220,7 +3226,13 @@ where
                 }
 
                 "WAIT" if !tx.active => {
-                    match crate::replication::wait_args(&cmd, repl_state.is_slave()) {
+                    let stale = (cmd.len() == 3)
+                        .then(|| crate::replication::stale::refusal(&repl_state, "WAIT", &cmd))
+                        .flatten();
+                    match stale.map_or_else(
+                        || crate::replication::wait_args(&cmd, repl_state.is_slave()),
+                        Err,
+                    ) {
                         Err(refusal) => refusal,
                         Ok((wanted, timeout_ms)) => {
                             // A blocked client while it waits, as in Redis:
@@ -3300,6 +3312,7 @@ where
                         &cmd,
                         config.enable_debug_command,
                         &peer_addr,
+                        &repl_state,
                     )
                     .or_else(|| {
                         crate::cluster::routing::queue_refusal(

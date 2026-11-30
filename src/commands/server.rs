@@ -1881,6 +1881,58 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
                 REMEMBERED_CONFIG.lock().insert(param.clone(), value);
                 Some(resp_simple("OK"))
             }
+            // `timeout` (#1105): the seconds a client may be idle before it
+            // is closed, 0 never (`client_registry::close_idle`).
+            // `tcp-keepalive`: the seconds of silence before the kernel
+            // probes a client's connection, for those accepted from now on
+            // (`listen::keep_alive`). Both from 0 to `INT_MAX`, as in Redis.
+            "timeout" | "tcp-keepalive" => {
+                match crate::member_set::canonical_i64(value.as_bytes()) {
+                    Some(n) if (0..=i64::from(i32::MAX)).contains(&n) => {
+                        let seconds = n as u64;
+                        if param == "timeout" {
+                            crate::client_registry::IDLE_TIMEOUT_SECS
+                                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            crate::listen::TCP_KEEPALIVE_SECS
+                                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        REMEMBERED_CONFIG
+                            .lock()
+                            .insert(param.clone(), seconds.to_string());
+                        Some(resp_simple("OK"))
+                    }
+                    Some(_) => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument must be between 0 and 2147483647 inclusive",
+                    ))),
+                    None => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument couldn't be parsed into an integer",
+                    ))),
+                }
+            }
+            // Whether a replica whose link to its master is down answers
+            // from the data it has (#1106): with `no` it answers
+            // `-MASTERDOWN` (`replication::stale`).
+            "replica-serve-stale-data" | "slave-serve-stale-data" => {
+                match value.to_ascii_lowercase().as_str() {
+                    yes_no @ ("yes" | "no") => {
+                        crate::replication::stale::set_serve_stale(yes_no == "yes");
+                        // Under the name and its older one alike, as Redis
+                        // has them as one setting.
+                        let mut remembered = REMEMBERED_CONFIG.lock();
+                        for name in ["replica-serve-stale-data", "slave-serve-stale-data"] {
+                            remembered.insert(name.to_string(), yes_no.to_string());
+                        }
+                        Some(resp_simple("OK"))
+                    }
+                    _ => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument '{param}') - \
+                         argument must be 'yes' or 'no'"
+                    ))),
+                }
+            }
             "client-query-buffer-limit" => match memory_size(value) {
                 Some(bytes) if (1 << 20..=i64::MAX as usize).contains(&bytes) => {
                     REMEMBERED_CONFIG

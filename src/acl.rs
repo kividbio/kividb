@@ -11,7 +11,9 @@ pub static RESTRICTED_KEY_CLIENTS: std::sync::atomic::AtomicUsize =
 
 /// Count of connected clients whose authenticated user's `commands` rule
 /// string is not the trivial "+@all" (i.e. some command may be denied), or
-/// who may not use every pub/sub channel.
+/// who may not use every pub/sub channel. Plus one on a replica with
+/// `replica-serve-stale-data no`, whose check runs where the ACL's does
+/// (`replication::stale`).
 /// Same free-when-zero trick as `RESTRICTED_KEY_CLIENTS`.
 pub static RESTRICTED_CMD_CLIENTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);

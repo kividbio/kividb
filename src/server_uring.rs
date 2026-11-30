@@ -1315,6 +1315,12 @@ pub async fn handle_client(
     monitor_registry: crate::monitor::SharedMonitorRegistry,
     tracking_table: crate::tracking::TrackingTable,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
+        // SAFETY: `stream` owns `fd` and outlives this borrow of it.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        crate::listen::keep_alive(socket2::SockRef::from(&fd));
+    }
     stream.set_nodelay(true)?;
     // Which client address of a node this client is told in a cluster
     // (#847): its family does not change while it is connected.
@@ -3480,6 +3486,10 @@ pub async fn handle_client(
                 "WAITAOF" if !tx.active => {
                     if cmd.len() < 4 {
                         b"-ERR wrong number of arguments for 'waitaof' command\r\n".to_vec()
+                    } else if let Some(refusal) =
+                        crate::replication::stale::refusal(&repl_state, "WAITAOF", &cmd)
+                    {
+                        refusal
                     } else if let Err(refusal) = crate::replication::waitaof_args(&cmd) {
                         refusal
                     } else if !aof_enabled
@@ -3570,7 +3580,13 @@ pub async fn handle_client(
                 }
 
                 "WAIT" if !tx.active => {
-                    match crate::replication::wait_args(&cmd, repl_state.is_slave()) {
+                    let stale = (cmd.len() == 3)
+                        .then(|| crate::replication::stale::refusal(&repl_state, "WAIT", &cmd))
+                        .flatten();
+                    match stale.map_or_else(
+                        || crate::replication::wait_args(&cmd, repl_state.is_slave()),
+                        Err,
+                    ) {
                         Err(refusal) => refusal,
                         Ok((wanted, timeout_ms)) => {
                             // A blocked client while it waits, as in Redis:
@@ -3640,6 +3656,7 @@ pub async fn handle_client(
                         &cmd,
                         config.enable_debug_command,
                         &peer_addr,
+                        &repl_state,
                     )
                     .or_else(|| {
                         crate::cluster::routing::queue_refusal(

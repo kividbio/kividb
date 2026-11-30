@@ -485,6 +485,22 @@ other files:
   ([#1001](https://github.com/kividbio/kividb/issues/1001)).
 
 **Server and introspection**
+- `timeout` closes an idle client as Redis 8.10 does, and leaves the same
+  clients alone: replicas and a replica's link to its master, `MONITOR`,
+  clients blocked in a command, and subscribers. It is checked once a
+  second for every client. A client in the middle of a long command is not
+  idle; Redis, which runs one command at a time, does not look while one
+  runs. `tcp-keepalive` sets the probe interval to a third of its value and
+  three probes where the system lets them be set (Linux, macOS, FreeBSD;
+  on Windows the interval only), as Redis does on Linux; a `CONFIG SET`
+  applies to connections accepted after it, as in Redis.
+- `replica-serve-stale-data no` answers `-MASTERDOWN` as Redis 8.10 does, with
+  the commands the Redis command table flags `stale` still answered. Two
+  differences: a script (`EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms)
+  is refused whatever its flags, where Redis runs one with
+  `#!lua flags=allow-stale` (or a function registered with `allow-stale`);
+  and while a replica loads the dataset of a full sync it answers
+  `-LOADING`, where Redis answers `-MASTERDOWN`.
 - `HELLO` and `INFO`'s `redis_version` report the Redis release KiviDB
   follows (`server: redis`, `version: 8.10.0`), as Dragonfly does, so that
   clients use what that release has: redis-py's and Jedis's client-side
