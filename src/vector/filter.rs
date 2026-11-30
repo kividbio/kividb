@@ -17,6 +17,9 @@
 //   @n:[1 10]  @n:[(1 +inf]  @n:[5]  NUMERIC: range, exclusive bound, equal
 //   @n>=5  @n==5  @n!=5  @n<5       NUMERIC comparisons
 //   @v:[VECTOR_RANGE 0.2 $vec]=>{$YIELD_DISTANCE_AS: d}
+//   @g:[WITHIN $shape]              GEOSHAPE: WITHIN, CONTAINS, INTERSECTS
+//                                   or DISJOINT the WKT given as a
+//                                   parameter (dialect 2 and later)
 //   ( … )                           grouping
 //   <filter>=>[KNN 10 @v $vec AS d EF_RUNTIME 100]
 //   $name                           wherever a value goes: from PARAMS
@@ -174,6 +177,17 @@ pub enum Filter {
     And(Box<Filter>, Box<Filter>),
     Or(Box<Filter>, Box<Filter>),
     Not(Box<Filter>),
+    /// `@field:[WITHIN $shape]` and its kin (#1096): the GEOSHAPE `field`
+    /// holds a shape that stands in `predicate` to the query's. Measured
+    /// when the query was read (`shape::resolve`): `verdicts` say which
+    /// documents match, by their values and by their ids.
+    GeoShape {
+        field: String,
+        predicate: super::shape::Predicate,
+        /// The query's WKT, as given: for `FT.EXPLAIN`.
+        wkt: String,
+        verdicts: std::sync::Arc<super::shape::Verdicts>,
+    },
     /// `~expr`: matches whether or not `expr` does.
     Optional(Box<Filter>),
     /// `*` — match everything
@@ -343,6 +357,15 @@ pub struct QueryOptions {
     /// engine itself has). In dialect 1, `-` and `~` take the rest of the
     /// query as their operand: see `Parser::unary_clause`.
     pub dialect: u8,
+    /// When the query is to give up (`TIMEOUT`): a GEOSHAPE clause, whose
+    /// shapes are measured as the query is read, stops then.
+    pub deadline: Option<std::time::Instant>,
+    /// The query is only to be read, not run (`FT.EXPLAIN`, a coordinator
+    /// that hands it on): a GEOSHAPE clause measures no shape.
+    pub skip_shapes: bool,
+    /// What the query's GEOSHAPE clauses may spend, together (see
+    /// `shape::Allowance`).
+    pub shape_allowance: super::shape::Allowance,
 }
 
 /// A parsed query.
@@ -356,6 +379,7 @@ pub struct Query {
 
 /// Parse `query` against the schema of `def`, taking `$name` values from
 /// `params`. `Err` is the message for the client.
+#[cfg(test)]
 pub fn parse_query(query: &str, params: &Params, def: &IndexDef) -> Result<Query, String> {
     parse_query_with(query, params, def, QueryOptions::default())
 }
@@ -377,6 +401,9 @@ pub fn parse_query_with(
         verbatim: options.verbatim,
         language: options.language.unwrap_or(def.language.language),
         dialect1: options.dialect == 1,
+        deadline: options.deadline,
+        skip_shapes: options.skip_shapes,
+        shapes: ShapeState::new(options.shape_allowance),
         stop_tilde: false,
         stop_minus: false,
         only_stopwords: false,
@@ -439,6 +466,12 @@ struct Parser<'a> {
     language: Language,
     /// Dialect 1: `-` and `~` apply to the rest of the query.
     dialect1: bool,
+    /// See [`QueryOptions::deadline`].
+    deadline: Option<std::time::Instant>,
+    /// See [`QueryOptions::skip_shapes`].
+    skip_shapes: bool,
+    /// What the GEOSHAPE clauses read so far have spent.
+    shapes: ShapeState,
     /// Dialect 1, inside the operand of a `~` or `-`: a later `~` starts a
     /// clause of its own, not part of the operand.
     stop_tilde: bool,
@@ -455,6 +488,32 @@ struct Parser<'a> {
 /// down.
 const CLAUSES_MAX: usize = 1024;
 const DEPTH_MAX: u32 = 64;
+
+/// What the GEOSHAPE clauses of one query have spent of its allowance: one
+/// budget of steps for all of them, how many there have been, and the bytes
+/// of answers they keep.
+struct ShapeState {
+    allowance: super::shape::Allowance,
+    budget: Option<super::shape::Budget>,
+    clauses: usize,
+    room: usize,
+}
+
+impl ShapeState {
+    fn new(mut allowance: super::shape::Allowance) -> Self {
+        // Every other command waits for one run alone (`MULTI`/`EXEC`, a
+        // script run alone): it may measure a sixteenth as much.
+        if crate::command_gate::alone_on_this_thread() {
+            allowance.steps /= 16;
+        }
+        Self {
+            allowance,
+            budget: None,
+            clauses: 0,
+            room: allowance.bytes,
+        }
+    }
+}
 
 /// Characters that end a bare word.
 fn is_word_end(c: char) -> bool {
@@ -922,6 +981,14 @@ impl<'a> Parser<'a> {
         self.pos += len + 1;
         let tokens: Vec<&str> = inner.split_whitespace().collect();
 
+        // `[WITHIN $shape]`: a GEOSHAPE field's syntax, and no other's.
+        if let Some(predicate) = tokens
+            .first()
+            .and_then(|word| super::shape::Predicate::parse(word))
+        {
+            return self.shape_clause(field, predicate, &tokens, inner, inner_start, start);
+        }
+
         // `[lon lat radius unit]`: a GEO field's syntax, and no other's.
         if let [lon, lat, radius, unit] = tokens.as_slice() {
             if !matches!(field.field_type, FieldType::Geo) {
@@ -1015,6 +1082,78 @@ impl<'a> Parser<'a> {
             lo_exclusive,
             hi,
             hi_exclusive,
+        })
+    }
+
+    /// `@field:[WITHIN $shape]`, read as Redis 8.10 reads it: from dialect 2
+    /// on, the shape a parameter, as WKT. The shapes of the index are
+    /// measured here, once for the query (see `shape::resolve`).
+    fn shape_clause(
+        &mut self,
+        field: &SchemaField,
+        predicate: super::shape::Predicate,
+        tokens: &[&str],
+        inner: &str,
+        inner_start: usize,
+        start: usize,
+    ) -> Result<Filter, String> {
+        if self.dialect1 {
+            return Err(self.syntax_error_at(inner_start + inner.find(tokens[0]).unwrap_or(0)));
+        }
+        let FieldType::GeoShape { flat } = field.field_type else {
+            return Err(format!(
+                "Expected a GEOSHAPE field at offset {start} near {}",
+                field.attribute()
+            ));
+        };
+        let Some(shape) = tokens.get(1) else {
+            return Err(self.syntax_error_at(inner_start + inner.len()));
+        };
+        // Inline WKT is no parameter: a syntax error where it starts.
+        let Some(name) = shape.strip_prefix('$') else {
+            let at = inner_start + inner.find(shape).unwrap_or(0);
+            return Err(self.syntax_error_at(at));
+        };
+        if tokens.len() != 2 {
+            return Err(self.syntax_error_at(inner_start));
+        }
+        let Some(raw) = self.params.get(name) else {
+            return Err(format!(
+                "SEARCH_PARAM_NOT_FOUND Parameter not found `{name}`"
+            ));
+        };
+        self.shapes.clauses += 1;
+        if self.shapes.clauses > self.shapes.allowance.clauses {
+            return Err(format!(
+                "SEARCH_GENERIC A query may have at most {} GEOSHAPE clauses",
+                self.shapes.allowance.clauses
+            ));
+        }
+        let query = super::shape::parse(raw, flat)
+            .map_err(|e| format!("SEARCH_VALUE_BAD Error querying geoshape index: {e}"))?;
+        let verdicts = if self.skip_shapes {
+            super::shape::Verdicts::default()
+        } else {
+            let (steps, deadline) = (self.shapes.allowance.steps, self.deadline);
+            let budget = self
+                .shapes
+                .budget
+                .get_or_insert_with(|| super::shape::Budget::with_steps(steps, deadline));
+            super::shape::resolve(
+                self.def,
+                &field.name,
+                predicate,
+                &query,
+                budget,
+                &mut self.shapes.room,
+                self.shapes.allowance.bytes,
+            )?
+        };
+        Ok(Filter::GeoShape {
+            field: field.name.clone(),
+            predicate,
+            wkt: String::from_utf8_lossy(raw).into_owned(),
+            verdicts: std::sync::Arc::new(verdicts),
         })
     }
 
@@ -1647,6 +1786,14 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
             range_distance(filter, doc).is_some_and(|distance| f64::from(distance) <= *radius)
         }
 
+        // By the value's digest: the shape was measured when the query was
+        // read, and is not read again.
+        Filter::GeoShape {
+            field, verdicts, ..
+        } => doc
+            .field_bytes(field)
+            .is_some_and(|raw| verdicts.admits(raw)),
+
         Filter::And(l, r) => eval(l, doc) && eval(r, doc),
         Filter::Or(l, r) => eval(l, doc) || eval(r, doc),
         Filter::Not(inner) => !eval(inner, doc),
@@ -1824,6 +1971,7 @@ mod tests {
                 verbatim: true,
                 language: None,
                 dialect: 0,
+                ..Default::default()
             };
             let parsed = parse_query_with(query, &Params::new(), &def, options).unwrap();
             eval(&parsed.filter, &doc(&d))

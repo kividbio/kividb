@@ -580,6 +580,17 @@ fn linear_fuse(
 
 // ── The two queries ─────────────────────────────────────────────────────────
 
+/// How each of the two queries is read: by the command's `TIMEOUT`, their
+/// GEOSHAPE clauses given half of a query's allowance each, so that the two
+/// together spend what one query may.
+fn hybrid_options(deadline: Option<Instant>) -> crate::vector::filter::QueryOptions {
+    crate::vector::filter::QueryOptions {
+        deadline,
+        shape_allowance: crate::vector::shape::Allowance::default().half(),
+        ..Default::default()
+    }
+}
+
 /// The text query, scored by `scorer`: (key, score), best first.
 fn text_ranked(
     ctx: &Ctx,
@@ -590,7 +601,8 @@ fn text_ranked(
     deadline: Option<Instant>,
     now: &crate::types::QueryClock,
 ) -> Result<(Vec<(String, f64)>, bool), String> {
-    let parsed = crate::vector::filter::parse_query(query, params, def)?;
+    let parsed =
+        crate::vector::filter::parse_query_with(query, params, def, hybrid_options(deadline))?;
     let found = crate::commands::search::filter_search_scored(
         ctx,
         def,
@@ -634,7 +646,10 @@ fn vsim_ranked(
         .ok_or_else(|| "The vector field has no index".to_string())?;
     let db = &ctx.store[*ctx.selected_db];
     let filter = match filter {
-        Some(text) => crate::vector::filter::parse_query(text, params, def)?.filter,
+        Some(text) => {
+            crate::vector::filter::parse_query_with(text, params, def, hybrid_options(deadline))?
+                .filter
+        }
         None => crate::vector::filter::Filter::MatchAll,
     };
     let unfiltered = matches!(filter, crate::vector::filter::Filter::MatchAll);

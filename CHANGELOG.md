@@ -34,6 +34,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `GEOFILTER` is an error (that master refuses its part), not a partial
     reply.
 
+- **A `GEOSHAPE` field is known only from this release on (#1096).** Create
+  one once every node runs this release, replicas first: an earlier version
+  refuses a snapshot (or a full sync) that holds an index with one, whole,
+  rather than load the field as TEXT, and refuses the `FT.CREATE … GEOSHAPE`
+  it is sent or replays. Snapshots without one load as before, and files of
+  1.2.2 load as they are.
+
 - **Cluster: masters vote on when the slots a replica claims came to its
   master.** Asked for its vote, a master refuses it to a replica that claims
   a slot of its master at an older epoch than the slot came to the master
@@ -202,6 +209,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `mem_total_replication_buffers`. Each is counted off the command path,
   and `CONFIG RESETSTAT` clears the counters.
 
+- **`GEOSHAPE` fields in `FT.CREATE` and `FT.ALTER`, and `WITHIN`,
+  `CONTAINS`, `INTERSECTS` and `DISJOINT` in `FT.SEARCH`, `FT.AGGREGATE`
+  and filtered KNN (#1096).** As in Redis 8.10: WKT `POINT` and `POLYGON`
+  (with holes), `GEOSHAPE FLAT` or `GEOSHAPE SPHERICAL` (the default), on
+  HASH and JSON, queried as `@field:[WITHIN $shape]` from `DIALECT 2` on,
+  with Redis's errors for values and queries, `coord_system` in `FT.INFO`
+  and `GEOSHAPE{n wkt}` in `FT.EXPLAIN`. A value that is no shape leaves
+  its document in the index without one, counted in
+  `hash_indexing_failures`. Each document's shape is parsed once, when it is
+  written, and kept with its postings, in the index's memory (`FT.INFO`
+  `postings_shape_bytes`); a query measures the shapes its bounding boxes do
+  not rule out, with no lock held, up to a work limit that applies at
+  `TIMEOUT 0` too. SPHERICAL edges are great-circle arcs. See
+  [SEARCH.md](docs/SEARCH.md#geoshape-fields).
+
 - **`GEO` fields in `FT.CREATE`, `@field:[lon lat radius unit]` and
   `GEOFILTER` (part of #1004).** As in Redis 8.10: a HASH field holds
   `"lon,lat"`, a JSON one a string of that form or an array of them; the
@@ -212,8 +234,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the centre of its geohash's cell. A document whose `GEO` field holds no
   point is left out of the index, every field of it, and each such write is
   counted in FT.INFO's `hash_indexing_failures`, with the last error and key
-  under `Index Errors`. `SORTBY` on a `GEO` field and `GEOSHAPE` fields are
-  still refused. `FT.INFO` shows `Index Errors` for every index, `N/A` where
+  under `Index Errors`. `SORTBY` on a `GEO` field is still refused. `FT.INFO` shows `Index Errors` for every index, `N/A` where
   nothing was refused, as Redis does, and for an index with a `GEO` field,
   `refused_docs` and `refused_docs_bytes`.
 

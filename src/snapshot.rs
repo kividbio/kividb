@@ -111,6 +111,13 @@ const SCHEMA_FIELD_VECTOR: u8 = 3;
 /// know, which makes them refuse the image rather than load the field as
 /// TEXT.
 const SCHEMA_FIELD_GEO: u8 = 4;
+/// A GEOSHAPE field (#1096). As for GEO, the field-options section also
+/// carries [`GEOSHAPE_FIELD_MARKER`] for it, followed by its coordinate
+/// system (`FLAT` or `SPHERICAL`): a reader that does not know the type
+/// takes the byte for TEXT and refuses the image at that option.
+const SCHEMA_FIELD_GEOSHAPE: u8 = 5;
+/// The option word that marks a GEOSHAPE field (see [`SCHEMA_FIELD_GEOSHAPE`]).
+const GEOSHAPE_FIELD_MARKER: &str = "GEOSHAPE";
 /// The first option word, after `AS name`, of a GEO field in the
 /// field-options section (see [`SCHEMA_FIELD_GEO`]).
 const GEO_FIELD_MARKER: &str = "GEO";
@@ -1875,10 +1882,10 @@ fn write_kdb_field_options_section(
         .map(|(_, def)| def)
         .filter(|def| {
             def.stopwords.is_some()
-                || def
-                    .fields
-                    .iter()
-                    .any(|f| f.options != plain || matches!(f.field_type, FieldType::Geo))
+                || def.fields.iter().any(|f| {
+                    f.options != plain
+                        || matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. })
+                })
         })
         .collect();
     if defs.is_empty() {
@@ -1905,6 +1912,10 @@ fn write_kdb_field_options_section(
             if matches!(field.field_type, FieldType::Geo) {
                 words.insert(0, GEO_FIELD_MARKER.to_string());
             }
+            if let FieldType::GeoShape { flat } = field.field_type {
+                words.insert(0, if flat { "FLAT" } else { "SPHERICAL" }.to_string());
+                words.insert(0, GEOSHAPE_FIELD_MARKER.to_string());
+            }
             if let Some(alias) = &field.options.alias {
                 words.insert(0, alias.clone());
                 words.insert(0, "AS".to_string());
@@ -1920,7 +1931,11 @@ fn write_kdb_field_options_section(
 
 /// Body of the field options section; the magic has already been consumed.
 /// The options are put on the schemas read earlier in the image.
-fn read_field_options_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::Result<()> {
+fn read_field_options_section(
+    r: &mut impl Read,
+    schemas: &mut [IndexSchema],
+    systems: &mut Vec<(String, String)>,
+) -> io::Result<()> {
     let text = |bytes: Vec<u8>| {
         String::from_utf8(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad field option utf8"))
@@ -1974,6 +1989,31 @@ fn read_field_options_section(r: &mut impl Read, schemas: &mut [IndexSchema]) ->
                         "GEO field `{field_name}` without its marker in the field options"
                     )));
                 }
+            }
+            // A GEOSHAPE field's marker and coordinate system.
+            if let FieldType::GeoShape { flat } = &mut field.field_type {
+                let system = match words.as_slice() {
+                    [marker, system, ..] if *marker == GEOSHAPE_FIELD_MARKER.as_bytes() => {
+                        system.to_vec()
+                    }
+                    _ => {
+                        return Err(bad(format!(
+                            "GEOSHAPE field `{field_name}` without its marker in the field options"
+                        )));
+                    }
+                };
+                *flat = match system.as_slice() {
+                    b"FLAT" => true,
+                    b"SPHERICAL" => false,
+                    other => {
+                        return Err(bad(format!(
+                            "GEOSHAPE field `{field_name}` with coordinate system `{}`",
+                            String::from_utf8_lossy(other)
+                        )));
+                    }
+                };
+                words.drain(..2);
+                systems.push((index.clone(), field_name.clone()));
             }
             let mut at = 0usize;
             options
@@ -2079,6 +2119,8 @@ fn write_index_schema(w: &mut impl Write, def: &crate::vector::IndexDef) -> io::
             FieldType::Tag => w.write_all(&[SCHEMA_FIELD_TAG])?,
             FieldType::Numeric => w.write_all(&[SCHEMA_FIELD_NUMERIC])?,
             FieldType::Geo => w.write_all(&[SCHEMA_FIELD_GEO])?,
+            // The coordinate system is in the field options section.
+            FieldType::GeoShape { .. } => w.write_all(&[SCHEMA_FIELD_GEOSHAPE])?,
             // The type is in the vector types section.
             FieldType::Vector {
                 algo, dim, metric, ..
@@ -3189,6 +3231,9 @@ fn read_image_body(
     // A section that is all there but cannot be used is refused too, the
     // index, HNSW graph and alias sections included (see `usable_section`).
     let mut index_schemas = Vec::new();
+    // The GEOSHAPE fields given their coordinate system by the field
+    // options section: (index, field).
+    let mut shape_systems: Vec<(String, String)> = Vec::new();
     let mut hnsw_graphs = std::collections::HashMap::new();
     let mut dictionaries = Vec::new();
     let mut expiries: ExpiryMaps = (0..result.len()).map(|_| HashMap::new()).collect();
@@ -3234,7 +3279,7 @@ fn read_image_body(
             // character matches different documents.
             whole_section(
                 "field options",
-                read_field_options_section(&mut r, &mut index_schemas),
+                read_field_options_section(&mut r, &mut index_schemas, &mut shape_systems),
             )?;
         } else if &magic == KDB_SYNONYMS_MAGIC {
             dictionaries = whole_section(
@@ -3295,6 +3340,27 @@ fn read_image_body(
             }
             true
         });
+    }
+
+    // A GEOSHAPE field whose coordinate system the image does not give is
+    // refused, not taken for SPHERICAL: FLAT and SPHERICAL answer queries
+    // differently.
+    for schema in &index_schemas {
+        for field in &schema.fields {
+            if matches!(field.field_type, FieldType::GeoShape { .. })
+                && !shape_systems
+                    .iter()
+                    .any(|(index, name)| *index == schema.name && *name == field.name)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "GEOSHAPE field `{}` of index `{}` without its coordinate system",
+                        field.name, schema.name
+                    ),
+                ));
+            }
+        }
     }
 
     // An index of a database past the server's: refused as its keys are
@@ -3441,6 +3507,8 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
             SCHEMA_FIELD_TAG => FieldType::Tag,
             SCHEMA_FIELD_NUMERIC => FieldType::Numeric,
             SCHEMA_FIELD_GEO => FieldType::Geo,
+            // FLAT or SPHERICAL, from the field options section.
+            SCHEMA_FIELD_GEOSHAPE => FieldType::GeoShape { flat: false },
             SCHEMA_FIELD_VECTOR => {
                 let mut algo_buf = [0u8];
                 r.read_exact(&mut algo_buf)?;
@@ -8457,6 +8525,93 @@ mod field_option_tests {
         let mut unmarked = image.clone();
         unmarked[at..at + 3].copy_from_slice(b"XYZ");
         assert!(load_snapshot_from(unmarked.as_slice()).is_err());
+    }
+
+    /// A GEOSHAPE field comes back with its coordinate system; a reader
+    /// that does not know the type refuses the image; and one whose field
+    /// options do not give the coordinate system is refused, not taken for
+    /// SPHERICAL.
+    #[test]
+    fn geoshape_fields_survive_a_snapshot() {
+        let shape = |name: &str, flat: bool| SchemaField {
+            name: name.into(),
+            field_type: FieldType::GeoShape { flat },
+            options: FieldOptions::default(),
+        };
+        let def = IndexSchema {
+            name: "shapes".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec![],
+            fields: vec![shape("flatg", true), shape("roundg", false)],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        let store = crate::vector::new_index_store();
+        store.write().insert("shapes".into(), def);
+        let mut image = Vec::new();
+        write_kdb_image(
+            &mut image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+        let loaded = load_snapshot_from(image.as_slice()).unwrap();
+        let fields = &loaded.index_schemas[0].fields;
+        assert!(matches!(
+            fields[0].field_type,
+            FieldType::GeoShape { flat: true }
+        ));
+        assert!(matches!(
+            fields[1].field_type,
+            FieldType::GeoShape { flat: false }
+        ));
+
+        let named = |name: &str| {
+            let mut pattern = (name.len() as u32).to_le_bytes().to_vec();
+            pattern.extend_from_slice(name.as_bytes());
+            pattern
+        };
+        // As a reader that does not know GEOSHAPE fields reads it.
+        let mut older = image.clone();
+        for name in ["flatg", "roundg"] {
+            let mut pattern = named(name);
+            pattern.push(SCHEMA_FIELD_GEOSHAPE);
+            let at = older
+                .windows(pattern.len())
+                .position(|w| w == pattern.as_slice())
+                .unwrap_or_else(|| panic!("no type byte for {name}"));
+            older[at + pattern.len() - 1] = SCHEMA_FIELD_TEXT;
+        }
+        let refused = load_snapshot_from(older.as_slice())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("unknown option `GEOSHAPE`"), "{refused}");
+
+        // The options of `flatg` under another name: it has none.
+        let pattern = named("flatg");
+        let at = image
+            .windows(pattern.len())
+            .rposition(|w| w == pattern.as_slice())
+            .unwrap();
+        let mut unnamed = image.clone();
+        unnamed[at + pattern.len() - 1] = b'X';
+        let refused = load_snapshot_from(unnamed.as_slice())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            refused.contains("without its coordinate system"),
+            "{refused}"
+        );
     }
 
     /// `LANGUAGE` and `LANGUAGE_FIELD` come back with the index; an index

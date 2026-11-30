@@ -8,6 +8,7 @@ pub mod phonetic;
 pub mod postings;
 pub mod quant;
 pub mod score;
+pub mod shape;
 pub mod simd;
 pub mod slots;
 pub mod stem;
@@ -215,6 +216,11 @@ pub enum FieldType {
     Numeric,
     /// A point, `"lon,lat"` (#1004): on JSON, a string or an array of them.
     Geo,
+    /// A WKT `POINT` or `POLYGON` (#1096), in the plane (`FLAT`) or on the
+    /// sphere (`SPHERICAL`, the default): see `shape`.
+    GeoShape {
+        flat: bool,
+    },
     Vector {
         algo: VectorAlgo,
         dim: usize,
@@ -245,6 +251,7 @@ impl SchemaField {
             FieldType::Tag => "TAG",
             FieldType::Numeric => "NUMERIC",
             FieldType::Geo => "GEO",
+            FieldType::GeoShape { .. } => "GEOSHAPE",
             FieldType::Vector { .. } => "VECTOR",
         }
     }
@@ -386,7 +393,10 @@ impl FieldOptions {
                     out.push("CASESENSITIVE".into());
                 }
             }
-            FieldType::Numeric | FieldType::Geo | FieldType::Vector { .. } => {}
+            FieldType::Numeric
+            | FieldType::Geo
+            | FieldType::GeoShape { .. }
+            | FieldType::Vector { .. } => {}
         }
         if self.with_suffix_trie {
             out.push("WITHSUFFIXTRIE".into());
@@ -460,6 +470,9 @@ impl IndexDef {
                 a.push(alias.clone());
             }
             a.push(field.type_name().into());
+            if let FieldType::GeoShape { flat } = field.field_type {
+                a.push(if flat { "FLAT" } else { "SPHERICAL" }.into());
+            }
             if let FieldType::Vector {
                 algo,
                 dim,
@@ -760,6 +773,10 @@ pub struct IndexDef {
     /// Whether the schema has a GEO field: the only kind that refuses a
     /// document. Without one, a write pays one branch for refusals.
     pub has_geo: bool,
+    /// Whether the schema has a GEOSHAPE field (#1096), whose values are
+    /// parsed before the postings are written (see `index_fields`). On JSON
+    /// one refuses a document that holds no string there, as in Redis.
+    pub has_shape: bool,
 }
 
 /// Documents left out, over every index: while there are none, a write of
@@ -835,6 +852,15 @@ impl Refusals {
                 .iter()
                 .map(|(k, why)| k.capacity() + why.capacity())
                 .sum::<usize>()
+    }
+
+    /// A write of the document at `key` whose GEOSHAPE value could not be
+    /// read, for `why`: a failure, counted, as Redis 8.10 counts it. The
+    /// document stays in the index, without a shape in that field.
+    pub fn fail(&self, key: &str, why: String) {
+        self.failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.last.lock() = Some((why, key.to_string()));
     }
 
     /// A write of only some fields of the document at `key`, which is left
@@ -925,7 +951,9 @@ impl IndexDef {
     #[inline]
     pub fn gives_ids(&self) -> bool {
         self.fields.iter().any(|f| match f.field_type {
-            FieldType::Tag | FieldType::Numeric | FieldType::Geo => true,
+            FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. } => {
+                true
+            }
             FieldType::Text => !f.options.noindex,
             _ => false,
         })
@@ -988,7 +1016,7 @@ impl IndexDef {
         }
         let text = Arc::clone(&self.text);
         let units = self.text_units();
-        Some(Box::new(move |doc| {
+        Some(Box::new(move |_, doc| {
             let mut text = text.write();
             for (number, stems, phonetic) in restemmed {
                 if let Some(tokens) = restem(&text, doc, number, stems, phonetic, language) {
@@ -1010,7 +1038,7 @@ impl IndexDef {
         self.text_fields().next()?;
         let text = Arc::clone(&self.text);
         let units = self.text_units();
-        Some(Box::new(move |doc| {
+        Some(Box::new(move |_, doc| {
             text.write()
                 .remove(doc, |f| units.get(f as usize).copied().unwrap_or(1));
         }))
@@ -1070,13 +1098,23 @@ impl IndexDef {
         language
     }
 
-    /// Whether the index has a TAG or a NUMERIC field: whether it keeps
-    /// postings (see [`postings`]).
+    /// Whether the index has a TAG, NUMERIC or GEOSHAPE field: whether it
+    /// keeps postings a query reads (see [`postings`]).
     #[inline]
     pub fn keeps_postings(&self) -> bool {
-        self.fields
-            .iter()
-            .any(|f| matches!(f.field_type, FieldType::Tag | FieldType::Numeric))
+        self.fields.iter().any(|f| {
+            matches!(
+                f.field_type,
+                FieldType::Tag | FieldType::Numeric | FieldType::GeoShape { .. }
+            )
+        })
+    }
+
+    /// Whether a write's values may keep its document out of the index: a
+    /// GEO field's, or on JSON a GEOSHAPE field's (see `refusal`).
+    #[inline]
+    pub fn refuses(&self) -> bool {
+        self.has_geo || (self.has_shape && matches!(self.on, IndexOn::Json))
     }
 
     /// Whether `key` is under one of the index's prefixes.
@@ -1469,6 +1507,10 @@ impl IndexSchema {
             .fields
             .iter()
             .any(|f| matches!(f.field_type, FieldType::Geo));
+        let has_shape = self
+            .fields
+            .iter()
+            .any(|f| matches!(f.field_type, FieldType::GeoShape { .. }));
         let filter_expr = self
             .filter
             .as_deref()
@@ -1477,6 +1519,7 @@ impl IndexSchema {
         let filter_count = filter_expr.as_ref().map(|_| FilterCount::new());
         IndexDef {
             has_geo,
+            has_shape,
             name: self.name,
             db_index: self.db_index,
             on: self.on,
@@ -1497,6 +1540,65 @@ impl IndexSchema {
             postings,
             docs: Arc::default(),
             refusals: Arc::default(),
+        }
+    }
+}
+
+/// Why the GEOSHAPE fields among `fields` of a JSON document keep it out
+/// of the index, if they do: a value that is no string (`shape::json_bytes`).
+fn json_shape_refusal(fields: &[SchemaField], doc: &Fields, json: bool) -> Option<String> {
+    if !json {
+        return None;
+    }
+    fields
+        .iter()
+        .filter(|f| matches!(f.field_type, FieldType::GeoShape { .. }))
+        .find_map(|f| shape::json_refusal(doc.get_bytes(&f.name)?))
+}
+
+/// The shapes the GEOSHAPE fields among `fields` hold in document `key`,
+/// whose fields are `doc`, each parsed (`None` where it holds none, or one
+/// that cannot be read, which is counted as a failure). Parsed outside any
+/// lock of the index, for the postings to take as they are.
+fn doc_shapes(
+    def: &IndexDef,
+    fields: &[SchemaField],
+    key: &str,
+    doc: &Fields,
+) -> Vec<(String, Option<Arc<shape::Kept>>)> {
+    fields
+        .iter()
+        .filter_map(|f| match f.field_type {
+            FieldType::GeoShape { flat } => Some((
+                f.name.clone(),
+                keep_shape(def, f, key, doc.get_bytes(&f.name), flat),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`shape::keep`] of a GEOSHAPE field's value, a failure counted if it
+/// cannot be read. Nothing is kept for a `NOINDEX` field.
+fn keep_shape(
+    def: &IndexDef,
+    field: &SchemaField,
+    key: &str,
+    raw: Option<&[u8]>,
+    flat: bool,
+) -> Option<Arc<shape::Kept>> {
+    let raw = raw?;
+    if field.options.noindex {
+        return None;
+    }
+    match shape::keep(raw, flat) {
+        Ok(kept) => Some(kept),
+        Err(why) => {
+            def.refusals.fail(
+                key,
+                format!("SEARCH_VALUE_BAD Error indexing geoshape: {why}"),
+            );
+            None
         }
     }
 }
@@ -1554,7 +1656,8 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
             let refused = added
                 .iter()
                 .filter(|f| matches!(f.field_type, FieldType::Geo))
-                .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err());
+                .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err())
+                .or_else(|| json_shape_refusal(added, &inner, json));
             if let Some(why) = refused {
                 unindex_from(def, key);
                 def.refusals.refuse(key, why);
@@ -1566,9 +1669,18 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
         if def.refusals.refused(key) {
             return;
         }
+        // Parsed before the postings' lock is taken.
+        let shapes = if scan {
+            doc_shapes(def, added, key, &inner)
+        } else {
+            Vec::new()
+        };
         let mut postings = def.postings.write();
         if scan {
-            postings.write_doc(key, &inner);
+            let id = postings.write_doc(key, &inner);
+            for (field, kept) in shapes {
+                postings.set_shape(&field, id, kept);
+            }
         } else {
             postings.ensure(key);
         }
@@ -1795,13 +1907,24 @@ pub fn backfill_from_db_progress(
         if let Some(why) = geo_fields
             .iter()
             .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err())
+            .or_else(|| json_shape_refusal(&def.fields, &inner, json))
         {
             def.refusals.refuse(key, why);
             return;
         }
+        // A GEOSHAPE field's values, parsed before the postings' lock is
+        // taken.
+        let shapes = if def.has_shape {
+            doc_shapes(def, &def.fields, key, &inner)
+        } else {
+            Vec::new()
+        };
         let doc = if gives_ids {
             let mut postings = def.postings.write();
             let doc = postings.write_doc(key, &inner);
+            for (field, kept) in shapes {
+                postings.set_shape(&field, doc, kept);
+            }
             def.postings.done(postings);
             doc
         } else {
@@ -2644,6 +2767,7 @@ fn json_field_bytes(
             Some(Arc::from(number.to_string().into_bytes()))
         }
         FieldType::Geo => geo::json_bytes(values),
+        FieldType::GeoShape { .. } => shape::json_bytes(values),
         // The blob a hash would hold, in the field's type, so that one
         // decoder reads both.
         FieldType::Vector { dim, data_type, .. } => {
@@ -3200,7 +3324,7 @@ fn index_fields(
     // (`maybe_index_pairs` indexes the whole document when a write gives it
     // a GEO field's value). The check is general: a NUMERIC field could be
     // made to refuse its document the same way.
-    if def.has_geo {
+    if def.refuses() {
         if let Some(why) = refusal(def, fields) {
             unindex_from(def, key);
             def.refusals.refuse(key, why);
@@ -3262,7 +3386,10 @@ fn index_fields(
     // with it: the postings write them with the id they give it, under their
     // lock, at once or when the queue is applied (see `postings::WithId`).
     let doc = if def.gives_ids() {
-        let words = def.text_write(changes, restemmed, language);
+        let mut words = def.text_write(changes, restemmed, language);
+        if def.has_shape {
+            words = with_shapes(def, key, fields, words);
+        }
         let moves = moves(def, fields, how, named);
         def.postings.write_fields(key, fields, whole, moves, words)
     } else {
@@ -3323,6 +3450,40 @@ fn index_fields(
             backlog::write(idx, key, vec, &metric, doc);
         }
     }
+}
+
+/// `then` and, after it, the shapes of the GEOSHAPE fields among `fields`
+/// put in the postings with the document's id, in the same hold of their
+/// lock. Each is parsed here, before the lock is taken; one that cannot be
+/// read is counted as a failure, and the field holds no shape.
+fn with_shapes(
+    def: &IndexDef,
+    key: &str,
+    fields: &[(String, Arc<[u8]>)],
+    then: Option<postings::WithId>,
+) -> Option<postings::WithId> {
+    let shapes: Vec<(String, Option<Arc<shape::Kept>>)> = def
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let FieldType::GeoShape { flat } = f.field_type else {
+                return None;
+            };
+            let (_, raw) = fields.iter().find(|(name, _)| *name == f.name)?;
+            Some((f.name.clone(), keep_shape(def, f, key, Some(raw), flat)))
+        })
+        .collect();
+    if shapes.is_empty() {
+        return then;
+    }
+    Some(Box::new(move |postings, id| {
+        if let Some(then) = then {
+            then(postings, id);
+        }
+        for (field, kept) in shapes {
+            postings.set_shape(&field, id, kept);
+        }
+    }))
 }
 
 /// The words TEXT field `number` of document `doc` holds in `text`, stemmed
@@ -3433,17 +3594,23 @@ fn matches_filter_pairs(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)
 }
 
 fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
-    if !def.has_geo {
+    if !def.refuses() {
         return None;
     }
     let json = matches!(def.on, IndexOn::Json);
-    def.fields
-        .iter()
-        .filter(|f| matches!(f.field_type, FieldType::Geo))
-        .find_map(|f| {
-            let (_, raw) = fields.iter().find(|(name, _)| name == &f.name)?;
-            geo::points(raw, json).err()
-        })
+    def.fields.iter().find_map(|f| {
+        let raw = || {
+            fields
+                .iter()
+                .find(|(name, _)| name == &f.name)
+                .map(|(_, raw)| raw)
+        };
+        match f.field_type {
+            FieldType::Geo => geo::points(raw()?, json).err(),
+            FieldType::GeoShape { .. } if json => shape::json_refusal(raw()?),
+            _ => None,
+        }
+    })
 }
 
 /// The document at `key` has left `def`: its vectors, then its words, then

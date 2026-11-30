@@ -728,6 +728,9 @@ impl<'q> Scoring<'q> {
             | Filter::Geo { .. }
             | Filter::VectorRange { .. } => super::filter::eval(filter, fields)
                 .then(|| Res::leaf(Kind::Numeric, self.numeric_value(), Vec::new())),
+            // Redis 8.10 scores a shape clause 0, whatever the scorer.
+            Filter::GeoShape { .. } => super::filter::eval(filter, fields)
+                .then(|| Res::leaf(Kind::Numeric, 0.0, Vec::new())),
             Filter::Not(inner) => match self.node(def, postings, text, inner, doc, fields) {
                 Some(_) => None,
                 None if super::filter::eval(inner, fields) => None,

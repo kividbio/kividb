@@ -1658,6 +1658,7 @@ enum Kind {
     Tag(TagPostings),
     Numeric(NumericPostings),
     Geo(GeoPostings),
+    Shape(ShapePostings),
 }
 
 /// A GEO field's postings (#1004): each point's 52-bit geohash, as `GEOADD`
@@ -1785,6 +1786,43 @@ impl GeoPostings {
         // A B-tree entry some 26 bytes, as `NumericPostings::bytes` reckons;
         // a map entry its 32 bytes and a control byte.
         self.one.bytes() + self.many.len() * 26 + self.many_points.capacity() * 33 + self.many_heap
+    }
+}
+
+/// A GEOSHAPE field's postings (#1096): by document id, its shape, parsed
+/// when the document was written (`shape::keep`), outside this lock. The
+/// shape is the document's own entry here, under the postings' lock like
+/// its TAG and NUMERIC values: a query copies out the shapes it is to
+/// measure and measures them with no lock held (`shape::resolve`).
+#[derive(Debug, Clone, Default)]
+struct ShapePostings {
+    by_doc: Vec<Option<Arc<super::shape::Kept>>>,
+    /// The bytes the shapes of `by_doc` take.
+    heap: usize,
+}
+
+impl ShapePostings {
+    fn set(&mut self, doc: u32, kept: Option<Arc<super::shape::Kept>>) {
+        self.clear(doc);
+        let Some(kept) = kept else { return };
+        let at = doc as usize;
+        if self.by_doc.len() <= at {
+            self.by_doc.resize(at + 1, None);
+        }
+        self.heap += kept.bytes();
+        self.by_doc[at] = Some(kept);
+    }
+
+    fn clear(&mut self, doc: u32) {
+        if let Some(slot) = self.by_doc.get_mut(doc as usize)
+            && let Some(kept) = slot.take()
+        {
+            self.heap -= kept.bytes();
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.by_doc.capacity() * std::mem::size_of::<Option<Arc<super::shape::Kept>>>() + self.heap
     }
 }
 
@@ -2000,7 +2038,10 @@ const STEP_MOST: std::time::Duration = std::time::Duration::from_millis(4);
 ///
 /// Lock order: the postings, then the TEXT index. Nothing that holds the
 /// TEXT index's lock waits for the postings' lock.
-pub type WithId = Box<dyn FnOnce(u32) + Send>;
+///
+/// It is given the postings too: a GEOSHAPE field's parsed shape is put in
+/// them by it (`Postings::set_shape`), in the same hold of the lock.
+pub type WithId = Box<dyn FnOnce(&mut Postings, u32) + Send>;
 
 /// A write that found the postings' lock taken.
 enum Pending {
@@ -2115,7 +2156,7 @@ impl PostingsLock {
             self.apply(&mut postings);
             let doc = postings.write_moving(key, fields, whole, moves);
             if let Some(then) = then {
-                then(doc);
+                then(&mut postings, doc);
             }
             self.done(postings);
             return doc;
@@ -2200,7 +2241,7 @@ impl PostingsLock {
                 } => {
                     let doc = postings.write_moving(&key, &fields, whole, moves);
                     if let Some(then) = then {
-                        then(doc);
+                        then(postings, doc);
                     }
                 }
                 Pending::Remove { key, first } => remove_with(postings, &key, first),
@@ -2219,7 +2260,7 @@ impl PostingsLock {
 /// [`Postings::remove`] of `key`, `first` run with its id before.
 fn remove_with(postings: &mut Postings, key: &str, first: Option<WithId>) {
     if let (Some(first), Some(id)) = (first, postings.id(key)) {
-        first(id);
+        first(postings, id);
     }
     postings.remove(key);
 }
@@ -2305,6 +2346,7 @@ impl Postings {
                 )),
                 FieldType::Numeric => Kind::Numeric(NumericPostings::default()),
                 FieldType::Geo => Kind::Geo(GeoPostings::new(self.json)),
+                FieldType::GeoShape { .. } => Kind::Shape(ShapePostings::default()),
                 _ => continue,
             };
             self.fields.push(FieldPostings {
@@ -2560,7 +2602,7 @@ impl Postings {
             || self.fields.iter().any(|f| match &f.kind {
                 Kind::Numeric(n) => n.behind(),
                 Kind::Geo(g) => g.one.behind(),
-                Kind::Tag(_) => false,
+                Kind::Tag(_) | Kind::Shape(_) => false,
             })
     }
 
@@ -2570,7 +2612,7 @@ impl Postings {
             || self.fields.iter().any(|f| match &f.kind {
                 Kind::Numeric(n) => !n.recent.is_empty() || n.merging.is_some(),
                 Kind::Geo(g) => !g.one.recent.is_empty() || g.one.merging.is_some(),
-                Kind::Tag(_) => false,
+                Kind::Tag(_) | Kind::Shape(_) => false,
             })
     }
 
@@ -2582,7 +2624,7 @@ impl Postings {
                 Kind::Numeric(numbers) | Kind::Geo(GeoPostings { one: numbers, .. }) => {
                     numbers.settle = true;
                 }
-                Kind::Tag(_) => {}
+                Kind::Tag(_) | Kind::Shape(_) => {}
             }
         }
     }
@@ -2605,7 +2647,7 @@ impl Postings {
                 Kind::Numeric(numbers) | Kind::Geo(GeoPostings { one: numbers, .. }) => {
                     did |= numbers.step(trash);
                 }
-                Kind::Tag(_) => {}
+                Kind::Tag(_) | Kind::Shape(_) => {}
             }
         }
         did
@@ -2673,6 +2715,13 @@ impl Postings {
                 Kind::Tag(tags) => tags.set(id, value, slots),
                 Kind::Numeric(numbers) => numbers.set(id, value),
                 Kind::Geo(points) => points.set(id, value),
+                // A shape written is put in by the write's `WithId`, parsed
+                // before the lock was taken; one no longer held goes.
+                Kind::Shape(shapes) => {
+                    if value.is_none() {
+                        shapes.clear(id);
+                    }
+                }
             }
         }
         id
@@ -2692,6 +2741,9 @@ impl Postings {
                 Kind::Tag(tags) => tags.set(id, value, slots),
                 Kind::Numeric(numbers) => numbers.set(id, value),
                 Kind::Geo(points) => points.set(id, value),
+                // Put in by the walk, parsed before it took the lock
+                // (`Postings::set_shape`).
+                Kind::Shape(_) => {}
             }
         }
         id
@@ -2709,6 +2761,7 @@ impl Postings {
                 Kind::Tag(tags) => tags.clear(id, slots),
                 Kind::Numeric(numbers) => numbers.clear(id),
                 Kind::Geo(points) => points.clear(id),
+                Kind::Shape(shapes) => shapes.clear(id),
             }
         }
         if let Some(key) = self.keys[id as usize].take() {
@@ -2747,6 +2800,7 @@ impl Postings {
                     Kind::Tag(t) => Kind::Tag(TagPostings::new(t.separator, t.case_sensitive)),
                     Kind::Numeric(_) => Kind::Numeric(NumericPostings::default()),
                     Kind::Geo(g) => Kind::Geo(GeoPostings::new(g.json)),
+                    Kind::Shape(_) => Kind::Shape(ShapePostings::default()),
                 },
             });
         }
@@ -2854,6 +2908,45 @@ impl Postings {
         Some(out)
     }
 
+    /// Put `kept` in as the shape of document `id` in GEOSHAPE field
+    /// `field` (or take its shape out, for `None`).
+    pub fn set_shape(&mut self, field: &str, id: u32, kept: Option<Arc<super::shape::Kept>>) {
+        for f in &mut self.fields {
+            if let Kind::Shape(shapes) = &mut f.kind
+                && f.name == field
+            {
+                shapes.set(id, kept);
+                return;
+            }
+        }
+    }
+
+    /// The shapes of GEOSHAPE field `field`, by document id.
+    pub fn shapes(&self, field: &str) -> Option<&[Option<Arc<super::shape::Kept>>]> {
+        self.fields.iter().find_map(|f| match &f.kind {
+            Kind::Shape(shapes) if f.name == field => Some(shapes.by_doc.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// The documents a shape clause matched (`shape::resolve`) that still
+    /// hold a value it matched: a document written since with another
+    /// value is not one of them.
+    pub fn shape_matching(&self, field: &str, verdicts: &super::shape::Verdicts) -> Option<Bits> {
+        let shapes = self.shapes(field)?;
+        let mut out = Bits::new();
+        for id in verdicts.ids().iter() {
+            if shapes
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|now| verdicts.holds(now.digest))
+            {
+                out.set(id);
+            }
+        }
+        Some(out)
+    }
+
     /// The documents a `@field != value` clause matches: those with a number
     /// there (NaN too, which equals nothing) but not `value`.
     pub fn not_equal(&self, field: &str, value: f64) -> Option<Bits> {
@@ -2885,6 +2978,7 @@ impl Postings {
             + self.order.bytes();
         let mut tags = 0;
         let mut numbers = 0;
+        let mut shapes = 0;
         let mut tag_values = 0;
         for field in &self.fields {
             match &field.kind {
@@ -2894,12 +2988,14 @@ impl Postings {
                 }
                 Kind::Numeric(n) => numbers += n.bytes(),
                 Kind::Geo(g) => numbers += g.bytes(),
+                Kind::Shape(s) => shapes += s.bytes(),
             }
         }
         PostingsBytes {
             ids,
             tags,
             numbers,
+            shapes,
             tag_values,
         }
     }
@@ -2951,6 +3047,8 @@ pub struct PostingsBytes {
     pub ids: usize,
     pub tags: usize,
     pub numbers: usize,
+    /// The GEOSHAPE fields' shapes.
+    pub shapes: usize,
     /// Distinct tags, over all TAG fields.
     pub tag_values: usize,
 }
@@ -3495,7 +3593,7 @@ mod tests {
                         let key = format!("w{w}:{}", next() % 400);
                         if next() % 5 == 0 {
                             let (gone, of) = (key.clone(), Arc::clone(&named));
-                            let first: WithId = Box::new(move |id| {
+                            let first: WithId = Box::new(move |_, id| {
                                 assert_eq!(of.lock().remove(&id).as_deref(), Some(&*gone));
                             });
                             shared.remove(&key, Some(first));
@@ -3510,7 +3608,7 @@ mod tests {
                             ("n".to_string(), Arc::from(n.to_string().as_bytes())),
                         ];
                         let (to, of) = (key.clone(), Arc::clone(&named));
-                        let then: WithId = Box::new(move |id| {
+                        let then: WithId = Box::new(move |_, id| {
                             if let Some(was) = of.lock().insert(id, to.clone()) {
                                 assert_eq!(was, to, "id {id} given out while it names {was}");
                             }
