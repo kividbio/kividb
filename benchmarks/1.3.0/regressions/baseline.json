@@ -39165,6 +39165,902 @@
           "abs": 20
         }
       ]
+    },
+    "58-rss-per-key/10k-4k/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "10k-4k",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 53.418,
+        "candidate": 57.5156,
+        "redis": 63.168,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/10k-4k/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "10k-4k",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.2794,
+        "candidate": 1.3504,
+        "redis": 1.245,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        }
+      ]
+    },
+    "58-rss-per-key/10k-4k/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "10k-4k",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 41.7537,
+        "candidate": 42.5902,
+        "redis": 50.7355,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/10k-mixed-conns/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "10k-mixed-conns",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 120.0312,
+        "candidate": 85.4219,
+        "redis": 123.2773,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 10,
+          "abs": 4
+        }
+      ]
+    },
+    "58-rss-per-key/10k-mixed-conns/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "10k-mixed-conns",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.7421,
+        "candidate": 1.2281,
+        "redis": 1.667,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        }
+      ]
+    },
+    "58-rss-per-key/10k-mixed-conns/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "10k-mixed-conns",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 68.9006,
+        "candidate": 69.5548,
+        "redis": 73.9505,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/10k-mixed/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "10k-mixed",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 80.2148,
+        "candidate": 84.2656,
+        "redis": 86.7812,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/10k-mixed/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "10k-mixed",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.1704,
+        "candidate": 1.2182,
+        "redis": 1.1742,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        }
+      ]
+    },
+    "58-rss-per-key/10k-mixed/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "10k-mixed",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 68.5374,
+        "candidate": 69.1726,
+        "redis": 73.9089,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/200k-4k/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "200k-4k",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 820.6875,
+        "candidate": 839.4961,
+        "redis": 1022.6016,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/200k-4k/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "200k-4k",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.017,
+        "candidate": 1.0191,
+        "redis": 1.0242,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        }
+      ]
+    },
+    "58-rss-per-key/200k-4k/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "200k-4k",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 807.0041,
+        "candidate": 823.7909,
+        "redis": 998.4688,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/50k-4k/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "50k-4k",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 214.8047,
+        "candidate": 222.0234,
+        "redis": 264.8008,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/50k-4k/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "50k-4k",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.0591,
+        "candidate": 1.0725,
+        "redis": 1.0582,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        }
+      ]
+    },
+    "58-rss-per-key/50k-4k/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "50k-4k",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 202.8139,
+        "candidate": 207.0093,
+        "redis": 250.2355,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-4k/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-4k",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 89.4336,
+        "candidate": 60.1914,
+        "redis": 63.1641,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-4k/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-4k",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.1406,
+        "candidate": 1.4123,
+        "redis": 1.2449,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        },
+        {
+          "kind": "ratio",
+          "keep": 0.6
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-4k/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-4k",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 41.7802,
+        "candidate": 42.6191,
+        "redis": 50.7368,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-mixed-conns/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-mixed-conns",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 336.0586,
+        "candidate": 220.6523,
+        "redis": 111.1094,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 10,
+          "abs": 4
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-mixed-conns/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-mixed-conns",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 4.8757,
+        "candidate": 3.171,
+        "redis": 1.5028,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        },
+        {
+          "kind": "ratio",
+          "keep": 0.6
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-mixed-conns/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-mixed-conns",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 68.9246,
+        "candidate": 69.5848,
+        "redis": 73.9333,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-mixed/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-mixed",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 114.1875,
+        "candidate": 87.0977,
+        "redis": 86.9023,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-mixed/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-mixed",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.6654,
+        "candidate": 1.2586,
+        "redis": 1.1758,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        },
+        {
+          "kind": "ratio",
+          "keep": 0.6
+        }
+      ]
+    },
+    "58-rss-per-key/full-10k-mixed/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-10k-mixed",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 68.5644,
+        "candidate": 69.1994,
+        "redis": 73.91,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/full-200k-4k/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-200k-4k",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1103.9883,
+        "candidate": 842.0898,
+        "redis": 1022.5273,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/full-200k-4k/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "full-200k-4k",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.368,
+        "candidate": 1.0222,
+        "redis": 1.0241,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        },
+        {
+          "kind": "ratio",
+          "keep": 0.6
+        }
+      ]
+    },
+    "58-rss-per-key/full-200k-4k/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-200k-4k",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 807.0311,
+        "candidate": 823.8163,
+        "redis": 998.4746,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/full-50k-4k/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-50k-4k",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 304.1133,
+        "candidate": 225.2266,
+        "redis": 264.7188,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.1
+        }
+      ]
+    },
+    "58-rss-per-key/full-50k-4k/rss_over_used": {
+      "suite": "58-rss-per-key",
+      "config": "full-50k-4k",
+      "metric": "rss_over_used",
+      "unit": "x",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.4993,
+        "candidate": 1.0879,
+        "redis": 1.0579,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5
+        },
+        {
+          "kind": "ratio",
+          "keep": 0.6
+        }
+      ]
+    },
+    "58-rss-per-key/full-50k-4k/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-50k-4k",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 202.842,
+        "candidate": 207.036,
+        "redis": 250.2343,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/full-idle/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-idle",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 38.3516,
+        "candidate": 18.6602,
+        "redis": 12.6133,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 10,
+          "abs": 2
+        }
+      ]
+    },
+    "58-rss-per-key/full-idle/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "full-idle",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.4469,
+        "candidate": 1.4107,
+        "redis": 0.7751,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "58-rss-per-key/idle/rss_mb": {
+      "suite": "58-rss-per-key",
+      "config": "idle",
+      "metric": "rss_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12.6406,
+        "candidate": 15.9531,
+        "redis": 12.5273,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 10,
+          "abs": 2
+        }
+      ]
+    },
+    "58-rss-per-key/idle/used_mb": {
+      "suite": "58-rss-per-key",
+      "config": "idle",
+      "metric": "used_mb",
+      "unit": "MiB",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.4191,
+        "candidate": 1.3849,
+        "redis": 0.7751,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-11-30",
+        "commit": "2826461f",
+        "label": "rss-58-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
     }
   }
 }

@@ -30,6 +30,35 @@ static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(not(all(target_os = "linux", feature = "mimalloc")))]
 static INNER: std::alloc::System = std::alloc::System;
 
+/// Transparent huge pages off for the whole process (`disable-thp`, on by
+/// default, as in Redis), called once at startup.
+///
+/// The kernel backs a range it gives huge pages for two MiB at a time from
+/// the first byte touched in it, and keeps a huge page resident whole
+/// however little of it is in use: RSS is then above `used_memory` by up to
+/// two MiB for each partly used range (each thread's first allocations, each
+/// size class's pages). On a host whose `transparent_hugepage/enabled` is
+/// `always` every anonymous mapping is backed so, the system allocator's
+/// heap among them. Where it is `madvise`, only ranges marked for them are:
+/// none of KiviDB's, as the value slabs ask for none (`value_slab`) and
+/// mimalloc, the allocator of the builds with Lua, is built not to mark its
+/// memory (its `no_thp` feature, in Cargo.toml).
+pub fn disable_thp(on: bool) {
+    #[cfg(target_os = "linux")]
+    if on {
+        // SAFETY: a prctl with integer arguments only.
+        let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+        if r != 0 {
+            crate::log_warn!(
+                "could not turn transparent huge pages off for the process (disable-thp): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = on;
+}
+
 /// Counters that are each one thread's own: only that thread writes it, so
 /// it adds with a load and a store. An atomic add is a locked instruction
 /// (on arm64 a call to one), paid on every allocation and every free: about
