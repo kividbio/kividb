@@ -1443,6 +1443,11 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                 }
                             });
                         }
+                        // The builds with mimalloc: this worker's free pages
+                        // back once the server has gone idle (`give_back`).
+                        if crate::give_back::ON_WORKERS {
+                            tokio_uring::spawn(crate::give_back::hand_back_on_this_worker());
+                        }
 
                         // One accept loop for each address of `bind`: the first
                         // runs here, the others beside it on this worker. Each
@@ -1771,6 +1776,7 @@ async fn async_main_tokio(
     );
     crate::compaction::spawn(Arc::clone(&store));
     crate::give_back::start();
+    crate::give_back::hand_back_on_tokio_workers(config.resolve_threads());
     let watch_registry = crate::watch::new_watch_registry();
     crate::watch::register_for(&store, &watch_registry);
     let client_registry = crate::client_registry::new_client_registry();

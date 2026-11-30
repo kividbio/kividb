@@ -41,21 +41,48 @@
 //! counts the trims it put off (`allocator_trims_skipped_busy`). A server
 //! that is never idle keeps its free pages until a `MEMORY PURGE`.
 //!
-//! `allocator-give-back no` turns it off. Only a Linux build on glibc has the
-//! thread: with the `mimalloc` feature, Rust's allocations do not go
-//! through glibc, and a trim would give back nothing.
+//! `allocator-give-back no` turns it off. Only a Linux build has the thread.
+//!
+//! **The builds with mimalloc** (the `mimalloc` feature, part of the builds
+//! with Lua): Rust's allocations do not go through glibc, and a trim would
+//! give back nothing. mimalloc keeps a heap for each thread and gives a
+//! heap's free pages back shortly after they were freed, but only when that
+//! thread next calls into it: a worker thread that has gone quiet keeps what
+//! it freed last, such as the buffers of many connections that have just
+//! closed, until it is busy again; on io_uring a connection stays on one
+//! worker, so a worker whose connections have closed can stay quiet while
+//! the others serve. So there the thread watches the rate of commands and
+//! new connections: once the server was busy ([`BUSY_OPS`] a second or
+//! more), and the rate has then stayed under that for [`QUIET_LOOKS`] looks
+//! in a row (two seconds), it has every worker thread call `mi_collect(true)`
+//! once, on its own heap (`hand_back_here`), and not again until the server
+//! has been busy once more ([`quiet_after_busy`]); only if RSS is then far
+//! enough above what is allocated, past the gap the last hand-back left
+//! ([`gap_worth_trimming`], as for a trim), and by no more than
+//! [`MAX_HAND_BACK`] ([`hand_back_worth`]): a worker returning pages is held
+//! about 0.1 ms for each MiB. An io_uring worker does
+//! it from a task of its own. A Tokio worker does it from one of as many
+//! tasks as there are workers; a task cannot be sent to a worker of its
+//! choosing, so each task, its hand-back done, yields until every worker has
+//! handed back (at most 50 ms): a task that yields keeps its worker
+//! awake without holding it, other tasks run between its turns, and the
+//! runtime wakes the parked workers for the tasks still queued. Nothing is
+//! added to a command's path. `MEMORY PURGE` has every worker hand back at
+//! once. `allocator_trims` counts the times the workers were told to.
 
-#[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+#[cfg(target_os = "linux")]
 use crate::cpus::BuilderExt as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 #[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// How often the thread looks at what is allocated.
-#[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+#[cfg(target_os = "linux")]
 const TICK: Duration = Duration::from_millis(250);
 /// Looks that make the last second: [`idle`] is judged over them.
-#[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+#[cfg(target_os = "linux")]
 const TICKS_A_SECOND: usize = 4;
 /// The least time between two trims.
 #[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
@@ -67,6 +94,24 @@ const MIN_FALL: usize = 32 << 20;
 const MIN_DRIFT: usize = 16 << 20;
 /// Commands in the last second under which the server counts as idle.
 const IDLE_OPS: u64 = 100;
+/// The builds with mimalloc: commands and new connections a second from
+/// which the server counts as busy (see [`quiet_after_busy`]).
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+const BUSY_OPS: u64 = 1_000;
+/// The builds with mimalloc: looks in a row under [`BUSY_OPS`] after which
+/// the workers hand back: two seconds.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+const QUIET_LOOKS: u32 = 8;
+/// The builds with mimalloc: the most RSS over what is allocated, past the
+/// gap the last hand-back left, that the workers hand back without being
+/// asked (see [`hand_back_worth`]). A worker returning pages is held about
+/// 0.1 ms for each MiB: about 25 ms at this.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+const MAX_HAND_BACK: usize = 256 << 20;
+/// The builds with mimalloc, the Tokio I/O model: the longest a worker's
+/// task keeps yielding for the others to hand back.
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+const SPREAD_FOR: Duration = Duration::from_millis(50);
 
 /// `allocator-give-back`.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -95,10 +140,7 @@ pub fn worth_trimming(high: usize, now: usize) -> bool {
 /// bytes and by a sixteenth of what is allocated. Lower than for a fall:
 /// a trim made for a drift is made once, and the floor keeps it from being
 /// made again until RSS has drifted as far once more.
-#[cfg_attr(
-    not(all(target_os = "linux", not(feature = "mimalloc"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn gap_worth_trimming(rss: usize, allocated: usize, floor: usize) -> bool {
     let drift = rss.saturating_sub(allocated).saturating_sub(floor);
     drift >= MIN_DRIFT && drift >= allocated / 16
@@ -115,6 +157,54 @@ pub fn idle(ops_last_second: u64, lazyfree_pending: u64) -> bool {
     ops_last_second < IDLE_OPS && lazyfree_pending == 0
 }
 
+/// The builds with mimalloc: what [`quiet_after_busy`] keeps between looks.
+#[derive(Default)]
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+pub struct Quiet {
+    /// The server has been busy since the workers last handed back.
+    busy: bool,
+    /// Looks in a row under [`BUSY_OPS`] since it last was.
+    looks: u32,
+}
+
+/// The builds with mimalloc: whether the workers hand back now, `rate`
+/// being the commands and new connections a second over the last look.
+/// Busy from [`BUSY_OPS`] a second. Once busy, the workers hand back when
+/// the rate has stayed under that for [`QUIET_LOOKS`] looks in a row and
+/// nothing is waiting to be freed in the background, then not again until
+/// the server has been busy once more: once for each busy period, whether
+/// the server then goes idle or keeps serving a lower rate (a worker whose
+/// connections have closed keeps its freed pages while others serve). A
+/// server that never reaches [`BUSY_OPS`] never hands back this way.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+pub fn quiet_after_busy(state: &mut Quiet, rate: u64, lazyfree_pending: u64) -> bool {
+    if rate >= BUSY_OPS {
+        state.busy = true;
+        state.looks = 0;
+        return false;
+    }
+    if !state.busy {
+        return false;
+    }
+    state.looks = state.looks.saturating_add(1);
+    if state.looks >= QUIET_LOOKS && lazyfree_pending == 0 {
+        *state = Quiet::default();
+        return true;
+    }
+    false
+}
+
+/// The builds with mimalloc: whether the workers hand back without being
+/// asked, RSS being `rss` and `allocated` allocated, `floor` the gap the last
+/// hand-back left: a gap worth it, as for a trim ([`gap_worth_trimming`]),
+/// and no more than [`MAX_HAND_BACK`] of it, which bounds how long a worker
+/// is held. `MEMORY PURGE` hands back whatever the gap.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+pub fn hand_back_worth(rss: usize, allocated: usize, floor: usize) -> bool {
+    let drift = rss.saturating_sub(allocated).saturating_sub(floor);
+    gap_worth_trimming(rss, allocated, floor) && drift <= MAX_HAND_BACK
+}
+
 /// `CONFIG SET allocator-give-back`, and the setting at startup.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -125,10 +215,9 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Start the thread that trims, once per process. Not on a build where a
-/// trim gives nothing back (see the module's notes).
+/// Start the thread that gives memory back, once per process (Linux only).
 pub fn start() {
-    #[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+    #[cfg(target_os = "linux")]
     {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
@@ -219,6 +308,194 @@ fn run() {
     }
 }
 
+/// The builds with mimalloc: watch the rate, and tell the workers to hand
+/// back once the server has quietened after it was busy (see the module's
+/// notes).
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+fn run() {
+    let activity = || {
+        crate::stats::TOTAL_COMMANDS_PROCESSED
+            .total()
+            .wrapping_add(crate::stats::TOTAL_CONNECTIONS_RECEIVED.load(Ordering::Relaxed))
+    };
+    let mut last = activity();
+    let mut quiet = Quiet::default();
+    let rss = || crate::commands::memory::read_proc_status().0;
+    // The gap between RSS and what is allocated that the last hand-back
+    // left, taken a look after it (the workers hand back as they get to it).
+    let mut floor = 0usize;
+    let mut refloor = false;
+    loop {
+        std::thread::sleep(TICK);
+        let now = activity();
+        // Saturating: `CONFIG RESETSTAT` sets the counters back.
+        let rate = now
+            .saturating_sub(last)
+            .saturating_mul(TICKS_A_SECOND as u64);
+        last = now;
+        if refloor {
+            refloor = false;
+            floor = rss().saturating_sub(crate::memory_use::allocated());
+        }
+        if !quiet_after_busy(&mut quiet, rate, crate::lazyfree::pending_objects()) || !enabled() {
+            continue;
+        }
+        // Only for a gap worth it, and not past MAX_HAND_BACK: a worker is
+        // held for as long as it takes to return its pages.
+        let (rss, allocated) = (rss(), crate::memory_use::allocated());
+        floor = floor.min(rss.saturating_sub(allocated));
+        if !hand_back_worth(rss, allocated, floor) {
+            crate::log_verbose!(
+                "RSS {rss} bytes, {allocated} allocated: mimalloc's free pages not handed back \
+                 (MEMORY PURGE hands them back)"
+            );
+            continue;
+        }
+        mimalloc_workers::tell_workers();
+        TRIMS.fetch_add(1, Ordering::Relaxed);
+        refloor = true;
+    }
+}
+
+/// Whether the worker threads have a task of their own that hands mimalloc's
+/// free pages back when told to: the builds with mimalloc, on Linux.
+pub const ON_WORKERS: bool = cfg!(all(target_os = "linux", feature = "mimalloc"));
+
+/// On an io_uring worker, spawned once on each (when [`ON_WORKERS`]): hands
+/// the worker's free mimalloc pages back each time it is told to.
+pub async fn hand_back_on_this_worker() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    mimalloc_workers::serve_uring().await;
+}
+
+/// On the Tokio I/O model, called once on the runtime of the connections,
+/// which has `workers` worker threads: spawns as many tasks, which hand
+/// back on a worker each when told to (nothing when not [`ON_WORKERS`]).
+pub fn hand_back_on_tokio_workers(workers: usize) {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    for _ in 0..workers {
+        tokio::spawn(mimalloc_workers::serve_tokio(workers));
+    }
+    #[cfg(not(all(target_os = "linux", feature = "mimalloc")))]
+    let _ = workers;
+}
+
+/// `MEMORY PURGE` on the builds with mimalloc: this thread hands its free
+/// pages back now, and every other worker as soon as it is free.
+pub fn hand_back_everywhere() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    {
+        let told = mimalloc_workers::tell_workers();
+        mimalloc_workers::hand_back_here(told);
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+mod mimalloc_workers {
+    use super::SPREAD_FOR;
+    use std::cell::Cell;
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+    use tokio::sync::watch;
+
+    unsafe extern "C" {
+        /// mimalloc's (linked in by the `mimalloc` crate): the calling
+        /// thread's heap frees its empty pages and gives the free memory of
+        /// its segments back to the system; with `force`, at once rather
+        /// than once each range's purge delay has passed. Also purges
+        /// mimalloc's arenas, which all threads share.
+        fn mi_collect(force: bool);
+    }
+
+    /// How many times the workers were told to hand back: each worker
+    /// hands back once for each.
+    static TOLD: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+
+    /// The threads that have handed back for the latest time they were
+    /// told: that time in the high 48 bits, the count in the low 16.
+    static DONE: AtomicU64 = AtomicU64::new(0);
+
+    /// Tell the workers; the number this time is told by.
+    pub(super) fn tell_workers() -> u64 {
+        let mut now = 0;
+        TOLD.send_modify(|told| {
+            *told += 1;
+            now = *told;
+        });
+        now
+    }
+
+    /// Hand the calling thread's free pages back once for `told`: whether
+    /// it did now.
+    pub(super) fn hand_back_here(told: u64) -> bool {
+        thread_local! {
+            static HANDED_BACK_FOR: Cell<u64> = const { Cell::new(0) };
+        }
+        if HANDED_BACK_FOR.get() == told {
+            return false;
+        }
+        HANDED_BACK_FOR.set(told);
+        let began = Instant::now();
+        // SAFETY: no pointers; acts on the calling thread's own heap.
+        unsafe { mi_collect(true) };
+        let took = began.elapsed();
+        let round = told << 16;
+        let mut done = DONE.load(Ordering::Acquire);
+        loop {
+            let next = if (done & !0xffff) == round {
+                done + 1
+            } else {
+                round | 1
+            };
+            match DONE.compare_exchange_weak(done, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => done = now,
+            }
+        }
+        crate::log_verbose!("A worker gave mimalloc's free pages back in {:?}", took);
+        true
+    }
+
+    /// The threads that have handed back for `told`.
+    fn done_for(told: u64) -> usize {
+        let done = DONE.load(Ordering::Acquire);
+        if (done & !0xffff) == told << 16 {
+            (done & 0xffff) as usize
+        } else {
+            0
+        }
+    }
+
+    /// An io_uring worker's task: hand back each time the workers are told.
+    pub(super) async fn serve_uring() {
+        let mut told = TOLD.subscribe();
+        while told.changed().await.is_ok() {
+            let now = *told.borrow_and_update();
+            hand_back_here(now);
+        }
+    }
+
+    /// One of a Tokio runtime's `workers` tasks: hand back on the worker
+    /// this runs on each time the workers are told, then yield until every
+    /// worker has, or [`SPREAD_FOR`] has passed (see the module's notes).
+    pub(super) async fn serve_tokio(workers: usize) {
+        let mut told = TOLD.subscribe();
+        while told.changed().await.is_ok() {
+            let now = *told.borrow_and_update();
+            hand_back_here(now);
+            let until = Instant::now() + SPREAD_FOR;
+            while done_for(now) < workers
+                && Instant::now() < until
+                && !told.has_changed().unwrap_or(true)
+            {
+                tokio::task::yield_now().await;
+                hand_back_here(now);
+            }
+        }
+    }
+}
+
 /// Trims done since start.
 pub fn trims() -> u64 {
     TRIMS.load(Ordering::Relaxed)
@@ -231,7 +508,85 @@ pub fn skipped_busy() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{IDLE_OPS, MIN_DRIFT, MIN_FALL, gap_worth_trimming, idle, worth_trimming};
+    use super::{
+        BUSY_OPS, IDLE_OPS, MAX_HAND_BACK, MIN_DRIFT, MIN_FALL, QUIET_LOOKS, Quiet,
+        gap_worth_trimming, hand_back_worth, idle, quiet_after_busy, worth_trimming,
+    };
+
+    #[test]
+    fn hands_back_a_gap_worth_it_up_to_the_cap() {
+        let mib = 1 << 20;
+        // Suite 58's burst: 70 MiB allocated, RSS 220 MiB.
+        assert!(hand_back_worth(220 * mib, 70 * mib, 0));
+        // Below the gap worth it: no.
+        assert!(!hand_back_worth(70 * mib + MIN_DRIFT - 1, 70 * mib, 0));
+        // A large heap, a few hundred MiB over: less than a sixteenth, no.
+        assert!(!hand_back_worth(9_400 * mib, 9_045 * mib, 0));
+        // The floor the last hand-back left is not owed again.
+        assert!(!hand_back_worth(220 * mib, 70 * mib, 140 * mib));
+        assert!(hand_back_worth(220 * mib, 70 * mib, 100 * mib));
+        // Up to the cap: yes; past it, no (MEMORY PURGE hands it back).
+        assert!(hand_back_worth(MAX_HAND_BACK + 100 * mib, 100 * mib, 0));
+        assert!(!hand_back_worth(
+            MAX_HAND_BACK + 100 * mib + 1,
+            100 * mib,
+            0
+        ));
+        assert!(!hand_back_worth(20_000 * mib, 9_000 * mib, 0));
+        // Past the cap counts from the floor.
+        assert!(hand_back_worth(
+            MAX_HAND_BACK + 300 * mib,
+            100 * mib,
+            200 * mib
+        ));
+    }
+
+    #[test]
+    fn hands_back_once_for_each_busy_period_after_two_quiet_seconds() {
+        let quiet = || vec![0; QUIET_LOOKS as usize];
+        // The rate at each look; how many times the workers hand back.
+        let run = |rates: &[u64]| {
+            let mut state = Quiet::default();
+            rates
+                .iter()
+                .filter(|&&rate| quiet_after_busy(&mut state, rate, 0))
+                .count()
+        };
+        // A burst, then idle: once, two seconds after, however long it stays.
+        let mut rates = vec![50_000, 50_000];
+        rates.extend(quiet());
+        assert_eq!(run(&rates), 1);
+        assert_eq!(run(&rates[..rates.len() - 1]), 0);
+        rates.extend(quiet());
+        rates.extend(quiet());
+        assert_eq!(run(&rates), 1);
+        // Never busy, at any rate under the mark: never.
+        assert_eq!(run(&[0, 50, 99, 150, 999, 0, 10]), 0);
+        assert_eq!(run(&[150; 40]), 0);
+        // A burst, then a steady 150 a second: once.
+        let mut rates = vec![5_000];
+        rates.extend([150; 40]);
+        assert_eq!(run(&rates), 1);
+        // A rate that keeps touching the mark: never quiet for two seconds.
+        let rates: Vec<u64> = (0..40)
+            .map(|n| if n % 4 == 0 { BUSY_OPS } else { 0 })
+            .collect();
+        assert_eq!(run(&rates), 0);
+        // Two busy periods, each followed by quiet: twice.
+        let mut rates = vec![BUSY_OPS];
+        rates.extend(quiet());
+        rates.push(BUSY_OPS);
+        rates.extend(quiet());
+        assert_eq!(run(&rates), 2);
+        // The lazyfree thread still freeing: wait for it.
+        let mut state = Quiet::default();
+        assert!(!quiet_after_busy(&mut state, BUSY_OPS, 0));
+        for _ in 0..QUIET_LOOKS {
+            assert!(!quiet_after_busy(&mut state, 0, 1));
+        }
+        assert!(quiet_after_busy(&mut state, 0, 0));
+        assert!(!quiet_after_busy(&mut state, 0, 0));
+    }
 
     #[test]
     fn trims_a_large_drift_of_rss_past_the_last_trims_gap_only() {
