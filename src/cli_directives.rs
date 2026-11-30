@@ -545,11 +545,7 @@ mod tests {
         assert_eq!(ignored.len(), 2, "{w:?}");
         // `io-threads` has no effect and says so; `tcp-keepalive` and `timeout`
         // are in effect and say nothing.
-        assert_eq!(
-            w.iter().filter(|m| m.contains("--io-threads")).count(),
-            1,
-            "{w:?}"
-        );
+        assert_eq!(w.iter().filter(|m| m.contains("--io-threads")).count(), 1, "{w:?}");
         for name in ["--tcp-keepalive", "--timeout"] {
             assert_eq!(w.iter().filter(|m| m.contains(name)).count(), 0, "{w:?}");
         }
