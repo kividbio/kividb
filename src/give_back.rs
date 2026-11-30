@@ -56,7 +56,10 @@
 //! more), and the rate has then stayed under that for [`QUIET_LOOKS`] looks
 //! in a row (two seconds), it has every worker thread call `mi_collect(true)`
 //! once, on its own heap (`hand_back_here`), and not again until the server
-//! has been busy once more ([`quiet_after_busy`]). An io_uring worker does
+//! has been busy once more ([`quiet_after_busy`]); only if RSS is then far
+//! enough above what is allocated, past the gap the last hand-back left
+//! ([`gap_worth_trimming`], as for a trim): what a hand-back costs a worker
+//! grows with what it gives back. An io_uring worker does
 //! it from a task of its own. A Tokio worker does it from one of as many
 //! tasks as there are workers; a task cannot be sent to a worker of its
 //! choosing, so each task, its hand-back done, yields until every worker has
@@ -130,10 +133,7 @@ pub fn worth_trimming(high: usize, now: usize) -> bool {
 /// bytes and by a sixteenth of what is allocated. Lower than for a fall:
 /// a trim made for a drift is made once, and the floor keeps it from being
 /// made again until RSS has drifted as far once more.
-#[cfg_attr(
-    not(all(target_os = "linux", not(feature = "mimalloc"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn gap_worth_trimming(rss: usize, allocated: usize, floor: usize) -> bool {
     let drift = rss.saturating_sub(allocated).saturating_sub(floor);
     drift >= MIN_DRIFT && drift >= allocated / 16
@@ -302,6 +302,11 @@ fn run() {
     };
     let mut last = activity();
     let mut quiet = Quiet::default();
+    let rss = || crate::commands::memory::read_proc_status().0;
+    // The gap between RSS and what is allocated that the last hand-back
+    // left, taken a look after it (the workers hand back as they get to it).
+    let mut floor = 0usize;
+    let mut refloor = false;
     loop {
         std::thread::sleep(TICK);
         let now = activity();
@@ -310,10 +315,27 @@ fn run() {
             .saturating_sub(last)
             .saturating_mul(TICKS_A_SECOND as u64);
         last = now;
-        if quiet_after_busy(&mut quiet, rate, crate::lazyfree::pending_objects()) && enabled() {
-            mimalloc_workers::tell_workers();
-            TRIMS.fetch_add(1, Ordering::Relaxed);
+        if refloor {
+            refloor = false;
+            floor = rss().saturating_sub(crate::memory_use::allocated());
         }
+        if !quiet_after_busy(&mut quiet, rate, crate::lazyfree::pending_objects()) || !enabled() {
+            continue;
+        }
+        // Only for a gap worth it, as for a trim: what a hand-back costs a
+        // worker grows with what it gives back, and a few MiB on a large
+        // heap are not worth a worker's time.
+        let (rss, allocated) = (rss(), crate::memory_use::allocated());
+        floor = floor.min(rss.saturating_sub(allocated));
+        if !gap_worth_trimming(rss, allocated, floor) {
+            crate::log_verbose!(
+                "RSS {rss} bytes, {allocated} allocated: not worth handing mimalloc's free pages back"
+            );
+            continue;
+        }
+        mimalloc_workers::tell_workers();
+        TRIMS.fetch_add(1, Ordering::Relaxed);
+        refloor = true;
     }
 }
 

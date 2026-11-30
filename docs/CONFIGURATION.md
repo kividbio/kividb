@@ -378,7 +378,10 @@ has gone quiet keeps what it freed last (on io_uring a connection stays on one w
 worker can be quiet while others serve). So once the server has been busy (1,000 commands and
 new connections a second or more) and the rate has then stayed under that for two seconds,
 every worker thread hands its heap's free pages back once, on its own thread: the buffers of
-many connections that have just closed, for example. That is once for each busy period,
+many connections that have just closed, for example. It does so if RSS is then above what is
+allocated by 16 MiB and a sixteenth of it, past what the last hand-back left (the same test as
+for a trim after a drift): a hand-back takes a worker longer the more it gives back, and a few
+MiB on a large heap are not worth it. That is once for each busy period,
 whether the server then goes idle or goes on at a lower rate; a server that never reaches
 1,000 a second does not hand back this way. Nothing is added to the path of a command.
 `MEMORY PURGE` has every worker hand back at once. `allocator_trims` in `INFO memory` counts
