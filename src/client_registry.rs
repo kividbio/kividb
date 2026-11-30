@@ -1319,6 +1319,7 @@ impl ClientRegistryInner {
                 replica_vset_quant: c.replica_vset_quant,
                 replica_slot_imports: c.replica_slot_imports,
                 replica_kdb_blocks: c.replica_kdb_blocks,
+                replica_handshake: c.replica_handshake,
                 subscriptions: c.subscriptions,
             })
             .collect()
@@ -1365,6 +1366,7 @@ impl ClientRegistryInner {
             replica_vset_quant: c.replica_vset_quant,
             replica_slot_imports: c.replica_slot_imports,
             replica_kdb_blocks: c.replica_kdb_blocks,
+            replica_handshake: c.replica_handshake,
             subscriptions: c.subscriptions,
         })
     }

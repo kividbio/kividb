@@ -22,8 +22,7 @@ pub static RESTRICTED_CMD_CLIENTS: std::sync::atomic::AtomicUsize =
 /// string is not the trivial "+@all" (i.e. some command may be denied), or
 /// who may not use every pub/sub channel. Changed only together with
 /// [`RESTRICTED_CMD_CLIENTS`], by [`count_cmd_restricted`].
-pub static ACL_CMD_CLIENTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+pub static ACL_CMD_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A connection's user starts (`true`) or stops being one whose commands
 /// or channels the ACL may refuse: [`ACL_CMD_CLIENTS`] and the gate
