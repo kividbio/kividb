@@ -43,7 +43,7 @@ static INNER: std::alloc::System = std::alloc::System;
 /// none of KiviDB's, as the value slabs ask for none (`value_slab`) and
 /// mimalloc, the allocator of the builds with Lua, is built not to mark its
 /// memory (its `no_thp` feature, in Cargo.toml); marked, its memory measured
-/// 25 to 50 MB more RSS with ten thousand keys.
+/// 26 MB more RSS with ten thousand keys of 4 KB, and 23 MB idle.
 pub fn disable_thp(on: bool) {
     #[cfg(target_os = "linux")]
     if on {

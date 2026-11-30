@@ -2292,7 +2292,8 @@ fn config_disable_thp_is_shown_and_set_at_startup_only() {
     assert!(c.cmds(&["CONFIG", "SET", "disable-thp", "yes"]).is_ok());
     let reply = c.cmds(&["CONFIG", "SET", "disable-thp", "no"]);
     assert!(
-        matches!(&reply, RespValue::Error(e) if e == "ERR CONFIG SET failed (possibly             related to argument 'disable-thp') - can't set immutable config"),
+        matches!(&reply, RespValue::Error(e) if e == "ERR CONFIG SET failed (possibly \
+            related to argument 'disable-thp') - can't set immutable config"),
         "{reply:?}"
     );
     assert_eq!(config_get(&mut c, "disable-thp"), "yes");
