@@ -179,7 +179,8 @@ const INVALID_COORDINATES: &str =
 /// through sines and cosines, and need no bound.
 const FLAT_SMALLEST: f64 = 1e-100;
 const FLAT_LARGEST: f64 = 1e100;
-const FLAT_RANGE: &str = "invalid geometry: a FLAT coordinate must be 0 or between 1e-100 and                           1e100 in magnitude";
+const FLAT_RANGE: &str =
+    "invalid geometry: a FLAT coordinate must be 0 or between 1e-100 and 1e100 in magnitude";
 
 fn flat_in_range(p: P) -> bool {
     p.iter()
@@ -1417,7 +1418,7 @@ mod tests {
             "POINT(.5 5.)",
             "POINT(1)",
             "POINT()",
-            "POINT(1e308 1)",
+            "POINT(1e100 1)",
             "POINT(1e9 1e9)",
             "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))",
             "POLYGON((0 0, 0 10, 10 10, 10 0, 0 0))",
@@ -1694,8 +1695,18 @@ mod tests {
         // Mixed magnitudes at the bounds stay decided.
         let big = "POLYGON((0 0, 1e100 0, 1e100 1e100, 0 1e100, 0 0))";
         assert!(answer(Predicate::Within, "POINT(5e99 5e99)", big, true));
-        assert!(!answer(Predicate::Within, "POINT(1e-100 -1e-100)", big, true));
-        assert!(answer(Predicate::Intersects, "POINT(1e-100 1e-100)", big, true));
+        assert!(!answer(
+            Predicate::Within,
+            "POINT(1e-100 -1e-100)",
+            big,
+            true
+        ));
+        assert!(answer(
+            Predicate::Intersects,
+            "POINT(1e-100 1e-100)",
+            big,
+            true
+        ));
         // SPHERICAL has no such bound.
         assert!(parse(b"POLYGON((0 0, 1e200 1e200, 0 1e200, 0 0))", false).is_ok());
         assert!(parse(b"POINT(9e199 1e199)", false).is_ok());

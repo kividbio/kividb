@@ -522,14 +522,37 @@ fn large_flat_coordinates_keep_their_edges() {
 fn flat_coordinates_are_bounded() {
     let server = Server::start(&[]);
     let mut c = server.conn();
-    c.cmds(&["FT.CREATE", "b", "ON", "HASH", "PREFIX", "1", "b:", "SCHEMA", "g", "GEOSHAPE", "FLAT"]);
-    c.cmds(&["HSET", "b:1", "g", "POLYGON((0 0, 1e200 1e200, 0 1e200, 0 0))"]);
+    c.cmds(&[
+        "FT.CREATE",
+        "b",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "b:",
+        "SCHEMA",
+        "g",
+        "GEOSHAPE",
+        "FLAT",
+    ]);
+    c.cmds(&[
+        "HSET",
+        "b:1",
+        "g",
+        "POLYGON((0 0, 1e200 1e200, 0 1e200, 0 0))",
+    ]);
     assert_eq!(failures(&mut c, "b").1, 1);
-    c.cmds(&["HSET", "b:2", "g", "POLYGON((0 0, 1e100 1e100, 0 1e100, 0 0))"]);
+    c.cmds(&[
+        "HSET",
+        "b:2",
+        "g",
+        "POLYGON((0 0, 1e100 1e100, 0 1e100, 0 0))",
+    ]);
     assert_eq!(
-        found(&mut c, "b", "INTERSECTS", "POINT(9e99 1e99)"),
+        found(&mut c, "b", "INTERSECTS", "POINT(1e99 9e99)"),
         ["b:2"]
     );
+    assert!(found(&mut c, "b", "INTERSECTS", "POINT(9e99 1e99)").is_empty());
     let r = shape_query(&mut c, "b", "@g:[INTERSECTS $q]", "POINT(9e199 1e199)");
     assert!(
         format!("{r:?}").contains("a FLAT coordinate must be 0 or between 1e-100 and 1e100"),
