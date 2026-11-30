@@ -2233,11 +2233,18 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
         crate::pause::test_stall_before_the_gate(&ctx.cmd);
     }
     // From before the keys are read until they are deleted here, writes to
-    // them wait (#295). Not for `COPY`, which deletes nothing.
-    let _holding = if copy {
-        None
+    // them wait (#295). Not for `COPY`, which deletes nothing: it holds the
+    // locks of its keys' hash tags only, as a client's command does.
+    let (_holding, _tags_of_copy) = if copy {
+        match lock_tags_of_keys(ctx) {
+            Ok(tags) => (None, tags),
+            Err(sent_back) => return sent_back,
+        }
     } else {
-        hold_while_moving(db, &keys)
+        match hold_while_moving(ctx, db, &keys) {
+            Ok(holding) => (holding, None),
+            Err(sent_back) => return sent_back,
+        }
     };
     // A `CLIENT PAUSE` set since this passed its connection's pause check:
     // it would delete its keys here after the pause had been answered and
@@ -2471,11 +2478,14 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
 
 /// What [`migrate`] holds from before it reads its keys until it has
 /// deleted them here, so that nothing writes them meanwhile (#295). Let go
-/// of in this order: the keys' write order and the write gate, then the
-/// keys' mark (the writes that waited for them go on, and find them gone).
+/// of in this order: the keys' write order, the write gate and the locks of
+/// the keys' hash tags, then the keys' mark (the writes that waited for
+/// them go on, and find them gone). The gate is entered first by the tags'
+/// locks when there are any, and let go of last by them.
 struct MoveHold {
     _order: crate::write_order::OrderGuard,
     _gate: crate::write_gate::WriteGuard,
+    _tags: Option<crate::tag_locks::KeysGuard>,
     _marked: crate::key_moves::Marked,
 }
 
@@ -2505,26 +2515,98 @@ struct MoveHold {
 /// before it ran. The keys are deleted only if they still hold what was
 /// sent, and kept with `TRYAGAIN` otherwise. Nothing is held, and `None` returned,
 /// from inside a transaction or a script that runs alone (nothing runs
-/// beside them), or when this thread is in the write gate already (the
-/// lock of a key's hash tag, with `lua-parallel-scripts`). A script that
-/// runs beside others under its tags is refused `MIGRATE` before it gets
-/// here (`handler::run_from_script`, #340).
-fn hold_while_moving(db: usize, keys: &[&[u8]]) -> Option<MoveHold> {
+/// beside them), or when this thread is in the write gate already. A script
+/// that runs beside others under its tags is refused `MIGRATE` before it
+/// gets here (`handler::run_from_script`, #340).
+///
+/// Whatever the keys' hash tags: a client's `MIGRATE` comes here holding no
+/// tag's lock (`tag_locks::migrate_keys`), so a key with a tag is marked,
+/// and waited for by the writes, scripts and transactions that come after
+/// the mark, as a key without one is. The locks of the tags are then taken
+/// here (**the tags' locks**), so that a script that runs beside others
+/// under one of them is waited for, or waits, as for a client's command.
+///
+/// The order everything is taken in, and nothing earlier in it is taken
+/// while something later is held:
+/// 1. a real handoff under way waited out (`pause::HANDOFF`, held by
+///    nothing here);
+/// 2. the keys' mark, then the cut (which cannot be taken from inside the
+///    write gate: so nothing below is held yet);
+/// 3. the write gate, entered by the tags' locks (`tag_locks`: gate, then
+///    tags, lowest first) or here;
+/// 4. the keys' write order (`write_order`), as every writer takes it after
+///    the gate and the tags.
+///
+/// A handoff that began meanwhile is found again inside the gate, as a
+/// write finds it (`pause::HANDOFF`, checked in the gate): all of it is let
+/// go of, the handoff waited out, and it is all taken again. Where a script
+/// holds one of the tags and the connection can wait for it off its thread
+/// (#882), it is let go of too and the `MIGRATE` is sent back to wait and
+/// run again: `Err` with its reply.
+fn hold_while_moving(
+    ctx: &mut Ctx,
+    db: usize,
+    keys: &[&[u8]],
+) -> Result<Option<MoveHold>, Vec<u8>> {
     if crate::command_gate::alone_on_this_thread() || crate::write_gate::held_by_this_thread() {
-        return None;
+        return Ok(None);
     }
-    while crate::pause::handoff() {
-        crate::pause::wait_out_handoff();
+    loop {
+        while crate::pause::handoff() {
+            crate::pause::wait_out_handoff();
+        }
+        let marked = crate::key_moves::mark(db, keys.iter().map(|key| key.to_vec()).collect());
+        drop(crate::write_gate::cut());
+        let tags = lock_tags_of_keys(ctx)?;
+        let gate = crate::write_gate::enter();
+        if crate::pause::handoff() {
+            drop(gate);
+            drop(tags);
+            drop(marked);
+            continue;
+        }
+        let order = crate::write_order::lock_keys(db, keys.iter().copied());
+        return Ok(Some(MoveHold {
+            _order: order,
+            _gate: gate,
+            _tags: tags,
+            _marked: marked,
+        }));
     }
-    let marked = crate::key_moves::mark(db, keys.iter().map(|key| key.to_vec()).collect());
-    drop(crate::write_gate::cut());
-    let gate = crate::write_gate::enter();
-    let order = crate::write_order::lock_keys(db, keys.iter().copied());
-    Some(MoveHold {
-        _order: order,
-        _gate: gate,
-        _marked: marked,
-    })
+}
+
+/// The locks of the hash tags of the keys the `MIGRATE` in `ctx.cmd` names,
+/// when commands lock the tags of their keys (`tag_locks::enabled`), as a
+/// client's command takes them before it runs (`run_command`, which leaves
+/// a `MIGRATE`'s to this): they enter the write gate. None from inside a
+/// transaction or a script, which hold the command gate alone or run under
+/// their own tags. `Err` with the reply to give when a script holds one of
+/// them and the connection waits for it off its thread (#882): nothing is
+/// held then, and the `MIGRATE` runs again once the script is done.
+fn lock_tags_of_keys(ctx: &mut Ctx) -> Result<Option<crate::tag_locks::KeysGuard>, Vec<u8>> {
+    if !crate::tag_locks::enabled()
+        || crate::command_gate::alone_on_this_thread()
+        || crate::tag_locks::in_script()
+    {
+        return Ok(None);
+    }
+    let Some(keys) = crate::tag_locks::migrate_keys(&ctx.cmd) else {
+        return Ok(None);
+    };
+    #[cfg(feature = "lua")]
+    {
+        match crate::commands::handler::lock_tags_found(ctx, keys) {
+            Ok(tags) => Ok(tags),
+            Err(busy) => {
+                crate::commands::blocking::hold_for_tags(ctx, busy);
+                Err(crate::pause::HELD_IN_GATE.to_vec())
+            }
+        }
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        Ok(crate::tag_locks::lock_found_keys(keys, &ctx.cmd))
+    }
 }
 
 /// How near its time a hash's field may be and still be on one side only of

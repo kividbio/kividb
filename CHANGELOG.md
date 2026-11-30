@@ -762,6 +762,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Cluster: a key `MIGRATE` is moving is held for scripts and
+  transactions whatever its hash tag.** From before `MIGRATE` reads its keys
+  until it has deleted them here, a client's write to one waits for the
+  move, a script that declares one waits for it, and a transaction that
+  names one is answered `TRYAGAIN`, for a key with a hash tag as for one
+  without. A client's `MIGRATE` takes the locks of its keys' hash tags
+  (`lua-parallel-scripts`) after it has marked its keys as moving, and holds
+  them until the keys are deleted; a script that runs beside others under
+  one of those tags is waited for first. `MIGRATE ... COPY` takes the tags'
+  locks only.
 - **Transparent huge pages are off for the process by default, as in Redis
   (`disable-thp yes`, #1102).** A huge page is resident whole however little
   of it is in use, and a host whose `transparent_hugepage/enabled` is
