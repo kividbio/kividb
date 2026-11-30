@@ -62,7 +62,7 @@ CASES = ["empty", "remove10"]
 # v1.2.2's in the same session (see the notes above).
 FLOORS = {
     "n100k": {"empty": 4, "remove10": 4},
-    "n1m": {"empty": 40, "remove10": 40},
+    "n1m": {"empty": 60, "remove10": 60},
 }
 
 
