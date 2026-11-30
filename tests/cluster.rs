@@ -13314,7 +13314,9 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
             plain.clone(),
         ];
         for key in &keys {
-            assert_eq!(slot_of(key), slot_number, "{key}");
+            // A tagged key is in its tag's slot.
+            let hashed = key.strip_prefix('{').and_then(|k| k.split('}').next());
+            assert_eq!(slot_of(hashed.unwrap_or(key)), slot_number, "{key}");
             assert!(s.cmd(&["SET", key, "old"]).is_ok());
         }
         let slot = slot_number.to_string();
