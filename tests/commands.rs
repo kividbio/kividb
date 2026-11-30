@@ -1904,7 +1904,9 @@ fn test_sort_get_hash_self_unchanged() {
 // Captured from redis:6.2 (RDB 9), redis:7.0 (RDB 10), redis:7.4 (RDB 12)
 // and redis:8.10 (RDB 15), and from valkey:9.0 and valkey:9.1 (RDB 80, #449):
 // each type DUMPed in the encodings those versions write for a small value
-// and a large one, with what the value holds. One JSON object a line: redis
+// and a large one, with what the value holds. And from redis:8.12.0 (RDB
+// 17): each 8.10 value restored there and DUMPed again, in 8.12's encodings
+// (a large sorted set is a `btree` there, and DUMPs as RDB type 5). One JSON object a line: redis
 // (the server and its version), rdb, key, type, encoding, hex (the payload),
 // expect.
 fn redis_dump_fixtures() -> Vec<serde_json::Value> {
@@ -1935,8 +1937,8 @@ fn json_strings(v: &serde_json::Value) -> Vec<String> {
 }
 
 // Data moves in from Redis by DUMP/RESTORE (MIGRATE, redis-shake, RIOT): a
-// payload from Redis 6.2, 7.0, 7.4 or 8.10 restores to the same value, whatever
-// its type and encoding.
+// payload from Redis 6.2, 7.0, 7.4, 8.10 or 8.12 restores to the same value,
+// whatever its type and encoding.
 #[test]
 fn test_restore_reads_payloads_dumped_by_redis() {
     let port = free_port();
@@ -1946,8 +1948,8 @@ fn test_restore_reads_payloads_dumped_by_redis() {
     let fixtures = redis_dump_fixtures();
     assert_eq!(
         fixtures.len(),
-        84,
-        "4 Redis and 2 Valkey versions x 14 values"
+        98,
+        "5 Redis and 2 Valkey versions x 14 values"
     );
     for f in &fixtures {
         let field = |name: &str| f[name].as_str().unwrap().to_string();
@@ -2123,7 +2125,7 @@ fn test_restore_reads_valkey_9_payloads_and_refuses_newer_ones() {
         body
     };
     assert_eq!(with_version(80), good, "resealed as captured");
-    for version in [16u16, 79, 81, 200] {
+    for version in [18u16, 79, 81, 200] {
         let reply = c.cmd(&[b"RESTORE", b"v", b"0", &with_version(version)]);
         assert!(
             matches!(&reply, RespValue::Error(e) if e == REFUSED),
@@ -2145,6 +2147,87 @@ fn test_restore_reads_valkey_9_payloads_and_refuses_newer_ones() {
     assert_eq!(at, [4_102_444_800_000, 4_102_444_800_000, -1]);
 }
 
+// What Redis 8.12 writes for a type KiviDB does not hold is refused saying
+// what it is, and no key is made or replaced: a roaring bitmap (RDB type 33)
+// and a set whose members have their own TTLs (`SPEXPIRE`; RDB type 34 for
+// the small encoding, 35 for the large one). Such a set keeps that encoding
+// after `SPERSIST`, and is refused then too. Captured from redis:8.12.0. A
+// damaged 8.12 payload is refused as any other.
+#[test]
+fn test_restore_refuses_redis_8_12_types_it_does_not_hold() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    const BITMAP: &str = "is a Redis 8.12 roaring bitmap";
+    const MEMBER_TTLS: &str = "KiviDB keeps no TTLs for set members";
+    let payloads = [
+        // SADD a b c, SPEXPIRE ... MEMBERS 1 a
+        (
+            "220248f832a20100001e1e0000000600816102f40248f832a20100000981620200018163020001ff11002df953a478e9afc1",
+            MEMBER_TTLS,
+        ),
+        // SADD 1 2 3, SPEXPIREAT ... MEMBERS 1 2
+        (
+            "2200d8c32cbb0300001b1b00000006000201f400d8c32cbb030000090101000103010001ff1100b6716d46cef5aa40",
+            MEMBER_TTLS,
+        ),
+        // A member of 70 bytes (the large encoding), SPEXPIREAT on another
+        (
+            "2300d8c32cbb0300000201017900c3094046017878e0390001787811002521f015f24f22d9",
+            MEMBER_TTLS,
+        ),
+        // SPEXPIRE, then SPERSIST of the same member
+        (
+            "2200000000000000001111000000040081620200018161020001ff1100727236e3d4c62bc8",
+            MEMBER_TTLS,
+        ),
+        // bitmap-default-roaring yes, SETBIT 7 1, SETBIT 100 1
+        (
+            "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
+            BITMAP,
+        ),
+    ];
+    c.cmds(&["SET", "kept", "before"]);
+    for (hex, why) in payloads {
+        let payload = from_hex(hex);
+        let reply = c.cmd(&[b"RESTORE", b"new", b"0", &payload]);
+        assert!(
+            matches!(&reply, RespValue::Error(e)
+                if e.starts_with("ERR Bad data format: ") && e.contains(why)),
+            "type {}: {reply:?}",
+            payload[0]
+        );
+        assert_eq!(c.cmds(&["EXISTS", "new"]).as_int(), 0);
+        let reply = c.cmd(&[b"RESTORE", b"kept", b"0", &payload, b"REPLACE"]);
+        assert!(matches!(&reply, RespValue::Error(_)), "{reply:?}");
+        assert_eq!(c.cmds(&["GET", "kept"]).as_str(), "before");
+    }
+
+    // A string as Redis 8.12 DUMPs it: whole, damaged, and cut short.
+    let good = from_hex("000568656c6c6f1100f4c8c8e2893f62b6");
+    let mut flipped = good.clone();
+    flipped[3] ^= 0x01;
+    let reply = c.cmd(&[b"RESTORE", b"s", b"0", &flipped]);
+    assert!(
+        matches!(&reply, RespValue::Error(e) if e == "ERR DUMP payload version or checksum are wrong"),
+        "{reply:?}"
+    );
+    // Cut inside the value and sealed again: the checksum holds, the value
+    // does not read.
+    let mut cut = good[..4].to_vec();
+    cut.extend_from_slice(&17u16.to_le_bytes());
+    let crc = kividb::snapshot::redis_crc64(&cut);
+    cut.extend_from_slice(&crc.to_le_bytes());
+    let reply = c.cmd(&[b"RESTORE", b"s", b"0", &cut]);
+    assert!(
+        matches!(&reply, RespValue::Error(e) if e == "ERR Bad data format"),
+        "{reply:?}"
+    );
+    assert_eq!(c.cmds(&["EXISTS", "s"]).as_int(), 0);
+    assert!(c.cmd(&[b"RESTORE", b"s", b"0", &good]).is_ok());
+    assert_eq!(c.cmds(&["GET", "s"]).as_str(), "hello");
+}
+
 // Redis's checksum, by its published check value.
 #[test]
 fn test_redis_crc64_is_redis_crc64() {
@@ -2156,7 +2239,7 @@ fn test_redis_crc64_is_redis_crc64() {
 
 // A Redis payload is taken only whole and from an RDB version this reads:
 // one that fails its checksum or comes from a newer version than Redis
-// 8.10's is refused as Redis refuses it; one sealed right that holds a type
+// 8.12's is refused as Redis refuses it; one sealed right that holds a type
 // the loader does not know, or more than one value, is `Bad data format`.
 #[test]
 fn test_restore_refuses_redis_payloads_it_cannot_read() {
@@ -2193,7 +2276,7 @@ fn test_restore_refuses_redis_payloads_it_cannot_read() {
 
     let mut newer = good[..good.len() - 8].to_vec();
     let at = newer.len() - 2;
-    newer[at..].copy_from_slice(&16u16.to_le_bytes());
+    newer[at..].copy_from_slice(&18u16.to_le_bytes());
     refused(&mut c, "newer", &resealed(newer));
 
     let mut unknown_type = good[..good.len() - 8].to_vec();
@@ -2211,12 +2294,13 @@ fn test_restore_refuses_redis_payloads_it_cannot_read() {
     assert_eq!(c.cmds(&["GET", "good"]).as_str(), "hello");
 }
 
-// Streams (every RDB stream type from Redis 6.2 to 8.10: consumer groups,
+// Streams (every RDB stream type from Redis 6.2 to 8.12: consumer groups,
 // pending entries, an idle consumer, a deleted entry, entries with the first
 // entry's fields and with others, a released entry on 8.10, idempotent
 // production on 8.10), hashes whose fields have TTLs (Redis 7.4 and 8.10, in
 // both encodings) and a RedisJSON document (Redis 8.10), captured from real
-// servers with what each server answered about them. And from Valkey 9.0 and
+// servers with what each server answered about them; the 8.10 ones again as
+// Redis 8.12 DUMPs them (restored there, then DUMPed). And from Valkey 9.0 and
 // 9.1 (RDB 80, #449): a stream with two groups, pending entries and an idle
 // consumer, a large stream, hashes with field TTLs (Valkey's RDB type 22, set
 // with HPEXPIREAT and HSETEX), and a valkey-json document (valkey-bundle 9.0).
@@ -2251,7 +2335,7 @@ fn test_restore_reads_streams_field_ttl_hashes_and_json_dumped_by_redis() {
     let mut c = Conn::connect(port);
 
     let fixtures = redis_dump_complex_fixtures();
-    assert_eq!(fixtures.len(), 26);
+    assert_eq!(fixtures.len(), 33);
     for f in &fixtures {
         let field = |name: &str| f[name].as_str().unwrap().to_string();
         let label = format!(

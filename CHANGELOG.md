@@ -187,6 +187,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`RESTORE` and `MIGRATE` take `DUMP` payloads written by Redis 8.12 (RDB
+  17).** What comes across from Redis 8.10 comes across from 8.12, in each
+  encoding 8.12 writes, a sorted set in its `btree` encoding included. Two 8.12 types are
+  refused, by a `RESTORE`, an RDB file or a full sync, with an error that
+  names them and no key made: a roaring bitmap (`TYPE` `bitmap`), and a set
+  in the encoding 8.12 keeps for members with their own TTLs (`SPEXPIRE`),
+  as KiviDB keeps no TTLs for set members. A Count-min sketch made with
+  8.12's `CELL_SIZE` is read when its counters are 4 bytes (the default)
+  and refused with any other size. `DUMP` writes the payloads it wrote
+  before.
+
 - **`timeout` closes idle clients, and `tcp-keepalive` turns on TCP
   keepalive on accepted connections (#1105).** `timeout <seconds>` (default
   0, off) closes a client that has sent nothing for longer, as `CLIENT KILL`

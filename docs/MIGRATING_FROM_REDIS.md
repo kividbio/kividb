@@ -107,7 +107,18 @@ What the RDB reader takes from Redis:
 
 - **Every core type:** strings, lists, sets, sorted sets, hashes (including
   hash fields with their own TTLs, Redis 7.4+), and streams (Redis 7.0 to
-  8.10 encodings). Key expiry times come across too.
+  8.12 encodings). Key expiry times come across too. Files, full syncs and
+  `DUMP` payloads (`RESTORE`, `MIGRATE`) are read up to Redis 8.12's (RDB
+  17).
+- **Not from Redis 8.12:** a roaring bitmap (`TYPE` `bitmap`, written while
+  `bitmap-default-roaring` is `yes`) and a set whose members have their own
+  TTLs (`SPEXPIRE`) are refused, naming the key: KiviDB has no roaring
+  bitmap type and keeps no TTLs for set members. Such a set keeps its
+  encoding in Redis after `SPERSIST` too. Before moving, rewrite a roaring
+  bitmap as a plain one (with `bitmap-default-roaring no`, set its bits into
+  a new key) and copy such a set into a new key with `SMEMBERS` and `SADD`.
+  A Count-min sketch made with a `CELL_SIZE` other than 4, the default, is
+  refused too.
 - **Valkey's files, full syncs and `DUMP` payloads**, Valkey 7.2 to 9.1,
   including Valkey 9's format (a `VALKEY080` header) and its hashes with
   field TTLs. Valkey 9.2's format (RDB 81) is refused. So is a file a

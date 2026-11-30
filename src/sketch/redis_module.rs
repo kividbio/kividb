@@ -27,6 +27,13 @@ const BLOOM_ENCVER: u64 = 4;
 /// written: what Redis 8.10 writes.
 pub const CMS_TYPE: &str = "CMSk-TYPE";
 const CMS_ENCVER: u64 = 0;
+/// The Count-min encoding version Redis 8.12 writes: version 0's fields with
+/// the size of a counter in bytes (`CELL_SIZE`: 1, 2, 4 or 8) after the
+/// count. Read when the counters are 4 bytes, as KiviDB's are (the default),
+/// when its counters are version 0's byte for byte.
+const CMS_ENCVER_CELL_SIZE: u64 = 1;
+/// The size of a Count-min counter in bytes, KiviDB's and Redis's default.
+const CMS_CELL_BYTES: u64 = 4;
 /// The module type of Top-K sketches, and the encoding version written:
 /// what Redis 8.10 writes.
 pub const TOPK_TYPE: &str = "TopK-TYPE";
@@ -601,10 +608,19 @@ fn read_bloom(r: &mut Reader<'_, impl Read>) -> io::Result<BloomChain> {
 /// A Count-min sketch [`write_cms`] (or Redis) wrote: its shape is checked
 /// against the size limits before its counters are read, and the counters
 /// must be exactly `width × depth` words.
-fn read_cms(r: &mut Reader<'_, impl Read>) -> io::Result<CountMin> {
+fn read_cms(r: &mut Reader<'_, impl Read>, encver: u64) -> io::Result<CountMin> {
     let width = r.uint()?;
     let depth = r.uint()?;
     let count = r.uint()?;
+    if encver == CMS_ENCVER_CELL_SIZE {
+        let cell = r.uint()?;
+        if cell != CMS_CELL_BYTES {
+            return Err(r.bad(&format!(
+                "counters of {cell} bytes (CELL_SIZE {cell}) are not supported: KiviDB's are \
+                 {CMS_CELL_BYTES} bytes, Redis's default"
+            )));
+        }
+    }
     if !super::cms::fits(width, depth) {
         return Err(r.bad("a sketch over the size limits is not supported"));
     }
@@ -755,7 +771,7 @@ pub fn read(name: &str, encver: u64, r: &mut impl Read) -> io::Result<Option<Ske
             Ok(Some(Sketch::Bloom(read_bloom(&mut reader)?)))
         }
         CMS_TYPE => {
-            if encver != CMS_ENCVER {
+            if encver != CMS_ENCVER && encver != CMS_ENCVER_CELL_SIZE {
                 return Err(super::invalid(&format!(
                     "Count-min sketch encoding version {encver} is not supported"
                 )));
@@ -764,7 +780,7 @@ pub fn read(name: &str, encver: u64, r: &mut impl Read) -> io::Result<Option<Ske
                 r,
                 what: "Count-min sketch",
             };
-            Ok(Some(Sketch::CountMin(read_cms(&mut reader)?)))
+            Ok(Some(Sketch::CountMin(read_cms(&mut reader, encver)?)))
         }
         TOPK_TYPE => {
             if encver != TOPK_ENCVER {
@@ -923,6 +939,75 @@ mod tests {
             panic!("not a sketch");
         };
         assert_eq!(again, ours);
+    }
+
+    /// `DUMP cm` on Redis 8.12.0 after `CMS.INITBYDIM cm 10 2 CELL_SIZE <n>`
+    /// and `CMS.INCRBY cm a 3`, for n = 1, 4 (the default) and 8: encoding
+    /// version 1, with the cell size after the count.
+    const CMS_DUMP_8_12: [(u64, &str); 3] = [
+        (
+            1,
+            "078108c4a4f9360f1001020a0202020302010514000000000300000000000000000003000000000000110024591f81f793ff12",
+        ),
+        (
+            4,
+            "078108c4a4f9360f1001020a02020203020405c3144050010000e005000003e0050ee01000e00d2701000000110012b767dd8bf083a5",
+        ),
+        (
+            8,
+            "078108c4a4f9360f1001020a02020203020805c31440a0010000e015000003e0151ee02800e0254f0100000011003a324e52c246e5b1",
+        ),
+    ];
+
+    /// Redis 8.12's Count-min sketch with 4-byte counters reads as the
+    /// sketch KiviDB builds from the same commands; one with counters of
+    /// another size is refused, saying so. Damaged, it is refused or read
+    /// within the limits, never a panic.
+    #[test]
+    fn cms_dump_from_redis_8_12() {
+        for (cell, payload) in CMS_DUMP_8_12 {
+            let payload = hex(payload);
+            let mut value = &payload[1..payload.len() - 10];
+            let id = crate::snapshot::rdb_read_plain_length(&mut value).unwrap();
+            assert_eq!(id, module_id(CMS_TYPE, CMS_ENCVER_CELL_SIZE));
+            let mut r = value;
+            let read = super::read(CMS_TYPE, CMS_ENCVER_CELL_SIZE, &mut r);
+            if cell != CMS_CELL_BYTES {
+                let err = read.unwrap_err().to_string();
+                assert!(err.contains(&format!("CELL_SIZE {cell}")), "{err}");
+                continue;
+            }
+            let Some(Sketch::CountMin(read)) = read.unwrap() else {
+                panic!("not a sketch");
+            };
+            assert!(r.is_empty());
+            let mut ours = CountMin::new(10, 2).unwrap();
+            ours.incr_by(b"a", 3).unwrap();
+            assert_eq!(read, ours);
+
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for _ in 0..4000 {
+                let mut bad = value.to_vec();
+                if next().is_multiple_of(2) {
+                    let at = next() as usize % bad.len();
+                    bad[at] = next() as u8;
+                } else {
+                    bad.truncate(next() as usize % bad.len());
+                }
+                if let Ok(Some(Sketch::CountMin(read))) =
+                    super::read(CMS_TYPE, CMS_ENCVER_CELL_SIZE, &mut &bad[..])
+                {
+                    assert!(super::super::cms::fits(read.width, read.depth));
+                    assert_eq!(read.counters.len() as u64, read.width * read.depth);
+                }
+            }
+        }
     }
 
     /// A Count-min value with a corrupt byte, cut short, or claiming a huge

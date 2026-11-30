@@ -1,6 +1,7 @@
 // RDB files from servers whose format has parted from Redis's: Valkey 9
-// (RDB 80, a `VALKEY080` header). What such a file holds loads whole, or the
-// file is refused by name; nothing in it is skipped.
+// (RDB 80, a `VALKEY080` header), and Redis 8.12's types KiviDB does not
+// hold. What such a file holds loads whole, or the file is refused by name;
+// nothing in it is skipped.
 
 use kividb::snapshot::load_redis_rdb_from;
 use kividb::types::KiviDBValue;
@@ -361,5 +362,54 @@ fn an_rdb_file_with_a_valkey_json_document_loads() {
         dbs[0].len(),
         23,
         "the 22 keys of the other files and json:doc"
+    );
+}
+
+// A Redis 8.12 file (RDB 17) loads; one that holds a roaring bitmap or a set
+// whose members have their own TTLs is refused, naming the key and why, and
+// not loaded without it. The values are Redis 8.12's, from its `DUMP`.
+#[test]
+fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
+    fn from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    // A key of the type and value a `DUMP` payload holds.
+    fn key_of(key: &[u8], payload_hex: &str) -> Vec<u8> {
+        let payload = from_hex(payload_hex);
+        let value = &payload[1..payload.len() - 10];
+        [&payload[..1], &rdb_str(key), value].concat()
+    }
+    let string = key_of(b"s", "000568656c6c6f1100f4c8c8e2893f62b6");
+    let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &string)[..]).unwrap();
+    let dbs = texted_all(dbs);
+    assert!(matches!(&dbs[0]["s"], KiviDBValue::String(v) if &v[..] == b"hello"));
+
+    let set = key_of(
+        b"members",
+        "220248f832a20100001e1e0000000600816102f40248f832a20100000981620200018163020001ff11002df953a478e9afc1",
+    );
+    let refused = refusal(&file(b"REDIS0017", &[string.clone(), set].concat()));
+    assert!(
+        refused.contains("the set members is in the encoding Redis 8.12 keeps")
+            && refused.contains("RDB type 34"),
+        "{refused}"
+    );
+    let large = key_of(
+        b"large",
+        "2300d8c32cbb0300000201017900c3094046017878e0390001787811002521f015f24f22d9",
+    );
+    let refused = refusal(&file(b"REDIS0017", &large));
+    assert!(refused.contains("RDB type 35"), "{refused}");
+    let bitmap = key_of(
+        b"bits",
+        "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
+    );
+    let refused = refusal(&file(b"REDIS0017", &bitmap));
+    assert!(
+        refused.contains("the key bits is a Redis 8.12 roaring bitmap"),
+        "{refused}"
     );
 }

@@ -4205,6 +4205,13 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
                     return Err(rdb_extensions::refuse_keydb_cron(
                         &crate::key_bytes::text_of(key.as_ref()),
                     ));
+                } else if dialect == rdb_dialect::Dialect::Redis
+                    && let Some(why) = rdb_dialect::refuse_redis_type(
+                        type_id,
+                        Some(&crate::key_bytes::text_of(key.as_ref())),
+                    )
+                {
+                    return Err(rdb_extensions::unrepresentable(why));
                 } else {
                     rdb_dialect::read_value(&mut r, type_id, dialect)?
                 };
@@ -4599,6 +4606,10 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
         24 | 25 => rdb_read_hash_with_ttls(r, type_id).map(Some),
         // RDB_TYPE_MODULE_2: a module's value. RedisJSON's is read.
         7 => rdb_read_module_value(r).map(Some),
+        // Redis 8.12's roaring bitmap and its sets with member TTLs.
+        33..=35 => Err(rdb_extensions::unrepresentable(
+            rdb_dialect::refuse_redis_type(type_id, None).unwrap_or_default(),
+        )),
         unknown => {
             // Unknown type — we can't skip because we don't know the length.
             // Log and return an error. The caller can decide to abort or ignore.
@@ -6934,7 +6945,7 @@ pub fn dump_payload(value: &KiviDBValue) -> io::Result<Vec<u8>> {
 }
 
 /// The newest Redis RDB version whose `DUMP` payloads `RESTORE` reads: the
-/// one Redis 8.10 writes. Redis refuses a payload from a newer version than
+/// one Redis 8.12 writes. Redis refuses a payload from a newer version than
 /// its own, as this does, since a newer one may hold encodings it cannot
 /// read. Valkey 9's, RDB 80, are read too (see `rdb_dialect`).
 const REDIS_DUMP_VERSION_MAX: u16 = rdb_dialect::REDIS_RDB_VERSION_MAX;
@@ -6962,13 +6973,19 @@ pub enum RestoreError {
     VersionOrChecksum,
     /// The trailer is, and what it seals is not a value.
     BadData,
+    /// The trailer is, and what it seals is a value of a type, or in an
+    /// encoding, that KiviDB does not hold: why, in words.
+    Unsupported(String),
 }
 
 impl RestoreError {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> std::borrow::Cow<'static, str> {
         match self {
-            RestoreError::VersionOrChecksum => "ERR DUMP payload version or checksum are wrong",
-            RestoreError::BadData => "ERR Bad data format",
+            RestoreError::VersionOrChecksum => {
+                "ERR DUMP payload version or checksum are wrong".into()
+            }
+            RestoreError::BadData => "ERR Bad data format".into(),
+            RestoreError::Unsupported(why) => format!("ERR Bad data format: {why}").into(),
         }
     }
 }
@@ -6996,6 +7013,14 @@ pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreErr
     if let Some(dialect) = rdb_dialect::of_dump_version(version)
         && sealed
     {
+        // A Redis 8.12 type KiviDB does not hold is refused saying so.
+        if dialect == rdb_dialect::Dialect::Redis
+            && let Some(&type_id) = data.first()
+            && !rdb_extensions::is_dragonfly_type(version, type_id)
+            && let Some(why) = rdb_dialect::refuse_redis_type(type_id, None)
+        {
+            return Err(RestoreError::Unsupported(why));
+        }
         return restore_redis_payload(data, dialect, version).ok_or(RestoreError::BadData);
     }
     Err(RestoreError::VersionOrChecksum)
