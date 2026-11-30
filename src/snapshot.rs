@@ -9371,7 +9371,9 @@ mod function_section_tests {
         };
         let read = rdb_read_value(&mut &value(4)[..], 7).unwrap();
         assert!(matches!(read, Some(KiviDBValue::Json(_))));
-        let err = rdb_read_value(&mut &value(5)[..], 7).unwrap_err();
+        let Err(err) = rdb_read_value(&mut &value(5)[..], 7) else {
+            panic!("read");
+        };
         assert!(
             err.to_string().contains("RedisJSON encoding version 5"),
             "{err}"
