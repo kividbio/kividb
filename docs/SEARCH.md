@@ -91,6 +91,12 @@ rest are refused). Its coordinate system follows the type:
 `GEOSHAPE FLAT` (the plane) or `GEOSHAPE SPHERICAL` (the default: `lon lat` in
 degrees). It takes `SORTABLE`, `NOINDEX` and `INDEXMISSING`.
 
+On a `FLAT` field a coordinate is 0 or between 1e-100 and 1e100 in magnitude,
+so that no product the checks and predicates form can overflow or underflow.
+A stored value outside that leaves its document in the index without a shape,
+counted in `hash_indexing_failures`; a query's shape outside it is refused.
+`SPHERICAL` coordinates are angles and have no such limit.
+
 ```
 FT.CREATE shapes ON HASH PREFIX 1 shape: SCHEMA geom GEOSHAPE FLAT
 HSET shape:1 geom "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))"

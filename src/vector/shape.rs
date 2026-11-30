@@ -169,6 +169,24 @@ pub fn keep(raw: &[u8], flat: bool) -> Result<Arc<Kept>, String> {
 
 const INVALID_COORDINATES: &str =
     "invalid geometry: Geometry has point(s) with invalid coordinate(s)";
+/// A FLAT coordinate is 0 or at least this far from it, and at most
+/// `FLAT_LARGEST`. The predicates multiply two differences of coordinates
+/// (up to twice the largest) and scale a tolerance by a third; within these
+/// bounds every product is far from overflow (about 1e201 at the most) and
+/// from underflow (1e-232 at the least, for the least difference two
+/// coordinates this size can make), so no decision rests on an infinity, a
+/// NaN or a product rounded to zero. SPHERICAL coordinates are angles, read
+/// through sines and cosines, and need no bound.
+const FLAT_SMALLEST: f64 = 1e-100;
+const FLAT_LARGEST: f64 = 1e100;
+const FLAT_RANGE: &str =
+    "invalid geometry: a FLAT coordinate must be 0 or between 1e-100 and 1e100 in magnitude";
+
+fn flat_in_range(p: P) -> bool {
+    p.iter()
+        .all(|x| *x == 0.0 || (FLAT_SMALLEST..=FLAT_LARGEST).contains(&x.abs()))
+}
+
 const TOO_FEW: &str = "invalid geometry: Geometry has too few points";
 const WRONG_ORIENTATION: &str = "invalid geometry: Geometry has wrong orientation";
 
@@ -213,6 +231,9 @@ pub fn parse(raw: &[u8], flat: bool) -> Result<Shape, String> {
         if !point[0].is_finite() || !point[1].is_finite() {
             return Err(INVALID_COORDINATES.into());
         }
+        if flat && !flat_in_range(point) {
+            return Err(FLAT_RANGE.into());
+        }
         return Ok(if flat {
             Shape::Flat(Planar::Point(point))
         } else {
@@ -232,6 +253,9 @@ pub fn parse(raw: &[u8], flat: bool) -> Result<Shape, String> {
         .any(|p| !p[0].is_finite() || !p[1].is_finite())
     {
         return Err(INVALID_COORDINATES.into());
+    }
+    if flat && !rings.iter().flatten().all(|&p| flat_in_range(p)) {
+        return Err(FLAT_RANGE.into());
     }
     let mut rings: Vec<Vec<P>> = rings.into_iter().map(dedup_ring).collect();
     if rings.is_empty() || rings.iter().any(|r| r.len() < 3) {
@@ -1394,7 +1418,7 @@ mod tests {
             "POINT(.5 5.)",
             "POINT(1)",
             "POINT()",
-            "POINT(1e308 1)",
+            "POINT(1e100 1)",
             "POINT(1e9 1e9)",
             "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))",
             "POLYGON((0 0, 0 10, 10 10, 10 0, 0 0))",
@@ -1641,6 +1665,51 @@ mod tests {
             "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))",
             true
         ));
+    }
+
+    /// A FLAT coordinate beyond the bounds is refused, so no decision is made
+    /// from an overflowed product; SPHERICAL takes any finite angle.
+    #[test]
+    fn flat_coordinates_are_bounded() {
+        let flat = |w: &str| parse(w.as_bytes(), true);
+        for bad in [
+            "POINT(1e101 0)",
+            "POINT(0 -1e200)",
+            "POINT(1e300 1e300)",
+            "POINT(1e-101 0)",
+            "POINT(0 5e-324)",
+            "POLYGON((0 0, 1e200 1e200, 0 1e200, 0 0))",
+            "POLYGON((0 0, 1e100 0, 1e100 1e-150, 0 0))",
+        ] {
+            assert_eq!(flat(bad).err().as_deref(), Some(FLAT_RANGE), "{bad}");
+        }
+        for good in [
+            "POINT(0 0)",
+            "POINT(1e100 -1e100)",
+            "POINT(-1e-100 0)",
+            "POLYGON((0 0, 1e100 0, 1e100 1e100, 0 1e100, 0 0))",
+            "POLYGON((0 0, 1e-100 0, 1e-100 1e-100, 0 1e-100, 0 0))",
+        ] {
+            assert!(flat(good).is_ok(), "{good}");
+        }
+        // Mixed magnitudes at the bounds stay decided.
+        let big = "POLYGON((0 0, 1e100 0, 1e100 1e100, 0 1e100, 0 0))";
+        assert!(answer(Predicate::Within, "POINT(5e99 5e99)", big, true));
+        assert!(!answer(
+            Predicate::Within,
+            "POINT(1e-100 -1e-100)",
+            big,
+            true
+        ));
+        assert!(answer(
+            Predicate::Intersects,
+            "POINT(1e-100 1e-100)",
+            big,
+            true
+        ));
+        // SPHERICAL has no such bound.
+        assert!(parse(b"POLYGON((0 0, 1e200 1e200, 0 1e200, 0 0))", false).is_ok());
+        assert!(parse(b"POINT(9e199 1e199)", false).is_ok());
     }
 
     /// SPHERICAL edges are great-circle arcs: a point north of a long edge

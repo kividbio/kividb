@@ -349,7 +349,9 @@ other files:
   SPHERICAL edge is a great-circle arc, where Redis measures it on the
   ellipsoid, a SPHERICAL polygon reaches at most 44.5 degrees from the
   middle of its points, a query has at most 16 shape clauses, and
-  `POINT EMPTY` is refused (see [SEARCH.md](SEARCH.md)).
+  `POINT EMPTY` is refused, and a `FLAT` coordinate must be 0 or between
+  1e-100 and 1e100 in magnitude, where Redis takes any finite one (see
+  [SEARCH.md](SEARCH.md)).
   `GEO` fields, `@field:[lon lat radius unit]`
   and `GEOFILTER` answer as in Redis 8.10, a document whose `GEO` field holds
   no point being left out of the index and counted in
