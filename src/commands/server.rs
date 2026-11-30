@@ -2431,6 +2431,9 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
             }
             .to_string(),
         ),
+        // Startup only, as in Redis: a `CONFIG SET` to another value is
+        // refused as immutable.
+        ("disable-thp", yes_no(ctx.config.disable_thp)),
         (
             "active-defrag-ignore-bytes",
             crate::compaction::ignore_bytes().to_string(),

@@ -2280,6 +2280,24 @@ fn config_set_cannot_change_enable_debug_command() {
     assert!(is_debug_refusal(&c.cmds(&["DEBUG", "SLEEP", "0"])));
 }
 
+/// `disable-thp` is read at startup only, as in Redis: `CONFIG GET` shows
+/// it, `CONFIG SET` to what it is changes nothing, to anything else is
+/// refused.
+#[test]
+fn config_disable_thp_is_shown_and_set_at_startup_only() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    assert_eq!(config_get(&mut c, "disable-thp"), "yes");
+    assert!(c.cmds(&["CONFIG", "SET", "disable-thp", "yes"]).is_ok());
+    let reply = c.cmds(&["CONFIG", "SET", "disable-thp", "no"]);
+    assert!(
+        matches!(&reply, RespValue::Error(e) if e == "ERR CONFIG SET failed (possibly             related to argument 'disable-thp') - can't set immutable config"),
+        "{reply:?}"
+    );
+    assert_eq!(config_get(&mut c, "disable-thp"), "yes");
+}
+
 /// Refused inside `MULTI` and scripts too, and only after the ACL check.
 #[test]
 fn debug_is_refused_in_transactions_and_scripts_after_the_acl_check() {

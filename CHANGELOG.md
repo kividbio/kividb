@@ -740,6 +740,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Transparent huge pages are off for the process by default, as in Redis
+  (`disable-thp yes`, #1102).** A huge page is resident whole however little
+  of it is in use: mimalloc, the allocator of the builds with Lua, marks its
+  memory for huge pages, and a host whose `transparent_hugepage/enabled` is
+  `always` backs every mapping so. `disable-thp no` leaves the host's setting
+  in effect; it is read at startup, and `CONFIG GET disable-thp` shows it.
+  On the builds with Lua, `allocator-give-back` (on by default) also makes
+  mimalloc give a range of free pages back to the system as soon as all of
+  it is free, so an idle server keeps no pages of the buffers of connections
+  that have gone. `benchmarks/1.3.0/regressions` suite 58 checks RSS against
+  `used_memory` for #1102's datasets on both builds.
+
 - **`XINFO STREAM` counts a stream's nodes with binary searches over the
   recorded node starts, once a call; `XSETID … ENTRIESADDED` moves those
   starts with the count, so `radix-tree-keys`, `radix-tree-nodes` and
