@@ -221,7 +221,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   written, and kept with its postings, in the index's memory (`FT.INFO`
   `postings_shape_bytes`); a query measures the shapes its bounding boxes do
   not rule out, with no lock held, up to a work limit that applies at
-  `TIMEOUT 0` too. SPHERICAL edges are great-circle arcs. See
+  `TIMEOUT 0` too. SPHERICAL edges are great-circle arcs. A `FLAT` coordinate is 0 or between
+  1e-100 and 1e100 in magnitude. See
   [SEARCH.md](docs/SEARCH.md#geoshape-fields).
 
 - **`GEO` fields in `FT.CREATE`, `@field:[lon lat radius unit]` and
