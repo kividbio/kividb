@@ -4227,20 +4227,29 @@ fn migrate_of_keys_under_several_tags(io: &str) {
     for key in keys {
         assert!(s.cmd(&["SET", key, "v"]).ok());
     }
-    // A script on `{b}` that keeps its tag's lock for as long as it is told
-    // to: seen to be quick first, it then runs beside others.
-    let holds = "local t = redis.call('TIME') \
-                 local till = t[1] * 1000000 + t[2] + tonumber(ARGV[1]) \
-                 repeat t = redis.call('TIME') until t[1] * 1000000 + t[2] >= till \
-                 return redis.call('SET', KEYS[1], 'script')";
+    // A script on `{b}` that keeps its tag's lock for as long as it counts:
+    // seen to be quick first, it then runs beside others. Its slow run lasts
+    // about 700 ms here, timed with a copy under another digest (see
+    // `scripts_on_two_tags_run_at_once_and_a_command_waits_for_its_own`).
+    let V::Str(sha) = s.cmd(&["SCRIPT", "LOAD", COUNTS]) else {
+        panic!("SCRIPT LOAD did not answer with a digest")
+    };
     for _ in 0..4 {
-        let r = s.cmd(&["EVAL", holds, "1", "{b}2", "0"]);
-        assert!(r.ok(), "{r:?}");
+        assert_eq!(s.cmd(&["EVALSHA", &sha, "1", "{b}2", "1", "v"]), V::Int(1));
     }
+    let steps = {
+        const MEASURE: u64 = 5_000_000;
+        let copy = format!("{COUNTS} -- timed once to size the slow run");
+        let (reply, took) =
+            timed(|| s.cmd(&["EVAL", &copy, "1", "{z}k", &MEASURE.to_string(), "x"]));
+        assert_eq!(reply, V::Int(MEASURE as i64));
+        ((0.7 / (took.as_secs_f64() / MEASURE as f64)) as u64).max(MEASURE)
+    };
     let port_src = src.port;
     let script = std::thread::spawn(move || {
         let mut c = Conn::connect(port_src);
-        let (r, took) = timed(|| c.cmd(&["EVAL", holds, "1", "{b}2", "700000"]));
+        let steps = steps.to_string();
+        let (r, took) = timed(|| c.cmd(&["EVALSHA", &sha, "1", "{b}2", &steps, "script"]));
         (r, took, Instant::now())
     });
     std::thread::sleep(Duration::from_millis(150));
@@ -4250,7 +4259,7 @@ fn migrate_of_keys_under_several_tags(io: &str) {
     let migrated_at = Instant::now();
     assert!(r.ok(), "{io}: MIGRATE: {r:?}");
     let (r, script_took, script_ended) = script.join().unwrap();
-    assert!(r.ok(), "{io}: script: {r:?}");
+    assert!(matches!(r, V::Int(_)), "{io}: script: {r:?}");
     eprintln!("{io}: MIGRATE took {took:?}, the script {script_took:?}");
     assert!(
         migrated_at + Duration::from_millis(50) >= script_ended,
