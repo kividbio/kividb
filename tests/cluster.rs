@@ -13248,36 +13248,87 @@ fn free_conns(port: u16, want: usize) -> Vec<Conn> {
     answered
 }
 
-/// One write to a key a `MIGRATE` moves: what it is, its key, and its
-/// connection's thread, which gives its reply.
-struct WriteBeside {
+/// One write made while a `MIGRATE ... KEYS` has its keys on the way, for
+/// [`keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag`].
+struct WhileMoving {
     what: &'static str,
-    key: String,
+    /// Whether the key written is the one with a hash tag.
+    tagged: bool,
     /// The value an acknowledged write leaves, `None` for a deletion.
     leaves: Option<&'static str>,
-    reply: std::thread::JoinHandle<Resp>,
+    /// Its commands, on a connection of its own; `KEY` stands for the key.
+    commands: Vec<Vec<&'static str>>,
 }
 
-/// Whether `reply`, to the write `what`, says it was applied.
-fn acknowledged(what: &str, reply: &Resp) -> bool {
+/// Whether `reply`, the last reply to a write's commands, says it was
+/// applied: a transaction's when none of its commands failed.
+fn acknowledged(reply: &Resp) -> bool {
     match reply {
-        Resp::Array(items) => what.starts_with("transaction") && items.iter().all(|r| r.err().is_none()),
+        Resp::Array(items) => items.iter().all(|r| r.err().is_none()),
         Resp::Error(_) | Resp::Nil => false,
         _ => true,
     }
 }
 
-/// Keys of one slot under two hash tags, and one without a tag, moved by one
-/// `MIGRATE ... KEYS` while writes to them come in on other connections: a
-/// client's `SET`, transactions, and in a build with Lua, scripts that run
-/// alone. With the locks of hash tags on (`lua-parallel-scripts yes`, which
-/// a build without Lua takes as locks of tags only), a key being moved is
-/// held whatever its tag: no write to one is applied while it travels; each
-/// is answered once the keys have moved (sent on with `-ASK`) or refused
-/// (`TRYAGAIN`), and every key is at the destination as it was sent. On
-/// both I/O models.
+/// A key with a hash tag and one without, of one slot, moved by one
+/// `MIGRATE ... KEYS` while a write to one of them comes in on another
+/// connection: a client's `SET`, a transaction, and in a build with Lua, a
+/// script that runs alone (its first run). With the locks of hash tags on
+/// (`lua-parallel-scripts yes`, which a build without Lua takes as locks of
+/// tags only), a key being moved is held whatever its tag: the write is not
+/// applied while the keys travel; it is answered once they have moved (sent
+/// on with `-ASK`) or refused (`TRYAGAIN`), never left on both nodes, and
+/// both keys are at the destination as they were sent. On both I/O models.
 #[test]
 fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
+    let set = vec![vec!["SET", "KEY", "new"]];
+    let in_transaction = |args: Vec<&'static str>| vec![vec!["MULTI"], args, vec!["EXEC"]];
+    let mut writes = vec![
+        WhileMoving {
+            what: "client SET, tagged",
+            tagged: true,
+            leaves: Some("new"),
+            commands: set.clone(),
+        },
+        WhileMoving {
+            what: "client SET, no tag",
+            tagged: false,
+            leaves: Some("new"),
+            commands: set.clone(),
+        },
+        WhileMoving {
+            what: "transaction SET, tagged",
+            tagged: true,
+            leaves: Some("new"),
+            commands: in_transaction(vec!["SET", "KEY", "new"]),
+        },
+        WhileMoving {
+            what: "transaction DEL, tagged",
+            tagged: true,
+            leaves: None,
+            commands: in_transaction(vec!["DEL", "KEY"]),
+        },
+    ];
+    if cfg!(feature = "lua") {
+        writes.push(WhileMoving {
+            what: "script SET, tagged",
+            tagged: true,
+            leaves: Some("new"),
+            commands: vec![vec![
+                "EVAL",
+                "return redis.call('SET', KEYS[1], ARGV[1])",
+                "1",
+                "KEY",
+                "new",
+            ]],
+        });
+        writes.push(WhileMoving {
+            what: "script DEL, tagged",
+            tagged: true,
+            leaves: None,
+            commands: vec![vec!["EVAL", "return redis.call('DEL', KEYS[1])", "1", "KEY"]],
+        });
+    }
     for model in io_models() {
         let env = [("KIVIDB_TEST_FAILPOINTS", "migrate-before-delete")];
         let args = ["--io-model", *model, "--threads", "4"];
@@ -13287,63 +13338,69 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
         ]);
         let (src, dst) = (&nodes[0], &nodes[1]);
         let mut s = src.conn();
+        let mut d = dst.conn();
         assert!(
             s.cmd(&["CONFIG", "SET", "lua-parallel-scripts", "yes"])
                 .is_ok()
         );
-        let t1 = key_in(ranges[0].0..=ranges[0].1, "tag");
-        let slot_number = slot_of(&t1);
-        let of_the_slot = |prefix: &str| {
-            (0..)
-                .map(|i| format!("{prefix}{i}"))
-                .find(|k| slot_of(k) == slot_number)
-                .unwrap()
-        };
-        let t2 = of_the_slot("other");
-        let plain = of_the_slot("plain");
-        let tagged = |tag: &str, name: &str| format!("{{{tag}}}{name}");
-        let (script_set, script_del) = (tagged(&t1, "s"), tagged(&t1, "d"));
-        let (exec_set, exec_del) = (tagged(&t1, "x"), tagged(&t2, "y"));
-        let client_set = tagged(&t2, "p");
-        let keys = [
-            script_set.clone(),
-            script_del.clone(),
-            exec_set.clone(),
-            exec_del.clone(),
-            client_set.clone(),
-            plain.clone(),
-        ];
-        for key in &keys {
-            // A tagged key is in its tag's slot.
-            let hashed = key.strip_prefix('{').and_then(|k| k.split('}').next());
-            assert_eq!(slot_of(hashed.unwrap_or(key)), slot_number, "{key}");
-            assert!(s.cmd(&["SET", key, "old"]).is_ok());
-        }
+        let tag = key_in(ranges[0].0..=ranges[0].1, "tag");
+        let slot_number = slot_of(&tag);
         let slot = slot_number.to_string();
-        let r = dst
-            .conn()
-            .cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &src.id()]);
+        let r = d.cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &src.id()]);
         assert!(r.is_ok(), "SETSLOT IMPORTING: {r:?}");
         let r = s.cmd(&["CLUSTER", "SETSLOT", &slot, "MIGRATING", &dst.id()]);
         assert!(r.is_ok(), "SETSLOT MIGRATING: {r:?}");
-
         let port = dst.port.to_string();
-        let mut migrate: Vec<String> = ["MIGRATE", "127.0.0.1", &port, "", "0", "10000", "KEYS"]
+        // What each key holds on either node, `None` where it is not.
+        let mut on_both = |key: &str| {
+            let here = match s.cmd(&["GET", key]) {
+                Resp::Bulk(v) => Some(String::from_utf8_lossy(&v).into_owned()),
+                _ => None,
+            };
+            assert!(d.cmd(&["ASKING"]).is_ok());
+            let there = match d.cmd(&["GET", key]) {
+                Resp::Bulk(v) => Some(String::from_utf8_lossy(&v).into_owned()),
+                _ => None,
+            };
+            (here, there)
+        };
+
+        let mut wrong: Vec<String> = Vec::new();
+        for (i, write) in writes.iter().enumerate() {
+            let tagged = format!("{{{tag}}}{i}");
+            let plain = (0..)
+                .map(|n| format!("plain{i}-{n}"))
+                .find(|k| slot_of(k) == slot_number)
+                .unwrap();
+            for key in [&tagged, &plain] {
+                assert!(src.conn().cmd(&["SET", key, "old"]).is_ok());
+            }
+            let (key, other) = if write.tagged {
+                (tagged.clone(), plain.clone())
+            } else {
+                (plain.clone(), tagged.clone())
+            };
+            let migrate: Vec<String> = [
+                "MIGRATE", "127.0.0.1", &port, "", "0", "10000", "KEYS", &tagged, &plain,
+            ]
             .iter()
             .map(|a| a.to_string())
             .collect();
-        migrate.extend(keys.iter().cloned());
-
-        let mut writes: Vec<WriteBeside> = Vec::new();
-        let mut answered_while_moving: Vec<&'static str> = Vec::new();
-        let reply = migrate_with_writes_meanwhile(src, &migrate, 1, || {
-            let mut conns = free_conns(src.port, 6);
-            assert!(conns.len() >= 6, "only {} connections answered", conns.len());
-            let mut on_its_own = |what: &'static str,
-                                  key: &str,
-                                  leaves: Option<&'static str>,
-                                  commands: Vec<Vec<String>>| {
-                let mut c = conns.pop().unwrap();
+            let commands: Vec<Vec<String>> = write
+                .commands
+                .iter()
+                .map(|cmd| {
+                    cmd.iter()
+                        .map(|a| if *a == "KEY" { key.clone() } else { a.to_string() })
+                        .collect()
+                })
+                .collect();
+            let mut pending = None;
+            let mut answered_while_moving = false;
+            let migrated = migrate_with_writes_meanwhile(src, &migrate, i as u32 + 1, || {
+                let mut c = free_conns(src.port, 4)
+                    .pop()
+                    .expect("a connection on a thread that is not held");
                 let reply = std::thread::spawn(move || {
                     let mut last = Resp::Nil;
                     for cmd in &commands {
@@ -13352,114 +13409,48 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
                     }
                     last
                 });
-                writes.push(WriteBeside {
-                    what,
-                    key: key.to_string(),
-                    leaves,
-                    reply,
-                });
-            };
-            let one = |args: &[&str]| vec![args.iter().map(|a| a.to_string()).collect()];
-            let transaction = |args: &[&str]| {
-                vec![
-                    vec!["MULTI".to_string()],
-                    args.iter().map(|a| a.to_string()).collect(),
-                    vec!["EXEC".to_string()],
-                ]
-            };
-            on_its_own(
-                "client SET, tagged",
-                &client_set,
-                Some("new"),
-                one(&["SET", &client_set, "new"]),
-            );
-            on_its_own(
-                "client SET, no tag",
-                &plain,
-                Some("new"),
-                one(&["SET", &plain, "new"]),
-            );
-            on_its_own(
-                "transaction SET, tagged",
-                &exec_set,
-                Some("new"),
-                transaction(&["SET", &exec_set, "new"]),
-            );
-            on_its_own(
-                "transaction DEL, tagged",
-                &exec_del,
-                None,
-                transaction(&["DEL", &exec_del]),
-            );
-            if cfg!(feature = "lua") {
-                // Their first run: each runs alone.
-                on_its_own(
-                    "script SET, tagged",
-                    &script_set,
-                    Some("new"),
-                    one(&[
-                        "EVAL",
-                        "return redis.call('SET', KEYS[1], ARGV[1])",
-                        "1",
-                        &script_set,
-                        "new",
-                    ]),
-                );
-                on_its_own(
-                    "script DEL, tagged",
-                    &script_del,
-                    None,
-                    one(&["EVAL", "return redis.call('DEL', KEYS[1])", "1", &script_del]),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(1000));
-            for write in &writes {
-                if write.reply.is_finished() {
-                    answered_while_moving.push(write.what);
-                }
-            }
-        });
-
-        // What each write was told, and where its key is now.
-        let mut d = dst.conn();
-        let mut wrong: Vec<String> = Vec::new();
-        for write in writes {
-            let finished_early = answered_while_moving.contains(&write.what);
-            let reply = write.reply.join().unwrap();
-            let acked = acknowledged(write.what, &reply);
-            let here = match s.cmd(&["GET", &write.key]) {
-                Resp::Bulk(v) => Some(String::from_utf8_lossy(&v).into_owned()),
-                _ => None,
-            };
-            assert!(d.cmd(&["ASKING"]).is_ok());
-            let there = match d.cmd(&["GET", &write.key]) {
-                Resp::Bulk(v) => Some(String::from_utf8_lossy(&v).into_owned()),
-                _ => None,
-            };
+                std::thread::sleep(Duration::from_millis(700));
+                answered_while_moving = reply.is_finished();
+                pending = Some(reply);
+            });
+            let reply = pending.unwrap().join().unwrap();
+            let acked = acknowledged(&reply);
+            let (here, there) = on_both(&key);
             eprintln!(
-                "{model}: {}: answered while moving {finished_early}, reply {reply:?}, \
-                 acknowledged {acked}; source {here:?}, destination {there:?}",
+                "{model}: {}: answered while moving {answered_while_moving}, reply {reply:?}; \
+                 source {here:?}, destination {there:?}; MIGRATE {migrated:?}",
                 write.what
             );
-            if finished_early && acked {
+            if answered_while_moving && acked {
                 wrong.push(format!("{}: applied while its key was moving", write.what));
             }
-            // Where a client finds the key: here while it is here, else at
-            // the destination.
+            if here.is_some() && there.is_some() {
+                wrong.push(format!(
+                    "{}: on both nodes, source {here:?}, destination {there:?}",
+                    write.what
+                ));
+            }
+            // Where a client finds it: here while it is here, else there.
             let found = here.clone().or(there.clone());
             let expected = if acked { write.leaves } else { Some("old") };
             if found.as_deref() != expected {
                 wrong.push(format!(
-                    "{}: acknowledged {acked}, found {found:?} (source {here:?}, \
-                     destination {there:?})",
+                    "{}: acknowledged {acked}, found {found:?}",
+                    write.what
+                ));
+            }
+            if !migrated.is_ok() {
+                wrong.push(format!("{}: MIGRATE {migrated:?}", write.what));
+            }
+            let moved_with_it = on_both(&other);
+            if moved_with_it != (None, Some("old".to_string())) {
+                wrong.push(format!(
+                    "{}: the other key, {other}: {moved_with_it:?}",
                     write.what
                 ));
             }
         }
-        eprintln!("{model}: MIGRATE: {reply:?}");
-        assert!(wrong.is_empty(), "{model}: {wrong:#?}; MIGRATE: {reply:?}");
-        assert!(reply.is_ok(), "{model}: MIGRATE: {reply:?}");
-        assert_eq!(s.cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot]).int(), 0);
+        assert!(wrong.is_empty(), "{model}: {wrong:#?}");
     }
 }
 
