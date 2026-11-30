@@ -13326,7 +13326,12 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
             what: "script DEL, tagged",
             tagged: true,
             leaves: None,
-            commands: vec![vec!["EVAL", "return redis.call('DEL', KEYS[1])", "1", "KEY"]],
+            commands: vec![vec![
+                "EVAL",
+                "return redis.call('DEL', KEYS[1])",
+                "1",
+                "KEY",
+            ]],
         });
     }
     for model in io_models() {
@@ -13389,7 +13394,15 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
                 (plain.clone(), tagged.clone())
             };
             let migrate: Vec<String> = [
-                "MIGRATE", "127.0.0.1", &port, "", "0", "10000", "KEYS", tagged, plain,
+                "MIGRATE",
+                "127.0.0.1",
+                &port,
+                "",
+                "0",
+                "10000",
+                "KEYS",
+                tagged,
+                plain,
             ]
             .iter()
             .map(|a| a.to_string())
@@ -13399,7 +13412,13 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
                 .iter()
                 .map(|cmd| {
                     cmd.iter()
-                        .map(|a| if *a == "KEY" { key.clone() } else { a.to_string() })
+                        .map(|a| {
+                            if *a == "KEY" {
+                                key.clone()
+                            } else {
+                                a.to_string()
+                            }
+                        })
                         .collect()
                 })
                 .collect();
