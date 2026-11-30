@@ -852,6 +852,109 @@ fn test_zremrangebylex() {
     assert_eq!(m, vec!["a", "d"]);
 }
 
+/// ZREMRANGEBYLEX on sets of one score past a block (the index) and in one,
+/// binary members among them: every bound form, empty and inverted ranges,
+/// each reply and what is left against a model; the key goes when the set
+/// empties. A set of mixed scores keeps the member-by-member reply.
+#[test]
+fn test_zremrangebylex_one_score_sets() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    for (key, n) in [("big", 400usize), ("small", 60)] {
+        let mut model = std::collections::BTreeSet::new();
+        for i in 0..n {
+            let mut member = format!("m{i:04}").into_bytes();
+            match i % 5 {
+                0 => member.insert(1, 0),
+                1 => member.push(0xff),
+                2 => member[0] = 0x80,
+                _ => {}
+            }
+            assert_eq!(c.cmd(&[b"ZADD", key.as_bytes(), b"3", &member]).as_int(), 1);
+            model.insert(member);
+        }
+        let ranges: &[(&[u8], &[u8])] = &[
+            (b"(m0010", b"(m0011"),
+            (b"[m0300", b"[m0100"),
+            (b"+", b"+"),
+            (b"-", b"-"),
+            (b"+", b"-"),
+            (b"[m0010", b"[m0010"),
+            (b"(m0010", b"[m0040"),
+            (b"[m0040", b"(m0090"),
+            (b"-", b"(m0005"),
+            (b"(m0200", b"+"),
+            (b"[\x80", b"(\x81"),
+            (b"[m\x00", b"[m\x01"),
+            (b"[m0050\xff", b"[m0060\xff"),
+            (b"[", b"(m0003"),
+            (b"-", b"+"),
+        ];
+        for &(min, max) in ranges {
+            let in_range = |m: &Vec<u8>| {
+                let above = match min {
+                    b"-" => true,
+                    b"+" => false,
+                    [b'[', rest @ ..] => m.as_slice() >= rest,
+                    [b'(', rest @ ..] => m.as_slice() > rest,
+                    _ => unreachable!(),
+                };
+                let below = match max {
+                    b"+" => true,
+                    b"-" => false,
+                    [b'[', rest @ ..] => m.as_slice() <= rest,
+                    [b'(', rest @ ..] => m.as_slice() < rest,
+                    _ => unreachable!(),
+                };
+                above && below
+            };
+            let want = model.iter().filter(|m| in_range(m)).count() as i64;
+            model.retain(|m| !in_range(m));
+            let what = format!(
+                "{key} {} {}",
+                String::from_utf8_lossy(min),
+                String::from_utf8_lossy(max)
+            );
+            assert_eq!(
+                c.cmd(&[b"ZREMRANGEBYLEX", key.as_bytes(), min, max])
+                    .as_int(),
+                want,
+                "{what}"
+            );
+            let left: Vec<Vec<u8>> = c
+                .cmds(&["ZRANGE", key, "0", "-1"])
+                .as_array()
+                .iter()
+                .map(|v| match v {
+                    RespValue::Bulk(b) => b.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(left, model.iter().cloned().collect::<Vec<_>>(), "{what}");
+        }
+        assert_eq!(c.cmds(&["EXISTS", key]).as_int(), 0, "{key} emptied");
+    }
+
+    // Bounds that are not lex bounds, whatever the key.
+    assert!(c.cmds(&["ZREMRANGEBYLEX", "big", "a", "+"]).is_error());
+    assert!(c.cmds(&["ZREMRANGEBYLEX", "nokey", "-", "b"]).is_error());
+    assert_eq!(c.cmds(&["ZREMRANGEBYLEX", "nokey", "-", "+"]).as_int(), 0);
+
+    // Mixed scores: each member compared with the bounds, as Redis does.
+    for i in 0..200 {
+        let score = (i % 3).to_string();
+        c.cmds(&["ZADD", "mixed", &score, &format!("x{i:03}")]);
+    }
+    assert_eq!(
+        c.cmds(&["ZREMRANGEBYLEX", "mixed", "[x050", "(x100"])
+            .as_int(),
+        50
+    );
+    assert_eq!(c.cmds(&["ZCARD", "mixed"]).as_int(), 150);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Set operations: ZDIFF / ZINTER / ZUNION
 // ═══════════════════════════════════════════════════════════════════════════════
