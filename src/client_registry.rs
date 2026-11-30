@@ -1569,7 +1569,10 @@ pub fn new_client_registry() -> ClientRegistry {
 /// ([`ClientRegistryInner::close_idle`]); a replica in its handshake once
 /// idle for longer than `repl-timeout` too, read from `repl_state`. On a
 /// thread of its own, which ends once the registry has gone.
-pub fn start_idle_sweep(registry: &ClientRegistry, repl_state: &Arc<crate::replication::ReplState>) {
+pub fn start_idle_sweep(
+    registry: &ClientRegistry,
+    repl_state: &Arc<crate::replication::ReplState>,
+) {
     use crate::cpus::BuilderExt;
     let registry = Arc::downgrade(registry);
     let repl_state = Arc::downgrade(repl_state);

@@ -426,7 +426,6 @@ dependencies = [
  "boxcar",
  "cc",
  "clap",
- "either",
  "hashbrown",
  "indexmap",
  "io-uring",
