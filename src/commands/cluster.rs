@@ -2549,6 +2549,16 @@ fn hold_while_moving(
     keys: &[&[u8]],
 ) -> Result<Option<MoveHold>, Vec<u8>> {
     if crate::command_gate::alone_on_this_thread() || crate::write_gate::held_by_this_thread() {
+        // Nested only from a transaction or a script that runs alone (the
+        // command gate alone), a script held to its tags, or the replication
+        // stream. A client's `MIGRATE` is not in the write gate here:
+        // `run_command` leaves it out of the gate, for this to take.
+        debug_assert!(
+            crate::command_gate::alone_on_this_thread()
+                || crate::tag_locks::in_script()
+                || ctx.apply_replication,
+            "a client's MIGRATE reached hold_while_moving in the write gate"
+        );
         return Ok(None);
     }
     loop {

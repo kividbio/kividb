@@ -3457,11 +3457,20 @@ mod limit_and_lex_tests {
         out
     }
 
+    /// A bound that is a member of a set of `n` exactly, binary bytes and
+    /// all ([`binary_name`]), inclusive or exclusive.
+    fn member_bound(rng: &mut Rng, n: u64, binary: bool) -> Vec<u8> {
+        let mut out = vec![if rng.below(2) == 0 { b'[' } else { b'(' }];
+        out.extend(binary_name(rng.below(n.max(1)), binary));
+        out
+    }
+
     /// `ZREMRANGEBYLEX` through `remove_lex_range` against the filtering
     /// path (`remove_where` with `lex_in_range`) on a twin of the set:
     /// the same count, and the same members and scores left, for sets of
     /// one score and of a few, in the block and the large form, with
-    /// binary members and every bound form.
+    /// binary members, bounds that are one of them exactly, sets that hold
+    /// the empty member, and every bound form.
     #[test]
     fn lex_removal_matches_the_filtering_path() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -3475,9 +3484,14 @@ mod limit_and_lex_tests {
             };
             let one_score = round % 3 != 0;
             let binary = round % 4 == 1;
+            let with_empty = round % 6 < 2;
             let shared = SCORES[rng.below(SCORES.len() as u64) as usize];
             let mut indexed = SortedSetInner::new();
             let mut filtered = SortedSetInner::new();
+            if with_empty {
+                indexed.insert_bytes(b"", shared);
+                filtered.insert_bytes(b"", shared);
+            }
             for i in 0..n {
                 let i = (i * 7919 + round) % n.max(1);
                 let score = if one_score {
@@ -3489,8 +3503,15 @@ mod limit_and_lex_tests {
                 indexed.insert_bytes(&member, score);
                 filtered.insert_bytes(&member, score);
             }
+            let bound = |rng: &mut Rng| {
+                if binary && rng.below(3) == 0 {
+                    member_bound(rng, n, binary)
+                } else {
+                    lex_bound(rng, n)
+                }
+            };
             for _ in 0..12 {
-                let (lo_raw, hi_raw) = (lex_bound(&mut rng, n), lex_bound(&mut rng, n));
+                let (lo_raw, hi_raw) = (bound(&mut rng), bound(&mut rng));
                 let (lo, hi) = (
                     parse_lex_bound(&lo_raw).unwrap(),
                     parse_lex_bound(&hi_raw).unwrap(),
@@ -3498,7 +3519,8 @@ mod limit_and_lex_tests {
                 let want = filtered.remove_where(|member, _| lex_in_range(member, &lo, &hi));
                 let got = remove_lex_range(&mut indexed, &lo, &hi);
                 let what = format!(
-                    "lex {} {} n={n} one_score={one_score} binary={binary}",
+                    "lex {} {} n={n} one_score={one_score} binary={binary} \
+                     with_empty={with_empty}",
                     String::from_utf8_lossy(&lo_raw),
                     String::from_utf8_lossy(&hi_raw)
                 );

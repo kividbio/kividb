@@ -1,6 +1,8 @@
 # Compatibility with Redis
 
-KiviDB aims to behave like **Redis 8.10** for every command it implements.
+KiviDB 1.3.0 aims to behave like **Redis 8.10** for every command it
+implements; the commands Redis 8.12 adds are tracked in
+[#1108](https://github.com/kividbio/kividb/issues/1108).
 This page sums up where it stands and where it differs. The details are in
 other files:
 
