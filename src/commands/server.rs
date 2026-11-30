@@ -6357,9 +6357,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             //                REPLCONF ACK <offset>  (periodic heartbeat)
             // We accept all subcommands and respond OK. ACKs are read off the
             // replica link itself once the connection has been handed over.
-            // A replica in its handshake from here on: `timeout` closes it
-            // only once it has been idle for longer than `repl-timeout` too,
-            // and never once it is a replica (`ClientRegistry::close_idle`).
+            // A replica in its handshake from here on: `timeout` leaves it
+            // alone (`ClientRegistry::close_idle`).
             ctx.client_registry.update(ctx.client_id, |info| {
                 info.replica_handshake = true;
             });

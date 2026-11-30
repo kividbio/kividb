@@ -191,9 +191,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keepalive on accepted connections (#1105).** `timeout <seconds>` (default
   0, off) closes a client that has sent nothing for longer, as `CLIENT KILL`
   closes it; replicas, a replica's link to its master, `MONITOR`, clients
-  blocked in a command and subscribers are left alone, as in Redis 8.10. A
-  client that has sent `REPLCONF` and not yet `SYNC` or `PSYNC` is given
-  the longer of `timeout` and `repl-timeout`.
+  blocked in a command and subscribers are left alone, as in Redis 8.10.
   `tcp-keepalive <seconds>` (default 300, as in Redis 8.10; 0 off) has the
   kernel probe a silent client connection, so that one whose peer has gone
   is closed; a `CONFIG SET` applies to connections accepted after it. Both

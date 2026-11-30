@@ -181,7 +181,7 @@ async fn server_tokio(
     let watch_registry = crate::watch::new_watch_registry();
     crate::watch::register_for(&store, &watch_registry);
     let client_registry = crate::client_registry::new_client_registry();
-    crate::client_registry::start_idle_sweep(&client_registry, &repl_state);
+    crate::client_registry::start_idle_sweep(&client_registry);
     let acl_store = acl::new_acl_store(&config.requirepass);
     let acl_log = acl::new_acl_log();
     acl_log.set_max_len(config.acllog_max_len);

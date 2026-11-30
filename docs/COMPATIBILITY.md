@@ -1,7 +1,7 @@
 # Compatibility with Redis
 
-KiviDB aims to behave like **Redis 8.10** for every command it implements.
-KiviDB 1.3.0 targets Redis 8.10; the commands Redis 8.12 adds are tracked in
+KiviDB 1.3.0 aims to behave like **Redis 8.10** for every command it
+implements; the commands Redis 8.12 adds are tracked in
 [#1108](https://github.com/kividbio/kividb/issues/1108).
 This page sums up where it stands and where it differs. The details are in
 other files:
@@ -501,9 +501,8 @@ other files:
   command (Redis closes it right after its reply); a client that does not
   read its replies counts as busy, and is bounded by
   `client-output-buffer-limit` rather than by `timeout`; and a client that
-  has sent `REPLCONF` is taken for a replica in its handshake, and closed
-  only once it has been idle for longer than `repl-timeout` as well (a
-  replica, once it has sent `SYNC` or `PSYNC`, is never closed).
+  has sent `REPLCONF` is taken for a replica in its handshake and left
+  alone.
 - `replica-serve-stale-data no` answers `-MASTERDOWN` as Redis 8.10 does, with
   the commands the Redis command table flags `stale` still answered.
   Differences: a script (`EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms)
