@@ -118,7 +118,7 @@ What the RDB reader takes from Redis:
   bitmap as a plain one (with `bitmap-default-roaring no`, set its bits into
   a new key) and copy such a set into a new key with `SMEMBERS` and `SADD`.
   A Count-min sketch made with a `CELL_SIZE` other than 4, the default, is
-  refused too.
+  also refused.
 - **Valkey's files, full syncs and `DUMP` payloads**, Valkey 7.2 to 9.1,
   including Valkey 9's format (a `VALKEY080` header) and its hashes with
   field TTLs. Valkey 9.2's format (RDB 81) is refused. So is a file a
