@@ -58,8 +58,9 @@
 //! once, on its own heap (`hand_back_here`), and not again until the server
 //! has been busy once more ([`quiet_after_busy`]); only if RSS is then far
 //! enough above what is allocated, past the gap the last hand-back left
-//! ([`gap_worth_trimming`], as for a trim): what a hand-back costs a worker
-//! grows with what it gives back. An io_uring worker does
+//! ([`gap_worth_trimming`], as for a trim), and by no more than
+//! [`MAX_HAND_BACK`] ([`hand_back_worth`]): a worker returning pages is held
+//! about 0.1 ms for each MiB. An io_uring worker does
 //! it from a task of its own. A Tokio worker does it from one of as many
 //! tasks as there are workers; a task cannot be sent to a worker of its
 //! choosing, so each task, its hand-back done, yields until every worker has
@@ -101,6 +102,12 @@ const BUSY_OPS: u64 = 1_000;
 /// the workers hand back: two seconds.
 #[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
 const QUIET_LOOKS: u32 = 8;
+/// The builds with mimalloc: the most RSS over what is allocated, past the
+/// gap the last hand-back left, that the workers hand back without being
+/// asked (see [`hand_back_worth`]). A worker returning pages is held about
+/// 0.1 ms for each MiB: about 25 ms at this.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+const MAX_HAND_BACK: usize = 256 << 20;
 /// The builds with mimalloc, the Tokio I/O model: the longest a worker's
 /// task keeps yielding for the others to hand back.
 #[cfg(all(target_os = "linux", feature = "mimalloc"))]
@@ -185,6 +192,17 @@ pub fn quiet_after_busy(state: &mut Quiet, rate: u64, lazyfree_pending: u64) -> 
         return true;
     }
     false
+}
+
+/// The builds with mimalloc: whether the workers hand back without being
+/// asked, RSS being `rss` and `allocated` allocated, `floor` the gap the last
+/// hand-back left: a gap worth it, as for a trim ([`gap_worth_trimming`]),
+/// and no more than [`MAX_HAND_BACK`] of it, which bounds how long a worker
+/// is held. `MEMORY PURGE` hands back whatever the gap.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+pub fn hand_back_worth(rss: usize, allocated: usize, floor: usize) -> bool {
+    let drift = rss.saturating_sub(allocated).saturating_sub(floor);
+    gap_worth_trimming(rss, allocated, floor) && drift <= MAX_HAND_BACK
 }
 
 /// `CONFIG SET allocator-give-back`, and the setting at startup.
@@ -322,14 +340,14 @@ fn run() {
         if !quiet_after_busy(&mut quiet, rate, crate::lazyfree::pending_objects()) || !enabled() {
             continue;
         }
-        // Only for a gap worth it, as for a trim: what a hand-back costs a
-        // worker grows with what it gives back, and a few MiB on a large
-        // heap are not worth a worker's time.
+        // Only for a gap worth it, and not past MAX_HAND_BACK: a worker is
+        // held for as long as it takes to return its pages.
         let (rss, allocated) = (rss(), crate::memory_use::allocated());
         floor = floor.min(rss.saturating_sub(allocated));
-        if !gap_worth_trimming(rss, allocated, floor) {
+        if !hand_back_worth(rss, allocated, floor) {
             crate::log_verbose!(
-                "RSS {rss} bytes, {allocated} allocated: not worth handing mimalloc's free pages back"
+                "RSS {rss} bytes, {allocated} allocated: mimalloc's free pages not handed back \
+                 (MEMORY PURGE hands them back)"
             );
             continue;
         }
@@ -491,9 +509,33 @@ pub fn skipped_busy() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUSY_OPS, IDLE_OPS, MIN_DRIFT, MIN_FALL, QUIET_LOOKS, Quiet, gap_worth_trimming, idle,
-        quiet_after_busy, worth_trimming,
+        BUSY_OPS, IDLE_OPS, MAX_HAND_BACK, MIN_DRIFT, MIN_FALL, QUIET_LOOKS, Quiet,
+        gap_worth_trimming, hand_back_worth, idle, quiet_after_busy, worth_trimming,
     };
+
+    #[test]
+    fn hands_back_a_gap_worth_it_up_to_the_cap() {
+        let mib = 1 << 20;
+        // Suite 58's burst: 70 MiB allocated, RSS 220 MiB.
+        assert!(hand_back_worth(220 * mib, 70 * mib, 0));
+        // Below the gap worth it: no.
+        assert!(!hand_back_worth(70 * mib + MIN_DRIFT - 1, 70 * mib, 0));
+        // A large heap, a few hundred MiB over: less than a sixteenth, no.
+        assert!(!hand_back_worth(9_400 * mib, 9_045 * mib, 0));
+        // The floor the last hand-back left is not owed again.
+        assert!(!hand_back_worth(220 * mib, 70 * mib, 140 * mib));
+        assert!(hand_back_worth(220 * mib, 70 * mib, 100 * mib));
+        // Up to the cap: yes; past it, no (MEMORY PURGE hands it back).
+        assert!(hand_back_worth(MAX_HAND_BACK + 100 * mib, 100 * mib, 0));
+        assert!(!hand_back_worth(MAX_HAND_BACK + 100 * mib + 1, 100 * mib, 0));
+        assert!(!hand_back_worth(20_000 * mib, 9_000 * mib, 0));
+        // Past the cap counts from the floor.
+        assert!(hand_back_worth(
+            MAX_HAND_BACK + 300 * mib,
+            100 * mib,
+            200 * mib
+        ));
+    }
 
     #[test]
     fn hands_back_once_for_each_busy_period_after_two_quiet_seconds() {

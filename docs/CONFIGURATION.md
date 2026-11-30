@@ -378,13 +378,15 @@ has gone quiet keeps what it freed last (on io_uring a connection stays on one w
 worker can be quiet while others serve). So once the server has been busy (1,000 commands and
 new connections a second or more) and the rate has then stayed under that for two seconds,
 every worker thread hands its heap's free pages back once, on its own thread: the buffers of
-many connections that have just closed, for example. It does so if RSS is then above what is
+many connections that have just closed, for example. It does so when RSS is then above what is
 allocated by 16 MiB and a sixteenth of it, past what the last hand-back left (the same test as
-for a trim after a drift): a hand-back takes a worker longer the more it gives back, and a few
-MiB on a large heap are not worth it. That is once for each busy period,
+for a trim after a drift), and by no more than 256 MiB. A worker returning pages is held about
+0.1 ms for each MiB it returns, about 25 ms at the 256 MiB cap; a gap past the cap stays until
+a `MEMORY PURGE`. That is once for each busy period,
 whether the server then goes idle or goes on at a lower rate; a server that never reaches
 1,000 a second does not hand back this way. Nothing is added to the path of a command.
-`MEMORY PURGE` has every worker hand back at once. `allocator_trims` in `INFO memory` counts
+`allocator-give-back no` turns it off.
+`MEMORY PURGE` has every worker hand back at once, whatever the gap. `allocator_trims` in `INFO memory` counts
 the trims, and on the builds with Lua the times the workers were told to hand back.
 
 ### Worker threads
