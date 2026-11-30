@@ -104,7 +104,7 @@ text from standard input (so `--dir -` as the last argument is an error, as in R
 not case-sensitive, and `--name=value` is taken too, with spaces in the value (`--dir=/my dir`);
 `redis-server` does not accept that form. `--bind a b` lists two addresses, as the config
 file's `bind a b` does (see [Listen addresses](#listen-addresses)). A directive that KiviDB accepts but
-does not act on (`--save 900 1`, `--tcp-keepalive`, `--io-threads`, ...) logs one warning.
+does not act on (`--save 900 1`, `--hz`, `--io-threads`, ...) logs one warning.
 
 The order of precedence, strongest first: a flag of the table below, a directive on the command
 line, the config file, the default. A flag wins over the directive for the same setting
@@ -211,6 +211,40 @@ system as soon as its last member or field is removed. A list's chunks are block
 their own. `INFO memory` reports those slabs (the sets', sorted sets',
 hashes' and lists') as `value_slab_pool_bytes`, apart from `value_slab_bytes` (the keyspace's slabs, which defrag
 compacts).
+
+### Idle clients, keepalive and stale replicas
+
+These three are Redis's, and behave as in Redis 8.10, in the file, on the command line (`--timeout 300`) or with `CONFIG SET`,
+reported by `CONFIG GET` and written by `CONFIG REWRITE`:
+
+- `timeout <seconds>` (default `0`, off): a client that has sent nothing for longer is closed,
+  as `CLIENT KILL` closes it. Checked once a second, so a client is closed within about a second
+  of going past it. Not a replica's link, nor a replica's link to its master, nor a `MONITOR`,
+  nor a client blocked in a command (`BLPOP`, `XREAD BLOCK`, `WAIT`, ...) or subscribed to a
+  channel or pattern (RESP2 or RESP3); nor one in the middle of a command, which has `timeout`
+  from the end of it. A client in a transaction, or watching keys, is closed like any other, and
+  its transaction does not run. A `CONFIG SET` applies to the clients already connected.
+- `tcp-keepalive <seconds>` (default `300`; `0` turns it off): TCP keepalive on each client
+  connection accepted, so that a client that has gone without closing its connection (a host
+  that crashed, a NAT or load balancer that dropped the flow) is found by the kernel and its
+  connection closed. The first probe follows that many seconds of silence; on Linux, macOS and
+  FreeBSD the next ones a third of that apart, and the connection is given up after three
+  unanswered. As in Redis, a `CONFIG SET` applies to the connections accepted after it; those
+  already open keep what they were given.
+- `replica-serve-stale-data <yes|no>` (default `yes`; `slave-serve-stale-data` is the same
+  setting): with `no`, a replica whose link to its master is not up (`master_link_status:down`
+  in `INFO replication`, also while it connects to its master) answers
+  `-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.` instead of
+  the data it holds. The commands Redis answers then are answered: `INFO`, `REPLICAOF`, `AUTH`,
+  `HELLO`, `CONFIG`, `CLIENT`, `COMMAND`, `ACL`, `ECHO`, `TIME`, `ROLE`, `SELECT`, `SLOWLOG`,
+  `LATENCY`, `SHUTDOWN`, `MULTI`, `WATCH`, the pub/sub commands, and the others the Redis
+  command table flags `stale`. `PING`, `DBSIZE`, `WAIT` and the scripting commands are not. A
+  write is answered `-READONLY` first, as in Redis. Inside `MULTI` a command is refused as it is
+  queued, and `EXEC` answers `EXECABORT`; an `EXEC` whose queue holds a refused command once the
+  link is down is refused whole, with `EXECABORT Transaction discarded because of: MASTERDOWN
+  ...`. Once the link is up, or after `REPLICAOF NO ONE`, the replica answers as before; with
+  `yes` it answers from what it holds. On a master, and on a replica with `yes`, it costs a
+  command nothing.
 
 ### ACL users in the config file
 
@@ -683,9 +717,12 @@ healthcheck:
 ```
 
 It connects to `127.0.0.1` on the server's port, sends `PING`, prints `PONG` and exits **0**
-if the server answers `PONG`. Anything else (no connection, a refused password, an error
-reply, no reply within about a second, or an argument it cannot read) exits **1**, with the
-reason on standard error. It starts no server, writes no log and does not touch the data
+if the server answers `PONG`. A replica with `replica-serve-stale-data no` whose link to its
+master is down answers `-MASTERDOWN`; that is a server that is up too: exit **0**, with a note
+on standard error, so that a health or liveness check does not restart a replica while its
+master is away (`-LOADING` still fails the check). Anything else (no connection, a refused
+password, an error reply, no reply within about a second, or an argument it cannot read)
+exits **1**, with the reason on standard error. It starts no server, writes no log and does not touch the data
 directory.
 
 **It is a separate process.** It does not see the arguments the server was started with (the

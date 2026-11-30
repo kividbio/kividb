@@ -57,8 +57,11 @@ you already use carry over, under the same names.
 directive KiviDB doesn't know stops the server, with an error naming it.
 Start from KiviDB's own file and carry over the settings you changed.
 Directives for machinery KiviDB doesn't have (`io-threads`, `hz`,
-`tcp-keepalive`, `lazyfree-lazy-eviction` and similar)
-are accepted with a warning and do nothing. `lazyfree-lazy-expire` and
+`tcp-backlog`, `lazyfree-lazy-eviction` and similar)
+are accepted with a warning and do nothing. `timeout`, `tcp-keepalive` and
+`replica-serve-stale-data` are in effect, as in Redis (see
+[CONFIGURATION.md](CONFIGURATION.md#idle-clients-keepalive-and-stale-replicas)).
+`lazyfree-lazy-expire` and
 `lazyfree-lazy-user-del` are in effect: `lazyfree-lazy-user-del yes` makes
 `DEL` free a large value in the background, as `UNLINK` does.
 `rdbcompression` is in effect too: `yes` writes `dump.kdb` compressed

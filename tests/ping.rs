@@ -242,6 +242,39 @@ fn a_bad_argument_exits_1() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
 }
 
+/// A replica that answers `-MASTERDOWN` (`replica-serve-stale-data no`, its
+/// master away) is up: the check exits 0, with a note on standard error,
+/// so a health check does not restart a replica for its master's absence.
+#[test]
+fn a_replica_whose_master_is_down_is_up() {
+    let port = free_port();
+    let p = port.to_string();
+    let nobody = free_port().to_string();
+    let _server = start(
+        &[port],
+        &[
+            "--port",
+            &p,
+            "--replicaof",
+            "127.0.0.1",
+            &nobody,
+            "--replica-serve-stale-data",
+            "no",
+        ],
+    );
+    // A replica from the start, once its replication has begun.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while send(port, &[&["PING"]])
+        != vec!["-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'."]
+    {
+        assert!(Instant::now() < deadline, "PING never answered MASTERDOWN");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = ping(&["--port", &p, "--configfile", ""], None);
+    assert!(healthy(&output), "{output:?}");
+    assert!(stderr(&output).contains("MASTERDOWN"), "{output:?}");
+}
+
 /// Send `commands` on one connection and read a line for each.
 fn send(port: u16, commands: &[&[&str]]) -> Vec<String> {
     use std::io::{BufRead, BufReader, Write};

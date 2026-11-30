@@ -187,12 +187,13 @@ fn the_directives_of_the_issue() {
     assert_eq!(server.config(None, "loglevel"), "warning");
     let log = server.log();
     // The ones KiviDB accepts and ignores are said so once each; `save ""`
-    // asks for no snapshots and is not one of them.
-    for ignored in ["--timeout", "--tcp-keepalive", "--io-threads"] {
-        assert_eq!(
-            log.matches(&format!("{ignored}: '")).count(),
-            1,
-            "{ignored}: {log}"
+    // asks for no snapshots and is not one of them, and `timeout` and
+    // `tcp-keepalive` are in effect (#1105).
+    assert_eq!(log.matches("--io-threads: '").count(), 1, "{log}");
+    for in_effect in ["--timeout", "--tcp-keepalive"] {
+        assert!(
+            !log.contains(&format!("{in_effect}: '")),
+            "{in_effect}: {log}"
         );
     }
     assert!(!log.contains("--save"), "{log}");

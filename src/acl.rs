@@ -9,12 +9,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub static RESTRICTED_KEY_CLIENTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Count of connected clients whose authenticated user's `commands` rule
-/// string is not the trivial "+@all" (i.e. some command may be denied), or
-/// who may not use every pub/sub channel.
-/// Same free-when-zero trick as `RESTRICTED_KEY_CLIENTS`.
+/// The gate of the per-command check in `handler::run_command`: the
+/// clients counted in [`ACL_CMD_CLIENTS`], plus one on a replica with
+/// `replica-serve-stale-data no`, whose check runs where the ACL's does
+/// (`replication::stale`). Same free-when-zero trick as
+/// `RESTRICTED_KEY_CLIENTS`. Whether the ACL itself is asked is decided by
+/// [`ACL_CMD_CLIENTS`], never by this.
 pub static RESTRICTED_CMD_CLIENTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// Count of connected clients whose authenticated user's `commands` rule
+/// string is not the trivial "+@all" (i.e. some command may be denied), or
+/// who may not use every pub/sub channel. Changed only together with
+/// [`RESTRICTED_CMD_CLIENTS`], by [`count_cmd_restricted`].
+pub static ACL_CMD_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A connection's user starts (`true`) or stops being one whose commands
+/// or channels the ACL may refuse: [`ACL_CMD_CLIENTS`] and the gate
+/// [`RESTRICTED_CMD_CLIENTS`] move together. The ACL's own count goes up
+/// first and down last, so that while the gate is open for it, it is
+/// counted.
+pub fn count_cmd_restricted(restricted: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if restricted {
+        ACL_CMD_CLIENTS.fetch_add(1, SeqCst);
+        RESTRICTED_CMD_CLIENTS.fetch_add(1, SeqCst);
+    } else {
+        RESTRICTED_CMD_CLIENTS.fetch_sub(1, SeqCst);
+        ACL_CMD_CLIENTS.fetch_sub(1, SeqCst);
+    }
+}
 
 /// Bumped on every change to the ACL. A connection compares it with the value
 /// it last saw before running a command, and re-reads its user's rules when
@@ -1674,10 +1698,8 @@ pub fn track_restriction_counters(
     *key_restricted = new_key_restricted;
 
     let new_cmd_restricted = user.commands != "+@all" || !user.all_channels() || !user.enabled;
-    if *cmd_restricted && !new_cmd_restricted {
-        RESTRICTED_CMD_CLIENTS.fetch_sub(1, Relaxed);
-    } else if !*cmd_restricted && new_cmd_restricted {
-        RESTRICTED_CMD_CLIENTS.fetch_add(1, Relaxed);
+    if *cmd_restricted != new_cmd_restricted {
+        count_cmd_restricted(new_cmd_restricted);
     }
     *cmd_restricted = new_cmd_restricted;
 }
@@ -1691,7 +1713,7 @@ pub fn clear_restriction_counters(key_restricted: &mut bool, cmd_restricted: &mu
         RESTRICTED_KEY_CLIENTS.fetch_sub(1, Relaxed);
     }
     if std::mem::take(cmd_restricted) {
-        RESTRICTED_CMD_CLIENTS.fetch_sub(1, Relaxed);
+        count_cmd_restricted(false);
     }
 }
 

@@ -187,6 +187,30 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`timeout` closes idle clients, and `tcp-keepalive` turns on TCP
+  keepalive on accepted connections (#1105).** `timeout <seconds>` (default
+  0, off) closes a client that has sent nothing for longer, as `CLIENT KILL`
+  closes it; replicas, a replica's link to its master, `MONITOR`, clients
+  blocked in a command and subscribers are left alone, as in Redis 8.10.
+  `tcp-keepalive <seconds>` (default 300, as in Redis 8.10; 0 off) has the
+  kernel probe a silent client connection, so that one whose peer has gone
+  is closed; a `CONFIG SET` applies to connections accepted after it. Both
+  are set in the file, on the command line or with `CONFIG SET`. Thanks
+  to @magic-peach for the report.
+
+- **`replica-serve-stale-data no` answers `-MASTERDOWN` (#1106).** A replica
+  whose link to its master is not up answers
+  `-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set
+  to 'no'.` instead of its data, except to the commands Redis answers then
+  (`INFO`, `REPLICAOF`, `CONFIG`, `CLIENT`, pub/sub, ...), as in Redis 8.10.
+  In `MULTI` the
+  command is refused as it is queued, and an `EXEC` whose queue holds one
+  is refused whole. `CONFIG SET` changes it at once. The default, `yes`,
+  answers from the replica's data. `kividb --ping` takes a `-MASTERDOWN`
+  for a server that is up: it exits 0, with a note on standard error, so a
+  health check does not restart a replica while its master is away. Thanks
+  to @magic-peach for the report.
+
 - **`FT.CREATE … FILTER <expr>` index-time filter expressions (#1089).**
   Restricts an index (`ON HASH` and `ON JSON`) to documents matching the
   expression across initial backfill, live writes (`HSET`, `JSON.SET`),

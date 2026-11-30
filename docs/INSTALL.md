@@ -394,7 +394,8 @@ volumes:
 ```
 
 **Health check.** From 1.3.0 the binary checks itself: `kividb --ping` sends `PING` to the
-server in the container and exits 0 on `PONG`, 1 otherwise, with no shell needed. The check
+server in the container and exits 0 on `PONG` (and on a replica's `-MASTERDOWN`, with a note),
+1 otherwise, with no shell needed. The check
 is a separate process: it does not see `command:`, so a `--port`, `--requirepass` or `--tls-*`
 there must be repeated in `test:` or moved into a config file. It reads the password from
 `KIVIDB_PASSWORD`, so pass that to the container's environment:
