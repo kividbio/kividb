@@ -156,9 +156,9 @@ impl CameAt {
         }
         let mut inner = self.inner.lock();
         let end = (end as usize).min(CLUSTER_SLOTS - 1);
-        for i in start as usize..=end {
+        for (i, slot_owner) in owners[..=end].iter().enumerate().skip(start as usize) {
             if inner.class[i] != Class::Heard
-                && owners[i] == Some(owner)
+                && *slot_owner == Some(owner)
                 && epoch >= inner.epochs[i]
             {
                 inner.epochs[i] = epoch;

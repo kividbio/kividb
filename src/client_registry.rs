@@ -664,7 +664,9 @@ pub struct ClientInfo {
     pub replica_kdb_blocks: bool,
     /// It has sent a `REPLCONF`: a replica in its handshake, which can be
     /// silent for a while before its `PSYNC` (working out its dataset's
-    /// fingerprint after `+DIGEST`). `timeout` leaves it alone.
+    /// fingerprint after `+DIGEST`). `timeout` closes it once it has been
+    /// idle for longer than `timeout` and `repl-timeout` both
+    /// ([`ClientRegistryInner::close_idle`]); once it is a replica, never.
     pub replica_handshake: bool,
     /// Channels, patterns and shard channels this client is subscribed to.
     pub subscriptions: [usize; 3],
@@ -1448,23 +1450,30 @@ impl ClientRegistryInner {
 
     /// `timeout`: close the clients idle for more than `limit` seconds, as
     /// `CLIENT KILL` closes them, and say how many. As in Redis, not a
-    /// replica (one in its handshake included), a master's link or a
-    /// `MONITOR`, nor a client blocked in a command, subscribed to anything,
-    /// or in the middle of a command; a client in a transaction or watching
-    /// keys is closed like any other. The clients are looked at a chunk at a
+    /// replica, a master's link or a `MONITOR`, nor a client blocked in a
+    /// command, subscribed to anything, or in the middle of a command; a
+    /// client in a transaction or watching keys is closed like any other. A
+    /// client that has sent `REPLCONF` and is not a replica yet (one in its
+    /// handshake) is closed once idle for more than `handshake_limit`
+    /// seconds instead: the longer of `timeout` and `repl-timeout`, as the
+    /// sweep gives it. The clients are looked at a chunk at a
     /// time under the read lock, and those found again under the write
     /// lock, so that one that has woken meanwhile is left alone; neither
     /// lock is held across every client, nor while the log is written.
-    pub fn close_idle(&self, limit: u64) -> usize {
+    pub fn close_idle(&self, limit: u64, handshake_limit: u64) -> usize {
         const CHUNK: usize = 256;
-        fn closes(client: &ClientInfo, now: u64, limit: u64) -> bool {
+        let closes = |client: &ClientInfo, now: u64| -> bool {
+            let limit = if client.replica_handshake {
+                handshake_limit
+            } else {
+                limit
+            };
             client.flags == "N"
-                && !client.replica_handshake
                 && !client.blocked
                 && client.subscriptions.iter().all(|n| *n == 0)
                 && client.kill_tx.is_some()
                 && client.activity.idle_past(now, limit)
-        }
+        };
         let now = now_seconds();
         let ids: Vec<u64> = self.clients.read().keys().copied().collect();
         let mut closed = Vec::new();
@@ -1473,7 +1482,7 @@ impl ClientRegistryInner {
                 let clients = self.clients.read();
                 chunk
                     .iter()
-                    .filter(|id| clients.get(id).is_some_and(|c| closes(c, now, limit)))
+                    .filter(|id| clients.get(id).is_some_and(|c| closes(c, now)))
                     .copied()
                     .collect()
             };
@@ -1485,7 +1494,7 @@ impl ClientRegistryInner {
                 let Some(client) = clients.get_mut(&id) else {
                     continue;
                 };
-                if !closes(client, now, limit) {
+                if !closes(client, now) {
                     continue;
                 }
                 if let Some(tx) = client.kill_tx.take() {
@@ -1557,11 +1566,13 @@ pub fn new_client_registry() -> ClientRegistry {
 
 /// Start the `timeout` sweep for `registry`: once a second, while
 /// `timeout` is set, the clients idle for longer are closed
-/// ([`ClientRegistryInner::close_idle`]). On a thread of its own, which
-/// ends once the registry has gone.
-pub fn start_idle_sweep(registry: &ClientRegistry) {
+/// ([`ClientRegistryInner::close_idle`]); a replica in its handshake once
+/// idle for longer than `repl-timeout` too, read from `repl_state`. On a
+/// thread of its own, which ends once the registry has gone.
+pub fn start_idle_sweep(registry: &ClientRegistry, repl_state: &Arc<crate::replication::ReplState>) {
     use crate::cpus::BuilderExt;
     let registry = Arc::downgrade(registry);
+    let repl_state = Arc::downgrade(repl_state);
     let spawned = std::thread::Builder::new()
         .name("kividb-idle".into())
         .spawn_released(move || {
@@ -1572,7 +1583,10 @@ pub fn start_idle_sweep(registry: &ClientRegistry) {
                 };
                 let limit = IDLE_TIMEOUT_SECS.load(Ordering::Relaxed);
                 if limit > 0 {
-                    registry.close_idle(limit);
+                    let repl_timeout = repl_state
+                        .upgrade()
+                        .map_or(0, |state| state.repl_timeout_secs.load(Ordering::Relaxed));
+                    registry.close_idle(limit, limit.max(repl_timeout));
                 }
             }
         });

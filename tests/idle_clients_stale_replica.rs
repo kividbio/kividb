@@ -406,10 +406,12 @@ fn config_set_timeout_applies_at_once() {
 
 /// Neither end of a master's link to its replica is closed by `timeout`,
 /// on either server, and what the master writes still reaches the replica.
+/// The master's `repl-timeout` is shorter than the wait too: a replica,
+/// which has sent `REPLCONF` and then `PSYNC`, is not held to it.
 #[test]
 fn the_links_between_a_master_and_its_replica_are_kept() {
     for io in io_models() {
-        let master = Server::start(io, &["--timeout", "1"]);
+        let master = Server::start(io, &["--timeout", "1", "--repl-timeout", "2"]);
         let replica = Server::start(io, &["--timeout", "1"]);
         let mut m = master.conn();
         let mut r = replica.conn();
@@ -455,13 +457,25 @@ fn the_links_between_a_master_and_its_replica_are_kept() {
     }
 }
 
+/// Whether `CLIENT LIST`, which leaves every client's idle time alone,
+/// lists the client whose end of the connection is `c`.
+fn listed(admin: &mut Conn, c: &Conn) -> bool {
+    let V::Str(list) = admin.cmd(&["CLIENT", "LIST"]) else {
+        panic!("CLIENT LIST");
+    };
+    let addr = format!(" addr=127.0.0.1:{} ", c.local_port());
+    list.lines().any(|line| line.contains(&addr))
+}
+
 /// A replica in its handshake (it has sent `REPLCONF`) is not closed by
 /// `timeout` while it is silent before its `PSYNC`, as after `+DIGEST`,
-/// when it works out its dataset's fingerprint; a client that has not is.
+/// when it works out its dataset's fingerprint, for as long as
+/// `repl-timeout`; a client that has not sent one is. Silent for longer
+/// than `repl-timeout` as well, it is closed.
 #[test]
-fn a_replica_in_its_handshake_is_kept() {
+fn a_replica_in_its_handshake_is_kept_for_repl_timeout() {
     for io in io_models() {
-        let server = Server::start(io, &["--timeout", "1"]);
+        let server = Server::start(io, &["--timeout", "1", "--repl-timeout", "5"]);
         let mut admin = server.conn();
         let mut handshaking = server.conn();
         assert_eq!(
@@ -471,9 +485,18 @@ fn a_replica_in_its_handshake_is_kept() {
         assert_eq!(handshaking.cmd(&["REPLCONF", "capa", "psync2"]), s("OK"));
         let mut idle = server.conn();
         assert_eq!(idle.cmd(&["PING"]), s("PONG"));
-        wait_keeping_busy(5, &mut [&mut admin]);
+        wait_keeping_busy(3, &mut [&mut admin]);
         assert!(idle.closed(), "{io}: an idle client");
-        assert!(!handshaking.closed(), "{io}: a replica in its handshake");
+        assert!(
+            listed(&mut admin, &handshaking),
+            "{io}: a replica in its handshake, within repl-timeout"
+        );
+        wait_keeping_busy(5, &mut [&mut admin]);
+        assert!(
+            !listed(&mut admin, &handshaking),
+            "{io}: a replica in its handshake, past repl-timeout"
+        );
+        assert!(handshaking.closed(), "{io}: a replica in its handshake");
     }
 }
 

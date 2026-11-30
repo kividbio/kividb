@@ -4218,7 +4218,12 @@ fn migrate_of_keys_under_several_tags_beside_a_script_on_one_uring() {
 }
 
 fn migrate_of_keys_under_several_tags(io: &str) {
-    let src = Server::start(&["--io-model", io]);
+    let src = Server::start(&[
+        "--io-model",
+        io,
+        KEEP_FAST,
+        "@env:KIVIDB_TEST_SCRIPT_STALL_MS=500",
+    ]);
     let dst = Server::start(&["--io-model", io]);
     let mut s = src.conn();
     let mut d = dst.conn();
@@ -4228,14 +4233,20 @@ fn migrate_of_keys_under_several_tags(io: &str) {
         assert!(s.cmd(&["SET", key, "v"]).ok());
     }
     // A script on `{b}` that keeps its tag's lock for as long as it counts:
-    // seen to be quick first, it then runs beside others. Its slow run lasts
-    // about 700 ms here, timed with a copy under another digest (see
+    // seen to be quick first, it then runs beside others. Its slow run is
+    // held at its start for 500 ms (`script-stall:`, in the tag's lock), so
+    // that the `MIGRATE` is sent once it is seen to be running, and then
+    // counts for about 700 ms, timed with a copy under another digest (see
     // `scripts_on_two_tags_run_at_once_and_a_command_waits_for_its_own`).
-    let V::Str(sha) = s.cmd(&["SCRIPT", "LOAD", COUNTS]) else {
+    let held_then_counts = format!("redis.call('ECHO', ARGV[3]) {COUNTS}");
+    let V::Str(sha) = s.cmd(&["SCRIPT", "LOAD", &held_then_counts]) else {
         panic!("SCRIPT LOAD did not answer with a digest")
     };
     for _ in 0..4 {
-        assert_eq!(s.cmd(&["EVALSHA", &sha, "1", "{b}2", "1", "v"]), V::Int(1));
+        assert_eq!(
+            s.cmd(&["EVALSHA", &sha, "1", "{b}2", "1", "v", "no-stall"]),
+            V::Int(1)
+        );
     }
     let steps = {
         const MEASURE: u64 = 5_000_000;
@@ -4246,13 +4257,24 @@ fn migrate_of_keys_under_several_tags(io: &str) {
         ((0.7 / (took.as_secs_f64() / MEASURE as f64)) as u64).max(MEASURE)
     };
     let port_src = src.port;
+    let stall = src.dir.join("script-stall.held");
     let script = std::thread::spawn(move || {
         let mut c = Conn::connect(port_src);
         let steps = steps.to_string();
-        let (r, took) = timed(|| c.cmd(&["EVALSHA", &sha, "1", "{b}2", &steps, "script"]));
+        let (r, took) = timed(|| {
+            c.cmd(&[
+                "EVALSHA",
+                &sha,
+                "1",
+                "{b}2",
+                &steps,
+                "script",
+                "script-stall:1",
+            ])
+        });
         (r, took, Instant::now())
     });
-    std::thread::sleep(Duration::from_millis(150));
+    wait_until("the script to be running", 10, || stall.exists());
     let mut migrate = vec!["MIGRATE", "127.0.0.1", &port, "", "0", "5000", "KEYS"];
     migrate.extend(keys);
     let (r, took) = timed(|| s.cmd(&migrate));
