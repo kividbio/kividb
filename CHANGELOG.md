@@ -206,7 +206,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   In `MULTI` the
   command is refused as it is queued, and an `EXEC` whose queue holds one
   is refused whole. `CONFIG SET` changes it at once. The default, `yes`,
-  answers from the replica's data. Thanks to @magic-peach for the report.
+  answers from the replica's data. `kividb --ping` takes a `-MASTERDOWN`
+  for a server that is up: it exits 0, with a note on standard error, so a
+  health check does not restart a replica while its master is away. Thanks
+  to @magic-peach for the report.
 
 - **`FT.CREATE … FILTER <expr>` index-time filter expressions (#1089).**
   Restricts an index (`ON HASH` and `ON JSON`) to documents matching the
