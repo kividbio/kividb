@@ -44,7 +44,7 @@ gain over v1.2.2, measured in the same session; `rss_mb` at most 1.1x
 Redis's in the same session. The 10 % is the idle difference: KiviDB's
 binary keeps about 4 to 6 MiB more of its own pages resident than Redis's,
 which at 10,000 keys of 1.5 to 12 KB is all that separates them
-(@MIXED@ MiB when recorded). `*-conns`: `rss_mb`
+(`full-10k-mixed`: 87.1 against 86.9 MiB when recorded). `*-conns`: `rss_mb`
 within 10 % (or 4 MiB) of recorded instead, Redis's shown: the `lua,tls`
 build keeps the pages mimalloc has not purged yet (it purges a range a
 second after it is freed, when it is next called into). idle: `rss_mb`

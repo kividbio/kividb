@@ -11,7 +11,14 @@ use common::start_verified;
 
 fn spawn(port: u16, extra: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_kividb"))
-        .args(["--port", &port.to_string(), "--bind", "127.0.0.1", "--threads", "1"])
+        .args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--threads",
+            "1",
+        ])
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
