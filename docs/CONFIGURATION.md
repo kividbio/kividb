@@ -373,14 +373,14 @@ immutable.
 default build (glibc) a thread trims the allocator once the server is idle, after a large fall
 in what is allocated or once RSS has drifted far above it; `MEMORY PURGE` trims at once. On the
 builds with Lua, mimalloc keeps a heap for each thread and gives a heap's free pages back
-shortly after they were freed, when that thread next calls into it. So once the server goes
-idle after it was busy (a second with fewer than 100 commands and new connections, after one
-with 1,000 or more), every worker thread hands its heap's free pages back once, on its own
-thread: the buffers of many connections that have just closed, for example. It does not again
-until the server has been busy and gone idle once more, and nothing is added to the path of a
-command. A server that serves between the two all the time (150 commands a second, say) is
-never idle this way and its workers do not hand back: they call into mimalloc often enough for
-it to give the pages back itself.
+shortly after they were freed, but only when that thread next calls into it, so a worker that
+has gone quiet keeps what it freed last (on io_uring a connection stays on one worker, so a
+worker can be quiet while others serve). So once the server has been busy (1,000 commands and
+new connections a second or more) and the rate has then stayed under that for two seconds,
+every worker thread hands its heap's free pages back once, on its own thread: the buffers of
+many connections that have just closed, for example. That is once for each busy period,
+whether the server then goes idle or goes on at a lower rate; a server that never reaches
+1,000 a second does not hand back this way. Nothing is added to the path of a command.
 `MEMORY PURGE` has every worker hand back at once. `allocator_trims` in `INFO memory` counts
 the trims, and on the builds with Lua the times the workers were told to hand back.
 

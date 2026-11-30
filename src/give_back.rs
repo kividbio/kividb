@@ -49,18 +49,22 @@
 //! heap's free pages back shortly after they were freed, but only when that
 //! thread next calls into it: a worker thread that has gone quiet keeps what
 //! it freed last, such as the buffers of many connections that have just
-//! closed, until it is busy again. So there the thread watches for the
-//! server to go idle after it was busy (a second with fewer than
-//! [`IDLE_OPS`] commands and new connections, after one with [`BUSY_OPS`]
-//! or more: [`idle_after_busy`]), and then has every worker thread call
-//! `mi_collect(true)` once, on its own heap
-//! (`hand_back_here`): an io_uring worker from a task of its own, a Tokio
-//! worker from one of as many tasks as there are workers, which wait for
-//! each other so that each runs on a worker of its own. A worker hands back
-//! once each time the server goes idle; nothing is added to a command's
-//! path. `MEMORY PURGE` has every worker hand back at once.
-//! `allocator_trims` counts the times the server went idle and the workers
-//! were told to.
+//! closed, until it is busy again; on io_uring a connection stays on one
+//! worker, so a worker whose connections have closed can stay quiet while
+//! the others serve. So there the thread watches the rate of commands and
+//! new connections: once the server was busy ([`BUSY_OPS`] a second or
+//! more), and the rate has then stayed under that for [`QUIET_LOOKS`] looks
+//! in a row (two seconds), it has every worker thread call `mi_collect(true)`
+//! once, on its own heap (`hand_back_here`), and not again until the server
+//! has been busy once more ([`quiet_after_busy`]). An io_uring worker does
+//! it from a task of its own. A Tokio worker does it from one of as many
+//! tasks as there are workers; a task cannot be sent to a worker of its
+//! choosing, so each task, its hand-back done, yields until every worker has
+//! handed back (at most 50 ms): a task that yields keeps its worker
+//! awake without holding it, other tasks run between its turns, and the
+//! runtime wakes the parked workers for the tasks still queued. Nothing is
+//! added to a command's path. `MEMORY PURGE` has every worker hand back at
+//! once. `allocator_trims` counts the times the workers were told to.
 
 #[cfg(target_os = "linux")]
 use crate::cpus::BuilderExt as _;
@@ -86,10 +90,18 @@ const MIN_FALL: usize = 32 << 20;
 const MIN_DRIFT: usize = 16 << 20;
 /// Commands in the last second under which the server counts as idle.
 const IDLE_OPS: u64 = 100;
-/// The builds with mimalloc: commands and new connections in the last
-/// second from which the server counts as busy (see [`idle_after_busy`]).
+/// The builds with mimalloc: commands and new connections a second from
+/// which the server counts as busy (see [`quiet_after_busy`]).
 #[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
 const BUSY_OPS: u64 = 1_000;
+/// The builds with mimalloc: looks in a row under [`BUSY_OPS`] after which
+/// the workers hand back: two seconds.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+const QUIET_LOOKS: u32 = 8;
+/// The builds with mimalloc, the Tokio I/O model: the longest a worker's
+/// task keeps yielding for the others to hand back.
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+const SPREAD_FOR: Duration = Duration::from_millis(50);
 
 /// `allocator-give-back`.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -130,28 +142,46 @@ pub fn gap_worth_trimming(rss: usize, allocated: usize, floor: usize) -> bool {
 /// Whether the server is idle enough for a trim: fewer than [`IDLE_OPS`]
 /// commands served in the last second, and nothing waiting to be freed in
 /// the background (more of the fall is still to come).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", not(feature = "mimalloc"))),
+    allow(dead_code)
+)]
 pub fn idle(ops_last_second: u64, lazyfree_pending: u64) -> bool {
     ops_last_second < IDLE_OPS && lazyfree_pending == 0
 }
 
-/// The builds with mimalloc: whether the workers hand back now, `ops`
-/// commands and new connections having been served in the last second.
-/// `busy`: whether the server has been busy since they last did. Busy from
-/// [`BUSY_OPS`] a second, idle under [`IDLE_OPS`] (and nothing waiting to be
-/// freed in the background): a server whose rate sits at or around either
-/// hands back at most once, and again only after it has been busy and gone
-/// idle once more. One that serves between the two all the time, 150
-/// commands a second say, never hands back this way: each worker serving it
-/// calls into mimalloc often, which then gives the pages back itself.
+/// The builds with mimalloc: what [`quiet_after_busy`] keeps between looks.
+#[derive(Default)]
 #[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
-pub fn idle_after_busy(busy: &mut bool, ops: u64, lazyfree_pending: u64) -> bool {
-    if ops >= BUSY_OPS {
-        *busy = true;
+pub struct Quiet {
+    /// The server has been busy since the workers last handed back.
+    busy: bool,
+    /// Looks in a row under [`BUSY_OPS`] since it last was.
+    looks: u32,
+}
+
+/// The builds with mimalloc: whether the workers hand back now, `rate`
+/// being the commands and new connections a second over the last look.
+/// Busy from [`BUSY_OPS`] a second. Once busy, the workers hand back when
+/// the rate has stayed under that for [`QUIET_LOOKS`] looks in a row and
+/// nothing is waiting to be freed in the background, then not again until
+/// the server has been busy once more: once for each busy period, whether
+/// the server then goes idle or keeps serving a lower rate (a worker whose
+/// connections have closed keeps its freed pages while others serve). A
+/// server that never reaches [`BUSY_OPS`] never hands back this way.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+pub fn quiet_after_busy(state: &mut Quiet, rate: u64, lazyfree_pending: u64) -> bool {
+    if rate >= BUSY_OPS {
+        state.busy = true;
+        state.looks = 0;
         return false;
     }
-    if *busy && idle(ops, lazyfree_pending) {
-        *busy = false;
+    if !state.busy {
+        return false;
+    }
+    state.looks = state.looks.saturating_add(1);
+    if state.looks >= QUIET_LOOKS && lazyfree_pending == 0 {
+        *state = Quiet::default();
         return true;
     }
     false
@@ -260,8 +290,9 @@ fn run() {
     }
 }
 
-/// The builds with mimalloc: watch for the server going idle after it was
-/// busy, and then tell the workers to hand back (see the module's notes).
+/// The builds with mimalloc: watch the rate, and tell the workers to hand
+/// back once the server has quietened after it was busy (see the module's
+/// notes).
 #[cfg(all(target_os = "linux", feature = "mimalloc"))]
 fn run() {
     let activity = || {
@@ -269,16 +300,15 @@ fn run() {
             .total()
             .wrapping_add(crate::stats::TOTAL_CONNECTIONS_RECEIVED.load(Ordering::Relaxed))
     };
-    // Commands and connections at each of the last looks, the oldest first.
-    let mut seen = std::collections::VecDeque::from(vec![activity(); TICKS_A_SECOND]);
-    // Not busy at start: nothing has been freed yet.
-    let mut busy = false;
+    let mut last = activity();
+    let mut quiet = Quiet::default();
     loop {
         std::thread::sleep(TICK);
         let now = activity();
-        let ops = now.wrapping_sub(seen.pop_front().unwrap_or(now));
-        seen.push_back(now);
-        if idle_after_busy(&mut busy, ops, crate::lazyfree::pending_objects()) && enabled() {
+        // Saturating: `CONFIG RESETSTAT` sets the counters back.
+        let rate = now.saturating_sub(last).saturating_mul(TICKS_A_SECOND as u64);
+        last = now;
+        if quiet_after_busy(&mut quiet, rate, crate::lazyfree::pending_objects()) && enabled() {
             mimalloc_workers::tell_workers();
             TRIMS.fetch_add(1, Ordering::Relaxed);
         }
@@ -286,15 +316,14 @@ fn run() {
 }
 
 /// Whether the worker threads have a task of their own that hands mimalloc's
-/// free pages back once the server goes idle: the builds with mimalloc, on
-/// Linux.
+/// free pages back when told to: the builds with mimalloc, on Linux.
 pub const ON_WORKERS: bool = cfg!(all(target_os = "linux", feature = "mimalloc"));
 
 /// On an io_uring worker, spawned once on each (when [`ON_WORKERS`]): hands
 /// the worker's free mimalloc pages back each time it is told to.
 pub async fn hand_back_on_this_worker() {
     #[cfg(all(target_os = "linux", feature = "mimalloc"))]
-    mimalloc_workers::serve(None).await;
+    mimalloc_workers::serve_uring().await;
 }
 
 /// On the Tokio I/O model, called once on the runtime of the connections,
@@ -303,28 +332,29 @@ pub async fn hand_back_on_this_worker() {
 pub fn hand_back_on_tokio_workers(workers: usize) {
     #[cfg(all(target_os = "linux", feature = "mimalloc"))]
     for _ in 0..workers {
-        tokio::spawn(mimalloc_workers::serve(Some(workers)));
+        tokio::spawn(mimalloc_workers::serve_tokio(workers));
     }
     #[cfg(not(all(target_os = "linux", feature = "mimalloc")))]
     let _ = workers;
 }
 
 /// `MEMORY PURGE` on the builds with mimalloc: this thread hands its free
-/// pages back now, and every worker as soon as it is free.
+/// pages back now, and every other worker as soon as it is free.
 pub fn hand_back_everywhere() {
     #[cfg(all(target_os = "linux", feature = "mimalloc"))]
     {
-        mimalloc_workers::collect();
-        mimalloc_workers::tell_workers();
+        let told = mimalloc_workers::tell_workers();
+        mimalloc_workers::hand_back_here(told);
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "mimalloc"))]
 mod mimalloc_workers {
+    use super::SPREAD_FOR;
     use std::cell::Cell;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use tokio::sync::watch;
 
     unsafe extern "C" {
@@ -340,77 +370,83 @@ mod mimalloc_workers {
     /// hands back once for each.
     static TOLD: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
 
-    /// The longest a Tokio worker's task waits for the others' (see
-    /// [`meet`]).
-    const MEET_FOR: Duration = Duration::from_millis(20);
+    /// The threads that have handed back for the latest time they were
+    /// told: that time in the high 48 bits, the count in the low 16.
+    static DONE: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn tell_workers() {
-        TOLD.send_modify(|told| *told += 1);
+    /// Tell the workers; the number this time is told by.
+    pub(super) fn tell_workers() -> u64 {
+        let mut now = 0;
+        TOLD.send_modify(|told| {
+            *told += 1;
+            now = *told;
+        });
+        now
     }
 
-    /// Hand the calling thread's free pages back.
-    pub(super) fn collect() {
+    /// Hand the calling thread's free pages back once for `told`: whether
+    /// it did now.
+    pub(super) fn hand_back_here(told: u64) -> bool {
+        thread_local! {
+            static HANDED_BACK_FOR: Cell<u64> = const { Cell::new(0) };
+        }
+        if HANDED_BACK_FOR.get() == told {
+            return false;
+        }
+        HANDED_BACK_FOR.set(told);
+        let began = Instant::now();
         // SAFETY: no pointers; acts on the calling thread's own heap.
         unsafe { mi_collect(true) };
+        let took = began.elapsed();
+        let round = told << 16;
+        let mut done = DONE.load(Ordering::Acquire);
+        loop {
+            let next = if (done & !0xffff) == round {
+                done + 1
+            } else {
+                round | 1
+            };
+            match DONE.compare_exchange_weak(done, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => done = now,
+            }
+        }
+        crate::log_verbose!("A worker gave mimalloc's free pages back in {:?}", took);
+        true
     }
 
-    /// Hand the calling thread's free pages back once for `told`.
-    fn hand_back_here(told: u64) {
-        thread_local! {
-            static DONE: Cell<u64> = const { Cell::new(0) };
-        }
-        if DONE.get() != told {
-            DONE.set(told);
-            collect();
+    /// The threads that have handed back for `told`.
+    fn done_for(told: u64) -> usize {
+        let done = DONE.load(Ordering::Acquire);
+        if (done & !0xffff) == told << 16 {
+            (done & 0xffff) as usize
+        } else {
+            0
         }
     }
 
-    /// Each time the workers are told: hand back on the thread this runs
-    /// on. `tokio_workers`: one of that many tasks on a Tokio runtime,
-    /// which then wait for each other (see [`meet`]).
-    pub(super) async fn serve(tokio_workers: Option<usize>) {
+    /// An io_uring worker's task: hand back each time the workers are told.
+    pub(super) async fn serve_uring() {
         let mut told = TOLD.subscribe();
         while told.changed().await.is_ok() {
             let now = *told.borrow_and_update();
             hand_back_here(now);
-            if let Some(workers) = tokio_workers {
-                meet(now, workers);
-            }
         }
     }
 
-    /// Hold this Tokio worker until all `workers` tasks have handed back
-    /// for `told`, or [`MEET_FOR`] has passed. A task cannot be sent to a
-    /// worker of its choosing; one that holds its worker makes the runtime
-    /// wake another for the tasks still waiting, so that each runs on a
-    /// worker of its own. Only after the server went idle, or a `MEMORY
-    /// PURGE`.
-    fn meet(told: u64, workers: usize) {
-        // `told` in the high 48 bits, the tasks arrived for it in the low 16.
-        static MET: AtomicU64 = AtomicU64::new(0);
-        let round = told << 16;
-        let mut met = MET.load(Ordering::Acquire);
-        loop {
-            let next = if (met & !0xffff) == round {
-                met + 1
-            } else {
-                round | 1
-            };
-            match MET.compare_exchange_weak(met, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    met = next;
-                    break;
-                }
-                Err(now) => met = now,
+    /// One of a Tokio runtime's `workers` tasks: hand back on the worker
+    /// this runs on each time the workers are told, then yield until every
+    /// worker has, or [`SPREAD_FOR`] has passed (see the module's notes).
+    pub(super) async fn serve_tokio(workers: usize) {
+        let mut told = TOLD.subscribe();
+        while told.changed().await.is_ok() {
+            let now = *told.borrow_and_update();
+            hand_back_here(now);
+            let until = Instant::now() + SPREAD_FOR;
+            while done_for(now) < workers && Instant::now() < until && !told.has_changed().unwrap_or(true) {
+                tokio::task::yield_now().await;
+                hand_back_here(now);
             }
-        }
-        let until = Instant::now() + MEET_FOR;
-        while (met & !0xffff) == round
-            && ((met & 0xffff) as usize) < workers
-            && Instant::now() < until
-        {
-            std::thread::sleep(Duration::from_micros(50));
-            met = MET.load(Ordering::Acquire);
         }
     }
 }
@@ -428,38 +464,53 @@ pub fn skipped_busy() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUSY_OPS, IDLE_OPS, MIN_DRIFT, MIN_FALL, gap_worth_trimming, idle, idle_after_busy,
-        worth_trimming,
+        BUSY_OPS, IDLE_OPS, MIN_DRIFT, MIN_FALL, QUIET_LOOKS, Quiet, gap_worth_trimming, idle,
+        quiet_after_busy, worth_trimming,
     };
 
     #[test]
-    fn hands_back_once_for_each_time_the_server_goes_idle_after_busy() {
-        // A second of ticks (four looks, each over the last second).
+    fn hands_back_once_for_each_busy_period_after_two_quiet_seconds() {
+        let quiet = || vec![0; QUIET_LOOKS as usize];
+        // The rate at each look; how many times the workers hand back.
         let run = |rates: &[u64]| {
-            let mut busy = false;
+            let mut state = Quiet::default();
             rates
                 .iter()
-                .filter(|&&ops| idle_after_busy(&mut busy, ops, 0))
+                .filter(|&&rate| quiet_after_busy(&mut state, rate, 0))
                 .count()
         };
-        // A burst, then idle: once, however long it stays idle.
-        assert_eq!(run(&[50_000, 50_000, 0, 0, 0, 0, 0, 0]), 1);
-        // Never busy: never.
-        assert_eq!(run(&[0, 50, 99, 0, 10]), 0);
-        // A steady 150 a second, or anything between the two: never.
+        // A burst, then idle: once, two seconds after, however long it stays.
+        let mut rates = vec![50_000, 50_000];
+        rates.extend(quiet());
+        assert_eq!(run(&rates), 1);
+        assert_eq!(run(&rates[..rates.len() - 1]), 0);
+        rates.extend(quiet());
+        rates.extend(quiet());
+        assert_eq!(run(&rates), 1);
+        // Never busy, at any rate under the mark: never.
+        assert_eq!(run(&[0, 50, 99, 150, 999, 0, 10]), 0);
         assert_eq!(run(&[150; 40]), 0);
-        assert_eq!(run(&[BUSY_OPS - 1, 500, 150, BUSY_OPS - 1]), 0);
-        // Busy, then hovering around the idle mark: once.
-        assert_eq!(run(&[5_000, 120, 90, 110, 95, 101, 99, 100, 80]), 1);
-        // Hovering around the busy mark after going idle: once a busy period.
-        assert_eq!(run(&[BUSY_OPS, 0, BUSY_OPS - 1, 0, BUSY_OPS, 0]), 2);
-        // Busy, then down to 150 a second for good: never.
-        assert_eq!(run(&[5_000, 150, 150, 150, 150]), 0);
+        // A burst, then a steady 150 a second: once.
+        let mut rates = vec![5_000];
+        rates.extend([150; 40]);
+        assert_eq!(run(&rates), 1);
+        // A rate that keeps touching the mark: never quiet for two seconds.
+        let rates: Vec<u64> = (0..40).map(|n| if n % 4 == 0 { BUSY_OPS } else { 0 }).collect();
+        assert_eq!(run(&rates), 0);
+        // Two busy periods, each followed by quiet: twice.
+        let mut rates = vec![BUSY_OPS];
+        rates.extend(quiet());
+        rates.push(BUSY_OPS);
+        rates.extend(quiet());
+        assert_eq!(run(&rates), 2);
         // The lazyfree thread still freeing: wait for it.
-        let mut busy = true;
-        assert!(!idle_after_busy(&mut busy, IDLE_OPS - 1, 1));
-        assert!(idle_after_busy(&mut busy, IDLE_OPS - 1, 0));
-        assert!(!idle_after_busy(&mut busy, 0, 0));
+        let mut state = Quiet::default();
+        assert!(!quiet_after_busy(&mut state, BUSY_OPS, 0));
+        for _ in 0..QUIET_LOOKS {
+            assert!(!quiet_after_busy(&mut state, 0, 1));
+        }
+        assert!(quiet_after_busy(&mut state, 0, 0));
+        assert!(!quiet_after_busy(&mut state, 0, 0));
     }
 
     #[test]

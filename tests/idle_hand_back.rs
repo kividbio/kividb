@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods)]
-//! The builds with mimalloc (lua, full): once the server has gone idle,
-//! every worker thread hands its free mimalloc pages back
+//! The builds with mimalloc (lua, full): once the server has been quiet for
+//! two seconds after it was busy, every worker thread hands its free
+//! mimalloc pages back
 //! (`src/give_back.rs`). After hundreds of connections that each had large
 //! replies waiting have closed, the server's RSS falls without another
 //! command; with `allocator-give-back no`, a `MEMORY PURGE` brings it down.
@@ -197,8 +198,9 @@ fn burst(pid: u32, port: u16) -> (u64, u64) {
     (before, after)
 }
 
-/// One test at a time: each holds 500 connections open, and RSS is
-/// measured against what the other's server does not take.
+/// One test at a time when both run in one process (`cargo test`): each
+/// opens 500 connections, which together would come near the process's
+/// limit of open files. Under nextest each test is a process of its own.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -208,7 +210,8 @@ fn idle_workers_hand_their_free_pages_back() {
         let (mut child, port) = start_verified(|port| spawn(port, model, "yes"));
         let pid = child.id();
         let (before, after) = burst(pid, port);
-        // Idle a second after the last reply: each worker hands back then.
+        // Read at once: the workers hand back two seconds after the burst.
+        let trims_before = info_field(port, "allocator_trims");
         let bound = before + (after - before) / 3;
         let now = rss_falls_to(pid, bound, 20);
         let trims = info_field(port, "allocator_trims");
@@ -218,7 +221,10 @@ fn idle_workers_hand_their_free_pages_back() {
             now <= bound,
             "{model}: RSS {before} before the connections, {after} after, {now} once idle"
         );
-        assert!(trims >= 1, "{model}: allocator_trims {trims}");
+        assert!(
+            trims > trims_before,
+            "{model}: allocator_trims {trims_before} after the burst, {trims} once idle"
+        );
     }
 }
 

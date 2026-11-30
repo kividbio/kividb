@@ -815,9 +815,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   against `used_memory` for #1102's datasets on both builds.
 
 - **On the builds with Lua, worker threads hand mimalloc's free pages back
-  to the system once the server is idle (`allocator-give-back`).** When the
-  server goes idle after it was busy, each worker thread calls `mi_collect`
-  on its own heap once, so that RSS falls after a burst of connections
+  to the system after a busy period (`allocator-give-back`).** Two seconds
+  after the rate falls below 1,000 commands and new connections a second,
+  each worker thread calls `mi_collect` on its own heap once, so that RSS
+  falls after a burst of connections
   without another command; `MEMORY PURGE` has every worker do so at once.
   Nothing is added to the path of a command. Suite 58's
   `full-10k-mixed-conns` checks RSS after such a burst against Redis.

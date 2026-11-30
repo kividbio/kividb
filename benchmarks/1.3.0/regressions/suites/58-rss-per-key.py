@@ -46,9 +46,9 @@ difference: KiviDB's binary keeps about 4 to 6 MiB more of its own pages
 resident than Redis's, which at 10,000 keys of 1.5 to 12 KB is all that
 separates them (`full-10k-mixed`: 87.1 against 86.9 MiB when recorded).
 After the connections of `*-conns` the server is idle: the default build's
-thread trims glibc's arenas, and on the `lua,tls` builds every worker
-thread hands mimalloc's free pages back (`allocator-give-back`), both about
-a second after the last reply. idle: `rss_mb` within 10 % (or 2 MiB) of
+thread trims glibc's arenas about a second after the last reply, and on the
+`lua,tls` builds every worker thread hands mimalloc's free pages back
+(`allocator-give-back`) two seconds after it, both before the reading. idle: `rss_mb` within 10 % (or 2 MiB) of
 recorded; it is mostly the binary's own pages, which `used_memory` does not
 count, and Redis's is shown. `used_mb` is shown. Recorded on a
 Standard_D4s_v5 (Ubuntu 24.04, `transparent_hugepage/enabled` = `madvise`).
