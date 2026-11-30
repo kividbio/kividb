@@ -4198,3 +4198,82 @@ fn with_tags_only_scripts_on_tagged_keys_run_beside_others() {
             .is_err()
     );
 }
+
+// ── MIGRATE of keys under several tags (key_moves) ───────────────────────────
+
+/// A `MIGRATE` of keys under several hash tags (one tag named by two of
+/// them, and a key without one), from a client while a script that runs
+/// beside others holds one of the tags, and then from a script that runs
+/// alone: the first waits for the script on its tag and moves every key, the
+/// second moves them back from inside the script; neither waits on the
+/// other's locks. On both I/O loops.
+#[test]
+fn migrate_of_keys_under_several_tags_beside_a_script_on_one() {
+    migrate_of_keys_under_several_tags("tokio");
+}
+
+#[test]
+fn migrate_of_keys_under_several_tags_beside_a_script_on_one_uring() {
+    migrate_of_keys_under_several_tags("uring");
+}
+
+fn migrate_of_keys_under_several_tags(io: &str) {
+    let src = Server::start(&["--io-model", io]);
+    let dst = Server::start(&["--io-model", io]);
+    let mut s = src.conn();
+    let mut d = dst.conn();
+    let port = dst.port.to_string();
+    let keys = ["{a}1", "{a}2", "{b}1", "{c}1", "plain"];
+    for key in keys {
+        assert!(s.cmd(&["SET", key, "v"]).ok());
+    }
+    // A script on `{b}` that keeps its tag's lock for as long as it is told
+    // to: seen to be quick first, it then runs beside others.
+    let holds = "local t = redis.call('TIME') \
+                 local till = t[1] * 1000000 + t[2] + tonumber(ARGV[1]) \
+                 repeat t = redis.call('TIME') until t[1] * 1000000 + t[2] >= till \
+                 return redis.call('SET', KEYS[1], 'script')";
+    for _ in 0..4 {
+        let r = s.cmd(&["EVAL", holds, "1", "{b}2", "0"]);
+        assert!(r.ok(), "{r:?}");
+    }
+    let port_src = src.port;
+    let script = std::thread::spawn(move || {
+        let mut c = Conn::connect(port_src);
+        let (r, took) = timed(|| c.cmd(&["EVAL", holds, "1", "{b}2", "700000"]));
+        (r, took, Instant::now())
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let mut migrate = vec!["MIGRATE", "127.0.0.1", &port, "", "0", "5000", "KEYS"];
+    migrate.extend(keys);
+    let (r, took) = timed(|| s.cmd(&migrate));
+    let migrated_at = Instant::now();
+    assert!(r.ok(), "{io}: MIGRATE: {r:?}");
+    let (r, script_took, script_ended) = script.join().unwrap();
+    assert!(r.ok(), "{io}: script: {r:?}");
+    eprintln!("{io}: MIGRATE took {took:?}, the script {script_took:?}");
+    assert!(
+        migrated_at + Duration::from_millis(50) >= script_ended,
+        "{io}: the MIGRATE ended {:?} before the script on one of its tags",
+        script_ended.duration_since(migrated_at)
+    );
+    for key in keys {
+        assert_eq!(d.cmd(&["GET", key]), V::Str("v".into()), "{io}: {key}");
+        assert_eq!(s.cmd(&["GET", key]), V::Nil, "{io}: {key}");
+    }
+    assert_eq!(s.cmd(&["GET", "{b}2"]), V::Str("script".into()));
+
+    // Back, from a script that runs alone (its KEYS do not all carry a tag).
+    let port_back = src.port.to_string();
+    let from_script = "return redis.call('MIGRATE', ARGV[1], ARGV[2], '', 0, 5000, \
+                       'KEYS', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5])";
+    let mut eval = vec!["EVAL", from_script, "5"];
+    eval.extend(keys);
+    eval.extend(["127.0.0.1", port_back.as_str()]);
+    let r = d.cmd(&eval);
+    assert!(r.ok(), "{io}: MIGRATE from a script: {r:?}");
+    for key in keys {
+        assert_eq!(s.cmd(&["GET", key]), V::Str("v".into()), "{io}: {key}");
+        assert_eq!(d.cmd(&["GET", key]), V::Nil, "{io}: {key}");
+    }
+}
