@@ -75,6 +75,7 @@ and why.
 | `56-burst-between-commands` | idle connections, the read buffer kept | one connection, on io_uring and on Tokio, each a configuration (`--threads 2`): 2,000 cycles of a pipelined burst of 400 `SET`s of 100 B (about 50 KiB in one write) then 4 `GET`s one at a time; and 200 `SET`s of an 8 KiB value sent in 2 KiB pieces 2 ms apart. The server's reads a burst (INFO `total_reads_processed`, less the `GET`s'), and its CPU time a burst cycle and a slow request (every thread's schedstat, shown). Gates: `burst_reads` within 0.25 of recorded and at most 1.1x v1.2.2's in the same session (a read buffer given back between bursts makes each burst one read more). Recorded on a `Standard_D8s_v5` (`results/buffer-reuse-56-d8s_v5`) |
 | `57-xinfo-stream-nodes` | #1086 | `XINFO STREAM` on a long fresh stream (not reloaded: a reloaded stream has no recorded node starts), `--threads 4`, one connection, one call at a time (20 warm-up calls, then 200): the client's mean and p99 ms a call and the server's microseconds a call (`INFO commandstats`); `redis-benchmark -c 1 -n 2000 XADD s * f <value>` alone and while another connection sends `XINFO STREAM` back to back: the mean, p99 and longest `XADD`; `radix-tree-keys` after the load. `s1m`: 1,000,000 entries `f v` (10,000 nodes), all three engines. `per-node`: 100,000 entries of a 2 KiB value, one node each under the default `stream-node-max-bytes 4096`, the candidate only. Gates: `xinfo_srv_us` at most twice the recorded value or 20 us more (it varies by a factor of two between runs: 3 to 6 us at 10,000 nodes, 4 to 8 us at 100,000; a count over every node takes hundreds of microseconds) in both; for `s1m` also at most 0.05x v1.2.2's, `xinfo_avg_ms` at most 0.1x v1.2.2's and 3x Redis's, `xadd_beside_p99_ms` at most 0.2x v1.2.2's; `xinfo_beside_calls` at least 5 and `radix_tree_keys` exactly as recorded. Recorded through `run-all.sh --candidate <default build> --only 57 --record` on a `Standard_D4s_v5` (`results/xinfo-nodes-57-d4s_v5`: `s1m` 6.2 us a call against v1.2.2's 29,219 us and Redis's 2.7 us, the client's mean 0.107 ms against 29.6 ms, the `XADD` p99 beside the polling 0.063 ms against 29.9 ms; `per-node` 7.1 us) |
 | `58-rss-per-key` | #1102 | #1102's datasets: values of 4 KB (and of 1.5 to 12 KB, seeded) under `k:<n>` beside as many 16-byte values under `e:<n>`, 10,000, 50,000 and 200,000 of each, and an idle server; `SET`s 500 a pipeline from one connection; `10k-mixed-conns` then opens 500 connections at once, 3 times, sends 20 `GET`s on each, reads every reply and closes them; each on the default build (glibc) and on the `lua,tls` builds (`full-*`, mimalloc; needs `--candidate-full`): VmRSS 3 s after the load, and VmRSS over `used_memory`. Gates: `rss_over_used` within 5 % of recorded, `rss_mb` at most 1.1x Redis's in the same session (`*-conns` too), and for `full-*` `rss_over_used` keeping 60 % of the recorded gain over v1.2.2; idle `rss_mb` within 10 % (or 2 MiB) of recorded. Recorded through `run-all.sh --candidate <default build> --candidate-full <lua,tls build> --only 58 --record` on a `Standard_D4s_v5` (see [the run](#recorded-run-suite-58)) |
+| `59-zremrangebylex` | #1111 | one sorted set of 10,000, 100,000 and 1,000,000 members (`membr:<8 digits>`, all at score 0, `--threads 2`): `ZREMRANGEBYLEX` of a range between two neighbours (nothing removed) and of ten members (put back by a `ZADD` that is not timed), from one connection, one call at a time, 3 rounds; the client's wall time a call and the server's microseconds a call (`INFO commandstats`). Gates: `bad_replies` exactly 0, `zcard`/`zcard_after` exact; at 100,000 and 1,000,000 members the wall time a call at least 4x / 60x faster than v1.2.2's in the same session and at most 2x Redis's. Shown: the server-time rows and every row at 10,000. Recorded on a D4s_v5 (`results/pr-1111-59-d4s_v5`) |
 
 ## Running it
 
@@ -298,6 +299,7 @@ was re-recorded for it:
 | `56-burst-between-commands` | 2 | as suite `55`: one connection |
 | `57-xinfo-stream-nodes` | 4 | the issue's: four workers |
 | `58-rss-per-key` | 4 | the issue's: `--threads 4` |
+| `59-zremrangebylex` | 2 | one connection, one call at a time, as suite `48` |
 | `32-default-threads` | 0 (none) | measures the default on purpose |
 
 Redis ignores the count. The default itself is watched by
@@ -2023,6 +2025,37 @@ binaries without the workers' hand-back (master at ecf91cd4) read 161.1 MiB on
 `full-10k-mixed-conns` in the same session, against Redis's 121.5 (220.7 when first recorded,
 `results/rss-58-d4s_v5`). Earlier recordings: `results/rss-58-d4s_v5` (the first `*-conns`
 rows) and `results/rss-58-d4s_v5-rec2` (before them). A run takes about 2.5 minutes.
+
+## Recorded run, suite 59
+
+Run 2026-11-30 on an Azure `Standard_D4s_v5` (Xeon Platinum 8370C),
+`run-all.sh --candidate <default build> --only 59 --record`
+(`results/pr-1111-59-d4s_v5`) and twice more without `--record`
+(`results/pr-1111-59-d4s_v5-r2`, `-r3`), the candidate master `8b6c0414` with
+the change of #1111 (`f3a192b7`) built by rustc 1.100.0, Redis 8.10.2 built
+from source; its values spliced into `baseline.json`. The client's wall time
+of a `ZREMRANGEBYLEX` call in microseconds, the three runs:
+
+| members | case | v1.2.2 | candidate | Redis 8.10.2 |
+|---:|---|---:|---:|---:|
+| 10,000 | `empty` | 166.7 / 144.4 / 178.5 | 69.7 / 69.7 / 64.4 | 49.7 / 52.4 / 65.3 |
+| 10,000 | `remove10` | 175.0 / 151.3 / 160.6 | 78.1 / 76.4 / 77.0 | 60.6 / 59.9 / 69.9 |
+| 100,000 | `empty` | 1,020 / 1,002 / 964 | 50.7 / 70.2 / 69.7 | 52.0 / 48.4 / 49.8 |
+| 100,000 | `remove10` | 973 / 950 / 927 | 60.1 / 79.4 / 59.2 | 55.9 / 53.1 / 55.8 |
+| 1,000,000 | `empty` | 15,124 / 15,226 / 15,276 | 69.9 / 70.3 / 71.2 | 49.1 / 49.1 / 50.2 |
+| 1,000,000 | `remove10` | 14,740 / 14,599 / 14,770 | 78.3 / 79.1 / 80.6 | 53.2 / 53.3 / 53.0 |
+
+The server's own microseconds a call (recorded run; v1.2.2 / candidate /
+Redis): 10,000 members `empty` 91.6 / 3.0 / 0.7, `remove10` 99.2 / 8.3 / 2.8;
+100,000 912 / 1.5 / 1.1 and 878 / 7.3 / 3.9; 1,000,000 14,919 / 4.1 / 1.4
+and 14,570 / 9.3 / 3.1. The candidate's wall time is the round trip: a
+server run whose connection lands on the other worker than the one that
+answers takes about 20 us more (70 against 50 us, the same in all three
+cases of a run). The floors are a third of the smallest gain over v1.2.2 in
+the three runs, rounded down: 12.0x at 100,000 (4x), 183x at 1,000,000
+(60x); the recorded run's `summary.md` shows the 40x floor of its first
+draft, `baseline.json` holds 60x. Every reply was the expected count
+(`bad_replies` 0). A run takes about 30 s (`suite_seconds` 26).
 
 ## Not covered
 

@@ -1088,6 +1088,30 @@ node each, takes 7.1 us a call. Suite `57-xinfo-stream-nodes` of
 [the regression suite](../benchmarks/1.3.0/regressions/README.md) measures it
 again and fails a build whose call time grows with the number of nodes.
 
+## Lex ranges of a sorted set of one score
+
+A sorted set past 128 members keeps its order in a B+tree that counts the
+members under each node. When every member has one score the order is the
+members' own, so a lex range is two ranks, each found by a walk down the
+tree: `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZRANGE ... BYLEX` and `ZLEXCOUNT`
+read only the members of the range (#875, #1014), and `ZREMRANGEBYLEX`
+visits and removes only them (#1111). A set in one block (up to 128
+members) finds the two ends by binary searches. On a set with several
+scores each member is compared with the bounds, in the set's order. One
+D4s_v5 VM, `--threads 2`, one set of `membr:<8 digits>` members at score 0
+(2026-11-30), the server's own microseconds a `ZREMRANGEBYLEX` call:
+
+| members | range with nothing in it | ten members removed |
+|---:|---:|---:|
+| 10,000 | 3.0 (Redis 8.10.2 0.7) | 8.3 (Redis 2.8) |
+| 100,000 | 1.5 (Redis 1.1) | 7.3 (Redis 3.9) |
+| 1,000,000 | 4.1 (Redis 1.4) | 9.3 (Redis 3.1) |
+
+The client sees 50-80 us a call at every size (Redis 48-70 us). Suite
+`59-zremrangebylex` of
+[the regression suite](../benchmarks/1.3.0/regressions/README.md) measures it
+again and fails a build whose call time grows with the set.
+
 ## Earlier runs
 
 KiviDB 1.1 was also measured on AWS Graviton3 bare metal in October 2026, against

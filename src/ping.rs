@@ -34,11 +34,18 @@ pub const USER_ENV: &str = "KIVIDB_USER";
 
 /// Run the check, and return the exit code: 0 on PONG, 1 otherwise. Says
 /// why on standard error when it fails, which Docker keeps in the
-/// container's health log.
+/// container's health log. A replica that answers `-MASTERDOWN`
+/// (`replica-serve-stale-data no`, its link to its master down) is up: 0,
+/// with a note on standard error, so that a health check does not restart a
+/// replica because its master is away.
 pub fn run(config: &Config) -> i32 {
     match ping(config) {
-        Ok(()) => {
+        Ok(None) => {
             println!("PONG");
+            0
+        }
+        Ok(Some(note)) => {
+            eprintln!("kividb --ping: {note}");
             0
         }
         Err(e) => {
@@ -80,7 +87,7 @@ fn auth(
     })
 }
 
-fn ping(config: &Config) -> Result<(), String> {
+fn ping(config: &Config) -> Result<Option<String>, String> {
     let deadline = Instant::now() + TIMEOUT;
     let (port, tls) = target(config);
     if port == 0 {
@@ -119,7 +126,13 @@ fn ping(config: &Config) -> Result<(), String> {
     };
     let pong = lines.last().map(String::as_str).unwrap_or_default();
     if pong == "+PONG" {
-        return Ok(());
+        return Ok(None);
+    }
+    if pong.starts_with("-MASTERDOWN") {
+        return Ok(Some(format!(
+            "{host}:{port} is up, a replica whose link to its master is down: {}",
+            &pong[1..]
+        )));
     }
     match lines.first() {
         Some(auth) if replies == 2 && auth.starts_with('-') && pong.starts_with("-NOAUTH") => {

@@ -543,8 +543,15 @@ mod tests {
         // `save 900 1` is warned about; `save ""` is not.
         let ignored: Vec<_> = w.iter().filter(|m| m.contains("--save")).collect();
         assert_eq!(ignored.len(), 2, "{w:?}");
-        for name in ["--tcp-keepalive", "--timeout", "--io-threads"] {
-            assert_eq!(w.iter().filter(|m| m.contains(name)).count(), 1, "{w:?}");
+        // `io-threads` has no effect and says so; `tcp-keepalive` and `timeout`
+        // are in effect and say nothing.
+        assert_eq!(
+            w.iter().filter(|m| m.contains("--io-threads")).count(),
+            1,
+            "{w:?}"
+        );
+        for name in ["--tcp-keepalive", "--timeout"] {
+            assert_eq!(w.iter().filter(|m| m.contains(name)).count(), 0, "{w:?}");
         }
     }
 

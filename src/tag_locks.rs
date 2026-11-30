@@ -292,9 +292,9 @@ pub fn untagged_keys_locked() -> bool {
 /// beside others holds the order of its keys for its whole run, so the
 /// `MIGRATE` reads them before or after it, and a script on a key being
 /// moved waits for the move before it starts. A key's lock held by a
-/// `MIGRATE` would hold its reads back for as long as the move takes, and
-/// the `MIGRATE` would take the write gate with it, which its hold takes as
-/// a sign that it runs inside a script or a transaction.
+/// `MIGRATE` would hold its reads back for as long as the move takes. The
+/// locks of its keys' tags it takes in its hold, after it has marked the
+/// keys and waited for the writes in the gate ([`migrate_keys`]).
 #[inline]
 fn command_locks_untagged_keys(cmd: &[&[u8]]) -> bool {
     untagged_keys_locked()
@@ -1476,6 +1476,10 @@ fn tagged_named_keys_of(
         None => crate::keyspec::regular_key_positions(name, cmd),
     };
     let Some((first, last, step)) = regular else {
+        // A `MIGRATE` locks its keys' tags in its hold ([`migrate_keys`]).
+        if name == "MIGRATE" {
+            return None;
+        }
         return Some(NamedKeys::Other(crate::keyspec::key_positions(name, cmd)));
     };
     // That one has a `{`: whether it is a key is all that is left to know.
@@ -1502,8 +1506,8 @@ fn tagged_named_keys_of(
 
 /// [`named_keys_of`] once keys without a tag are locked too: every key
 /// the command names, from its first, as they are
-/// ([`command_locks_untagged_keys`]). `MIGRATE` locks only its tagged keys,
-/// as before (`script_may_touch` keeps a script off a key it moves).
+/// ([`command_locks_untagged_keys`]). `MIGRATE` none: it locks its tagged
+/// keys' tags in its hold ([`migrate_keys`]).
 #[cfg(feature = "lua")]
 #[cold]
 #[inline(never)]
@@ -1513,7 +1517,7 @@ fn untagged_named_keys(
     cmd: &[&[u8]],
 ) -> Option<NamedKeys> {
     if name == "MIGRATE" {
-        return tagged_named_keys_of(shape, name, cmd);
+        return None;
     }
     let regular = match shape {
         Some(shape) => crate::keyspec::regular_positions_of(shape, cmd),
@@ -1527,6 +1531,20 @@ fn untagged_named_keys(
         last,
         step,
     })
+}
+
+/// The keys of a `MIGRATE` (`cmd`) whose hash tags it locks, and `None`
+/// when none may carry a tag. Not before its gates, as a client's command
+/// locks them ([`named_keys_of`] leaves `MIGRATE` out), but in its hold
+/// (`cluster::hold_while_moving`): it marks its keys as moving and waits for
+/// the writes in the write gate first, which it cannot do from inside the
+/// gate, where a tag's lock is held. Only the tags: a key without one is
+/// never locked by a `MIGRATE` ([`command_locks_untagged_keys`]).
+pub(crate) fn migrate_keys(cmd: &[&[u8]]) -> Option<NamedKeys> {
+    let keys = crate::keyspec::key_positions("MIGRATE", cmd);
+    keys.iter()
+        .any(|at| may_carry_tag(cmd[at]))
+        .then_some(NamedKeys::Other(keys))
 }
 
 /// [`lock_keys`] over the keys a client's command names: the lock of each
@@ -3141,6 +3159,17 @@ mod tests {
         };
         let compare = |name: &str, cmd: &[&[u8]]| -> bool {
             let general = stripes_of(cmd, &mut crate::keyspec::key_positions(name, cmd).iter());
+            // `MIGRATE` locks its keys' tags in its hold, not before.
+            if name == "MIGRATE" {
+                assert!(named_keys(name, cmd).is_none(), "{cmd:?}");
+                let held = match migrate_keys(cmd) {
+                    None => BTreeSet::new(),
+                    Some(NamedKeys::Other(found)) => stripes_of(cmd, &mut found.iter()),
+                    Some(other) => panic!("{other:?}"),
+                };
+                assert_eq!(held, general, "{name} {cmd:?}");
+                return true;
+            }
             let fast = match named_keys(name, cmd) {
                 None => BTreeSet::new(),
                 Some(NamedKeys::Regular { from, last, step }) => {

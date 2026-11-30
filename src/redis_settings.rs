@@ -357,6 +357,8 @@ pub fn remembered_defaults() -> Vec<(String, String)> {
         ("lazyfree-lazy-eviction", "no"),
         ("timeout", "0"),
         ("tcp-keepalive", "300"),
+        ("replica-serve-stale-data", "yes"),
+        ("slave-serve-stale-data", "yes"),
         ("latency-monitor-threshold", "0"),
         ("ts-duplicate-policy", "last"),
         ("aof-ack-after-write", "yes"),
