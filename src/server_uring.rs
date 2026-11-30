@@ -1855,7 +1855,7 @@ pub async fn handle_client(
         let was_private_query_buffer = private_query_buffer;
         while parse_offset < lengths.presented
             && let Some((consumed, cmd)) = match if parse_buf.get(parse_offset) == Some(&b'*') {
-                progress.next_request(&mut parse_buf, parse_offset, authenticated_user.is_some())
+                progress.next_resp_request(&mut parse_buf, parse_offset, authenticated_user.is_some())
             } else {
                 progress.next_inline_request(&mut parse_buf, parse_offset, &mut lengths)
             } {

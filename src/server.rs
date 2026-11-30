@@ -1484,7 +1484,7 @@ where
         let was_private_query_buffer = private_query_buffer;
         'commands: while parse_offset < lengths.presented
             && let Some((consumed, cmd)) = match if buffer.get(parse_offset) == Some(&b'*') {
-                progress.next_request(&mut buffer, parse_offset, authenticated_user.is_some())
+                progress.next_resp_request(&mut buffer, parse_offset, authenticated_user.is_some())
             } else {
                 progress.next_inline_request(&mut buffer, parse_offset, &mut lengths)
             } {

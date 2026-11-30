@@ -470,9 +470,9 @@ pub struct Progress {
 impl Progress {
     /// [`next_request`], from where the last look at this request stopped.
     /// A client that has not `authenticated` is held to Redis's limits for one.
-    /// A caller that keeps [`Lengths`] of `buf` reads an inline request
-    /// (one that does not begin with `*`) with
-    /// [`next_inline_request`](Self::next_inline_request) instead.
+    /// A caller that keeps [`Lengths`] of `buf` looks at the first byte
+    /// itself, and reads with [`next_resp_request`](Self::next_resp_request)
+    /// or [`next_inline_request`](Self::next_inline_request).
     pub fn next_request<'a>(
         &mut self,
         buf: &'a mut Vec<u8>,
@@ -480,32 +480,44 @@ impl Progress {
         authenticated: bool,
     ) -> Result<Option<Request<'a>>, ProtocolError> {
         if buf.get(at) == Some(&b'*') {
-            if self.waiting || !authenticated {
-                if !self.whole(&buf[at..], authenticated)? {
-                    if buf.len() - at > REQUEST_MAX {
-                        crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return Err("query buffer limit exceeded".into());
-                    }
-                    self.waiting = true;
-                    self.private_query_buffer = true;
-                    return Ok(None);
-                }
-                self.clear_request_scan();
-            }
-
-            let request = if authenticated {
-                parse_request_with_progress(&buf[at..], self)?
-            } else {
-                parse_request(&buf[at..])?
-            };
-            if request.is_some() {
-                self.clear_request_scan();
-            }
-            Ok(request)
+            self.next_resp_request(buf, at, authenticated)
         } else {
             self.next_inline_request(buf, at, &mut Lengths::default())
         }
+    }
+
+    /// [`next_request`](Self::next_request) of the request at `at`, which
+    /// begins with `*`.
+    #[inline]
+    pub fn next_resp_request<'a>(
+        &mut self,
+        buf: &'a mut [u8],
+        at: usize,
+        authenticated: bool,
+    ) -> Result<Option<Request<'a>>, ProtocolError> {
+        if self.waiting || !authenticated {
+            if !self.whole(&buf[at..], authenticated)? {
+                if buf.len() - at > REQUEST_MAX {
+                    crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err("query buffer limit exceeded".into());
+                }
+                self.waiting = true;
+                self.private_query_buffer = true;
+                return Ok(None);
+            }
+            self.clear_request_scan();
+        }
+
+        let request = if authenticated {
+            parse_request_with_progress(&buf[at..], self)?
+        } else {
+            parse_request(&buf[at..])?
+        };
+        if request.is_some() {
+            self.clear_request_scan();
+        }
+        Ok(request)
     }
 
     /// [`next_request`](Self::next_request) of the inline request at `at`.
