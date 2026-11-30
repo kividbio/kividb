@@ -13346,6 +13346,21 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
         let tag = key_in(ranges[0].0..=ranges[0].1, "tag");
         let slot_number = slot_of(&tag);
         let slot = slot_number.to_string();
+        // Each write's two keys, made before the slot is migrating (a key
+        // made after that is sent to the destination with `-ASK`).
+        let pairs: Vec<(String, String)> = (0..writes.len())
+            .map(|i| {
+                let plain = (0..)
+                    .map(|n| format!("plain{i}-{n}"))
+                    .find(|k| slot_of(k) == slot_number)
+                    .unwrap();
+                (format!("{{{tag}}}{i}"), plain)
+            })
+            .collect();
+        for (tagged, plain) in &pairs {
+            assert!(s.cmd(&["SET", tagged, "old"]).is_ok());
+            assert!(s.cmd(&["SET", plain, "old"]).is_ok());
+        }
         let r = d.cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &src.id()]);
         assert!(r.is_ok(), "SETSLOT IMPORTING: {r:?}");
         let r = s.cmd(&["CLUSTER", "SETSLOT", &slot, "MIGRATING", &dst.id()]);
@@ -13367,21 +13382,14 @@ fn keys_being_moved_are_held_for_scripts_and_transactions_whatever_their_tag() {
 
         let mut wrong: Vec<String> = Vec::new();
         for (i, write) in writes.iter().enumerate() {
-            let tagged = format!("{{{tag}}}{i}");
-            let plain = (0..)
-                .map(|n| format!("plain{i}-{n}"))
-                .find(|k| slot_of(k) == slot_number)
-                .unwrap();
-            for key in [&tagged, &plain] {
-                assert!(src.conn().cmd(&["SET", key, "old"]).is_ok());
-            }
+            let (tagged, plain) = &pairs[i];
             let (key, other) = if write.tagged {
                 (tagged.clone(), plain.clone())
             } else {
                 (plain.clone(), tagged.clone())
             };
             let migrate: Vec<String> = [
-                "MIGRATE", "127.0.0.1", &port, "", "0", "10000", "KEYS", &tagged, &plain,
+                "MIGRATE", "127.0.0.1", &port, "", "0", "10000", "KEYS", tagged, plain,
             ]
             .iter()
             .map(|a| a.to_string())
