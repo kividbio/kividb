@@ -717,9 +717,12 @@ healthcheck:
 ```
 
 It connects to `127.0.0.1` on the server's port, sends `PING`, prints `PONG` and exits **0**
-if the server answers `PONG`. Anything else (no connection, a refused password, an error
-reply, no reply within about a second, or an argument it cannot read) exits **1**, with the
-reason on standard error. It starts no server, writes no log and does not touch the data
+if the server answers `PONG`. A replica with `replica-serve-stale-data no` whose link to its
+master is down answers `-MASTERDOWN`; that is a server that is up too: exit **0**, with a note
+on standard error, so that a health or liveness check does not restart a replica while its
+master is away (`-LOADING` still fails the check). Anything else (no connection, a refused
+password, an error reply, no reply within about a second, or an argument it cannot read)
+exits **1**, with the reason on standard error. It starts no server, writes no log and does not touch the data
 directory.
 
 **It is a separate process.** It does not see the arguments the server was started with (the

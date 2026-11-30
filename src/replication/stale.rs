@@ -11,7 +11,9 @@
 //! (`handler::acl_refusal`). That check runs only while
 //! `acl::RESTRICTED_CMD_CLIENTS` is not zero, and the setting counts there
 //! as one more while it is `no` on a replica ([`refresh`]): a master, and a
-//! replica that serves stale data, run nothing more per command. A command
+//! replica that serves stale data, run nothing more per command. Whether
+//! the ACL is asked there is decided by its own count
+//! (`acl::ACL_CMD_CLIENTS`), which this one never touches. A command
 //! queued in `MULTI` is refused as it is queued, an `EXEC` whose queue holds
 //! a command that is not allowed is refused whole (`transaction`), and
 //! `WAIT` and `WAITAOF`, which the connection loop answers itself, are
@@ -66,12 +68,6 @@ fn refresh() {
         crate::acl::RESTRICTED_CMD_CLIENTS.fetch_sub(1, Ordering::Relaxed);
     }
     COUNTED.store(wanted, Ordering::Relaxed);
-}
-
-/// How much of `acl::RESTRICTED_CMD_CLIENTS` is this check's: 0 or 1.
-#[inline]
-pub fn counted() -> usize {
-    COUNTED.load(Ordering::Relaxed)
 }
 
 /// Whether a replica refuses what is not [`allowed`] now: `no`, and its

@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// â”€â”€ RESP client â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── RESP client ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
 enum V {
@@ -152,7 +152,7 @@ fn request(args: &[&str]) -> Vec<u8> {
     buf
 }
 
-// â”€â”€ The server: one for each test and I/O model â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── The server: one for each test and I/O model ───────────────────────────────
 
 /// Whether nothing has `port`, asked with a socket that is bound and never
 /// listens (see `tests/uring.rs`).
@@ -182,7 +182,7 @@ fn free_port() -> u16 {
     }
 }
 
-/// The I/O models to run each test on: both, where io_uring exists â€” or the
+/// The I/O models to run each test on: both, where io_uring exists — or the
 /// one `KIVIDB_TEST_IO_MODEL` names.
 fn io_models() -> &'static [&'static str] {
     match std::env::var("KIVIDB_TEST_IO_MODEL").as_deref() {
@@ -288,7 +288,7 @@ fn wait_keeping_busy(secs: u64, active: &mut [&mut Conn]) {
     }
 }
 
-// â”€â”€ timeout â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── timeout ───────────────────────────────────────────────────────────────────
 
 /// A client idle for longer than `timeout` is closed, one in a transaction
 /// or watching a key too, as in Redis; one that keeps sending is not.
@@ -455,7 +455,29 @@ fn the_links_between_a_master_and_its_replica_are_kept() {
     }
 }
 
-// â”€â”€ tcp-keepalive â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+/// A replica in its handshake (it has sent `REPLCONF`) is not closed by
+/// `timeout` while it is silent before its `PSYNC`, as after `+DIGEST`,
+/// when it works out its dataset's fingerprint; a client that has not is.
+#[test]
+fn a_replica_in_its_handshake_is_kept() {
+    for io in io_models() {
+        let server = Server::start(io, &["--timeout", "1"]);
+        let mut admin = server.conn();
+        let mut handshaking = server.conn();
+        assert_eq!(
+            handshaking.cmd(&["REPLCONF", "listening-port", "7777"]),
+            s("OK")
+        );
+        assert_eq!(handshaking.cmd(&["REPLCONF", "capa", "psync2"]), s("OK"));
+        let mut idle = server.conn();
+        assert_eq!(idle.cmd(&["PING"]), s("PONG"));
+        wait_keeping_busy(5, &mut [&mut admin]);
+        assert!(idle.closed(), "{io}: an idle client");
+        assert!(!handshaking.closed(), "{io}: a replica in its handshake");
+    }
+}
+
+// ── tcp-keepalive ─────────────────────────────────────────────────────────────
 
 /// What `ss` says of the server's end of client connection `c`: its keepalive
 /// timer, if it has one. `None` where there is no `ss` to ask.
@@ -494,8 +516,8 @@ fn accepted_connections_have_keepalive_as_tcp_keepalive_says() {
         let mut first = server.conn();
         assert_eq!(first.cmd(&["PING"]), s("PONG"));
         let Some(timer) = keepalive_timer(server.port, &first) else {
-            eprintln!("no `ss` here: the keepalive timer cannot be read back");
-            return;
+            eprintln!("{io}: no `ss` here: the keepalive timers were not read back (skipped)");
+            continue;
         };
         // 300 s: shown in minutes, as `4min59sec`.
         assert!(
@@ -521,7 +543,7 @@ fn accepted_connections_have_keepalive_as_tcp_keepalive_says() {
     }
 }
 
-// â”€â”€ replica-serve-stale-data â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── replica-serve-stale-data ──────────────────────────────────────────────────
 
 /// A replica with `no` and its link down answers `-MASTERDOWN` to reads,
 /// and answers the commands Redis answers then; a write is `-READONLY`
@@ -609,6 +631,65 @@ fn a_replica_with_its_link_down_answers_masterdown() {
         );
         assert_eq!(r.cmd(&["GET", "k"]), V::Nil, "{io}: yes again");
         assert_eq!(r.cmd(&["PING"]), s("PONG"), "{io}: yes again");
+    }
+}
+
+/// An ACL user's refusals stay what they are on a replica with `no`:
+/// `NOPERM` for what the user may not run, with the link up or down, and
+/// across `CONFIG SET` of the setting either way; `MASTERDOWN` only for what
+/// the user may run.
+#[test]
+fn the_acl_refuses_as_before_on_a_replica_that_does_not_serve_stale_data() {
+    for io in io_models() {
+        let master = Server::start(io, &[]);
+        let replica = Server::start(io, &["--replica-serve-stale-data", "no"]);
+        let mut m = master.conn();
+        let mut admin = replica.conn();
+        assert_eq!(
+            admin.cmd(&["ACL", "SETUSER", "u", "on", ">p", "~*", "+@all", "-get"]),
+            s("OK")
+        );
+        let mut u = replica.conn();
+        assert_eq!(u.cmd(&["AUTH", "u", "p"]), s("OK"));
+        let refused = |u: &mut Conn, what: &str| {
+            let reply = u.cmd(&["GET", "k"]);
+            assert!(
+                matches!(&reply, V::Err(e) if e.starts_with("NOPERM")),
+                "{io}: {what}: {reply:?}"
+            );
+        };
+        refused(&mut u, "a master");
+        // A replica whose link is down.
+        let nobody = free_port().to_string();
+        assert_eq!(admin.cmd(&["REPLICAOF", "127.0.0.1", &nobody]), s("OK"));
+        refused(&mut u, "link down");
+        assert_eq!(u.cmd(&["DBSIZE"]), masterdown(), "{io}: link down");
+        for flip in ["yes", "no", "yes", "no"] {
+            assert_eq!(
+                admin.cmd(&["CONFIG", "SET", "replica-serve-stale-data", flip]),
+                s("OK")
+            );
+            refused(&mut u, flip);
+            let dbsize = u.cmd(&["DBSIZE"]);
+            if flip == "yes" {
+                assert!(matches!(dbsize, V::Int(_)), "{io}: {flip}: {dbsize:?}");
+            } else {
+                assert_eq!(dbsize, masterdown(), "{io}: {flip}");
+            }
+        }
+        // The link up.
+        assert_eq!(m.cmd(&["SET", "k", "v"]), s("OK"));
+        assert_eq!(
+            admin.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()]),
+            s("OK")
+        );
+        wait_for_link(&mut admin, "up");
+        refused(&mut u, "link up");
+        assert!(matches!(u.cmd(&["DBSIZE"]), V::Int(_)), "{io}: link up");
+        assert_eq!(admin.cmd(&["GET", "k"]), s("v"), "{io}: link up");
+        // A master again.
+        assert_eq!(admin.cmd(&["REPLICAOF", "NO", "ONE"]), s("OK"));
+        refused(&mut u, "a master again");
     }
 }
 

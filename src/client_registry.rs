@@ -662,6 +662,10 @@ pub struct ClientInfo {
     /// It sent `REPLCONF capa kdb-blocks`: it reads a compressed snapshot
     /// (#879).
     pub replica_kdb_blocks: bool,
+    /// It has sent a `REPLCONF`: a replica in its handshake, which can be
+    /// silent for a while before its `PSYNC` (working out its dataset's
+    /// fingerprint after `+DIGEST`). `timeout` leaves it alone.
+    pub replica_handshake: bool,
     /// Channels, patterns and shard channels this client is subscribed to.
     pub subscriptions: [usize; 3],
 }
@@ -713,6 +717,7 @@ impl ClientInfo {
             replica_vset_quant: None,
             replica_slot_imports: false,
             replica_kdb_blocks: false,
+            replica_handshake: false,
             subscriptions: [0; 3],
         };
         (info, kill_rx)
@@ -1441,47 +1446,57 @@ impl ClientRegistryInner {
 
     /// `timeout`: close the clients idle for more than `limit` seconds, as
     /// `CLIENT KILL` closes them, and say how many. As in Redis, not a
-    /// replica, a master's link or a `MONITOR`, nor a client blocked in a
-    /// command, subscribed to anything, or in the middle of a command; a
-    /// client in a transaction or watching keys is closed like any other.
-    /// Asked under the read lock, and again under the write lock for those
-    /// it found, so that one that has woken meanwhile is left alone.
+    /// replica (one in its handshake included), a master's link or a
+    /// `MONITOR`, nor a client blocked in a command, subscribed to anything,
+    /// or in the middle of a command; a client in a transaction or watching
+    /// keys is closed like any other. The clients are looked at a chunk at a
+    /// time under the read lock, and those found again under the write
+    /// lock, so that one that has woken meanwhile is left alone; neither
+    /// lock is held across every client, nor while the log is written.
     pub fn close_idle(&self, limit: u64) -> usize {
+        const CHUNK: usize = 256;
         fn closes(client: &ClientInfo, now: u64, limit: u64) -> bool {
             client.flags == "N"
+                && !client.replica_handshake
                 && !client.blocked
                 && client.subscriptions.iter().all(|n| *n == 0)
                 && client.kill_tx.is_some()
                 && client.activity.idle_past(now, limit)
         }
         let now = now_seconds();
-        let idle: Vec<u64> = self
-            .clients
-            .read()
-            .values()
-            .filter(|client| closes(client, now, limit))
-            .map(|client| client.id)
-            .collect();
-        if idle.is_empty() {
-            return 0;
-        }
-        let mut clients = self.clients.write();
-        let mut closed = 0;
-        for id in idle {
-            let Some(client) = clients.get_mut(&id) else {
-                continue;
+        let ids: Vec<u64> = self.clients.read().keys().copied().collect();
+        let mut closed = Vec::new();
+        for chunk in ids.chunks(CHUNK) {
+            let idle: Vec<u64> = {
+                let clients = self.clients.read();
+                chunk
+                    .iter()
+                    .filter(|id| clients.get(id).is_some_and(|c| closes(c, now, limit)))
+                    .copied()
+                    .collect()
             };
-            if !closes(client, now, limit) {
+            if idle.is_empty() {
                 continue;
             }
-            if let Some(tx) = client.kill_tx.take() {
-                log_verbose!("Closing idle client id={} ({})", client.id, client.addr);
-                let _ = tx.send(());
-                closed += 1;
+            let mut clients = self.clients.write();
+            for id in idle {
+                let Some(client) = clients.get_mut(&id) else {
+                    continue;
+                };
+                if !closes(client, now, limit) {
+                    continue;
+                }
+                if let Some(tx) = client.kill_tx.take() {
+                    let _ = tx.send(());
+                    closed.push((id, client.addr.clone()));
+                }
+                Self::no_longer_tracking(clients.remove(&id));
             }
-            Self::no_longer_tracking(clients.remove(&id));
         }
-        closed
+        for (id, addr) in &closed {
+            log_verbose!("Closing idle client id={id} ({addr})");
+        }
+        closed.len()
     }
 
     pub fn kill_matching(&self, filter: &ClientFilter, me: u64) -> (usize, bool) {

@@ -494,13 +494,23 @@ other files:
   three probes where the system lets them be set (Linux, macOS, FreeBSD;
   on Windows the interval only), as Redis does on Linux; a `CONFIG SET`
   applies to connections accepted after it, as in Redis.
+- Where `timeout` differs from Redis 8.10: a client that ran a command for
+  longer than `timeout` is given a full `timeout` from the end of that
+  command (Redis closes it right after its reply); a client that does not
+  read its replies counts as busy, and is bounded by
+  `client-output-buffer-limit` rather than by `timeout`; and a client that
+  has sent `REPLCONF` is taken for a replica in its handshake and left
+  alone.
 - `replica-serve-stale-data no` answers `-MASTERDOWN` as Redis 8.10 does, with
-  the commands the Redis command table flags `stale` still answered. Two
-  differences: a script (`EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms)
+  the commands the Redis command table flags `stale` still answered.
+  Differences: a script (`EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms)
   is refused whatever its flags, where Redis runs one with
   `#!lua flags=allow-stale` (or a function registered with `allow-stale`);
-  and while a replica loads the dataset of a full sync it answers
-  `-LOADING`, where Redis answers `-MASTERDOWN`.
+  while a replica loads the dataset of a full sync it answers
+  `-LOADING`, where Redis answers `-MASTERDOWN`; and inside `EXEC` each
+  queued command is checked as it runs, so if the link goes down part way
+  through, the later commands answer `-MASTERDOWN` (Redis runs the whole
+  queue once `EXEC` has started).
 - `HELLO` and `INFO`'s `redis_version` report the Redis release KiviDB
   follows (`server: redis`, `version: 8.10.0`), as Dragonfly does, so that
   clients use what that release has: redis-py's and Jedis's client-side

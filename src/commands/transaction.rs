@@ -146,7 +146,7 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
     }
     // Checked again when it runs, as every queued command is: the user's
     // rules may have changed since it was queued.
-    if crate::acl::RESTRICTED_CMD_CLIENTS.load(Ordering::Relaxed) > 0
+    if crate::acl::ACL_CMD_CLIENTS.load(Ordering::Relaxed) > 0
         || crate::acl::RESTRICTED_KEY_CLIENTS.load(Ordering::Relaxed) > 0
     {
         let denied = env

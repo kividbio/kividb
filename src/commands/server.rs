@@ -6357,6 +6357,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             //                REPLCONF ACK <offset>  (periodic heartbeat)
             // We accept all subcommands and respond OK. ACKs are read off the
             // replica link itself once the connection has been handed over.
+            // A replica in its handshake from here on: `timeout` leaves it
+            // alone (`ClientRegistry::close_idle`).
+            ctx.client_registry.update(ctx.client_id, |info| {
+                info.replica_handshake = true;
+            });
             let mut i = 1;
             while i + 1 < cmd.len() {
                 if cmd[i].eq_ignore_ascii_case(b"listening-port")

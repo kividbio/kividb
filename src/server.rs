@@ -3841,7 +3841,7 @@ where
         crate::acl::RESTRICTED_KEY_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
     if cmd_restricted {
-        crate::acl::RESTRICTED_CMD_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        crate::acl::count_cmd_restricted(false);
     }
 
     push_forwarder.abort();

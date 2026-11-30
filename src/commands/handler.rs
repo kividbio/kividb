@@ -1020,7 +1020,7 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
     // a user allowed only EVAL could run any command on any key from a
     // script, `ACL SETUSER` on itself included.
     if !ctx.apply_replication
-        && (crate::acl::RESTRICTED_CMD_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0
+        && (crate::acl::ACL_CMD_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0
             || crate::acl::RESTRICTED_KEY_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0)
     {
         let denied = ctx
@@ -1522,15 +1522,16 @@ fn refused_while_loading(name: &str) -> bool {
 
 /// With a restricted user connected: the refusal of the command if its user
 /// may not run it, or touch its keys or channels. And on a replica with
-/// `replica-serve-stale-data no`, which counts as one more such client
-/// (`replication::stale`): `-MASTERDOWN` while its link to its master is
-/// not up, for a command that is not answered then. The ACL is asked first,
-/// as Redis asks it first.
+/// `replica-serve-stale-data no`, which opens the same gate
+/// (`acl::RESTRICTED_CMD_CLIENTS`, see `replication::stale`):
+/// `-MASTERDOWN` while its link to its master is not up, for a command that
+/// is not answered then. The ACL is asked first, as Redis asks it first,
+/// whenever a client it may refuse is connected (`acl::ACL_CMD_CLIENTS`,
+/// `RESTRICTED_KEY_CLIENTS`).
 #[cold]
 #[inline(never)]
 fn acl_refusal(ctx: &Ctx, name: &str) -> Option<Vec<u8>> {
-    if (crate::acl::RESTRICTED_CMD_CLIENTS.load(Ordering::Relaxed)
-        > crate::replication::stale::counted()
+    if (crate::acl::ACL_CMD_CLIENTS.load(Ordering::SeqCst) > 0
         || crate::acl::RESTRICTED_KEY_CLIENTS.load(Ordering::Relaxed) > 0)
         && let Some(refusal) = acl_denial(ctx, name)
     {
@@ -1802,7 +1803,7 @@ fn refused_before_the_gates(ctx: &Ctx, name: &str) -> bool {
     {
         return true;
     }
-    (crate::acl::RESTRICTED_CMD_CLIENTS.load(Ordering::Relaxed) > 0
+    (crate::acl::ACL_CMD_CLIENTS.load(Ordering::Relaxed) > 0
         || crate::acl::RESTRICTED_KEY_CLIENTS.load(Ordering::Relaxed) > 0)
         && ctx
             .acl_store
@@ -1954,7 +1955,7 @@ fn room_in_script(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     if crate::commands::lua::script_min_replicas_gate(ctx, ctx.cmd[0]).is_some() {
         return None;
     }
-    if (crate::acl::RESTRICTED_CMD_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0
+    if (crate::acl::ACL_CMD_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0
         || crate::acl::RESTRICTED_KEY_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0)
         && ctx
             .acl_store
