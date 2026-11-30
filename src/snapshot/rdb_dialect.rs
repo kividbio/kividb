@@ -29,6 +29,7 @@ pub(super) const VALKEY_RDB_VERSION: u16 = 80;
 /// The newest Redis RDB version read: the one Redis 8.12 writes. What
 /// 8.12 added to the format is read where it is an encoding of a type KiviDB
 /// has, and refused by name where it is not ([`refuse_redis_type`]).
+/// Only what is read is capped by it: nothing KiviDB writes carries it.
 pub(super) const REDIS_RDB_VERSION_MAX: u16 = 17;
 
 /// Whose numbering an RDB's type bytes and opcodes follow.

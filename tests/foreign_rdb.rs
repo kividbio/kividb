@@ -386,6 +386,9 @@ fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
     let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &string)[..]).unwrap();
     let dbs = texted_all(dbs);
     assert!(matches!(&dbs[0]["s"], KiviDBValue::String(v) if &v[..] == b"hello"));
+    // A newer Redis's file is refused, naming its version.
+    let newer = refusal(&file(b"REDIS0018", &string));
+    assert!(newer.contains("Redis RDB version 18 is newer"), "{newer}");
 
     let set = key_of(
         b"members",

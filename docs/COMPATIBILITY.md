@@ -315,8 +315,9 @@ other files:
   for set members. Such a set keeps its encoding after `SPERSIST`; copy it
   on Redis with `SMEMBERS` and `SADD` into a new key to move it. A Count-min
   sketch made with `CELL_SIZE` is read when its counters are 4 bytes (the
-  default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A payload
-  from a newer Redis is refused as Redis refuses one newer than its own.
+  default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A
+  file, full sync or payload from a newer Redis is refused, as Redis refuses
+  one newer than its own.
 - Valkey 9.2's RDB format (version 81) isn't read yet: a file, full sync
   or `DUMP` payload from it is refused. Valkey 9.0's and 9.1's (version 80,
   a `VALKEY080` header) is read, hash field TTLs included.

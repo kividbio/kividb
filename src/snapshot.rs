@@ -4020,6 +4020,15 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
             .filter(|&version| version >= 1)
             .ok_or_else(|| rdb_invalid("not a Redis RDB file: its version is not a number"))?,
     };
+    // A newer Redis's file may hold encodings this does not know: refused,
+    // as Redis refuses a file newer than its own.
+    if dialect == rdb_dialect::Dialect::Redis && version > rdb_dialect::REDIS_RDB_VERSION_MAX {
+        return Err(rdb_extensions::unrepresentable(format!(
+            "Redis RDB version {version} is newer than the one this server reads \
+             ({}, Redis 8.12)",
+            rdb_dialect::REDIS_RDB_VERSION_MAX
+        )));
+    }
 
     let mut result: Vec<HashMap<Key, KiviDBValue>> = (0..16).map(|_| HashMap::new()).collect();
     let mut expiries: ExpiryMaps = (0..16).map(|_| HashMap::new()).collect();
@@ -4361,11 +4370,17 @@ fn redis_function_dump(libraries: &[Vec<u8>]) -> Option<Vec<u8>> {
         rdb_write_length(&mut payload, code.len());
         payload.extend_from_slice(code);
     }
-    payload.extend_from_slice(&REDIS_DUMP_VERSION_MAX.to_le_bytes());
+    payload.extend_from_slice(&REDIS_FUNCTION_DUMP_VERSION.to_le_bytes());
     let crc = redis_crc64(&payload);
     payload.extend_from_slice(&crc.to_le_bytes());
     Some(payload)
 }
+
+/// The RDB version the libraries' payload of [`redis_function_dump`] is
+/// sealed with: Redis 8.10's. It is written into snapshots and the full
+/// syncs a node sends, which earlier KiviDB versions read, so it stays fixed
+/// whatever newer versions are read.
+const REDIS_FUNCTION_DUMP_VERSION: u16 = 15;
 
 /// A length as an RDB writes one (`rdbSaveLen`).
 fn rdb_write_length(out: &mut Vec<u8>, len: usize) {
@@ -4979,6 +4994,10 @@ fn module_type_name(id: u64) -> (String, u64) {
     (name, id & 1023)
 }
 
+/// The newest RedisJSON encoding version read: the one Redis 8.10 and 8.12
+/// write (CBOR documents).
+const REJSON_ENCVER_MAX: u64 = 4;
+
 /// A module's value (`RDB_TYPE_MODULE_2`): the module ID, then what the
 /// module saved, each piece announced by its kind (`RDB_MODULE_OPCODE_*`),
 /// up to an end marker. Only RedisJSON's (`ReJSON-RL`) is read: one string,
@@ -4996,6 +5015,12 @@ fn rdb_read_module_value(r: &mut impl Read) -> io::Result<KiviDBValue> {
     if name != "ReJSON-RL" {
         return Err(rdb_extensions::unrepresentable(format!(
             "values of module type {name} are not supported"
+        )));
+    }
+    if encoding_version > REJSON_ENCVER_MAX {
+        return Err(rdb_extensions::unrepresentable(format!(
+            "RedisJSON encoding version {encoding_version} is not supported (Redis 8.10 \
+             and 8.12 write {REJSON_ENCVER_MAX})"
         )));
     }
     let strings = rdb_read_module_strings(r)?;
@@ -6943,12 +6968,6 @@ pub fn dump_payload(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
 }
-
-/// The newest Redis RDB version whose `DUMP` payloads `RESTORE` reads: the
-/// one Redis 8.12 writes. Redis refuses a payload from a newer version than
-/// its own, as this does, since a newer one may hold encodings it cannot
-/// read. Valkey 9's, RDB 80, are read too (see `rdb_dialect`).
-const REDIS_DUMP_VERSION_MAX: u16 = rdb_dialect::REDIS_RDB_VERSION_MAX;
 
 /// Parse a `DUMP` payload back into a value. `None` if the payload is
 /// truncated, fails its checksum, or does not decode.
@@ -9322,6 +9341,42 @@ mod function_section_tests {
             function_library_names(&redis),
             Some(vec!["seven".to_string(), "counter".to_string()])
         );
+        // Sealed with Redis 8.10's RDB version, which every KiviDB reads.
+        let footer = &redis[redis.len() - 10..redis.len() - 8];
+        assert_eq!(footer, 15u16.to_le_bytes());
+    }
+
+    /// A RedisJSON value of an encoding version newer than Redis 8.12's is
+    /// refused by name, not read as version 4's.
+    #[test]
+    fn a_newer_redisjson_encoding_version_is_refused() {
+        // The module ID: the name in 6-bit characters, then the version.
+        let module_id = |encver: u64| {
+            const CHARS: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let name = b"ReJSON-RL";
+            let mut id = 0u64;
+            for (i, c) in name.iter().enumerate() {
+                let at = CHARS.iter().position(|x| x == c).unwrap() as u64;
+                id |= at << (64 - 6 * (i + 1));
+            }
+            id | encver
+        };
+        // CBOR for the number 1, as one module string, then the end.
+        let value = |encver: u64| {
+            let mut out = vec![0x81];
+            out.extend_from_slice(&module_id(encver).to_be_bytes());
+            out.extend_from_slice(&[5, 1, 0x01, 0]);
+            out
+        };
+        let read = rdb_read_value(&mut &value(4)[..], 7).unwrap();
+        assert!(matches!(read, Some(KiviDBValue::Json(_))));
+        let err = rdb_read_value(&mut &value(5)[..], 7).unwrap_err();
+        assert!(
+            err.to_string().contains("RedisJSON encoding version 5"),
+            "{err}"
+        );
+        assert!(rdb_extensions::is_unrepresentable(&err));
     }
 
     /// Lengths as `rdbSaveLen` writes them, at each form's edges, read back
