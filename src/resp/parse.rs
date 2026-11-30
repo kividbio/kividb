@@ -1058,7 +1058,10 @@ mod inline_line_ending_tests {
     /// crosses it, and nothing after it is begun.
     #[test]
     fn an_end_within_a_quoted_request_stays_within_it() {
-        for line in ["SET \"k\" \"v\"\r\n".to_string(), format!("SET k \"{}\"\r\n", "\\x41".repeat(50))] {
+        for line in [
+            "SET \"k\" \"v\"\r\n".to_string(),
+            format!("SET k \"{}\"\r\n", "\\x41".repeat(50)),
+        ] {
             let mut buf = format!("{line}PING\r\n").into_bytes();
             let mut lengths = Lengths {
                 len: buf.len(),

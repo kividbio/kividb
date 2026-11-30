@@ -48,7 +48,9 @@ impl Conn {
                 // Long enough for anything that has arrived to be answered,
                 // short enough that a reply that waits for more input fails
                 // the test rather than hanging it.
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let writer = stream.try_clone().unwrap();
                 return Self {
                     reader: BufReader::new(stream),
@@ -336,7 +338,11 @@ fn a_quoted_write_held_by_a_pause_with_more_sent_behind_it_is_answered() {
         let server = Server::start(io);
         let mut ctl = server.conn();
         let mut c = server.conn();
-        assert_eq!(ctl.cmd(&["CLIENT", "PAUSE", "1000", "WRITE"]), s("OK"), "{io}");
+        assert_eq!(
+            ctl.cmd(&["CLIENT", "PAUSE", "1000", "WRITE"]),
+            s("OK"),
+            "{io}"
+        );
         c.write(b"SET \"held\" \"value\"\r\n");
         thread::sleep(Duration::from_millis(200));
         c.write(b"GET \"held\"\r\n");
