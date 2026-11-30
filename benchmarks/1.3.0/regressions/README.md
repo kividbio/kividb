@@ -74,7 +74,7 @@ and why.
 | `55-idle-connection-memory` | idle connections | 10,000 connections opened from one client and left idle, on Tokio and on io_uring, each a configuration: ones that send nothing (`*-idle`) and ones that send one `PING` (`*-ping`); `used_memory` and VmRSS growth a connection, 5 s after the last went idle, with Redis's figure beside it; `CONFIG SET maxclients 20000` first. Gates: `used_per_conn` within 5 % (or 256 B) of recorded and at least 60 % of the recorded gain over v1.2.2; `rss_per_conn` within 10 % (or 1 KiB); `clients` as recorded. Recorded through `run-all.sh --candidate <default build> --only 55 --record` on a `Standard_D4s_v5` (`results/idle-connections-55-d4s_v5`) |
 | `56-burst-between-commands` | idle connections, the read buffer kept | one connection, on io_uring and on Tokio, each a configuration (`--threads 2`): 2,000 cycles of a pipelined burst of 400 `SET`s of 100 B (about 50 KiB in one write) then 4 `GET`s one at a time; and 200 `SET`s of an 8 KiB value sent in 2 KiB pieces 2 ms apart. The server's reads a burst (INFO `total_reads_processed`, less the `GET`s'), and its CPU time a burst cycle and a slow request (every thread's schedstat, shown). Gates: `burst_reads` within 0.25 of recorded and at most 1.1x v1.2.2's in the same session (a read buffer given back between bursts makes each burst one read more). Recorded on a `Standard_D8s_v5` (`results/buffer-reuse-56-d8s_v5`) |
 | `57-xinfo-stream-nodes` | #1086 | `XINFO STREAM` on a long fresh stream (not reloaded: a reloaded stream has no recorded node starts), `--threads 4`, one connection, one call at a time (20 warm-up calls, then 200): the client's mean and p99 ms a call and the server's microseconds a call (`INFO commandstats`); `redis-benchmark -c 1 -n 2000 XADD s * f <value>` alone and while another connection sends `XINFO STREAM` back to back: the mean, p99 and longest `XADD`; `radix-tree-keys` after the load. `s1m`: 1,000,000 entries `f v` (10,000 nodes), all three engines. `per-node`: 100,000 entries of a 2 KiB value, one node each under the default `stream-node-max-bytes 4096`, the candidate only. Gates: `xinfo_srv_us` at most twice the recorded value or 20 us more (it varies by a factor of two between runs: 3 to 6 us at 10,000 nodes, 4 to 8 us at 100,000; a count over every node takes hundreds of microseconds) in both; for `s1m` also at most 0.05x v1.2.2's, `xinfo_avg_ms` at most 0.1x v1.2.2's and 3x Redis's, `xadd_beside_p99_ms` at most 0.2x v1.2.2's; `xinfo_beside_calls` at least 5 and `radix_tree_keys` exactly as recorded. Recorded through `run-all.sh --candidate <default build> --only 57 --record` on a `Standard_D4s_v5` (`results/xinfo-nodes-57-d4s_v5`: `s1m` 6.2 us a call against v1.2.2's 29,219 us and Redis's 2.7 us, the client's mean 0.107 ms against 29.6 ms, the `XADD` p99 beside the polling 0.063 ms against 29.9 ms; `per-node` 7.1 us) |
-| `58-rss-per-key` | #1102 | #1102's datasets: values of 4 KB (and of 1.5 to 12 KB, seeded) under `k:<n>` beside as many 16-byte values under `e:<n>`, 10,000, 50,000 and 200,000 of each, and an idle server; `SET`s 500 a pipeline from one connection; `10k-mixed-conns` then opens 500 connections at once, 3 times, sends 20 `GET`s on each, reads every reply and closes them; each on the default build (glibc) and on the `lua,tls` builds (`full-*`, mimalloc; needs `--candidate-full`): VmRSS 3 s after the load, and VmRSS over `used_memory`. Gates: `rss_over_used` within 5 % of recorded, `rss_mb` at most 1.1x Redis's in the same session, and for `full-*` `rss_over_used` keeping 60 % of the recorded gain over v1.2.2; `*-conns` `rss_mb` within 10 % (or 4 MiB) of recorded instead; idle `rss_mb` within 10 % (or 2 MiB) of recorded. Recorded through `run-all.sh --candidate <default build> --candidate-full <lua,tls build> --only 58 --record` on a `Standard_D4s_v5` (see [the run](#recorded-run-suite-58)) |
+| `58-rss-per-key` | #1102 | #1102's datasets: values of 4 KB (and of 1.5 to 12 KB, seeded) under `k:<n>` beside as many 16-byte values under `e:<n>`, 10,000, 50,000 and 200,000 of each, and an idle server; `SET`s 500 a pipeline from one connection; `10k-mixed-conns` then opens 500 connections at once, 3 times, sends 20 `GET`s on each, reads every reply and closes them; each on the default build (glibc) and on the `lua,tls` builds (`full-*`, mimalloc; needs `--candidate-full`): VmRSS 3 s after the load, and VmRSS over `used_memory`. Gates: `rss_over_used` within 5 % of recorded, `rss_mb` at most 1.1x Redis's in the same session (`*-conns` too), and for `full-*` `rss_over_used` keeping 60 % of the recorded gain over v1.2.2; idle `rss_mb` within 10 % (or 2 MiB) of recorded. Recorded through `run-all.sh --candidate <default build> --candidate-full <lua,tls build> --only 58 --record` on a `Standard_D4s_v5` (see [the run](#recorded-run-suite-58)) |
 
 ## Running it
 
@@ -1988,38 +1988,41 @@ index". A run takes about 12 minutes.
 
 Run 2026-11-30 on an Azure `Standard_D4s_v5` (Xeon Platinum 8370C, Ubuntu 24.04,
 `transparent_hugepage/enabled` = `madvise`), `run-all.sh --candidate <default build>
---candidate-full <lua,tls build> --only 58 --record` (`results/rss-58-d4s_v5`), the candidate
-the branch of #1102 at 2826461f built by rustc 1.100.0, Redis 8.10.2 built from source; its
-values spliced into `baseline.json`. `used_memory` / VmRSS in MiB, and VmRSS over `used_memory`:
+--candidate-full <lua,tls build> --only 58 --record` (`results/rss-58-d4s_v5-idle`), the
+candidate the branch of the idle workers' hand-back at b831d675 built by rustc 1.100.0, Redis
+8.10.2 built from source; its values spliced into `baseline.json`, the `*-conns` `rss_mb` gates
+set to 1.1x Redis's like the other data rows. `used_memory` / VmRSS in MiB, and VmRSS over
+`used_memory`:
 
 | configuration | v1.2.2 | candidate | Redis 8.10.2 | RSS / used (v1.2.2 / candidate / Redis) |
 |---|---:|---:|---:|---:|
-| `idle` | 1.4 / 12.6 | 1.4 / 16.0 | 0.8 / 12.5 | |
-| `full-idle` | 1.4 / 38.4 | 1.4 / 18.7 | 0.8 / 12.6 | |
-| `10k-4k` | 41.8 / 53.4 | 42.6 / 57.5 | 50.7 / 63.2 | 1.279 / 1.350 / 1.245 |
-| `full-10k-4k` | 41.8 / 89.4 | 42.6 / 60.2 | 50.7 / 63.2 | 2.141 / 1.412 / 1.245 |
-| `10k-mixed` | 68.5 / 80.2 | 69.2 / 84.3 | 73.9 / 86.8 | 1.170 / 1.218 / 1.174 |
-| `full-10k-mixed` | 68.6 / 114.2 | 69.2 / 87.1 | 73.9 / 86.9 | 1.665 / 1.259 / 1.176 |
-| `10k-mixed-conns` | 68.9 / 120.0 | 69.6 / 85.4 | 74.0 / 123.3 | 1.742 / 1.228 / 1.667 |
-| `full-10k-mixed-conns` | 68.9 / 336.1 | 69.6 / 220.7 | 73.9 / 111.1 | 4.876 / 3.171 / 1.503 |
-| `50k-4k` | 202.8 / 214.8 | 207.0 / 222.0 | 250.2 / 264.8 | 1.059 / 1.073 / 1.058 |
-| `full-50k-4k` | 202.8 / 304.1 | 207.0 / 225.2 | 250.2 / 264.7 | 1.499 / 1.088 / 1.058 |
-| `200k-4k` | 807.0 / 820.7 | 823.8 / 839.5 | 998.5 / 1022.6 | 1.017 / 1.019 / 1.024 |
-| `full-200k-4k` | 807.0 / 1104.0 | 823.8 / 842.1 | 998.5 / 1022.5 | 1.368 / 1.022 / 1.024 |
+| `idle` | 1.4 / 12.6 | 1.4 / 16.1 | 0.8 / 12.5 | |
+| `full-idle` | 1.4 / 38.3 | 1.4 / 18.9 | 0.8 / 12.4 | |
+| `10k-4k` | 41.8 / 53.3 | 42.6 / 57.3 | 50.7 / 63.3 | 1.277 / 1.346 / 1.247 |
+| `full-10k-4k` | 41.8 / 91.2 | 42.6 / 60.4 | 50.7 / 63.2 | 2.183 / 1.417 / 1.245 |
+| `10k-mixed` | 68.5 / 80.3 | 69.2 / 84.4 | 73.9 / 86.8 | 1.171 / 1.220 / 1.174 |
+| `full-10k-mixed` | 68.6 / 112.3 | 69.2 / 87.2 | 73.9 / 86.8 | 1.638 / 1.260 / 1.175 |
+| `10k-mixed-conns` | 68.9 / 140.7 | 69.6 / 85.7 | 73.9 / 115.3 | 2.043 / 1.232 / 1.560 |
+| `full-10k-mixed-conns` | 68.9 / 364.1 | 69.6 / 89.3 | 74.0 / 112.0 | 5.283 / 1.283 / 1.515 |
+| `50k-4k` | 202.8 / 214.7 | 207.0 / 222.0 | 250.2 / 264.9 | 1.059 / 1.073 / 1.059 |
+| `full-50k-4k` | 202.8 / 304.4 | 207.0 / 225.5 | 250.2 / 264.8 | 1.501 / 1.089 / 1.058 |
+| `200k-4k` | 807.0 / 820.5 | 823.8 / 839.3 | 998.5 / 1022.5 | 1.017 / 1.019 / 1.024 |
+| `full-200k-4k` | 807.0 / 1103.9 | 823.8 / 842.4 | 998.5 / 1022.6 | 1.368 / 1.022 / 1.024 |
 
 In the candidate's `lua,tls` build mimalloc asks for no transparent huge pages and the process
 has them off (`disable-thp`), and value blocks of 2 KiB to 26 KB are in KiviDB's slabs (a
 4,104-byte block in one of 4,192 bytes, where mimalloc's next size class is 5,120). The idle
 and 10,000-key rows of the candidate are 4 to 6 MiB above Redis's, which is the binary's own
 pages (`used_memory` does not count them); with 1.5 to 12 KB values that is all that separates
-them (`full-10k-mixed`: 87.1 against 86.9 MiB), hence the 1.1x gate. `full-10k-mixed-conns`
-is what mimalloc keeps after 1,500 connections each had 20 replies of up to 12 KB waiting: it
-purges the pages they were in a second after they are freed, but only when it is next called
-into, which on a server that has gone idle is the next command; the default build's thread
-trims glibc's arenas once the server is idle. That row is gated against its recording only.
-An earlier recording, before the `*-conns` rows, is `results/rss-58-d4s_v5-rec2`; three runs of
-that earlier build spread by under 0.5 % on every `rss_over_used` row, and a second run of this
-one passed every gate. A run takes about 2.5 minutes (`suite_seconds` 147).
+them (`full-10k-mixed`: 87.2 against 86.8 MiB), hence the 1.1x gate. After the 1,500
+connections of `*-conns`, each of which had 20 replies of up to 12 KB waiting, the server is
+idle: on the default build the give-back thread trims glibc's arenas, and on the `lua,tls`
+build every worker thread hands mimalloc's free pages back (`mi_collect`, on its own heap),
+both about a second after the last reply, so the 3 s reading is at or below Redis's. The same
+binaries without the workers' hand-back (master at ecf91cd4) read 161.1 MiB on
+`full-10k-mixed-conns` in the same session, against Redis's 121.5 (220.7 when first recorded,
+`results/rss-58-d4s_v5`). Earlier recordings: `results/rss-58-d4s_v5` (the first `*-conns`
+rows) and `results/rss-58-d4s_v5-rec2` (before them). A run takes about 2.5 minutes.
 
 ## Not covered
 
