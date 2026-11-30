@@ -2630,7 +2630,7 @@ fn lock_tags_of_named_keys(ctx: &Ctx, name: &str) -> Option<crate::tag_locks::Ke
 /// (`tag_locks::try_lock_found_keys`).
 #[cfg(feature = "lua")]
 #[inline(never)]
-fn lock_tags_found(
+pub(crate) fn lock_tags_found(
     ctx: &mut Ctx,
     keys: crate::tag_locks::NamedKeys,
 ) -> Result<Option<crate::tag_locks::KeysGuard>, crate::tag_locks::TagsBusy> {

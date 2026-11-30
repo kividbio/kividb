@@ -762,6 +762,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Cluster: a key `MIGRATE` is moving is held for scripts and
+  transactions whatever its hash tag.** From before `MIGRATE` reads its keys
+  until it has deleted them here, a client's write to one waits for the
+  move, a script that declares one waits for it, and a transaction that
+  names one is answered `TRYAGAIN`, for a key with a hash tag as for one
+  without. A client's `MIGRATE` takes the locks of its keys' hash tags
+  (`lua-parallel-scripts`) after it has marked its keys as moving, and holds
+  them until the keys are deleted; a script that runs beside others under
+  one of those tags is waited for first. `MIGRATE ... COPY` takes the tags'
+  locks only.
+
 - **`XINFO STREAM` counts a stream's nodes with binary searches over the
   recorded node starts, once a call; `XSETID … ENTRIESADDED` moves those
   starts with the count, so `radix-tree-keys`, `radix-tree-nodes` and
