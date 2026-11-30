@@ -129,7 +129,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--maxmemory-policy` | `noeviction` | What happens at the limit: `noeviction`, or the `allkeys-*` / `volatile-*` eviction policies (`kividb --help` lists them) |
 | `--key-access-tracking <yes\|no>` | `no` | `yes` keeps when each key was last used, and how often, under every `maxmemory-policy`, so that `OBJECT IDLETIME`, `OBJECT FREQ` and `RESTORE ... IDLETIME` work under `noeviction` as in Redis. It costs about 1.0 to 1.5% more instructions on a pipelined `GET` or `SET`, 0.5 to 1.5% unpipelined, and no memory. `no` records only under an LRU, LFU or LRM policy. Changeable with `CONFIG SET` |
 | `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process, as in Redis; startup only (see [Resident memory](#resident-memory)) |
-| `--allocator-give-back <yes\|no>` | `yes` | Give free memory back to the system (see [Resident memory](#resident-memory)). Changeable with `CONFIG SET` |
+| `--allocator-give-back <yes\|no>` | `yes` | Give free memory back to the system, on the default build (see [Resident memory](#resident-memory)). Changeable with `CONFIG SET` |
 | `--loglevel` | `info` | `debug`, `verbose`, `notice` (or `info`), `warning`, `nothing` |
 | `--logfile <path>` | standard error | Write the log to a file |
 | `--log-format <text\|json>` | `text` | Log line format |
@@ -328,19 +328,20 @@ the free room of the slabs, and free memory the allocator keeps.
 
 **Transparent huge pages** are off for the process by default (`disable-thp yes`, as in
 Redis). A huge page is two MiB resident whole as soon as one byte of it is touched, however
-little of it is in use: mimalloc, the allocator of the builds with Lua, marks all of its memory
-for huge pages, and a host whose `/sys/kernel/mm/transparent_hugepage/enabled` is `always` backs
-every mapping so. `disable-thp no` leaves the host's setting in effect. It is read at startup
+little of it is in use, and a host whose `/sys/kernel/mm/transparent_hugepage/enabled` is
+`always` backs every mapping so. mimalloc, the allocator of the builds with Lua, is built not to
+ask for huge pages for its memory (where the setting is `madvise`, none of the process's memory
+is in huge pages). `disable-thp no` leaves the host's setting in effect. It is read at startup
 only: `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as
 immutable.
 
-**Free memory** goes back to the system with `allocator-give-back` (on by default). On the
-default build (glibc) a thread trims the allocator once the server is idle, after a large fall
+**Free memory** goes back to the system with `allocator-give-back` (on by default) on the
+default build (glibc): a thread trims the allocator once the server is idle, after a large fall
 in what is allocated or once RSS has drifted far above it; `MEMORY PURGE` trims at once. On the
-builds with Lua, mimalloc gives a range of pages back as soon as all of it is free, rather than
-when it is next called into: an idle server keeps no pages of the buffers of connections that
-have gone. With `no`, mimalloc's own delay applies (and `MIMALLOC_PURGE_DELAY` in the
-environment is left as it is either way).
+builds with Lua, mimalloc gives a range of free pages back on its own, a second after it was
+freed and when it is next called into; `allocator-give-back` does not change that. Pages freed
+just before a server goes idle (the buffers of many connections that have closed) stay resident
+until it is busy again.
 
 ### Worker threads
 

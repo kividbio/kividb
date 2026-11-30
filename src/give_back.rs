@@ -44,13 +44,6 @@
 //! `allocator-give-back no` turns it off. Only a Linux build on glibc has the
 //! thread: with the `mimalloc` feature, Rust's allocations do not go
 //! through glibc, and a trim would give back nothing.
-//!
-//! **With mimalloc** (the builds with Lua) the setting is mimalloc's purge
-//! delay instead ([`crate::memory_use::purge_freed_at_once`]): with it on,
-//! mimalloc gives a range of pages back to the system as soon as all of it
-//! is free, rather than a second later. A later purge is made only when the
-//! same allocator is next called into: with a delay, a server gone idle
-//! after a burst of connections would keep the pages their buffers took.
 
 #[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
 use crate::cpus::BuilderExt as _;
@@ -125,8 +118,6 @@ pub fn idle(ops_last_second: u64, lazyfree_pending: u64) -> bool {
 /// `CONFIG SET allocator-give-back`, and the setting at startup.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
-    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
-    crate::memory_use::purge_freed_at_once(on);
 }
 
 /// `CONFIG GET allocator-give-back`.

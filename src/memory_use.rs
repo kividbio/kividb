@@ -42,8 +42,7 @@ static INNER: std::alloc::System = std::alloc::System;
 /// heap among them. Where it is `madvise`, only ranges marked for them are:
 /// none of KiviDB's, as the value slabs ask for none (`value_slab`) and
 /// mimalloc, the allocator of the builds with Lua, is built not to mark its
-/// memory (its `no_thp` feature, in Cargo.toml); marked, its memory measured
-/// 26 MB more RSS with ten thousand keys of 4 KB, and 23 MB idle.
+/// memory (its `no_thp` feature, in Cargo.toml).
 pub fn disable_thp(on: bool) {
     #[cfg(target_os = "linux")]
     if on {
@@ -58,46 +57,6 @@ pub fn disable_thp(on: bool) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = on;
-}
-
-/// mimalloc's options this module sets: numbers of its `mi_option_t` (the
-/// same in its versions 2 and 3), read and set through its own functions.
-#[cfg(all(target_os = "linux", feature = "mimalloc"))]
-mod mi {
-    use std::os::raw::{c_int, c_long};
-
-    unsafe extern "C" {
-        pub fn mi_option_get(option: c_int) -> c_long;
-        pub fn mi_option_set(option: c_int, value: c_long);
-    }
-
-    /// `mi_option_purge_delay`: how long a range of free pages waits before
-    /// it goes back to the system, in milliseconds.
-    pub const PURGE_DELAY: c_int = 15;
-    /// Its default in mimalloc 3.
-    pub const PURGE_DELAY_DEFAULT: c_long = 1000;
-}
-
-/// `allocator-give-back` on a build with mimalloc: free pages go back to
-/// the system as soon as a whole range of them is free (a purge delay of
-/// 0), or after mimalloc's own delay. mimalloc makes a delayed purge only
-/// when it is next called into, by the thread that freed them or another,
-/// so with a delay a server gone idle keeps what was freed last resident:
-/// measured after 30 s of `GET`s of 1.5 to 12 KB values from 500
-/// connections, 22 MB more than before them. Left as it is when its delay
-/// is neither of those (set with `MIMALLOC_PURGE_DELAY` in the environment,
-/// or another mimalloc).
-#[cfg(all(target_os = "linux", feature = "mimalloc"))]
-pub fn purge_freed_at_once(on: bool) {
-    // SAFETY: mimalloc's option calls take and return plain integers and
-    // may be called at any time, from any thread.
-    unsafe {
-        let now = mi::mi_option_get(mi::PURGE_DELAY);
-        if now == 0 || now == mi::PURGE_DELAY_DEFAULT {
-            let delay = if on { 0 } else { mi::PURGE_DELAY_DEFAULT };
-            mi::mi_option_set(mi::PURGE_DELAY, delay);
-        }
-    }
 }
 
 /// Counters that are each one thread's own: only that thread writes it, so
