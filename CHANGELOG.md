@@ -762,6 +762,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`ZREMRANGEBYLEX` on a sorted set whose members all have one score finds
+  its range through the set's index (#1111, reported by
+  @Parikalp-Bhardwaj).** The range's two ends are ranks, each found by a walk
+  down the index (in a block, two binary searches), and only the members
+  between them are visited and removed, as `ZRANGEBYLEX` and `ZLEXCOUNT`
+  read such a range. On a set with several scores each member is compared
+  with the bounds, in the set's order: the replies are the same.
+  Replication, the AOF and keyspace notifications are as before.
+  `benchmarks/1.3.0/regressions` suite 59 measures it.
 - **Cluster: a key `MIGRATE` is moving is held for scripts and
   transactions whatever its hash tag.** From before `MIGRATE` reads its keys
   until it has deleted them here, a client's write to one waits for the

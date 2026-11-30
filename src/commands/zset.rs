@@ -2145,7 +2145,6 @@ fn zremrangebylex(ctx: &mut Ctx) -> Vec<u8> {
         (Ok(min), Ok(max)) => (min, max),
         (Err(e), _) | (_, Err(e)) => return e,
     };
-    let lex_in_range = |member: &[u8]| lex_in_range(member, &min, &max);
 
     let db_ref = &ctx.store[*ctx.selected_db];
     let shard = store::get_shard(db_ref, key);
@@ -2155,7 +2154,7 @@ fn zremrangebylex(ctx: &mut Ctx) -> Vec<u8> {
         None => resp_integer(0),
         Some(ValueRef::SortedSet(zs)) => {
             let mut inner = zs.write();
-            let count = inner.remove_where(|member, _| lex_in_range(member));
+            let count = remove_lex_range(&mut inner, &min, &max);
             crate::sorted_set::after_write(zs, &mut inner);
             resp_integer(count as i64)
         }
@@ -2312,6 +2311,25 @@ fn lex_count(inner: &SortedSetInner, min: &LexBound, max: &LexBound) -> usize {
             .iter()
             .filter(|(member, _)| lex_in_range(member.as_ref(), min, max))
             .count(),
+    }
+}
+
+/// Take out the members in `min ..= max` (`ZREMRANGEBYLEX`); how many
+/// went. Of a set at one score, the range is two ranks found by a walk
+/// down for each end, and only the members between them are visited;
+/// else each member is compared with the bounds.
+fn remove_lex_range(inner: &mut SortedSetInner, min: &LexBound, max: &LexBound) -> usize {
+    match one_score_lex_bounds(inner, min, max) {
+        Some(Some((from, to))) => {
+            let (lo, hi) = inner.rank_range(from, to);
+            if lo < hi {
+                inner.remove_ranks(lo, hi - 1)
+            } else {
+                0
+            }
+        }
+        Some(None) => 0,
+        None => inner.remove_where(|member, _| lex_in_range(member, min, max)),
     }
 }
 
@@ -3420,6 +3438,81 @@ mod limit_and_lex_tests {
                 );
                 assert_eq!(lex_count(&inner, &lo, &hi), all.len(), "{what}");
                 assert_eq!(pairs(&inner, &p), window(all, rev, offset, count), "{what}");
+            }
+        }
+    }
+
+    /// A member name: mostly `m000`-style, in some sets binary bytes (a
+    /// zero byte, bytes above 0x7f) around the same names.
+    fn binary_name(i: u64, binary: bool) -> Vec<u8> {
+        let mut out = name(i);
+        if binary {
+            match i % 4 {
+                0 => out.insert(1, 0),
+                1 => out.push(0xff),
+                2 => out[0] = 0x80,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `ZREMRANGEBYLEX` through `remove_lex_range` against the filtering
+    /// path (`remove_where` with `lex_in_range`) on a twin of the set:
+    /// the same count, and the same members and scores left, for sets of
+    /// one score and of a few, in the block and the large form, with
+    /// binary members and every bound form.
+    #[test]
+    fn lex_removal_matches_the_filtering_path() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for round in 0..400u64 {
+            let n = match round % 5 {
+                0 => rng.below(8),
+                1 => rng.below(129),
+                2 => 129 + rng.below(172),
+                3 => 300 + rng.below(1700),
+                _ => rng.below(300),
+            };
+            let one_score = round % 3 != 0;
+            let binary = round % 4 == 1;
+            let shared = SCORES[rng.below(SCORES.len() as u64) as usize];
+            let mut indexed = SortedSetInner::new();
+            let mut filtered = SortedSetInner::new();
+            for i in 0..n {
+                let i = (i * 7919 + round) % n.max(1);
+                let score = if one_score {
+                    shared
+                } else {
+                    SCORES[rng.below(SCORES.len() as u64) as usize]
+                };
+                let member = binary_name(i, binary);
+                indexed.insert_bytes(&member, score);
+                filtered.insert_bytes(&member, score);
+            }
+            for _ in 0..12 {
+                let (lo_raw, hi_raw) = (lex_bound(&mut rng, n), lex_bound(&mut rng, n));
+                let (lo, hi) = (
+                    parse_lex_bound(&lo_raw).unwrap(),
+                    parse_lex_bound(&hi_raw).unwrap(),
+                );
+                let want = filtered.remove_where(|member, _| lex_in_range(member, &lo, &hi));
+                let got = remove_lex_range(&mut indexed, &lo, &hi);
+                let what = format!(
+                    "lex {} {} n={n} one_score={one_score} binary={binary}",
+                    String::from_utf8_lossy(&lo_raw),
+                    String::from_utf8_lossy(&hi_raw)
+                );
+                assert_eq!(got, want, "{what}");
+                let left = |set: &SortedSetInner| -> Vec<(Vec<u8>, f64)> {
+                    set.iter()
+                        .map(|(member, score)| (member.as_ref().to_vec(), score))
+                        .collect()
+                };
+                assert_eq!(left(&indexed), left(&filtered), "{what}");
+                assert_eq!(indexed.len(), filtered.len(), "{what}");
+                if indexed.is_empty() {
+                    break;
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
-// Keyspace events of ZREMRANGEBYSCORE. The flags are the process's, so this
-// file has one test: nothing else changes them.
+// Keyspace events of ZREMRANGEBYSCORE and ZREMRANGEBYLEX. The flags are the
+// process's, so this file has one test: nothing else changes them.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -163,4 +163,29 @@ fn zremrangebyscore_announces_what_it_removed_and_the_emptied_key() {
     assert_eq!(c.cmd(&["ZREMRANGEBYSCORE", "z", "-inf", "+inf"]), V::Int(1));
     assert_eq!(event(&mut sub), "zremrangebyscore z");
     assert_eq!(event(&mut sub), "del z");
+
+    // ZREMRANGEBYLEX on a set of one score past a block (found through the
+    // index) and on one in a block: nothing announced when nothing went.
+    for (key, n) in [("lex", 300), ("lexsmall", 20)] {
+        for i in 0..n {
+            c.cmd(&["ZADD", key, "0", &format!("m{i:04}")]);
+            assert_eq!(event(&mut sub), format!("zadd {key}"));
+        }
+        assert_eq!(
+            c.cmd(&["ZREMRANGEBYLEX", key, "(m0005", "(m0006"]),
+            V::Int(0)
+        );
+        assert_eq!(
+            c.cmd(&["ZREMRANGEBYLEX", key, "[m0005", "[m0009"]),
+            V::Int(5)
+        );
+        assert_eq!(
+            event(&mut sub),
+            format!("zremrangebylex {key}"),
+            "nothing when nothing went"
+        );
+        assert_eq!(c.cmd(&["ZREMRANGEBYLEX", key, "-", "+"]), V::Int(n - 5));
+        assert_eq!(event(&mut sub), format!("zremrangebylex {key}"));
+        assert_eq!(event(&mut sub), format!("del {key}"));
+    }
 }

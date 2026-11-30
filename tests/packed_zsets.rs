@@ -755,12 +755,18 @@ fn save_aof_and_rewrite_round_trips() {
     }
     c.cmd(&["ZINCRBY", "z10", "0.5", "member:00000003"]);
     c.cmd(&["ZPOPMIN", "z128"]);
+    lex_removals(&mut c);
+    let lexbig = c.all("lexbig");
+    let lexsmall = c.all("lexsmall");
     let churn = c.all("churn");
     let z10 = c.all("z10");
     let z128 = c.all("z128");
     server.stop("NOSAVE");
     server.restart();
     let mut c = server.conn();
+    same_members(&c.all("lexbig"), &lexbig, "aof replay lexbig");
+    same_members(&c.all("lexsmall"), &lexsmall, "aof replay lexsmall");
+    assert_eq!(c.cmd(&["EXISTS", "lexgone"]).int(), 0, "aof replay lexgone");
     same_members(&c.all("churn"), &churn, "aof replay churn");
     assert_eq!(c.encoding("churn"), "skiplist");
     same_members(&c.all("z10"), &z10, "aof replay z10");
@@ -827,6 +833,28 @@ fn dump_restore_and_migrate() {
     }
 }
 
+/// ZREMRANGEBYLEX on sets of one score: one past a block (`lexbig`, its
+/// range found through the index), one in a block (`lexsmall`), and one
+/// emptied (`lexgone`, which goes).
+fn lex_removals(c: &mut Conn) {
+    let lex: Vec<(Vec<u8>, String)> = (0..300)
+        .map(|i| (format!("lex:{i:04}").into_bytes(), "2".to_string()))
+        .collect();
+    c.zadd("lexbig", &lex);
+    c.zadd("lexsmall", &lex[..50]);
+    c.zadd("lexgone", &lex[..200]);
+    let removed = |c: &mut Conn, args: &[&str]| {
+        let mut all = vec!["ZREMRANGEBYLEX"];
+        all.extend_from_slice(args);
+        c.cmd(&all).int()
+    };
+    assert_eq!(removed(c, &["lexbig", "[lex:0100", "(lex:0200"]), 100);
+    assert_eq!(removed(c, &["lexbig", "(lex:0010", "(lex:0011"]), 0);
+    assert_eq!(removed(c, &["lexbig", "(lex:0250", "+"]), 49);
+    assert_eq!(removed(c, &["lexsmall", "-", "[lex:0009"]), 10);
+    assert_eq!(removed(c, &["lexgone", "-", "+"]), 200);
+}
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
@@ -883,7 +911,12 @@ fn replica_full_sync_and_stream() {
     forms[5].pairs[5].1 = "0".into();
     m.cmd(&["ZPOPMAX", "binary"]);
     forms[6].pairs.retain(|(member, _)| member != b"\x00");
+    lex_removals(&mut m);
     synced(&mut m, &mut r);
+    for key in ["lexbig", "lexsmall"] {
+        same_members(&r.all(key), &m.all(key), key);
+    }
+    assert_eq!(r.cmd(&["EXISTS", "lexgone"]).int(), 0);
     for form in &forms {
         check_form(&mut r, form.key, form, "stream");
         assert_eq!(r.digest(form.key), m.digest(form.key), "{}", form.key);
