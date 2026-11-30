@@ -3082,12 +3082,16 @@ fn a_promotion_completed_without_the_aof_lets_a_replica_with_the_writes_take_ove
         Duration::from_secs(20),
         || replica.log().contains("Completing the promotion"),
     );
-    assert!(
-        replica
-            .log()
-            .contains("completed its promotion with the dataset it started with"),
-        "{}",
-        replica.log()
+    // Written once the promotion has let go of its locks, a moment after
+    // the line above.
+    wait_until(
+        "the restarted node to say it completed its promotion",
+        Duration::from_secs(20),
+        || {
+            replica
+                .log()
+                .contains("completed its promotion with the dataset it started with")
+        },
     );
     // The replica that holds the write takes over, and the node follows it.
     let other_id = other.id();
