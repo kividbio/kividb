@@ -527,7 +527,11 @@ mod tests {
         assert!(hand_back_worth(220 * mib, 70 * mib, 100 * mib));
         // Up to the cap: yes; past it, no (MEMORY PURGE hands it back).
         assert!(hand_back_worth(MAX_HAND_BACK + 100 * mib, 100 * mib, 0));
-        assert!(!hand_back_worth(MAX_HAND_BACK + 100 * mib + 1, 100 * mib, 0));
+        assert!(!hand_back_worth(
+            MAX_HAND_BACK + 100 * mib + 1,
+            100 * mib,
+            0
+        ));
         assert!(!hand_back_worth(20_000 * mib, 9_000 * mib, 0));
         // Past the cap counts from the floor.
         assert!(hand_back_worth(
