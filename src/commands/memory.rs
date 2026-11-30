@@ -631,6 +631,8 @@ pub(crate) fn purge_allocator() {
 
 fn memory_purge() -> Vec<u8> {
     purge_allocator();
+    // mimalloc (the builds with Lua): every worker's heap (`give_back`).
+    crate::give_back::hand_back_everywhere();
     resp_simple("OK")
 }
 

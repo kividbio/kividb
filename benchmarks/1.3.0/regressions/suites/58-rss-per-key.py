@@ -38,20 +38,20 @@ VmRSS is read 3 s after the last reply (after the connections close, for
   used_mb        INFO used_memory, MiB
   rss_over_used  VmRSS / used_memory (not for idle)
 
-Gates (the candidate). The data configurations: `rss_over_used` within 5 %
-of recorded, and for the `full-*` ones keeping at least 60 % of the recorded
-gain over v1.2.2, measured in the same session; `rss_mb` at most 1.1x
-Redis's in the same session. The 10 % is the idle difference: KiviDB's
-binary keeps about 4 to 6 MiB more of its own pages resident than Redis's,
-which at 10,000 keys of 1.5 to 12 KB is all that separates them
-(`full-10k-mixed`: 87.1 against 86.9 MiB when recorded). `*-conns`: `rss_mb`
-within 10 % (or 4 MiB) of recorded instead, Redis's shown: the `lua,tls`
-build keeps the pages mimalloc has not purged yet (it purges a range a
-second after it is freed, when it is next called into). idle: `rss_mb`
-within 10 % (or 2 MiB) of recorded; it is mostly the binary's own pages,
-which `used_memory` does not count, and Redis's is shown. `used_mb` is
-shown. Recorded on a Standard_D4s_v5 (Ubuntu 24.04,
-`transparent_hugepage/enabled` = `madvise`).
+Gates (the candidate). The data configurations, `*-conns` among them:
+`rss_over_used` within 5 % of recorded, and for the `full-*` ones keeping at
+least 60 % of the recorded gain over v1.2.2, measured in the same session;
+`rss_mb` at most 1.1x Redis's in the same session. The 10 % is the idle
+difference: KiviDB's binary keeps about 4 to 6 MiB more of its own pages
+resident than Redis's, which at 10,000 keys of 1.5 to 12 KB is all that
+separates them (`full-10k-mixed`: 87.1 against 86.9 MiB when recorded).
+After the connections of `*-conns` the server is idle: the default build's
+thread trims glibc's arenas, and on the `lua,tls` builds every worker
+thread hands mimalloc's free pages back (`allocator-give-back`), both about
+a second after the last reply. idle: `rss_mb` within 10 % (or 2 MiB) of
+recorded; it is mostly the binary's own pages, which `used_memory` does not
+count, and Redis's is shown. `used_mb` is shown. Recorded on a
+Standard_D4s_v5 (Ubuntu 24.04, `transparent_hugepage/enabled` = `madvise`).
 """
 import os
 import random
@@ -154,11 +154,7 @@ def run(ctx):
     if DATASETS[ds] is None:
         ctx.emit("rss_mb", rss, "MiB", "lower", gate=rel(10, abs=2))
         return
-    conns = ds.endswith("-conns")
-    # After the connections, the full builds keep what mimalloc has not
-    # purged yet (it purges when next called into): shown against Redis,
-    # gated against the recording.
-    ctx.emit("rss_mb", rss, "MiB", "lower", gate=rel(10, abs=4) if conns else vs_redis(1.1))
+    ctx.emit("rss_mb", rss, "MiB", "lower", gate=vs_redis(1.1))
     gates = [rel(5)]
     if full:
         gates.append(KEEP_IMPROVEMENT)

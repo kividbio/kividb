@@ -178,6 +178,8 @@ async fn server_tokio(
     );
     crate::compaction::spawn(Arc::clone(&store));
     crate::give_back::start();
+    // The runtime of `run_for_test`, two workers.
+    crate::give_back::hand_back_on_tokio_workers(2);
     let watch_registry = crate::watch::new_watch_registry();
     crate::watch::register_for(&store, &watch_registry);
     let client_registry = crate::client_registry::new_client_registry();

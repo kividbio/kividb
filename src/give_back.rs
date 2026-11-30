@@ -41,21 +41,39 @@
 //! counts the trims it put off (`allocator_trims_skipped_busy`). A server
 //! that is never idle keeps its free pages until a `MEMORY PURGE`.
 //!
-//! `allocator-give-back no` turns it off. Only a Linux build on glibc has the
-//! thread: with the `mimalloc` feature, Rust's allocations do not go
-//! through glibc, and a trim would give back nothing.
+//! `allocator-give-back no` turns it off. Only a Linux build has the thread.
+//!
+//! **The builds with mimalloc** (the `mimalloc` feature, part of the builds
+//! with Lua): Rust's allocations do not go through glibc, and a trim would
+//! give back nothing. mimalloc keeps a heap for each thread and gives a
+//! heap's free pages back shortly after they were freed, but only when that
+//! thread next calls into it: a worker thread that has gone quiet keeps what
+//! it freed last, such as the buffers of many connections that have just
+//! closed, until it is busy again. So there the thread watches for the
+//! server to go idle after it was busy (a second with fewer than
+//! [`IDLE_OPS`] commands and new connections, after one with more), and then
+//! has every worker thread call `mi_collect(true)` once, on its own heap
+//! (`hand_back_here`): an io_uring worker from a task of its own, a Tokio
+//! worker from one of as many tasks as there are workers, which wait for
+//! each other so that each runs on a worker of its own. A worker hands back
+//! once each time the server goes idle; nothing is added to a command's
+//! path. `MEMORY PURGE` has every worker hand back at once.
+//! `allocator_trims` counts the times the server went idle and the workers
+//! were told to.
 
-#[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+#[cfg(target_os = "linux")]
 use crate::cpus::BuilderExt as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 #[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// How often the thread looks at what is allocated.
-#[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+#[cfg(target_os = "linux")]
 const TICK: Duration = Duration::from_millis(250);
 /// Looks that make the last second: [`idle`] is judged over them.
-#[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+#[cfg(target_os = "linux")]
 const TICKS_A_SECOND: usize = 4;
 /// The least time between two trims.
 #[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
@@ -107,10 +125,7 @@ pub fn gap_worth_trimming(rss: usize, allocated: usize, floor: usize) -> bool {
 /// Whether the server is idle enough for a trim: fewer than [`IDLE_OPS`]
 /// commands served in the last second, and nothing waiting to be freed in
 /// the background (more of the fall is still to come).
-#[cfg_attr(
-    not(all(target_os = "linux", not(feature = "mimalloc"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn idle(ops_last_second: u64, lazyfree_pending: u64) -> bool {
     ops_last_second < IDLE_OPS && lazyfree_pending == 0
 }
@@ -125,10 +140,9 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Start the thread that trims, once per process. Not on a build where a
-/// trim gives nothing back (see the module's notes).
+/// Start the thread that gives memory back, once per process (Linux only).
 pub fn start() {
-    #[cfg(all(target_os = "linux", not(feature = "mimalloc")))]
+    #[cfg(target_os = "linux")]
     {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
@@ -216,6 +230,156 @@ fn run() {
         last = Some(Instant::now());
         high = crate::memory_use::allocated();
         floor = rss().saturating_sub(high);
+    }
+}
+
+/// The builds with mimalloc: watch for the server going idle after it was
+/// busy, and then tell the workers to hand back (see the module's notes).
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+fn run() {
+    let activity = || {
+        crate::stats::TOTAL_COMMANDS_PROCESSED
+            .total()
+            .wrapping_add(crate::stats::TOTAL_CONNECTIONS_RECEIVED.load(Ordering::Relaxed))
+    };
+    // Commands and connections at each of the last looks, the oldest first.
+    let mut seen = std::collections::VecDeque::from(vec![activity(); TICKS_A_SECOND]);
+    // Idle at start: nothing has been freed yet.
+    let mut was_idle = true;
+    loop {
+        std::thread::sleep(TICK);
+        let now = activity();
+        let ops = now.wrapping_sub(seen.pop_front().unwrap_or(now));
+        seen.push_back(now);
+        let is_idle = idle(ops, crate::lazyfree::pending_objects());
+        if is_idle && !was_idle && enabled() {
+            mimalloc_workers::tell_workers();
+            TRIMS.fetch_add(1, Ordering::Relaxed);
+        }
+        was_idle = is_idle;
+    }
+}
+
+/// Whether the worker threads have a task of their own that hands mimalloc's
+/// free pages back once the server goes idle: the builds with mimalloc, on
+/// Linux.
+pub const ON_WORKERS: bool = cfg!(all(target_os = "linux", feature = "mimalloc"));
+
+/// On an io_uring worker, spawned once on each (when [`ON_WORKERS`]): hands
+/// the worker's free mimalloc pages back each time it is told to.
+pub async fn hand_back_on_this_worker() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    mimalloc_workers::serve(None).await;
+}
+
+/// On the Tokio I/O model, called once on the runtime of the connections,
+/// which has `workers` worker threads: spawns as many tasks, which hand
+/// back on a worker each when told to (nothing when not [`ON_WORKERS`]).
+pub fn hand_back_on_tokio_workers(workers: usize) {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    for _ in 0..workers {
+        tokio::spawn(mimalloc_workers::serve(Some(workers)));
+    }
+    #[cfg(not(all(target_os = "linux", feature = "mimalloc")))]
+    let _ = workers;
+}
+
+/// `MEMORY PURGE` on the builds with mimalloc: this thread hands its free
+/// pages back now, and every worker as soon as it is free.
+pub fn hand_back_everywhere() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    {
+        mimalloc_workers::collect();
+        mimalloc_workers::tell_workers();
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+mod mimalloc_workers {
+    use std::cell::Cell;
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::sync::watch;
+
+    unsafe extern "C" {
+        /// mimalloc's (linked in by the `mimalloc` crate): the calling
+        /// thread's heap frees its empty pages and gives the free memory of
+        /// its segments back to the system; with `force`, at once rather
+        /// than once each range's purge delay has passed. Also purges
+        /// mimalloc's arenas, which all threads share.
+        fn mi_collect(force: bool);
+    }
+
+    /// How many times the workers were told to hand back: each worker
+    /// hands back once for each.
+    static TOLD: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+
+    /// The longest a Tokio worker's task waits for the others' (see
+    /// [`meet`]).
+    const MEET_FOR: Duration = Duration::from_millis(20);
+
+    pub(super) fn tell_workers() {
+        TOLD.send_modify(|told| *told += 1);
+    }
+
+    /// Hand the calling thread's free pages back.
+    pub(super) fn collect() {
+        // SAFETY: no pointers; acts on the calling thread's own heap.
+        unsafe { mi_collect(true) };
+    }
+
+    /// Hand the calling thread's free pages back once for `told`.
+    fn hand_back_here(told: u64) {
+        thread_local! {
+            static DONE: Cell<u64> = const { Cell::new(0) };
+        }
+        if DONE.get() != told {
+            DONE.set(told);
+            collect();
+        }
+    }
+
+    /// Each time the workers are told: hand back on the thread this runs
+    /// on. `tokio_workers`: one of that many tasks on a Tokio runtime,
+    /// which then wait for each other (see [`meet`]).
+    pub(super) async fn serve(tokio_workers: Option<usize>) {
+        let mut told = TOLD.subscribe();
+        while told.changed().await.is_ok() {
+            let now = *told.borrow_and_update();
+            hand_back_here(now);
+            if let Some(workers) = tokio_workers {
+                meet(now, workers);
+            }
+        }
+    }
+
+    /// Hold this Tokio worker until all `workers` tasks have handed back
+    /// for `told`, or [`MEET_FOR`] has passed. A task cannot be sent to a
+    /// worker of its choosing; one that holds its worker makes the runtime
+    /// wake another for the tasks still waiting, so that each runs on a
+    /// worker of its own. Only after the server went idle, or a `MEMORY
+    /// PURGE`.
+    fn meet(told: u64, workers: usize) {
+        // `told` in the high 48 bits, the tasks arrived for it in the low 16.
+        static MET: AtomicU64 = AtomicU64::new(0);
+        let round = told << 16;
+        let mut met = MET.load(Ordering::Acquire);
+        loop {
+            let next = if (met & !0xffff) == round { met + 1 } else { round | 1 };
+            match MET.compare_exchange_weak(met, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    met = next;
+                    break;
+                }
+                Err(now) => met = now,
+            }
+        }
+        let until = Instant::now() + MEET_FOR;
+        while (met & !0xffff) == round && ((met & 0xffff) as usize) < workers && Instant::now() < until {
+            std::thread::sleep(Duration::from_micros(50));
+            met = MET.load(Ordering::Acquire);
+        }
     }
 }
 

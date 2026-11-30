@@ -129,7 +129,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--maxmemory-policy` | `noeviction` | What happens at the limit: `noeviction`, or the `allkeys-*` / `volatile-*` eviction policies (`kividb --help` lists them) |
 | `--key-access-tracking <yes\|no>` | `no` | `yes` keeps when each key was last used, and how often, under every `maxmemory-policy`, so that `OBJECT IDLETIME`, `OBJECT FREQ` and `RESTORE ... IDLETIME` work under `noeviction` as in Redis. It costs about 1.0 to 1.5% more instructions on a pipelined `GET` or `SET`, 0.5 to 1.5% unpipelined, and no memory. `no` records only under an LRU, LFU or LRM policy. Changeable with `CONFIG SET` |
 | `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process, as in Redis; startup only (see [Resident memory](#resident-memory)) |
-| `--allocator-give-back <yes\|no>` | `yes` | Give free memory back to the system, on the default build (see [Resident memory](#resident-memory)). Changeable with `CONFIG SET` |
+| `--allocator-give-back <yes\|no>` | `yes` | Give free memory back to the system once the server is idle (see [Resident memory](#resident-memory)). Changeable with `CONFIG SET` |
 | `--loglevel` | `info` | `debug`, `verbose`, `notice` (or `info`), `warning`, `nothing` |
 | `--logfile <path>` | standard error | Write the log to a file |
 | `--log-format <text\|json>` | `text` | Log line format |
@@ -335,13 +335,17 @@ is in huge pages). `disable-thp no` leaves the host's setting in effect. It is r
 only: `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as
 immutable.
 
-**Free memory** goes back to the system with `allocator-give-back` (on by default) on the
-default build (glibc): a thread trims the allocator once the server is idle, after a large fall
+**Free memory** goes back to the system with `allocator-give-back` (on by default). On the
+default build (glibc) a thread trims the allocator once the server is idle, after a large fall
 in what is allocated or once RSS has drifted far above it; `MEMORY PURGE` trims at once. On the
-builds with Lua, mimalloc gives a range of free pages back on its own, a second after it was
-freed and when it is next called into; `allocator-give-back` does not change that. Pages freed
-just before a server goes idle (the buffers of many connections that have closed) stay resident
-until it is busy again.
+builds with Lua, mimalloc keeps a heap for each thread and gives a heap's free pages back
+shortly after they were freed, when that thread next calls into it. So once the server goes
+idle after it was busy (a second with fewer than 100 commands and new connections, after one
+with more), every worker thread hands its heap's free pages back once, on its own thread: the
+buffers of many connections that have just closed, for example. It does not again until the
+server has been busy and gone idle once more, and nothing is added to the path of a command.
+`MEMORY PURGE` has every worker hand back at once. `allocator_trims` in `INFO memory` counts
+the trims, and on the builds with Lua the times the workers were told to hand back.
 
 ### Worker threads
 

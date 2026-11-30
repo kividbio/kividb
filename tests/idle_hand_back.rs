@@ -1,0 +1,216 @@
+#![allow(clippy::disallowed_methods)]
+//! The builds with mimalloc (lua, full): once the server has gone idle,
+//! every worker thread hands its free mimalloc pages back
+//! (`src/give_back.rs`). After hundreds of connections that each had large
+//! replies waiting have closed, the server's RSS falls without another
+//! command; with `allocator-give-back no`, a `MEMORY PURGE` brings it down.
+//! Real `kividb` processes, on both I/O models where io_uring exists, or the
+//! one `KIVIDB_TEST_IO_MODEL` names.
+#![cfg(all(target_os = "linux", feature = "mimalloc"))]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+mod common;
+use common::start_verified;
+
+const KEYS: usize = 2_000;
+const VALUE: usize = 12_000;
+const CONNS: usize = 250;
+const GETS: usize = 20;
+const ROUNDS: usize = 3;
+
+fn io_models() -> &'static [&'static str] {
+    match std::env::var("KIVIDB_TEST_IO_MODEL").as_deref() {
+        Ok("tokio") => &["tokio"],
+        Ok("uring") => &["uring"],
+        _ => &["tokio", "uring"],
+    }
+}
+
+fn spawn(port: u16, model: &str, give_back: &str) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_kividb"))
+        .args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--threads",
+            "2",
+            "--io-model",
+            model,
+            "--allocator-give-back",
+            give_back,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("could not start kividb")
+}
+
+/// The server's resident set, in bytes.
+fn rss(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let kb: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .unwrap()
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .unwrap();
+    kb * 1024
+}
+
+fn command(args: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        out.extend_from_slice(format!("${}\r\n{}\r\n", a.len(), a).as_bytes());
+    }
+    out
+}
+
+/// Read one reply, whole, and give back its first line.
+fn read_reply(r: &mut BufReader<TcpStream>) -> String {
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    if let Some(len) = line.strip_prefix('$') {
+        let len: i64 = len.trim().parse().unwrap();
+        if len >= 0 {
+            let mut data = vec![0u8; len as usize + 2];
+            r.read_exact(&mut data).unwrap();
+        }
+    }
+    line
+}
+
+fn connect(port: u16) -> (TcpStream, BufReader<TcpStream>) {
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let r = BufReader::new(s.try_clone().unwrap());
+    (s, r)
+}
+
+/// `KEYS` values of `VALUE` bytes, pipelined.
+fn load(port: u16) {
+    let (mut s, mut r) = connect(port);
+    let value = "x".repeat(VALUE);
+    for chunk in (0..KEYS).collect::<Vec<_>>().chunks(100) {
+        let mut out = Vec::new();
+        for i in chunk {
+            out.extend(command(&["SET", &format!("k:{i}"), &value]));
+        }
+        s.write_all(&out).unwrap();
+        for _ in chunk {
+            assert_eq!(read_reply(&mut r), "+OK\r\n");
+        }
+    }
+}
+
+/// `ROUNDS` times: `CONNS` connections at once, `GETS` GETs sent on each
+/// before any reply is read, every reply read, all closed.
+fn connections(port: u16) {
+    for round in 0..ROUNDS {
+        let mut conns: Vec<_> = (0..CONNS).map(|_| connect(port)).collect();
+        for (n, (s, _)) in conns.iter_mut().enumerate() {
+            let mut out = Vec::new();
+            for g in 0..GETS {
+                out.extend(command(&["GET", &format!("k:{}", (round * 7 + n * 31 + g) % KEYS)]));
+            }
+            s.write_all(&out).unwrap();
+        }
+        for (_, r) in conns.iter_mut() {
+            for _ in 0..GETS {
+                assert!(read_reply(r).starts_with('$'));
+            }
+        }
+    }
+}
+
+/// Wait up to `secs` for the server's RSS to fall to `bound`; what it is
+/// then. Nothing is sent to the server meanwhile.
+fn rss_falls_to(pid: u32, bound: u64, secs: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut now = rss(pid);
+    while now > bound && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        now = rss(pid);
+    }
+    now
+}
+
+fn info_field(port: u16, field: &str) -> u64 {
+    let (mut s, mut r) = connect(port);
+    s.write_all(&command(&["INFO", "memory"])).unwrap();
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    let len: usize = line.trim().trim_start_matches('$').parse().unwrap();
+    let mut body = vec![0u8; len + 2];
+    r.read_exact(&mut body).unwrap();
+    String::from_utf8_lossy(&body)
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{field}:")))
+        .map(|v| v.trim().parse().unwrap())
+        .unwrap_or_else(|| panic!("no {field} in INFO memory"))
+}
+
+/// Load, settle, and run the connections: RSS before them and after.
+fn burst(pid: u32, port: u16) -> (u64, u64) {
+    load(port);
+    thread::sleep(Duration::from_secs(2));
+    let before = rss(pid);
+    connections(port);
+    let after = rss(pid);
+    let grew = after.saturating_sub(before);
+    // Far more than the noise, so that the test cannot pass vacuously.
+    assert!(
+        grew >= 32 << 20,
+        "RSS grew by only {grew} bytes for the connections"
+    );
+    (before, after)
+}
+
+#[test]
+fn idle_workers_hand_their_free_pages_back() {
+    for model in io_models() {
+        let (mut child, port) = start_verified(|port| spawn(port, model, "yes"));
+        let pid = child.id();
+        let (before, after) = burst(pid, port);
+        // Idle a second after the last reply: each worker hands back then.
+        let bound = before + (after - before) / 3;
+        let now = rss_falls_to(pid, bound, 20);
+        let trims = info_field(port, "allocator_trims");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            now <= bound,
+            "{model}: RSS {before} before the connections, {after} after, {now} once idle"
+        );
+        assert!(trims >= 1, "{model}: allocator_trims {trims}");
+    }
+}
+
+#[test]
+fn memory_purge_hands_back_on_every_worker() {
+    for model in io_models() {
+        let (mut child, port) = start_verified(|port| spawn(port, model, "no"));
+        let pid = child.id();
+        let (before, after) = burst(pid, port);
+        let (mut s, mut r) = connect(port);
+        s.write_all(&command(&["MEMORY", "PURGE"])).unwrap();
+        assert_eq!(read_reply(&mut r), "+OK\r\n");
+        let bound = before + (after - before) / 3;
+        let now = rss_falls_to(pid, bound, 10);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            now <= bound,
+            "{model}: RSS {before} before the connections, {after} after, {now} after MEMORY PURGE"
+        );
+    }
+}
