@@ -1988,74 +1988,43 @@ index". A run takes about 12 minutes.
 
 ## Recorded run, suite 58
 
-Run 2026-11-30 on an Azure `Standard_D4s_v5` (Xeon Platinum 8370C, Ubuntu 24.04,
+Run 2026-12-01 on an Azure `Standard_D4s_v5` (Xeon Platinum 8370C, Ubuntu 24.04,
 `transparent_hugepage/enabled` = `madvise`), `run-all.sh --candidate <default build>
 --candidate-full <lua,tls build> --only 58 --record` (`results/rss-58-d4s_v5-idle`), the
-candidate the branch of the idle workers' hand-back at b831d675 built by rustc 1.100.0, Redis
-8.10.2 built from source; its values spliced into `baseline.json`, the `*-conns` `rss_mb` gates
-set to 1.1x Redis's like the other data rows. `used_memory` / VmRSS in MiB, and VmRSS over
+candidate the branch of the workers' hand-back at 73bd867e built by rustc 1.100.0, Redis 8.10.2
+built from source; its values spliced into `baseline.json`, the `*-conns` `rss_mb` gates set to
+1.1x Redis's like the other data rows. `used_memory` / VmRSS in MiB, and VmRSS over
 `used_memory`:
 
 | configuration | v1.2.2 | candidate | Redis 8.10.2 | RSS / used (v1.2.2 / candidate / Redis) |
 |---|---:|---:|---:|---:|
-| `idle` | 1.4 / 12.6 | 1.4 / 16.1 | 0.8 / 12.5 | |
-| `full-idle` | 1.4 / 38.3 | 1.4 / 18.9 | 0.8 / 12.4 | |
-| `10k-4k` | 41.8 / 53.3 | 42.6 / 57.3 | 50.7 / 63.3 | 1.277 / 1.346 / 1.247 |
-| `full-10k-4k` | 41.8 / 91.2 | 42.6 / 60.4 | 50.7 / 63.2 | 2.183 / 1.417 / 1.245 |
-| `10k-mixed` | 68.5 / 80.3 | 69.2 / 84.4 | 73.9 / 86.8 | 1.171 / 1.220 / 1.174 |
-| `full-10k-mixed` | 68.6 / 112.3 | 69.2 / 87.2 | 73.9 / 86.8 | 1.638 / 1.260 / 1.175 |
-| `10k-mixed-conns` | 68.9 / 140.7 | 69.6 / 85.7 | 73.9 / 115.3 | 2.043 / 1.232 / 1.560 |
-| `full-10k-mixed-conns` | 68.9 / 364.1 | 69.6 / 89.3 | 74.0 / 112.0 | 5.283 / 1.283 / 1.515 |
-| `50k-4k` | 202.8 / 214.7 | 207.0 / 222.0 | 250.2 / 264.9 | 1.059 / 1.073 / 1.059 |
-| `full-50k-4k` | 202.8 / 304.4 | 207.0 / 225.5 | 250.2 / 264.8 | 1.501 / 1.089 / 1.058 |
-| `200k-4k` | 807.0 / 820.5 | 823.8 / 839.3 | 998.5 / 1022.5 | 1.017 / 1.019 / 1.024 |
-| `full-200k-4k` | 807.0 / 1103.9 | 823.8 / 842.4 | 998.5 / 1022.6 | 1.368 / 1.022 / 1.024 |
+| `idle` | 1.4 / 12.7 | 1.4 / 15.3 | 0.8 / 12.4 | |
+| `full-idle` | 1.4 / 36.3 | 1.4 / 18.5 | 0.8 / 12.5 | |
+| `10k-4k` | 41.8 / 53.5 | 42.6 / 56.5 | 50.7 / 63.2 | 1.281 / 1.327 / 1.245 |
+| `full-10k-4k` | 41.8 / 89.3 | 42.6 / 60.2 | 50.7 / 63.2 | 2.138 / 1.412 / 1.246 |
+| `10k-mixed` | 68.5 / 80.4 | 69.2 / 83.2 | 73.9 / 86.7 | 1.174 / 1.203 / 1.173 |
+| `full-10k-mixed` | 68.6 / 114.2 | 69.2 / 86.4 | 73.9 / 86.8 | 1.665 / 1.248 / 1.174 |
+| `10k-mixed-conns` | 68.9 / 120.8 | 69.6 / 84.8 | 74.0 / 118.6 | 1.753 / 1.219 / 1.603 |
+| `full-10k-mixed-conns` | 68.9 / 332.1 | 69.6 / 89.1 | 74.0 / 117.3 | 4.818 / 1.281 / 1.587 |
+| `50k-4k` | 202.8 / 214.7 | 207.0 / 220.9 | 250.2 / 264.7 | 1.059 / 1.067 / 1.058 |
+| `full-50k-4k` | 202.8 / 303.1 | 207.0 / 224.8 | 250.2 / 264.8 | 1.494 / 1.086 / 1.058 |
+| `200k-4k` | 807.0 / 820.4 | 823.8 / 838.5 | 998.5 / 1022.5 | 1.017 / 1.018 / 1.024 |
+| `full-200k-4k` | 807.0 / 1104.3 | 823.8 / 842.1 | 998.5 / 1022.4 | 1.368 / 1.022 / 1.024 |
 
 In the candidate's `lua,tls` build mimalloc asks for no transparent huge pages and the process
 has them off (`disable-thp`), and value blocks of 2 KiB to 26 KB are in KiviDB's slabs (a
 4,104-byte block in one of 4,192 bytes, where mimalloc's next size class is 5,120). The idle
-and 10,000-key rows of the candidate are 4 to 6 MiB above Redis's, which is the binary's own
+and 10,000-key rows of the candidate are 3 to 6 MiB above Redis's, which is the binary's own
 pages (`used_memory` does not count them); with 1.5 to 12 KB values that is all that separates
-them (`full-10k-mixed`: 87.2 against 86.8 MiB), hence the 1.1x gate. After the 1,500
+them (`full-10k-mixed`: 86.4 against 86.8 MiB), hence the 1.1x gate. After the 1,500
 connections of `*-conns`, each of which had 20 replies of up to 12 KB waiting, the server is
-idle: on the default build the give-back thread trims glibc's arenas, and on the `lua,tls`
-build every worker thread hands mimalloc's free pages back (`mi_collect`, on its own heap),
-both about a second after the last reply, so the 3 s reading is at or below Redis's. The same
-binaries without the workers' hand-back (master at ecf91cd4) read 161.1 MiB on
-`full-10k-mixed-conns` in the same session, against Redis's 121.5 (220.7 when first recorded,
-`results/rss-58-d4s_v5`). Earlier recordings: `results/rss-58-d4s_v5` (the first `*-conns`
-rows) and `results/rss-58-d4s_v5-rec2` (before them). A run takes about 2.5 minutes.
-
-## Recorded run, suite 59
-
-Run 2026-11-30 on an Azure `Standard_D4s_v5` (Xeon Platinum 8370C),
-`run-all.sh --candidate <default build> --only 59 --record`
-(`results/pr-1111-59-d4s_v5`) and twice more without `--record`
-(`results/pr-1111-59-d4s_v5-r2`, `-r3`), the candidate master `8b6c0414` with
-the change of #1111 (`f3a192b7`) built by rustc 1.100.0, Redis 8.10.2 built
-from source; its values spliced into `baseline.json`. The client's wall time
-of a `ZREMRANGEBYLEX` call in microseconds, the three runs:
-
-| members | case | v1.2.2 | candidate | Redis 8.10.2 |
-|---:|---|---:|---:|---:|
-| 10,000 | `empty` | 166.7 / 144.4 / 178.5 | 69.7 / 69.7 / 64.4 | 49.7 / 52.4 / 65.3 |
-| 10,000 | `remove10` | 175.0 / 151.3 / 160.6 | 78.1 / 76.4 / 77.0 | 60.6 / 59.9 / 69.9 |
-| 100,000 | `empty` | 1,020 / 1,002 / 964 | 50.7 / 70.2 / 69.7 | 52.0 / 48.4 / 49.8 |
-| 100,000 | `remove10` | 973 / 950 / 927 | 60.1 / 79.4 / 59.2 | 55.9 / 53.1 / 55.8 |
-| 1,000,000 | `empty` | 15,124 / 15,226 / 15,276 | 69.9 / 70.3 / 71.2 | 49.1 / 49.1 / 50.2 |
-| 1,000,000 | `remove10` | 14,740 / 14,599 / 14,770 | 78.3 / 79.1 / 80.6 | 53.2 / 53.3 / 53.0 |
-
-The server's own microseconds a call (recorded run; v1.2.2 / candidate /
-Redis): 10,000 members `empty` 91.6 / 3.0 / 0.7, `remove10` 99.2 / 8.3 / 2.8;
-100,000 912 / 1.5 / 1.1 and 878 / 7.3 / 3.9; 1,000,000 14,919 / 4.1 / 1.4
-and 14,570 / 9.3 / 3.1. The candidate's wall time is the round trip: a
-server run whose connection lands on the other worker than the one that
-answers takes about 20 us more (70 against 50 us, the same in all three
-cases of a run). The floors are a third of the smallest gain over v1.2.2 in
-the three runs, rounded down: 12.0x at 100,000 (4x), 183x at 1,000,000
-(60x); the recorded run's `summary.md` shows the 40x floor of its first
-draft, `baseline.json` holds 60x. Every reply was the expected count
-(`bad_replies` 0). A run takes about 30 s (`suite_seconds` 26).
+quiet: on the default build the give-back thread trims glibc's arenas about a second after the
+last reply, and on the `lua,tls` build every worker thread hands mimalloc's free pages back
+(`mi_collect`, on its own heap) two seconds after it, so the 3 s reading is below Redis's.
+master (276fbb78) without the workers' hand-back read 157.3 MiB on `full-10k-mixed-conns` in
+the same session, against Redis's 130.5, and fails that gate. Earlier recordings:
+`results/rss-58-d4s_v5` (the first `*-conns` rows) and `results/rss-58-d4s_v5-rec2` (before
+them). A run takes about 2.5 minutes.
 
 ## Not covered
 

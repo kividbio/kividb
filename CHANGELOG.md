@@ -815,13 +815,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   against `used_memory` for #1102's datasets on both builds.
 
 - **On the builds with Lua, worker threads hand mimalloc's free pages back
-  to the system after a busy period (`allocator-give-back`).** Two seconds
-  after the rate falls below 1,000 commands and new connections a second,
-  each worker thread calls `mi_collect` on its own heap once, if RSS is then
-  far enough above what is allocated, so that RSS falls after a burst of
-  connections
-  without another command; `MEMORY PURGE` has every worker do so at once.
-  Nothing is added to the path of a command. Suite 58's
+  to the system after a busy period (`allocator-give-back`).** Once the rate
+  of commands and new connections has fallen and stayed low for a moment,
+  each worker thread calls `mi_collect` on its own heap once, when RSS is
+  far enough above what is allocated and within a cap on what a worker
+  returns without being asked, so that RSS falls after a burst of
+  connections without another command; `MEMORY PURGE` has every worker do
+  so at once, whatever the gap. Nothing is added to the path of a command.
+  See "Resident memory" in docs/CONFIGURATION.md. Suite 58's
   `full-10k-mixed-conns` checks RSS after such a burst against Redis.
 
 - **`XINFO STREAM` counts a stream's nodes with binary searches over the
