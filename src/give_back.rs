@@ -51,8 +51,9 @@
 //! it freed last, such as the buffers of many connections that have just
 //! closed, until it is busy again. So there the thread watches for the
 //! server to go idle after it was busy (a second with fewer than
-//! [`IDLE_OPS`] commands and new connections, after one with more), and then
-//! has every worker thread call `mi_collect(true)` once, on its own heap
+//! [`IDLE_OPS`] commands and new connections, after one with [`BUSY_OPS`]
+//! or more: [`idle_after_busy`]), and then has every worker thread call
+//! `mi_collect(true)` once, on its own heap
 //! (`hand_back_here`): an io_uring worker from a task of its own, a Tokio
 //! worker from one of as many tasks as there are workers, which wait for
 //! each other so that each runs on a worker of its own. A worker hands back
@@ -85,6 +86,13 @@ const MIN_FALL: usize = 32 << 20;
 const MIN_DRIFT: usize = 16 << 20;
 /// Commands in the last second under which the server counts as idle.
 const IDLE_OPS: u64 = 100;
+/// The builds with mimalloc: commands and new connections in the last
+/// second from which the server counts as busy (see [`idle_after_busy`]).
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "mimalloc")),
+    allow(dead_code)
+)]
+const BUSY_OPS: u64 = 1_000;
 
 /// `allocator-give-back`.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -128,6 +136,31 @@ pub fn gap_worth_trimming(rss: usize, allocated: usize, floor: usize) -> bool {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn idle(ops_last_second: u64, lazyfree_pending: u64) -> bool {
     ops_last_second < IDLE_OPS && lazyfree_pending == 0
+}
+
+/// The builds with mimalloc: whether the workers hand back now, `ops`
+/// commands and new connections having been served in the last second.
+/// `busy`: whether the server has been busy since they last did. Busy from
+/// [`BUSY_OPS`] a second, idle under [`IDLE_OPS`] (and nothing waiting to be
+/// freed in the background): a server whose rate sits at or around either
+/// hands back at most once, and again only after it has been busy and gone
+/// idle once more. One that serves between the two all the time, 150
+/// commands a second say, never hands back this way: each worker serving it
+/// calls into mimalloc often, which then gives the pages back itself.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "mimalloc")),
+    allow(dead_code)
+)]
+pub fn idle_after_busy(busy: &mut bool, ops: u64, lazyfree_pending: u64) -> bool {
+    if ops >= BUSY_OPS {
+        *busy = true;
+        return false;
+    }
+    if *busy && idle(ops, lazyfree_pending) {
+        *busy = false;
+        return true;
+    }
+    false
 }
 
 /// `CONFIG SET allocator-give-back`, and the setting at startup.
@@ -244,19 +277,17 @@ fn run() {
     };
     // Commands and connections at each of the last looks, the oldest first.
     let mut seen = std::collections::VecDeque::from(vec![activity(); TICKS_A_SECOND]);
-    // Idle at start: nothing has been freed yet.
-    let mut was_idle = true;
+    // Not busy at start: nothing has been freed yet.
+    let mut busy = false;
     loop {
         std::thread::sleep(TICK);
         let now = activity();
         let ops = now.wrapping_sub(seen.pop_front().unwrap_or(now));
         seen.push_back(now);
-        let is_idle = idle(ops, crate::lazyfree::pending_objects());
-        if is_idle && !was_idle && enabled() {
+        if idle_after_busy(&mut busy, ops, crate::lazyfree::pending_objects()) && enabled() {
             mimalloc_workers::tell_workers();
             TRIMS.fetch_add(1, Ordering::Relaxed);
         }
-        was_idle = is_idle;
     }
 }
 
@@ -395,7 +426,40 @@ pub fn skipped_busy() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{IDLE_OPS, MIN_DRIFT, MIN_FALL, gap_worth_trimming, idle, worth_trimming};
+    use super::{
+        BUSY_OPS, IDLE_OPS, MIN_DRIFT, MIN_FALL, gap_worth_trimming, idle, idle_after_busy,
+        worth_trimming,
+    };
+
+    #[test]
+    fn hands_back_once_for_each_time_the_server_goes_idle_after_busy() {
+        // A second of ticks (four looks, each over the last second).
+        let run = |rates: &[u64]| {
+            let mut busy = false;
+            rates
+                .iter()
+                .filter(|&&ops| idle_after_busy(&mut busy, ops, 0))
+                .count()
+        };
+        // A burst, then idle: once, however long it stays idle.
+        assert_eq!(run(&[50_000, 50_000, 0, 0, 0, 0, 0, 0]), 1);
+        // Never busy: never.
+        assert_eq!(run(&[0, 50, 99, 0, 10]), 0);
+        // A steady 150 a second, or anything between the two: never.
+        assert_eq!(run(&[150; 40]), 0);
+        assert_eq!(run(&[BUSY_OPS - 1, 500, 150, BUSY_OPS - 1]), 0);
+        // Busy, then hovering around the idle mark: once.
+        assert_eq!(run(&[5_000, 120, 90, 110, 95, 101, 99, 100, 80]), 1);
+        // Hovering around the busy mark after going idle: once a busy period.
+        assert_eq!(run(&[BUSY_OPS, 0, BUSY_OPS - 1, 0, BUSY_OPS, 0]), 2);
+        // Busy, then down to 150 a second for good: never.
+        assert_eq!(run(&[5_000, 150, 150, 150, 150]), 0);
+        // The lazyfree thread still freeing: wait for it.
+        let mut busy = true;
+        assert!(!idle_after_busy(&mut busy, IDLE_OPS - 1, 1));
+        assert!(idle_after_busy(&mut busy, IDLE_OPS - 1, 0));
+        assert!(!idle_after_busy(&mut busy, 0, 0));
+    }
 
     #[test]
     fn trims_a_large_drift_of_rss_past_the_last_trims_gap_only() {
