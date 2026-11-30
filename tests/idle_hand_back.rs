@@ -17,8 +17,11 @@ use std::time::{Duration, Instant};
 mod common;
 use common::start_verified;
 
-const KEYS: usize = 2_000;
-const VALUE: usize = 12_000;
+/// Suite 58's `10k-mixed-conns`: values of 1.5 to 12 KB, spread. Replies
+/// that hold copies of them are what the connections leave behind.
+const KEYS: usize = 10_000;
+const VALUE_MIN: usize = 1_536;
+const VALUE_SPREAD: usize = 10_752;
 const CONNS: usize = 500;
 const GETS: usize = 20;
 const ROUNDS: usize = 3;
@@ -111,14 +114,15 @@ fn connect(port: u16) -> (TcpStream, BufReader<TcpStream>) {
     (s, r)
 }
 
-/// `KEYS` values of `VALUE` bytes, pipelined.
+/// `KEYS` values of 1.5 to 12 KB, pipelined.
 fn load(port: u16) {
     let (mut s, mut r) = connect(port);
-    let value = "x".repeat(VALUE);
+    let value = "x".repeat(VALUE_MIN + VALUE_SPREAD);
     for chunk in (0..KEYS).collect::<Vec<_>>().chunks(100) {
         let mut out = Vec::new();
         for i in chunk {
-            out.extend(command(&["SET", &format!("k:{i}"), &value]));
+            let len = VALUE_MIN + i * 7_919 % VALUE_SPREAD;
+            out.extend(command(&["SET", &format!("k:{i}"), &value[..len]]));
         }
         s.write_all(&out).unwrap();
         for _ in chunk {
@@ -135,7 +139,10 @@ fn connections(port: u16) {
         for (n, (s, _)) in conns.iter_mut().enumerate() {
             let mut out = Vec::new();
             for g in 0..GETS {
-                out.extend(command(&["GET", &format!("k:{}", (round * 7 + n * 31 + g) % KEYS)]));
+                out.extend(command(&[
+                    "GET",
+                    &format!("k:{}", (round * 7 + n * 31 + g * 101) % KEYS),
+                ]));
             }
             s.write_all(&out).unwrap();
         }
