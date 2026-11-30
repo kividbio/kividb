@@ -1469,20 +1469,22 @@ where
 
         // What the client sent that no request can begin with, if it did.
         let mut protocol_error: Option<String> = None;
-        // With what was read while the connection waited and is still to run.
-        let query_buffer_bytes = buffer.len() + carried.len() - carried_from;
-        let query_buffer_free = buffer.capacity().saturating_sub(buffer.len());
         // `cmd` borrows `buffer` for the whole parse round: what it holds is
-        // known only from here.
-        let buffer_len = buffer.len();
-        // What was handed over from `carried` is offered a read's worth a
-        // turn: commands start only before `presented_end`, which a request
-        // that crosses it completes past — as one a read ends within did.
-        let presented_end = buffer.len() - unpresented;
+        // known only from here, kept as the requests read move what is in it
+        // (`resp::parse::Lengths`). What was handed over from `carried` is
+        // offered a read's worth a turn: commands start only before
+        // `lengths.presented`, which a request that crosses it completes past
+        // — as one a read ends within did.
+        let mut lengths = resp::parse::Lengths {
+            len: buffer.len(),
+            presented: buffer.len() - unpresented,
+            queued: buffer.len() + carried.len() - carried_from,
+            free: buffer.capacity().saturating_sub(buffer.len()),
+        };
         let was_private_query_buffer = private_query_buffer;
-        'commands: while parse_offset < presented_end
+        'commands: while parse_offset < lengths.presented
             && let Some((consumed, cmd)) =
-                match progress.next_request(&mut buffer, parse_offset, authenticated_user.is_some())
+                match progress.next_request(&mut buffer, parse_offset, authenticated_user.is_some(), &mut lengths)
                 {
                     Ok(request) => request,
                     Err(e) => {
@@ -1495,15 +1497,15 @@ where
             if cmd.is_empty() {
                 parse_offset += consumed;
                 query_buffer.update(
-                    query_buffer_bytes.saturating_sub(parse_offset),
-                    query_buffer_free,
+                    lengths.queued.saturating_sub(parse_offset),
+                    lengths.free,
                     private_query_buffer,
                 );
                 continue;
             }
             query_buffer.update(
-                query_buffer_bytes.saturating_sub(parse_offset + consumed),
-                query_buffer_free,
+                lengths.queued.saturating_sub(parse_offset + consumed),
+                lengths.free,
                 private_query_buffer,
             );
             // The clients the commands before this one woke have looked, if
@@ -1642,7 +1644,7 @@ where
                             ReadAhead {
                                 carried: &mut carried,
                                 carried_from,
-                                held_elsewhere: buffer_len - (parse_offset + consumed),
+                                held_elsewhere: lengths.len - (parse_offset + consumed),
                             },
                             &mut kill_rx,
                             &activity,
@@ -1659,7 +1661,7 @@ where
                                 ReadAhead {
                                     carried: &mut carried,
                                     carried_from,
-                                    held_elsewhere: buffer_len - (parse_offset + consumed),
+                                    held_elsewhere: lengths.len - (parse_offset + consumed),
                                 },
                                 &activity,
                                 socket_fd,
@@ -1844,7 +1846,7 @@ where
                                     reader: &mut reader,
                                     carried: &mut carried,
                                     carried_from,
-                                    held_elsewhere: buffer_len - (parse_offset + consumed),
+                                    held_elsewhere: lengths.len - (parse_offset + consumed),
                                     kill_rx: &mut kill_rx,
                                     client_registry: &client_registry,
                                     client_id,
@@ -1960,7 +1962,7 @@ where
                                 reader: &mut reader,
                                 carried: &mut carried,
                                 carried_from,
-                                held_elsewhere: buffer_len - (parse_offset + consumed),
+                                held_elsewhere: lengths.len - (parse_offset + consumed),
                                 kill_rx: &mut kill_rx,
                                 client_registry: &client_registry,
                                 client_id,
@@ -2537,7 +2539,7 @@ where
                                         reader: &mut reader,
                                         carried: &mut carried,
                                         carried_from,
-                                        held_elsewhere: buffer_len - (parse_offset + consumed),
+                                        held_elsewhere: lengths.len - (parse_offset + consumed),
                                         kill_rx: &mut kill_rx,
                                         client_registry: &client_registry,
                                         client_id,
@@ -3186,7 +3188,7 @@ where
                                 ReadAhead {
                                     carried: &mut carried,
                                     carried_from,
-                                    held_elsewhere: buffer_len
+                                    held_elsewhere: lengths.len
                                         - (parse_offset + consumed),
                                 },
                                 &mut kill_rx,
@@ -3249,7 +3251,7 @@ where
                                     ReadAhead {
                                         carried: &mut carried,
                                         carried_from,
-                                        held_elsewhere: buffer_len
+                                        held_elsewhere: lengths.len
                                             - (parse_offset + consumed),
                                     },
                                     &mut kill_rx,
@@ -3584,7 +3586,7 @@ where
             quit_requested = true;
         }
 
-        // A request that crosses `presented_end` completes past it — as one
+        // A request that crosses `lengths.presented` completes past it — as one
         // a read ends within did — so the turn can have run into the
         // un-offered tail: no more of it is left than is unconsumed.
         unpresented = unpresented.min(buffer.len() - parse_offset);

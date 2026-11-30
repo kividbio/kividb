@@ -1840,19 +1840,25 @@ pub async fn handle_client(
 
         // What the client sent that no request can begin with, if it did.
         let mut protocol_error: Option<String> = None;
-        // With what was read while replies waited and is still to run.
-        let query_buffer_bytes = parse_buf.len() + carried.len() - carried_from;
-        let query_buffer_free = parse_buf.capacity().saturating_sub(parse_buf.len());
-        // What was handed over from `carried` is offered a read's worth a
-        // turn: commands start only before `presented_end`, which a request
-        // that crosses it completes past — as one a read ends within did.
-        let presented_end = parse_buf.len() - unpresented;
+        // `cmd` borrows `parse_buf` for the whole parse round: what it holds is
+        // known only from here, kept as the requests read move what is in it
+        // (`resp::parse::Lengths`). What was handed over from `carried` is
+        // offered a read's worth a turn: commands start only before
+        // `lengths.presented`, which a request that crosses it completes past
+        // — as one a read ends within did.
+        let mut lengths = resp::parse::Lengths {
+            len: parse_buf.len(),
+            presented: parse_buf.len() - unpresented,
+            queued: parse_buf.len() + carried.len() - carried_from,
+            free: parse_buf.capacity().saturating_sub(parse_buf.len()),
+        };
         let was_private_query_buffer = private_query_buffer;
-        while parse_offset < presented_end
+        while parse_offset < lengths.presented
             && let Some((consumed, cmd)) = match progress.next_request(
                 &mut parse_buf,
                 parse_offset,
                 authenticated_user.is_some(),
+                &mut lengths,
             ) {
                 Ok(request) => request,
                 Err(e) => {
@@ -1865,15 +1871,15 @@ pub async fn handle_client(
             if cmd.is_empty() {
                 parse_offset += consumed;
                 query_buffer.update(
-                    query_buffer_bytes.saturating_sub(parse_offset),
-                    query_buffer_free,
+                    lengths.queued.saturating_sub(parse_offset),
+                    lengths.free,
                     private_query_buffer,
                 );
                 continue;
             }
             query_buffer.update(
-                query_buffer_bytes.saturating_sub(parse_offset + consumed),
-                query_buffer_free,
+                lengths.queued.saturating_sub(parse_offset + consumed),
+                lengths.free,
                 private_query_buffer,
             );
             // Re-read every command: CONFIG SET appendonly yes must take effect
@@ -3920,7 +3926,7 @@ pub async fn handle_client(
             quit_requested = true;
         }
 
-        // A request that crosses `presented_end` completes past it — as one
+        // A request that crosses `lengths.presented` completes past it — as one
         // a read ends within did — so the turn can have run into the
         // un-offered tail: no more of it is left than is unconsumed.
         unpresented = unpresented.min(parse_buf.len() - parse_offset);
