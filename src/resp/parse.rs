@@ -394,6 +394,49 @@ fn split_quoted(line: &[u8]) -> Option<Vec<Vec<u8>>> {
     }
 }
 
+/// What a connection loop takes of its buffer at the start of a turn, kept
+/// as the turn's requests are read: each is a length or a position measured
+/// from the buffer's start. A request of the turn borrows the buffer while
+/// it runs, so the loop cannot look at the buffer again until it is done;
+/// and putting a quoted inline request into the other form where it stands
+/// (see [`next_request`]) makes it longer, or with escapes shorter, and
+/// moves what is behind it. [`Progress::next_inline_request`] moves these
+/// with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lengths {
+    /// The buffer's length.
+    pub len: usize,
+    /// Where what is offered to the parser this turn ends: a request is
+    /// begun only before it.
+    pub presented: usize,
+    /// The buffer's length, and what is still to run of what was read ahead
+    /// besides.
+    pub queued: usize,
+    /// The buffer's spare capacity.
+    pub free: usize,
+}
+
+impl Lengths {
+    /// The `line` bytes at `at` have been put, where they stood, into
+    /// `framed` bytes: the buffer is now `len` long, with `capacity`.
+    fn rewritten(&mut self, at: usize, line: usize, framed: usize, len: usize, capacity: usize) {
+        let end = at + line;
+        // A position behind the line moves with it. One within it is where
+        // the request crosses the end of what is offered: it still does.
+        let moved = |pos: usize| {
+            if pos >= end {
+                pos - line + framed
+            } else {
+                pos.min(at + framed)
+            }
+        };
+        self.presented = moved(self.presented);
+        self.queued = moved(self.queued);
+        self.len = len;
+        self.free = capacity - len;
+    }
+}
+
 /// How far the request that has begun arriving, and has not all arrived, has
 /// been read: where its next argument begins, and how many are still to come.
 ///
@@ -427,6 +470,11 @@ pub struct Progress {
 impl Progress {
     /// [`next_request`], from where the last look at this request stopped.
     /// A client that has not `authenticated` is held to Redis's limits for one.
+    /// The connection loops, which keep [`Lengths`] of `buf`, look at the
+    /// first byte themselves, and read with
+    /// [`next_resp_request`](Self::next_resp_request) or
+    /// [`next_inline_request`](Self::next_inline_request).
+    #[cfg(test)]
     pub fn next_request<'a>(
         &mut self,
         buf: &'a mut Vec<u8>,
@@ -434,40 +482,68 @@ impl Progress {
         authenticated: bool,
     ) -> Result<Option<Request<'a>>, ProtocolError> {
         if buf.get(at) == Some(&b'*') {
-            if self.waiting || !authenticated {
-                if !self.whole(&buf[at..], authenticated)? {
-                    if buf.len() - at > REQUEST_MAX {
-                        crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return Err("query buffer limit exceeded".into());
-                    }
-                    self.waiting = true;
-                    self.private_query_buffer = true;
-                    return Ok(None);
-                }
-                self.clear_request_scan();
-            }
-
-            let request = if authenticated {
-                parse_request_with_progress(&buf[at..], self)?
-            } else {
-                parse_request(&buf[at..])?
-            };
-            if request.is_some() {
-                self.clear_request_scan();
-            }
-            Ok(request)
+            self.next_resp_request(buf, at, authenticated)
         } else {
-            let has_request_bytes = at < buf.len();
-            let request = next_request(buf, at);
-            if matches!(request, Ok(None)) && has_request_bytes {
+            self.next_inline_request(buf, at, &mut Lengths::default())
+        }
+    }
+
+    /// The request at `at`, which begins with `*`, from where the last look
+    /// at it stopped. A client that has not `authenticated` is held to
+    /// Redis's limits for one.
+    #[inline]
+    pub fn next_resp_request<'a>(
+        &mut self,
+        buf: &'a mut [u8],
+        at: usize,
+        authenticated: bool,
+    ) -> Result<Option<Request<'a>>, ProtocolError> {
+        if self.waiting || !authenticated {
+            if !self.whole(&buf[at..], authenticated)? {
+                if buf.len() - at > REQUEST_MAX {
+                    crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err("query buffer limit exceeded".into());
+                }
                 self.waiting = true;
                 self.private_query_buffer = true;
-            } else {
-                self.clear_request_scan();
+                return Ok(None);
             }
-            request
+            self.clear_request_scan();
         }
+
+        let request = if authenticated {
+            parse_request_with_progress(&buf[at..], self)?
+        } else {
+            parse_request(&buf[at..])?
+        };
+        if request.is_some() {
+            self.clear_request_scan();
+        }
+        Ok(request)
+    }
+
+    /// The inline request at `at` (see [`next_request`]).
+    /// `lengths`, the caller's of `buf`, are moved with what putting a
+    /// quoted request into the other form moves.
+    pub fn next_inline_request<'a>(
+        &mut self,
+        buf: &'a mut Vec<u8>,
+        at: usize,
+        lengths: &mut Lengths,
+    ) -> Result<Option<Request<'a>>, ProtocolError> {
+        let has_request_bytes = at < buf.len();
+        if let Some((line, framed)) = frame_quoted(buf, at)? {
+            lengths.rewritten(at, line, framed, buf.len(), buf.capacity());
+        }
+        let request = parse_request(&buf[at..]);
+        if matches!(request, Ok(None)) && has_request_bytes {
+            self.waiting = true;
+            self.private_query_buffer = true;
+        } else {
+            self.clear_request_scan();
+        }
+        request
     }
 
     fn waiting_for(&mut self, at: usize, left: i64) {
@@ -649,8 +725,16 @@ pub fn resize_private_query_buffer_after(
 /// of the buffer: what is between the quotes is not what the argument is.
 /// Such a request is first put, where it stands in the buffer, into the
 /// other form — a count, and each argument with its length — and read as
-/// that.
+/// that. What follows it in the buffer moves by the difference.
 pub fn next_request(buf: &mut Vec<u8>, at: usize) -> Result<Option<Request<'_>>, ProtocolError> {
+    frame_quoted(buf, at)?;
+    parse_request(&buf[at..])
+}
+
+/// Puts the inline request at `at`, if it has all arrived and has quoted
+/// arguments, into the other form where it stands (see [`next_request`]):
+/// how long its line was and how long it is now, if it did.
+fn frame_quoted(buf: &mut Vec<u8>, at: usize) -> Result<Option<(usize, usize)>, ProtocolError> {
     let pending = &buf[at..];
     if pending.first().is_some_and(|first| *first != b'*')
         && let Some(end) = memchr::memchr(b'\n', pending)
@@ -663,9 +747,11 @@ pub fn next_request(buf: &mut Vec<u8>, at: usize) -> Result<Option<Request<'_>>,
             framed.extend_from_slice(arg);
             framed.extend_from_slice(b"\r\n");
         }
+        let framed_len = framed.len();
         buf.splice(at..at + end + 1, framed);
+        return Ok(Some((end + 1, framed_len)));
     }
-    parse_request(&buf[at..])
+    Ok(None)
 }
 
 /// Line reader for *inline* commands, which — unlike RESP framing — may be
@@ -932,6 +1018,79 @@ mod inline_line_ending_tests {
                 ],
                 "in pieces of {piece}"
             );
+        }
+    }
+
+    /// Quoted inline requests one after another, each put into the other
+    /// form where it stands: the caller's lengths follow what moves, longer
+    /// and shorter, and every request is read.
+    #[test]
+    fn lengths_follow_quoted_requests_put_into_the_other_form() {
+        let escaped = "\\x41".repeat(50);
+        let sent = format!(
+            "SET \"a\" \"1\"\r\nSET b \"{escaped}\"\n*1\r\n$4\r\nPING\r\nGET 'a'\r\nECHO x\r\n"
+        );
+        let mut buf = sent.clone().into_bytes();
+        // The last request is not offered yet.
+        let unpresented = "ECHO x\r\n".len();
+        let mut lengths = Lengths {
+            len: buf.len(),
+            presented: buf.len() - unpresented,
+            queued: buf.len() + 7,
+            free: buf.capacity() - buf.len(),
+        };
+        let mut progress = Progress::default();
+        let mut at = 0;
+        let mut got = Vec::new();
+        while at < lengths.presented
+            && let Some((consumed, args)) = if buf[at] == b'*' {
+                progress.next_request(&mut buf, at, true)
+            } else {
+                progress.next_inline_request(&mut buf, at, &mut lengths)
+            }
+            .unwrap()
+        {
+            got.push(args.iter().map(|a| a.to_vec()).collect::<Vec<_>>());
+            at += consumed;
+        }
+        assert_eq!(
+            got,
+            vec![
+                vec![b"SET".to_vec(), b"a".to_vec(), b"1".to_vec()],
+                vec![b"SET".to_vec(), b"b".to_vec(), b"A".repeat(50)],
+                vec![b"PING".to_vec()],
+                vec![b"GET".to_vec(), b"a".to_vec()],
+            ]
+        );
+        assert_eq!(lengths.len, buf.len());
+        assert_eq!(lengths.presented, buf.len() - unpresented);
+        assert_eq!(lengths.queued, buf.len() + 7);
+        assert_eq!(lengths.free, buf.capacity() - buf.len());
+        assert_eq!(&buf[at..], b"ECHO x\r\n");
+    }
+
+    /// An end of what is offered within a quoted request: the request still
+    /// crosses it, and nothing after it is begun.
+    #[test]
+    fn an_end_within_a_quoted_request_stays_within_it() {
+        for line in [
+            "SET \"k\" \"v\"\r\n".to_string(),
+            format!("SET k \"{}\"\r\n", "\\x41".repeat(50)),
+        ] {
+            let mut buf = format!("{line}PING\r\n").into_bytes();
+            let mut lengths = Lengths {
+                len: buf.len(),
+                presented: 3,
+                queued: buf.len(),
+                free: buf.capacity() - buf.len(),
+            };
+            let (consumed, _) = Progress::default()
+                .next_inline_request(&mut buf, 0, &mut lengths)
+                .unwrap()
+                .unwrap();
+            assert!(lengths.presented <= consumed, "{line}");
+            assert_eq!(lengths.len, buf.len());
+            assert_eq!(&buf[consumed..], b"PING\r\n");
         }
     }
 
