@@ -83,6 +83,63 @@ The full command surface, filters, hybrid search and edge cases are in **[COMMAN
   the same `EF_RUNTIME`.
 - Measured numbers are in [PERFORMANCE.md](PERFORMANCE.md#vector-index-builds).
 
+## `GEOSHAPE` fields
+
+A `GEOSHAPE` field holds a shape in WKT, as in Redis 8.10: `POINT(x y)` or
+`POLYGON((x y, …), (hole), …)`, nothing else (`LINESTRING`, `MULTI…` and the
+rest are refused). Its coordinate system follows the type:
+`GEOSHAPE FLAT` (the plane) or `GEOSHAPE SPHERICAL` (the default: `lon lat` in
+degrees). It takes `SORTABLE`, `NOINDEX` and `INDEXMISSING`.
+
+```
+FT.CREATE shapes ON HASH PREFIX 1 shape: SCHEMA geom GEOSHAPE FLAT
+HSET shape:1 geom "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))"
+FT.SEARCH shapes "@geom:[WITHIN $area]" PARAMS 2 area "POLYGON((-1 -1, 11 -1, 11 11, -1 11, -1 -1))" DIALECT 2
+```
+
+- **Queries:** `@field:[WITHIN $p]`, `[CONTAINS $p]`, `[INTERSECTS $p]` and
+  `[DISJOINT $p]`, the shape always a parameter, from `DIALECT 2` on. In
+  dialect 1 (the default, `search-default-dialect`) and with the WKT written
+  in the query, the clause is a syntax error, as in Redis. `WITHIN` and
+  `CONTAINS` do not count a point on an edge or a corner: such a point
+  intersects the shape but is not within it. A point is never within, nor
+  contains, another point. A shape clause scores 0.
+- **Values that are no shape:** a HASH value that is not WKT, a polygon that
+  crosses itself, has a spike, has no area, or has a hole outside it or
+  inside another hole, leaves its document in the index without a shape in
+  that field, and counts as a failure in `FT.INFO`'s
+  `hash_indexing_failures`, with Redis's error. `POINT EMPTY` is refused too
+  (Redis keeps it, with coordinates of no use). On JSON the field takes a
+  string; a number, boolean, object or array (even of strings) leaves the
+  whole document out of the index, as in Redis.
+- **Edges and rounding:** a point a rounding step from an edge is on it; the
+  step grows with the coordinates, so near 1e9 a point 1e-7 inside an edge
+  is on it, as in Redis.
+- **SPHERICAL:** an edge is the shorter great-circle arc between its points,
+  so a polygon with an edge across the antimeridian is the narrow one there.
+  Coordinates are not range checked, as in Redis. Redis measures edges on
+  the WGS84 ellipsoid with an approximation; the two can decide a point
+  within about 0.01 degree of a long edge differently (north of the edge
+  from `0 60` to `90 60`, Redis puts it near latitude 67.8 at longitude 45,
+  the great circle at 67.79). A SPHERICAL polygon must fit within 89 degrees
+  of the middle of its points, and two shapes a query compares must fit
+  within 89 degrees of one point, or the write fails, or the query answers
+  an error.
+- **Limits:** a shape has at most 32,768 points. Checking a polygon compares
+  at most 16,777,216 pairs of its segments. A query's shape clause takes at
+  most 268,435,456 steps (segment pairs and point tests) over the documents
+  it measures, `TIMEOUT 0` too, and answers an error past that; a `TIMEOUT`
+  ends it sooner, with `Timeout limit was reached`. Bounding boxes come
+  first: a document whose box rules it out costs no measuring.
+- **Storage:** each document's shape is parsed once, when it is written, and
+  kept with the document's other postings; a query reads no WKT of the
+  documents it measures. The shapes are counted in the index's memory
+  (`used_memory`, `maxmemory`) and in `FT.INFO`'s `postings_shape_bytes`
+  and `geoshapes_sz_mb`. `FT.INFO` lists the field as `type GEOSHAPE
+  coord_system FLAT`; `FT.EXPLAIN` writes the clause `GEOSHAPE{2 <wkt>}`,
+  the number being the predicate (1 `CONTAINS`, 2 `WITHIN`, 3 `DISJOINT`,
+  4 `INTERSECTS`).
+
 ## Persistence and restarts
 
 - Native snapshots (**`dump.kdb`**) store the **keys**, the **index schemas**, and, when you **`SAVE` / `BGSAVE`** with indexes populated, the **HNSW graph** of each vector field, so search quality after a restart matches the graph you had before shutdown.

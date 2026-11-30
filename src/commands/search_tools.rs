@@ -775,6 +775,10 @@ fn explain_filter(filter: &Filter, text_fields: usize, depth: usize, out: &mut V
             "{pad}GEO {field}:{{{lon:.6},{lat:.6} --> {:.6} {unit}}}",
             crate::geohash::from_meters(*radius_m, unit)
         )),
+        // As Redis writes it: the predicate's number, and the shape.
+        Filter::GeoShape { predicate, wkt, .. } => {
+            out.push(format!("{pad}GEOSHAPE{{{} {wkt}}}", predicate.code()))
+        }
         Filter::NumericNot { field, value } => {
             out.push(format!("{pad}NOT{{"));
             out.push(format!(
@@ -839,6 +843,9 @@ fn query_options(cmd: &[&[u8]]) -> Result<filter::QueryOptions, String> {
                 .filter(|n| (1..=4).contains(n))
                 .unwrap_or(0),
         ),
+        // Read to be shown, not run: a GEOSHAPE clause measures nothing.
+        deadline: None,
+        skip_shapes: true,
     };
     if let Some(at) = cmd.iter().skip(3).position(|a| is(a, "LANGUAGE")) {
         let name = cmd.get(at + 4).map(|a| text(a)).unwrap_or_default();
@@ -955,6 +962,7 @@ fn iterator_profile(filter: &Filter, reads: i64) -> Vec<u8> {
             node("NUMERIC", Some(format!("!= {}", bound(*value))), vec![])
         }
         Filter::VectorRange { .. } => node("VECTOR", None, vec![]),
+        Filter::GeoShape { wkt, .. } => node("GEOSHAPE", Some(wkt.clone()), vec![]),
         Filter::Geo { lon, lat, .. } => {
             node("GEO", Some(format!("{lon},{lat} - {lon},{lat}")), vec![])
         }

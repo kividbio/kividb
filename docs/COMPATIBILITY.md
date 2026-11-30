@@ -343,8 +343,12 @@ other files:
   removed elements are used again), and `vset-uid` numbers the sets a
   process has made, loaded, restored or copied: a `COPY` has a number of
   its own. A set that shrinks under 2,048 elements lets go of its graph.
-- Search: `GEOSHAPE` fields are refused, and so is `SORTBY` on a `GEO` field
-  (Redis orders by the geohash). `GEO` fields, `@field:[lon lat radius unit]`
+- Search: `SORTBY` on a `GEO` field is refused (Redis orders by the
+  geohash). `GEOSHAPE` fields answer as in Redis 8.10 (`POINT` and `POLYGON`,
+  `FLAT` and `SPHERICAL`, the four predicates from dialect 2 on); a
+  SPHERICAL edge is a great-circle arc, where Redis measures it on the
+  ellipsoid, and `POINT EMPTY` is refused (see [SEARCH.md](SEARCH.md)).
+  `GEO` fields, `@field:[lon lat radius unit]`
   and `GEOFILTER` answer as in Redis 8.10, a document whose `GEO` field holds
   no point being left out of the index and counted in
   `hash_indexing_failures`; FT.INFO reports the failures under `Index

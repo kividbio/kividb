@@ -527,7 +527,7 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .filter(|f| {
             matches!(
                 f.field_type,
-                FieldType::Tag | FieldType::Numeric | FieldType::Geo
+                FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. }
             )
         })
         .cloned()
@@ -559,6 +559,10 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .fields
         .iter()
         .any(|f| matches!(f.field_type, FieldType::Geo));
+    def.has_shape = def
+        .fields
+        .iter()
+        .any(|f| matches!(f.field_type, FieldType::GeoShape { .. }));
     // An index of vectors alone that is given its first TEXT, TAG or
     // NUMERIC field counts its documents by their ids from here on: each
     // is given one below, whatever was added and with SKIPINITIALSCAN too.
@@ -749,6 +753,15 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 .filter(|n| (1..=4).contains(n))
                 .unwrap_or(0),
         ),
+        // A GEOSHAPE clause measures the shapes as the query is read: by
+        // the query's `TIMEOUT`.
+        deadline: crate::commands::search::search_deadline(
+            crate::commands::aggregate_pipeline::option_at(cmd, 3, "TIMEOUT")
+                .and_then(|at| cmd.get(at + 1))
+                .and_then(|a| std::str::from_utf8(a).ok())
+                .and_then(|s| s.parse::<u64>().ok()),
+        ),
+        skip_shapes: false,
     };
     if let Some(at) = option("LANGUAGE") {
         match value_of(at).and_then(crate::vector::stem::Language::parse) {

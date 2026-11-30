@@ -111,6 +111,13 @@ const SCHEMA_FIELD_VECTOR: u8 = 3;
 /// know, which makes them refuse the image rather than load the field as
 /// TEXT.
 const SCHEMA_FIELD_GEO: u8 = 4;
+/// A GEOSHAPE field (#1096). As for GEO, the field-options section also
+/// carries [`GEOSHAPE_FIELD_MARKER`] for it, followed by its coordinate
+/// system (`FLAT` or `SPHERICAL`): a reader that does not know the type
+/// takes the byte for TEXT and refuses the image at that option.
+const SCHEMA_FIELD_GEOSHAPE: u8 = 5;
+/// The option word that marks a GEOSHAPE field (see [`SCHEMA_FIELD_GEOSHAPE`]).
+const GEOSHAPE_FIELD_MARKER: &str = "GEOSHAPE";
 /// The first option word, after `AS name`, of a GEO field in the
 /// field-options section (see [`SCHEMA_FIELD_GEO`]).
 const GEO_FIELD_MARKER: &str = "GEO";
@@ -1875,10 +1882,10 @@ fn write_kdb_field_options_section(
         .map(|(_, def)| def)
         .filter(|def| {
             def.stopwords.is_some()
-                || def
-                    .fields
-                    .iter()
-                    .any(|f| f.options != plain || matches!(f.field_type, FieldType::Geo))
+                || def.fields.iter().any(|f| {
+                    f.options != plain
+                        || matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. })
+                })
         })
         .collect();
     if defs.is_empty() {
@@ -1904,6 +1911,10 @@ fn write_kdb_field_options_section(
             let mut words = field.options.words(&field.field_type);
             if matches!(field.field_type, FieldType::Geo) {
                 words.insert(0, GEO_FIELD_MARKER.to_string());
+            }
+            if let FieldType::GeoShape { flat } = field.field_type {
+                words.insert(0, if flat { "FLAT" } else { "SPHERICAL" }.to_string());
+                words.insert(0, GEOSHAPE_FIELD_MARKER.to_string());
             }
             if let Some(alias) = &field.options.alias {
                 words.insert(0, alias.clone());
@@ -1974,6 +1985,30 @@ fn read_field_options_section(r: &mut impl Read, schemas: &mut [IndexSchema]) ->
                         "GEO field `{field_name}` without its marker in the field options"
                     )));
                 }
+            }
+            // A GEOSHAPE field's marker and coordinate system.
+            if let FieldType::GeoShape { flat } = &mut field.field_type {
+                let system = match words.as_slice() {
+                    [marker, system, ..] if *marker == GEOSHAPE_FIELD_MARKER.as_bytes() => {
+                        system.to_vec()
+                    }
+                    _ => {
+                        return Err(bad(format!(
+                            "GEOSHAPE field `{field_name}` without its marker in the field options"
+                        )));
+                    }
+                };
+                *flat = match system.as_slice() {
+                    b"FLAT" => true,
+                    b"SPHERICAL" => false,
+                    other => {
+                        return Err(bad(format!(
+                            "GEOSHAPE field `{field_name}` with coordinate system `{}`",
+                            String::from_utf8_lossy(other)
+                        )));
+                    }
+                };
+                words.drain(..2);
             }
             let mut at = 0usize;
             options
@@ -2079,6 +2114,8 @@ fn write_index_schema(w: &mut impl Write, def: &crate::vector::IndexDef) -> io::
             FieldType::Tag => w.write_all(&[SCHEMA_FIELD_TAG])?,
             FieldType::Numeric => w.write_all(&[SCHEMA_FIELD_NUMERIC])?,
             FieldType::Geo => w.write_all(&[SCHEMA_FIELD_GEO])?,
+            // The coordinate system is in the field options section.
+            FieldType::GeoShape { .. } => w.write_all(&[SCHEMA_FIELD_GEOSHAPE])?,
             // The type is in the vector types section.
             FieldType::Vector {
                 algo, dim, metric, ..
@@ -3441,6 +3478,8 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
             SCHEMA_FIELD_TAG => FieldType::Tag,
             SCHEMA_FIELD_NUMERIC => FieldType::Numeric,
             SCHEMA_FIELD_GEO => FieldType::Geo,
+            // FLAT or SPHERICAL, from the field options section.
+            SCHEMA_FIELD_GEOSHAPE => FieldType::GeoShape { flat: false },
             SCHEMA_FIELD_VECTOR => {
                 let mut algo_buf = [0u8];
                 r.read_exact(&mut algo_buf)?;

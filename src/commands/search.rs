@@ -154,10 +154,19 @@ pub(crate) fn parse_schema_fields(
             "NUMERIC" => FieldType::Numeric,
             "VECTOR" => parse_vector_spec(&name, cmd, i)?,
             "GEO" => FieldType::Geo,
+            // `GEOSHAPE [FLAT | SPHERICAL]`, SPHERICAL if neither is given.
             "GEOSHAPE" => {
-                return Err(format!(
-                    "Field `{name}`: {type_word} fields are not supported"
-                ));
+                let flat = match cmd.get(*i).map(|a| text(a).to_ascii_uppercase()).as_deref() {
+                    Some("FLAT") => Some(true),
+                    Some("SPHERICAL") => Some(false),
+                    _ => None,
+                };
+                if flat.is_some() {
+                    *i += 1;
+                }
+                FieldType::GeoShape {
+                    flat: flat.unwrap_or(false),
+                }
             }
             other => {
                 // The usual cause: an option that the previous field's type
@@ -211,6 +220,10 @@ fn describe_field(field: &SchemaField, valkey: bool) -> Vec<Vec<u8>> {
         resp_bulk_str("type"),
         resp_bulk_str(field.type_name()),
     ];
+    if let FieldType::GeoShape { flat } = field.field_type {
+        out.push(resp_bulk_str("coord_system"));
+        out.push(resp_bulk_str(if flat { "FLAT" } else { "SPHERICAL" }));
+    }
     if valkey
         && let FieldType::Vector {
             algo,
@@ -676,11 +689,19 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
         put("postings_ids_bytes", resp_integer(bytes.ids as i64));
         put("postings_tag_bytes", resp_integer(bytes.tags as i64));
         put("postings_numeric_bytes", resp_integer(bytes.numbers as i64));
+        // The GEOSHAPE fields' parsed shapes, as Redis names their size.
+        if def.has_shape {
+            put("postings_shape_bytes", resp_integer(bytes.shapes as i64));
+            put(
+                "geoshapes_sz_mb",
+                resp_bulk_str(&(bytes.shapes as f64 / (1024.0 * 1024.0)).to_string()),
+            );
+        }
     }
     // The documents left out (a GEO field holding no point), and what
     // keeping their keys costs. A GEO field's postings are counted in
     // `postings_numeric_bytes`.
-    if def.has_geo {
+    if def.refuses() {
         put("refused_docs", resp_integer(def.refusals.len() as i64));
         put(
             "refused_docs_bytes",
@@ -1247,6 +1268,9 @@ fn resolve(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
             radius_m,
             ..
         } => known(p.geo_within(field, *lon, *lat, *radius_m)),
+        Filter::GeoShape {
+            field, verdicts, ..
+        } => known(p.shape_matching(field, verdicts)),
         Filter::Text { .. } | Filter::Phrase { .. } => match candidates(filter, def) {
             Some((ids, true)) => Cand::Exact(ids),
             Some((ids, false)) => Cand::Superset(ids),
@@ -1829,6 +1853,7 @@ fn every_match_scores_the_same(
             Filter::MatchNone
             | Filter::Numeric { .. }
             | Filter::NumericNot { .. }
+            | Filter::GeoShape { .. }
             | Filter::Not(_) => true,
             Filter::MatchAll => !lengths,
             Filter::Tag {
@@ -2670,6 +2695,11 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
         .ok_or_else(|| no_such_index(index_name))?;
     let mut options = args.query;
     options.dialect = crate::commands::search_tools::dialect_or_default(options.dialect);
+    // A GEOSHAPE clause measures the index's shapes as the query is read:
+    // by `TIMEOUT`, and not on a coordinator, which only hands it on.
+    options.deadline = deadline;
+    options.skip_shapes = !(SHARD.with(|s| s.get()) || crate::cluster::search::is_forwarded(ctx))
+        && crate::cluster::search::coordinates(ctx);
     // Redis orders by a GEO field's geohash; not done here yet (#1004).
     if let Some((name, _)) = &args.sortby
         && def
@@ -3921,10 +3951,18 @@ mod tests {
                 .unwrap_err()
                 .contains("single")
         );
+        // `GEOSHAPE [FLAT | SPHERICAL]`, SPHERICAL by default (#1096).
+        let system = |w: &[&str]| match words(w).unwrap()[0].field_type {
+            FieldType::GeoShape { flat } => flat,
+            ref other => panic!("{other:?}"),
+        };
+        assert!(!system(&["f", "GEOSHAPE"]));
+        assert!(!system(&["f", "GEOSHAPE", "SPHERICAL"]));
+        assert!(system(&["f", "GEOSHAPE", "flat", "SORTABLE"]));
         assert!(
-            words(&["f", "GEOSHAPE"])
+            words(&["f", "GEOSHAPE", "FLAT", "SPHERICAL"])
                 .unwrap_err()
-                .contains("not supported")
+                .contains("SPHERICAL")
         );
         assert!(words(&["f", "GEO"]).is_ok());
     }
