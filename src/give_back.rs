@@ -306,7 +306,9 @@ fn run() {
         std::thread::sleep(TICK);
         let now = activity();
         // Saturating: `CONFIG RESETSTAT` sets the counters back.
-        let rate = now.saturating_sub(last).saturating_mul(TICKS_A_SECOND as u64);
+        let rate = now
+            .saturating_sub(last)
+            .saturating_mul(TICKS_A_SECOND as u64);
         last = now;
         if quiet_after_busy(&mut quiet, rate, crate::lazyfree::pending_objects()) && enabled() {
             mimalloc_workers::tell_workers();
@@ -443,7 +445,10 @@ mod mimalloc_workers {
             let now = *told.borrow_and_update();
             hand_back_here(now);
             let until = Instant::now() + SPREAD_FOR;
-            while done_for(now) < workers && Instant::now() < until && !told.has_changed().unwrap_or(true) {
+            while done_for(now) < workers
+                && Instant::now() < until
+                && !told.has_changed().unwrap_or(true)
+            {
                 tokio::task::yield_now().await;
                 hand_back_here(now);
             }
@@ -495,7 +500,9 @@ mod tests {
         rates.extend([150; 40]);
         assert_eq!(run(&rates), 1);
         // A rate that keeps touching the mark: never quiet for two seconds.
-        let rates: Vec<u64> = (0..40).map(|n| if n % 4 == 0 { BUSY_OPS } else { 0 }).collect();
+        let rates: Vec<u64> = (0..40)
+            .map(|n| if n % 4 == 0 { BUSY_OPS } else { 0 })
+            .collect();
         assert_eq!(run(&rates), 0);
         // Two busy periods, each followed by quiet: twice.
         let mut rates = vec![BUSY_OPS];
