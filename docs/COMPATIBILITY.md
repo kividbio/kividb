@@ -347,7 +347,9 @@ other files:
   geohash). `GEOSHAPE` fields answer as in Redis 8.10 (`POINT` and `POLYGON`,
   `FLAT` and `SPHERICAL`, the four predicates from dialect 2 on); a
   SPHERICAL edge is a great-circle arc, where Redis measures it on the
-  ellipsoid, and `POINT EMPTY` is refused (see [SEARCH.md](SEARCH.md)).
+  ellipsoid, a SPHERICAL polygon reaches at most 44.5 degrees from the
+  middle of its points, a query has at most 16 shape clauses, and
+  `POINT EMPTY` is refused (see [SEARCH.md](SEARCH.md)).
   `GEO` fields, `@field:[lon lat radius unit]`
   and `GEOFILTER` answer as in Redis 8.10, a document whose `GEO` field holds
   no point being left out of the index and counted in

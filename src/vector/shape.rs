@@ -8,24 +8,39 @@
 // is the shorter great-circle arc between its points. Two spherical shapes
 // are compared in the gnomonic projection about a point near both, which
 // maps great circles to straight lines: the planar tests are then exact for
-// them. That needs both shapes within 89 degrees of that point, so a
-// spherical polygon must fit within 89 degrees of the middle of its points.
+// them. That needs both shapes within 89 degrees of that point: so a
+// SPHERICAL polygon, stored or queried, must fit within `SPHERE_REACH_DEG`
+// (44.5) degrees of the middle of its points, and any two that may meet
+// then fit within 89 degrees of a point between them.
 //
 // Work is bounded: a shape has at most `MAX_POINTS` points, the check of a
-// polygon's validity at most `CHECK_STEPS` segment pairs, and a query's
-// predicate at most `QUERY_STEPS` steps over all the documents it measures
-// (see `Budget`), whatever `TIMEOUT` says; a `TIMEOUT` stops it sooner.
+// polygon's validity at most `CHECK_STEPS` steps, and a query's shape
+// clauses, all of them together, at most `QUERY_STEPS` steps over all the
+// documents they measure (see `Budget`), whatever `TIMEOUT` says; a `TIMEOUT`
+// stops them sooner. A query has at most `MAX_CLAUSES` shape clauses, and
+// what they keep of their answers at most `VERDICT_BYTES`.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 /// The most points a shape may have, over all its rings.
 pub const MAX_POINTS: usize = 32_768;
-/// The most pairs of segments a polygon's validity check may compare.
+/// The most steps a polygon's validity check may take: pairs of segments
+/// compared, and segments a hole's point is located by.
 const CHECK_STEPS: u64 = 1 << 24;
-/// The most steps one query's shape clause may take over all the shapes it
-/// measures: segment pairs compared, and segments a point is located by.
+/// The most steps one query's shape clauses together may take over all the
+/// shapes they measure: shapes looked at, segment pairs compared, and
+/// segments a point is located by.
 pub const QUERY_STEPS: u64 = 1 << 28;
+/// The most shape clauses one query may have.
+pub const MAX_CLAUSES: usize = 16;
+/// The most bytes one query's shape clauses may keep of their answers
+/// ([`Verdicts`]) while it runs.
+pub const VERDICT_BYTES: usize = 64 << 20;
+/// How far from the middle of its points a SPHERICAL polygon may reach.
+pub const SPHERE_REACH_DEG: f64 = 44.5;
+/// Shapes copied out of the postings in one hold of their lock.
+const BATCH: usize = 4096;
 
 /// What a shape clause asks of a document's shape, numbered as `FT.EXPLAIN`
 /// numbers them (`GEOSHAPE{2 …}` is `WITHIN`).
@@ -126,25 +141,12 @@ impl Kept {
     }
 }
 
-/// The digest of a value: what a query's verdicts are looked up by.
+/// The digest of a value: what a query's verdicts are looked up by. Seeded
+/// at random when the process starts; it never leaves the process.
 pub fn digest(raw: &[u8]) -> u128 {
     use std::sync::LazyLock;
-    static A: LazyLock<ahash::RandomState> = LazyLock::new(|| {
-        ahash::RandomState::with_seeds(
-            0x243f_6a88_85a3_08d3,
-            0x1319_8a2e_0370_7344,
-            0xa409_3822_299f_31d0,
-            0x082e_fa98_ec4e_6c89,
-        )
-    });
-    static B: LazyLock<ahash::RandomState> = LazyLock::new(|| {
-        ahash::RandomState::with_seeds(
-            0x4528_21e6_38d0_1377,
-            0xbe54_66cf_34e9_0c6c,
-            0xc0ac_29b7_c97c_50dd,
-            0x3f84_d5b5_b547_0917,
-        )
-    });
+    static A: LazyLock<ahash::RandomState> = LazyLock::new(ahash::RandomState::new);
+    static B: LazyLock<ahash::RandomState> = LazyLock::new(ahash::RandomState::new);
     (u128::from(A.hash_one(raw)) << 64) | u128::from(B.hash_one(raw))
 }
 
@@ -244,10 +246,11 @@ pub fn parse(raw: &[u8], flat: bool) -> Result<Shape, String> {
         .iter()
         .map(|r| r.iter().map(|&p| unit(p)).collect())
         .collect();
-    let (centre, radius) = cap(&rings[0]).ok_or_else(|| {
-        "invalid geometry: a SPHERICAL polygon must fit within 89 degrees of the middle of its \
-         points"
-            .to_string()
+    let (centre, radius) = cap(&rings[0], SPHERE_REACH_DEG.to_radians()).ok_or_else(|| {
+        format!(
+            "invalid geometry: a SPHERICAL polygon must fit within {SPHERE_REACH_DEG} degrees of \
+             the middle of its points"
+        )
     })?;
     let plane = Gnomonic::at(centre);
     let projected: Vec<Vec<P>> = rings
@@ -456,6 +459,8 @@ fn check_polygon(rings: &[Vec<P>], at: &dyn Fn(P) -> P) -> Result<(P, [f64; 4]),
     }
     segments.sort_by(|x, y| x.2[0].min(x.3[0]).total_cmp(&y.2[0].min(y.3[0])));
     let mut steps = 0u64;
+    let too_complex =
+        || format!("the shape is too complex to check: more than {CHECK_STEPS} steps");
     for (k, &(r1, i1, a, b)) in segments.iter().enumerate() {
         let max_x = a[0].max(b[0]);
         let tol = tolerance(&[a, b]);
@@ -465,9 +470,7 @@ fn check_polygon(rings: &[Vec<P>], at: &dyn Fn(P) -> P) -> Result<(P, [f64; 4]),
             }
             steps += 1;
             if steps > CHECK_STEPS {
-                return Err(format!(
-                    "the shape is too complex to check: more than {CHECK_STEPS} pairs of segments"
-                ));
+                return Err(too_complex());
             }
             let relation = segment_relation(a, b, c, d);
             if matches!(relation, Relation::Apart) {
@@ -497,24 +500,43 @@ fn check_polygon(rings: &[Vec<P>], at: &dyn Fn(P) -> P) -> Result<(P, [f64; 4]),
             }
         }
     }
-    // Holes: inside the outer ring, and none inside another.
-    let inside_ring = |p: P, ring: &[P]| -> Option<bool> {
-        if ring_has_on(p, ring) {
-            None
-        } else {
-            Some(crossings(p, ring))
+    // Holes: inside the outer ring, and none inside another. A hole's first
+    // point off `ring` says which side of it the hole is on (the rings do
+    // not cross: checked above); each point tried costs `ring`'s length.
+    // Only holes whose boxes meet are compared, in a sweep by least x.
+    let mut off = |hole: &[P], ring: &[P]| -> Result<Option<bool>, String> {
+        for &p in hole {
+            steps += 2 * ring.len() as u64;
+            if steps > CHECK_STEPS {
+                return Err(too_complex());
+            }
+            if !ring_has_on(p, ring) {
+                return Ok(Some(crossings(p, ring)));
+            }
         }
+        Ok(None)
     };
-    let off = |hole: &[P], ring: &[P]| hole.iter().find_map(|&p| inside_ring(p, ring));
-    for (h, hole) in rings.iter().enumerate().skip(1) {
-        if off(hole, &rings[0]) == Some(false) {
+    for hole in &rings[1..] {
+        if off(hole, &rings[0])? == Some(false) {
             return Err(
                 "invalid geometry: Geometry has interior rings defined outside the outer boundary"
                     .into(),
             );
         }
-        for (g, other) in rings.iter().enumerate().skip(1) {
-            if g != h && off(hole, other) == Some(true) {
+    }
+    let mut holes: Vec<(usize, [f64; 4])> =
+        (1..rings.len()).map(|h| (h, bbox_of(&rings[h]))).collect();
+    holes.sort_by(|x, y| x.1[0].total_cmp(&y.1[0]));
+    for (k, &(h, hb)) in holes.iter().enumerate() {
+        for &(g, gb) in &holes[k + 1..] {
+            if gb[0] > hb[2] {
+                break;
+            }
+            if !boxes_meet(hb, gb) {
+                continue;
+            }
+            if off(&rings[h], &rings[g])? == Some(true) || off(&rings[g], &rings[h])? == Some(true)
+            {
                 return Err("invalid geometry: Geometry has nested interior rings".into());
             }
         }
@@ -928,14 +950,14 @@ fn angle(a: V, b: V) -> f64 {
 const REACH: f64 = 89.0 * std::f64::consts::PI / 180.0;
 
 /// The middle of `points` and the angle from it to the farthest, if that is
-/// within [`REACH`].
-fn cap(points: &[V]) -> Option<(V, f64)> {
+/// within `reach` (radians).
+fn cap(points: &[V], reach: f64) -> Option<(V, f64)> {
     let sum = points
         .iter()
         .fold([0.0; 3], |s, v| [s[0] + v[0], s[1] + v[1], s[2] + v[2]]);
     let centre = normalize(sum)?;
     let radius = points.iter().map(|&v| angle(centre, v)).fold(0.0, f64::max);
-    (radius <= REACH).then_some((centre, radius))
+    (radius <= reach).then_some((centre, radius))
 }
 
 /// The gnomonic projection about a point: great circles become lines.
@@ -992,9 +1014,11 @@ impl Gnomonic {
 
 // ── A query's clause ─────────────────────────────────────────────────────────
 
-/// What one query may spend on its shape clause: [`QUERY_STEPS`] steps, and
-/// its `TIMEOUT`, if it has one.
+/// What a query may spend on its shape clauses, one for all of them: its
+/// steps ([`Allowance`]), and its `TIMEOUT`, if it has one.
+#[derive(Debug)]
 pub struct Budget {
+    steps: u64,
     left: u64,
     deadline: Option<Instant>,
     calls: u32,
@@ -1002,10 +1026,49 @@ pub struct Budget {
 
 pub const TIMED_OUT: &str = "Timeout limit was reached";
 
-impl Budget {
-    pub fn new(deadline: Option<Instant>) -> Self {
+/// What one parse of a query may give its shape clauses, together: steps,
+/// clauses, and bytes of answers. A command that parses two queries
+/// (`FT.HYBRID`) gives each half; one run alone, with every other command
+/// waiting for it (in `MULTI`/`EXEC`, or a script run alone), a sixteenth
+/// of the steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Allowance {
+    pub steps: u64,
+    pub clauses: usize,
+    pub bytes: usize,
+}
+
+impl Default for Allowance {
+    fn default() -> Self {
         Self {
-            left: QUERY_STEPS,
+            steps: QUERY_STEPS,
+            clauses: MAX_CLAUSES,
+            bytes: VERDICT_BYTES,
+        }
+    }
+}
+
+impl Allowance {
+    /// Half of each: for one of two parses of one command.
+    pub fn half(self) -> Self {
+        Self {
+            steps: self.steps / 2,
+            clauses: self.clauses.div_ceil(2),
+            bytes: self.bytes / 2,
+        }
+    }
+}
+
+impl Budget {
+    #[cfg(test)]
+    pub fn new(deadline: Option<Instant>) -> Self {
+        Self::with_steps(QUERY_STEPS, deadline)
+    }
+
+    pub fn with_steps(steps: u64, deadline: Option<Instant>) -> Self {
+        Self {
+            steps,
+            left: steps,
             deadline,
             calls: 0,
         }
@@ -1015,8 +1078,9 @@ impl Budget {
         let steps = steps as u64;
         if steps > self.left {
             return Err(format!(
-                "SEARCH_GENERIC Geoshape query needs more than {QUERY_STEPS} steps: use a smaller \
-                 shape or narrow the query"
+                "SEARCH_GENERIC Geoshape query needs more than {} steps: use a smaller shape or \
+                 narrow the query",
+                self.steps
             ));
         }
         self.left -= steps;
@@ -1095,23 +1159,28 @@ fn relate(
                 radius: r2,
             },
         ) => {
-            // Projected about whichever of the two middles, or the point
-            // between them, keeps both nearest.
+            // Projected about the point between the two middles that is as
+            // far from each, with its radius, as from the other: both then
+            // lie within (d + r1 + r2) / 2 of it, which caps that meet
+            // (d <= r1 + r2) and radii of at most `SPHERE_REACH_DEG` (as
+            // `parse` makes every SPHERICAL shape) keep within 89 degrees.
             let reach = |c: V| (angle(c, *c1) + r1).max(angle(c, *c2) + r2);
-            let mut candidates = vec![*c1, *c2];
-            if let Some(mid) = normalize([c1[0] + c2[0], c1[1] + c2[1], c1[2] + c2[2]]) {
-                candidates.push(mid);
-            }
-            let centre = candidates
-                .into_iter()
-                .min_by(|a, b| reach(*a).total_cmp(&reach(*b)))
-                .unwrap_or(*c1);
+            let apart = angle(*c1, *c2);
+            let centre = if apart < 1e-12 {
+                *c1
+            } else {
+                let t = (((r2 - r1) / apart + 1.0) / 2.0).clamp(0.0, 1.0);
+                let (a, b) = (((1.0 - t) * apart).sin(), (t * apart).sin());
+                normalize([
+                    c1[0] * a + c2[0] * b,
+                    c1[1] * a + c2[1] * b,
+                    c1[2] * a + c2[2] * b,
+                ])
+                .unwrap_or(*c1)
+            };
             if reach(centre) > REACH {
-                return Err(
-                    "SEARCH_VALUE_BAD Error querying geoshape index: SPHERICAL shapes are compared \
-                     within 89 degrees of a common point, and these are farther apart"
-                        .into(),
-                );
+                // Not met with the limits `parse` keeps: decided as apart.
+                return Ok(predicate == Predicate::Disjoint);
             }
             let plane = Gnomonic::at(centre);
             if let (Spherical::Point(p), Spherical::Point(q)) = (d, q) {
@@ -1128,40 +1197,64 @@ fn relate(
     }
 }
 
-/// What a shape clause found: the documents whose kept shapes stand in the
-/// predicate to the query's shape, as the index held them when the clause
-/// was read, and the digests of their values.
+/// What a shape clause found: the ids of the documents whose kept shapes
+/// stand in the predicate to the query's shape, as the index held them when
+/// the clause was read, and the digests of their values, sorted. A bit and
+/// 16 bytes a match.
 ///
 /// A document is matched by the clause if its value is one of these (see
-/// `filter::eval`), or by its id if its id still holds the very shape
-/// measured (`postings::Postings::shape_matching`). A value written after
-/// the clause was read matches only if it is the same value as one that
-/// does: the clause answers for the index as it was when the query began.
+/// `filter::eval`), or by its id if the shape its id holds now is of one of
+/// these values (`postings::Postings::shape_matching`). A value written
+/// after the clause was read matches only if it is the same value as one
+/// that does: the clause answers for the index as it was when the query
+/// began.
 #[derive(Debug, Default)]
 pub struct Verdicts {
-    matched: Vec<(u32, Arc<Kept>)>,
-    digests: ahash::AHashSet<u128>,
+    ids: super::postings::Bits,
+    digests: Vec<u128>,
 }
 
 impl Verdicts {
     /// Whether a document whose field holds `raw` matches.
     #[inline]
     pub fn admits(&self, raw: &[u8]) -> bool {
-        !self.digests.is_empty() && self.digests.contains(&digest(raw))
+        !self.digests.is_empty() && self.holds(digest(raw))
     }
 
-    /// The documents matched, by id, with the shape each was matched by.
-    pub fn matched(&self) -> &[(u32, Arc<Kept>)] {
-        &self.matched
+    /// Whether a value of this digest matches.
+    #[inline]
+    pub fn holds(&self, digest: u128) -> bool {
+        self.digests.binary_search(&digest).is_ok()
+    }
+
+    /// The ids of the documents matched.
+    pub fn ids(&self) -> &super::postings::Bits {
+        &self.ids
+    }
+
+    fn bytes(&self) -> usize {
+        self.ids.bytes() + self.digests.capacity() * std::mem::size_of::<u128>()
     }
 }
 
+/// The answer when a query's shape clauses would keep more than
+/// [`VERDICT_BYTES`] (or its share of them).
+pub fn too_many(bytes: usize) -> String {
+    format!(
+        "SEARCH_GENERIC Geoshape query matches more documents than its {bytes} bytes of answers \
+         hold: narrow the query"
+    )
+}
+
 /// The documents of `def` whose shape in `field` stands in `predicate` to
-/// `query`.
+/// `query`, measured within `budget` (the query's, for all its shape
+/// clauses), keeping at most `room` bytes of answers (taken off `room`).
 ///
-/// Locks: the caller may hold the index map's read lock; this takes the
-/// postings' read lock only to copy out the shapes to measure (an `Arc`
-/// each), and lets go of it before any is measured. No shard lock is taken
+/// Locks: the caller may hold the index map's read lock. This takes the
+/// postings' read lock only to copy out the next [`BATCH`] ids' shapes (an
+/// `Arc` each), and lets go of it before any of them is looked at: every
+/// test, the bounding box's too, runs with no lock of the index held, and
+/// is counted against `budget` and its deadline. No shard lock is taken
 /// here, and none is held: a walk that holds a shard and waits for the
 /// postings' write lock, a write (which never waits for the postings: it
 /// queues), and this clause cannot wait on one another.
@@ -1170,32 +1263,47 @@ pub fn resolve(
     field: &str,
     predicate: Predicate,
     query: &Shape,
-    deadline: Option<Instant>,
+    budget: &mut Budget,
+    room: &mut usize,
 ) -> Result<Verdicts, String> {
     let mut out = Verdicts::default();
-    let mut measure: Vec<(u32, Arc<Kept>)> = Vec::new();
-    {
-        let postings = def.postings.read();
-        let Some(shapes) = postings.shapes(field) else {
-            return Ok(out);
+    let mut start = 0usize;
+    loop {
+        let batch: Vec<(u32, Arc<Kept>)> = {
+            let postings = def.postings.read();
+            let Some(shapes) = postings.shapes(field) else {
+                break;
+            };
+            if start >= shapes.len() {
+                break;
+            }
+            let end = (start + BATCH).min(shapes.len());
+            shapes[start..end]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, kept)| Some(((start + i) as u32, Arc::clone(kept.as_ref()?))))
+                .collect()
         };
-        for (id, kept) in shapes.iter().enumerate() {
-            let Some(kept) = kept else { continue };
-            match settled(predicate, &kept.shape, query) {
-                Some(true) => out.matched.push((id as u32, Arc::clone(kept))),
-                Some(false) => {}
-                None => measure.push((id as u32, Arc::clone(kept))),
+        start += BATCH;
+        budget.spend(batch.len().max(1))?;
+        for (id, kept) in batch {
+            let hit = match settled(predicate, &kept.shape, query) {
+                Some(answer) => answer,
+                None => relate(predicate, &kept.shape, query, budget)?,
+            };
+            if hit {
+                out.ids.set(id);
+                out.digests.push(kept.digest);
             }
         }
-    }
-    let mut budget = Budget::new(deadline);
-    budget.spend(out.matched.len() + measure.len())?;
-    for (id, kept) in measure {
-        if relate(predicate, &kept.shape, query, &mut budget)? {
-            out.matched.push((id, kept));
+        if out.ids.bytes() + out.digests.len() * std::mem::size_of::<u128>() > *room {
+            return Err(too_many(VERDICT_BYTES));
         }
     }
-    out.digests = out.matched.iter().map(|(_, k)| k.digest).collect();
+    out.digests.sort_unstable();
+    out.digests.dedup();
+    out.digests.shrink_to_fit();
+    *room = room.saturating_sub(out.bytes());
     Ok(out)
 }
 
@@ -1528,16 +1636,39 @@ mod tests {
     /// 67.85; the great circle's is at 67.79. Points are kept clear of that.
     #[test]
     fn spherical_edges_are_great_circles() {
-        let q = "POLYGON((0 0, 90 0, 90 60, 0 60, 0 0))";
-        for lat in ["60.5", "62", "65", "67", "67.5"] {
-            let p = format!("POINT(45 {lat})");
+        // The edge from (0 60) to (60 60) tops out at 63.43 at lon 30.
+        let q = "POLYGON((0 0, 60 0, 60 60, 0 60, 0 0))";
+        for lat in ["60.5", "62", "63", "63.3"] {
+            let p = format!("POINT(30 {lat})");
             assert!(answer(Predicate::Within, &p, q, false), "{p}");
             assert!(!answer(Predicate::Within, &p, q, true), "{p}");
         }
-        for lat in ["68", "70"] {
-            let p = format!("POINT(45 {lat})");
+        for lat in ["63.6", "65"] {
+            let p = format!("POINT(30 {lat})");
             assert!(!answer(Predicate::Within, &p, q, false), "{p}");
         }
+        // Redis's own query, (0 0, 90 0, 90 60, 0 60), reaches 56.8 degrees
+        // from its middle: past what a SPHERICAL shape may.
+        assert!(
+            parse(b"POLYGON((0 0, 90 0, 90 60, 0 60, 0 0))", false)
+                .unwrap_err()
+                .contains("must fit within 44.5 degrees")
+        );
+        // Two shapes at the limit whose caps meet are still compared.
+        let wide = |lon: f64| {
+            format!(
+                "POLYGON(({a} -30, {b} -30, {b} 30, {a} 30, {a} -30))",
+                a = lon - 30.0,
+                b = lon + 30.0
+            )
+        };
+        assert!(answer(
+            Predicate::Intersects,
+            &wide(0.0),
+            &wide(55.0),
+            false
+        ));
+        assert!(answer(Predicate::Disjoint, &wide(0.0), &wide(65.0), false));
         // Across the antimeridian, either way round, as Redis answered.
         for q in [
             "POLYGON((-170 10, 170 10, 170 20, -170 20, -170 10))",
@@ -1598,6 +1729,120 @@ mod tests {
         assert_eq!(
             relate(Predicate::Within, &d, &q, &mut budget).unwrap_err(),
             TIMED_OUT
+        );
+    }
+
+    /// Thousands of small holes, none nested: checked within the cap, each
+    /// against the holes whose boxes meet its own only.
+    #[test]
+    fn many_holes_are_checked_within_the_cap() {
+        let mut rings = vec!["(0 0, 1100 0, 1100 1000, 0 1000, 0 0)".to_string()];
+        for i in 0..50 {
+            for j in 0..60 {
+                let (x, y) = (20 * i + 5, 15 * j + 5);
+                rings.push(format!(
+                    "({x} {y}, {} {y}, {} {}, {x} {}, {x} {y})",
+                    x + 2,
+                    x + 2,
+                    y + 2,
+                    y + 2
+                ));
+            }
+        }
+        let wkt = format!("POLYGON({})", rings.join(", "));
+        let started = Instant::now();
+        assert!(parse(wkt.as_bytes(), true).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // One hole inside another, among them, is found.
+        rings.push("(6 6, 6.5 6, 6.5 6.5, 6 6)".to_string());
+        let nested = format!("POLYGON({})", rings.join(", "));
+        assert_eq!(
+            err(&nested),
+            "invalid geometry: Geometry has nested interior rings"
+        );
+    }
+
+    /// A query keeps at most so many bytes of answers.
+    #[test]
+    fn a_clause_keeps_answers_within_its_room() {
+        use crate::vector::{FieldOptions, FieldType, IndexOn, IndexSchema, SchemaField};
+        let def = IndexSchema {
+            name: "idx".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec![],
+            fields: vec![SchemaField {
+                name: "g".into(),
+                field_type: FieldType::GeoShape { flat: true },
+                options: FieldOptions::default(),
+            }],
+            aliases: vec![],
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        {
+            let mut p = def.postings.write();
+            for i in 0..100 {
+                let id = p.write(&format!("d{i}"), &[], true);
+                let kept = keep(format!("POINT({i} 0)").as_bytes(), true).unwrap();
+                p.set_shape("g", id, Some(kept));
+            }
+        }
+        let query = parse(SQUARE.as_bytes(), true).unwrap();
+        let mut room = 1 << 20;
+        let found = resolve(
+            &def,
+            "g",
+            Predicate::Intersects,
+            &query,
+            &mut Budget::new(None),
+            &mut room,
+        )
+        .unwrap();
+        assert_eq!(found.ids().count(), 11);
+        assert!(found.admits(b"POINT(3 0)") && !found.admits(b"POINT(30 0)"));
+        assert!(room < 1 << 20);
+        let mut room = 64;
+        let refused = resolve(
+            &def,
+            "g",
+            Predicate::Disjoint,
+            &query,
+            &mut Budget::new(None),
+            &mut room,
+        );
+        assert!(refused.unwrap_err().contains("narrow the query"));
+        // The budget is the query's, over its clauses: spent, it stays spent.
+        let mut budget = Budget::with_steps(150, None);
+        let mut room = 1 << 20;
+        assert!(
+            resolve(
+                &def,
+                "g",
+                Predicate::Intersects,
+                &query,
+                &mut budget,
+                &mut room
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve(
+                &def,
+                "g",
+                Predicate::Intersects,
+                &query,
+                &mut budget,
+                &mut room
+            )
+            .unwrap_err()
+            .contains("steps")
         );
     }
 

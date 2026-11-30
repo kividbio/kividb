@@ -846,6 +846,7 @@ fn query_options(cmd: &[&[u8]]) -> Result<filter::QueryOptions, String> {
         // Read to be shown, not run: a GEOSHAPE clause measures nothing.
         deadline: None,
         skip_shapes: true,
+        shape_allowance: Default::default(),
     };
     if let Some(at) = cmd.iter().skip(3).position(|a| is(a, "LANGUAGE")) {
         let name = cmd.get(at + 4).map(|a| text(a)).unwrap_or_default();

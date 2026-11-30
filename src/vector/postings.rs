@@ -2930,18 +2930,18 @@ impl Postings {
     }
 
     /// The documents a shape clause matched (`shape::resolve`) that still
-    /// hold the very shape it measured: a document written since holds
-    /// another.
+    /// hold a value it matched: a document written since with another
+    /// value is not one of them.
     pub fn shape_matching(&self, field: &str, verdicts: &super::shape::Verdicts) -> Option<Bits> {
         let shapes = self.shapes(field)?;
         let mut out = Bits::new();
-        for (id, kept) in verdicts.matched() {
+        for id in verdicts.ids().iter() {
             if shapes
-                .get(*id as usize)
+                .get(id as usize)
                 .and_then(Option::as_ref)
-                .is_some_and(|now| Arc::ptr_eq(now, kept))
+                .is_some_and(|now| verdicts.holds(now.digest))
             {
-                out.set(*id);
+                out.set(id);
             }
         }
         Some(out)

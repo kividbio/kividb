@@ -121,16 +121,25 @@ FT.SEARCH shapes "@geom:[WITHIN $area]" PARAMS 2 area "POLYGON((-1 -1, 11 -1, 11
   the WGS84 ellipsoid with an approximation; the two can decide a point
   within about 0.01 degree of a long edge differently (north of the edge
   from `0 60` to `90 60`, Redis puts it near latitude 67.8 at longitude 45,
-  the great circle at 67.79). A SPHERICAL polygon must fit within 89 degrees
-  of the middle of its points, and two shapes a query compares must fit
-  within 89 degrees of one point, or the write fails, or the query answers
-  an error.
-- **Limits:** a shape has at most 32,768 points. Checking a polygon compares
-  at most 16,777,216 pairs of its segments. A query's shape clause takes at
-  most 268,435,456 steps (segment pairs and point tests) over the documents
-  it measures, `TIMEOUT 0` too, and answers an error past that; a `TIMEOUT`
-  ends it sooner, with `Timeout limit was reached`. Bounding boxes come
-  first: a document whose box rules it out costs no measuring.
+  the great circle at 67.79). A SPHERICAL polygon, stored or queried, must
+  fit within 44.5 degrees of the middle of its points (about 4,900 km):
+  a larger stored one is a failure when it is written (the document stays,
+  without a shape), and a larger query shape is an error. Redis takes
+  larger ones; this keeps any two shapes that may meet comparable in one
+  projection.
+- **Limits:** a shape has at most 32,768 points. Checking a polygon takes at
+  most 16,777,216 steps (pairs of its segments, and the points its holes
+  are located by). A query has at most 16 shape clauses. Its shape clauses
+  together take at most 268,435,456 steps (shapes looked at, segment pairs,
+  point tests) over the documents they measure, `TIMEOUT 0` too, and the
+  query answers an error past that; a `TIMEOUT` ends them sooner, with
+  `Timeout limit was reached`. In `MULTI`/`EXEC` and in a script run alone,
+  where every other command waits for it, the steps are a sixteenth of
+  that. `FT.HYBRID` gives each of its two queries half. What the clauses
+  keep of their answers (a bit and 16 bytes a matching document) is at
+  most 64 MiB a query, an error past that. Bounding boxes come first: a
+  document whose box rules it out costs no segment loop. `DISJOINT` finds
+  only documents that hold a shape, as in Redis.
 - **Storage:** each document's shape is parsed once, when it is written, and
   kept with the document's other postings; a query reads no WKT of the
   documents it measures. The shapes are counted in the index's memory

@@ -363,6 +363,9 @@ pub struct QueryOptions {
     /// The query is only to be read, not run (`FT.EXPLAIN`, a coordinator
     /// that hands it on): a GEOSHAPE clause measures no shape.
     pub skip_shapes: bool,
+    /// What the query's GEOSHAPE clauses may spend, together (see
+    /// `shape::Allowance`).
+    pub shape_allowance: super::shape::Allowance,
 }
 
 /// A parsed query.
@@ -376,6 +379,7 @@ pub struct Query {
 
 /// Parse `query` against the schema of `def`, taking `$name` values from
 /// `params`. `Err` is the message for the client.
+#[cfg(test)]
 pub fn parse_query(query: &str, params: &Params, def: &IndexDef) -> Result<Query, String> {
     parse_query_with(query, params, def, QueryOptions::default())
 }
@@ -399,6 +403,7 @@ pub fn parse_query_with(
         dialect1: options.dialect == 1,
         deadline: options.deadline,
         skip_shapes: options.skip_shapes,
+        shapes: ShapeState::new(options.shape_allowance),
         stop_tilde: false,
         stop_minus: false,
         only_stopwords: false,
@@ -465,6 +470,8 @@ struct Parser<'a> {
     deadline: Option<std::time::Instant>,
     /// See [`QueryOptions::skip_shapes`].
     skip_shapes: bool,
+    /// What the GEOSHAPE clauses read so far have spent.
+    shapes: ShapeState,
     /// Dialect 1, inside the operand of a `~` or `-`: a later `~` starts a
     /// clause of its own, not part of the operand.
     stop_tilde: bool,
@@ -481,6 +488,32 @@ struct Parser<'a> {
 /// down.
 const CLAUSES_MAX: usize = 1024;
 const DEPTH_MAX: u32 = 64;
+
+/// What the GEOSHAPE clauses of one query have spent of its allowance: one
+/// budget of steps for all of them, how many there have been, and the bytes
+/// of answers they keep.
+struct ShapeState {
+    allowance: super::shape::Allowance,
+    budget: Option<super::shape::Budget>,
+    clauses: usize,
+    room: usize,
+}
+
+impl ShapeState {
+    fn new(mut allowance: super::shape::Allowance) -> Self {
+        // Every other command waits for one run alone (`MULTI`/`EXEC`, a
+        // script run alone): it may measure a sixteenth as much.
+        if crate::command_gate::alone_on_this_thread() {
+            allowance.steps /= 16;
+        }
+        Self {
+            allowance,
+            budget: None,
+            clauses: 0,
+            room: allowance.bytes,
+        }
+    }
+}
 
 /// Characters that end a bare word.
 fn is_word_end(c: char) -> bool {
@@ -1056,7 +1089,7 @@ impl<'a> Parser<'a> {
     /// on, the shape a parameter, as WKT. The shapes of the index are
     /// measured here, once for the query (see `shape::resolve`).
     fn shape_clause(
-        &self,
+        &mut self,
         field: &SchemaField,
         predicate: super::shape::Predicate,
         tokens: &[&str],
@@ -1089,12 +1122,31 @@ impl<'a> Parser<'a> {
                 "SEARCH_PARAM_NOT_FOUND Parameter not found `{name}`"
             ));
         };
+        self.shapes.clauses += 1;
+        if self.shapes.clauses > self.shapes.allowance.clauses {
+            return Err(format!(
+                "SEARCH_GENERIC A query may have at most {} GEOSHAPE clauses",
+                self.shapes.allowance.clauses
+            ));
+        }
         let query = super::shape::parse(raw, flat)
             .map_err(|e| format!("SEARCH_VALUE_BAD Error querying geoshape index: {e}"))?;
         let verdicts = if self.skip_shapes {
             super::shape::Verdicts::default()
         } else {
-            super::shape::resolve(self.def, &field.name, predicate, &query, self.deadline)?
+            let (steps, deadline) = (self.shapes.allowance.steps, self.deadline);
+            let budget = self
+                .shapes
+                .budget
+                .get_or_insert_with(|| super::shape::Budget::with_steps(steps, deadline));
+            super::shape::resolve(
+                self.def,
+                &field.name,
+                predicate,
+                &query,
+                budget,
+                &mut self.shapes.room,
+            )?
         };
         Ok(Filter::GeoShape {
             field: field.name.clone(),

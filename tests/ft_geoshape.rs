@@ -567,7 +567,7 @@ fn spherical_shapes_answer_on_the_sphere() {
         "g",
         "POLYGON((2.3 48.8, 2.4 48.8, 2.4 48.9, 2.3 48.9, 2.3 48.8))",
     ]);
-    c.cmds(&["HSET", "s:north", "g", "POINT(45 65)"]);
+    c.cmds(&["HSET", "s:north", "g", "POINT(30 63)"]);
     c.cmds(&["HSET", "s:dl", "g", "POINT(179 15)"]);
     for box_ in [
         "POLYGON((2 48, 3 48, 3 49, 2 49, 2 48))",
@@ -581,7 +581,10 @@ fn spherical_shapes_answer_on_the_sphere() {
         found(&mut c, "s", "CONTAINS", "POINT(2.35 48.85)"),
         ["s:poly"]
     );
-    let long = "POLYGON((0 0, 90 0, 90 60, 0 60, 0 0))";
+    // The edge from (0 60) to (60 60) tops out at 63.43 at lon 30 on the
+    // sphere. (Redis's own (0 0, 90 0, 90 60, 0 60) reaches farther from
+    // its middle than a SPHERICAL shape may here.)
+    let long = "POLYGON((0 0, 60 0, 60 60, 0 60, 0 0))";
     assert_eq!(
         found(&mut c, "s", "WITHIN", long),
         ["s:in", "s:north", "s:out", "s:poly"]
@@ -1068,6 +1071,190 @@ fn a_shape_clause_is_bounded() {
     assert_eq!(found(&mut c, "l", "DISJOINT", "POINT(0 0)").len(), 300);
     // And a server that answered those still answers.
     assert_eq!(c.cmds(&["PING"]), R::Str("PONG".into()));
+}
+
+/// One budget for every shape clause of a query: a clause that fits alone
+/// does not fit twice. And at most 16 shape clauses.
+#[test]
+fn a_query_s_shape_clauses_share_one_budget() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    c.cmds(&[
+        "FT.CREATE",
+        "m",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "m:",
+        "SCHEMA",
+        "g",
+        "GEOSHAPE",
+        "FLAT",
+    ]);
+    let doc = circle(1000, 10.0);
+    for i in 0..25 {
+        c.cmds(&["HSET", &format!("m:{i}"), "g", &doc]);
+    }
+    let query = circle(1000, 30.0);
+    assert_eq!(found(&mut c, "m", "WITHIN", &query).len(), 25);
+    let twice = shape_query(&mut c, "m", "@g:[WITHIN $q] @g:[WITHIN $q]", &query);
+    assert!(twice.err().contains("steps"), "{twice:?}");
+    let many = vec!["@g:[INTERSECTS $q]"; 17].join(" ");
+    assert_eq!(
+        shape_query(&mut c, "m", &many, "POINT(0 0)").err(),
+        "SEARCH_GENERIC A query may have at most 16 GEOSHAPE clauses"
+    );
+    let sixteen = vec!["@g:[DISJOINT $q]"; 16].join(" ");
+    assert_eq!(
+        keys(&shape_query(&mut c, "m", &sixteen, "POINT(0 0)")).len(),
+        25
+    );
+    // FT.HYBRID and FT.AGGREGATE read theirs within the same limits.
+    let agg = c.cmds(&[
+        "FT.AGGREGATE",
+        "m",
+        &many,
+        "PARAMS",
+        "2",
+        "q",
+        "POINT(0 0)",
+        "DIALECT",
+        "2",
+    ]);
+    assert!(agg.err().contains("at most 16"), "{agg:?}");
+}
+
+/// A SPHERICAL polygon reaches at most 44.5 degrees from the middle of its
+/// points: a larger one is refused when it is written, so a query never
+/// meets one, and a query's own is refused with an error.
+#[test]
+fn spherical_shapes_are_limited_in_size() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    c.cmds(&[
+        "FT.CREATE",
+        "s",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "s:",
+        "SCHEMA",
+        "g",
+        "GEOSHAPE",
+    ]);
+    c.cmds(&[
+        "HSET",
+        "s:huge",
+        "g",
+        "POLYGON((-60 -60, 60 -60, 60 60, -60 60, -60 -60))",
+    ]);
+    let (docs, fails, last) = failures(&mut c, "s");
+    assert_eq!((docs, fails), (1, 1));
+    assert!(
+        last.ends_with("must fit within 44.5 degrees of the middle of its points"),
+        "{last}"
+    );
+    c.cmds(&["HSET", "s:near", "g", "POINT(10 10)"]);
+    c.cmds(&[
+        "HSET",
+        "s:wide",
+        "g",
+        "POLYGON((-30 -30, 30 -30, 30 30, -30 30, -30 -30))",
+    ]);
+    c.cmds(&[
+        "HSET",
+        "s:far",
+        "g",
+        "POLYGON((140 -30, 200 -30, 200 30, 140 30, 140 -30))",
+    ]);
+    let q = "POLYGON((25 -30, 85 -30, 85 30, 25 30, 25 -30))";
+    assert_eq!(found(&mut c, "s", "INTERSECTS", q), ["s:wide"]);
+    assert_eq!(found(&mut c, "s", "DISJOINT", q), ["s:far", "s:near"]);
+    let big = shape_query(
+        &mut c,
+        "s",
+        "@g:[WITHIN $q]",
+        "POLYGON((0 0, 90 0, 90 60, 0 60, 0 0))",
+    );
+    assert_eq!(
+        big.err(),
+        "SEARCH_VALUE_BAD Error querying geoshape index: invalid geometry: a SPHERICAL polygon \
+         must fit within 44.5 degrees of the middle of its points"
+    );
+}
+
+/// As Redis 8.10.3 answers: DISJOINT finds only documents that hold a
+/// shape; NOT of a clause finds the others too.
+#[test]
+fn disjoint_needs_a_shape() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    c.cmds(&[
+        "FT.CREATE",
+        "f",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "f:",
+        "SCHEMA",
+        "g",
+        "GEOSHAPE",
+        "FLAT",
+        "t",
+        "TAG",
+    ]);
+    c.cmds(&["HSET", "f:shape", "g", "POINT(50 50)", "t", "x"]);
+    c.cmds(&["HSET", "f:in", "g", "POINT(5 5)", "t", "x"]);
+    c.cmds(&["HSET", "f:none", "t", "x"]);
+    c.cmds(&["HSET", "f:bad", "g", "not wkt", "t", "x"]);
+    c.cmds(&["HSET", "f:empty", "g", "", "t", "x"]);
+    assert_eq!(found(&mut c, "f", "DISJOINT", SQUARE), ["f:shape"]);
+    assert_eq!(
+        keys(&shape_query(&mut c, "f", "-@g:[INTERSECTS $q]", SQUARE)),
+        ["f:bad", "f:empty", "f:none", "f:shape"]
+    );
+    assert_eq!(
+        keys(&shape_query(&mut c, "f", "@t:{x} @g:[DISJOINT $q]", SQUARE)),
+        ["f:shape"]
+    );
+    c.cmds(&[
+        "FT.CREATE",
+        "j",
+        "ON",
+        "JSON",
+        "PREFIX",
+        "1",
+        "j:",
+        "SCHEMA",
+        "$.g",
+        "AS",
+        "g",
+        "GEOSHAPE",
+        "FLAT",
+    ]);
+    c.cmds(&["JSON.SET", "j:shape", "$", r#"{"g":"POINT(50 50)"}"#]);
+    c.cmds(&["JSON.SET", "j:none", "$", r#"{"t":"x"}"#]);
+    c.cmds(&["JSON.SET", "j:null", "$", r#"{"g":null}"#]);
+    assert_eq!(found(&mut c, "j", "DISJOINT", SQUARE), ["j:shape"]);
+    // Inside MULTI/EXEC, as outside.
+    c.cmds(&["MULTI"]);
+    c.cmds(&[
+        "FT.SEARCH",
+        "f",
+        "@g:[WITHIN $q]",
+        "PARAMS",
+        "2",
+        "q",
+        SQUARE,
+        "NOCONTENT",
+        "DIALECT",
+        "2",
+    ]);
+    let exec = c.cmds(&["EXEC"]);
+    assert_eq!(keys(&exec.arr()[0]), ["f:in"]);
 }
 
 // ── JSON ──────────────────────────────────────────────────────────────────────

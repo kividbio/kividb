@@ -762,6 +762,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 .and_then(|s| s.parse::<u64>().ok()),
         ),
         skip_shapes: false,
+        shape_allowance: Default::default(),
     };
     if let Some(at) = option("LANGUAGE") {
         match value_of(at).and_then(crate::vector::stem::Language::parse) {
