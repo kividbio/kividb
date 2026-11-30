@@ -437,6 +437,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     }
+    // Before the threads that serve start: none of their memory is faulted
+    // in as huge pages.
+    crate::memory_use::disable_thp(cfg.disable_thp);
     if let Err(e) = crate::node_tls::init(&cfg) {
         log_fatal!("TLS between nodes: {e}");
         std::process::exit(1);

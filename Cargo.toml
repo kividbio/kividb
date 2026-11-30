@@ -163,8 +163,12 @@ tokio-uring = "0.5"
 # tokio-uring's own (same version): a `send` with `MSG_DONTWAIT`, which
 # tokio-uring's streams do not offer, is built as its `UnsubmittedOneshot`.
 io-uring = "0.6"
-# Behind the `mimalloc` feature: see there.
-mimalloc = { version = "0.1", default-features = false, optional = true }
+# Behind the `mimalloc` feature: see there. `no_thp`: mimalloc does not ask
+# for transparent huge pages for its memory (`madvise(MADV_HUGEPAGE)`): a
+# huge page is resident whole however little of it is in use, and each
+# thread's first allocations alone would hold one apiece (see
+# `memory_use::disable_thp`).
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"], optional = true }
 
 [profile.release]
 opt-level = 3

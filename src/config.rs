@@ -308,6 +308,12 @@ pub struct Config {
     #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
     pub allocator_give_back: bool,
 
+    /// Turn transparent huge pages off for the process at startup (Redis
+    /// `disable-thp`; see `memory_use::disable_thp`). On unless switched
+    /// off; startup only.
+    #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
+    pub disable_thp: bool,
+
     /// Waste in the slabs under which active defrag does not start (Redis
     /// `active-defrag-ignore-bytes`).
     #[arg(long, default_value_t = 64 << 20)]
@@ -811,6 +817,7 @@ impl Default for Config {
             lfu_decay_time: 1,
             activedefrag: true,
             allocator_give_back: true,
+            disable_thp: true,
             active_defrag_ignore_bytes: 64 << 20,
             active_defrag_threshold_lower: 20,
             active_defrag_cycle_max: 10,
@@ -976,6 +983,7 @@ impl Config {
             lfu_decay_time: 1,
             activedefrag: true,
             allocator_give_back: true,
+            disable_thp: true,
             active_defrag_ignore_bytes: 64 << 20,
             active_defrag_threshold_lower: 20,
             active_defrag_cycle_max: 10,
@@ -1500,6 +1508,10 @@ impl Config {
             } else {
                 "no"
             }
+        ));
+        out.push_str(&format!(
+            "disable-thp {}\n",
+            if self.disable_thp { "yes" } else { "no" }
         ));
         out.push_str(&format!(
             "active-defrag-ignore-bytes {}\n",
@@ -2484,6 +2496,7 @@ impl Config {
             "lfu-decay-time" => set!(lfu_decay_time, number(key, one()?)?),
             "activedefrag" => set!(activedefrag, yes_no(key, one()?)?),
             "allocator-give-back" => set!(allocator_give_back, yes_no(key, one()?)?),
+            "disable-thp" => set!(disable_thp, yes_no(key, one()?)?),
             "active-defrag-ignore-bytes" => {
                 set!(active_defrag_ignore_bytes, parse_memory(key, one()?)?)
             }
