@@ -307,6 +307,19 @@ other files:
   `PFMERGE` or a multi-key `PFCOUNT` refuses to combine the two formats. After
   moving from Redis, set `hll-write-format redis` so new and copied
   HyperLogLogs mix and can move back ([PERSISTENCE.md](PERSISTENCE.md)).
+- Redis's RDB files, full syncs and `DUMP` payloads are read up to Redis
+  8.12's (RDB 17): `RESTORE` and `MIGRATE` from Redis 8.12 take what they
+  take from Redis 8.10, in each encoding 8.12 writes (a large sorted set is
+  a `btree` there, and comes across as any sorted set). Two 8.12 types are
+  refused, with an error naming them, and no key is made: a roaring bitmap
+  (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`), and a set
+  whose members have their own TTLs (`SPEXPIRE`), as KiviDB keeps no TTLs
+  for set members. Such a set keeps its encoding after `SPERSIST`; copy it
+  on Redis with `SMEMBERS` and `SADD` into a new key to move it. A Count-min
+  sketch made with `CELL_SIZE` is read when its counters are 4 bytes (the
+  default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A
+  file, full sync or payload from a newer Redis is refused, as Redis refuses
+  one newer than its own.
 - Valkey 9.2's RDB format (version 81) isn't read yet: a file, full sync
   or `DUMP` payload from it is refused. Valkey 9.0's and 9.1's (version 80,
   a `VALKEY080` header) is read, hash field TTLs included.

@@ -26,8 +26,11 @@ use std::io::{self, Read};
 /// `rdb.h`). Valkey 9.2 writes 81, with a type this does not read yet.
 pub(super) const VALKEY_RDB_VERSION: u16 = 80;
 
-/// The newest Redis RDB version read: the one Redis 8.10 writes.
-pub(super) const REDIS_RDB_VERSION_MAX: u16 = 15;
+/// The newest Redis RDB version read: the one Redis 8.12 writes. What
+/// 8.12 added to the format is read where it is an encoding of a type KiviDB
+/// has, and refused by name where it is not ([`refuse_redis_type`]).
+/// Only what is read is capped by it: nothing KiviDB writes carries it.
+pub(super) const REDIS_RDB_VERSION_MAX: u16 = 17;
 
 /// Whose numbering an RDB's type bytes and opcodes follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,13 +80,36 @@ pub fn is_rdb_header(prefix: &[u8]) -> bool {
 }
 
 /// The dialect of a `DUMP` payload, by the RDB version in its trailer:
-/// Redis's up to 8.10's, or Valkey 9's. `None` for any other: Redis
+/// Redis's up to 8.12's, or Valkey 9's. `None` for any other: Redis
 /// releases newer than this knows, and Valkey's newer RDB versions, are
 /// refused, as each refuses a payload from a newer version than its own.
 pub(super) fn of_dump_version(version: u16) -> Option<Dialect> {
     match version {
         0..=REDIS_RDB_VERSION_MAX => Some(Dialect::Redis),
         VALKEY_RDB_VERSION => Some(Dialect::Valkey),
+        _ => None,
+    }
+}
+
+/// The refusal of a Redis 8.12 type KiviDB does not hold, by what it is:
+/// a roaring bitmap (`TYPE` `bitmap`, RDB type 33), and a set in the
+/// encodings 8.12 keeps for one whose members have their own TTLs
+/// (`SPEXPIRE`; 34 the small one, 35 the large). Such a set keeps that
+/// encoding after `SPERSIST`, so it is refused whatever its members' TTLs
+/// are now: loaded without them, members Redis is going to delete would be
+/// kept. `None` for any other type byte. `key` names it, when known.
+pub(super) fn refuse_redis_type(type_id: u8, key: Option<&str>) -> Option<String> {
+    let named = key.map(|k| format!(" {k}")).unwrap_or_default();
+    match type_id {
+        33 => Some(format!(
+            "the key{named} is a Redis 8.12 roaring bitmap (TYPE bitmap, RDB type 33), \
+             which KiviDB does not have"
+        )),
+        34 | 35 => Some(format!(
+            "the set{named} is in the encoding Redis 8.12 keeps for sets whose members have \
+             their own TTLs (SPEXPIRE, RDB type {type_id}): KiviDB keeps no TTLs for set \
+             members, and loading it without them would keep members Redis is going to delete"
+        )),
         _ => None,
     }
 }

@@ -1551,7 +1551,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         "OOM command not allowed when used memory > 'maxmemory'.",
                     ));
                 }
-                Err(e) => return Some(resp_error(e.message())),
+                Err(e) => return Some(resp_error(&e.message())),
             };
 
             // A series restored has no links to other series, as in
