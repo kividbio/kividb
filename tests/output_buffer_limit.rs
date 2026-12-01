@@ -1668,3 +1668,279 @@ fn a_replica_drains_after_its_sync_and_is_dropped_only_when_it_stays_over() {
         writing.join().unwrap();
     }
 }
+
+// ── Pub/Sub backpressure (drop | disconnect) ──────────────────────────────────
+
+fn client_list_field(list: &str, needle: &str, field: &str) -> u64 {
+    let line = list
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line matching {needle:?} in {list}"));
+    line.split(' ')
+        .find_map(|f| f.strip_prefix(&format!("{field}=")))
+        .unwrap_or_else(|| panic!("no {field}= in {line}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn pubsub_backpressure_config_set_get_and_rewrite_round_trip() {
+    let _turn = serial();
+    let server = Server::start_with_config("tokio", Some("pubsub-backpressure disconnect\n"));
+    assert_eq!(server.get("pubsub-backpressure"), "disconnect");
+
+    let bad = server
+        .conn()
+        .cmd(&["CONFIG", "SET", "pubsub-backpressure", "block"]);
+    assert!(matches!(bad, V::Err(_)), "{bad:?}");
+    assert_eq!(server.get("pubsub-backpressure"), "disconnect");
+
+    assert!(
+        server
+            .conn()
+            .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+            .ok()
+    );
+    assert_eq!(server.get("pubsub-backpressure"), "drop");
+
+    assert!(server.conn().cmd(&["CONFIG", "REWRITE"]).ok());
+    let written = std::fs::read_to_string(server.dir.join("kividb.conf")).unwrap();
+    assert!(
+        written.lines().any(|l| l == "pubsub-backpressure drop"),
+        "{written}"
+    );
+
+    let server = server.restart("tokio");
+    assert_eq!(server.get("pubsub-backpressure"), "drop");
+}
+
+#[test]
+fn slow_subscriber_in_drop_mode_stays_connected_and_resumes_after_reading() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        assert!(
+            server
+                .conn()
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+                .ok()
+        );
+        server.config_set("pubsub 1mb 0 0");
+
+        let mut sub = subscriber(&server, "ch");
+        let mut pub_conn = server.conn();
+        let payload = "p".repeat(512 * 1024);
+
+        let mut queued = 0usize;
+        let mut dropped = 0usize;
+        for _ in 0..20 {
+            match pub_conn.cmd(&["PUBLISH", "ch", &payload]).i() {
+                1 => queued += 1,
+                0 => dropped += 1,
+                other => panic!("{io_model}: unexpected PUBLISH count {other}"),
+            }
+        }
+        assert!(queued >= 1, "{io_model}: expected at least 1 queued");
+        assert!(dropped >= 1, "{io_model}: expected at least 1 dropped");
+        assert_eq!(
+            info_number(&server, "client_output_buffer_limit_disconnections"),
+            0,
+            "{io_model}"
+        );
+        assert_eq!(
+            info_number(&server, "pubsub_dropped_messages"),
+            dropped as u64,
+            "{io_model}"
+        );
+
+        let list = pub_conn.cmd(&["CLIENT", "LIST"]).text();
+        assert_eq!(
+            client_list_field(&list, " sub=1 ", "pubsub-dropped"),
+            dropped as u64,
+            "{io_model}: {list}"
+        );
+
+        // PING and SUBSCRIBE replies still arrive while messages were dropped.
+        sub.send(&[b"PING", b"hi"]);
+        sub.send(&[b"SUBSCRIBE", b"ch2"]);
+
+        let mut got_messages = 0usize;
+        let mut got_pong = false;
+        let mut got_sub2 = false;
+        while !(got_pong && got_sub2 && got_messages == queued) {
+            let frame = sub.read().expect("subscriber should stay connected");
+            if let V::Arr(items) = frame {
+                match items.first().map(V::text).as_deref() {
+                    Some("message") => got_messages += 1,
+                    Some("pong") => {
+                        assert_eq!(items.get(1).map(V::text).as_deref(), Some("hi"));
+                        got_pong = true;
+                    }
+                    Some("subscribe") => {
+                        assert_eq!(items.get(1).map(V::text).as_deref(), Some("ch2"));
+                        got_sub2 = true;
+                    }
+                    other => panic!("{io_model}: unexpected frame {other:?}"),
+                }
+            }
+        }
+        assert_eq!(got_messages, queued, "{io_model}");
+
+        // Once drained, delivery resumes.
+        assert_eq!(pub_conn.cmd(&["PUBLISH", "ch", "after-drain"]), V::Int(1));
+        match sub.read().expect("resumed message") {
+            V::Arr(items) => {
+                assert_eq!(items[0].text(), "message");
+                assert_eq!(items[1].text(), "ch");
+                assert_eq!(items[2].text(), "after-drain");
+            }
+            other => panic!("{io_model}: {other:?}"),
+        }
+
+        // CONFIG RESETSTAT clears pubsub_dropped_messages.
+        assert!(pub_conn.cmd(&["CONFIG", "RESETSTAT"]).ok());
+        assert_eq!(
+            info_number(&server, "pubsub_dropped_messages"),
+            0,
+            "{io_model}"
+        );
+    }
+}
+
+#[test]
+fn drop_mode_handles_pattern_shard_and_resp3_subscribers() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        assert!(
+            server
+                .conn()
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+                .ok()
+        );
+        server.config_set("pubsub 1mb 0 0");
+        let payload = "x".repeat(512 * 1024);
+        let mut pub_conn = server.conn();
+
+        // Pattern subscriber.
+        let mut psub = server.conn();
+        assert!(matches!(
+            psub.cmd(&["PSUBSCRIBE", "pat:*"]),
+            V::Arr(ref a) if a[0].text() == "psubscribe"
+        ));
+        let mut pdropped = 0;
+        for _ in 0..16 {
+            if pub_conn.cmd(&["PUBLISH", "pat:1", &payload]).i() == 0 {
+                pdropped += 1;
+            }
+        }
+        assert!(pdropped >= 1, "{io_model}: pattern drops");
+        assert!(
+            !psub.closed_within(Duration::from_millis(200)),
+            "{io_model}"
+        );
+
+        // Shard subscriber + SPUBLISH.
+        let mut ssub = server.conn();
+        assert!(matches!(
+            ssub.cmd(&["SSUBSCRIBE", "sh"]),
+            V::Arr(ref a) if a[0].text() == "ssubscribe"
+        ));
+        let mut sdropped = 0;
+        for _ in 0..16 {
+            if pub_conn.cmd(&["SPUBLISH", "sh", &payload]).i() == 0 {
+                sdropped += 1;
+            }
+        }
+        assert!(sdropped >= 1, "{io_model}: shard drops");
+        assert!(
+            !ssub.closed_within(Duration::from_millis(200)),
+            "{io_model}"
+        );
+
+        // RESP3 subscriber + CLIENT INFO.
+        let mut r3 = server.conn();
+        assert!(matches!(r3.cmd(&["HELLO", "3"]), V::Arr(_)));
+        assert!(matches!(
+            r3.cmd(&["SUBSCRIBE", "r3"]),
+            V::Arr(ref a) if a[0].text() == "subscribe"
+        ));
+        let mut r3_dropped = 0u64;
+        for _ in 0..16 {
+            if pub_conn.cmd(&["PUBLISH", "r3", &payload]).i() == 0 {
+                r3_dropped += 1;
+            }
+        }
+        assert!(r3_dropped >= 1, "{io_model}: resp3 drops");
+        r3.send(&[b"CLIENT", b"INFO"]);
+        let client_info = loop {
+            match r3.read().expect("resp3 subscriber stays connected") {
+                V::Bulk(b) => break String::from_utf8_lossy(&b).into_owned(),
+                V::Arr(_) => continue,
+                other => panic!("{io_model}: unexpected CLIENT INFO reply {other:?}"),
+            }
+        };
+        assert_eq!(
+            client_list_field(&client_info, "id=", "pubsub-dropped"),
+            r3_dropped,
+            "{io_model}: {client_info}"
+        );
+    }
+}
+
+#[test]
+fn switching_from_drop_to_disconnect_closes_subscriber_over_soft_limit() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        assert!(
+            server
+                .conn()
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+                .ok()
+        );
+        server.config_set("pubsub 0 1mb 1");
+
+        let mut sub = subscriber(&server, "slow");
+        let mut pub_conn = server.conn();
+        let payload = "s".repeat(4 * MB);
+        for _ in 0..6 {
+            pub_conn.cmd(&["PUBLISH", "slow", &payload]);
+        }
+
+        // Stays connected past soft_seconds while in drop mode (check via
+        // PUBSUB NUMSUB without reading from `sub`, so its queue stays full).
+        std::thread::sleep(Duration::from_secs(3));
+        let numsub = pub_conn.cmd(&["PUBSUB", "NUMSUB", "slow"]);
+        let still = match numsub {
+            V::Arr(items) => items[1].i(),
+            other => panic!("{io_model}: {other:?}"),
+        };
+        assert_eq!(still, 1, "{io_model}: subscriber disconnected in drop mode");
+
+        // Switching back to disconnect lets the soft-limit timer close it.
+        assert!(
+            pub_conn
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "disconnect"])
+                .ok()
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let numsub = pub_conn.cmd(&["PUBSUB", "NUMSUB", "slow"]);
+            if let V::Arr(items) = numsub
+                && items[1].i() == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{io_model}: subscriber was not closed within 3s after switching to disconnect"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            sub.closed_within(Duration::from_secs(5)),
+            "{io_model}: subscriber socket was not closed after switching to disconnect"
+        );
+    }
+}

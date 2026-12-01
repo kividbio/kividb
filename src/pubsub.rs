@@ -1559,7 +1559,7 @@ mod tests {
         assert_eq!(hub.publish("ch", Arc::clone(&payload)), 0);
         assert!(!subs.me.closed.load(Ordering::Relaxed));
         assert_eq!(subs.me.pending.load(Ordering::Relaxed), 116);
-        assert!(crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed) >= before_global + 1);
+        assert!(crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed) > before_global);
 
         // Drain the queued message; pending drops to 0 and publishing resumes.
         let delivered = frames(&mut outbox, 2).await;
@@ -1603,7 +1603,7 @@ mod tests {
         assert_eq!(hub.publish("ch", Arc::from(&b"hello"[..])), 0);
         assert!(!subs.me.closed.load(Ordering::Relaxed));
         assert_eq!(subs.me.pending.load(Ordering::Relaxed), pending_before_drop);
-        assert!(crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed) >= before_global + 1);
+        assert!(crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed) > before_global);
     }
 
     #[test]

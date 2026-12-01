@@ -687,12 +687,14 @@ with it.
   message is queued before the connection is closed.
 - **`drop`**: when the subscriber is at or above the hard limit, or has been at or above the
   soft limit for longer than `soft_seconds`, incoming published messages (`message`,
-  `pmessage`, `smessage`) are discarded whole rather than queued, and the subscriber stays
-  connected. Replies to `SUBSCRIBE`, `UNSUBSCRIBE`, `PING`, and RESP3 client-tracking
-  invalidations are never dropped. When `client-output-buffer-limit pubsub` is `0 0 0`, no
-  limit is enforced in either mode. In `drop` mode, `PUBLISH` / `SPUBLISH` does not count a
-  subscriber whose message was dropped; drops are counted globally in `INFO stats`
-  (`pubsub_dropped_messages`, reset by `CONFIG RESETSTAT`) and per client in
+  `pmessage`, `smessage` — including keyspace notifications, which are published messages)
+  are discarded whole rather than queued, and the subscriber stays connected. A single
+  message whose size is at or above the hard limit is dropped every time in `drop` mode
+  rather than queued. Replies to `SUBSCRIBE`, `UNSUBSCRIBE`, `PING`, and RESP3
+  client-tracking invalidations are never dropped. When `client-output-buffer-limit pubsub`
+  is `0 0 0`, no limit is enforced in either mode. In `drop` mode, `PUBLISH` / `SPUBLISH`
+  does not count a subscriber whose message was dropped; drops are counted globally in
+  `INFO stats` (`pubsub_dropped_messages`, reset by `CONFIG RESETSTAT`) and per client in
   `CLIENT LIST` / `CLIENT INFO` (`pubsub-dropped`).
 
 ## TLS
