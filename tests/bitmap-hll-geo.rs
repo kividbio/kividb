@@ -31,6 +31,11 @@ impl Conn {
     }
 
     fn cmd(&mut self, args: &[&[u8]]) -> RespValue {
+        self.send(args);
+        self.read_value()
+    }
+
+    fn send(&mut self, args: &[&[u8]]) {
         let mut buf = format!("*{}\r\n", args.len()).into_bytes();
         for arg in args {
             buf.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
@@ -38,7 +43,6 @@ impl Conn {
             buf.extend_from_slice(b"\r\n");
         }
         self.stream.write_all(&buf).unwrap();
-        self.read_value()
     }
 
     fn cmds(&mut self, args: &[&str]) -> RespValue {
@@ -113,6 +117,12 @@ impl RespValue {
             _ => panic!("not an array: {:?}", self),
         }
     }
+    fn as_bulk(&self) -> &[u8] {
+        match self {
+            RespValue::Bulk(v) => v,
+            _ => panic!("not a bulk string: {:?}", self),
+        }
+    }
     fn is_ok(&self) -> bool {
         matches!(self, RespValue::SimpleStr(s) if s == "OK")
     }
@@ -169,8 +179,12 @@ fn free_port() -> u16 {
 }
 
 fn start_server(port: u16) {
+    start_server_with(port, |_| {});
+}
+
+fn start_server_with(port: u16, change: impl FnOnce(&mut kividb::config::Config) + Send + 'static) {
     thread::spawn(move || {
-        let config = kividb::config::Config {
+        let mut config = kividb::config::Config {
             port,
             bind: "127.0.0.1".to_string(),
             threads: 2,
@@ -190,6 +204,7 @@ fn start_server(port: u16) {
             configfile: "./kividb.conf".to_string(),
             ..Default::default()
         };
+        change(&mut config);
         kividb::run_for_test(config);
     });
 }
@@ -1314,6 +1329,847 @@ fn hll_write_format_is_per_server() {
     let err = second.cmds(&["CONFIG", "SET", "hll-write-format", "bogus"]);
     assert!(err.is_error(), "{err:?}");
     assert_eq!(hll_write_format(&mut second), "legacy");
+
+    assert!(
+        first
+            .cmds(&["CONFIG", "SET", "hll-write-format", "REDIS-SPARSE"])
+            .is_ok()
+    );
+    assert_eq!(hll_write_format(&mut first), "redis-sparse");
+    assert_eq!(hll_write_format(&mut second), "legacy");
+}
+
+#[test]
+fn hll_sparse_max_bytes_is_per_server_and_checked_as_in_redis() {
+    let (first_port, second_port) = (free_port(), free_port());
+    start_server(first_port);
+    start_server(second_port);
+    let mut first = Conn::connect(first_port);
+    let mut second = Conn::connect(second_port);
+    let limit = |c: &mut Conn| match c.cmds(&["CONFIG", "GET", "hll-sparse-max-bytes"]) {
+        RespValue::Array(items) => items[1].as_str().to_string(),
+        other => panic!("CONFIG GET hll-sparse-max-bytes: {other:?}"),
+    };
+    assert_eq!(limit(&mut first), "3000");
+    assert_eq!(limit(&mut second), "3000");
+
+    // What Redis 8.10.3 answers to each, checked on 2026-12-01.
+    for (value, read_back) in [
+        ("0", "0"),
+        ("1", "1"),
+        ("12303", "12303"),
+        ("12304", "12304"),
+        ("1kb", "1024"),
+        ("3K", "3000"),
+        ("00012", "12"),
+        ("9223372036854775807", "9223372036854775807"),
+    ] {
+        let reply = first.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", value]);
+        assert!(reply.is_ok(), "{value}: {reply:?}");
+        assert_eq!(limit(&mut first), read_back);
+    }
+    assert_eq!(
+        limit(&mut second),
+        "3000",
+        "a setting on one server must not change another in the same process"
+    );
+
+    let error = |why: &str| {
+        format!(
+            "ERR CONFIG SET failed (possibly related to argument 'hll-sparse-max-bytes') - {why}"
+        )
+    };
+    let memory = error("argument must be a memory value");
+    let range = error("argument must be between 0 and 9223372036854775807 inclusive");
+    for (value, expected) in [
+        ("abc", &memory),
+        ("-1", &memory),
+        ("+5", &memory),
+        ("1.5", &memory),
+        ("", &memory),
+        ("0x10", &memory),
+        ("1t", &memory),
+        ("9223372036854775808", &range),
+        ("8589934592gb", &range),
+    ] {
+        let reply = second.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", value]);
+        assert!(
+            matches!(&reply, RespValue::Error(e) if e == expected),
+            "{value}: {reply:?}"
+        );
+    }
+    assert_eq!(limit(&mut second), "3000");
+
+    let reply = second.cmds(&[
+        "CONFIG",
+        "SET",
+        "hll-sparse-max-bytes",
+        "100",
+        "hll-write-format",
+        "bogus",
+    ]);
+    assert!(reply.is_error(), "{reply:?}");
+    assert_eq!(limit(&mut second), "3000", "a failed CONFIG SET is undone");
+}
+
+// What Redis 8.10.3 wrote, recorded by tests/fixtures/hll_sparse_capture.py.
+const REDIS_SPARSE_WRITES: &str = include_str!("fixtures/redis_8_10_3_hll_sparse.tsv");
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+fn fnv(mut state: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        state = (state ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
+    state
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+// How the fixture records a value: its hex, or a hash when dense.
+fn recorded(bytes: &[u8]) -> String {
+    if bytes[4] == 0 {
+        format!("dense:{:016x}", fnv(FNV_OFFSET, bytes))
+    } else {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+fn fixture_lines(kind: &str) -> impl Iterator<Item = Vec<&'static str>> + '_ {
+    REDIS_SPARSE_WRITES
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .filter(move |fields| fields[0] == kind)
+}
+
+fn sparse_server() -> Conn {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    assert!(
+        c.cmds(&["CONFIG", "SET", "hll-write-format", "redis-sparse"])
+            .is_ok()
+    );
+    c
+}
+
+fn pfadd(c: &mut Conn, key: &[u8], elements: &[Vec<u8>]) -> RespValue {
+    let mut args: Vec<&[u8]> = vec![b"PFADD", key];
+    args.extend(elements.iter().map(Vec::as_slice));
+    c.cmd(&args)
+}
+
+#[test]
+fn redis_sparse_pfadd_streams_match_redis() {
+    let mut c = sparse_server();
+    let mut streams = 0;
+    for fields in fixture_lines("stream") {
+        let [_, limit, batch, commands, promoted, checkpoints] = fields[..] else {
+            panic!("{fields:?}");
+        };
+        let batch: usize = batch.parse().unwrap();
+        let commands: usize = commands.parse().unwrap();
+        let checkpoints: Vec<&str> = checkpoints.split(',').collect();
+        assert!(
+            c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", limit])
+                .is_ok()
+        );
+        c.cmds(&["DEL", "k"]);
+        let (mut state, mut promoted_at) = (FNV_OFFSET, 0);
+        for first in (1..=commands).step_by(64) {
+            let last = (first + 63).min(commands);
+            for command in first..=last {
+                let elements: Vec<String> = ((command - 1) * batch..command * batch)
+                    .map(|n| format!("hll:{n}"))
+                    .collect();
+                let mut args: Vec<&[u8]> = vec![b"PFADD", b"k"];
+                args.extend(elements.iter().map(|element| element.as_bytes()));
+                c.send(&args);
+                c.send(&[b"GET", b"k"]);
+            }
+            for command in first..=last {
+                let reply = c.read_value().as_int() as u8;
+                let RespValue::Bulk(value) = c.read_value() else {
+                    panic!("GET k after command {command}");
+                };
+                if promoted_at == 0 && value[4] == 0 {
+                    promoted_at = command;
+                }
+                state = fnv(state, &[reply]);
+                state = fnv(state, &(value.len() as u32).to_le_bytes());
+                state = fnv(state, &value);
+            }
+            assert_eq!(
+                format!("{state:016x}"),
+                checkpoints[(last - 1) / 64],
+                "T={limit} B={batch}: bytes differ within commands {first}..={last}"
+            );
+        }
+        assert_eq!(promoted_at.to_string(), promoted, "T={limit} B={batch}");
+        streams += 1;
+    }
+    assert_eq!(streams, 18);
+}
+
+// Each case's value goes through every write format; only redis-sparse keeps Redis's bytes.
+#[test]
+fn imported_sparse_values_in_each_write_format() {
+    let mut c = sparse_server();
+    let mut cases = 0;
+    for fields in fixture_lines("case") {
+        let [_, name, limit, value, elements, reply, result] = fields[..] else {
+            panic!("{fields:?}");
+        };
+        let value = unhex(value);
+        let elements: Vec<Vec<u8>> = elements.split(',').map(unhex).collect();
+        assert!(
+            c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", limit])
+                .is_ok()
+        );
+
+        assert!(
+            c.cmds(&["CONFIG", "SET", "hll-write-format", "redis-sparse"])
+                .is_ok()
+        );
+        assert!(c.cmd(&[b"SET", b"k", &value]).is_ok());
+        assert_eq!(
+            pfadd(&mut c, b"k", &elements).as_int().to_string(),
+            reply,
+            "{name}"
+        );
+        let written = get_blob(&mut c, "k");
+        assert_eq!(recorded(&written), result, "{name}");
+        assert!(c.cmd(&[b"SET", b"want", &written]).is_ok());
+        let registers = c.cmds(&["PFDEBUG", "GETREG", "want"]);
+
+        for format in ["legacy", "redis"] {
+            assert!(
+                c.cmds(&["CONFIG", "SET", "hll-write-format", format])
+                    .is_ok()
+            );
+            assert!(c.cmd(&[b"SET", b"k", &value]).is_ok());
+            assert_eq!(
+                pfadd(&mut c, b"k", &elements).as_int().to_string(),
+                reply,
+                "{name} in {format}"
+            );
+            let blob = get_blob(&mut c, "k");
+            if reply == "0" {
+                assert_eq!(blob, value, "{name} in {format}: a no-op keeps the bytes");
+            } else {
+                assert_eq!((blob[4], blob.len()), (0, 12304), "{name} in {format}");
+            }
+            assert_eq!(
+                c.cmds(&["PFDEBUG", "GETREG", "k"]),
+                registers,
+                "{name} in {format}"
+            );
+        }
+        cases += 1;
+    }
+    assert_eq!(cases, 18);
+}
+
+// GET as merge lines record it: "nil", or long sparse values by their hash too.
+fn merge_recorded(c: &mut Conn, key: &str) -> String {
+    match c.cmds(&["GET", key]) {
+        RespValue::Nil => "nil".to_string(),
+        RespValue::Bulk(bytes) if bytes[4] != 0 && bytes.len() > 1024 => {
+            format!("sparse:{:016x}", fnv(FNV_OFFSET, &bytes))
+        }
+        RespValue::Bulk(bytes) => recorded(&bytes),
+        other => panic!("GET {key}: {other:?}"),
+    }
+}
+
+// Setup always runs in redis-sparse mode, so every format merges the same values.
+#[test]
+fn pfmerge_matches_redis_and_keeps_other_formats_dense() {
+    let mut c = sparse_server();
+    let mut cases = 0;
+    for fields in fixture_lines("merge") {
+        let [_, name, limit, setup, setup_values, keys, reply, result] = fields[..] else {
+            panic!("{fields:?}");
+        };
+        let keys: Vec<&str> = keys.split(',').collect();
+        let mut pfmerge = vec!["PFMERGE"];
+        pfmerge.extend(&keys);
+        let mut registers = None;
+        for format in ["redis-sparse", "legacy", "redis"] {
+            c.cmds(&["FLUSHALL"]);
+            assert!(
+                c.cmds(&["CONFIG", "SET", "hll-write-format", "redis-sparse"])
+                    .is_ok()
+            );
+            let items = setup.split(',').filter(|item| !item.is_empty());
+            for (item, want) in items.zip(setup_values.split(',')) {
+                let key = match item.split_once('=') {
+                    Some((key, value)) => {
+                        assert!(c.cmd(&[b"SET", key.as_bytes(), &unhex(value)]).is_ok());
+                        key
+                    }
+                    None => {
+                        let [key, setup_limit, first, count] =
+                            item.split('/').collect::<Vec<_>>()[..]
+                        else {
+                            panic!("{item}");
+                        };
+                        let first: usize = first.parse().unwrap();
+                        let count: usize = count.parse().unwrap();
+                        let elements: Vec<Vec<u8>> = (first..first + count)
+                            .map(|n| format!("m:{n}").into_bytes())
+                            .collect();
+                        c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", setup_limit]);
+                        pfadd(&mut c, key.as_bytes(), &elements);
+                        key
+                    }
+                };
+                assert_eq!(merge_recorded(&mut c, key), want, "{name}: setup of {key}");
+            }
+            let before = c.cmds(&["GET", keys[0]]);
+            assert!(
+                c.cmds(&["CONFIG", "SET", "hll-write-format", format])
+                    .is_ok()
+            );
+            c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", limit]);
+            let got = match c.cmds(&pfmerge) {
+                RespValue::SimpleStr(text) | RespValue::Error(text) => text,
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(got, reply, "{name} in {format}");
+
+            if format == "redis-sparse" {
+                assert_eq!(merge_recorded(&mut c, keys[0]), result, "{name}");
+                if reply == "OK" {
+                    registers = Some(c.cmds(&["PFDEBUG", "GETREG", keys[0]]));
+                }
+            } else if reply == "OK" {
+                assert_eq!(get_blob(&mut c, keys[0]).len(), 12304, "{name} in {format}");
+                assert_eq!(
+                    Some(c.cmds(&["PFDEBUG", "GETREG", keys[0]])),
+                    registers,
+                    "{name} in {format}"
+                );
+            } else {
+                assert_eq!(c.cmds(&["GET", keys[0]]), before, "{name} in {format}");
+            }
+        }
+        cases += 1;
+    }
+    assert_eq!(cases, 24);
+}
+
+#[test]
+fn redis_sparse_pfmerge_keeps_the_ttl_and_refuses_legacy_values() {
+    let mut c = sparse_server();
+    assert_eq!(c.cmds(&["PFADD", "d", "a", "b"]).as_int(), 1);
+    assert_eq!(c.cmds(&["PFCOUNT", "d"]).as_int(), 2);
+    assert_eq!(c.cmds(&["PEXPIRE", "d", "100000"]).as_int(), 1);
+    assert_eq!(c.cmds(&["PFADD", "s", "c"]).as_int(), 1);
+    assert!(c.cmds(&["PFMERGE", "d", "s"]).is_ok());
+    let merged = get_blob(&mut c, "d");
+    assert_eq!(
+        (merged[4], merged[15] & 0x80),
+        (1, 0x80),
+        "sparse, count stale"
+    );
+    assert!(c.cmds(&["PTTL", "d"]).as_int() > 0);
+    assert_eq!(c.cmds(&["PFCOUNT", "d"]).as_int(), 3);
+
+    assert!(c.cmd(&[b"SET", b"legacy", LEGACY_HLL_ABC]).is_ok());
+    let before = get_blob(&mut c, "d");
+    for keys in [&["d", "legacy"][..], &["legacy", "d"]] {
+        let mut args = vec!["PFMERGE"];
+        args.extend(keys);
+        let err = c.cmds(&args);
+        assert_eq!(
+            err.error_str(),
+            "ERR Cannot merge HyperLogLogs with different hash formats.",
+            "{keys:?}"
+        );
+    }
+    assert_eq!(get_blob(&mut c, "d"), before);
+    assert_eq!(get_blob(&mut c, "legacy"), LEGACY_HLL_ABC);
+
+    assert!(c.cmds(&["PFMERGE", "new", "legacy"]).is_ok());
+    let merged = get_blob(&mut c, "new");
+    assert_eq!((merged[4], merged.len()), (1, 12304), "legacy stays legacy");
+    assert_eq!(c.cmds(&["PFDEBUG", "ENCODING", "new"]).as_str(), "dense");
+}
+
+// Checks a value kept in its entry and one with a block of its own.
+#[test]
+fn redis_sparse_pfcount_writes_only_the_cache() {
+    let mut c = sparse_server();
+    assert!(
+        c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", "16000"])
+            .is_ok()
+    );
+    for added in [300, 6000] {
+        let elements: Vec<Vec<u8>> = (0..added).map(|n| format!("e:{n}").into_bytes()).collect();
+        assert_eq!(pfadd(&mut c, b"k", &elements).as_int(), 1);
+        let before = get_blob(&mut c, "k");
+        assert_eq!(before[4], 1, "{added} elements: sparse");
+        let usage = c.cmds(&["MEMORY", "USAGE", "k"]).as_int();
+        assert!(c.cmd(&[b"SET", b"dense", &before]).is_ok());
+        assert_eq!(c.cmds(&["PFDEBUG", "TODENSE", "dense"]).as_int(), 1);
+        let count = c.cmds(&["PFCOUNT", "dense"]).as_int();
+
+        assert_eq!(
+            c.cmds(&["PFCOUNT", "k"]).as_int(),
+            count,
+            "{added} elements"
+        );
+        let mut expected = before.clone();
+        expected[8..16].copy_from_slice(&(count as u64).to_le_bytes());
+        assert_eq!(
+            get_blob(&mut c, "k"),
+            expected,
+            "{added} elements: only the cache changes"
+        );
+        assert_eq!(
+            c.cmds(&["MEMORY", "USAGE", "k"]).as_int(),
+            usage,
+            "{added} elements"
+        );
+        assert_eq!(c.cmds(&["PFCOUNT", "k"]).as_int(), count);
+        c.cmds(&["DEL", "k"]);
+    }
+}
+
+#[test]
+fn pfdebug_reads_and_converts_what_redis_sparse_writes() {
+    let mut c = sparse_server();
+    assert_eq!(c.cmds(&["PFADD", "k", "a", "b", "c"]).as_int(), 1);
+    let written = get_blob(&mut c, "k");
+    assert_eq!(
+        written[16..],
+        REDIS_HLL_SPARSE[16..],
+        "Redis 8.0's body for a, b, c"
+    );
+    assert_eq!(c.cmds(&["PFDEBUG", "ENCODING", "k"]).as_str(), "sparse");
+    assert_eq!(
+        c.cmds(&["PFDEBUG", "DECODE", "k"]).as_str(),
+        "Z:8436 v:1,1 Z:4274 v:2,1 Z:3068 v:1,1 Z:603"
+    );
+    let registers = c.cmds(&["PFDEBUG", "GETREG", "k"]);
+    assert_eq!(get_blob(&mut c, "k"), written, "GETREG writes nothing");
+
+    assert_eq!(c.cmds(&["PFDEBUG", "TODENSE", "k"]).as_int(), 1);
+    let dense = get_blob(&mut c, "k");
+    assert_eq!((dense[4], dense.len()), (0, 12304));
+    assert_eq!(dense[5..16], written[5..16], "the header is kept");
+    assert_eq!(c.cmds(&["PFDEBUG", "GETREG", "k"]), registers);
+    assert_eq!(c.cmds(&["PFDEBUG", "TODENSE", "k"]).as_int(), 0);
+    assert_eq!(c.cmds(&["PFADD", "k", "d"]).as_int(), 1);
+    assert_eq!(get_blob(&mut c, "k")[4], 0, "dense stays dense");
+
+    assert_eq!(c.cmds(&["PFADD", "r", "a"]).as_int(), 1);
+    assert!(c.cmds(&["PFDEBUG", "RESET", "r"]).is_ok());
+    assert_eq!(get_blob(&mut c, "r").len(), 12304);
+    assert_eq!(c.cmds(&["PFCOUNT", "r"]).as_int(), 0);
+}
+
+#[test]
+fn string_commands_treat_sparse_values_as_bytes() {
+    let mut c = sparse_server();
+    assert_eq!(c.cmds(&["PFADD", "s", "a", "b", "c"]).as_int(), 1);
+    let written = get_blob(&mut c, "s");
+    let len = written.len() as i64;
+
+    assert_eq!(c.cmd(&[b"SETRANGE", b"s", b"5", b"\x07"]).as_int(), len);
+    assert_eq!(c.cmds(&["PFADD", "s", "x"]).as_int(), 1);
+    let updated = get_blob(&mut c, "s");
+    assert_eq!((updated[4], updated[5]), (1, 7), "sparse, header byte kept");
+
+    let dump = match c.cmds(&["DUMP", "s"]) {
+        RespValue::Bulk(dump) => dump,
+        other => panic!("DUMP: {other:?}"),
+    };
+    assert!(c.cmd(&[b"RESTORE", b"copy", b"0", &dump]).is_ok());
+    assert_eq!(get_blob(&mut c, "copy"), updated);
+    assert_eq!(c.cmds(&["PFADD", "copy", "y"]).as_int(), 1);
+    assert_eq!(get_blob(&mut c, "copy")[4], 1);
+
+    assert_eq!(
+        c.cmd(&[b"APPEND", b"s", b"\x00"]).as_int(),
+        updated.len() as i64 + 1
+    );
+    let corrupt = get_blob(&mut c, "s");
+    assert!(c.cmd(&[b"SET", b"set", &corrupt]).is_ok());
+    let dump = match c.cmds(&["DUMP", "s"]) {
+        RespValue::Bulk(dump) => dump,
+        other => panic!("DUMP: {other:?}"),
+    };
+    assert!(c.cmd(&[b"RESTORE", b"restored", b"0", &dump]).is_ok());
+    for key in ["s", "set", "restored"] {
+        for command in [
+            &["PFADD", key, "z"][..],
+            &["PFCOUNT", key],
+            &["PFMERGE", "d", key],
+            &["PFMERGE", key, "copy"],
+        ] {
+            assert_eq!(
+                c.cmds(command).error_str(),
+                "INVALIDOBJ Corrupted HLL object detected",
+                "{command:?}"
+            );
+        }
+        assert_eq!(get_blob(&mut c, key), corrupt, "{key}");
+    }
+    assert_eq!(c.cmds(&["EXISTS", "d"]).as_int(), 0);
+}
+
+#[test]
+fn natural_sparse_values_of_the_legacy_size_stay_sparse() {
+    let mut c = sparse_server();
+    assert!(
+        c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", "16000"])
+            .is_ok()
+    );
+    let mut added = 0;
+    let at_legacy_size = 'search: loop {
+        for _ in 0..64 {
+            c.send(&[b"PFADD", b"k", format!("hll:{added}").as_bytes()]);
+            c.send(&[b"STRLEN", b"k"]);
+            added += 1;
+        }
+        let mut found = None;
+        for n in added - 64..added {
+            c.read_value();
+            if c.read_value().as_int() == 12304 && found.is_none() {
+                found = Some(n);
+            }
+        }
+        if let Some(n) = found {
+            break 'search n;
+        }
+        assert!(added < 20000, "no value of 12304 bytes");
+    };
+    c.cmds(&["DEL", "k"]);
+    let elements: Vec<Vec<u8>> = (0..=at_legacy_size)
+        .map(|n| format!("hll:{n}").into_bytes())
+        .collect();
+    for element in &elements {
+        c.send(&[b"PFADD", b"k", element]);
+    }
+    for _ in &elements {
+        c.read_value();
+    }
+    let value = get_blob(&mut c, "k");
+    assert_eq!((value.len(), value[4]), (12304, 1));
+    assert_eq!(c.cmds(&["PFDEBUG", "ENCODING", "k"]).as_str(), "sparse");
+    assert!(c.cmd(&[b"SET", b"dense", &value]).is_ok());
+    assert_eq!(c.cmds(&["PFDEBUG", "TODENSE", "dense"]).as_int(), 1);
+    assert_eq!(
+        c.cmds(&["PFCOUNT", "k"]).as_int(),
+        c.cmds(&["PFCOUNT", "dense"]).as_int()
+    );
+}
+
+// The first "g:<n>" whose register lies in `low..high`, found through DECODE.
+fn element_in_zero_run(c: &mut Conn, low: usize, high: usize) -> (String, usize) {
+    for n in 0.. {
+        let element = format!("g:{n}");
+        c.cmds(&["DEL", "probe"]);
+        c.cmds(&["PFADD", "probe", &element]);
+        let decoded = c.cmds(&["PFDEBUG", "DECODE", "probe"]);
+        let index = match decoded.as_str().split(' ').next() {
+            Some(first) if first.starts_with("Z:") || first.starts_with("z:") => {
+                first[2..].parse().unwrap()
+            }
+            _ => 0,
+        };
+        if (low..high).contains(&index) {
+            return (element, index);
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_crafted_value_that_would_read_back_as_legacy_is_written_dense() {
+    let mut c = sparse_server();
+    assert!(
+        c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", "16000"])
+            .is_ok()
+    );
+    // Two zero runs side by side, then values up to register 12284, then 4099 zeros.
+    let mut crafted = b"HYLL\x01".to_vec();
+    crafted.extend_from_slice(&[0; 11]);
+    crafted.extend_from_slice(&[0x00, 0x02]);
+    crafted.extend((0..12281).map(|i| if i % 2 == 0 { 0x80 } else { 0x84 }));
+    crafted.extend_from_slice(&[0x50, 0x02]);
+    assert_eq!(crafted.len(), 12301);
+    let (element, _) = element_in_zero_run(&mut c, 12285 + 65, 16384 - 65);
+
+    assert!(c.cmd(&[b"SET", b"k", &crafted]).is_ok());
+    assert_eq!(c.cmds(&["PFDEBUG", "ENCODING", "k"]).as_str(), "sparse");
+    assert!(c.cmd(&[b"SET", b"want", &crafted]).is_ok());
+    assert_eq!(c.cmds(&["PFDEBUG", "TODENSE", "want"]).as_int(), 1);
+    assert_eq!(c.cmds(&["PFADD", "want", &element]).as_int(), 1);
+
+    assert_eq!(c.cmds(&["PFADD", "k", &element]).as_int(), 1);
+    let value = get_blob(&mut c, "k");
+    assert_eq!(
+        (value.len(), value[4]),
+        (12304, 0),
+        "dense, not a sparse value read as legacy"
+    );
+    assert_eq!(
+        c.cmds(&["PFDEBUG", "GETREG", "k"]),
+        c.cmds(&["PFDEBUG", "GETREG", "want"])
+    );
+    assert_eq!(
+        c.cmds(&["PFCOUNT", "k"]).as_int(),
+        c.cmds(&["PFCOUNT", "want"]).as_int()
+    );
+}
+
+fn names(prefix: &str, count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|n| format!("{prefix}:{n}").into_bytes())
+        .collect()
+}
+
+fn registers_of(c: &mut Conn, key: &str) -> Vec<i64> {
+    c.cmds(&["PFDEBUG", "GETREG", key])
+        .as_array()
+        .iter()
+        .map(RespValue::as_int)
+        .collect()
+}
+
+// Every writer at once on sparse keys: plain, MULTI and script PFADDs, PFCOUNTs and PFMERGEs.
+fn race_on_sparse_keys(port: u16) {
+    let mut c = Conn::connect(port);
+    assert!(
+        c.cmds(&["CONFIG", "SET", "hll-write-format", "redis-sparse"])
+            .is_ok()
+    );
+    let mut conns: Vec<Conn> = (0..8).map(|_| Conn::connect(port)).collect();
+    let (mut ended_sparse, mut ended_dense) = (0, 0);
+    for round in 0..200 {
+        let limit = if round % 2 == 0 { "300" } else { "3000" };
+        c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", limit]);
+        c.cmds(&["DEL", "k", "d", "s", "all-k", "lower", "upper", "d-copy"]);
+        let k0 = names(&format!("{round}:k"), 60);
+        let s0 = names(&format!("{round}:s"), 40);
+        let d0 = names(&format!("{round}:d"), 30);
+        for (key, elements) in [(&b"k"[..], &k0), (b"s", &s0), (b"d", &d0)] {
+            pfadd(&mut c, key, elements);
+            assert_eq!(
+                c.cmd(&[b"GET", key]).as_bulk()[4],
+                1,
+                "round {round}: sparse at the start"
+            );
+        }
+        let single = names(&format!("{round}:single"), 30);
+        let batches = names(&format!("{round}:batch"), 100);
+        let multi = names(&format!("{round}:multi"), 40);
+        let script = names(&format!("{round}:script"), 40);
+        let to_d = names(&format!("{round}:to-d"), 30);
+
+        let barrier = std::sync::Barrier::new(8);
+        let [c1, c2, c3, c4, c5, c6, c7, c8] = conns.as_mut_slice() else {
+            unreachable!();
+        };
+        thread::scope(|scope| {
+            let barrier = &barrier;
+            scope.spawn(|| {
+                barrier.wait();
+                for element in &single {
+                    pfadd(c1, b"k", std::slice::from_ref(element));
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for chunk in batches.chunks(50) {
+                    pfadd(c2, b"k", chunk);
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for chunk in multi.chunks(10) {
+                    assert!(c3.cmds(&["MULTI"]).is_ok());
+                    pfadd(c3, b"k", chunk);
+                    assert_eq!(c3.cmds(&["EXEC"]).as_array().len(), 1);
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for chunk in script.chunks(10) {
+                    if cfg!(feature = "lua") {
+                        let mut args: Vec<&[u8]> = vec![
+                            b"EVAL",
+                            b"return redis.call('PFADD', KEYS[1], unpack(ARGV))",
+                            b"1",
+                            b"k",
+                        ];
+                        args.extend(chunk.iter().map(Vec::as_slice));
+                        assert!(!c4.cmd(&args).is_error());
+                    } else {
+                        pfadd(c4, b"k", chunk);
+                    }
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..30 {
+                    assert!(!c5.cmds(&["PFCOUNT", "k"]).is_error());
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..3 {
+                    assert!(c6.cmds(&["PFMERGE", "d", "k", "s"]).is_ok());
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for element in &to_d {
+                    pfadd(c7, b"d", std::slice::from_ref(element));
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..30 {
+                    assert!(!c8.cmds(&["PFCOUNT", "d"]).is_error());
+                }
+            });
+        });
+
+        for elements in [&k0, &single, &batches, &multi, &script] {
+            pfadd(&mut c, b"all-k", elements);
+        }
+        assert_eq!(
+            registers_of(&mut c, "k"),
+            registers_of(&mut c, "all-k"),
+            "round {round}: an update to k was lost"
+        );
+        assert_eq!(
+            c.cmds(&["PFCOUNT", "k"]).as_int(),
+            c.cmds(&["PFCOUNT", "all-k"]).as_int(),
+            "round {round}: k's cached count is not its count"
+        );
+        for elements in [&d0, &s0, &k0, &to_d] {
+            pfadd(&mut c, b"lower", elements);
+        }
+        assert!(c.cmds(&["PFMERGE", "upper", "lower", "all-k"]).is_ok());
+        let (lower, upper) = (registers_of(&mut c, "lower"), registers_of(&mut c, "upper"));
+        let d = registers_of(&mut c, "d");
+        for i in 0..d.len() {
+            assert!(
+                lower[i] <= d[i] && d[i] <= upper[i],
+                "round {round}: register {i} of d is {}, outside {}..={}",
+                d[i],
+                lower[i],
+                upper[i]
+            );
+        }
+        assert!(c.cmds(&["PFMERGE", "d-copy", "d"]).is_ok());
+        assert_eq!(
+            c.cmds(&["PFCOUNT", "d"]).as_int(),
+            c.cmds(&["PFCOUNT", "d-copy"]).as_int(),
+            "round {round}: d's cached count is not its count"
+        );
+        match c.cmd(&[b"GET", b"k"]).as_bulk()[4] {
+            1 => ended_sparse += 1,
+            _ => ended_dense += 1,
+        }
+    }
+    assert!(
+        ended_sparse > 0 && ended_dense > 0,
+        "{ended_sparse} sparse, {ended_dense} dense"
+    );
+}
+
+#[test]
+fn sparse_writers_racing_lose_nothing() {
+    let port = free_port();
+    start_server(port);
+    race_on_sparse_keys(port);
+}
+
+#[test]
+fn sparse_writers_racing_with_the_aof_on_lose_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let port = free_port();
+    start_server_with(port, move |config| {
+        config.aof = true;
+        config.dir = path;
+    });
+    race_on_sparse_keys(port);
+}
+
+#[test]
+fn redis_sparse_pfadd_keeps_the_key_as_redis_does() {
+    let mut c = sparse_server();
+    assert_eq!(c.cmds(&["PFADD", "k"]).as_int(), 1);
+    assert_eq!(
+        get_blob(&mut c, "k"),
+        unhex("48594c4c0100000000000000000000807fff"),
+        "Redis 8.10.3's bytes for PFADD without elements"
+    );
+    assert_eq!(c.cmds(&["PFADD", "k"]).as_int(), 0);
+
+    assert_eq!(c.cmds(&["PFADD", "k", "a", "b", "c"]).as_int(), 1);
+    assert_eq!(c.cmds(&["PFCOUNT", "k"]).as_int(), 3);
+    let counted = get_blob(&mut c, "k");
+    assert_eq!((counted[4], counted[15] & 0x80), (1, 0), "{counted:?}");
+    assert_eq!(c.cmds(&["PFADD", "k", "a", "c"]).as_int(), 0);
+    assert_eq!(get_blob(&mut c, "k"), counted, "a no-op keeps every byte");
+
+    assert_eq!(c.cmds(&["PEXPIRE", "k", "100000"]).as_int(), 1);
+    assert_eq!(c.cmds(&["PFADD", "k", "d"]).as_int(), 1);
+    assert!(c.cmds(&["PTTL", "k"]).as_int() > 0);
+    assert_eq!(get_blob(&mut c, "k")[4], 1);
+    let usage = c.cmds(&["MEMORY", "USAGE", "k"]).as_int();
+    assert!(usage < 200, "a small sparse value costs {usage} bytes");
+
+    assert!(
+        c.cmds(&["CONFIG", "SET", "hll-sparse-max-bytes", "0"])
+            .is_ok()
+    );
+    assert_eq!(c.cmds(&["PFADD", "k", "e"]).as_int(), 1);
+    assert_eq!(get_blob(&mut c, "k")[4], 0, "past the limit, dense");
+    assert!(c.cmds(&["PTTL", "k"]).as_int() > 0);
+    let usage = c.cmds(&["MEMORY", "USAGE", "k"]).as_int();
+    assert!(usage > 12304, "a dense value costs {usage} bytes");
+    assert_eq!(c.cmds(&["PFCOUNT", "k"]).as_int(), 5);
+}
+
+#[test]
+fn redis_sparse_pfadd_refuses_corrupt_values_and_leaves_them() {
+    let mut c = sparse_server();
+    assert_eq!(c.cmds(&["PFADD", "k", "a"]).as_int(), 1);
+    let valid = get_blob(&mut c, "k");
+    let end = valid.len();
+    assert_eq!(valid[end - 2] & 0xc0, 0x40, "ends in an XZERO: {valid:?}");
+
+    let half_xzero = valid[..end - 1].to_vec();
+    let mut short = valid.clone();
+    short[end - 1] -= 1;
+    let mut long = valid.clone();
+    long.push(0x00);
+    for (name, corrupt) in [("half XZERO", half_xzero), ("short", short), ("long", long)] {
+        assert!(c.cmd(&[b"SET", b"k", &corrupt]).is_ok());
+        for command in [&["PFADD", "k", "x"][..], &["PFADD", "k"], &["PFCOUNT", "k"]] {
+            let err = c.cmds(command);
+            assert_eq!(
+                err.error_str(),
+                "INVALIDOBJ Corrupted HLL object detected",
+                "{name}: {command:?}"
+            );
+        }
+        assert_eq!(get_blob(&mut c, "k"), corrupt, "{name}");
+    }
 }
 
 #[test]

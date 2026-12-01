@@ -1,11 +1,15 @@
 use crate::commands::ctx::Ctx;
 use crate::commands::helpers::{delete_key_if_expired, expire_on_read, is_expired};
+use crate::replication::HllWriteFormat;
 use crate::resp::write::*;
 use crate::store;
 use crate::store::ValueRef;
 use crate::types::KiviDBValue;
 use crate::types::SharedBytes;
 use crate::{read_lock, write_lock};
+
+#[path = "hll_sparse.rs"]
+mod sparse;
 
 // ── HyperLogLog constants ─────────────────────────────────────────────────────
 //
@@ -19,8 +23,10 @@ use crate::{read_lock, write_lock};
 // long. Sparse HLLs have encoding 1 and a variable length.
 //
 // KiviDB before 1.2.0 wrote a dense HLL of the same size with encoding 1 and a
-// different hash. Legacy hash-space values are still read. Writes are dense;
-// an updated Redis sparse value becomes dense while retaining its hash space.
+// different hash. Legacy hash-space values are still read. Writes are dense,
+// and an updated Redis sparse value becomes dense while retaining its hash
+// space, unless `hll-write-format` is redis-sparse: then sparse values stay
+// sparse as long as Redis would keep them so.
 
 const HLL_P: u32 = 14;
 const HLL_Q: u32 = 64 - HLL_P; // 50 bits left for the leading-zero rank
@@ -484,7 +490,10 @@ fn hll_count(registers: &[u8]) -> u64 {
     for i in 0..HLL_REGISTERS {
         histogram[get_register(registers, i) as usize] += 1;
     }
+    hll_estimate(&histogram)
+}
 
+fn hll_estimate(histogram: &[u32; 64]) -> u64 {
     let m = HLL_REGISTERS as f64;
     let mut z = m * hll_tau((m - histogram[HLL_Q as usize + 1] as f64) / m);
     for j in (1..=HLL_Q as usize).rev() {
@@ -504,10 +513,13 @@ fn delete_expired_key(ctx: &Ctx, key: &[u8]) {
     }
 }
 
-fn make_empty_hll_shared(write_redis: bool) -> SharedBytes {
+fn make_empty_hll_shared(format: HllWriteFormat) -> SharedBytes {
+    if format == HllWriteFormat::RedisSparse {
+        return SharedBytes::from(sparse::empty());
+    }
     let mut header = [0u8; HLL_HEADER_SIZE];
     header[0..4].copy_from_slice(HLL_MAGIC);
-    header[4] = if write_redis {
+    header[4] = if format == HllWriteFormat::Redis {
         HLL_DENSE_ENCODING
     } else {
         HLL_LEGACY_ENCODING
@@ -535,6 +547,15 @@ fn save_hll(ctx: &mut Ctx, key: &[u8], blob: SharedBytes) {
 
 fn save_dense_hll(ctx: &mut Ctx, key: &[u8], header: [u8; HLL_HEADER_SIZE], registers: &[u8]) {
     save_hll(ctx, key, SharedBytes::concat(&[&header, registers]));
+}
+
+fn save_sparse_hll(ctx: &mut Ctx, key: &[u8], bytes: &[u8]) {
+    let db = &ctx.store[*ctx.selected_db];
+    let shard = store::get_shard(db, key);
+    let mut map = write_lock!(shard);
+    let replaced = map.set_str(key, bytes).replaced();
+    drop(map);
+    drop(replaced);
 }
 
 fn get_hll_blob(ctx: &Ctx, key: &[u8]) -> Result<SharedBytes, Vec<u8>> {
@@ -583,7 +604,8 @@ fn cmd_pfadd(ctx: &mut Ctx) -> Vec<u8> {
 
     delete_expired_key(ctx, &key);
 
-    let write_redis = ctx.repl_state.hll_write_redis();
+    let write_format = ctx.repl_state.hll_write_format();
+    let sparse_max = (write_format == HllWriteFormat::RedisSparse).then(|| sparse_max_bytes(ctx));
     let elements = &cmd[2..];
     let db = &ctx.store[*ctx.selected_db];
     let shard = store::get_shard(db, &key);
@@ -598,8 +620,15 @@ fn cmd_pfadd(ctx: &mut Ctx) -> Vec<u8> {
                 Err(e) => e,
             },
             Some(_) => wrongtype(),
+            None if sparse_max.is_some() => {
+                let mut empty = sparse::empty();
+                // Redis marks the count of a key PFADD makes as stale, elements or not.
+                empty[15] |= 0x80;
+                map.set_str(key.as_slice(), &empty);
+                resp_integer(1)
+            }
             None => {
-                let empty = make_empty_hll_shared(write_redis);
+                let empty = make_empty_hll_shared(write_format);
                 map.insert(key.as_slice(), KiviDBValue::String(empty));
                 resp_integer(1)
             }
@@ -630,11 +659,11 @@ fn cmd_pfadd(ctx: &mut Ctx) -> Vec<u8> {
     let from = match &seen {
         Some(seen) => seen,
         None => {
-            empty = make_empty_hll_shared(write_redis);
+            empty = make_empty_hll_shared(write_format);
             &empty
         }
     };
-    let updated = match pfadd_registers(from.as_slice(), elements) {
+    let updated = match pfadd_registers(from.as_slice(), elements, sparse_max) {
         Ok(Some(updated)) => updated,
         Ok(None) => return resp_integer(0),
         Err(e) => return e,
@@ -655,25 +684,51 @@ fn cmd_pfadd(ctx: &mut Ctx) -> Vec<u8> {
         let now = match map.get(&key) {
             Some(ValueRef::String(blob)) => blob.to_shared(),
             Some(_) => return wrongtype(),
-            None => make_empty_hll_shared(write_redis),
+            None => make_empty_hll_shared(write_format),
         };
-        match pfadd_registers(now.as_slice(), elements) {
+        match pfadd_registers(now.as_slice(), elements, sparse_max) {
             Ok(Some(updated)) => updated,
             Ok(None) => return resp_integer(0),
             Err(e) => return e,
         }
     };
-    let replaced = map.insert(key.as_slice(), KiviDBValue::String(updated));
+    let (replaced, copied) = match updated {
+        Updated::Shared(value) => (map.insert(key.as_slice(), KiviDBValue::String(value)), None),
+        Updated::Bytes(bytes) => (map.set_str(key.as_slice(), &bytes).replaced(), Some(bytes)),
+    };
     drop(map);
-    // What was there is freed with the shard let go of.
-    drop(replaced);
+    // What was there, and our copy, are freed with the shard let go of.
+    drop((replaced, copied));
     resp_integer(1)
 }
 
-/// The HLL `blob` with `elements` added, written dense: `None` when no
-/// register would change, `Err` the reply when `blob` is no HLL.
-fn pfadd_registers(blob: &[u8], elements: &[&[u8]]) -> Result<Option<SharedBytes>, Vec<u8>> {
+// Read once per command, so a recompute under the lock uses the same limit.
+fn sparse_max_bytes(ctx: &Ctx) -> usize {
+    usize::try_from(ctx.repl_state.hll_sparse_max_bytes()).unwrap_or(usize::MAX)
+}
+
+// Sparse results are copied into the key's entry; dense ones keep their own block.
+enum Updated {
+    Shared(SharedBytes),
+    Bytes(Vec<u8>),
+}
+
+/// The HLL `blob` with `elements` added: `None` when no register would
+/// change, `Err` the reply when `blob` is no HLL. Dense unless `sparse_max`
+/// is given for a sparse `blob`.
+fn pfadd_registers(
+    blob: &[u8],
+    elements: &[&[u8]],
+    sparse_max: Option<usize>,
+) -> Result<Option<Updated>, Vec<u8>> {
     let format = classify_for_reply(blob)?;
+    if let (HllFormat::Sparse, Some(max_bytes)) = (format, sparse_max) {
+        let positions = elements.iter().map(|element| hll_position(element, false));
+        return match sparse::update(blob, positions, max_bytes) {
+            Ok(updated) => Ok(updated.map(Updated::Bytes)),
+            Err(()) => Err(corrupt_hll()),
+        };
+    }
     let legacy = format == HllFormat::LegacyDense;
     let registers = hll_registers(blob, format)?;
     if !elements
@@ -694,7 +749,7 @@ fn pfadd_registers(blob: &[u8], elements: &[&[u8]]) -> Result<Option<SharedBytes
             hll_add(registers, element, legacy);
         }
     });
-    Ok(Some(updated))
+    Ok(Some(Updated::Shared(updated)))
 }
 
 // ── PFCOUNT ───────────────────────────────────────────────────────────────────
@@ -731,12 +786,16 @@ fn cmd_pfcount(ctx: &mut Ctx) -> Vec<u8> {
                 };
                 match cached_count(&b) {
                     Some(count) => return resp_integer(count as i64),
+                    None if format == HllFormat::Sparse => {
+                        let histogram = sparse::histogram(&b[HLL_HEADER_SIZE..]);
+                        (b.to_shared(), hll_estimate(&histogram), format)
+                    }
                     None => {
                         let registers = match hll_registers(&b, format) {
                             Ok(registers) => registers,
                             Err(e) => return e,
                         };
-                        (b.to_shared(), hll_count(registers.as_slice()))
+                        (b.to_shared(), hll_count(registers.as_slice()), format)
                     }
                 }
             }
@@ -746,16 +805,26 @@ fn cmd_pfcount(ctx: &mut Ctx) -> Vec<u8> {
 
         // Keep the count in the value, as Redis does, for the next PFCOUNT
         // and for whoever reads the bytes: unless the value has changed
-        // since it was counted. The bytes of a string are not changed in
+        // since it was counted. A dense value's bytes are not changed in
         // place, so a counted copy replaces it. Not a write: replicas keep
         // their own cache, and the dataset digest leaves it out.
-        let (counted_bytes, count) = counted;
+        let (counted_bytes, count, format) = counted;
         let mut map = write_lock!(shard);
         // The same bytes as were counted (a string kept in its key's entry
         // has no identity of its own to compare): the count is theirs.
-        if matches!(map.get(key), Some(ValueRef::String(now))
+        if !matches!(map.get(key), Some(ValueRef::String(now))
             if now.is(&counted_bytes) || now.as_bytes() == counted_bytes.as_slice())
         {
+            return resp_integer(count as i64);
+        }
+        if format == HllFormat::Sparse {
+            // Patched in place when the value sits in its entry, as small sparse values do.
+            let replaced = map
+                .edit_str_in_place(key, 8, &count.to_le_bytes())
+                .and_then(|written| written.replaced());
+            drop(map);
+            drop(replaced);
+        } else {
             let mut header = [0u8; HLL_HEADER_SIZE];
             header.copy_from_slice(&counted_bytes[..HLL_HEADER_SIZE]);
             header[8..16].copy_from_slice(&count.to_le_bytes());
@@ -825,6 +894,7 @@ fn cmd_pfmerge(ctx: &mut Ctx) -> Vec<u8> {
 
     delete_expired_key(ctx, &dest_key);
 
+    let write_format = ctx.repl_state.hll_write_format();
     let destination = match get_optional_hll(ctx, &dest_key) {
         Ok(blob) => blob,
         Err(e) => return e,
@@ -839,7 +909,9 @@ fn cmd_pfmerge(ctx: &mut Ctx) -> Vec<u8> {
 
     let mut merged = vec![0u8; HLL_DENSE_SIZE];
     let mut legacy_space: Option<bool> = None;
+    let mut all_sparse = destination_format.is_none_or(|format| format == HllFormat::Sparse);
 
+    let mut destination_registers = None;
     if let (Some(blob), Some(format)) = (&destination, destination_format) {
         legacy_space = Some(format == HllFormat::LegacyDense);
         let registers = match hll_registers(blob.as_slice(), format) {
@@ -847,6 +919,7 @@ fn cmd_pfmerge(ctx: &mut Ctx) -> Vec<u8> {
             Err(e) => return e,
         };
         merge_registers(&mut merged, registers.as_slice());
+        destination_registers = Some(registers);
     }
 
     // Any bytes: a source key that is not text used to be passed over.
@@ -869,6 +942,7 @@ fn cmd_pfmerge(ctx: &mut Ctx) -> Vec<u8> {
             return incompatible_hash_formats();
         }
         legacy_space = Some(legacy);
+        all_sparse &= format == HllFormat::Sparse;
         let registers = match hll_registers(source.as_slice(), format) {
             Ok(registers) => registers,
             Err(e) => return e,
@@ -876,15 +950,41 @@ fn cmd_pfmerge(ctx: &mut Ctx) -> Vec<u8> {
         merge_registers(&mut merged, registers.as_slice());
     }
 
+    // Redis raises the destination's own bytes register by register, unless an input is dense.
+    if all_sparse && write_format == HllWriteFormat::RedisSparse {
+        let empty;
+        let from = match &destination {
+            Some(destination) => destination.as_slice(),
+            None => {
+                empty = sparse::empty();
+                &empty
+            }
+        };
+        let raised = (0..HLL_REGISTERS).filter_map(|i| {
+            let value = get_register(&merged, i);
+            let current = destination_registers
+                .as_ref()
+                .map_or(0, |registers| get_register(registers.as_slice(), i));
+            (value > current).then_some((i, value))
+        });
+        let mut merged = match sparse::update(from, raised, sparse_max_bytes(ctx)) {
+            Ok(Some(updated)) => updated,
+            Ok(None) => from.to_vec(),
+            Err(()) => return corrupt_hll(),
+        };
+        merged[15] |= 0x80;
+        save_sparse_hll(ctx, &dest_key, &merged);
+        return resp_simple("OK");
+    }
+
     // Preserve hash-space compatibility for an existing destination or its
-    // sources. Writes are always dense; modifying a Redis sparse value makes
-    // it dense. A new destination without sources uses the configured default.
+    // sources. A new destination without sources uses the configured default.
     let legacy = if let Some(format) = destination_format {
         format == HllFormat::LegacyDense
     } else if let Some(space) = legacy_space {
         space
     } else {
-        !ctx.repl_state.hll_write_redis()
+        write_format == HllWriteFormat::Legacy
     };
     let encoding = if legacy {
         HLL_LEGACY_ENCODING
