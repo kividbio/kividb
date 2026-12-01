@@ -21,8 +21,54 @@ use crate::output_limits::{Class, Limits, OutputLimits};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Notify, mpsc};
+
+/// What happens when a subscribed client's output buffer reaches
+/// `client-output-buffer-limit pubsub` (hard limit, or soft limit for
+/// longer than `soft_seconds`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BackpressurePolicy {
+    /// Close the slow subscriber (Redis default).
+    #[default]
+    Disconnect,
+    /// Discard whole published messages (`message`, `pmessage`, `smessage`)
+    /// until the subscriber's queue drains back under the limit.
+    Drop,
+}
+
+impl BackpressurePolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("disconnect") {
+            Some(Self::Disconnect)
+        } else if s.eq_ignore_ascii_case("drop") {
+            Some(Self::Drop)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disconnect => "disconnect",
+            Self::Drop => "drop",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Drop,
+            _ => Self::Disconnect,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Disconnect => 0,
+            Self::Drop => 1,
+        }
+    }
+}
 
 /// How much the forwarder takes from the queue for one write.
 const BATCH_BYTES: usize = 256 << 10;
@@ -87,13 +133,15 @@ enum Offer {
     Queued,
     /// Already disconnected, or gone.
     Refused,
-    /// This message took it over a limit.
+    /// This message took it over a limit in `disconnect` mode.
     Overflow,
+    /// This message was discarded at the limit in `drop` mode.
+    Dropped,
 }
 
 impl Subscriber {
     /// `from`: the connection that published it, if it was one.
-    fn offer(&self, delivery: Delivery, from: Option<u64>) -> Offer {
+    fn offer(&self, delivery: Delivery, from: Option<u64>, policy: BackpressurePolicy) -> Offer {
         if self.closed.load(Ordering::Relaxed) {
             return Offer::Refused;
         }
@@ -107,8 +155,18 @@ impl Subscriber {
         if (limit.hard != 0 && pending as u64 >= limit.hard)
             || (over_soft && self.over_soft_limit_too_long(limit.soft_seconds))
         {
-            self.closed.store(true, Ordering::Relaxed);
-            return Offer::Overflow;
+            match policy {
+                BackpressurePolicy::Disconnect => {
+                    self.closed.store(true, Ordering::Relaxed);
+                    return Offer::Overflow;
+                }
+                BackpressurePolicy::Drop => {
+                    let pending = self.pending.fetch_sub(weight, Ordering::Relaxed) - weight;
+                    self.note_pending(pending);
+                    self.note_dropped();
+                    return Offer::Dropped;
+                }
+            }
         }
         if !over_soft && self.over_soft_since.load(Ordering::Relaxed) != 0 {
             self.over_soft_since.store(0, Ordering::Relaxed);
@@ -142,6 +200,15 @@ impl Subscriber {
     fn note_pending(&self, pending: usize) {
         if let Some(activity) = &self.activity {
             activity.set_pubsub_output(pending);
+        }
+    }
+
+    /// Record one dropped message globally (`INFO stats`) and per-client
+    /// (`CLIENT LIST` / `CLIENT INFO`).
+    fn note_dropped(&self) {
+        crate::stats::PUBSUB_DROPPED_MESSAGES.fetch_add(1, Ordering::Relaxed);
+        if let Some(activity) = &self.activity {
+            activity.add_pubsub_dropped();
         }
     }
 
@@ -179,6 +246,15 @@ struct Shared {
     subscriptions: AtomicUsize,
     /// `client-output-buffer-limit` for normal and subscribed clients.
     limits: Arc<OutputLimits>,
+    /// `pubsub-backpressure`: `disconnect` (0) or `drop` (1).
+    backpressure: AtomicU8,
+}
+
+impl Shared {
+    #[inline]
+    fn backpressure(&self) -> BackpressurePolicy {
+        BackpressurePolicy::from_u8(self.backpressure.load(Ordering::Relaxed))
+    }
 }
 
 #[derive(Clone)]
@@ -200,6 +276,11 @@ impl PubSubHub {
     /// A hub whose subscribers, and whose server's other clients, are held
     /// to `limits` (the configuration's `client-output-buffer-limit`).
     pub fn with_limits(limits: &Limits) -> Self {
+        Self::with_limits_and_backpressure(limits, BackpressurePolicy::Disconnect)
+    }
+
+    /// A hub with `limits` and `backpressure` (`pubsub-backpressure`).
+    pub fn with_limits_and_backpressure(limits: &Limits, backpressure: BackpressurePolicy) -> Self {
         let output = OutputLimits::default();
         for class in [Class::Normal, Class::PubSub] {
             output.set(class, limits.get(class));
@@ -208,9 +289,23 @@ impl PubSubHub {
             tables: RwLock::new([Table::new(), Table::new(), Table::new()]),
             subscriptions: AtomicUsize::new(0),
             limits: Arc::new(output),
+            backpressure: AtomicU8::new(backpressure.as_u8()),
         });
         watch_soft_limit(Arc::downgrade(&inner));
         Self { inner }
+    }
+
+    /// Current `pubsub-backpressure` policy.
+    #[inline]
+    pub fn backpressure(&self) -> BackpressurePolicy {
+        self.inner.backpressure()
+    }
+
+    /// Update `pubsub-backpressure` at runtime (`CONFIG SET`).
+    pub fn set_backpressure(&self, policy: BackpressurePolicy) {
+        self.inner
+            .backpressure
+            .store(policy.as_u8(), Ordering::Relaxed);
     }
 
     /// The `client-output-buffer-limit`s of normal and subscribed clients,
@@ -254,8 +349,10 @@ impl PubSubHub {
     /// To the channel's subscribers and to those of every pattern it matches.
     /// Returns how many subscriptions it was delivered to — a client that has
     /// both the channel and a matching pattern counts twice, as in Redis. One
-    /// that this message takes over its output buffer limit counts too, as
-    /// in Redis, which queues the message and then disconnects it (#774).
+    /// that this message takes over its output buffer limit in `disconnect`
+    /// mode counts too, as in Redis, which queues the message and then
+    /// disconnects it (#774). In `drop` mode, a subscriber whose message is
+    /// discarded at the limit is not counted because the message was not queued.
     pub fn publish(
         &self,
         channel: &(impl AsRef<[u8]> + ?Sized),
@@ -278,6 +375,7 @@ impl PubSubHub {
         let (channel, payload) = (channel.as_ref(), payload.as_ref());
         let weight = payload.len() + channel.len() + 64;
         let shared = shared_payload(payload);
+        let policy = self.inner.backpressure();
         let mut delivered = 0;
         let mut overflowed: Vec<Arc<Subscriber>> = Vec::new();
         {
@@ -292,7 +390,7 @@ impl PubSubHub {
                         payload: shared.clone(),
                         weight,
                     };
-                    delivered += hand_over(subscriber, delivery, from, &mut overflowed);
+                    delivered += hand_over(subscriber, delivery, from, policy, &mut overflowed);
                 }
             }
             // One frame for each pattern the channel matches, however many
@@ -310,7 +408,7 @@ impl PubSubHub {
                         payload: shared.clone(),
                         weight,
                     };
-                    delivered += hand_over(subscriber, delivery, from, &mut overflowed);
+                    delivered += hand_over(subscriber, delivery, from, policy, &mut overflowed);
                 }
             }
         }
@@ -343,6 +441,7 @@ impl PubSubHub {
         let (shard, payload) = (shard.as_ref(), payload.as_ref());
         let weight = payload.len() + shard.len() + 64;
         let shared = shared_payload(payload);
+        let policy = self.inner.backpressure();
         let mut delivered = 0;
         let mut overflowed: Vec<Arc<Subscriber>> = Vec::new();
         {
@@ -357,7 +456,7 @@ impl PubSubHub {
                         payload: shared.clone(),
                         weight,
                     };
-                    delivered += hand_over(subscriber, delivery, from, &mut overflowed);
+                    delivered += hand_over(subscriber, delivery, from, policy, &mut overflowed);
                 }
             }
         }
@@ -441,9 +540,13 @@ fn watch_soft_limit(shared: std::sync::Weak<Shared>) {
 }
 
 /// The subscribers over the soft limit for longer than its seconds at `now`,
-/// marked closed, for the caller to disconnect.
+/// marked closed, for the caller to disconnect. In `drop` mode, subscribers
+/// are not disconnected; `offer` drops incoming messages instead.
 fn cut_off_late(shared: &Shared, now: u64) -> Vec<Arc<Subscriber>> {
     let mut late: Vec<Arc<Subscriber>> = Vec::new();
+    if shared.backpressure() == BackpressurePolicy::Drop {
+        return late;
+    }
     let limit = shared.limits.get(Class::PubSub);
     if limit.soft == 0 {
         return late;
@@ -465,16 +568,18 @@ fn cut_off_late(shared: &Shared, now: u64) -> Vec<Arc<Subscriber>> {
 }
 
 /// 1 if the subscriber took the message, or was taken over its limit by it
-/// (Redis counts it, and then disconnects it).
+/// in `disconnect` mode (Redis counts it, and then disconnects it); 0 if
+/// already closed or dropped in `drop` mode.
 fn hand_over(
     subscriber: &Arc<Subscriber>,
     delivery: Delivery,
     from: Option<u64>,
+    policy: BackpressurePolicy,
     overflowed: &mut Vec<Arc<Subscriber>>,
 ) -> usize {
-    match subscriber.offer(delivery, from) {
+    match subscriber.offer(delivery, from, policy) {
         Offer::Queued => 1,
-        Offer::Refused => 0,
+        Offer::Refused | Offer::Dropped => 0,
         Offer::Overflow => {
             overflowed.push(Arc::clone(subscriber));
             1
@@ -1428,5 +1533,98 @@ mod tests {
                 .unwrap()
                 .starts_with("-ERR Can't execute 'get': only (P|S)SUBSCRIBE")
         );
+    }
+
+    #[tokio::test]
+    async fn drop_mode_discards_at_hard_limit_without_disconnecting_and_resumes_after_drain() {
+        let mut limits = Limits::default();
+        limits.set(
+            Class::PubSub,
+            crate::output_limits::Limit {
+                hard: 200,
+                soft: 0,
+                soft_seconds: 0,
+            },
+        );
+        let hub = PubSubHub::with_limits_and_backpressure(&limits, BackpressurePolicy::Drop);
+        let (mut subs, mut outbox) = subscriber(&hub, 1);
+        subs.handle(&[b"SUBSCRIBE", b"ch"], 2);
+        subs.flushed();
+
+        let before_global = crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed);
+        // Weight of ("ch", 50 bytes) = 50 + 2 + 64 = 116.
+        // First message (116 < 200) is queued; second (232 >= 200) is dropped.
+        let payload = Arc::from(vec![b'x'; 50]);
+        assert_eq!(hub.publish("ch", Arc::clone(&payload)), 1);
+        assert_eq!(hub.publish("ch", Arc::clone(&payload)), 0);
+        assert!(!subs.me.closed.load(Ordering::Relaxed));
+        assert_eq!(subs.me.pending.load(Ordering::Relaxed), 116);
+        assert!(crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed) > before_global);
+
+        // Drain the queued message; pending drops to 0 and publishing resumes.
+        let delivered = frames(&mut outbox, 2).await;
+        assert!(delivered.contains(&"x".repeat(50)));
+        assert_eq!(subs.me.pending.load(Ordering::Relaxed), 0);
+        assert_eq!(hub.publish("ch", payload), 1);
+    }
+
+    #[test]
+    fn drop_mode_discards_after_soft_limit_seconds_without_disconnecting() {
+        let mut limits = Limits::default();
+        limits.set(
+            Class::PubSub,
+            crate::output_limits::Limit {
+                hard: 0,
+                soft: 100,
+                soft_seconds: 0,
+            },
+        );
+        let hub = PubSubHub::with_limits_and_backpressure(&limits, BackpressurePolicy::Drop);
+        let (mut subs, _outbox) = subscriber(&hub, 1);
+        subs.handle(&[b"SUBSCRIBE", b"ch"], 2);
+
+        // Background timer does not disconnect in drop mode even past soft_seconds.
+        subs.me.pending.store(100, Ordering::Relaxed);
+        subs.me.over_soft_since.store(100, Ordering::Relaxed);
+        assert!(cut_off_late(&hub.inner, 102).is_empty());
+        assert!(!subs.me.closed.load(Ordering::Relaxed));
+
+        // Reset soft clock and trigger it via publish, then advance past 0s.
+        subs.me.over_soft_since.store(0, Ordering::Relaxed);
+        let before_global = crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed);
+        assert_eq!(hub.publish("ch", Arc::from(&b"first"[..])), 1);
+        let pending_before_drop = subs.me.pending.load(Ordering::Relaxed);
+        let start = crate::output_limits::now_secs();
+        while crate::output_limits::now_secs() == start {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // Next publish is over the soft limit for > 0s: dropped, pending rolled back.
+        assert_eq!(hub.publish("ch", Arc::from(&b"hello"[..])), 0);
+        assert!(!subs.me.closed.load(Ordering::Relaxed));
+        assert_eq!(subs.me.pending.load(Ordering::Relaxed), pending_before_drop);
+        assert!(crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed) > before_global);
+    }
+
+    #[test]
+    fn drop_mode_with_zero_limit_queues_any_message() {
+        let mut limits = Limits::default();
+        limits.set(Class::PubSub, crate::output_limits::Limit::default());
+        let hub = PubSubHub::with_limits_and_backpressure(&limits, BackpressurePolicy::Drop);
+        let (mut subs, _outbox) = subscriber(&hub, 1);
+        subs.handle(&[b"SUBSCRIBE", b"a"], 2);
+        let huge: Arc<[u8]> = Arc::from(vec![0u8; 40 << 20]);
+        assert_eq!(hub.publish("a", huge), 1);
+        assert!(!subs.me.closed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn backpressure_policy_switches_at_runtime() {
+        let hub = PubSubHub::new();
+        assert_eq!(hub.backpressure(), BackpressurePolicy::Disconnect);
+        hub.set_backpressure(BackpressurePolicy::Drop);
+        assert_eq!(hub.backpressure(), BackpressurePolicy::Drop);
+        hub.set_backpressure(BackpressurePolicy::Disconnect);
+        assert_eq!(hub.backpressure(), BackpressurePolicy::Disconnect);
     }
 }
