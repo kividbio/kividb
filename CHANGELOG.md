@@ -187,6 +187,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`BITRANGEINTARRAY`, from Redis 8.12 (#1108).** `BITRANGEINTARRAY key
+  start end [BYTE|BIT] [LIMIT count] [ZEROS]` returns the offsets of the set
+  bits in a range of a string, or of the clear bits with `ZEROS`. The range is
+  read as `BITPOS` reads one with an explicit end, and cut to the string: an
+  empty string or a range past its end gives no offsets, even with `ZEROS`.
+  `LIMIT` stops after that many offsets, in `BYTE` units once it has finished
+  the byte, and `LIMIT 0` gives none. The replies and errors are Redis 8.12's,
+  checked against `redis:8.12.0`.
+
 - **`RESTORE` and `MIGRATE` take `DUMP` payloads written by Redis 8.12 (RDB
   17).** What comes across from Redis 8.10 comes across from 8.12, in each
   encoding 8.12 writes, a sorted set in its `btree` encoding included. Two

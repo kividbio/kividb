@@ -11,5 +11,9 @@
     "XIDMPRECORD": {
         "arity": 5,
         "why": "Not in Valkey. XIDMPRECORD key producer-id idempotent-id entry-id (src/commands/streams.rs xidmprecord)."
+    },
+    "BITRANGEINTARRAY": {
+        "arity": -4,
+        "why": "Not in Valkey. BITRANGEINTARRAY key start end [BYTE|BIT] [LIMIT count] [ZEROS] (src/commands/bitmap.rs cmd_bitrangeintarray), as in Redis 8.12."
     }
 }

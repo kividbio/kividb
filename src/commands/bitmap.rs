@@ -430,6 +430,135 @@ fn cmd_bitpos(ctx: &mut Ctx) -> Vec<u8> {
     resp_integer(-1)
 }
 
+// ── BITRANGEINTARRAY ──────────────────────────────────────────────────────────
+// Redis 8.12: the offsets of the set bits in a range of a string, or of the
+// clear bits with ZEROS, in order. The range is read as BITPOS reads one with
+// an explicit end: BYTE units by default, negative from the end, cut to the
+// string, so no offset is ever past its last byte, even with ZEROS. LIMIT
+// stops after that many offsets; in BYTE units only once it has finished the
+// byte it stops in, as Redis does. LIMIT 0 gives none. The options may come in
+// any order and the last of a kind wins; they are all read before the key, so
+// a bad option is a syntax error even on a key of another type.
+fn cmd_bitrangeintarray(ctx: &mut Ctx) -> Vec<u8> {
+    let cmd = &ctx.cmd;
+    if cmd.len() < 4 {
+        return resp_error("ERR wrong number of arguments for 'bitrangeintarray' command");
+    }
+    let key: &[u8] = cmd[1];
+    let (Ok(start), Ok(end)) = (parse_i64_arg(cmd[2], false), parse_i64_arg(cmd[3], false)) else {
+        return resp_error("ERR value is not an integer or out of range");
+    };
+
+    let mut bit_mode = false;
+    let mut zeros = false;
+    let mut limit = u64::MAX;
+    let mut i = 4;
+    while i < cmd.len() {
+        let opt = cmd[i];
+        if opt.eq_ignore_ascii_case(b"BYTE") {
+            bit_mode = false;
+        } else if opt.eq_ignore_ascii_case(b"BIT") {
+            bit_mode = true;
+        } else if opt.eq_ignore_ascii_case(b"ZEROS") {
+            zeros = true;
+        } else if opt.eq_ignore_ascii_case(b"LIMIT") && i + 1 < cmd.len() {
+            let n = match parse_i64_arg(cmd[i + 1], false) {
+                Ok(v) => v,
+                Err(()) => return resp_error("ERR value is not an integer or out of range"),
+            };
+            if n < 0 {
+                return resp_error("ERR LIMIT can't be negative");
+            }
+            limit = n as u64;
+            i += 1;
+        } else {
+            return resp_error("ERR syntax error");
+        }
+        i += 1;
+    }
+
+    if is_expired(ctx.store, *ctx.selected_db, key) {
+        expire_on_read(ctx.store, *ctx.selected_db, key);
+        crate::stats::record_miss();
+        return resp_array(Vec::new());
+    }
+
+    let db = &ctx.store[*ctx.selected_db];
+    let shard = store::get_shard(db, key);
+    let map = read_lock!(shard);
+
+    let found = map.get(key);
+    crate::stats::record_lookup(found.is_some());
+    let bytes = match found {
+        Some(ValueRef::String(b)) => b.to_shared(),
+        None => return resp_array(Vec::new()),
+        _ => {
+            return resp_error("WRONGTYPE Operation against a key holding the wrong kind of value");
+        }
+    };
+    drop(map);
+
+    // The range, cut to the string as BITPOS cuts one with an explicit end.
+    let len = bytes.len() as i64;
+    let total = if bit_mode { len * 8 } else { len };
+    let (mut start, mut end) = (start, end);
+    if start < 0 {
+        start += total;
+    }
+    if end < 0 {
+        end += total;
+    }
+    start = start.max(0);
+    end = end.max(0);
+    if end >= total {
+        end = total - 1;
+    }
+    if limit == 0 || start > end {
+        return resp_array(Vec::new());
+    }
+
+    // Bit offsets first..=last, scanned a byte at a time: each match is a set
+    // bit of the byte (inverted for ZEROS), with the bits outside the range
+    // masked off in the first and last byte.
+    let (first, last) = if bit_mode {
+        (start as u64, end as u64)
+    } else {
+        (start as u64 * 8, end as u64 * 8 + 7)
+    };
+    let (first_byte, last_byte) = ((first / 8) as usize, (last / 8) as usize);
+    let mut offsets: Vec<u64> = Vec::new();
+    'scan: for (byte_i, &byte) in bytes[first_byte..=last_byte].iter().enumerate() {
+        let byte_i = first_byte + byte_i;
+        let mut v = if zeros { !byte } else { byte };
+        if byte_i == first_byte {
+            v &= 0xFFu8 >> (first % 8);
+        }
+        if byte_i == last_byte {
+            v &= 0xFFu8 << (7 - last % 8);
+        }
+        while v != 0 {
+            let lead = v.leading_zeros();
+            offsets.push(byte_i as u64 * 8 + lead as u64);
+            v &= !(0x80u8 >> lead);
+            if bit_mode && offsets.len() as u64 == limit {
+                break 'scan;
+            }
+        }
+        if offsets.len() as u64 >= limit {
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(16 + offsets.len() * 8);
+    push_header(&mut out, b'*', offsets.len());
+    for offset in offsets {
+        out.push(b':');
+        push_decimal(&mut out, offset);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
 // ── BITOP ─────────────────────────────────────────────────────────────────────
 // BITOP AND|OR|XOR|NOT|ONE|DIFF|DIFF1|ANDOR destkey key [key ...]
 // Rust lesson: zip/fold patterns on byte slices
@@ -1017,6 +1146,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         "SETBIT" => Some(cmd_setbit(ctx)),
         "BITCOUNT" => Some(cmd_bitcount(ctx)),
         "BITPOS" => Some(cmd_bitpos(ctx)),
+        "BITRANGEINTARRAY" => Some(cmd_bitrangeintarray(ctx)),
         "BITOP" => Some(cmd_bitop(ctx)),
         "BITFIELD" => Some(cmd_bitfield(ctx, false)),
         "BITFIELD_RO" => Some(cmd_bitfield(ctx, true)),

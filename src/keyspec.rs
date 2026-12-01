@@ -396,6 +396,7 @@ const FIRST: &[&str] = &[
     "GETBIT",
     "BITCOUNT",
     "BITPOS",
+    "BITRANGEINTARRAY",
     "BITFIELD",
     "BITFIELD_RO",
     "PFADD",
@@ -1123,7 +1124,8 @@ mod tests {
             | "APPEND" | "STRLEN" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
             | "INCREX" | "SETRANGE" | "GETRANGE" | "SUBSTR" | "DELEX" | "DIGEST"
             // Bitmaps / HyperLogLog (single-key forms)
-            | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD" | "BITFIELD_RO" | "PFADD"
+            | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITRANGEINTARRAY" | "BITFIELD"
+            | "BITFIELD_RO" | "PFADD"
             // Generic
             | "TTL" | "PTTL" | "TYPE" | "PERSIST" | "DUMP" | "RESTORE" | "RESTORE-ASKING"
             | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "EXPIRETIME" | "PEXPIRETIME"
