@@ -104,6 +104,9 @@ pub static DEBUG_SENDS_NONE: AtomicU64 = AtomicU64::new(0);
 /// Clients closed for `client-output-buffer-limit`: `INFO`'s
 /// `client_output_buffer_limit_disconnections`.
 pub static OUTPUT_BUFFER_LIMIT_DISCONNECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Published messages discarded in `pubsub-backpressure drop` mode: `INFO`'s
+/// `pubsub_dropped_messages`.
+pub static PUBSUB_DROPPED_MESSAGES: AtomicU64 = AtomicU64::new(0);
 /// Clients closed for holding more unread request bytes than
 /// `client-query-buffer-limit` allows: `INFO`'s
 /// `client_query_buffer_limit_disconnections`.

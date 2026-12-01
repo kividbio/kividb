@@ -158,7 +158,10 @@ async fn server_tokio(
     let dict_store = vector::new_dict_store();
     vector::register_dict_store(&index_store, &dict_store);
     let ts_index = store::new_ts_index();
-    let pubsub = pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
+    let pubsub = pubsub::PubSubHub::with_limits_and_backpressure(
+        &config.client_output_buffer_limit,
+        config.pubsub_backpressure,
+    );
     // Unbounded: a bounded AOF queue drops durability records under load.
     let (aof_tx, aof_rx) = mpsc::unbounded_channel();
     // Reachable from the replication applier, which is built too deep to be

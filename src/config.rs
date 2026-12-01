@@ -456,6 +456,11 @@ pub struct Config {
     #[arg(skip)]
     pub client_output_buffer_limit: crate::output_limits::Limits,
 
+    /// What happens when a subscribed client hits `client-output-buffer-limit pubsub`:
+    /// `disconnect` (Redis default) or `drop` (discard whole published messages).
+    #[arg(long, default_value = "disconnect", value_enum, ignore_case = true)]
+    pub pubsub_backpressure: crate::pubsub::BackpressurePolicy,
+
     /// Port to accept TLS connections on. 0 = TLS disabled.
     /// Separate from `port` so the uring hot-path on `port` is untouched.
     #[arg(long, default_value_t = 0)]
@@ -860,6 +865,7 @@ impl Default for Config {
             repl_replica_max_backlog_bytes: 268_435_456,
             repl_replica_sync_max_backlog_bytes: 1_073_741_824,
             client_output_buffer_limit: crate::output_limits::Limits::default(),
+            pubsub_backpressure: crate::pubsub::BackpressurePolicy::Disconnect,
             repl_backlog_size: 64 * 1024 * 1024,
             repl_backlog_ttl: 3600,
             repl_diskless_load: "disabled".into(),
@@ -1026,6 +1032,7 @@ impl Config {
             repl_replica_max_backlog_bytes: 268_435_456,
             repl_replica_sync_max_backlog_bytes: 1_073_741_824,
             client_output_buffer_limit: crate::output_limits::Limits::default(),
+            pubsub_backpressure: crate::pubsub::BackpressurePolicy::Disconnect,
             repl_backlog_size: 64 * 1024 * 1024,
             repl_backlog_ttl: 3600,
             repl_diskless_load: "disabled".into(),
@@ -1458,6 +1465,10 @@ impl Config {
         out.push_str(&format!(
             "enable-debug-command {}\n",
             self.enable_debug_command.name()
+        ));
+        out.push_str(&format!(
+            "pubsub-backpressure {}\n",
+            self.pubsub_backpressure.as_str()
         ));
         out.push_str(&format!("threads {}\n", self.threads));
         out.push_str(&format!(
@@ -2281,6 +2292,15 @@ impl Config {
                     }
                     self.client_output_buffer_limit.set(class, limit);
                 }
+            }
+            "pubsub-backpressure" => {
+                let value = one()?;
+                let Some(policy) = crate::pubsub::BackpressurePolicy::parse(value) else {
+                    return Err(format!(
+                        "invalid value '{value}' for 'pubsub-backpressure': expected disconnect or drop"
+                    ));
+                };
+                set!(pubsub_backpressure, policy);
             }
             "repl-replica-sync-max-backlog-bytes" => {
                 set!(
@@ -3177,6 +3197,33 @@ mod config_file_tests {
             ..Config::default()
         };
         assert!(bad.validate(true).is_err());
+    }
+
+    #[test]
+    fn pubsub_backpressure_defaults_to_disconnect_and_parses_cli_and_file() {
+        use crate::pubsub::BackpressurePolicy;
+        use clap::Parser;
+        assert_eq!(
+            Config::default().pubsub_backpressure,
+            BackpressurePolicy::Disconnect
+        );
+        let flag = |v: &str| {
+            Config::try_parse_from(["kividb", "--pubsub-backpressure", v])
+                .map(|c| c.pubsub_backpressure)
+        };
+        assert_eq!(flag("disconnect").unwrap(), BackpressurePolicy::Disconnect);
+        assert_eq!(flag("DROP").unwrap(), BackpressurePolicy::Drop);
+        assert!(flag("block").is_err());
+        let file = |text: &str| load(text).map(|(c, _)| c.pubsub_backpressure);
+        assert_eq!(
+            file("pubsub-backpressure drop\n").unwrap(),
+            BackpressurePolicy::Drop
+        );
+        assert_eq!(
+            file("pubsub-backpressure DISCONNECT\n").unwrap(),
+            BackpressurePolicy::Disconnect
+        );
+        assert!(file("pubsub-backpressure block\n").is_err());
     }
 
     #[test]

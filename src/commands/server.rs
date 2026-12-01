@@ -1004,6 +1004,16 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
                      'client-output-buffer-limit') - {why}"
                 ))),
             },
+            "pubsub-backpressure" => match crate::pubsub::BackpressurePolicy::parse(value) {
+                Some(policy) => {
+                    ctx.pubsub.set_backpressure(policy);
+                    Some(resp_simple("OK"))
+                }
+                None => Some(resp_error(
+                    "ERR CONFIG SET failed (possibly related to argument \
+                     'pubsub-backpressure') - expected disconnect or drop",
+                )),
+            },
             // Read when a shutdown begins to wait for the replicas.
             "shutdown-timeout" => match value.parse::<u64>() {
                 Ok(v) if v <= i32::MAX as u64 => {
@@ -2445,6 +2455,10 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         ("databases", ctx.config.databases.to_string()),
         // All three classes, always, as Redis gives them (#774).
         ("client-output-buffer-limit", output_buffer_limits(ctx)),
+        (
+            "pubsub-backpressure",
+            ctx.pubsub.backpressure().as_str().to_string(),
+        ),
         // As given with `--threads` (0: one per core), the value `CONFIG
         // REWRITE` keeps, not the count it resolved to on this machine.
         ("threads", ctx.config.threads.to_string()),
@@ -5126,6 +5140,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "client_output_buffer_limit_disconnections:{}\r\n",
                     crate::stats::OUTPUT_BUFFER_LIMIT_DISCONNECTIONS.load(Ordering::Relaxed)
                 ));
+                out.push_str(&format!(
+                    "pubsub_dropped_messages:{}\r\n",
+                    crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed)
+                ));
                 // Clients closed for an unread request past
                 // `client-query-buffer-limit`. `maxmemory-clients` is
                 // accepted and kept but no client is evicted for it, so
@@ -5980,6 +5998,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     crate::compaction::reset_stats();
                     crate::stats::REJECTED_CONNECTIONS.store(0, Ordering::Relaxed);
                     crate::stats::OUTPUT_BUFFER_LIMIT_DISCONNECTIONS.store(0, Ordering::Relaxed);
+                    crate::stats::PUBSUB_DROPPED_MESSAGES.store(0, Ordering::Relaxed);
                     crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS.store(0, Ordering::Relaxed);
                     for counter in [
                         &crate::stats::ACL_DENIED_AUTH,
