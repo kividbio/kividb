@@ -541,6 +541,75 @@ fn test_bitrangeintarray_matches_redis_8_12() {
         (&["empty", "0", "-1", "BIT", "ZEROS"], &[]),
         (&["missing", "0", "-1"], &[]),
         (&["missing", "0", "-1", "ZEROS"], &[]),
+        (
+            &["b", "-9223372036854775808", "9223372036854775807"],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "-9223372036854775808", "9223372036854775807", "BIT"],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "0", "-1", "LIMIT", "9223372036854775807"],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "-9223372036854775808", "9223372036854775807", "ZEROS"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (
+            &[
+                "b",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "BIT",
+                "ZEROS",
+            ],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (
+            &[
+                "b",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "BIT",
+                "LIMIT",
+                "9223372036854775807",
+            ],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "0", "-1", "BIT", "LIMIT", "9223372036854775807"],
+            &[0, 5, 17],
+        ),
+        (&["b", "9223372036854775807", "9223372036854775807"], &[]),
+        (
+            &["b", "9223372036854775807", "9223372036854775807", "BIT"],
+            &[],
+        ),
+        (
+            &["b", "-9223372036854775808", "-9223372036854775808"],
+            &[0, 5],
+        ),
+        (
+            &["b", "-9223372036854775808", "-9223372036854775808", "BIT"],
+            &[0],
+        ),
+        (&["b", "-9223372036854775808", "-1"], &[0, 5, 17]),
+        (&["b", "0", "9223372036854775807", "BIT"], &[0, 5, 17]),
+        (
+            &[
+                "empty",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "ZEROS",
+            ],
+            &[],
+        ),
     ];
     for (args, want) in cases {
         let mut cmd = vec!["BITRANGEINTARRAY"];
@@ -602,6 +671,14 @@ fn test_bitrangeintarray_errors_match_redis_8_12() {
             &["missing", "x", "-1"],
             "ERR value is not an integer or out of range",
         ),
+        (
+            &["b", "-9223372036854775809", "0"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["b", "0", "9223372036854775808"],
+            "ERR value is not an integer or out of range",
+        ),
     ];
     for (args, want) in cases {
         let mut cmd = vec!["BITRANGEINTARRAY"];
@@ -630,6 +707,39 @@ fn test_bitrangeintarray_expired_key_is_empty() {
             .as_array()
             .is_empty()
     );
+}
+
+// Long replies, for the array header in front of the offsets. Each reply here was checked against
+// redis:8.12.0, where every one is a run of consecutive offsets.
+#[test]
+fn test_bitrangeintarray_long_replies_match_redis_8_12() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    // zero: 4096 clear bytes. ones: 4096 bytes of 0xFF.
+    c.cmds(&["SETBIT", "zero", "32767", "0"]);
+    c.cmd(&[b"SET", b"ones", &[0xFF; 4096]]);
+
+    let cases: &[(&[&str], std::ops::Range<i64>)] = &[
+        (&["zero", "0", "-1", "ZEROS"], 0..32768),
+        (&["zero", "0", "-1"], 0..0),
+        (&["zero", "0", "-1", "ZEROS", "LIMIT", "1001"], 0..1008),
+        (
+            &["zero", "0", "-1", "BIT", "ZEROS", "LIMIT", "1001"],
+            0..1001,
+        ),
+        (&["zero", "100", "-1", "BIT", "ZEROS"], 100..32768),
+        (&["ones", "0", "-1"], 0..32768),
+        (&["ones", "0", "-1", "ZEROS"], 0..0),
+        (&["ones", "1", "1000"], 8..8008),
+    ];
+    for (args, want) in cases {
+        let mut cmd = vec!["BITRANGEINTARRAY"];
+        cmd.extend_from_slice(args);
+        let got: Vec<i64> = c.cmds(&cmd).as_array().iter().map(|v| v.as_int()).collect();
+        assert_eq!(got, want.clone().collect::<Vec<i64>>(), "{args:?}");
+    }
 }
 
 // COMMAND INFO describes BITRANGEINTARRAY as redis:8.12.0 does: arity -4, read-only, one key in

@@ -520,13 +520,20 @@ fn cmd_bitrangeintarray(ctx: &mut Ctx) -> Vec<u8> {
     // Bit offsets first..=last, scanned a byte at a time: each match is a set
     // bit of the byte (inverted for ZEROS), with the bits outside the range
     // masked off in the first and last byte.
+    //
+    // Each offset goes straight into the reply. The count is only known once
+    // the scan ends, so the reply starts with room for the longest `*<count>\r\n`
+    // (a count of up to 20 digits); the header is written at the end of that
+    // room and the room left in front of it is dropped.
+    const HEADER_ROOM: usize = 23;
     let (first, last) = if bit_mode {
         (start as u64, end as u64)
     } else {
         (start as u64 * 8, end as u64 * 8 + 7)
     };
     let (first_byte, last_byte) = ((first / 8) as usize, (last / 8) as usize);
-    let mut offsets: Vec<u64> = Vec::new();
+    let mut out = vec![0u8; HEADER_ROOM];
+    let mut count: u64 = 0;
     'scan: for (byte_i, &byte) in bytes[first_byte..=last_byte].iter().enumerate() {
         let byte_i = first_byte + byte_i;
         let mut v = if zeros { !byte } else { byte };
@@ -538,24 +545,25 @@ fn cmd_bitrangeintarray(ctx: &mut Ctx) -> Vec<u8> {
         }
         while v != 0 {
             let lead = v.leading_zeros();
-            offsets.push(byte_i as u64 * 8 + lead as u64);
+            out.push(b':');
+            push_decimal(&mut out, byte_i as u64 * 8 + lead as u64);
+            out.extend_from_slice(b"\r\n");
+            count += 1;
             v &= !(0x80u8 >> lead);
-            if bit_mode && offsets.len() as u64 == limit {
+            if bit_mode && count == limit {
                 break 'scan;
             }
         }
-        if offsets.len() as u64 >= limit {
+        if count >= limit {
             break;
         }
     }
 
-    let mut out = Vec::with_capacity(16 + offsets.len() * 8);
-    push_header(&mut out, b'*', offsets.len());
-    for offset in offsets {
-        out.push(b':');
-        push_decimal(&mut out, offset);
-        out.extend_from_slice(b"\r\n");
-    }
+    let mut header = Vec::with_capacity(HEADER_ROOM);
+    push_header(&mut header, b'*', count as usize);
+    let unused = HEADER_ROOM - header.len();
+    out[unused..HEADER_ROOM].copy_from_slice(&header);
+    out.drain(..unused);
     out
 }
 
