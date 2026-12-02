@@ -142,7 +142,7 @@ pub(super) fn empty() -> Vec<u8> {
     value
 }
 
-// Raises registers one at a time, in order, as Redis's PFADD and PFMERGE do.
+// Raises registers in order, as Redis does; callers validate the whole value first.
 pub(super) fn update(
     value: &[u8],
     updates: impl IntoIterator<Item = (usize, u8)>,
@@ -438,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_values_are_refused_without_panicking() {
+    fn truncated_values_are_refused_and_garbage_does_not_panic() {
         let truncated = sparse_value(&[(0, 100)]);
         let mut half_xzero = truncated.clone();
         half_xzero.push(0x7f);

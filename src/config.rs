@@ -783,7 +783,7 @@ pub struct Config {
     #[arg(long, default_value_t = 10_000)]
     pub cluster_slot_migration_write_pause_timeout: u64,
     /// HLL write format: "legacy", "redis" (dense), or "redis-sparse"
-    /// (provisional; sparse until hll-sparse-max-bytes, as Redis writes them).
+    /// (sparse until hll-sparse-max-bytes, as Redis writes them).
     #[arg(long, default_value = "legacy")]
     pub hll_write_format: String,
     /// The size in bytes, units allowed, past which a sparse HyperLogLog is
@@ -2769,8 +2769,13 @@ pub(crate) fn parse_memory(key: &str, value: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("invalid value '{value}' for '{key}': not a memory size"))
 }
 
-// Redis takes up to LONG_MAX for hll-sparse-max-bytes.
+// Redis takes up to LONG_MAX for hll-sparse-max-bytes, and refuses a leading '+'.
 fn parse_hll_sparse_max_bytes(key: &str, value: &str) -> Result<u64, String> {
+    if value.starts_with('+') {
+        return Err(format!(
+            "invalid value '{value}' for '{key}': not a memory size"
+        ));
+    }
     parse_memory(key, value).and_then(|n| {
         if n <= i64::MAX as u64 {
             Ok(n)
@@ -3161,7 +3166,7 @@ mod config_file_tests {
         assert_eq!(flag("0").unwrap(), 0);
         assert_eq!(flag("1kb").unwrap(), 1024);
         assert_eq!(flag("9223372036854775807").unwrap(), i64::MAX as u64);
-        for invalid in ["9223372036854775808", "-1", "abc", "1.5", ""] {
+        for invalid in ["9223372036854775808", "-1", "+5", "abc", "1.5", ""] {
             assert!(flag(invalid).is_err(), "{invalid}");
         }
 
@@ -3172,6 +3177,7 @@ mod config_file_tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         for invalid in [
             "hll-sparse-max-bytes -1\n",
+            "hll-sparse-max-bytes +5\n",
             "hll-sparse-max-bytes 9223372036854775808\n",
             "hll-sparse-max-bytes 1 2\n",
             "hll-write-format sparse\n",

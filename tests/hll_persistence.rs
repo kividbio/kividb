@@ -159,6 +159,10 @@ fn spawn(bin: &Path, dir: &Path, port: u16, extra: &[String]) -> Child {
     if let Ok(model) = std::env::var("KIVIDB_TEST_IO_MODEL") {
         command.args(["--io-model", &model]);
     }
+    // 1.2 has no such flag.
+    if bin == this_bin() {
+        command.args(["--enable-debug-command", "yes"]);
+    }
     command
         .args(extra)
         .stdin(Stdio::null())
@@ -413,18 +417,28 @@ fn count_all(c: &mut Conn) {
 }
 
 /// What a restart, a replay or a sync must keep, digests included.
+/// `DEBUG DIGEST-VALUE key`, checked to be a digest: two errors would compare equal.
+fn digest(c: &mut Conn, key: &str) -> V {
+    let reply = c.cmd(&["DEBUG", "DIGEST-VALUE", key]);
+    assert!(
+        matches!(&reply, V::Arr(digests) if matches!(&digests[..], [V::Bulk(d)] if d.len() == 40)),
+        "DEBUG DIGEST-VALUE {key}: {reply:?}"
+    );
+    reply
+}
+
 fn capture(c: &mut Conn, keys: &[&str]) -> Vec<(String, V)> {
-    let mut seen = vec![("DEBUG DIGEST".to_string(), c.cmd(&["DEBUG", "DIGEST"]))];
+    let mut seen = vec![];
     for &key in keys {
         for args in [
             ["GET", key].as_slice(),
             &["DUMP", key],
             &["PFDEBUG", "ENCODING", key],
             &["PFDEBUG", "GETREG", key],
-            &["DEBUG", "DIGEST-VALUE", key],
         ] {
             seen.push((args.join(" "), c.cmd(args)));
         }
+        seen.push((format!("DEBUG DIGEST-VALUE {key}"), digest(c, key)));
     }
     seen
 }
@@ -481,14 +495,14 @@ fn an_aof_replay_writes_the_same_bytes() {
         let value = get(&mut c, key);
         let count = c.cmd(&["PFCOUNT", key]).i();
         assert_only_the_count_differs(&get(&mut c, key), &value, count, key);
-        stale.push((key, value, c.cmd(&["DEBUG", "DIGEST-VALUE", key])));
+        stale.push((key, value, digest(&mut c, key)));
     }
     server.kill();
     server.restart();
     let mut c = server.conn();
-    for (key, value, digest) in stale {
+    for (key, value, before) in stale {
         assert_eq!(get(&mut c, key), value, "{key}");
-        assert_eq!(c.cmd(&["DEBUG", "DIGEST-VALUE", key]), digest, "{key}");
+        assert_eq!(digest(&mut c, key), before, "{key}");
     }
 }
 
@@ -565,12 +579,11 @@ fn a_pfcount_on_the_master_fills_only_the_masters_cached_count() {
         for args in [
             ["PFDEBUG", "ENCODING", key].as_slice(),
             &["PFDEBUG", "GETREG", key],
-            &["DEBUG", "DIGEST-VALUE", key],
         ] {
             assert_eq!(m.cmd(args), r.cmd(args), "{what}: {}", args.join(" "));
         }
+        assert_eq!(digest(&mut m, key), digest(&mut r, key), "{what}: digest");
     }
-    assert_eq!(m.cmd(&["DEBUG", "DIGEST"]), r.cmd(&["DEBUG", "DIGEST"]));
 
     for key in counted {
         r.cmd(&["PFCOUNT", key]);
@@ -628,6 +641,26 @@ fn legacy_and_redis_nodes_keep_imported_sparse_values_until_a_register_changes()
             let reply = c.cmd_bytes(&[b"RESTORE", restored.as_bytes(), b"0", dump.bulk()]);
             assert_eq!(reply.s(), "OK");
             assert_kept_until_changed(&mut c, &restored, present, &format!("{key}:with-z"));
+        }
+
+        // Unlike PFADD, PFMERGE writes dense here even when no register changes.
+        for (key, (dump, _)) in SPARSE.iter().zip(&dumps) {
+            let source = format!("source:{key}");
+            let reply = c.cmd_bytes(&[b"RESTORE", source.as_bytes(), b"0", dump.bulk()]);
+            assert_eq!(reply.s(), "OK");
+            let registers = c.cmd(&["PFDEBUG", "GETREG", &source]);
+            let created = format!("created:{key}");
+            assert_eq!(c.cmd(&["PFMERGE", &created, &source]).s(), "OK");
+            assert_eq!(c.cmd(&["PFMERGE", &source]).s(), "OK");
+            for merged in [&created, &source] {
+                let written = get(&mut c, merged);
+                assert_eq!(
+                    (written[4], written.len()),
+                    (0, 12304),
+                    "{merged} in {format}"
+                );
+                assert_eq!(c.cmd(&["PFDEBUG", "GETREG", merged]), registers, "{merged}");
+            }
         }
 
         let master = Server::start(&["--hll-write-format", format]);
@@ -725,7 +758,9 @@ fn a_checkpoint_first_switch_to_redis_sparse_survives_a_crash_of_both_nodes() {
     master.kill();
     replica.kill();
     master.restart();
-    replica.restart();
+    // The master's port as it is now: a restart can have moved it.
+    let port = master.port.to_string();
+    replica.restart_as(this_bin(), &["--aof", "--replicaof", "127.0.0.1", &port]);
     let (mut m, mut r) = (master.conn(), replica.conn());
     assert_same(&capture(&mut m, &keys), &want, "master replayed");
     wait_caught_up(&mut m, &mut r);

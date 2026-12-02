@@ -707,7 +707,7 @@ fn sparse_max_bytes(ctx: &Ctx) -> usize {
     usize::try_from(ctx.repl_state.hll_sparse_max_bytes()).unwrap_or(usize::MAX)
 }
 
-// Sparse results are copied into the key's entry; dense ones keep their own block.
+// Shared keeps its block; Bytes (sparse or just promoted) is copied in by `set_str`.
 enum Updated {
     Shared(SharedBytes),
     Bytes(Vec<u8>),
