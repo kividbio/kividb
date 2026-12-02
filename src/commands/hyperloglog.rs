@@ -960,8 +960,10 @@ fn cmd_pfmerge(ctx: &mut Ctx) -> Vec<u8> {
                 &empty
             }
         };
+        // A slice: capturing the Vec hides its constant length from the merges above.
+        let merged_registers = merged.as_slice();
         let raised = (0..HLL_REGISTERS).filter_map(|i| {
-            let value = get_register(&merged, i);
+            let value = get_register(merged_registers, i);
             let current = destination_registers
                 .as_ref()
                 .map_or(0, |registers| get_register(registers.as_slice(), i));
