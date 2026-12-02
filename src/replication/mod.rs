@@ -1770,16 +1770,6 @@ impl ReplState {
         let _ = hub_tx.send(HubMsg::Resume { offset });
     }
 
-    /// Carry on from a point a save left beside the dump just loaded
-    /// ([`load_saved_master_point`]): the dataset is `saved_id`'s stream up
-    /// to `offset`. The stream goes on under a new id from `offset`, with
-    /// `saved_id` kept as the second, up to `offset`, as a promoted replica
-    /// keeps the stream it followed: a replica stopped at that point (or
-    /// before it, within the backlog) is continued, and one that holds more
-    /// of `saved_id`'s stream than the dump does is sent the dataset. The
-    /// dump and its point can be the one a later start loads again (no AOF,
-    /// a restored copy), and a stream started from it under the old id
-    /// would number other writes with the same offsets.
     pub fn resume_saved_stream(&self, saved_id: String, offset: u64, hub_tx: &HubTx) {
         let repl_id = generate_repl_id();
         log_info!("Replication: The stream {saved_id} goes on as {repl_id} from offset {offset}");
@@ -1896,6 +1886,10 @@ pub fn consume_saved_point() {
     }
 }
 const RESYNC_MAGIC: &str = "kividb-resync 1";
+/// Magic for a master resync point written by a clean `SHUTDOWN SAVE` without
+/// an AOF. Older releases only accept [`RESYNC_MAGIC`], so they ignore this
+/// file on a downgrade rather than reusing it without removing it.
+const RESYNC_NO_AOF_MAGIC: &str = "kividb-resync 2";
 
 /// A dump's length, and a hash of its first and last 64 KiB: enough to tell
 /// whether a dump is the one a resync point or a clean-exit marker was
@@ -2117,21 +2111,30 @@ fn save_dataset_with(
 
     // Best effort: without the file, the next start does a full resync.
     let saved = match (point.filter(|_| repl_state.is_slave()), master_point) {
-        (Some(point), _) => Some((point.repl_id, point.offset, point.db, "replica", "")),
+        (Some(point), _) => Some((
+            RESYNC_MAGIC,
+            point.repl_id,
+            point.offset,
+            point.db,
+            "replica",
+        )),
         (None, Some((repl_id, offset))) if offset > 0 => Some((
+            if aof_on {
+                RESYNC_MAGIC
+            } else {
+                RESYNC_NO_AOF_MAGIC
+            },
             repl_id,
             offset,
             0,
             "master",
-            if aof_on { "" } else { "no-aof\n" },
         )),
         _ => None,
     };
-    if let Some((repl_id, offset, db, role, source)) = saved
+    if let Some((magic, repl_id, offset, db, role)) = saved
         && let Ok((len, hash)) = dump_fingerprint("dump.kdb")
     {
-        let text =
-            format!("{RESYNC_MAGIC}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n{source}");
+        let text = format!("{magic}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n");
         let tmp = format!("{RESYNC_PATH}.tmp");
         let write_ok = (|| -> std::io::Result<()> {
             use std::io::Write;
@@ -2139,7 +2142,7 @@ fn save_dataset_with(
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             std::fs::rename(&tmp, RESYNC_PATH)?;
-            if !source.is_empty() {
+            if magic == RESYNC_NO_AOF_MAGIC {
                 std::fs::File::open(".")?.sync_all()?;
             }
             Ok(())
@@ -2162,72 +2165,29 @@ pub fn load_saved_resync_point(loaded: DumpFingerprint) -> Option<ResyncPoint> {
 }
 
 /// The point a master saved at a clean shutdown, if it was saved for the
-/// dump this process loaded (`allow_resume` and `loaded`): its replication id
-/// and offset.
-///
-/// When the point was written without an AOF (`no-aof`), it is removed from
-/// disk and the directory is synced before returning so a subsequent crash
-/// after accepting writes cannot reuse it. If removing or syncing fails,
-/// `None` is returned so the node starts with a fresh replication id.
-pub fn load_saved_master_point(
-    loaded: Option<DumpFingerprint>,
-    allow_resume: bool,
-) -> Option<(String, u64)> {
-    load_saved_master_point_at(RESYNC_PATH, ".", loaded, allow_resume)
-}
-
-fn load_saved_master_point_at(
-    path: &str,
-    dir: &str,
-    loaded: Option<DumpFingerprint>,
-    allow_resume: bool,
-) -> Option<(String, u64)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    if lines.next()? != RESYNC_MAGIC {
-        return None;
-    }
-    let repl_id = lines.next()?.to_string();
-    let offset: u64 = lines.next()?.parse().ok()?;
-    let _db: usize = lines.next()?.parse().ok()?;
-    let len: u64 = lines.next()?.parse().ok()?;
-    let hash: u64 = lines.next()?.parse().ok()?;
-    let role = lines.next();
-    let source = lines.next();
-    if role == Some("master") && source == Some("no-aof") {
-        let invalidated = (|| -> std::io::Result<()> {
-            std::fs::remove_file(path)?;
-            std::fs::File::open(dir)?.sync_all()
-        })();
-        if let Err(e) = invalidated {
-            log_warn!(
-                "Replication: failed to invalidate {path} durably ({e}) — \
-                 starting with a new replication id"
-            );
-            return None;
-        }
-    }
-    if !allow_resume || role != Some("master") || repl_id.len() != 40 {
-        return None;
-    }
-    let loaded = loaded?;
-    if loaded != (len, hash) {
-        log_info!(
-            "Replication: {path} was saved for another dump than the one loaded — \
-             not continuing from it"
-        );
-        return None;
-    }
-    Some((repl_id, offset))
+/// dump this process loaded: its replication id and offset. Same caveat as
+/// [`load_saved_resync_point`].
+pub fn load_saved_master_point(loaded: DumpFingerprint) -> Option<(String, u64)> {
+    saved_point_with(RESYNC_PATH, loaded, true, true).map(|point| (point.repl_id, point.offset))
 }
 
 /// The point saved at `path` by a master (`master`) or a replica (a file
 /// without the role is a replica's, from before masters saved theirs), if
 /// it was saved for the dump whose fingerprint is `loaded`.
 fn saved_point(path: &str, loaded: DumpFingerprint, master: bool) -> Option<ResyncPoint> {
+    saved_point_with(path, loaded, master, false)
+}
+
+fn saved_point_with(
+    path: &str,
+    loaded: DumpFingerprint,
+    master: bool,
+    accept_no_aof: bool,
+) -> Option<ResyncPoint> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
-    if lines.next()? != RESYNC_MAGIC {
+    let magic = lines.next()?;
+    if magic != RESYNC_MAGIC && !(accept_no_aof && magic == RESYNC_NO_AOF_MAGIC) {
         return None;
     }
     let repl_id = lines.next()?.to_string();
@@ -2332,58 +2292,25 @@ mod dump_fingerprint_tests {
     }
 
     #[test]
-    fn no_aof_master_point_is_removed_on_load_and_aof_point_is_kept() {
+    fn no_aof_master_point_is_rejected_by_saved_point() {
         let dir = tempfile::tempdir().unwrap();
-        let dir_str = dir.path().to_str().unwrap();
         let point = dir.path().join("dump.kdb.repl");
         let point_str = point.to_str().unwrap();
         let repl_id = "b".repeat(40);
         let fp = (1234, 5678);
 
-        // AOF master point (7 lines) is kept on disk.
         std::fs::write(
             &point,
             format!(
-                "{RESYNC_MAGIC}\n{repl_id}\n100\n0\n{}\n{}\nmaster\n",
+                "{RESYNC_NO_AOF_MAGIC}\n{repl_id}\n200\n0\n{}\n{}\nmaster\n",
                 fp.0, fp.1
             ),
         )
         .unwrap();
-        assert_eq!(
-            load_saved_master_point_at(point_str, dir_str, Some(fp), true),
-            Some((repl_id.clone(), 100))
-        );
-        assert!(point.exists());
-
-        // No-AOF master point is removed on load even when allow_resume is false.
-        std::fs::write(
-            &point,
-            format!(
-                "{RESYNC_MAGIC}\n{repl_id}\n200\n0\n{}\n{}\nmaster\nno-aof\n",
-                fp.0, fp.1
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            load_saved_master_point_at(point_str, dir_str, Some(fp), false),
-            None
-        );
-        assert!(!point.exists());
-
-        // No-AOF master point is removed and returned when allow_resume is true.
-        std::fs::write(
-            &point,
-            format!(
-                "{RESYNC_MAGIC}\n{repl_id}\n300\n0\n{}\n{}\nmaster\nno-aof\n",
-                fp.0, fp.1
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            load_saved_master_point_at(point_str, dir_str, Some(fp), true),
-            Some((repl_id, 300))
-        );
-        assert!(!point.exists());
+        assert!(saved_point(point_str, fp, true).is_none());
+        assert!(saved_point(point_str, fp, false).is_none());
+        let loaded = saved_point_with(point_str, fp, true, true).unwrap();
+        assert_eq!((loaded.repl_id, loaded.offset), (repl_id, 200));
     }
 }
 
