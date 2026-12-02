@@ -215,11 +215,13 @@ pub struct ReplState {
     /// write stream, not even the replica `PING` or a key that expires. See
     /// [`end_stream_for_shutdown`].
     pub stream_closed: AtomicBool,
-    /// `hll-write-format`: whether new HyperLogLog values use Redis's dense
-    /// encoding and hash space, or the legacy KiviDB one. Per server rather
-    /// than process-wide: the test harness runs several servers in one
-    /// process, and an AOF-replaying server must have it before replay starts.
-    hll_write_redis: AtomicBool,
+    /// `hll-write-format` and `hll-sparse-max-bytes`: what new HyperLogLog
+    /// values are written as, and the size past which a sparse one turns
+    /// dense. Per server rather than process-wide: the test harness runs
+    /// several servers in one process, and an AOF-replaying server must have
+    /// them before replay starts.
+    hll_write_format: AtomicU8,
+    hll_sparse_max_bytes: AtomicU64,
     /// Redis `min-replicas-to-write`: a master refuses writes while fewer
     /// replicas than this are good (see `min_replicas_max_lag`). 0 is off.
     pub min_replicas_to_write: AtomicU32,
@@ -450,6 +452,33 @@ impl LinkState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HllWriteFormat {
+    Legacy = 0,
+    Redis = 1,
+    RedisSparse = 2,
+}
+
+impl HllWriteFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "legacy" => Some(Self::Legacy),
+            "redis" => Some(Self::Redis),
+            "redis-sparse" => Some(Self::RedisSparse),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Redis => "redis",
+            Self::RedisSparse => "redis-sparse",
+        }
+    }
+}
+
 /// What a replica does when a full resync would shrink its dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -615,7 +644,8 @@ impl ReplState {
             replica_priority: AtomicU32::new(100),
             replica_announced: AtomicBool::new(true),
             stream_closed: AtomicBool::new(false),
-            hll_write_redis: AtomicBool::new(false),
+            hll_write_format: AtomicU8::new(HllWriteFormat::Legacy as u8),
+            hll_sparse_max_bytes: AtomicU64::new(3000),
             min_replicas_to_write: AtomicU32::new(0),
             min_replicas_max_lag: AtomicU64::new(10),
             full_sync_guard: AtomicU8::new(FullSyncGuard::Empty as u8),
@@ -1114,10 +1144,10 @@ impl ReplState {
         state
             .replica_soft_limit_secs
             .store(replica.soft_seconds, Ordering::Relaxed);
-        state.hll_write_redis.store(
-            config.hll_write_format.eq_ignore_ascii_case("redis"),
-            Ordering::Relaxed,
+        state.set_hll_write_format(
+            HllWriteFormat::parse(&config.hll_write_format).unwrap_or(HllWriteFormat::Legacy),
         );
+        state.set_hll_sparse_max_bytes(config.hll_sparse_max_bytes);
         state.flush_before_load.store(
             flush_before_load(&config.repl_diskless_load).unwrap_or(true),
             Ordering::Relaxed,
@@ -1125,12 +1155,24 @@ impl ReplState {
         state
     }
 
-    pub fn hll_write_redis(&self) -> bool {
-        self.hll_write_redis.load(Ordering::Relaxed)
+    pub fn hll_write_format(&self) -> HllWriteFormat {
+        match self.hll_write_format.load(Ordering::Relaxed) {
+            1 => HllWriteFormat::Redis,
+            2 => HllWriteFormat::RedisSparse,
+            _ => HllWriteFormat::Legacy,
+        }
     }
 
-    pub fn set_hll_write_redis(&self, redis: bool) {
-        self.hll_write_redis.store(redis, Ordering::Relaxed);
+    pub fn set_hll_write_format(&self, format: HllWriteFormat) {
+        self.hll_write_format.store(format as u8, Ordering::Relaxed);
+    }
+
+    pub fn hll_sparse_max_bytes(&self) -> u64 {
+        self.hll_sparse_max_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_hll_sparse_max_bytes(&self, bytes: u64) {
+        self.hll_sparse_max_bytes.store(bytes, Ordering::Relaxed);
     }
 
     pub fn full_sync_guard(&self) -> FullSyncGuard {

@@ -23,7 +23,8 @@ top of it.
 | `appendfilename` | Always `appendonly.aof`, which `CONFIG GET appendfilename` answers. Any other name is refused. |
 | `auto-aof-rewrite-percentage`, `auto-aof-rewrite-min-size` | When the AOF has grown by this percentage (default 100) over its size after the last checkpoint, and is at least this size (default 64 MB), a checkpoint runs. Checked every 10 seconds. `0` turns it off. Both can be changed with `CONFIG SET`. |
 | `rdbcompression` | `no` (the default in 1.3): the plain image, which KiviDB 1.2 and earlier read. `yes`: snapshots are written compressed (see [Compressed snapshots](#compressed-snapshots)), which 1.2 cannot read. The default is planned to become `yes` in a later release. `CONFIG SET rdbcompression` works at runtime, from the next snapshot on. |
-| `hll-write-format` | `legacy` (the default) or `redis`. New HyperLogLog values use that format; existing values keep theirs. Per server, set in the config file or with `CONFIG SET`, and written by `CONFIG REWRITE`. See below before switching. |
+| `hll-write-format` | `legacy` (the default), `redis` or `redis-sparse`. New HyperLogLog values use that format; what a write does to an existing one is described below. Per server, set in the config file or with `CONFIG SET`, and written by `CONFIG REWRITE`. See below before switching. |
+| `hll-sparse-max-bytes` | 3000 (the default, as in Redis). Under `redis-sparse`, the size past which a sparse HyperLogLog is written dense; ignored otherwise. A size as Redis takes it (`3000`, `3kb`), up to 9223372036854775807; anything else is refused, in the config file as in `CONFIG SET`. Written by `CONFIG REWRITE`. |
 
 ## Checkpoints
 
@@ -368,25 +369,144 @@ file you do not need can be removed at any time, with the server running:
 
 ### HyperLogLogs and `hll-write-format`
 
-`hll-write-format` is read from the configuration before the AOF is replayed,
-so a replayed `PFADD` or `PFMERGE` that creates a key writes it in the
-configured format. Values already in the snapshot or the log keep the format
-they were written in, whether that is KiviDB's legacy dense form or Redis's
-dense or sparse form; the setting only chooses the format of new values.
+`hll-write-format` chooses what a server writes:
 
-A legacy HLL and a Redis one index different hash spaces. Changing the setting
-does not convert existing values, and there is no conversion that preserves
-their elements. `PFMERGE` and multi-key `PFCOUNT` therefore refuse a mixture.
-Set `redis` on every node of a deployment before expecting new keys to be
-interchangeable, and keep every node on `legacy` until all of them run a
-release that knows this setting.
+* `legacy`, the default: KiviDB's own dense format, 12,304 bytes a value,
+  which Redis refuses.
+* `redis`: Redis's hash and dense encoding, 12,304 bytes a value.
+* `redis-sparse`: Redis's sparse encoding while a value is small and its
+  dense encoding past `hll-sparse-max-bytes`: for the same commands, the
+  bytes Redis 8.10 writes. Every node has to read sparse values first (see
+  *Upgrading* below).
 
-`PFADD` and `PFMERGE` are replayed and replicated as commands, not as values,
-so a replica applies them with its own `hll-write-format`. A master and its
-replicas must agree on it: a replica with a different setting creates a key in
-a different format, and a later operation across those keys is refused. The
-same applies to restoring an AOF written under another setting — the commands
-are valid, but keys created during the replay follow the setting in effect.
+The default is still `legacy`, and nothing changes format until the setting
+is changed. A legacy HLL and a Redis one index different hash spaces, and
+no conversion keeps their elements, so `PFMERGE` and multi-key `PFCOUNT`
+refuse a mixture. Redis dense and sparse values mix freely. Set the same
+value on every node of a deployment, and keep every node on `legacy` or
+`redis` until all of them run a release that has `redis-sparse`.
+
+**What `PFADD` produces.** Each command reads the setting, so `CONFIG SET`
+applies from the next write. A `PFADD` that changes no register (its
+elements are already counted) leaves the bytes as they are, whatever the
+setting. One that changes a register gives:
+
+| Value before the `PFADD` | `legacy` | `redis` | `redis-sparse` |
+|---|---|---|---|
+| none (a new key) | legacy dense | Redis dense | Redis sparse |
+| legacy dense | legacy dense | legacy dense | legacy dense |
+| Redis dense | Redis dense | Redis dense | Redis dense |
+| Redis sparse | Redis dense | Redis dense | Redis sparse, dense past the limit |
+
+So a sparse value that comes from Redis or from a `redis-sparse` node (by
+replication, `RESTORE` or a snapshot) keeps its bytes on a `legacy` or
+`redis` node until a `PFADD` changes a register, or a `PFMERGE` writes to it
+(below). It is then written in Redis's dense encoding with the same
+registers: its count stays, and it grows to 12,304 bytes.
+
+**Sparse to dense.** Under `redis-sparse` a sparse value is written dense,
+as in Redis, when a write would make it longer than `hll-sparse-max-bytes`
+(default 3000) or raise a register above 32, the most the sparse encoding
+holds. A dense value is never written sparse again. Lowering the limit
+does not convert values already past it: each turns dense at its next write
+that makes it longer. `hll-sparse-max-bytes` is ignored under `legacy` and
+`redis`.
+
+One value is written dense where Redis would keep it sparse. A sparse value
+of exactly 12,304 bytes has the size and encoding byte of KiviDB's dense
+format before 1.2, and is read as sparse only if it decodes with no two zero
+runs side by side, which is how Redis writes sparse values. So a write whose
+sparse result would be 12,304 bytes with adjacent zero runs writes it dense.
+Redis never writes such a value: only one made by hand and imported can lead
+to it.
+
+**What `PFMERGE` produces.** Legacy and Redis values are never merged
+together. A destination that exists keeps its hash space, and a new one
+takes its sources', or the setting's when there are none:
+
+| Destination before | Sources | `legacy` | `redis` | `redis-sparse` |
+|---|---|---|---|---|
+| none | none | legacy dense | Redis dense | Redis sparse |
+| none | legacy | legacy dense | legacy dense | legacy dense |
+| none | Redis, all sparse | Redis dense | Redis dense | Redis sparse, dense past the limit |
+| Redis sparse | none, or Redis, all sparse | Redis dense | Redis dense | Redis sparse, dense past the limit |
+| none or Redis sparse | Redis, one or more dense | Redis dense | Redis dense | Redis dense |
+| legacy dense | none or legacy | legacy dense | legacy dense | legacy dense |
+| Redis dense | none or Redis | Redis dense | Redis dense | Redis dense |
+
+Unlike a `PFADD`, a `PFMERGE` gives this whether or not it changes a
+register: under `legacy` and `redis`, even `PFMERGE key` with no sources
+rewrites a sparse `key` dense, where Redis keeps it sparse. Under
+`redis-sparse` a sparse destination is raised register by register, as
+Redis does it, and a merge that raises none keeps its registers and
+encoding and marks its cached count stale, as in Redis.
+
+**The cached count.** A single-key `PFCOUNT` keeps the count in the value's
+header (bytes 8 to 15), as Redis does; a sparse value is patched where it
+is. Unlike Redis, KiviDB does not send that change to replicas or write it
+to the AOF: every node fills in its own. So after a `PFCOUNT` on the master,
+until a write changes the key, its `GET`, `DUMP` and snapshot bytes differ
+from a replica's in those 8 bytes, and a node restarted from its AOF loses
+the counts stored since its last checkpoint. Registers, the encoding,
+`PFCOUNT` replies and `DEBUG DIGEST-VALUE` (with `enable-debug-command`)
+agree on every node. Dense HyperLogLogs already work this way; sparse ones
+do the same.
+
+**Replication and the AOF.** `PFADD` and `PFMERGE` are replayed and
+replicated as commands, not as values, so a replica applies them with its
+own `hll-write-format` and `hll-sparse-max-bytes`. A master and its replicas
+must agree on both: a replica with a different setting writes a key in
+another format or encoding (`DEBUG DIGEST-VALUE` shows it), and a later
+operation across legacy and Redis keys is refused. Both settings are read from the
+configuration before the AOF is replayed, so replayed writes follow the
+file, including writes logged under an earlier setting. `CONFIG REWRITE`
+writes both.
+
+**Upgrading.** KiviDB reads sparse values from 1.2.0 on: 1.2 and 1.3.0
+load them from a snapshot, a full sync or `RESTORE`, count them, and write
+one dense when a write changes a register. 1.1 cannot read them
+(`INVALIDOBJ`): a 1.1 replica skips each write to one, logging `Replicated
+command error (non-fatal): -INVALIDOBJ`, and its copy falls behind the
+master's. 1.2 and 1.3.0 refuse `redis-sparse` in the config file and in
+`CONFIG SET`. Upgrade every node, replicas first, on `legacy` or `redis` as
+before, and switch to `redis-sparse` only when all of them run a release
+that has it. A 1.2 or 1.3.0 replica of a `redis-sparse` master counts
+correctly but writes every value a write changes dense, so its memory and
+its bytes differ from the master's.
+
+**Switching a running deployment.** Changing either setting changes what
+later writes produce, and what a replayed write produces. After a crash, a
+write logged before the change and not yet in a finished checkpoint is
+replayed under the new setting. This order leaves no such write (a test
+switches a master and a replica to `redis-sparse` this way, kills both, and
+checks every key's encoding after the restart):
+
+1. `CLIENT PAUSE <ms> WRITE` on the master, for longer than the steps take.
+2. Wait until every replica's `slave_repl_offset` equals the master's
+   `master_repl_offset` (`INFO replication`).
+3. `BGREWRITEAOF` on every node with the AOF on, and wait for
+   `aof_rewrite_in_progress:0` and `aof_last_bgrewrite_status:ok`
+   (`INFO persistence`).
+4. `CONFIG SET`, then `CONFIG REWRITE`, on every replica, then on the master.
+5. Check `CONFIG GET` on every node, and that none restarted since step 1
+   (its `run_id` in `INFO server` is the same). If one did, start again.
+6. `CLIENT UNPAUSE` on the master.
+
+A single server skips step 2. Writes wait for the whole procedure.
+`CONFIG REWRITE` needs a server started from a config file, so give every
+node one first. Values already written keep their encoding (the tables
+above): the switch only changes what later writes produce.
+
+**Downgrading to 1.2 or 1.3.0.** Both read sparse values but refuse
+`redis-sparse`. Switch every node to `redis` first, by the procedure above,
+then stop the nodes and start the older release on the same files. Values
+already sparse stay sparse, and the older release writes each one dense at
+its next change. Changing the setting in the config file alone is not
+enough: a write logged under `redis-sparse` and not yet in a finished
+checkpoint would be replayed under `redis` and written dense, unlike the
+copy the other nodes hold. An older release also refuses directives it
+does not know, and `CONFIG REWRITE` can write some (1.2 refuses
+`worker-cpu-affinity`, for one), so start it with a config file it accepts.
 
 Two things keep replay fast:
 

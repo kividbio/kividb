@@ -782,9 +782,14 @@ pub struct Config {
     /// until it knows (Redis 8.4 `cluster-slot-migration-write-pause-timeout`).
     #[arg(long, default_value_t = 10_000)]
     pub cluster_slot_migration_write_pause_timeout: u64,
-    /// HLL write format during rolling upgrade: "legacy" or "redis".
+    /// HLL write format: "legacy", "redis" (dense), or "redis-sparse"
+    /// (sparse until hll-sparse-max-bytes, as Redis writes them).
     #[arg(long, default_value = "legacy")]
     pub hll_write_format: String,
+    /// The size in bytes, units allowed, past which a sparse HyperLogLog is
+    /// written dense, as Redis's hll-sparse-max-bytes.
+    #[arg(long, default_value_t = 3000, value_parser = parse_hll_sparse_max_bytes_flag)]
+    pub hll_sparse_max_bytes: u64,
     /// The shape of the search commands' RESP3 replies: "auto" (Redis's, but
     /// valkey-search's for a valkey-glide client), "redis" or "valkey".
     #[arg(long, default_value = "auto")]
@@ -902,6 +907,7 @@ impl Default for Config {
             cluster_slot_migration_handoff_max_lag_bytes: 1024 * 1024,
             cluster_slot_migration_write_pause_timeout: 10_000,
             hll_write_format: "legacy".into(),
+            hll_sparse_max_bytes: 3000,
             search_resp3_reply: "auto".into(),
             appendfsync: "everysec".into(),
         }
@@ -1068,6 +1074,7 @@ impl Config {
             cluster_slot_migration_handoff_max_lag_bytes: 1024 * 1024,
             cluster_slot_migration_write_pause_timeout: 10_000,
             hll_write_format: "legacy".into(),
+            hll_sparse_max_bytes: 3000,
             search_resp3_reply: "auto".into(),
             appendfsync: "everysec".into(),
         }
@@ -1243,11 +1250,9 @@ impl Config {
                 return Err(err.into());
             }
         }
-        if !self.hll_write_format.eq_ignore_ascii_case("legacy")
-            && !self.hll_write_format.eq_ignore_ascii_case("redis")
-        {
+        if crate::replication::HllWriteFormat::parse(&self.hll_write_format).is_none() {
             return Err(format!(
-                "invalid hll-write-format '{}' (expected legacy or redis)",
+                "invalid hll-write-format '{}' (expected legacy, redis or redis-sparse)",
                 self.hll_write_format
             ));
         }
@@ -1618,6 +1623,10 @@ impl Config {
         out.push_str(&format!(
             "hll-write-format {}\n",
             quote(&self.hll_write_format)
+        ));
+        out.push_str(&format!(
+            "hll-sparse-max-bytes {}\n",
+            self.hll_sparse_max_bytes
         ));
         out.push_str(&format!(
             "search-resp3-reply {}\n",
@@ -2102,15 +2111,19 @@ impl Config {
             "aof" | "appendonly" => set!(aof, yes_no(key, one()?)?),
             "aof-preamble" | "aof-use-rdb-preamble" => set!(aof_preamble, yes_no(key, one()?)?),
             "hll-write-format" => {
-                let value = match one()?.to_ascii_lowercase().as_str() {
-                    value @ ("legacy" | "redis") => value.to_string(),
-                    other => {
-                        return Err(format!(
-                            "invalid value '{other}' for 'hll-write-format': expected legacy or redis"
-                        ));
-                    }
+                let value = one()?;
+                let Some(format) = crate::replication::HllWriteFormat::parse(value) else {
+                    return Err(format!(
+                        "invalid value '{value}' for 'hll-write-format': expected legacy, redis or redis-sparse"
+                    ));
                 };
-                set!(hll_write_format, value)
+                set!(hll_write_format, format.as_str().to_string())
+            }
+            "hll-sparse-max-bytes" => {
+                set!(
+                    hll_sparse_max_bytes,
+                    parse_hll_sparse_max_bytes(key, one()?)?
+                )
             }
             "search-resp3-reply" => {
                 let value = match one()?.to_ascii_lowercase().as_str() {
@@ -2756,6 +2769,29 @@ pub(crate) fn parse_memory(key: &str, value: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("invalid value '{value}' for '{key}': not a memory size"))
 }
 
+// Redis takes up to LONG_MAX for hll-sparse-max-bytes, and refuses a leading '+'.
+fn parse_hll_sparse_max_bytes(key: &str, value: &str) -> Result<u64, String> {
+    if value.starts_with('+') {
+        return Err(format!(
+            "invalid value '{value}' for '{key}': not a memory size"
+        ));
+    }
+    parse_memory(key, value).and_then(|n| {
+        if n <= i64::MAX as u64 {
+            Ok(n)
+        } else {
+            Err(format!(
+                "invalid value '{value}' for '{key}': must be between 0 and {}",
+                i64::MAX
+            ))
+        }
+    })
+}
+
+fn parse_hll_sparse_max_bytes_flag(value: &str) -> Result<u64, String> {
+    parse_hll_sparse_max_bytes("--hll-sparse-max-bytes", value)
+}
+
 /// [`parse_memory`] for a command-line flag, which Redis takes with units too
 /// (`--maxmemory 3gb`).
 fn parse_memory_flag(value: &str) -> Result<usize, String> {
@@ -3099,6 +3135,10 @@ mod config_file_tests {
         assert_eq!(config.hll_write_format, "redis");
         assert!(config.validate(false).is_ok());
 
+        let sparse =
+            Config::try_parse_from(["kividb", "--hll-write-format", "Redis-Sparse"]).unwrap();
+        assert!(sparse.validate(false).is_ok());
+
         let invalid = Config::try_parse_from(["kividb", "--hll-write-format", "invalid"]).unwrap();
         assert!(
             invalid
@@ -3106,6 +3146,94 @@ mod config_file_tests {
                 .unwrap_err()
                 .contains("hll-write-format")
         );
+    }
+
+    #[test]
+    fn hll_sparse_max_bytes_takes_sizes_up_to_redis_limit() {
+        use clap::Parser;
+        let flag = |value: &str| {
+            Config::try_parse_from(["kividb", "--hll-sparse-max-bytes", value])
+                .map(|config| config.hll_sparse_max_bytes)
+        };
+        assert_eq!(
+            Config::try_parse_from(["kividb"])
+                .unwrap()
+                .hll_sparse_max_bytes,
+            3000
+        );
+        assert_eq!(Config::default().hll_sparse_max_bytes, 3000);
+        assert_eq!(Config::default_replica().hll_sparse_max_bytes, 3000);
+        assert_eq!(flag("0").unwrap(), 0);
+        assert_eq!(flag("1kb").unwrap(), 1024);
+        assert_eq!(flag("9223372036854775807").unwrap(), i64::MAX as u64);
+        for invalid in ["9223372036854775808", "-1", "+5", "abc", "1.5", ""] {
+            assert!(flag(invalid).is_err(), "{invalid}");
+        }
+
+        let (config, warnings) =
+            load("hll-sparse-max-bytes 2kb\nhll-write-format REDIS-SPARSE\n").unwrap();
+        assert_eq!(config.hll_sparse_max_bytes, 2048);
+        assert_eq!(config.hll_write_format, "redis-sparse");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for invalid in [
+            "hll-sparse-max-bytes -1\n",
+            "hll-sparse-max-bytes +5\n",
+            "hll-sparse-max-bytes 9223372036854775808\n",
+            "hll-sparse-max-bytes 1 2\n",
+            "hll-write-format sparse\n",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    // Files from earlier releases, which only remembered hll-sparse-max-bytes, load unchanged.
+    #[test]
+    fn older_config_files_keep_their_hll_settings() {
+        let (config, warnings) = load("port 7001\nhll-write-format redis\n").unwrap();
+        assert_eq!(config.hll_write_format, "redis");
+        assert_eq!(config.hll_sparse_max_bytes, 3000);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (config, warnings) = load("hll-sparse-max-bytes 3000\n").unwrap();
+        assert_eq!(config.hll_write_format, "legacy");
+        assert_eq!(config.hll_sparse_max_bytes, 3000);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn rewrite_keeps_the_hll_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kividb.conf");
+        std::fs::write(&path, "").unwrap();
+        let config = Config {
+            configfile: path.to_str().unwrap().to_string(),
+            configfile_loaded: true,
+            configfile_named: true,
+            ..Config::default()
+        };
+        for (format, bytes) in [
+            ("legacy", "3000"),
+            ("redis", "0"),
+            ("redis-sparse", "12304"),
+        ] {
+            let config = config.with_values(&[
+                ("hll-write-format".into(), format.into()),
+                ("hll-sparse-max-bytes".into(), bytes.into()),
+            ]);
+            assert!(config.rewrite_with(&[]).is_ok(), "the rewrite failed");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                line_of(&text, "hll-write-format"),
+                ["hll-write-format", format]
+            );
+            assert_eq!(
+                line_of(&text, "hll-sparse-max-bytes"),
+                ["hll-sparse-max-bytes", bytes]
+            );
+            let (read_back, _) = load(&text).unwrap();
+            assert_eq!(read_back.hll_write_format, format);
+            assert_eq!(read_back.hll_sparse_max_bytes.to_string(), bytes);
+        }
     }
 
     #[test]
@@ -3531,7 +3659,7 @@ mod config_file_tests {
             repl-ping-replica-period 1\n\
             min-replicas-to-write 1\nmin-replicas-max-lag 1\n\
             repl-backlog-size 1mb\nrepl-backlog-ttl 1\nrepl-diskless-load swapdb\n\
-            hll-write-format redis\n\
+            hll-write-format redis\nhll-sparse-max-bytes 1\n\
             replica-full-sync-guard off\nreplica-full-sync-guard-ratio 1\n\
             replica-announced-port 1\nreplica-priority 1\nreplica-announced no\n\
             replicaof h 1\nstream-idmp-duration 1\n\

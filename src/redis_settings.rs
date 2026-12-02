@@ -336,7 +336,6 @@ pub fn remembered_defaults() -> Vec<(String, String)> {
         ("list-max-listpack-size", "-2"),
         ("list-max-ziplist-size", "-2"),
         ("list-compress-depth", "0"),
-        ("hll-sparse-max-bytes", "3000"),
         ("proto-max-bulk-len", "536870912"),
         ("client-query-buffer-limit", "1073741824"),
         ("latency-tracking", "yes"),

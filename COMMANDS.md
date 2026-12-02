@@ -607,7 +607,7 @@ Bitmap commands operate on strings as arrays of bits. Bitmaps are not a separate
 
 ## HyperLogLog commands
 
-HyperLogLog commands provide probabilistic cardinality estimation using ~12KB of memory per key regardless of the number of unique elements observed. The standard error is 0.81%. HyperLogLog values are stored as `string` values and reported as type `string` by the `TYPE` command. New values use KiviDB's own dense encoding (16384 registers, 6 bits each) by default, or Redis's encoding with `hll-write-format redis`; values copied from Redis keep Redis's dense or sparse encoding. `PFMERGE` and multi-key `PFCOUNT` refuse to combine the two formats (see [PERSISTENCE.md](docs/PERSISTENCE.md)).
+HyperLogLog commands provide probabilistic cardinality estimation using ~12KB of memory per key, or less for a small one kept sparse under `hll-write-format redis-sparse`. The standard error is 0.81%. HyperLogLog values are stored as `string` values and reported as type `string` by the `TYPE` command. New values use KiviDB's own dense encoding (16384 registers, 6 bits each) by default, Redis's dense encoding with `hll-write-format redis`, or Redis's sparse encoding while small with `hll-write-format redis-sparse`; values copied from Redis keep Redis's dense or sparse encoding. `PFMERGE` and multi-key `PFCOUNT` refuse to combine the two formats (see [PERSISTENCE.md](docs/PERSISTENCE.md)).
 
 | Command | Syntax | Description |
 |---------|--------|-------------|

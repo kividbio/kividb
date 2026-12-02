@@ -170,7 +170,8 @@ What the RDB reader takes from Redis:
   `MIGRATE` from KeyDB can't carry them: move hashes with field TTLs by
   file or by replication.
 - **HyperLogLogs** load and count as they did on Redis. Set
-  `hll-write-format redis` on KiviDB before you switch over: by default it
+  `hll-write-format redis-sparse` (or `redis`, which writes every one
+  dense) on KiviDB before you switch over: by default it
   writes new HyperLogLogs in its own format, and `PFMERGE` or a multi-key
   `PFCOUNT` refuses to combine those with the ones copied from Redis
   ([PERSISTENCE.md](PERSISTENCE.md)).

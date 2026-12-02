@@ -424,6 +424,65 @@ fn test_config_rewrite_with_configfile() {
     let _ = std::fs::remove_file(&tmp);
 }
 
+#[test]
+fn hll_settings_survive_rewrite_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let conf = tmp.path().join("kividb.conf");
+    std::fs::write(
+        &conf,
+        format!("port {port}\nbind 127.0.0.1\nloglevel error\n"),
+    )
+    .unwrap();
+    let get = |c: &mut Conn, name: &str| {
+        c.cmds(&["CONFIG", "GET", name]).as_array()[1]
+            .as_str()
+            .to_string()
+    };
+
+    let mut server = start_from_file(&conf, tmp.path(), port);
+    let mut c = Conn::connect(port);
+    assert_eq!(get(&mut c, "hll-write-format"), "legacy");
+    assert_eq!(get(&mut c, "hll-sparse-max-bytes"), "3000");
+    let reply = c.cmds(&[
+        "CONFIG",
+        "SET",
+        "hll-write-format",
+        "redis-sparse",
+        "hll-sparse-max-bytes",
+        "1kb",
+    ]);
+    assert!(reply.is_ok(), "{reply:?}");
+    let reply = c.cmds(&["CONFIG", "REWRITE"]);
+    assert!(reply.is_ok(), "CONFIG REWRITE: {reply:?}");
+    drop(c);
+    server.kill().unwrap();
+    let _ = server.wait();
+
+    let written = std::fs::read_to_string(&conf).unwrap();
+    assert!(
+        written
+            .lines()
+            .any(|l| l == "hll-write-format redis-sparse"),
+        "{written}"
+    );
+    assert!(
+        written.lines().any(|l| l == "hll-sparse-max-bytes 1024"),
+        "{written}"
+    );
+
+    let mut server = start_from_file(&conf, tmp.path(), port);
+    let mut c = Conn::connect(port);
+    assert_eq!(get(&mut c, "hll-write-format"), "redis-sparse");
+    assert_eq!(get(&mut c, "hll-sparse-max-bytes"), "1024");
+    let reply = c.cmds(&["PFADD", "hll", "a", "b", "c"]);
+    assert!(matches!(reply, RespValue::Integer(1)), "{reply:?}");
+    assert_eq!(c.cmds(&["PFDEBUG", "ENCODING", "hll"]).as_str(), "sparse");
+    drop(c);
+    server.kill().unwrap();
+    let _ = server.wait();
+}
+
 /// Starts the binary from `conf`, in `cwd`, and connects to it.
 fn start_from_file(
     conf: &std::path::Path,

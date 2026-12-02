@@ -306,7 +306,8 @@ other files:
   HyperLogLogs in its own format, which Redis refuses (`INVALIDOBJ`), and
   `PFMERGE` or a multi-key `PFCOUNT` refuses to combine the two formats. After
   moving from Redis, set `hll-write-format redis` so new and copied
-  HyperLogLogs mix and can move back ([PERSISTENCE.md](PERSISTENCE.md)).
+  HyperLogLogs mix and can move back, or `redis-sparse` to keep small ones
+  sparse as Redis does ([PERSISTENCE.md](PERSISTENCE.md)).
 - Redis's RDB files, full syncs and `DUMP` payloads are read up to Redis
   8.12's (RDB 17): `RESTORE` and `MIGRATE` from Redis 8.12 take what they
   take from Redis 8.10, in each encoding 8.12 writes (a large sorted set is

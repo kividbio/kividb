@@ -1312,18 +1312,27 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
                     ))),
                 }
             }
-            // A per-server setting, so it is handled here: `config_set_global`
-            // has no context to store it in.
-            "hll-write-format" => {
-                let v = value.to_ascii_lowercase();
-                if v != "legacy" && v != "redis" {
-                    return Some(resp_error(
-                        "ERR CONFIG SET failed (possibly related to argument 'hll-write-format') - argument(s) must be one of the following: legacy redis",
-                    ));
+            // Per-server settings, so they are handled here: `config_set_global`
+            // has no context to store them in.
+            "hll-write-format" => match crate::replication::HllWriteFormat::parse(value) {
+                Some(format) => {
+                    ctx.repl_state.set_hll_write_format(format);
+                    Some(resp_simple("OK"))
                 }
-                ctx.repl_state.set_hll_write_redis(v == "redis");
-                Some(resp_simple("OK"))
-            }
+                None => Some(resp_error(
+                    "ERR CONFIG SET failed (possibly related to argument 'hll-write-format') - argument(s) must be one of the following: legacy redis redis-sparse",
+                )),
+            },
+            "hll-sparse-max-bytes" => match memory_size(value) {
+                Some(bytes) if bytes <= i64::MAX as usize => {
+                    ctx.repl_state.set_hll_sparse_max_bytes(bytes as u64);
+                    Some(resp_simple("OK"))
+                }
+                Some(_) => Some(resp_error(
+                    "ERR argument must be between 0 and 9223372036854775807 inclusive",
+                )),
+                None => Some(resp_error("ERR argument must be a memory value")),
+            },
             // What a running Redis cannot be told either.
             "daemonize" | "databases" | "pidfile" | "logfile" | "log-format" | "unixsocket"
             | "supervised" | "io-threads" | "tcp-backlog" | "set-proc-title" | "appendfilename"
@@ -2649,12 +2658,11 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         ),
         (
             "hll-write-format",
-            if ctx.repl_state.hll_write_redis() {
-                "redis"
-            } else {
-                "legacy"
-            }
-            .to_string(),
+            ctx.repl_state.hll_write_format().as_str().to_string(),
+        ),
+        (
+            "hll-sparse-max-bytes",
+            ctx.repl_state.hll_sparse_max_bytes().to_string(),
         ),
     ];
     for (name, value) in in_effect {
