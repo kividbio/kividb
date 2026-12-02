@@ -13,17 +13,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   remembered and ignored, so any value was taken. A value Redis refuses
   (`-1`, `abc`, `1.5`, more than 9223372036854775807) in the config file or
   on the command line now stops the server at startup, naming the line, and
-  `CONFIG SET` refuses it with Redis's error. Check the value before
-  upgrading.
+  `CONFIG SET` refuses it. Check the value before upgrading.
 
 - **Switch to `hll-write-format redis-sparse` only once every node runs
   this release.** Releases from 1.2.0 read sparse HyperLogLogs but write one
   dense when a write changes it, 1.1 cannot read them, and 1.2 refuses
-  `redis-sparse`. Upgrade with the setting as it
-  is, replicas first, then switch every node in the order
+  `redis-sparse`. Upgrade with the setting as it is, replicas first, then
+  switch every node in the order
   [PERSISTENCE.md](docs/PERSISTENCE.md#hyperloglogs-and-hll-write-format)
   gives, which keeps a crash in the middle from replaying earlier writes
-  under the new setting.
+  under the new setting. To go back to 1.2, switch every node to `redis` the
+  same way first.
 
 - **The default `bind` is `* -::*`: every IPv4 address, and every IPv6
   address where the host has IPv6 (#1085).** A server started without `bind`
@@ -217,7 +217,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [PERFORMANCE.md](docs/PERFORMANCE.md#memory-of-small-hyperloglogs)).
   The default stays `legacy`, and `legacy` and `redis` write what they
   wrote: on those, a sparse value from elsewhere keeps its bytes until a
-  write changes a register, and is then written dense. `hll-sparse-max-bytes`
+  `PFADD` changes a register or a `PFMERGE` writes to it, and is then
+  written dense. `hll-sparse-max-bytes`
   is set per server, in the file, on the command line or with
   `CONFIG SET`, and written by `CONFIG REWRITE`. The sparse encoding follows
   Valkey's `hyperloglog.c` (BSD-3-Clause, see NOTICE).
