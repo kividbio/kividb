@@ -312,7 +312,9 @@ impl Drop for MigrationsWrite<'_> {
 /// * every live replica answers that it holds nothing either — a whole
 ///   cluster restarted with no persistence, where someone has to serve;
 /// * every replica of it has failed (FAIL, the masters' verdict: a replica
-///   that is only suspected may be busy taking over);
+///   that is only suspected may be busy taking over), and the last of them
+///   to fail has been failed for `max(30 s, 6 node timeouts)`: one that has
+///   only just failed may have won an election not yet heard of;
 /// * no replica that understands `+LOSTDATA` has asked for a sync within
 ///   `max(30 s, 6 node timeouts)` — replicas of an older version.
 #[derive(Default)]
@@ -322,6 +324,9 @@ pub struct LostDataset {
     since_ms: AtomicU64,
     /// How many times a replica was told `+LOSTDATA`.
     offers: AtomicU64,
+    /// Whether the fence has said it holds back for failed replicas, since
+    /// they last were not all failed.
+    holding_logged: AtomicBool,
     /// The replicas (`ip`, `port`) that answered they hold nothing.
     empty_replicas: parking_lot::Mutex<ahash::AHashSet<(String, u16)>>,
     /// For a fence put up as a promotion was completed
@@ -329,6 +334,15 @@ pub struct LostDataset {
     /// over from, whose replicas count as this node's while the fence holds
     /// (they follow this node once they hear of it).
     old_master: parking_lot::Mutex<Option<NodeId>>,
+    /// Whether the fence has said it holds back, every live replica having
+    /// answered that it holds nothing, for one that has only just failed.
+    empty_holding_logged: AtomicBool,
+    /// The replicas (`ip`, `port`, as in `empty_replicas`) told `+LOSTDATA`,
+    /// and when each was last told (Unix ms).
+    offered: parking_lot::Mutex<ahash::AHashMap<(String, u16), u64>>,
+    /// Whether the fence has said it holds back for a replica told
+    /// `+LOSTDATA` that has not answered that it holds nothing.
+    offered_holding_logged: AtomicBool,
 }
 
 /// This node's announce settings, and what an unset one falls back to.
@@ -419,6 +433,11 @@ pub struct ClusterState {
     untrusted_start: parking_lot::Mutex<Option<usize>>,
     /// See [`Self::first_sync_may_begin`]. `heard` is taken alone.
     first_sync: FirstSync,
+    /// A promotion of this node is under way: from its claim of the slots
+    /// (`promote_self`) until its caller has made the replication layer a
+    /// master (`drop_slots_lost_while_promoting`). `reconcile_replication`
+    /// leaves the replication layer to that caller meanwhile.
+    promoting: AtomicBool,
     /// Per-slot migration state. Empty entries mean "not migrating".
     /// Mutating via CLUSTER SETSLOT MIGRATING/IMPORTING/STABLE/NODE.
     pub migrations: Migrations,
@@ -621,6 +640,7 @@ impl ClusterState {
                 open: AtomicBool::new(!starts_as_replica),
                 heard: parking_lot::Mutex::new(ahash::AHashSet::new()),
             },
+            promoting: AtomicBool::new(false),
             migrations: Migrations::default(),
             slot_migrations: migration::Registry::default(),
             slot_deletions: Default::default(),
@@ -853,8 +873,16 @@ impl ClusterState {
         }
         let _ = FOR_SHUTDOWN.set(std::sync::Arc::downgrade(self));
         let repl_state = std::sync::Arc::clone(&hooks.replica_starter.repl_state);
+        // What this node loaded at startup, before any sync.
+        let holds_keys = hooks
+            .replica_starter
+            .store
+            .iter()
+            .flat_map(|db| db.iter())
+            .any(|shard| !crate::read_lock!(shard).is_empty());
         let _ = self.hooks.set(hooks);
-        let (asked, taker) = (
+        let (asked, taker, standing) = (
+            std::sync::Arc::downgrade(self),
             std::sync::Arc::downgrade(self),
             std::sync::Arc::downgrade(self),
         );
@@ -868,12 +896,18 @@ impl ClusterState {
                     .upgrade()
                     .is_some_and(|state| state.take_over_from(master, why))
             }),
+            standing: Box::new(move || {
+                standing.upgrade().is_some_and(|state| {
+                    state.election_pending.load(Ordering::SeqCst) || state.election.lock().is_some()
+                })
+            }),
             slot_imports: followed_imports::hook(self),
         });
-        // A replica that started on a saved resync point holds the stream of
-        // the master nodes.conf names.
+        // A replica that started on a saved resync point, or with keys from
+        // its AOF, holds the stream of the master nodes.conf names.
         repl_state.note_stream_origin_if_unknown(
             self.my_master_id().map(|id| node_id_str(&id).to_string()),
+            holds_keys,
         );
         // When each slot came to its owner, as this node knew it: read
         // before anything at start-up gives a slot an owner (a handover
@@ -1721,6 +1755,14 @@ impl ClusterState {
         *self.lost.old_master.lock() = Some(old_master);
         self.lost.offers.store(0, Ordering::Relaxed);
         self.lost.empty_replicas.lock().clear();
+        self.lost.offered.lock().clear();
+        self.lost.holding_logged.store(false, Ordering::Relaxed);
+        self.lost
+            .empty_holding_logged
+            .store(false, Ordering::Relaxed);
+        self.lost
+            .offered_holding_logged
+            .store(false, Ordering::Relaxed);
         self.lost.since_ms.store(now_ms(), Ordering::Relaxed);
         self.lost.fenced.store(true, Ordering::Relaxed);
         Some(format!(
@@ -1743,23 +1785,39 @@ impl ClusterState {
         self.lost.fenced.load(Ordering::Relaxed)
     }
 
-    /// A replica was told `+LOSTDATA`.
-    pub fn note_lost_dataset_offer(&self) {
+    /// The replica at `ip`, `port` (keyed as its answer is, see
+    /// [`Self::replica_has_nothing`]) was told `+LOSTDATA`.
+    pub fn note_lost_dataset_offer(&self, ip: &str, port: u16) {
+        self.note_lost_dataset_offer_at(ip, port, now_ms());
+    }
+
+    /// [`Self::note_lost_dataset_offer`], at `now` (Unix ms).
+    fn note_lost_dataset_offer_at(&self, ip: &str, port: u16, now: u64) {
         self.lost.offers.fetch_add(1, Ordering::Relaxed);
+        self.lost.offered.lock().insert((ip.to_string(), port), now);
     }
 
     /// A replica told `+LOSTDATA` answered that it holds nothing (it asked
     /// for a sync again). Returns whether the fence is down: every live
-    /// replica of this master has said so.
+    /// replica of this master has said so, and none that has failed may
+    /// still be taking over ([`Self::failed_replica_may_be_taking_over`]).
+    /// The answer is kept either way: the periodic look
+    /// ([`Self::check_lost_dataset_fence`]) lifts the fence once the hold
+    /// is over.
     pub fn replica_has_nothing(&self, ip: &str, port: u16) -> bool {
+        self.replica_has_nothing_at(ip, port, now_ms())
+    }
+
+    /// [`Self::replica_has_nothing`], at `now` (Unix ms).
+    fn replica_has_nothing_at(&self, ip: &str, port: u16, now: u64) -> bool {
         if !self.lost.fenced.load(Ordering::Relaxed) {
             return true;
         }
-        let answered = {
-            let mut set = self.lost.empty_replicas.lock();
-            set.insert((ip.to_string(), port));
-            set.len()
-        };
+        self.lost
+            .empty_replicas
+            .lock()
+            .insert((ip.to_string(), port));
+        let answered = self.empty_answers_counted();
         let live = self.live_replicas_of_me();
         if answered < live {
             log_info!(
@@ -1769,25 +1827,180 @@ impl ClusterState {
             );
             return false;
         }
+        if self.failed_replica_may_be_taking_over(now) {
+            self.log_holding_for_failed_replica();
+            return false;
+        }
+        if self.offered_replica_may_be_taking_over(now) {
+            self.log_holding_for_offered_replica();
+            return false;
+        }
+        if self.too_early_for_empty_answers(now) {
+            return false;
+        }
         self.lift_fence("its replicas hold nothing of it either");
         self.refresh_state();
         true
     }
 
+    /// Whether a replica told `+LOSTDATA` within [`Self::lost_dataset_hold_ms`]
+    /// has not answered that it holds nothing. One that holds the data is
+    /// taking over then: an answer from another address (a replica this
+    /// master does not know, or knows at another address) must not lift
+    /// the fence meanwhile. One told long ago that has not come back is not
+    /// waited for.
+    fn offered_replica_may_be_taking_over(&self, now: u64) -> bool {
+        let hold = self.lost_dataset_hold_ms();
+        let empty = self.lost.empty_replicas.lock().clone();
+        self.lost
+            .offered
+            .lock()
+            .iter()
+            .any(|(addr, at)| !empty.contains(addr) && now.saturating_sub(*at) < hold)
+    }
+
+    /// Whether the fence has been up for less than a node timeout. Empty
+    /// answers lift it only after that: by then every live replica,
+    /// reconnecting once a second, has been told `+LOSTDATA`, and one that
+    /// holds the data is among those told ([`Self::offered_replica_may_be_taking_over`]),
+    /// whichever answered first. The periodic look lifts it then.
+    fn too_early_for_empty_answers(&self, now: u64) -> bool {
+        now.saturating_sub(self.lost.since_ms.load(Ordering::Relaxed)) < self.node_timeout_ms
+    }
+
+    /// Said once while the fence holds for a replica told `+LOSTDATA` that
+    /// has not answered that it holds nothing.
+    fn log_holding_for_offered_replica(&self) {
+        if !self
+            .lost
+            .offered_holding_logged
+            .swap(true, Ordering::Relaxed)
+        {
+            log_warn!(
+                "Cluster: Lost-dataset fence holding back: a replica told that this master lost \
+                 its dataset has not answered that it holds nothing, and may be taking over; \
+                 it serves none of its slots until that one does, takes over, or has not been \
+                 heard from for {} s",
+                self.lost_dataset_hold_ms() / 1000
+            );
+        }
+    }
+
+    /// How many of the answers that a replica holds nothing count toward
+    /// lifting the fence: those from the address (`ip`, client port) of a
+    /// node this master has as its replica, and those from an address it
+    /// knows no node at (one announced differently than it connects). Not
+    /// one from an address where every node it knows is something else (a
+    /// replica attached since this master last saved nodes.conf, still a
+    /// master in its view): it must not count in place of a replica that
+    /// holds the data and has not answered. Where two entries share an
+    /// address (a node rebuilt with a new id), one that is this master's
+    /// replica is enough. For a fence put up as a promotion was completed,
+    /// a replica of the master it took over from counts as this master's
+    /// (`LostDataset::old_master`), as in [`Self::live_replicas_of_me`].
+    fn empty_answers_counted(&self) -> usize {
+        let me = self.myself();
+        let old_master = *self.lost.old_master.lock();
+        let nodes = self.nodes.read();
+        self.lost
+            .empty_replicas
+            .lock()
+            .iter()
+            .filter(|(ip, port)| {
+                let mut at_address = nodes
+                    .values()
+                    .filter(|n| n.ip == *ip && n.client_port == *port)
+                    .peekable();
+                at_address.peek().is_none()
+                    || at_address.any(|n| {
+                        n.master_id
+                            .is_some_and(|m| m == me || Some(m) == old_master)
+                    })
+            })
+            .count()
+    }
+
+    /// Whether a replica of this master that has failed failed less than
+    /// [`Self::lost_dataset_hold_ms`] ago (as this process saw it). It may be
+    /// one that holds the data and has won an election, not yet heard of
+    /// (a node that answers no one): the fence stays up for it, even when
+    /// every live replica holds nothing.
+    fn failed_replica_may_be_taking_over(&self, now: u64) -> bool {
+        self.last_replica_failed_at()
+            .is_some_and(|failed| now.saturating_sub(failed) < self.lost_dataset_hold_ms())
+    }
+
+    /// Said once while the fence holds for a failed replica, every live one
+    /// having answered that it holds nothing.
+    fn log_holding_for_failed_replica(&self) {
+        if !self.lost.empty_holding_logged.swap(true, Ordering::Relaxed) {
+            log_warn!(
+                "Cluster: Lost-dataset fence holding back: a replica may be taking over. Every \
+                 live replica of this master holds nothing of its dataset, but one has only just \
+                 failed; it serves none of its slots until that one has been failed for {} s",
+                self.lost_dataset_hold_ms() / 1000
+            );
+        }
+    }
+
     /// The periodic look at the fence (from the failure detector): lifted
     /// when every replica has failed, or when none that understands
     /// `+LOSTDATA` has asked for a sync in time.
+    ///
+    /// Every replica failed, the fence is held until the last of them to
+    /// fail has been failed for [`Self::lost_dataset_hold_ms`]. One that has
+    /// just failed may be one taking over: one that has won, a node that
+    /// answers no one for longer than the node timeout, in an election this master may have had no part in (an
+    /// automatic one, while this master was failed itself). The fence stays
+    /// up until such a promotion has had time to be heard of. How long a
+    /// replica has been failed is counted from when this process saw it
+    /// fail, so a restart counts it again.
     pub fn check_lost_dataset_fence(&self) {
+        self.check_lost_dataset_fence_at(now_ms());
+    }
+
+    /// [`Self::check_lost_dataset_fence`], at `now` (Unix ms).
+    fn check_lost_dataset_fence_at(&self, now: u64) {
         if !self.lost.fenced.load(Ordering::Relaxed) {
             return;
         }
+        let limit = self.lost_dataset_hold_ms();
         if self.live_replicas_of_me() == 0 {
+            if let Some(newest) = self.last_replica_failed_at()
+                && now.saturating_sub(newest) < limit
+            {
+                if !self.lost.holding_logged.swap(true, Ordering::Relaxed) {
+                    log_warn!(
+                        "Cluster: Lost-dataset fence holding back: a replica may be taking over. \
+                         Every replica of this master has failed; it serves none of its slots \
+                         until they have all been failed for {} s",
+                        limit / 1000
+                    );
+                }
+                return;
+            }
             self.lift_fence("every replica of it has failed: none can take over");
             self.refresh_state();
             return;
         }
-        let waited = now_ms().saturating_sub(self.lost.since_ms.load(Ordering::Relaxed));
-        let limit = (6 * self.node_timeout_ms).max(30_000);
+        self.lost.holding_logged.store(false, Ordering::Relaxed);
+        // Every live replica has answered that it holds nothing, the fence
+        // held for one that had only just failed: lifted once that one has
+        // been failed for the hold, without waiting for another answer.
+        let answered = self.empty_answers_counted();
+        if answered > 0 && answered >= self.live_replicas_of_me() {
+            if self.failed_replica_may_be_taking_over(now) {
+                self.log_holding_for_failed_replica();
+            } else if self.offered_replica_may_be_taking_over(now) {
+                self.log_holding_for_offered_replica();
+            } else if self.too_early_for_empty_answers(now) {
+            } else {
+                self.lift_fence("its replicas hold nothing of it either");
+                self.refresh_state();
+            }
+            return;
+        }
+        let waited = now.saturating_sub(self.lost.since_ms.load(Ordering::Relaxed));
         if self.lost.offers.load(Ordering::Relaxed) == 0 && waited > limit {
             self.lift_fence(&format!(
                 "no replica able to take over has asked for a sync in {} s (an older version?)",
@@ -1795,6 +2008,34 @@ impl ClusterState {
             ));
             self.refresh_state();
         }
+    }
+
+    /// How long a fenced master waits on replicas that do not take over
+    /// (see [`LostDataset`]): `max(30 s, 6 node timeouts)`.
+    fn lost_dataset_hold_ms(&self) -> u64 {
+        (6 * self.node_timeout_ms).max(LOST_DATASET_HOLD_MIN_MS)
+    }
+
+    /// When the last of this master's failed replicas failed (Unix ms, as
+    /// this process saw it), if any has. FAIL is set only by
+    /// `ClusterNode::mark_failed`, which stamps the time, and never loaded
+    /// from nodes.conf. For a fence put up as a promotion was completed, the
+    /// replicas of the master it took over from count too, as in
+    /// [`Self::live_replicas_of_me`].
+    fn last_replica_failed_at(&self) -> Option<u64> {
+        let me = self.myself();
+        let old_master = *self.lost.old_master.lock();
+        self.nodes
+            .read()
+            .values()
+            .filter(|n| {
+                n.id != me
+                    && n.master_id
+                        .is_some_and(|m| m == me || Some(m) == old_master)
+                    && n.flags.contains(NodeFlags::FAIL)
+            })
+            .map(|n| n.fail_since_ms)
+            .max()
     }
 
     /// Whether the fence still holds; it falls by itself once this node no
@@ -2651,7 +2892,7 @@ impl ClusterState {
                     .read()
                     .get(&me)
                     .is_some_and(|n| n.flags.contains(NodeFlags::MASTER));
-                if i_am_master && repl_state.is_slave() {
+                if i_am_master && repl_state.is_slave() && !self.promoting.load(Ordering::SeqCst) {
                     log_info!("Cluster: Cluster view says master — leaving replica mode");
                     repl_state.become_master();
                 }
@@ -3617,14 +3858,49 @@ impl ClusterState {
 
     /// Promote ourselves: become master, claim the failed master's slots,
     /// stamp our config_epoch to the election epoch, broadcast PONG.
-    /// Caller is responsible for updating repl_state.role, and then for
-    /// [`Self::drop_slots_lost_while_promoting`] of the slots this returns:
-    /// the ones it claimed.
-    pub fn promote_self(&self, failed_master_id: NodeId, election_epoch: u64) -> Vec<u16> {
+    /// Caller is responsible for updating repl_state.role
+    /// (`ReplState::become_master`) once this returns, and then for
+    /// [`Self::drop_slots_lost_while_promoting`] of the slots it claimed.
+    ///
+    /// Until the caller has made the replication layer a master, this node
+    /// answers writes `READONLY`, and its replication client goes on
+    /// following the old master and applying its stream, but takes no full
+    /// sync from it: the cluster view already has this node a master
+    /// (`ReplState::cluster_promoting`), and `reconcile_replication` leaves
+    /// the replication layer to the caller (`promoting`).
+    ///
+    /// `repl_state`, this node's (none in the unit tests): the claim is made
+    /// with its `dataset_commit` held, so that a full sync being put in
+    /// place and a promotion exclude each other. A full sync already past
+    /// its checks finishes first. One that put the master's dataset in
+    /// place cleared `full_sync_unfinished` before it let the lock go: the
+    /// promotion then goes ahead, the node holding the master's snapshot.
+    /// One that did not finish left it set: the promotion is refused, as it
+    /// is for any node that has not loaded its last full sync, which may
+    /// hold the master's dataset in part, or none of it.
+    ///
+    /// `accept_partial`: promote a node whose full sync is unfinished all
+    /// the same; only `CLUSTER FAILOVER TAKEOVER` with
+    /// `replica-full-sync-guard off`, an operator who has accepted that the
+    /// part of the dataset not loaded is gone. A node rebuilding its search
+    /// indexes after a full sync is refused whatever this says: that ends
+    /// on its own.
+    pub fn promote_self(
+        &self,
+        failed_master_id: NodeId,
+        election_epoch: u64,
+        repl_state: Option<&crate::replication::ReplState>,
+        accept_partial: bool,
+    ) -> Result<Vec<u16>, String> {
         if !self.enabled {
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        let commit = repl_state.map(|rs| rs.dataset_commit.lock());
+        if let Some(rs) = repl_state {
+            Self::fit_to_take_over(rs, accept_partial)?;
         }
 
+        self.promoting.store(true, Ordering::SeqCst);
         // Phase 1: claim the failed master's slots. Its replicas to come
         // are told the claim first, ahead of any write to them (see
         // `take_over_slots`).
@@ -3677,12 +3953,39 @@ impl ClusterState {
         self.yielded_to.lock().clear();
         self.log_left_not_held(failed_master_id, &left);
         followed_imports::forget_not_held(self);
+        // From here on the replication client takes no full sync: the
+        // cluster view has this node a master (`ReplState::cluster_promoting`).
+        drop(commit);
 
         // Phase 3: persist, by the caller: see `save_promotion`. The election
         // is won and the cluster has agreed to it: the promotion holds,
         // whether or not it can be saved now.
         self.refresh_state();
-        claimed
+        Ok(claimed)
+    }
+
+    /// Whether this node's dataset may be promoted, read with its
+    /// `dataset_commit` held (see [`Self::promote_self`]): `Err` says why
+    /// not.
+    fn fit_to_take_over(
+        rs: &crate::replication::ReplState,
+        accept_partial: bool,
+    ) -> Result<(), String> {
+        if rs.full_sync_unfinished.load(Ordering::SeqCst) && !accept_partial {
+            return Err(
+                "it has not finished loading its last full sync from the master: it may hold \
+                 part of the master's data, or none of it"
+                    .to_string(),
+            );
+        }
+        if rs.rebuilding_indexes.load(Ordering::SeqCst) > 0 {
+            return Err(
+                "it is rebuilding its search indexes after a full sync; it may take over once \
+                 that is done"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Save a promotion [`Self::promote_self`] just made, before it is
@@ -4006,17 +4309,25 @@ impl ClusterState {
     /// of them, checked with the slots taken under the same locks: a newer
     /// owner's claim (a `CLUSTER FAILOVER TAKEOVER`, another replica's
     /// election) taken in since the decision leaves them alone. `Err` says
-    /// why not. Takes `nodes`, then `slots`. Fenced, if its dataset at
-    /// startup was not known to be whole, before the slots are its own
-    /// here ([`Self::fence_completion`]).
+    /// why not. Takes `repl_state`'s `dataset_commit` (this node's; none in
+    /// the unit tests), then `nodes`, then `slots`, and refuses as
+    /// [`Self::promote_self`] does a node whose last full sync is not
+    /// loaded, or whose search indexes are being rebuilt. Fenced, if its
+    /// dataset at startup was not known to be whole, before the slots are
+    /// its own here ([`Self::fence_completion`]).
     pub fn complete_promotion_self(
         &self,
         old_master: NodeId,
         epoch: u64,
         ranges: &[(u16, u16)],
+        repl_state: Option<&crate::replication::ReplState>,
     ) -> Result<Vec<u16>, String> {
         if !self.enabled || ranges.is_empty() {
             return Err("nothing to take".into());
+        }
+        let commit = repl_state.map(|rs| rs.dataset_commit.lock());
+        if let Some(rs) = repl_state {
+            Self::fit_to_take_over(rs, false)?;
         }
         let me = self.myself();
         let mut claimed = Vec::new();
@@ -4045,6 +4356,9 @@ impl ClusterState {
                         }
                     }
                 }
+                // `reconcile_replication` leaves the replication layer to
+                // the caller from here on, as for `promote_self`.
+                self.promoting.store(true, Ordering::SeqCst);
                 // Up before any of the slots is this node's here, so that
                 // routing never sees it the owner unfenced.
                 fenced = self.fence_completion(&nodes, me, old_master);
@@ -4082,6 +4396,9 @@ impl ClusterState {
         }
         *self.took_over_from.lock() = Some(old_master);
         followed_imports::forget_not_held(self);
+        // From here on the replication client takes no full sync, as after
+        // `promote_self`.
+        drop(commit);
         self.refresh_state();
         Ok(claimed)
     }
@@ -4186,6 +4503,8 @@ impl ClusterState {
     /// restart. Keys of a slot removed with `DELSLOTS` are left, as
     /// `DELSLOTS` leaves them.
     pub fn drop_slots_lost_while_promoting(&self, claimed: &[u16]) {
+        // The replication layer is a master now: the promotion is done.
+        self.promoting.store(false, Ordering::SeqCst);
         let lost = self.slots_lost_while_promoting(claimed);
         if !lost.is_empty() {
             migration::drop_lost_slots(self, lost);
@@ -5167,6 +5486,28 @@ pub(crate) const HANDOVER_FAILOVER_GRACE: std::time::Duration =
 /// How long an election runs before it is given up (`check_election`).
 pub(crate) const ELECTION_LIFETIME: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The shortest time a master back without its dataset serves none of its
+/// slots for replicas that do not take over ([`LostDataset`]): the floor of
+/// `max(30 s, 6 node timeouts)`, whatever a master's node timeout. A
+/// replica takes over after a refused sync only from a master up for less
+/// (see `replica_client::may_take_over`).
+pub(crate) const LOST_DATASET_HOLD_MIN_MS: u64 = 30_000;
+
+/// For the tests, and never set otherwise: `KIVIDB_TEST_PROMOTION_DELAY_MS`,
+/// how long a promotion is held, its bus muted, between the claim of the
+/// slots and the replication layer made a master (see
+/// `bus::heartbeat::promote`).
+pub(crate) fn test_promotion_delay() -> Option<std::time::Duration> {
+    static DELAY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        let ms: u64 = std::env::var("KIVIDB_TEST_PROMOTION_DELAY_MS")
+            .ok()?
+            .parse()
+            .ok()?;
+        Some(std::time::Duration::from_millis(ms))
+    })
+}
+
 /// Why a migration away from this node gives its handover up when a failover
 /// of it has begun (#516). The tests look for it in the log.
 pub(crate) const FAILOVER_BEGAN: &str = "a failover of this node began during the migration \
@@ -5456,6 +5797,14 @@ mod tests {
         id
     }
 
+    /// The fence as if it went up a node timeout ago: empty answers may
+    /// lift it ([`ClusterState::too_early_for_empty_answers`]).
+    fn fenced_a_while_ago(cs: &ClusterState) {
+        cs.lost
+            .since_ms
+            .store(now_ms() - cs.node_timeout_ms, Ordering::Relaxed);
+    }
+
     fn set_flag(cs: &ClusterState, id: NodeId, flag: NodeFlags) {
         cs.nodes.write().get_mut(&id).unwrap().flags |= flag;
     }
@@ -5503,7 +5852,7 @@ mod tests {
         let master = add_master(&cs, 0..=99);
         cs.set_replica_of(master).unwrap();
         let shard = cs.my_shard_id();
-        cs.promote_self(master, 5);
+        cs.promote_self(master, 5, None, false).unwrap();
         assert_eq!(cs.my_shard_id(), shard);
         assert_eq!(cs.my_master_id(), None);
 
@@ -5832,7 +6181,7 @@ mod tests {
     fn slots_claimed_away_while_promoting_are_the_ones_dropped() {
         let (cs, a, b) = three_master_cluster();
         let me = cs.myself();
-        let claimed = cs.promote_self(a, 1_000);
+        let claimed = cs.promote_self(a, 1_000, None, false).unwrap();
         assert_eq!(claimed, (5461..=10922).collect::<Vec<u16>>());
         let claim = [crate::cluster::bus::SlotClaim {
             start: 6000,
@@ -6094,6 +6443,7 @@ mod tests {
         assert!(cs.is_serving() && !cs.lost_dataset());
 
         cs.check_dataset_at_start(false, 0);
+        fenced_a_while_ago(&cs);
         assert!(cs.lost_dataset());
         assert!(!cs.is_serving());
         assert_eq!(cs.cluster_state_str(), "fail");
@@ -6126,9 +6476,278 @@ mod tests {
         set_flag(&cs, r, NodeFlags::PFAIL);
         cs.check_lost_dataset_fence();
         assert!(!cs.is_serving(), "only suspected: it may be taking over");
-        set_flag(&cs, r, NodeFlags::FAIL);
+        let failed = now_ms();
+        cs.nodes.write().get_mut(&r).unwrap().mark_failed(failed);
         cs.check_lost_dataset_fence();
+        assert!(
+            !cs.is_serving(),
+            "only just failed: it may have won an election not yet heard of"
+        );
+        let hold = cs.lost_dataset_hold_ms();
+        assert_eq!(hold, 90_000, "6 node timeouts of 15 s");
+        cs.check_lost_dataset_fence_at(failed + hold - 1);
+        assert!(!cs.is_serving());
+        cs.check_lost_dataset_fence_at(failed + hold);
         assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// The fence holds for failed replicas until the last of them to fail
+    /// has been failed for the whole hold, whether or not this master voted
+    /// in an election: one that fails later starts the count again, and one
+    /// back in between lets nothing go.
+    #[test]
+    fn the_fence_holds_until_the_last_replica_to_fail_has_been_failed_long_enough() {
+        let (cs, _a, _b) = three_master_cluster();
+        let me = cs.myself();
+        let r1 = add_replica(&cs, me);
+        let r2 = add_replica(&cs, me);
+        cs.check_dataset_at_start(false, 0);
+        // A replica that knows `+LOSTDATA` has asked: the fence does not
+        // fall for want of one.
+        cs.note_lost_dataset_offer("10.0.0.2", 7001);
+        let hold = cs.lost_dataset_hold_ms();
+        let t0 = now_ms();
+        cs.nodes.write().get_mut(&r1).unwrap().mark_failed(t0);
+        cs.check_lost_dataset_fence_at(t0 + hold);
+        assert!(!cs.is_serving(), "one replica is live");
+        let t1 = t0 + hold;
+        cs.nodes.write().get_mut(&r2).unwrap().mark_failed(t1);
+        cs.check_lost_dataset_fence_at(t1 + hold / 2);
+        assert!(!cs.is_serving(), "the second has only just failed");
+        cs.nodes.write().get_mut(&r2).unwrap().clear_failed();
+        cs.check_lost_dataset_fence_at(t1 + hold);
+        assert!(!cs.is_serving(), "back: it may take over");
+        let t2 = t1 + hold;
+        cs.nodes.write().get_mut(&r2).unwrap().mark_failed(t2);
+        cs.check_lost_dataset_fence_at(t2 + hold - 1);
+        assert!(!cs.is_serving());
+        cs.check_lost_dataset_fence_at(t2 + hold);
+        assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// A replica that holds nothing answers so while the other has only
+    /// just failed (it may hold the data and have won an election): the
+    /// fence holds, the answer kept, and lifts once that one has been failed
+    /// for the hold, without the empty one having to answer again.
+    #[test]
+    fn an_empty_replica_does_not_lift_the_fence_while_another_has_only_just_failed() {
+        let (cs, _a, _b) = three_master_cluster();
+        let me = cs.myself();
+        let loaded = add_replica(&cs, me);
+        let _empty = add_replica(&cs, me);
+        cs.check_dataset_at_start(false, 0);
+        let hold = cs.lost_dataset_hold_ms();
+        let t0 = now_ms();
+        cs.note_lost_dataset_offer_at("127.0.0.1", 7001, t0);
+        cs.nodes.write().get_mut(&loaded).unwrap().mark_failed(t0);
+        assert!(!cs.replica_has_nothing_at("127.0.0.1", 7001, t0 + 1));
+        assert!(
+            !cs.is_serving() && cs.lost_dataset(),
+            "the failed one may be taking over"
+        );
+        cs.check_lost_dataset_fence_at(t0 + hold - 1);
+        assert!(!cs.is_serving());
+        cs.check_lost_dataset_fence_at(t0 + hold);
+        assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// An answer from a node this master has as something other than its
+    /// replica (one attached since it last saved nodes.conf) does not count
+    /// in place of its replica, which has not answered.
+    #[test]
+    fn an_answer_from_a_node_not_known_as_a_replica_does_not_count() {
+        let (cs, _a, _b) = three_master_cluster();
+        let me = cs.myself();
+        let _loaded = add_replica(&cs, me);
+        let stranger = generate_node_id();
+        let mut node = ClusterNode::new(stranger, "10.0.0.9".into(), 7009, 17009);
+        node.flags |= NodeFlags::MASTER;
+        node.pong_received_ms = now_ms();
+        cs.nodes.write().insert(stranger, node);
+        cs.check_dataset_at_start(false, 0);
+        fenced_a_while_ago(&cs);
+        cs.note_lost_dataset_offer("10.0.0.9", 7009);
+        assert!(!cs.replica_has_nothing("10.0.0.9", 7009));
+        cs.check_lost_dataset_fence();
+        assert!(!cs.is_serving() && cs.lost_dataset());
+        // Once it is known as this master's replica, its answer counts,
+        // with its other replica's.
+        cs.nodes.write().get_mut(&stranger).unwrap().master_id = Some(me);
+        assert!(cs.replica_has_nothing("10.0.0.2", 7001));
+        assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// A replica told `+LOSTDATA` (one that holds the data, taking over)
+    /// has not answered; an empty answer comes from an address this master
+    /// knows no node at. With nothing failed, the fence holds all the same,
+    /// until that replica answers or has not been told for the hold.
+    #[test]
+    fn an_empty_answer_does_not_lift_the_fence_while_a_told_replica_has_not_answered() {
+        let (cs, _a, _b) = three_master_cluster();
+        let me = cs.myself();
+        let _loaded = add_replica(&cs, me);
+        cs.check_dataset_at_start(false, 0);
+        let hold = cs.lost_dataset_hold_ms();
+        let t0 = now_ms();
+        cs.note_lost_dataset_offer_at("10.0.0.2", 7001, t0);
+        cs.note_lost_dataset_offer_at("192.168.1.5", 6379, t0);
+        assert!(!cs.replica_has_nothing_at("192.168.1.5", 6379, t0 + 1));
+        assert!(
+            !cs.is_serving() && cs.lost_dataset(),
+            "the told one may be taking over"
+        );
+        cs.check_lost_dataset_fence_at(t0 + hold - 1);
+        assert!(!cs.is_serving() && cs.lost_dataset());
+        cs.check_lost_dataset_fence_at(t0 + hold);
+        assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// Two entries at one address (a node rebuilt with a new id, its old
+    /// entry not yet forgotten): an empty answer from there counts if either
+    /// is this master's replica, whichever the lookup finds first.
+    #[test]
+    fn an_answer_from_an_address_with_a_stale_entry_counts() {
+        let (cs, _a, _b) = three_master_cluster();
+        let me = cs.myself();
+        let replica = add_replica(&cs, me);
+        let stale = generate_node_id();
+        let mut node = ClusterNode::new(stale, "10.0.0.2".into(), 7001, 17001);
+        node.flags |= NodeFlags::MASTER;
+        cs.nodes.write().insert(stale, node);
+        assert_eq!(cs.nodes.read()[&replica].ip, "10.0.0.2");
+        cs.check_dataset_at_start(false, 0);
+        fenced_a_while_ago(&cs);
+        cs.note_lost_dataset_offer("10.0.0.2", 7001);
+        assert!(cs.replica_has_nothing("10.0.0.2", 7001));
+        assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// Every replica answered that it holds nothing within a node timeout
+    /// of the restart: the fence waits out that node timeout, by when any
+    /// replica that holds the data has been told `+LOSTDATA`, and lifts at
+    /// the periodic look.
+    #[test]
+    fn empty_answers_lift_the_fence_only_a_node_timeout_after_it_went_up() {
+        let (cs, _a, _b) = three_master_cluster();
+        let me = cs.myself();
+        let _r = add_replica(&cs, me);
+        cs.check_dataset_at_start(false, 0);
+        let start = cs.lost.since_ms.load(Ordering::Relaxed);
+        cs.note_lost_dataset_offer_at("10.0.0.2", 7001, start);
+        assert!(!cs.replica_has_nothing_at("10.0.0.2", 7001, start + 1));
+        assert!(!cs.is_serving() && cs.lost_dataset());
+        cs.check_lost_dataset_fence_at(start + cs.node_timeout_ms - 1);
+        assert!(!cs.is_serving());
+        cs.check_lost_dataset_fence_at(start + cs.node_timeout_ms);
+        assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// With no replica failed, and the fence up for a node timeout, the
+    /// answer of the last live replica that it holds nothing lifts it.
+    #[test]
+    fn empty_replicas_lift_the_fence_when_none_has_failed() {
+        let (cs, _a, _b) = three_master_cluster();
+        let me = cs.myself();
+        let _r1 = add_replica(&cs, me);
+        let _r2 = add_replica(&cs, me);
+        cs.check_dataset_at_start(false, 0);
+        fenced_a_while_ago(&cs);
+        let now = now_ms();
+        cs.note_lost_dataset_offer_at("127.0.0.1", 7001, now);
+        cs.note_lost_dataset_offer_at("127.0.0.1", 7002, now);
+        assert!(!cs.replica_has_nothing_at("127.0.0.1", 7001, now));
+        assert!(cs.replica_has_nothing_at("127.0.0.1", 7002, now));
+        assert!(cs.is_serving() && !cs.lost_dataset());
+    }
+
+    /// A promotion and a full sync being put in place exclude each other: a
+    /// promotion that comes while one holds the dataset's commit lock waits
+    /// for it. The sync lets the lock go unfinished (`full_sync_unfinished`
+    /// still set): the promotion is refused, and the slots are not claimed.
+    /// Then: refused while it rebuilds its search indexes, even by an
+    /// operator who accepts a partial dataset; taken by that operator once
+    /// it does not.
+    #[test]
+    fn a_promotion_waits_for_a_full_sync_and_is_refused_if_it_did_not_finish() {
+        let (cs, a, _b) = three_master_cluster();
+        let cs = std::sync::Arc::new(cs);
+        let rs = std::sync::Arc::new(crate::replication::ReplState::new_master());
+        let commit = rs.dataset_commit.lock();
+        rs.full_sync_unfinished.store(true, Ordering::SeqCst);
+        let promoting = {
+            let (cs, rs) = (std::sync::Arc::clone(&cs), std::sync::Arc::clone(&rs));
+            std::thread::spawn(move || cs.promote_self(a, 1_000, Some(&rs), false))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!promoting.is_finished(), "it waits for the sync");
+        assert_eq!(cs.slot_owner(6000), Some(a), "nothing claimed meanwhile");
+        drop(commit);
+        let refused = promoting.join().unwrap();
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(cs.slot_owner(6000), Some(a));
+
+        // Only an operator who accepts the loss promotes it meanwhile.
+        rs.full_sync_unfinished.store(true, Ordering::SeqCst);
+        assert!(cs.promote_self(a, 1_001, Some(&rs), false).is_err());
+        rs.rebuilding_indexes.store(1, Ordering::SeqCst);
+        assert!(
+            cs.promote_self(a, 1_001, Some(&rs), true).is_err(),
+            "rebuilding its indexes: refused whatever the operator says"
+        );
+        rs.rebuilding_indexes.store(0, Ordering::SeqCst);
+        let claimed = cs.promote_self(a, 1_001, Some(&rs), true).unwrap();
+        assert_eq!(claimed.len(), 10922 - 5461 + 1);
+        assert_eq!(cs.slot_owner(6000), Some(cs.myself()));
+    }
+
+    /// A promotion that waits for a full sync being put in place goes ahead
+    /// once the sync has loaded the master's snapshot: it clears
+    /// `full_sync_unfinished` before it lets the commit lock go.
+    #[test]
+    fn a_promotion_waits_for_a_full_sync_and_goes_ahead_once_it_is_loaded() {
+        let (cs, a, _b) = three_master_cluster();
+        let cs = std::sync::Arc::new(cs);
+        let rs = std::sync::Arc::new(crate::replication::ReplState::new_master());
+        let commit = rs.dataset_commit.lock();
+        rs.full_sync_unfinished.store(true, Ordering::SeqCst);
+        let promoting = {
+            let (cs, rs) = (std::sync::Arc::clone(&cs), std::sync::Arc::clone(&rs));
+            std::thread::spawn(move || cs.promote_self(a, 1_000, Some(&rs), false))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!promoting.is_finished(), "it waits for the sync");
+        assert_eq!(cs.slot_owner(6000), Some(a), "nothing claimed meanwhile");
+        rs.full_sync_unfinished.store(false, Ordering::SeqCst);
+        drop(commit);
+        let claimed = promoting.join().unwrap().unwrap();
+        assert_eq!(claimed.len(), 10922 - 5461 + 1);
+        assert_eq!(cs.slot_owner(6000), Some(cs.myself()));
+    }
+
+    /// A promotion completed after a restart is refused as `promote_self`
+    /// refuses one: while the last full sync is not loaded, or the search
+    /// indexes are being rebuilt. Nothing is taken.
+    #[test]
+    fn a_completed_promotion_is_refused_while_the_dataset_is_not_whole() {
+        let (cs, m, _x, _y) = restarted_replica();
+        let rs = crate::replication::ReplState::new_master();
+        rs.full_sync_unfinished.store(true, Ordering::SeqCst);
+        assert!(
+            cs.complete_promotion_self(m, 7, &[(0, 99)], Some(&rs))
+                .is_err()
+        );
+        rs.full_sync_unfinished.store(false, Ordering::SeqCst);
+        rs.rebuilding_indexes.store(1, Ordering::SeqCst);
+        assert!(
+            cs.complete_promotion_self(m, 7, &[(0, 99)], Some(&rs))
+                .is_err()
+        );
+        assert!((0..=99).all(|s| owner(&cs, s) == Some(m)));
+        rs.rebuilding_indexes.store(0, Ordering::SeqCst);
+        let claimed = cs
+            .complete_promotion_self(m, 7, &[(0, 99)], Some(&rs))
+            .unwrap();
+        assert_eq!(claimed.len(), 100);
     }
 
     /// Once a replica has taken the slots over, the fence falls with them.
@@ -6422,7 +7041,7 @@ mod tests {
             cs.observe_epoch(4);
             let me = cs.myself();
             cs.set_replica_of(a).unwrap();
-            cs.promote_self(a, 9);
+            cs.promote_self(a, 9, None, false).unwrap();
             {
                 let mut nodes = cs.nodes.write();
                 let old = nodes.get_mut(&a).unwrap();
@@ -6512,7 +7131,7 @@ mod tests {
             cs.nodes.write().get_mut(&m).unwrap().config_epoch = 4;
             cs.observe_epoch(4);
             cs.set_replica_of(m).unwrap();
-            cs.promote_self(m, 5);
+            cs.promote_self(m, 5, None, false).unwrap();
             {
                 let mut nodes = cs.nodes.write();
                 let old = nodes.get_mut(&m).unwrap();
@@ -6773,7 +7392,7 @@ mod tests {
             panic!("not completed");
         };
         assert_eq!((master, epoch, slots.clone()), (m, 9, vec![(0, 99)]));
-        let claimed = cs.complete_promotion_self(m, epoch, &slots).unwrap();
+        let claimed = cs.complete_promotion_self(m, epoch, &slots, None).unwrap();
         assert_eq!(claimed.len(), 100);
         let me = cs.myself();
         assert!((0..=99).all(|s| owner(&cs, s) == Some(me)));
@@ -6812,7 +7431,7 @@ mod tests {
                 slots: vec![(0, 49)],
             }
         );
-        cs.complete_promotion_self(m, 7, &[(0, 49)]).unwrap();
+        cs.complete_promotion_self(m, 7, &[(0, 49)], None).unwrap();
         let me = cs.myself();
         assert!((0..=49).all(|s| owner(&cs, s) == Some(me)));
         assert!((50..=99).all(|s| owner(&cs, s) == Some(z)));
@@ -6833,7 +7452,7 @@ mod tests {
         };
         cs.nodes.write().get_mut(&other).unwrap().config_epoch = 9;
         cs.apply_peer_slot_claims(other, &held(&[(0, 99)], 9).unwrap().claims);
-        let refused = cs.complete_promotion_self(m, epoch, &slots);
+        let refused = cs.complete_promotion_self(m, epoch, &slots, None);
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(cs.my_master_id(), Some(other));
         assert!((0..=99).all(|s| owner(&cs, s) == Some(other)));
@@ -6842,7 +7461,7 @@ mod tests {
         let (cs, m, _x, _y) = restarted_replica();
         let other = add_master(&cs, 1000..=1099);
         cs.set_replica_of(other).unwrap();
-        assert!(cs.complete_promotion_self(m, 7, &[(0, 99)]).is_err());
+        assert!(cs.complete_promotion_self(m, 7, &[(0, 99)], None).is_err());
         assert!((0..=99).all(|s| owner(&cs, s) == Some(m)));
     }
 
@@ -6859,24 +7478,26 @@ mod tests {
         add_replica(&cs, m);
         cs.check_dataset_at_start(false, 5);
         assert!(!cs.lost_dataset(), "a replica at the start: no fence");
-        cs.complete_promotion_self(m, 7, &[(0, 99)]).unwrap();
+        cs.complete_promotion_self(m, 7, &[(0, 99)], None).unwrap();
         assert!(cs.lost_dataset());
         cs.check_lost_dataset_fence();
         assert!(cs.lost_dataset(), "the old master's replica is live");
+        // Empty answers count a node timeout after the fence went up.
+        fenced_a_while_ago(&cs);
         assert!(cs.replica_has_nothing("10.0.0.2", 7001));
         assert!(!cs.lost_dataset());
 
         // No replica that could hold more: serving what it has.
         let (cs, m, _x, _y) = restarted_replica();
         cs.check_dataset_at_start(false, 5);
-        cs.complete_promotion_self(m, 7, &[(0, 99)]).unwrap();
+        cs.complete_promotion_self(m, 7, &[(0, 99)], None).unwrap();
         assert!(!cs.lost_dataset());
 
         // A trusted start: not fenced.
         let (cs, m, _x, _y) = restarted_replica();
         add_replica(&cs, m);
         cs.check_dataset_at_start(true, 5);
-        cs.complete_promotion_self(m, 7, &[(0, 99)]).unwrap();
+        cs.complete_promotion_self(m, 7, &[(0, 99)], None).unwrap();
         assert!(!cs.lost_dataset());
 
         // A full sync loaded since an untrusted start: not fenced.
@@ -6884,7 +7505,7 @@ mod tests {
         add_replica(&cs, m);
         cs.check_dataset_at_start(false, 5);
         cs.trust_dataset();
-        cs.complete_promotion_self(m, 7, &[(0, 99)]).unwrap();
+        cs.complete_promotion_self(m, 7, &[(0, 99)], None).unwrap();
         assert!(!cs.lost_dataset());
     }
 
@@ -6914,7 +7535,7 @@ mod tests {
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cs.complete_promotion_self(m, 7, &[(0, 99)]).unwrap();
+        cs.complete_promotion_self(m, 7, &[(0, 99)], None).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         done.store(true, Ordering::SeqCst);
         assert!(watcher.join().unwrap() > 0);

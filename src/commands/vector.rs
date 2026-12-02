@@ -725,6 +725,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     };
     drop(index_store);
 
+    // Every count a clause gives is checked before a clause is stepped
+    // over or run: a count past the arguments there are is refused.
+    if let Err(e) = crate::commands::aggregate_pipeline::check(cmd, 3) {
+        return Some(resp_error(&e));
+    }
+
     // PARAMS, wherever in the command they are.
     let mut params = crate::vector::filter::Params::new();
     if let Some(at) = cmd.iter().position(|a| a.eq_ignore_ascii_case(b"PARAMS")) {
@@ -1185,7 +1191,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             })
             .unwrap_or_default()
     };
-    let count = |i: usize| -> usize { word(i).parse::<usize>().unwrap_or(0) };
+    // `i + 2 + count(i + 1)`, no further than the end of the command.
+    let clause_end = |i: usize| -> usize {
+        (i + 2)
+            .saturating_add(word(i + 1).parse::<usize>().unwrap_or(0))
+            .min(cmd.len())
+    };
     let mut everything = false;
     let mut grouped = false;
     // After a GROUPBY, the order of a group's columns: the properties it
@@ -1207,7 +1218,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 i += 2;
             }
             "LOAD" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 let mut at = i + 2;
                 while at < end {
                     let field = name(at);
@@ -1241,7 +1252,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 i += 2;
             }
             "SORTBY" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 for arg in &cmd[(i + 2).min(end)..end] {
                     if let Some(field) = arg.strip_prefix(b"@") {
                         let field = String::from_utf8_lossy(field).into_owned();
@@ -2215,7 +2226,7 @@ pub(crate) fn knn_planned(
         .ef_runtime
         .unwrap_or(match algo {
             VectorAlgo::Hnsw { ef_runtime, .. } => *ef_runtime,
-            VectorAlgo::Flat => knn.k * 2,
+            VectorAlgo::Flat => knn.k.saturating_mul(2),
         })
         .max(knn.k)
         .max(50);

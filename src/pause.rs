@@ -75,9 +75,10 @@ const HANDOFF_PAUSE: u64 = 1;
 const KEYS_MOVING: u64 = 2;
 /// [`HANDOFF`]: a `CLIENT PAUSE` may be in force ([`pause_clients`]).
 const CLIENT_PAUSE: u64 = 4;
-/// [`HANDOFF`]: the AOF holds records the disk would not take, and writes
-/// are refused (`aof::refused_while_failing`): the same one load in the
-/// write gate finds it.
+/// [`HANDOFF`]: the AOF holds records the disk would not take, or a sync of
+/// it failed that no checkpoint has cleared, and writes are refused
+/// (`aof::refused_while_failing`): the same one load in the write gate
+/// finds it.
 const AOF_FAILING: u64 = 8;
 /// [`HANDOFF`]: one more time keys left here or a slot changed state.
 const ROUTES_MOVED: u64 = 16;
@@ -780,9 +781,9 @@ pub(crate) fn routes_moved() {
     HANDOFF.fetch_add(ROUTES_MOVED, Ordering::SeqCst);
 }
 
-/// The AOF holds records the disk would not take, or no longer does
-/// (`aof::UNWRITTEN`, with the log locked): a write that enters the write
-/// gate checks whether it is refused (`checked_in_gate`).
+/// The AOF holds records the disk would not take, or a sync of it failed
+/// (`aof::refusal_changed`), or neither any more: a write that enters the
+/// write gate checks whether it is refused (`checked_in_gate`).
 pub(crate) fn set_aof_failing(on: bool) {
     if on {
         HANDOFF.fetch_or(AOF_FAILING, Ordering::SeqCst);

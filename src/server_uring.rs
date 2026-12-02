@@ -3515,8 +3515,7 @@ pub async fn handle_client(
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
 
-                        let target =
-                            crate::aof::AOF_WRITTEN.load(std::sync::atomic::Ordering::Relaxed);
+                        let target = crate::aof::waitaof_target();
 
                         crate::aof::request_flush();
 

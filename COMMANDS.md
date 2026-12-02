@@ -1866,9 +1866,52 @@ may be behind them: they hold the data it lost. It serves none of its slots
 (`CLUSTERDOWN`) and answers a replica's `PSYNC` with `+LOSTDATA <node id>`. A
 replica that holds the data takes over (an election, as `CLUSTER FAILOVER
 FORCE`) and the old master becomes its replica; one that holds nothing says
-so, and once every replica has, the master serves what it has. It also serves
-once every replica has failed, or after `max(30 s, 6 × cluster-node-timeout)`
-if no replica that knows `+LOSTDATA` has asked. A clean stop (`SHUTDOWN`,
+so, and once every replica has, the master serves what it has: no sooner than
+`cluster-node-timeout` after it started, and not while a replica it told
+`+LOSTDATA` within `max(30 s, 6 × cluster-node-timeout)` has not answered so,
+nor while one has only just failed (either may be taking over). It also serves
+once every replica has failed and the last of them to fail has been failed for
+`max(30 s, 6 × cluster-node-timeout)`, counted from when this master saw it fail
+(a replica that has just failed may be the one taking over, its promotion not
+yet heard of), or after the same time if no replica that knows
+`+LOSTDATA` has asked. A replica takes no full sync from its master while it
+stands in an election to replace it, nor once the cluster has it a master.
+
+A cluster replica offered a full sync by the master its dataset came from
+(the one it followed, or for a replica restarted from its AOF the one its
+`nodes.conf` names), under a replication id other than the one its own dataset
+is a position in, holds that master to `--replica-full-sync-guard-ratio` even
+in `empty` mode, however long it was cut off: a dataset with far fewer keys
+than its own is refused, and `replica_last_sync_refusal` says why. The guard
+compares key counts only, the replica's counted without its keys past their
+time: a master that holds at least that share of the keys, however old they
+are, is followed. When this replica was streaming from that master within
+`repl-timeout`, and the master has been up for less than 30 s (the shortest
+time a master back without its dataset serves none of its slots), it takes
+over from it instead. A master that was fenced has served nothing by then; one
+that was not (its AOF on but lost or cut short, or a preload file) serves from
+its start, and what it acknowledged in its first seconds is given up by the
+takeover. Otherwise the master may have served writes of its own, and an
+operator decides: `CLUSTER FAILOVER TAKEOVER` on the replica
+keeps the replica's dataset and gives up what the master took since its
+restart; `CONFIG SET replica-full-sync-guard off` on the replica takes the
+master's dataset (the guard stays off until it is set back). A master flushed
+on purpose (`FLUSHALL`) keeps its replication id, and the replica goes on
+following it, as long as it has not restarted since.
+
+A replica that has loaded a full sync holds the master's snapshot and can be
+promoted by hand (`CLUSTER FAILOVER`, `TAKEOVER`) even if the master is lost
+before it streams, once the snapshot's search indexes are rebuilt (they answer
+`LOADING` until then, and a promotion meanwhile is refused); it stands in an
+automatic election only once it has streamed (the age rule). With
+`repl-diskless-load` dropping the old dataset first, a load that does not
+complete leaves the replica with part of the dataset or none, and every
+promotion is refused ("it has not finished loading its last full sync"). Bring
+the master back; or, to serve what the replica holds and accept that the rest
+is gone, run `CONFIG SET replica-full-sync-guard off` and then `CLUSTER
+FAILOVER TAKEOVER` on it: only `TAKEOVER` with the guard off promotes such a
+replica (set the guard back afterwards). A
+clean stop (`SHUTDOWN`,
 SIGTERM) leaves `dump.kdb.clean` beside the final snapshot to say it is whole.
 
 A replica loads its own `dump.kdb` and AOF at startup before it contacts its

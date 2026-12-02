@@ -190,6 +190,10 @@ pub struct ReplState {
     /// started (`note_in_step` after `note_full_sync_started`): its
     /// dataset is then a master's copy, not what it loaded at startup.
     pub full_syncs_completed: AtomicU64,
+    /// Replica side: how many rebuilds of the search indexes of a full sync
+    /// just loaded are running (the indexes answer `LOADING` meanwhile). No
+    /// promotion while any is.
+    pub rebuilding_indexes: AtomicU32,
     /// Replica side: full resyncs refused by the dataset guard, and why the
     /// most recent one was refused. See `replica_client::guard_full_sync`.
     pub full_syncs_refused: AtomicU64,
@@ -324,6 +328,8 @@ pub struct ClusterLink {
     /// `why`: an election that does not wait for the master to be failed.
     /// False when it cannot (it is not that master's replica).
     pub take_over: TakeOverFn,
+    /// Whether this node stands in an election to replace its master.
+    pub standing: StandingFn,
     /// What the replication client learns of its master's atomic slot
     /// imports, and a promotion: see [`SlotImportsEvent`] (#741).
     pub slot_imports: SlotImportsFn,
@@ -333,6 +339,8 @@ pub struct ClusterLink {
 pub type MasterNodeFn = Box<dyn Fn() -> Option<String> + Send + Sync>;
 /// See [`ClusterLink::take_over`].
 pub type TakeOverFn = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// See [`ClusterLink::standing`].
+pub type StandingFn = Box<dyn Fn() -> bool + Send + Sync>;
 /// See [`ClusterLink::slot_imports`].
 pub type SlotImportsFn = Box<dyn Fn(SlotImportsEvent<'_>) + Send + Sync>;
 
@@ -627,6 +635,7 @@ impl ReplState {
             in_step_ms: AtomicU64::new(0),
             full_sync_unfinished: AtomicBool::new(false),
             full_syncs_completed: AtomicU64::new(0),
+            rebuilding_indexes: AtomicU32::new(0),
             full_syncs_refused: AtomicU64::new(0),
             last_sync_refusal: RwLock::new(None),
             repl_timeout_secs: AtomicU64::new(60),
@@ -678,10 +687,33 @@ impl ReplState {
         let _ = self.cluster_link.set(link);
     }
 
+    /// Whether this node runs in cluster mode (its replication client has a
+    /// view of the cluster).
+    pub fn in_cluster(&self) -> bool {
+        self.cluster_link.get().is_some()
+    }
+
     /// The node id of the master this node follows, if this is a cluster
     /// replica.
     pub fn cluster_master_node(&self) -> Option<String> {
         self.cluster_link.get().and_then(|l| (l.master_node)())
+    }
+
+    /// Why this cluster replica takes no full sync now, if it does not: it
+    /// stands in an election to replace its master, or the cluster view no
+    /// longer has it follow any master (it has won one, or been made a
+    /// master otherwise, and is saving that; the replication layer is still
+    /// to hear of it). Its dataset is the one to keep; the master's stream,
+    /// continued, is applied as before.
+    pub fn cluster_promoting(&self) -> Option<&'static str> {
+        let link = self.cluster_link.get()?;
+        if (link.master_node)().is_none() {
+            return Some("this node is taking over from the master: the cluster has it a master");
+        }
+        if (link.standing)() {
+            return Some("this node stands in an election to take over from the master");
+        }
+        None
     }
 
     /// Ask the cluster layer to have this replica take over from `node`.
@@ -888,9 +920,13 @@ impl ReplState {
     }
 
     /// A replica that started on a saved resync point: that point is a
-    /// position in the stream of the master its cluster config names.
-    pub fn note_stream_origin_if_unknown(&self, node: Option<String>) {
-        if self.resync_point.lock().is_none() {
+    /// position in the stream of the master its cluster config names. So is
+    /// a dataset it loaded at startup without one (`holds_keys`: from its
+    /// AOF, which gives no position): it is what that master sent it. Known,
+    /// a sync from that master, back without its dataset after serving
+    /// again, is held to the guard's ratio.
+    pub fn note_stream_origin_if_unknown(&self, node: Option<String>, holds_keys: bool) {
+        if self.resync_point.lock().is_none() && !holds_keys {
             return;
         }
         let mut origin = self.stream_origin.write();
@@ -1673,7 +1709,9 @@ impl ReplState {
             });
             match stage {
                 1 => {
-                    cluster.note_lost_dataset_offer();
+                    let (ip, source_port) = replica_client::peer_ip_port(&addr);
+                    let port = if port != 0 { port } else { source_port };
+                    cluster.note_lost_dataset_offer(&ip, port);
                     log_warn!("Replication: Told replica {addr} that this master lost its dataset");
                     return Some(
                         format!(
@@ -8284,6 +8322,7 @@ mod slot_imports_tests {
         ClusterLink {
             master_node: Box::new(|| None),
             take_over: Box::new(|_, _| false),
+            standing: Box::new(|| false),
             slot_imports: Box::new(move |event| {
                 if matches!(event, SlotImportsEvent::Promoted) {
                     promotions.fetch_add(1, Ordering::SeqCst);
@@ -8395,5 +8434,46 @@ mod slot_imports_tests {
         assert!(psync_reply_has_slot_imports(
             "+CONTINUE 0123456789012345678901234567890123456789 slot-imports"
         ));
+    }
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::*;
+
+    fn link(
+        master: Arc<parking_lot::Mutex<Option<String>>>,
+        standing: Arc<AtomicBool>,
+    ) -> ClusterLink {
+        ClusterLink {
+            master_node: Box::new(move || master.lock().clone()),
+            take_over: Box::new(|_, _| false),
+            standing: Box::new(move || standing.load(Ordering::SeqCst)),
+            slot_imports: Box::new(|_| {}),
+        }
+    }
+
+    /// A cluster replica takes no full sync while it stands in an election
+    /// to replace its master, nor once the cluster view has it a master (a
+    /// promotion being saved); otherwise it does. Outside a cluster, always.
+    #[test]
+    fn a_replica_being_promoted_takes_no_full_sync() {
+        let rs = ReplState::new_master();
+        assert_eq!(rs.cluster_promoting(), None, "no cluster");
+        let master = Arc::new(parking_lot::Mutex::new(Some("m".repeat(40))));
+        let standing = Arc::new(AtomicBool::new(false));
+        rs.install_cluster_link(link(Arc::clone(&master), Arc::clone(&standing)));
+        assert_eq!(rs.cluster_promoting(), None);
+        standing.store(true, Ordering::SeqCst);
+        assert!(
+            rs.cluster_promoting()
+                .is_some_and(|w| w.contains("stands in an election"))
+        );
+        standing.store(false, Ordering::SeqCst);
+        *master.lock() = None;
+        assert!(
+            rs.cluster_promoting()
+                .is_some_and(|w| w.contains("the cluster has it a master"))
+        );
     }
 }

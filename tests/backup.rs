@@ -2687,3 +2687,653 @@ fn a_read_only_replica_loads_and_flushes_scripts() {
         );
     }
 }
+
+// ── WAITAOF's local count ────────────────────────────────────────────────────
+//
+// `WAITAOF numlocal ...` answers 1 for this node once every write made
+// before it is in the AOF and synced: a sync covers what is in the file
+// when it reads the count, not what is still queued. Each test holds the
+// writer at a failpoint while a record is queued and not yet in the file,
+// and looks at the file while WAITAOF answers.
+
+/// The I/O models a test runs under: both connection loops answer WAITAOF.
+fn io_models() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["tokio", "uring"]
+    } else {
+        &["tokio"]
+    }
+}
+
+fn kividb_with_io(dir: &Path, port: u16, io: &str, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kividb"));
+    cmd.current_dir(dir)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--io-model",
+            io,
+            "--threads",
+            "4",
+            "--aof",
+        ])
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn start_with_failpoints(io: &str, failpoints: &str) -> Server {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let port = free_port();
+    let child = kividb_with_io(&dir, port, io, &[])
+        .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+        .spawn()
+        .expect("could not start kividb");
+    let server = Server { port, dir, child };
+    assert_eq!(server.conn().cmd(&["PING"]).s(), "PONG");
+    server
+}
+
+/// `WAITAOF 1 0 <timeout_ms>`: (local, replicas).
+fn waitaof(c: &mut Conn, timeout_ms: u64) -> (i64, i64) {
+    let reply = c.cmd(&["WAITAOF", "1", "0", &timeout_ms.to_string()]);
+    (reply.arr()[0].i(), reply.arr()[1].i())
+}
+
+fn wait_for_path(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{what} was never reached");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn aof_holds(server: &Server, needle: &str) -> bool {
+    let log = std::fs::read(server.dir.join("appendonly.aof")).unwrap_or_default();
+    log.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Lets every failpoint go as it is reached, until dropped.
+struct LetGo {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LetGo {
+    fn start(dir: &Path) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (dir, done) = (dir.to_path_buf(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                        if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("failpoint.")
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        LetGo {
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A write queued while the second's sync is between its drain of the
+/// queue and its sync is not in what that sync makes durable: WAITAOF does
+/// not count it until it is in the file and synced.
+#[test]
+fn waitaof_counts_a_write_queued_during_a_sync_only_once_it_is_in_the_file() {
+    for &io in io_models() {
+        let server = start_with_failpoints(io, "aof-fsync-start,aof-fsync-drained,aof-fsync-done");
+        let mut c = server.conn();
+        // Replies do not wait for the file: nothing but the writer writes it.
+        assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+        assert!(c.cmd(&["SET", "before", "1"]).ok());
+        let start = server.dir.join("failpoint.aof-fsync-start.1");
+        wait_for_path(&start, "the second's sync");
+        std::fs::remove_file(&start).unwrap();
+        let drained = server.dir.join("failpoint.aof-fsync-drained.1");
+        wait_for_path(&drained, "the sync's drain");
+        // Queued after the drain, before the sync.
+        let mut writer = server.conn();
+        assert!(
+            writer
+                .cmd(&["SET", "victim", "queued-during-the-sync"])
+                .ok()
+        );
+        std::fs::remove_file(&drained).unwrap();
+        // The sync is done, and the writer held: the record is still queued.
+        wait_for_path(
+            &server.dir.join("failpoint.aof-fsync-done.1"),
+            "the end of the sync",
+        );
+        assert!(!aof_holds(&server, "queued-during-the-sync"), "{io}");
+        assert_eq!(
+            waitaof(&mut writer, 300),
+            (0, 0),
+            "{io}: WAITAOF counts a write once it is in the file and synced"
+        );
+        let _go = LetGo::start(&server.dir);
+        assert_eq!(waitaof(&mut writer, 0), (1, 0), "{io}");
+        assert!(aof_holds(&server, "queued-during-the-sync"), "{io}");
+    }
+}
+
+/// A sync writes at most a pass's budget of what is queued (64 MB) before
+/// it syncs: what it leaves queued is not in what that sync makes durable.
+#[test]
+fn waitaof_counts_a_write_left_queued_by_a_sync_only_once_it_is_in_the_file() {
+    for &io in io_models() {
+        let server = start_with_failpoints(io, "aof-fsync-start,aof-fsync-drained,aof-fsync-done");
+        let mut c = server.conn();
+        assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+        assert!(c.cmd(&["SET", "before", "1"]).ok());
+        let start = server.dir.join("failpoint.aof-fsync-start.1");
+        wait_for_path(&start, "the second's sync");
+        // With the writer held, 72 MB are queued, and then the write waited
+        // for: more than one pass writes.
+        let value = "x".repeat(1024 * 1024);
+        let mut pipeline = Vec::new();
+        for i in 0..72 {
+            let key = format!("big:{i}");
+            pipeline.extend_from_slice(
+                format!(
+                    "*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n${}\r\n{value}\r\n",
+                    key.len(),
+                    value.len()
+                )
+                .as_bytes(),
+            );
+        }
+        c.writer.write_all(&pipeline).unwrap();
+        for _ in 0..72 {
+            assert!(c.read().ok());
+        }
+        let mut writer = server.conn();
+        assert!(writer.cmd(&["SET", "victim", "behind-72-mb"]).ok());
+        std::fs::remove_file(&start).unwrap();
+        let drained = server.dir.join("failpoint.aof-fsync-drained.1");
+        wait_for_path(&drained, "the sync's drain");
+        std::fs::remove_file(&drained).unwrap();
+        wait_for_path(
+            &server.dir.join("failpoint.aof-fsync-done.1"),
+            "the end of the sync",
+        );
+        assert!(
+            !aof_holds(&server, "behind-72-mb"),
+            "{io}: a pass writes at most its budget"
+        );
+        assert_eq!(
+            waitaof(&mut writer, 300),
+            (0, 0),
+            "{io}: WAITAOF counts a write once it is in the file and synced"
+        );
+        let _go = LetGo::start(&server.dir);
+        assert_eq!(waitaof(&mut writer, 0), (1, 0), "{io}");
+        assert!(aof_holds(&server, "behind-72-mb"), "{io}");
+    }
+}
+
+fn persistence_text(c: &mut Conn, name: &str) -> String {
+    let info = c.cmd(&["INFO", "persistence"]);
+    info.s()
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}:")))
+        .unwrap_or_else(|| panic!("no {name} in INFO persistence"))
+        .trim()
+        .to_string()
+}
+
+// ── When a sync of the AOF fails ─────────────────────────────────────────────
+//
+// A sync of the log that fails (`EIO`) refuses write commands with
+// `-MISCONF`, and WAITAOF counts no local write, until a checkpoint has put
+// the dataset in a snapshot. Each test injects the failure (`inject.<name>`
+// in the data directory, while it is named in KIVIDB_TEST_FAILPOINTS).
+
+const IO_ERROR: &str = "MISCONF Errors writing to the AOF file: Input/output error";
+
+fn assert_misconf(reply: &V, _expected: &str, what: &str) {
+    assert!(reply.is_err(), "{what}: {reply:?}");
+    #[cfg(unix)]
+    assert_eq!(reply.s(), _expected, "{what}");
+    #[cfg(not(unix))]
+    assert!(reply.s().starts_with("MISCONF "), "{what}: {reply:?}");
+}
+
+fn wait_for_text(c: &mut Conn, name: &str, wanted: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while persistence_text(c, name) != wanted {
+        assert!(Instant::now() < deadline, "{name} never became {wanted}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Killed, and started again on its data directory without failpoints.
+fn kill_and_restart(server: &mut Server, io: &str) {
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let (child, port, _) = restart_verified(
+        |port| {
+            kividb_with_io(&server.dir, port, io, &[])
+                .spawn()
+                .expect("could not restart kividb")
+        },
+        server.port,
+    );
+    server.child = child;
+    server.port = port;
+}
+
+/// A sync of the log that fails (`EIO`) refuses writes, as in Redis, and
+/// WAITAOF counts nothing local, until a checkpoint has put the dataset in a
+/// snapshot: a sync that succeeds after one that failed says nothing about
+/// what was written before it.
+#[test]
+fn a_failed_aof_sync_refuses_writes_until_a_checkpoint() {
+    for &io in io_models() {
+        let mut server = start_with_failpoints(io, "aof-fsync-fails,aof-fsync-done");
+        let dir = server.dir.clone();
+        let mut c = server.conn();
+        let go = LetGo::start(&dir);
+        assert!(c.cmd(&["SET", "before", "1"]).ok());
+        assert_eq!(waitaof(&mut c, 0), (1, 0), "{io}");
+        let failing = server.dir.join("inject.aof-fsync-fails");
+        std::fs::write(&failing, b"").unwrap();
+        assert!(c.cmd(&["SET", "written", "2"]).ok(), "{io}");
+        // The second's sync fails.
+        wait_for_text(&mut c, "aof_last_write_status", "err");
+        assert_misconf(&c.cmd(&["SET", "next", "refused"]), IO_ERROR, io);
+        assert_eq!(c.cmd(&["GET", "next"]), V::Nil, "{io}");
+        assert_eq!(c.cmd(&["GET", "written"]).s(), "2", "{io}");
+        assert_eq!(waitaof(&mut c, 300), (0, 0), "{io}");
+        // The syncs succeed again, but that does not clear it: held after
+        // one begun once the disk was healthy (the one after the sync held
+        // now), neither has changed.
+        std::fs::remove_file(&failing).unwrap();
+        drop(go);
+        let held = wait_for_hold(&dir, "aof-fsync-done");
+        release(&dir, "aof-fsync-done", held);
+        wait_for_path(
+            &hold_path(&dir, "aof-fsync-done", held + 1),
+            "a sync that succeeds",
+        );
+        assert_eq!(persistence_text(&mut c, "aof_last_write_status"), "err");
+        assert_eq!(waitaof(&mut c, 300), (0, 0), "{io}");
+        // A checkpoint does.
+        let _go = LetGo::start(&dir);
+        assert!(!c.cmd(&["BGREWRITEAOF"]).is_err());
+        wait_for_field(&mut c, "aof_rewrite_in_progress", 0);
+        wait_for_text(&mut c, "aof_last_write_status", "ok");
+        assert!(c.cmd(&["SET", "after", "3"]).ok(), "{io}");
+        assert_eq!(waitaof(&mut c, 5000), (1, 0), "{io}");
+        drop(c);
+        kill_and_restart(&mut server, io);
+        let mut c = server.conn();
+        assert_eq!(c.cmd(&["GET", "before"]).s(), "1", "{io}");
+        assert_eq!(c.cmd(&["GET", "written"]).s(), "2", "{io}");
+        assert_eq!(c.cmd(&["GET", "after"]).s(), "3", "{io}");
+        assert_eq!(c.cmd(&["GET", "next"]), V::Nil, "{io}");
+    }
+}
+
+/// The number of the hold at failpoint `name` the server waits at, once it
+/// waits at one.
+fn wait_for_hold(dir: &Path, name: &str) -> u64 {
+    let prefix = format!("failpoint.{name}.");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let held = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                file.strip_prefix(&prefix)?.parse::<u64>().ok()
+            })
+            .max();
+        if let Some(n) = held {
+            return n;
+        }
+        assert!(Instant::now() < deadline, "{name} was never reached");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn hold_path(dir: &Path, name: &str, n: u64) -> PathBuf {
+    dir.join(format!("failpoint.{name}.{n}"))
+}
+
+fn release(dir: &Path, name: &str, n: u64) {
+    std::fs::remove_file(hold_path(dir, name, n)).unwrap();
+}
+
+/// Each `(key, value)` is there; `None` for a key that is not.
+fn assert_values(c: &mut Conn, io: &str, expected: &[(&str, Option<&str>)]) {
+    for &(key, value) in expected {
+        match value {
+            Some(value) => assert_eq!(c.cmd(&["GET", key]).s(), value, "{io}: {key}"),
+            None => assert_eq!(c.cmd(&["GET", key]), V::Nil, "{io}: {key}"),
+        }
+    }
+}
+
+/// The checkpoint's sync of the old log its turn-over moved aside fails
+/// (`EIO`), and the checkpoint with it. A sync of that log that succeeds
+/// later does not show that its records reached the disk: writes are
+/// refused, and WAITAOF counts no local write, until a checkpoint succeeds.
+#[test]
+fn a_failed_sync_of_the_old_log_refuses_writes_until_a_checkpoint() {
+    for &io in io_models() {
+        let mut server = start_with_failpoints(
+            io,
+            "aof-fsync-start,aof-fsync-done,old-log-sync-fails,turn-over-marked",
+        );
+        let dir = server.dir.clone();
+        let mut c = server.conn();
+        // Replies do not wait for the file: nothing but the writer writes
+        // it, and the writer is held.
+        assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+        assert!(c.cmd(&["SET", "before", "1"]).ok());
+        assert!(c.cmd(&["SET", "victim", "in-the-old-log"]).ok());
+        let start = hold_path(&dir, "aof-fsync-start", 1);
+        wait_for_path(&start, "the second's sync");
+        // The writer turns the log over at its next sync; the syncs of the
+        // old log, the checkpoint's and the writer's, fail.
+        let failing = dir.join("inject.old-log-sync-fails");
+        std::fs::write(&failing, b"").unwrap();
+        assert!(!c.cmd(&["BGREWRITEAOF"]).is_err());
+        let marked = hold_path(&dir, "turn-over-marked", 1);
+        wait_for_path(&marked, "the checkpoint's mark");
+        std::fs::remove_file(&marked).unwrap();
+        std::fs::remove_file(&start).unwrap();
+        wait_for_text(&mut c, "aof_last_bgrewrite_status", "err");
+        // The disk is healthy again: the writer's next sync, of the old log
+        // and of the log, succeeds.
+        std::fs::remove_file(&failing).unwrap();
+        let next = wait_for_hold(&dir, "aof-fsync-start");
+        release(&dir, "aof-fsync-start", next);
+        wait_for_path(
+            &hold_path(&dir, "aof-fsync-done", 1),
+            "a sync that succeeds",
+        );
+        assert_eq!(
+            waitaof(&mut c, 300),
+            (0, 0),
+            "{io}: WAITAOF counts no local write between a failed sync and a checkpoint"
+        );
+        assert_eq!(
+            persistence_text(&mut c, "aof_last_write_status"),
+            "err",
+            "{io}"
+        );
+        assert_misconf(&c.cmd(&["SET", "next", "refused"]), IO_ERROR, io);
+
+        // A checkpoint that succeeds puts the dataset in a snapshot.
+        let _go = LetGo::start(&dir);
+        assert!(!c.cmd(&["BGREWRITEAOF"]).is_err());
+        wait_for_text(&mut c, "aof_last_write_status", "ok");
+        assert_eq!(
+            persistence_text(&mut c, "aof_last_bgrewrite_status"),
+            "ok",
+            "{io}"
+        );
+        assert!(c.cmd(&["SET", "after", "3"]).ok(), "{io}");
+        assert_eq!(waitaof(&mut c, 5000), (1, 0), "{io}");
+        drop(c);
+        kill_and_restart(&mut server, io);
+        let mut c = server.conn();
+        assert_values(
+            &mut c,
+            io,
+            &[
+                ("before", Some("1")),
+                ("victim", Some("in-the-old-log")),
+                ("after", Some("3")),
+                ("next", None),
+            ],
+        );
+    }
+}
+
+/// The writer's sync of the old log a turn-over moved aside fails while the
+/// checkpoint has yet to make its own. A sync of it that succeeds later does
+/// not show that its records reached the disk: writes are refused, and
+/// WAITAOF counts no local write, until that checkpoint has its snapshot.
+#[test]
+fn a_failed_sync_of_the_old_log_by_the_writer_refuses_writes_until_the_checkpoint() {
+    for &io in io_models() {
+        let mut server = start_with_failpoints(
+            io,
+            "aof-fsync-start,aof-fsync-done,old-log-sync-fails,turn-over-syncing,turn-over-marked",
+        );
+        let dir = server.dir.clone();
+        let mut c = server.conn();
+        assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+        assert!(c.cmd(&["SET", "before", "1"]).ok());
+        assert!(c.cmd(&["SET", "victim", "in-the-old-log"]).ok());
+        let start = hold_path(&dir, "aof-fsync-start", 1);
+        wait_for_path(&start, "the second's sync");
+        let failing = dir.join("inject.old-log-sync-fails");
+        std::fs::write(&failing, b"").unwrap();
+        assert!(!c.cmd(&["BGREWRITEAOF"]).is_err());
+        let marked = hold_path(&dir, "turn-over-marked", 1);
+        wait_for_path(&marked, "the checkpoint's mark");
+        std::fs::remove_file(&marked).unwrap();
+        std::fs::remove_file(&start).unwrap();
+        // The checkpoint is held before its own sync of the old log, and
+        // the writer has made its own, which failed: it is at its next one.
+        wait_for_path(
+            &hold_path(&dir, "turn-over-syncing", 1),
+            "the checkpoint's sync",
+        );
+        let next = wait_for_hold(&dir, "aof-fsync-start");
+        // The disk is healthy again: that sync, of the old log and of the
+        // log, succeeds.
+        std::fs::remove_file(&failing).unwrap();
+        release(&dir, "aof-fsync-start", next);
+        wait_for_path(
+            &hold_path(&dir, "aof-fsync-done", 1),
+            "a sync that succeeds",
+        );
+        assert_eq!(
+            waitaof(&mut c, 300),
+            (0, 0),
+            "{io}: WAITAOF counts no local write between a failed sync and a checkpoint"
+        );
+        assert_eq!(
+            persistence_text(&mut c, "aof_last_write_status"),
+            "err",
+            "{io}"
+        );
+        assert_misconf(&c.cmd(&["SET", "next", "refused"]), IO_ERROR, io);
+
+        // The checkpoint finishes: its snapshot holds what the old log does.
+        let _go = LetGo::start(&dir);
+        wait_for_text(&mut c, "aof_last_write_status", "ok");
+        wait_for_field(&mut c, "aof_rewrite_in_progress", 0);
+        assert_eq!(
+            persistence_text(&mut c, "aof_last_bgrewrite_status"),
+            "ok",
+            "{io}"
+        );
+        assert!(c.cmd(&["SET", "after", "3"]).ok(), "{io}");
+        assert_eq!(waitaof(&mut c, 5000), (1, 0), "{io}");
+        drop(c);
+        kill_and_restart(&mut server, io);
+        let mut c = server.conn();
+        assert_values(
+            &mut c,
+            io,
+            &[
+                ("before", Some("1")),
+                ("victim", Some("in-the-old-log")),
+                ("after", Some("3")),
+                ("next", None),
+            ],
+        );
+    }
+}
+
+/// A sync that failed under `appendfsync everysec` is cleared by a
+/// checkpoint only: a switch to `always`, whose syncs succeed, does not
+/// make WAITAOF count local writes or writes accepted.
+#[test]
+fn a_failed_sync_is_not_cleared_by_a_switch_to_appendfsync_always() {
+    for &io in io_models() {
+        let mut server = start_with_failpoints(io, "aof-fsync-fails,aof-fsync-done");
+        let dir = server.dir.clone();
+        let mut c = server.conn();
+        let go = LetGo::start(&dir);
+        assert!(c.cmd(&["SET", "before", "1"]).ok());
+        assert_eq!(waitaof(&mut c, 0), (1, 0), "{io}");
+        let failing = dir.join("inject.aof-fsync-fails");
+        std::fs::write(&failing, b"").unwrap();
+        assert!(c.cmd(&["SET", "written", "2"]).ok(), "{io}");
+        wait_for_text(&mut c, "aof_last_write_status", "err");
+        std::fs::remove_file(&failing).unwrap();
+        assert!(c.cmd(&["CONFIG", "SET", "appendfsync", "always"]).ok());
+        // A sync begun after the switch: the one after the sync held now.
+        drop(go);
+        let held = wait_for_hold(&dir, "aof-fsync-done");
+        release(&dir, "aof-fsync-done", held);
+        let synced = hold_path(&dir, "aof-fsync-done", held + 1);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !synced.exists() {
+            assert_eq!(
+                waitaof(&mut c, 1),
+                (0, 0),
+                "{io}: WAITAOF counts no local write between a failed sync and a checkpoint"
+            );
+            assert!(Instant::now() < deadline, "{io}: no sync under always");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            waitaof(&mut c, 300),
+            (0, 0),
+            "{io}: WAITAOF counts no local write between a failed sync and a checkpoint"
+        );
+        assert_eq!(
+            persistence_text(&mut c, "aof_last_write_status"),
+            "err",
+            "{io}"
+        );
+
+        // Under `always` the reply to a write, refused or not, waits for
+        // the writer's next sync: with the writer let go.
+        let _go = LetGo::start(&dir);
+        assert_misconf(&c.cmd(&["SET", "next", "refused"]), IO_ERROR, io);
+        assert!(!c.cmd(&["BGREWRITEAOF"]).is_err());
+        wait_for_text(&mut c, "aof_last_write_status", "ok");
+        assert!(c.cmd(&["SET", "after", "3"]).ok(), "{io}");
+        assert_eq!(waitaof(&mut c, 5000), (1, 0), "{io}");
+        drop(c);
+        kill_and_restart(&mut server, io);
+        let mut c = server.conn();
+        assert_values(
+            &mut c,
+            io,
+            &[
+                ("before", Some("1")),
+                ("written", Some("2")),
+                ("after", Some("3")),
+                ("next", None),
+            ],
+        );
+    }
+}
+
+/// A sync fails while a checkpoint clears an earlier failure, held between
+/// its count of failures and its clear: that failure is noted after the
+/// clear, and writes stay refused, and WAITAOF counts no local write, until
+/// a checkpoint after it.
+#[test]
+fn a_sync_failing_while_a_checkpoint_clears_an_earlier_one_keeps_writes_refused() {
+    for &io in io_models() {
+        let mut server = start_with_failpoints(
+            io,
+            "aof-fsync-fails,sync-failure-noting,sync-failure-clearing",
+        );
+        let dir = server.dir.clone();
+        let mut c = server.conn();
+        assert!(c.cmd(&["SET", "before", "1"]).ok());
+        assert_eq!(waitaof(&mut c, 0), (1, 0), "{io}");
+        let failing = dir.join("inject.aof-fsync-fails");
+        std::fs::write(&failing, b"").unwrap();
+        assert!(c.cmd(&["SET", "written", "2"]).ok(), "{io}");
+        // The second's sync fails; the disk is healthy again once it has.
+        wait_for_path(
+            &hold_path(&dir, "sync-failure-noting", 1),
+            "the first failed sync",
+        );
+        std::fs::remove_file(&failing).unwrap();
+        release(&dir, "sync-failure-noting", 1);
+        wait_for_text(&mut c, "aof_last_write_status", "err");
+
+        // A checkpoint clears it, held between its count and its clear.
+        assert!(!c.cmd(&["BGREWRITEAOF"]).is_err());
+        let clearing = hold_path(&dir, "sync-failure-clearing", 1);
+        wait_for_path(&clearing, "the checkpoint's clear");
+        // Meanwhile the second's sync fails again.
+        std::fs::write(&failing, b"").unwrap();
+        wait_for_path(
+            &hold_path(&dir, "sync-failure-noting", 2),
+            "the second failed sync",
+        );
+        std::fs::remove_file(&failing).unwrap();
+        release(&dir, "sync-failure-noting", 2);
+        // Time for the second failure to be noted, if it is not held.
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::remove_file(&clearing).unwrap();
+        wait_for_field(&mut c, "aof_rewrite_in_progress", 0);
+        wait_for_text(&mut c, "aof_last_write_status", "err");
+        assert_misconf(&c.cmd(&["SET", "next", "refused"]), IO_ERROR, io);
+        assert_eq!(
+            waitaof(&mut c, 300),
+            (0, 0),
+            "{io}: WAITAOF counts no local write between a failed sync and a checkpoint"
+        );
+
+        // A checkpoint after the second failure clears it.
+        let _go = LetGo::start(&dir);
+        assert!(!c.cmd(&["BGREWRITEAOF"]).is_err());
+        wait_for_field(&mut c, "aof_rewrite_in_progress", 0);
+        wait_for_text(&mut c, "aof_last_write_status", "ok");
+        assert!(c.cmd(&["SET", "after", "3"]).ok(), "{io}");
+        assert_eq!(waitaof(&mut c, 5000), (1, 0), "{io}");
+        drop(c);
+        kill_and_restart(&mut server, io);
+        let mut c = server.conn();
+        assert_values(
+            &mut c,
+            io,
+            &[
+                ("before", Some("1")),
+                ("written", Some("2")),
+                ("after", Some("3")),
+                ("next", None),
+            ],
+        );
+    }
+}

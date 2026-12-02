@@ -2,8 +2,41 @@ use crate::cpus::BuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
+/// Bytes of the records queued for the AOF so far. Counted by whoever
+/// queues a record, before it is queued: a record counted after another
+/// client has read this is queued after that client's records. `WAITAOF`'s
+/// target (see [`waitaof_target`]).
 pub static AOF_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// How much of [`AOF_WRITTEN`]'s count is in the file and synced: what
+/// `WAITAOF` counts this node's copy by. Only ever set to [`AOF_IN_FILE`] as
+/// it was before a sync that succeeded, and not while a sync has failed
+/// (see [`sync_failed`]).
 pub static AOF_FSYNCED: AtomicU64 = AtomicU64::new(0);
+/// How much of [`AOF_WRITTEN`]'s count the file holds: every record up to it
+/// is in the file. A sync covers this much, read with the log locked: a
+/// record still queued, still held in a script's or a transaction's group,
+/// or held because the disk would not take it (see [`UNWRITTEN`]), is
+/// covered by a later sync, once it is in the file. Moves with the log
+/// locked, by what a write put in the file (see [`write_queued`]). Records
+/// held that a full sync drops (see [`log_superseded`]) are counted once a
+/// checkpoint has put the dataset in a snapshot (see [`DROPPED_UNWRITTEN`]).
+static AOF_IN_FILE: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of records held because the disk would not take them, that a full
+/// sync dropped (see [`log_superseded`]): counted into [`AOF_IN_FILE`] once a
+/// checkpoint has put the dataset in a snapshot, so that `WAITAOF` can
+/// reach the records queued after them.
+static DROPPED_UNWRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// What `WAITAOF` waits for [`AOF_FSYNCED`] to reach: every record queued
+/// so far, those of this client's writes included.
+pub fn waitaof_target() -> u64 {
+    // This client's records were queued before it sent `WAITAOF`: read after
+    // them, the count includes them, and a record counted after it was
+    // queued after them, so the file cannot reach the target without them.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    AOF_WRITTEN.load(Ordering::Relaxed)
+}
 /// Records that never reached the writer. Should stay 0 outside shutdown; a
 /// non-zero value means the AOF has a hole and cannot reconstruct the dataset.
 pub static AOF_LOST_RECORDS: AtomicU64 = AtomicU64::new(0);
@@ -780,6 +813,7 @@ pub fn log_superseded() {
              full sync replaced, and are dropped",
             held.bytes.len()
         );
+        DROPPED_UNWRITTEN.fetch_add(held.bytes.len() as u64, Ordering::Relaxed);
         held.bytes = Vec::new();
         held.barriers = Vec::new();
     }
@@ -1365,7 +1399,7 @@ pub fn acks_wait() -> bool {
 #[inline]
 pub fn note_logged_command(cmd: &[&[u8]], wait: &mut bool, refused_from: &mut Option<u64>) {
     if !*wait && acks_wait() && may_log(cmd) {
-        if write_failing() {
+        if writes_refused() {
             refused_from.get_or_insert(AOF_WRITTEN.load(Ordering::Relaxed));
         } else {
             *wait = true;
@@ -1844,6 +1878,10 @@ fn finish_turn_over(old: OldLog) -> std::io::Result<()> {
     failpoint("turn-over-syncing");
     let synced = if injected_failure("turn-over-sync-fails") {
         Err(std::io::Error::other("failure injected by a test"))
+    } else if injected_failure_for_now("old-log-sync-fails") {
+        // As a disk that fails its writes would, for as long as the test
+        // has `inject.old-log-sync-fails` there.
+        Err(eio())
     } else {
         sync_log(&old, false).and_then(|()| sync_dir())
     };
@@ -1853,14 +1891,21 @@ fn finish_turn_over(old: OldLog) -> std::io::Result<()> {
             sync_failed_under_always(&format!("the sync of {AOF_PREV_PATH}"), e)
         }
         // Left set: the new log is not synced ahead of the old one, and the
-        // second's sync tries the old one again (see [`do_fsync`]).
-        Err(_) => {}
+        // second's sync tries the old one again (see [`do_fsync`]). A sync
+        // that succeeds then does not say that what this one failed to make
+        // durable is on the disk: writes are refused, and `WAITAOF` counts
+        // none, until a checkpoint.
+        Err(e) => note_old_log_sync_failed(e),
     }
     synced
 }
 
 /// Sync the old log a turn-over moved aside, and the directory.
 fn sync_old_log() -> std::io::Result<()> {
+    // A test makes this sync fail, as a disk that fails its writes would.
+    if injected_failure_for_now("old-log-sync-fails") {
+        return Err(eio());
+    }
     match std::fs::File::open(AOF_PREV_PATH) {
         Ok(old) => sync_log(&old, false)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1961,6 +2006,8 @@ fn write_queued(
             }
             return (wrote, released);
         }
+        // In the file, all of it: what was held first, then the rest.
+        AOF_IN_FILE.fetch_add(batch.len() as u64, Ordering::Relaxed);
         if took_unwritten {
             set_unwritten(false);
             log_warn!("AOF: the records that could not be written to {AOF_PATH} are written now");
@@ -1988,6 +2035,9 @@ fn write_queued(
             }
             return (wrote, released);
         };
+        SYNC_FAILURES_AT_TURN_OVER
+            .lock()
+            .push((generation, SYNC_FAILURES.load(Ordering::Relaxed)));
         let result = perform_turn_over(file);
         let done = {
             let mut waiters = TURN_OVER_WAITERS.lock();
@@ -2394,13 +2444,187 @@ static HAS_UNWRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 fn set_unwritten(on: bool) -> bool {
     let was = HAS_UNWRITTEN.swap(on, Ordering::AcqRel);
     if was != on {
-        crate::pause::set_aof_failing(on);
+        refusal_changed();
     }
     was
 }
 
-/// Whether the AOF has records it could not write: `aof_last_write_status`,
-/// and the refusal of writes (see [`refused_while_failing`]).
+/// Set the flag in the write gate's one load (`pause::set_aof_failing`)
+/// from what refuses writes now: records held ([`HAS_UNWRITTEN`]), or a
+/// sync that failed ([`SYNC_FAILING`]). Each change calls this after it is
+/// made, and the lock has the last of them set the flag.
+fn refusal_changed() {
+    static ORDER: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _order = ORDER.lock();
+    let unwritten = HAS_UNWRITTEN.load(Ordering::Acquire);
+    let sync_failing = SYNC_FAILING.load(Ordering::Acquire);
+    WRITES_REFUSED.store(
+        unwritten || (sync_failing && AOF_ENABLED.load(Ordering::Relaxed)),
+        Ordering::Release,
+    );
+    crate::pause::set_aof_failing(unwritten || sync_failing);
+}
+
+/// What [`writes_refused`] answers, kept by [`refusal_changed`]: one load
+/// for a write.
+static WRITES_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether write commands are refused with `-MISCONF` now: records are held
+/// that the disk would not take, or, with the AOF on, a sync of it failed
+/// and no checkpoint has put the dataset in a snapshot since (see
+/// [`note_sync_failed`]).
+#[inline]
+pub fn writes_refused() -> bool {
+    WRITES_REFUSED.load(Ordering::Relaxed)
+}
+
+/// Turn the AOF on or off (`CONFIG SET appendonly`): with it off, a sync
+/// that failed refuses no writes (see [`writes_refused`]).
+pub fn set_aof_enabled(on: bool) {
+    AOF_ENABLED.store(on, Ordering::Relaxed);
+    refusal_changed();
+}
+
+/// `aof_last_write_status` in `INFO`: no records are held that the disk
+/// would not take, and no sync of the log has failed that a checkpoint has
+/// not cleared.
+pub fn last_write_ok() -> bool {
+    !HAS_UNWRITTEN.load(Ordering::Relaxed) && !SYNC_FAILING.load(Ordering::Relaxed)
+}
+
+// ── When a sync of the AOF fails ─────────────────────────────────────────────
+//
+// As in Redis, a sync that fails (`EIO`) refuses write commands with
+// `-MISCONF`. Here the refusal holds until a checkpoint has put the dataset
+// in a snapshot: after a failed sync the kernel may have dropped what it
+// held, and a later sync that succeeds says nothing about it. Nor does
+// `WAITAOF` count this node's copy meanwhile. Under `appendfsync always` a
+// failed sync ends the server (see [`sync_failed_under_always`]).
+
+/// Whether a sync of the log has failed that no checkpoint has cleared.
+static SYNC_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Why the last sync of the log failed, as Redis words it in `MISCONF`.
+static SYNC_ERROR: parking_lot::Mutex<String> = parking_lot::const_mutex(String::new());
+
+/// Syncs of the log that failed, counted. A checkpoint clears a failed sync
+/// only if none failed after its turn-over: what the log held before it is
+/// in the snapshot, and every sync after it succeeded.
+static SYNC_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// [`SYNC_FAILURES`] at each turn-over, with its save number.
+static SYNC_FAILURES_AT_TURN_OVER: parking_lot::Mutex<Vec<(u64, u64)>> =
+    parking_lot::const_mutex(Vec::new());
+
+/// Held while a failed sync is noted, and while a checkpoint compares
+/// [`SYNC_FAILURES`] and clears [`SYNC_FAILING`]: a failure noted meanwhile
+/// comes after the clear, and leaves writes refused. Taken on these cold
+/// paths only.
+static SYNC_FAILURE_NOTES: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+
+/// Every failed sync noted, of the log or of the old log, counted. A sync
+/// reads it before it starts: one noted while it runs, by another thread,
+/// keeps it from advancing [`AOF_FSYNCED`] (see [`sync_counts`]).
+static FAILURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a sync of the log has failed that no checkpoint has cleared.
+fn sync_failed() -> bool {
+    SYNC_FAILING.load(Ordering::Acquire)
+}
+
+/// Read before a sync starts, for [`sync_counts`] after it.
+fn failures_before_sync() -> u64 {
+    FAILURE_EPOCH.load(Ordering::Acquire)
+}
+
+/// After a sync that succeeded: whether what it covers counts as synced
+/// ([`AOF_FSYNCED`]). Not while a failed sync is not cleared, nor if one
+/// was noted while it ran (`seen`, from [`failures_before_sync`]).
+fn sync_counts(seen: u64) -> bool {
+    !sync_failed() && FAILURE_EPOCH.load(Ordering::Acquire) == seen
+}
+
+/// A sync of the log failed: writes are refused until a checkpoint whose
+/// turn-over came after it.
+#[cold]
+fn note_sync_failed(e: &std::io::Error) {
+    note_sync_error(e, AOF_PATH, true);
+}
+
+/// A sync of the old log a turn-over moved aside failed, or of the
+/// directory with it: writes are refused until a checkpoint. What the old
+/// log holds is from before that turn-over, and in the snapshot of its
+/// checkpoint, or of any after it: one that finishes clears it. Not counted
+/// in [`SYNC_FAILURES`], which a checkpoint compares at its turn-over.
+#[cold]
+fn note_old_log_sync_failed(e: &std::io::Error) {
+    note_sync_error(e, AOF_PREV_PATH, false);
+}
+
+/// `counted`: in [`SYNC_FAILURES`] (a sync of the log).
+#[cold]
+fn note_sync_error(e: &std::io::Error, path: &str, counted: bool) {
+    let text = e.to_string();
+    let text = match text.rfind(" (os error ") {
+        Some(at) => text[..at].to_string(),
+        None => text,
+    };
+    // A test holds the failure here, before it is noted, while a checkpoint
+    // clears an earlier one.
+    failpoint("sync-failure-noting");
+    let first = {
+        let _notes = SYNC_FAILURE_NOTES.lock();
+        if counted {
+            SYNC_FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
+        FAILURE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        *SYNC_ERROR.lock() = text;
+        let first = !SYNC_FAILING.swap(true, Ordering::AcqRel);
+        refusal_changed();
+        first
+    };
+    if first {
+        log_error!(
+            "AOF: fsync of {path} failed: {e} — write commands are refused with MISCONF until a checkpoint (BGREWRITEAOF) has saved the dataset; check the disk"
+        );
+    }
+}
+
+/// The checkpoint numbered `generation` has its snapshot on disk: a failed
+/// sync before its turn-over is covered by the snapshot, which holds what
+/// the log did then.
+fn sync_failure_cleared_by_checkpoint(generation: u64) {
+    let at = {
+        let mut turned = SYNC_FAILURES_AT_TURN_OVER.lock();
+        let at = turned
+            .iter()
+            .find(|(g, _)| *g == generation)
+            .map(|(_, at)| *at);
+        turned.retain(|(g, _)| *g > generation);
+        at
+    };
+    let cleared = {
+        let _notes = SYNC_FAILURE_NOTES.lock();
+        let cleared = sync_failed() && at == Some(SYNC_FAILURES.load(Ordering::Relaxed));
+        if cleared {
+            // A test holds the clear here, between its count and its store,
+            // while a sync fails: that failure is noted after the store.
+            failpoint("sync-failure-clearing");
+            SYNC_FAILING.store(false, Ordering::Release);
+            refusal_changed();
+        }
+        cleared
+    };
+    if cleared {
+        log_warn!(
+            "AOF: the dataset is in the snapshot of checkpoint {generation}, which covers the failed fsync of {AOF_PATH}: write commands are accepted again"
+        );
+    }
+}
+
+/// Whether the AOF has records it could not write, held in memory (see
+/// [`UNWRITTEN`]). Writes are refused then, and also after a failed sync:
+/// see [`writes_refused`].
 #[inline]
 pub fn write_failing() -> bool {
     HAS_UNWRITTEN.load(Ordering::Relaxed)
@@ -2495,7 +2719,7 @@ pub(crate) fn refused_while_failing(cmd: &[&[u8]], name: &str, applied_from_mast
 /// Whether a transaction is refused at its `EXEC` while the log cannot be
 /// written: when a command queued in it would be logged.
 pub(crate) fn exec_refusal_while_failing(queued: &[Vec<Vec<u8>>]) -> Option<Vec<u8>> {
-    if !write_failing() {
+    if !writes_refused() {
         return None;
     }
     queued
@@ -2513,11 +2737,12 @@ pub(crate) fn exec_refusal_while_failing(queued: &[Vec<Vec<u8>>]) -> Option<Vec<
 #[cold]
 #[inline(never)]
 pub(crate) fn misconf() -> Vec<u8> {
-    format!(
-        "-MISCONF Errors writing to the AOF file: {}\r\n",
+    let why = if HAS_UNWRITTEN.load(Ordering::Relaxed) {
         last_write_error()
-    )
-    .into_bytes()
+    } else {
+        SYNC_ERROR.lock().clone()
+    };
+    format!("-MISCONF Errors writing to the AOF file: {why}\r\n").into_bytes()
 }
 
 /// After `write_queued`: an error if records are still held, for a caller
@@ -2641,15 +2866,8 @@ fn sync_for_replies() {
         let log = LOG.lock();
         let barriers = std::mem::take(&mut *UNSYNCED_BARRIERS.lock());
         // What the sync covers, as in [`do_fsync`]: `WAITAOF` and the
-        // second's sync see it synced.
-        let written = AOF_WRITTEN.load(Ordering::Relaxed);
-        // With records held (see [`UNWRITTEN`]), `written` counts them, and
-        // they are not in the file: nothing is counted, as in `do_fsync`.
-        let written = if HAS_UNWRITTEN.load(Ordering::Relaxed) {
-            0
-        } else {
-            written
-        };
+        // second's sync see it synced. The barriers' records are in it.
+        let written = AOF_IN_FILE.load(Ordering::Relaxed);
         match log.as_ref() {
             Some(log) => (barriers, written, Some(log.file.try_clone())),
             // The AOF turned off since: nothing to sync.
@@ -2667,8 +2885,14 @@ fn sync_for_replies() {
             // waited for, and the replies' sync then waited at the next one,
             // which the test never let go of (#515).
             failpoint("aof-fsync-before-reply");
+            let failures_seen = failures_before_sync();
             sync_before_reply(&file);
-            AOF_FSYNCED.fetch_max(written, Ordering::Relaxed);
+            // Not past a sync that failed under `everysec`, before the
+            // switch to `always` (see [`do_fsync`]), nor one of the old log
+            // noted by the checkpoint while this one ran.
+            if sync_counts(failures_seen) {
+                AOF_FSYNCED.fetch_max(written, Ordering::Relaxed);
+            }
         }
         Some(Err(e)) => sync_failed_under_always(&format!("opening {AOF_PATH} to sync"), &e),
         None => {}
@@ -2706,38 +2930,44 @@ pub fn sync_for_shutdown() {
 /// the lock, so that connections writing their records do not wait out the
 /// disk.
 fn do_fsync() {
-    let (had_data, written, unwritten, file) = {
+    // A test holds the writer here, before it takes the log: nothing is
+    // written meanwhile, and what clients queue waits for this sync's drain.
+    failpoint_while_unsynced("aof-fsync-start");
+    let (had_data, written, file) = {
         let mut log = LOG.lock();
         let Some(log) = log.as_mut() else {
             return;
         };
         // Drain pending writes before fsyncing, coalesced into one write.
         let had_data = write_queued(&mut log.file, &mut log.rx, None, true).0;
-        // What the sync covers: what is on this file now. Records others
-        // write once the lock is let go may miss it, so they are not counted.
-        let written = AOF_WRITTEN.load(Ordering::Relaxed);
-        // Records the writer could not write are counted in `written`, and
-        // are not in the file: the sync is made for what is, and counts
-        // nothing for `WAITAOF` until they are written (see [`UNWRITTEN`]).
-        let unwritten = HAS_UNWRITTEN.load(Ordering::Relaxed);
-        (had_data, written, unwritten, log.file.try_clone())
+        // A test holds the writer here, between the drain and what the sync
+        // is taken to cover, while other clients write.
+        failpoint_while_unsynced("aof-fsync-drained");
+        // What the sync covers: what is in the file now, read with the log
+        // locked. A record still queued, or queued once the lock is let go,
+        // or held because the disk would not take it (see [`UNWRITTEN`]),
+        // is covered by a later sync.
+        let written = AOF_IN_FILE.load(Ordering::Relaxed);
+        (had_data, written, log.file.try_clone())
     };
-    let counted = |written: u64| if unwritten { 0 } else { written };
     let Ok(file) = file else {
         return;
     };
+    // A failure noted from here on, by the checkpoint's sync of the old log
+    // say, keeps this sync from counting (see [`sync_counts`]).
+    let failures_seen = failures_before_sync();
 
     // Skip the syscall only when there is nothing *unsynced*.
     //
     // Records land on the file as they are queued, without an fsync.
     // `WAITAOF` then `request_flush()`s; the drain here is often empty
     // because the write already happened. Skipping `sync_data` in that case
-    // leaves `AOF_FSYNCED` behind `AOF_WRITTEN` and WAITAOF times out at `[0,0]`.
+    // leaves `AOF_FSYNCED` behind `AOF_IN_FILE` and WAITAOF times out at `[0,0]`.
     //
     // The idle case we actually want to skip is a quiet `--aof` process whose
-    // last write is already durable (`AOF_WRITTEN == AOF_FSYNCED`). That used
-    // to hop to tokio's blocking pool every second on an empty fd — the same
-    // overhead the AOF-off path already avoided, and the RSS ratchet on a
+    // last write is already durable (`AOF_IN_FILE == AOF_FSYNCED`): skipped,
+    // it does not hop to tokio's blocking pool every second on an empty fd,
+    // the overhead the AOF-off path avoids too, and the RSS ratchet on a
     // quiet box (`used_memory` is process RSS).
     if !had_data && written == AOF_FSYNCED.load(Ordering::Relaxed) {
         return;
@@ -2749,7 +2979,13 @@ fn do_fsync() {
     // the next sync, which would answer replies with their writes lost.
     if fsync_always() {
         sync_before_reply(&file);
-        AOF_FSYNCED.fetch_max(counted(written), Ordering::Relaxed);
+        // A sync that failed under `everysec`, before the switch to
+        // `always`, is cleared by a checkpoint only, as below.
+        if sync_counts(failures_seen) {
+            AOF_FSYNCED.fetch_max(written, Ordering::Relaxed);
+        }
+        // A test holds the writer here, as below.
+        failpoint("aof-fsync-done");
         return;
     }
     // Not ahead of the old log a turn-over has moved aside. The checkpoint
@@ -2765,25 +3001,32 @@ fn do_fsync() {
                 old_log_synced(seen);
             }
             Err(e) => {
-                log_throttled!(
-                    10,
-                    crate::loglevel::ERROR,
-                    "AOF: fsync of {AOF_PREV_PATH} failed: {e} — writes acknowledged since the last good fsync may be lost on power failure; check the disk"
-                );
+                note_old_log_sync_failed(&e);
                 return;
             }
         }
     }
 
-    if let Err(e) = sync_log(&file, false) {
-        log_throttled!(
-            10,
-            crate::loglevel::ERROR,
-            "AOF: fsync of {AOF_PATH} failed: {e} — writes acknowledged since the last good fsync may be lost on power failure; check the disk"
-        );
+    // A test makes the sync fail, as a disk that fails its writes would.
+    let synced = if injected_failure_for_now("aof-fsync-fails") {
+        Err(eio())
     } else {
-        AOF_FSYNCED.fetch_max(counted(written), Ordering::Relaxed);
+        sync_log(&file, false)
+    };
+    match synced {
+        // Write commands are refused until a checkpoint (see
+        // [`note_sync_failed`]). Nor does `WAITAOF` count a local write
+        // meanwhile: after a sync that failed, one that succeeds does not
+        // say that what was written before it is on the disk.
+        Err(e) => note_sync_failed(&e),
+        Ok(()) if sync_counts(failures_seen) => {
+            AOF_FSYNCED.fetch_max(written, Ordering::Relaxed);
+        }
+        Ok(()) => {}
     }
+    // A test holds the writer here, after the sync, with the log let go:
+    // what is still queued stays queued while it looks at the file.
+    failpoint("aof-fsync-done");
 }
 
 /// Ask the writer to turn the log over, and wait for it.
@@ -2808,6 +3051,8 @@ fn turn_over_aof(generation: u64) -> impl FnOnce() -> std::io::Result<()> {
         send_to_global_writer(turn_over_mark(generation));
         // Waited for: never left to the next sync.
         QUEUED.notify_one();
+        // A test holds the checkpoint here, writes held, its mark queued.
+        failpoint("turn-over-marked");
         Some(done_rx)
     } else {
         None
@@ -3006,6 +3251,12 @@ fn checkpoint_inner(
         return Err(e);
     }
     crate::stats::reset_rdb_changes();
+    // The dataset is in the snapshot: records a full sync dropped are as
+    // good as in the file (see [`DROPPED_UNWRITTEN`]).
+    let dropped = DROPPED_UNWRITTEN.swap(0, Ordering::Relaxed);
+    if dropped > 0 {
+        AOF_IN_FILE.fetch_add(dropped, Ordering::Relaxed);
+    }
     if aof_on {
         if let Err(e) = std::fs::remove_file(AOF_PREV_PATH)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -3013,6 +3264,7 @@ fn checkpoint_inner(
             log_warn!("AOF: {AOF_PREV_PATH} could not be removed: {e}");
         }
         record_base_size();
+        sync_failure_cleared_by_checkpoint(generation);
         log_info!("AOF: rebased onto dump.kdb (generation {generation}) — log is now the delta");
     } else {
         // A `CONFIG SET appendonly no` came before this checkpoint read the
@@ -3115,13 +3367,18 @@ fn logs_as_saved() -> std::io::Result<LogsAtSave> {
         // `appendfsync always` a failure is not passed over (see
         // [`sync_failed_under_always`]). Not ahead of the old log of a
         // turn-over not yet synced, as no sync of the log is (#277).
+        // Under `everysec` a sync that fails is noted, as the second's sync
+        // notes it (see [`note_sync_failed`]).
         let seen = OLD_LOG_UNSYNCED.load(Ordering::Acquire);
         let synced = if seen == 0 {
             Ok(())
         } else {
-            sync_old_log().map(|()| old_log_synced(seen))
+            sync_old_log()
+                .map(|()| old_log_synced(seen))
+                .inspect_err(note_old_log_sync_failed)
         };
-        if let Err(e) = synced.and_then(|()| sync_log(&log.file, false))
+        if let Err(e) =
+            synced.and_then(|()| sync_log(&log.file, false).inspect_err(note_sync_failed))
             && fsync_always()
         {
             sync_failed_under_always(&format!("the fsync of {AOF_PATH}"), &e);
@@ -4968,6 +5225,36 @@ pub(crate) fn injected_failure(name: &str) -> bool {
 /// [`failpoint`] is: whether it is to be.
 pub(crate) fn injected(name: &str) -> bool {
     failpoint_named(name)
+}
+
+/// As [`injected_failure`], but only while the test has `inject.<name>` in
+/// the data directory: the step fails for as long as the file is there.
+fn injected_failure_for_now(name: &str) -> bool {
+    failpoint_named(name) && std::path::Path::new(&format!("inject.{name}")).exists()
+}
+
+/// The error of a sync a test makes fail: `EIO`, as a disk that fails its
+/// writes gives.
+fn eio() -> std::io::Error {
+    #[cfg(unix)]
+    {
+        std::io::Error::from_raw_os_error(5)
+    }
+    #[cfg(not(unix))]
+    {
+        std::io::Error::other("Input/output error")
+    }
+}
+
+/// A [`failpoint`] of the second's sync, reached only while something
+/// queued for the log is not yet counted as synced: an idle server's sync
+/// each second does not stop at it.
+fn failpoint_while_unsynced(name: &'static str) {
+    if failpoint_named(name)
+        && AOF_WRITTEN.load(Ordering::Relaxed) != AOF_FSYNCED.load(Ordering::Relaxed)
+    {
+        failpoint(name);
+    }
 }
 
 /// What a node did before, that a test has it do again, named in

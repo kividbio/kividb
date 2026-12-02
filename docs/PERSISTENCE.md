@@ -166,11 +166,13 @@ by the once-a-second sync, as soon as the disk takes them. Until then:
   refused: their deletes are held with the rest;
 * the replies to the writes already held wait, as for a disk that is behind
   (at most 5 seconds, then sent without them and counted in
-  `aof_acks_before_write`), and `WAITAOF` counts no sync;
+  `aof_acks_before_write`), and `WAITAOF` counts none of them for this
+  node until they are in the file and synced;
 * a checkpoint fails rather than turn the log over; so do `CONFIG SET
   appendonly yes` and a save with the AOF off, which record or replace the
   log, each with an error that says why;
-* `INFO persistence` shows `aof_last_write_status:err`.
+* `INFO persistence` shows `aof_last_write_status:err`, and
+  `aof_buffer_length` the bytes held.
 
 Once the disk takes them, writes are accepted again.
 
@@ -196,6 +198,25 @@ left in `dir` as `dump.kdb.<pid>.<n>.tmp`, as big as `dump.kdb`. Nothing
 reads it. The next start removes those files, once it holds the data
 directory's lock (`kividb.lock`) and before it saves anything, and a
 `[WARN]` names each one. A start that could not take the lock leaves them.
+
+### A sync of the log that fails
+
+A sync of `appendonly.aof` that fails (`fsync` returning `EIO`), or of the
+old log a checkpoint moves aside, refuses the same commands with
+`-MISCONF Errors writing to the AOF file: Input/output error` (the
+system's message), shows `aof_last_write_status:err`, and has `WAITAOF`
+count no write to this node's AOF, until a checkpoint has put the dataset
+in a snapshot: after a sync fails, the operating system may have dropped
+what it held, and a later sync that succeeds does not say that it is on
+the disk. A switch to `appendfsync always` does not clear it. Run
+`BGREWRITEAOF` once the disk is healthy. With the AOF turned off, writes
+are accepted, as in Redis.
+
+Redis 8.10.2 is less strict here: it clears the refusal at the next
+`fsync` that succeeds, and its `WAITAOF` counts the local copy throughout.
+
+Under `appendfsync always`, a sync that fails stops the server, as in
+Redis.
 
 ## How recovery works
 
@@ -583,6 +604,8 @@ only what happened next. Redis rewrites at this point for the same reason.
 | `latest_fork_usec` | Always `0` (in `INFO stats`): a save and a checkpoint run in this process, and no fork is made. |
 | `aof_last_bgrewrite_status` | `err` if the last checkpoint failed. Durability is intact, but the log keeps growing. |
 | `aof_lost_records` | Non-zero means the log has a hole and can no longer reconstruct the dataset. |
+| `aof_last_write_status` | `err` while records are held that the disk would not take, or a sync of the log failed and no checkpoint has run since: write commands are refused meanwhile (see [A sync of the log that fails](#a-sync-of-the-log-that-fails)). |
+| `aof_buffer_length` | Bytes of records held because the disk would not take them; 0 while it takes the writes. |
 | `aof_acks_before_write` | Replies to writes sent after waiting 5 s for their records to reach the file, without them: the disk fell more than 5 s behind. A process killed then can lose those writes. 0 on a disk that keeps up (see [When a write is acknowledged](#when-a-write-is-acknowledged)). |
 | `aof_superseded_files` | Logs kept aside in `dir` (`superseded.*`), which the server never removes (see [Logs kept aside](#logs-kept-aside)). |
 | `aof_superseded_bytes` | Their size in bytes. |

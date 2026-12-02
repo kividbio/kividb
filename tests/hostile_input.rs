@@ -330,3 +330,357 @@ fn msgpack_that_nests_without_end_is_an_error() {
     assert!(reply.is_error(), "{reply:?}");
     c.still_answers();
 }
+
+/// The counts in the clauses of the search commands: each is answered
+/// promptly, with an error where the count does not fit, and the server
+/// goes on answering. Counts that don't fit the arguments are refused, as
+/// Redis refuses them.
+#[test]
+fn search_clause_counts_that_do_not_fit_are_errors() {
+    let port = start_server("");
+    let mut c = Conn::connect(port);
+    c.cmd(&[
+        "FT.CREATE",
+        "idx",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "n",
+        "NUMERIC",
+        "SORTABLE",
+        "g",
+        "TAG",
+        "v",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "L2",
+    ]);
+    let vector: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    for (key, t, n, g) in [("d:1", "hello", "1", "a"), ("d:2", "world", "2", "b")] {
+        c.call(&[
+            b"HSET",
+            key.as_bytes(),
+            b"t",
+            t.as_bytes(),
+            b"n",
+            n.as_bytes(),
+            b"g",
+            g.as_bytes(),
+            b"v",
+            &vector,
+        ]);
+    }
+    let error = |c: &mut Conn, args: &[&str]| -> String {
+        match c.cmd(args) {
+            Reply::Error(e) => {
+                c.still_answers();
+                e
+            }
+            other => panic!("{args:?}: {other:?}"),
+        }
+    };
+    for count in ["18446744073709551614", "9223372036854775807", "5"] {
+        for clause in [
+            vec!["LOAD", count, "@t"],
+            vec!["GROUPBY", count, "@g"],
+            vec!["GROUPBY", "1", "@g", "REDUCE", "COUNT", count, "AS", "c"],
+            vec![
+                "GROUPBY", "1", "@g", "REDUCE", "SUM", count, "@n", "AS", "s",
+            ],
+            vec!["SORTBY", count, "@n"],
+            vec!["PARAMS", count, "a", "b"],
+            vec!["APPLY", "@n", "AS", "x", "LOAD", count, "@t"],
+        ] {
+            let mut args = vec!["FT.AGGREGATE", "idx", "*"];
+            args.extend(&clause);
+            error(&mut c, &args);
+            let mut args = vec!["FT.PROFILE", "idx", "AGGREGATE", "QUERY", "*"];
+            args.extend(&clause);
+            error(&mut c, &args);
+        }
+        for clause in [
+            vec!["RETURN", count, "t"],
+            vec!["SUMMARIZE", "FIELDS", count, "t"],
+            vec!["HIGHLIGHT", "FIELDS", count, "t"],
+            vec!["INKEYS", count, "d:1"],
+            vec!["PARAMS", count, "a", "b"],
+        ] {
+            let mut args = vec!["FT.SEARCH", "idx", "*"];
+            args.extend(&clause);
+            error(&mut c, &args);
+        }
+    }
+    for count in ["18446744073709551614", "9223372036854775807"] {
+        for clause in [
+            vec!["SORTBY", "1", "@n", "MAX", count],
+            vec!["LIMIT", "0", count],
+            vec!["LIMIT", count, "1"],
+            vec!["WITHCURSOR", "COUNT", count],
+            vec!["WITHCURSOR", "MAXIDLE", count],
+        ] {
+            let mut args = vec!["FT.AGGREGATE", "idx", "*"];
+            args.extend(&clause);
+            error(&mut c, &args);
+        }
+    }
+    // Redis 8.10's errors (after its `SEARCH_PARSE_ARGS` code).
+    for (args, expected) in [
+        (
+            vec!["LOAD", "18446744073709551614", "@t"],
+            "Bad arguments for LOAD: Expected number of fields or `*`",
+        ),
+        (
+            vec!["LOAD", "4294967296", "@t"],
+            "Bad arguments for LOAD: Value is outside acceptable bounds",
+        ),
+        (
+            vec!["LOAD", "2", "@t"],
+            "Bad arguments for LOAD: Expected an argument, but none provided",
+        ),
+        (
+            vec!["GROUPBY", "9223372036854775807", "@g"],
+            "Bad arguments for GROUPBY: Could not convert argument to expected type",
+        ),
+        (
+            vec!["GROUPBY", "1", "@g", "REDUCE", "COUNT", "-1"],
+            "Bad arguments for COUNT: Value is outside acceptable bounds",
+        ),
+        (
+            vec!["SORTBY", "1", "@n", "MAX", "-1"],
+            "Bad arguments for MAX: Could not convert argument to expected type",
+        ),
+        (
+            vec!["LIMIT", "0", "18446744073709551614"],
+            "LIMIT needs two numeric arguments",
+        ),
+    ] {
+        let mut command = vec!["FT.AGGREGATE", "idx", "*"];
+        command.extend(&args);
+        assert_eq!(error(&mut c, &command), expected, "{args:?}");
+    }
+    // Counts that fit still work.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "idx",
+        "*",
+        "LOAD",
+        "1",
+        "@t",
+        "GROUPBY",
+        "1",
+        "@g",
+        "REDUCE",
+        "COUNT",
+        "0",
+        "AS",
+        "c",
+        "SORTBY",
+        "2",
+        "@g",
+        "ASC",
+        "MAX",
+        "4294967295",
+        "LIMIT",
+        "0",
+        "1000",
+    ]);
+    assert!(
+        matches!(&reply, Reply::Array(rows) if rows.len() == 3),
+        "{reply:?}"
+    );
+    // A `K` past half of `usize::MAX`: as many as there are.
+    for k in ["9223372036854775808", "18446744073709551615"] {
+        let query = format!("(@g:{{a|b}})=>[KNN {k} @v $B]");
+        let reply = c.call(&[
+            b"FT.SEARCH",
+            b"idx",
+            query.as_bytes(),
+            b"PARAMS",
+            b"2",
+            b"B",
+            &vector,
+            b"NOCONTENT",
+            b"DIALECT",
+            b"2",
+        ]);
+        assert!(
+            matches!(&reply, Reply::Array(rows) if rows.first() == Some(&Reply::Int(2))),
+            "KNN {k}: {reply:?}"
+        );
+        c.still_answers();
+    }
+}
+
+/// `FT.HYBRID`'s steps after fusion (from `GROUPBY`, `APPLY` or `FILTER` on)
+/// and its `PARAMS` after them: a count that does not fit the arguments, or
+/// is not a number of the size Redis takes, and a `PARAMS` with nothing
+/// after it, are answered promptly with a `SEARCH_PARSE_ARGS` error, as Redis
+/// 8.10.2 answers them, and the server goes on answering.
+#[test]
+fn hybrid_clause_counts_that_do_not_fit_are_errors() {
+    let port = start_server("");
+    let mut c = Conn::connect(port);
+    c.cmd(&[
+        "FT.CREATE",
+        "idx",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "n",
+        "NUMERIC",
+        "SORTABLE",
+        "g",
+        "TAG",
+        "v",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "L2",
+    ]);
+    let vector: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    for (key, t, n, g) in [("d:1", "hello", "1", "a"), ("d:2", "hello", "2", "b")] {
+        c.call(&[
+            b"HSET",
+            key.as_bytes(),
+            b"t",
+            t.as_bytes(),
+            b"n",
+            n.as_bytes(),
+            b"g",
+            g.as_bytes(),
+            b"v",
+            &vector,
+        ]);
+    }
+    // `FT.HYBRID idx SEARCH hello VSIM @v $B PARAMS 2 B <vector>`, then
+    // `tail`.
+    let hybrid = |c: &mut Conn, tail: &[&str]| -> Reply {
+        let mut args: Vec<&[u8]> = vec![
+            b"FT.HYBRID",
+            b"idx",
+            b"SEARCH",
+            b"hello",
+            b"VSIM",
+            b"@v",
+            b"$B",
+            b"PARAMS",
+            b"2",
+            b"B",
+            &vector,
+        ];
+        args.extend(tail.iter().map(|a| a.as_bytes()));
+        c.call(&args)
+    };
+    // An error with Redis's code for a parse error of FT.HYBRID.
+    let parse_error =
+        |reply: &Reply| matches!(reply, Reply::Error(e) if e.starts_with("SEARCH_PARSE_ARGS "));
+    // Redis's reply under RESP2: `total_results` n `results` [...] ...
+    let answered = |reply: &Reply| match reply {
+        Reply::Array(items) => {
+            items.len() >= 4
+                && items[0] == Reply::Bulk(Some(b"total_results".to_vec()))
+                && matches!(items[1], Reply::Int(_))
+                && items[2] == Reply::Bulk(Some(b"results".to_vec()))
+                && matches!(items[3], Reply::Array(_))
+        }
+        _ => false,
+    };
+    for count in [
+        "18446744073709551614",
+        "9223372036854775807",
+        "4294967296",
+        "5",
+        "-1",
+        "abc",
+    ] {
+        for tail in [
+            vec!["GROUPBY", count, "@g"],
+            vec!["GROUPBY", "1", "@g", "REDUCE", "COUNT", count, "AS", "c"],
+            vec![
+                "GROUPBY", "1", "@g", "REDUCE", "SUM", count, "@n", "AS", "s",
+            ],
+            vec!["GROUPBY", "1", "@g", "SORTBY", count, "@g"],
+            vec!["APPLY", "@n", "AS", "x", "LOAD", count, "@t"],
+            vec!["FILTER", "@n>0", "GROUPBY", count, "@g"],
+        ] {
+            let reply = hybrid(&mut c, &tail);
+            assert!(parse_error(&reply), "{tail:?}: {reply:?}");
+            c.still_answers();
+        }
+    }
+    // `PARAMS` as the last word, after a pipeline clause and on its own.
+    for tail in [
+        vec!["GROUPBY", "1", "@g", "PARAMS"],
+        vec!["APPLY", "@n", "AS", "x", "PARAMS"],
+        vec!["PARAMS"],
+    ] {
+        let reply = hybrid(&mut c, &tail);
+        assert!(parse_error(&reply), "{tail:?}: {reply:?}");
+        c.still_answers();
+    }
+    // `PARAMS` after the pipeline clauses, with a count past the arguments.
+    let reply = c.call(&[
+        b"FT.HYBRID",
+        b"idx",
+        b"SEARCH",
+        b"hello",
+        b"VSIM",
+        b"@v",
+        b"$B",
+        b"GROUPBY",
+        b"1",
+        b"@g",
+        b"PARAMS",
+        b"18446744073709551614",
+        b"B",
+        &vector,
+    ]);
+    assert!(parse_error(&reply), "{reply:?}");
+    c.still_answers();
+    // Counts that fit still work, with `PARAMS` before the pipeline and
+    // after it.
+    let reply = hybrid(
+        &mut c,
+        &["GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c"],
+    );
+    assert!(answered(&reply), "{reply:?}");
+    let reply = c.call(&[
+        b"FT.HYBRID",
+        b"idx",
+        b"SEARCH",
+        b"hello",
+        b"VSIM",
+        b"@v",
+        b"$B",
+        b"GROUPBY",
+        b"1",
+        b"@g",
+        b"PARAMS",
+        b"2",
+        b"B",
+        &vector,
+    ]);
+    assert!(answered(&reply), "{reply:?}");
+    c.still_answers();
+}
