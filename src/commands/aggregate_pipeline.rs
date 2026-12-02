@@ -197,51 +197,175 @@ fn parse_sort_keys(words: &[String]) -> Vec<(String, bool)> {
     keys
 }
 
-/// The number at `cmd[i]`, or 0.
+/// The number at `cmd[i]`, or 0. A count is the client's word: no more
+/// than the arguments after it.
 fn count_at(cmd: &[&[u8]], i: usize) -> usize {
     cmd.get(i)
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0)
+        .min(cmd.len())
+}
+
+/// `at + n`, and no further than the end of `cmd`.
+fn step(cmd: &[&[u8]], at: usize, n: usize) -> usize {
+    at.saturating_add(n).min(cmd.len())
 }
 
 /// Where the clause at `cmd[i]` ends: what [`run_within`] steps over for it,
-/// without running it.
+/// without running it. Always past `i`, and never past the end of `cmd`.
 fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
     let is = |at: usize, word: &str| {
         cmd.get(at)
             .is_some_and(|a| a.eq_ignore_ascii_case(word.as_bytes()))
     };
     let clause = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
-    match clause.as_str() {
-        "LOAD" if cmd.get(i + 1).is_some_and(|a| *a == b"*") => i + 2,
-        "LOAD" | "PARAMS" => i + 2 + count_at(cmd, i + 1),
+    let end = match clause.as_str() {
+        "LOAD" if cmd.get(i + 1).is_some_and(|a| *a == b"*") => step(cmd, i, 2),
+        "LOAD" | "PARAMS" => step(cmd, step(cmd, i, 2), count_at(cmd, i + 1)),
         "GROUPBY" => {
-            let mut at = i + 2 + count_at(cmd, i + 1);
+            let mut at = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             while is(at, "REDUCE") {
-                at += 3 + count_at(cmd, at + 2);
+                at = step(cmd, step(cmd, at, 3), count_at(cmd, at + 2));
                 if is(at, "AS") {
-                    at += 2;
+                    at = step(cmd, at, 2);
                 }
             }
             at
         }
-        "APPLY" if is(i + 2, "AS") => i + 4,
-        "APPLY" | "FILTER" | "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => i + 2,
+        "APPLY" if is(i + 2, "AS") => step(cmd, i, 4),
+        "APPLY" | "FILTER" | "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => step(cmd, i, 2),
         "SORTBY" => {
-            let at = i + 2 + count_at(cmd, i + 1);
-            if is(at, "MAX") { at + 2 } else { at }
+            let at = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
+            if is(at, "MAX") { step(cmd, at, 2) } else { at }
         }
-        "LIMIT" => i + 3,
+        "LIMIT" => step(cmd, i, 3),
         "WITHCURSOR" => {
             let mut at = i + 1;
             while is(at, "COUNT") || is(at, "MAXIDLE") {
-                at += 2;
+                at = step(cmd, at, 2);
             }
             at
         }
         _ => i + 1,
+    };
+    end.max(i + 1)
+}
+
+/// The clauses from `cmd[start]` on, checked before any of them is run or
+/// stepped over: every count a clause gives (`LOAD n`, `GROUPBY n`, a
+/// `REDUCE`'s `nargs`, `SORTBY n`, `PARAMS n`) is a number of the size
+/// Redis takes, and no more than the arguments left; `SORTBY`'s `MAX`,
+/// `LIMIT`'s two numbers and `WITHCURSOR`'s `COUNT` and `MAXIDLE` are
+/// numbers. The errors are Redis 8.10's, without its `SEARCH_PARSE_ARGS`
+/// code, as the other search errors here are.
+pub fn check(cmd: &[&[u8]], start: usize) -> Result<(), String> {
+    let is = |at: usize, word: &str| {
+        cmd.get(at)
+            .is_some_and(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+    };
+    let mut i = start;
+    while i < cmd.len() {
+        let clause = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
+        i = match clause.as_str() {
+            "LOAD" if cmd.get(i + 1).is_some_and(|a| *a == b"*") => i + 2,
+            "LOAD" | "PARAMS" => i + 2 + clause_count(cmd, i + 1, &clause)?,
+            "GROUPBY" => {
+                let mut at = i + 2 + clause_count(cmd, i + 1, "GROUPBY")?;
+                while is(at, "REDUCE") {
+                    let Some(function) = cmd.get(at + 1) else {
+                        return Err(none_provided("REDUCE"));
+                    };
+                    let function = String::from_utf8_lossy(function).to_ascii_uppercase();
+                    at += 3 + clause_count(cmd, at + 2, &function)?;
+                    if is(at, "AS") {
+                        at += 2;
+                    }
+                }
+                at
+            }
+            "SORTBY" => {
+                let at = i + 2 + clause_count(cmd, i + 1, "SORTBY")?;
+                if is(at, "MAX") {
+                    let max = cmd.get(at + 1).ok_or_else(|| none_provided("MAX"))?;
+                    std::str::from_utf8(max)
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or_else(|| not_converted("MAX"))?;
+                    at + 2
+                } else {
+                    at
+                }
+            }
+            "LIMIT" => {
+                let number = |at: usize| {
+                    cmd.get(at)
+                        .and_then(|a| std::str::from_utf8(a).ok())
+                        .and_then(|s| s.parse::<i64>().ok())
+                        // `strtoll`'s overflow, to Redis, as `i64::MAX` is.
+                        .is_some_and(|n| (0..i64::MAX).contains(&n))
+                };
+                if !number(i + 1) || !number(i + 2) {
+                    return Err("LIMIT needs two numeric arguments".to_string());
+                }
+                i + 3
+            }
+            "WITHCURSOR" => {
+                let mut at = i + 1;
+                while is(at, "COUNT") || is(at, "MAXIDLE") {
+                    let what = String::from_utf8_lossy(cmd[at]).to_ascii_uppercase();
+                    clause_number(cmd, at + 1, &what)?;
+                    at += 2;
+                }
+                at
+            }
+            _ => clause_end(cmd, i),
+        };
     }
+    Ok(())
+}
+
+fn none_provided(what: &str) -> String {
+    format!("Bad arguments for {what}: Expected an argument, but none provided")
+}
+
+fn not_converted(what: &str) -> String {
+    format!("Bad arguments for {what}: Could not convert argument to expected type")
+}
+
+/// The number at `cmd[at]`, as Redis reads the number of a clause: an
+/// integer, from 0 to `u32::MAX`.
+fn clause_number(cmd: &[&[u8]], at: usize, what: &str) -> Result<usize, String> {
+    let raw = cmd.get(at).ok_or_else(|| none_provided(what))?;
+    let n = std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        // Redis reads the number with `strtoll`, whose overflow it cannot
+        // tell from these two.
+        .filter(|n| *n != i64::MAX && *n != i64::MIN)
+        .ok_or_else(|| {
+            if what == "LOAD" {
+                "Bad arguments for LOAD: Expected number of fields or `*`".to_string()
+            } else {
+                not_converted(what)
+            }
+        })?;
+    if !(0..=u32::MAX as i64).contains(&n) {
+        return Err(format!(
+            "Bad arguments for {what}: Value is outside acceptable bounds"
+        ));
+    }
+    Ok(n as usize)
+}
+
+/// The count at `cmd[at]` of the clause `what`: a [`clause_number`], and no
+/// more than the arguments after it.
+fn clause_count(cmd: &[&[u8]], at: usize, what: &str) -> Result<usize, String> {
+    let n = clause_number(cmd, at, what)?;
+    if n > cmd.len().saturating_sub(at + 1) {
+        return Err(none_provided(what));
+    }
+    Ok(n)
 }
 
 /// Where the option `name` (`TIMEOUT`, ...) is in the clauses from
@@ -336,12 +460,7 @@ pub fn run_from(
                     i += 1;
                     continue;
                 }
-                let count = cmd
-                    .get(i)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
-                i += 1 + count;
+                i = step(cmd, step(cmd, i, 1), count_at(cmd, i));
             }
 
             "GROUPBY" => {
@@ -417,15 +536,11 @@ pub fn run_from(
 
             "SORTBY" => {
                 i += 1;
-                let nargs = cmd
-                    .get(i)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
+                let nargs = count_at(cmd, i);
                 i += 1;
 
                 let mut sort_keys: Vec<(String, bool)> = Vec::new();
-                let end = i + nargs;
+                let end = step(cmd, i, nargs);
                 while i < end && i < cmd.len() {
                     let field = match std::str::from_utf8(cmd[i]) {
                         Ok(s) => s.trim_start_matches('@').to_string(),
@@ -501,12 +616,7 @@ pub fn run_from(
 
             // `PARAMS n name value …` was read by the query parser.
             "PARAMS" => {
-                let n = cmd
-                    .get(i + 1)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
-                i += 2 + n;
+                i = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             }
 
             // Read where the command is: they say nothing to the pipeline.
@@ -557,11 +667,8 @@ impl Reducer {
 fn parse_groupby(cmd: &[&[u8]], start: usize) -> (usize, Vec<String>, Vec<Reducer>) {
     let mut i = start + 1; // skip GROUPBY
 
-    let nargs = cmd
-        .get(i)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+    // Counts are the client's word: no more than the arguments there are.
+    let nargs = count_at(cmd, i);
     i += 1;
 
     let mut group_props: Vec<String> = Vec::new();
@@ -590,11 +697,7 @@ fn parse_groupby(cmd: &[&[u8]], start: usize) -> (usize, Vec<String>, Vec<Reduce
         };
         i += 1;
 
-        let r_nargs = cmd
-            .get(i)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+        let r_nargs = count_at(cmd, i);
         i += 1;
 
         let mut args: Vec<String> = Vec::new();
@@ -1355,6 +1458,34 @@ mod tests {
 
     fn words(line: &str) -> Vec<&[u8]> {
         line.split(' ').map(str::as_bytes).collect()
+    }
+
+    /// A count larger than the arguments after it: `option_at` and
+    /// `run_within` read no further than the command, and `check` refuses
+    /// the count.
+    #[test]
+    fn a_count_larger_than_the_arguments_is_refused() {
+        for count in [
+            "18446744073709551614",
+            "18446744073709551615",
+            "9223372036854775807",
+        ] {
+            for clause in ["LOAD", "PARAMS", "GROUPBY", "SORTBY"] {
+                let line = format!("FT.AGGREGATE idx * {clause} {count} @t TIMEOUT 5");
+                assert_eq!(option_at(&words(&line), 3, "TIMEOUT"), None, "{line}");
+                assert!(check(&words(&line), 3).is_err(), "{line}");
+                let rows = vec![Row::from_iter([("t".to_string(), "x".to_string())])];
+                run_within(rows, &words(&line), 3, None);
+            }
+            let line = format!("FT.AGGREGATE idx * GROUPBY 1 @t REDUCE COUNT {count} AS c");
+            assert_eq!(option_at(&words(&line), 3, "TIMEOUT"), None, "{line}");
+            assert!(check(&words(&line), 3).is_err(), "{line}");
+            run_within(Vec::new(), &words(&line), 3, None);
+        }
+        assert_eq!(
+            check(&words("FT.AGGREGATE idx * LOAD 1 @t TIMEOUT 5"), 3),
+            Ok(())
+        );
     }
 
     /// An option is found where an option can be, not inside another

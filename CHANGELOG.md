@@ -3710,6 +3710,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   smallest limit, so a pipeline of small replies pays nothing for it. How
   much one read brings no longer matters to the limit.
 
+- **`FT.AGGREGATE`, `FT.SEARCH` and `FT.HYBRID` check the counts in their
+  clauses as Redis does.** A count of `LOAD`, `GROUPBY`, `REDUCE`, `SORTBY`,
+  `PARAMS` or `SUMMARIZE FIELDS` larger than the arguments after it, or not a
+  number Redis takes, is refused with Redis 8.10's error, and so are a
+  `SORTBY ... MAX`, a `LIMIT` or a `WITHCURSOR COUNT`/`MAXIDLE` that is not
+  one.
+
 - **`string.format('%d', x)` in a script takes an `x` with a fraction, as
   Redis does (#747).** Scripts run on Lua 5.4, which failed with "number has
   no integer representation" where Redis's Lua 5.1 cuts the number toward

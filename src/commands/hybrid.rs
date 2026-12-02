@@ -354,6 +354,11 @@ fn parse(cmd: &[&[u8]]) -> Result<HybridQuery, String> {
             }
         }
     }
+    // The steps after fusion, checked as FT.AGGREGATE checks its clauses
+    // before any of them runs: a count is a number of the size Redis takes.
+    let tail: Vec<&[u8]> = q.tail.iter().map(Vec::as_slice).collect();
+    crate::commands::aggregate_pipeline::check(&tail, 0)
+        .map_err(|e| format!("SEARCH_PARSE_ARGS {e}"))?;
 
     if !q.params.contains_key(&q.vsim_param) {
         return Err(format!(

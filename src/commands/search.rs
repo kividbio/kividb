@@ -2466,7 +2466,12 @@ fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> 
                 i += 1;
                 loop {
                     if cmd.get(i).is_some_and(|a| is(a, "FIELDS")) {
-                        i += 2 + number(i + 1, "SUMMARIZE FIELDS")?;
+                        // No more fields than there are arguments left.
+                        let n = number(i + 1, "SUMMARIZE FIELDS")?;
+                        if n > cmd.len().saturating_sub(i + 2) {
+                            return Err("Bad arguments for SUMMARIZE".into());
+                        }
+                        i += 2 + n;
                     } else if cmd
                         .get(i)
                         .is_some_and(|a| is(a, "FRAGS") || is(a, "LEN") || is(a, "SEPARATOR"))
@@ -2842,7 +2847,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                                     algo: VectorAlgo::Hnsw { ef_runtime, .. },
                                     ..
                                 } => *ef_runtime,
-                                _ => k * 2,
+                                _ => k.saturating_mul(2),
                             });
                             crate::vector::knn_hnsw(graph, &knn.vector, k, ef, metric)
                         }
@@ -3491,7 +3496,12 @@ fn coordinate(
     }
     shard_cmd.push(b"LIMIT".to_vec());
     shard_cmd.push(b"0".to_vec());
-    shard_cmd.push((args.offset + args.count).to_string().into_bytes());
+    shard_cmd.push(
+        args.offset
+            .saturating_add(args.count)
+            .to_string()
+            .into_bytes(),
+    );
     crate::cluster::search::ask_for_scores_matter(
         &mut shard_cmd,
         args.withscores || (args.sortby.is_none() && args.count > 0),
