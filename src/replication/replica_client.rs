@@ -330,14 +330,23 @@ pub async fn start_replica(
                     .full_syncs_refused
                     .fetch_add(1, Ordering::Relaxed)
                     == 0;
-                *repl_state.last_sync_refusal.write() = Some(reason.clone());
+                note_refusal(&repl_state, my_generation, &reason);
                 if first || verbose {
+                    // In cluster mode `REPLICAOF` is refused: a replica is
+                    // made a master by taking its master's slots over.
+                    let promote = if repl_state.in_cluster() {
+                        "`CLUSTER FAILOVER TAKEOVER` on this replica (it keeps its dataset and \
+                         takes over its master's slots)"
+                    } else {
+                        "`REPLICAOF NO ONE`"
+                    };
                     log_error!(
                         "Replication: FULL RESYNC REFUSED from {master_host}:{master_port}: \
                          {reason}. The local dataset has been kept and this replica is NOT in \
                          sync. If the master's dataset really is the one to keep, run \
                          `CONFIG SET replica-full-sync-guard off` on this replica (it retries \
-                         every {}s); otherwise promote this node with `REPLICAOF NO ONE`.",
+                         every {}s, and the guard stays off until it is set back); otherwise \
+                         promote this node with {promote}.",
                         REFUSED_RETRY_DELAY.as_secs()
                     );
                 }
@@ -349,7 +358,7 @@ pub async fn start_replica(
                 // replica is not in sync.
                 let delay = unfollowable_delay(unfollowable);
                 unfollowable = unfollowable.saturating_add(1);
-                *repl_state.last_sync_refusal.write() = Some(reason.clone());
+                note_refusal(&repl_state, my_generation, &reason);
                 log_error!(
                     "Replication: NOT following {master_host}:{master_port}: {reason}. This \
                      replica is NOT in sync; it tries again in {}s.",
@@ -363,7 +372,7 @@ pub async fn start_replica(
                     .full_syncs_refused
                     .fetch_add(1, Ordering::Relaxed)
                     == 0;
-                *repl_state.last_sync_refusal.write() = Some(reason.clone());
+                note_refusal(&repl_state, my_generation, &reason);
                 if first || verbose {
                     log_error!(
                         "Replication: NOT syncing from {master_host}:{master_port}: {reason}. \
@@ -402,6 +411,16 @@ pub async fn start_replica(
                 return;
             }
         }
+    }
+}
+
+/// Record `reason` as why this replica is not in sync (`INFO`'s
+/// `last_sync_refusal`), unless a promotion or a re-point has superseded
+/// this task since: `become_master` clears it, under the same lock.
+fn note_refusal(repl_state: &ReplState, my_generation: u64, reason: &str) {
+    let _commit = repl_state.dataset_commit.lock();
+    if repl_state.generation() == my_generation && repl_state.is_slave() {
+        *repl_state.last_sync_refusal.write() = Some(reason.to_string());
     }
 }
 
@@ -1064,30 +1083,44 @@ async fn run_replication_session(
         if verbose {
             log_info!("Replication: Full resync from {master_repl_id} offset={master_offset}");
         }
+        // A node standing to replace its master, or that the cluster has
+        // made a master already, takes no dataset from it. Looked at again
+        // before the dataset is touched, below, with the lock a promotion
+        // claims its slots under.
+        if let Some(why) = repl_state.cluster_promoting() {
+            return Err(SessionError::TakingOver(why.to_string()));
+        }
         upstream.mark_syncing();
         // From here until it has loaded the payload and streamed, this node
         // does not stand for election: it may soon hold part of the
         // master's dataset, or none of it.
-        repl_state.note_full_sync_started();
-        // The node this replica was following until a moment ago (within
-        // `repl-timeout`), now under a replication id whose stream does not
-        // continue the one this dataset is a position in: it restarted
-        // without that stream. A dataset much smaller than this one is then
-        // not this one's successor, whatever the guard's mode; see
-        // `full_sync_refusal_with`. (A replica cut off for longer has no
-        // say: the master may have shrunk meanwhile, by deletes or expiry.)
+        // Put back as it was if the sync ends before the dataset is touched.
+        let mut started = FullSyncStart::begin(repl_state, my_generation);
+        // The node this replica's dataset came from, the master the cluster
+        // has it follow, under a replication id whose stream does not
+        // continue the one this dataset is a position in (or with no
+        // position known): it restarted without that stream. A dataset
+        // much smaller than this one is then not this one's successor,
+        // whatever the guard's mode, and however long this replica was cut
+        // off; see `full_sync_refusal_with`. A master flushed on purpose
+        // keeps its replication id, and the replica goes on following it. Such a
+        // refusal also has this replica take over, but only from a master
+        // that cannot have served writes of its own since: see
+        // `may_take_over`. Otherwise it is left to an operator.
         let master_node = repl_state.cluster_master_node();
-        let down_since = repl_state.master_link_down_since_ms.load(Ordering::Relaxed);
-        let recently_in_sync = down_since == 0
-            || crate::replication::unix_ms().saturating_sub(down_since)
-                <= repl_state.repl_timeout().as_millis() as u64;
-        let history_lost = recently_in_sync
-            && held
-                .as_ref()
-                .is_some_and(|point| point.repl_id != master_repl_id)
-            && master_node.is_some()
-            && repl_state.stream_origin() == master_node;
-        let lost_from = master_node.filter(|_| history_lost);
+        let take_over = may_take_over(
+            started.in_step_ms,
+            crate::replication::unix_ms(),
+            repl_state.repl_timeout().as_millis() as u64,
+            master_uptime,
+        );
+        let lost = LostHistory::of(
+            master_node,
+            repl_state.stream_origin(),
+            held.as_ref().map(|point| point.repl_id.as_str()),
+            &master_repl_id,
+            take_over,
+        );
 
         // ── Phase 5: Receive the payload ─────────────────────────────────────
         // Format: $<len>\r\n<len bytes>
@@ -1164,6 +1197,9 @@ async fn run_replication_session(
         if repl_state.generation() != my_generation || !repl_state.is_slave() {
             return Err(SessionError::Superseded);
         }
+        if let Some(why) = repl_state.cluster_promoting() {
+            return Err(SessionError::TakingOver(why.to_string()));
+        }
         let local_keys = count_keys(store);
         let is_kdb = crate::snapshot::blocks::is_kdb(&rdb_bytes);
         if crate::snapshot::blocks::is_compressed(&rdb_bytes) {
@@ -1192,7 +1228,8 @@ async fn run_replication_session(
         let syncing;
         let staged = match verified_keys {
             Some(incoming_keys) => {
-                guard_full_sync(repl_state, local_keys, incoming_keys, lost_from.as_deref())?;
+                guard_full_sync(repl_state, local_keys, incoming_keys, &lost)?;
+                started.dataset_touched();
                 // The dataset is about to be replaced: it is no position in
                 // any stream until the new one is in.
                 repl_state.set_resync_point(None);
@@ -1218,11 +1255,17 @@ async fn run_replication_session(
                 if let Some(delay) = test_load_delay() {
                     std::thread::sleep(delay);
                 }
+                // A test's load that does not complete, the dataset dropped.
+                if crate::aof::injected_failure("full-sync-load") {
+                    return Err(SessionError::Link(
+                        "full sync: the load failed (test failpoint full-sync-load)".to_string(),
+                    ));
+                }
                 load_full_sync_payload(&rdb_bytes, config.databases)?
             }
             None => {
                 let staged = load_full_sync_payload(&rdb_bytes, config.databases)?;
-                guard_full_sync(repl_state, local_keys, staged.keys, lost_from.as_deref())?;
+                guard_full_sync(repl_state, local_keys, staged.keys, &lost)?;
                 repl_state.set_resync_point(None);
                 syncing = SyncInProgress::begin(repl_state);
                 staged
@@ -1235,6 +1278,9 @@ async fn run_replication_session(
         // command stream, which may call them, comes after.
         crate::snapshot::restore_functions(staged.functions)
             .map_err(|e| SessionError::Link(format!("full sync: {e}")))?;
+        // The live dataset is replaced from here (already dropped, with
+        // `repl-diskless-load` dropping it first).
+        started.dataset_touched();
         {
             // Stop the world for the swap, the same way a checkpoint does, so a
             // local AOF record cannot straddle it.
@@ -1248,6 +1294,17 @@ async fn run_replication_session(
             crate::store::rebuild_ts_label_index(store, ts_index);
             wait_table.clear();
         }
+        // The node now holds exactly the master's snapshot, not a dataset
+        // in part. It may be promoted by hand (`CLUSTER FAILOVER`,
+        // `TAKEOVER`) should the master be lost before it streams, once any
+        // search indexes are rebuilt (`rebuilding_indexes`), and stands in an
+        // automatic election only by the age rule: `in_step_ms` stays 0 until
+        // it has streamed. Only the moments between a dataset dropped first
+        // and the master's loaded in its place (`repl-diskless-load` dropping
+        // first) leave the flag set.
+        repl_state
+            .full_sync_unfinished
+            .store(false, Ordering::SeqCst);
         // The hashes with field TTLs are the ones just received.
         crate::field_expiry::rescan(store);
         *repl_state.last_sync_refusal.write() = None;
@@ -1299,6 +1356,23 @@ async fn run_replication_session(
                 .field_expiry_sweep_owed
                 .store(false, Ordering::Relaxed);
         }
+        // No promotion until the search indexes are rebuilt: counted before
+        // the commit lock is let go, so that a promotion (a `TAKEOVER`, an
+        // election) that takes it next finds the rebuild, and counted off
+        // when what is handed to the rebuild's thread is dropped, whether
+        // the rebuild ran or not, and whether or not this session is still
+        // there.
+        struct Rebuilding(Arc<ReplState>);
+        impl Drop for Rebuilding {
+            fn drop(&mut self) {
+                self.0.rebuilding_indexes.fetch_sub(1, Ordering::SeqCst);
+                log_info!("Replication: Search indexes rebuilt after the full sync");
+            }
+        }
+        let rebuilding = (!staged.index_schemas.is_empty()).then(|| {
+            repl_state.rebuilding_indexes.fetch_add(1, Ordering::SeqCst);
+            Rebuilding(Arc::clone(repl_state))
+        });
         // The dataset is the master's from here on; a promotion now finds it
         // whole and stops this session at its next look at the epoch.
         drop(commit);
@@ -1309,7 +1383,7 @@ async fn run_replication_session(
         // the master's queue for this replica grows until it is evicted for
         // falling behind, and the resync starts over.
         crate::vector::restore_dictionaries(index_store, staged.dictionaries);
-        if !staged.index_schemas.is_empty() {
+        if let Some(rebuilding) = rebuilding {
             let schemas = staged.index_schemas;
             let orders = staged.document_orders;
             let store_bg = Arc::clone(store);
@@ -1319,6 +1393,7 @@ async fn run_replication_session(
                 schemas.len()
             );
             let rebuild = crate::cpus::spawn_blocking(move || {
+                let _rebuilding = rebuilding;
                 crate::vector::register_index_schemas(
                     &index_bg,
                     &schemas,
@@ -1910,6 +1985,60 @@ fn test_load_delay() -> Option<Duration> {
     })
 }
 
+/// A full sync begun ([`ReplState::note_full_sync_started`]). Until it is
+/// disarmed, just before the live dataset is replaced, dropping it puts back
+/// what the node had before: `full_sync_unfinished` and `in_step_ms`. A sync
+/// that ends before it touches the dataset (refused, superseded, its
+/// payload cut short) leaves the node holding the dataset it held, as fit
+/// to stand for election and to be promoted, and as old, as it was.
+struct FullSyncStart<'a> {
+    repl_state: &'a ReplState,
+    generation: u64,
+    unfinished: bool,
+    in_step_ms: u64,
+    armed: bool,
+}
+
+impl<'a> FullSyncStart<'a> {
+    fn begin(repl_state: &'a ReplState, generation: u64) -> Self {
+        let unfinished = repl_state.full_sync_unfinished.load(Ordering::SeqCst);
+        let in_step_ms = repl_state.in_step_ms.load(Ordering::SeqCst);
+        repl_state.note_full_sync_started();
+        Self {
+            repl_state,
+            generation,
+            unfinished,
+            in_step_ms,
+            armed: true,
+        }
+    }
+
+    /// The live dataset is about to be replaced: what was saved no longer
+    /// describes it.
+    fn dataset_touched(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FullSyncStart<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Under the lock `become_master` and `promote_self` take: a node
+        // promoted or re-pointed meanwhile is left as that made it.
+        let _commit = self.repl_state.dataset_commit.lock();
+        if self.repl_state.generation() == self.generation && self.repl_state.is_slave() {
+            self.repl_state
+                .in_step_ms
+                .store(self.in_step_ms, Ordering::SeqCst);
+            self.repl_state
+                .full_sync_unfinished
+                .store(self.unfinished, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Holds `slave_sync_in_progress` for as long as it lives.
 struct SyncInProgress<'a>(&'a ReplState);
 
@@ -2051,12 +2180,96 @@ fn touch_watches_of_replaced(store: &Store, incoming: &Store) {
     });
 }
 
+/// The keys of `store` that have not expired by this node's clock. A
+/// replica keeps keys past their time until its master's `DEL` comes, and
+/// one restarted from its AOF or snapshot loads them all; those are not
+/// counted, so that a master holding the rest is compared with what this
+/// replica really holds (`full_sync_refusal_with`). One pass over the keys
+/// with a time to live, at a full sync only.
 fn count_keys(store: &Store) -> usize {
+    let now = crate::commands::helpers::now_ms();
     store
         .iter()
         .flat_map(|db| db.iter())
-        .map(|shard| shard.read().len())
+        .map(|shard| {
+            let map = shard.read();
+            let expired = if shard.holds_no_ttl() {
+                0
+            } else {
+                map.expiring()
+                    .filter(|&(_, at)| at != 0 && at < now)
+                    .count()
+            };
+            map.len().saturating_sub(expired)
+        })
         .sum()
+}
+
+/// Whether the master restarted without the stream this replica's dataset
+/// is a position in (see `full_sync_refusal_with`), and the master to take
+/// over from if a sync is refused for that.
+struct LostHistory {
+    lost: bool,
+    take_over_from: Option<String>,
+}
+
+impl LostHistory {
+    /// For a full sync from `master_repl_id`: `master_node`, the master
+    /// the cluster has this node follow; `origin`, the node its dataset is
+    /// from; `held`, the stream its dataset is a position in, if known; and
+    /// whether a refusal may be followed by a takeover (`may_take_over`).
+    fn of(
+        master_node: Option<String>,
+        origin: Option<String>,
+        held: Option<&str>,
+        master_repl_id: &str,
+        take_over: bool,
+    ) -> Self {
+        let lost = master_node.is_some()
+            && origin == master_node
+            && held.is_none_or(|id| id != master_repl_id);
+        Self {
+            lost,
+            take_over_from: master_node.filter(|_| lost && take_over),
+        }
+    }
+}
+
+/// Whether a full sync refused because the master restarted without this
+/// replica's stream (`LostHistory`) may be followed by a takeover, which
+/// keeps this replica's dataset and gives up whatever the master took since
+/// its restart. Only when both hold:
+///
+/// * this replica was in step with the master's stream (`in_step_ms`, as it
+///   was before this sync began) within `repl-timeout`: its dataset is what
+///   the master had a moment ago. Counted from the last moment it was
+///   streaming, not from when it noticed the link go down: a replica that
+///   was stopped, paused or cut off notices that only once it runs again.
+///   Not from the last byte received either: every refused try reads a
+///   payload. 0 (not since this process started) is not recent.
+/// * the master has been up (`INFO server`'s `uptime_in_seconds`) for less
+///   than the shortest time a master back without its dataset serves none
+///   of its slots, [`crate::cluster::LOST_DATASET_HOLD_MIN_MS`]: a master
+///   that was fenced cannot have lifted its fence by time and served
+///   writes yet. One up for longer may have, and a takeover would give
+///   them up. Unknown uptime counts as too long. A master that was never
+///   fenced (its AOF on but lost or cut short, or loaded from a preload
+///   file) serves from its start: what it acknowledged in its first
+///   seconds is given up by the takeover, which keeps the far larger
+///   dataset this replica holds.
+///
+/// Otherwise the refusal stands, the dataset is kept, and an operator
+/// decides (see the refusal's log line).
+fn may_take_over(
+    in_step_ms: u64,
+    now_ms: u64,
+    repl_timeout_ms: u64,
+    master_uptime_s: Option<u64>,
+) -> bool {
+    let in_step = in_step_ms != 0 && now_ms.saturating_sub(in_step_ms) <= repl_timeout_ms;
+    let just_restarted = master_uptime_s
+        .is_some_and(|s| s.saturating_mul(1000) < crate::cluster::LOST_DATASET_HOLD_MIN_MS);
+    in_step && just_restarted
 }
 
 /// Decide whether a full resync may replace the local dataset.
@@ -2069,16 +2282,14 @@ fn count_keys(store: &Store) -> usize {
 /// with nothing. The engine is the one component that can see both sizes, so
 /// it refuses, keeps what it has, and says so.
 ///
-/// Returns `Err(Refused)` with the reason; `Ok` means proceed.
-///
-/// `lost_from`: the node this replica follows, when it has restarted without
-/// the stream this replica's dataset is from (see `full_sync_refusal_with`).
-/// A sync from it that is refused for that is followed by a takeover.
+/// Returns `Err(Refused)` with the reason; `Ok` means proceed. A refusal for
+/// a master that lost this replica's stream (`lost`) is followed by a
+/// takeover when `lost.take_over_from` names it.
 fn guard_full_sync(
     repl_state: &ReplState,
     local_keys: usize,
     incoming_keys: usize,
-    lost_from: Option<&str>,
+    lost: &LostHistory,
 ) -> Result<(), SessionError> {
     let ratio = repl_state.full_sync_guard_ratio.load(Ordering::Relaxed);
     match full_sync_refusal_with(
@@ -2086,9 +2297,9 @@ fn guard_full_sync(
         ratio,
         local_keys,
         incoming_keys,
-        lost_from.is_some(),
+        lost.lost,
     ) {
-        Some(reason) => match lost_from {
+        Some(reason) => match lost.take_over_from.as_deref() {
             Some(node) if repl_state.request_take_over(node, &reason) => Err(
                 SessionError::TakingOver(format!("{reason}; taking over from it")),
             ),
@@ -3119,7 +3330,7 @@ mod slave_upstream_guard_tests {
 /// master silently discarded a larger local dataset.
 #[cfg(test)]
 mod full_sync_guard_tests {
-    use super::{full_sync_refusal, full_sync_refusal_with, load_full_sync_payload};
+    use super::{LostHistory, full_sync_refusal, full_sync_refusal_with, load_full_sync_payload};
     use crate::replication::FullSyncGuard;
 
     #[test]
@@ -3146,6 +3357,144 @@ mod full_sync_guard_tests {
     fn off_accepts_everything() {
         assert!(full_sync_refusal(FullSyncGuard::Off, 50, 1_000_000, 0).is_none());
         assert!(full_sync_refusal_with(FullSyncGuard::Off, 50, 1_000_000, 1, true).is_none());
+    }
+
+    /// Whether a full sync's master lost the stream this replica's dataset
+    /// is from: its own cluster master, under another replication id (or
+    /// none known), however long ago the link went down; then a takeover
+    /// only when `may_take_over` allows it. Not the same id (a master
+    /// flushed on purpose keeps its id), nor a master its dataset is not
+    /// from.
+    #[test]
+    fn a_master_lost_its_stream_whenever_its_id_changed() {
+        let m = || Some("m".repeat(40));
+        let lost = LostHistory::of(m(), m(), Some("old"), "new", false);
+        assert!(lost.lost, "cut off long ago: still held to the ratio");
+        assert_eq!(lost.take_over_from, None, "but not taken over from");
+        let lost = LostHistory::of(m(), m(), Some("old"), "new", true);
+        assert!(lost.lost);
+        assert_eq!(lost.take_over_from, m());
+        assert!(LostHistory::of(m(), m(), None, "new", false).lost);
+        assert!(!LostHistory::of(m(), m(), Some("same"), "same", true).lost);
+        let other = Some("o".repeat(40));
+        assert!(!LostHistory::of(m(), other, Some("old"), "new", true).lost);
+        assert!(!LostHistory::of(m(), None, Some("old"), "new", true).lost);
+        assert!(!LostHistory::of(None, None, Some("old"), "new", true).lost);
+    }
+
+    /// A refused sync is followed by a takeover only from a master this
+    /// replica was streaming from within `repl-timeout`, and that has been
+    /// up for less than the shortest lost-dataset hold (30 s): one up for
+    /// longer may have served writes of its own. A replica that was stopped
+    /// for long counts from when it last streamed, not from when it noticed
+    /// the link go down; one that has not streamed since it started, and a
+    /// master whose uptime is not known, do not qualify.
+    #[test]
+    fn a_takeover_follows_a_refusal_only_from_a_master_just_restarted() {
+        use super::may_take_over;
+        let timeout = 60_000;
+        let now = 10_000_000;
+        assert!(may_take_over(now - 2_000, now, timeout, Some(3)));
+        assert!(may_take_over(now - timeout, now, timeout, Some(29)));
+        assert!(
+            !may_take_over(now - timeout - 1, now, timeout, Some(3)),
+            "stopped too long"
+        );
+        assert!(
+            !may_take_over(0, now, timeout, Some(3)),
+            "not in step since it started"
+        );
+        assert!(
+            !may_take_over(now - 2_000, now, timeout, Some(30)),
+            "may have served"
+        );
+        assert!(!may_take_over(now - 2_000, now, timeout, Some(3_600)));
+        assert!(
+            !may_take_over(now - 2_000, now, timeout, None),
+            "uptime not known"
+        );
+    }
+
+    /// The keys a replica counts against the master's are those that have
+    /// not expired by its clock: keys past their time, kept until the
+    /// master's `DEL` comes or loaded from an AOF, are not.
+    #[test]
+    fn keys_past_their_time_are_not_counted_against_the_master() {
+        use super::count_keys;
+        use crate::shared_bytes::SharedBytes;
+        use crate::types::KiviDBValue;
+        let store = crate::store::new_store(1);
+        let now = crate::commands::helpers::now_ms();
+        let put = |key: String, at: Option<u64>| {
+            drop(
+                crate::store::get_shard(&store[0], &key)
+                    .write()
+                    .insert_expiring(
+                        key.as_bytes(),
+                        KiviDBValue::String(SharedBytes::from(&b"v"[..])),
+                        at,
+                    ),
+            );
+        };
+        for i in 0..10 {
+            put(format!("live{i}"), None);
+        }
+        for i in 0..30 {
+            put(format!("gone{i}"), Some(now - 1_000));
+        }
+        for i in 0..5 {
+            put(format!("later{i}"), Some(now + 60_000));
+        }
+        assert_eq!(count_keys(&store), 15);
+    }
+
+    /// A full sync that ends before it touches the dataset (refused, cut
+    /// short) puts back what the node was: as fit to be promoted, and as
+    /// old, as before it began. One that has begun to replace the dataset
+    /// leaves it unfinished; a node promoted meanwhile keeps what the
+    /// promotion made it.
+    #[test]
+    fn a_full_sync_that_never_touched_the_dataset_leaves_the_node_as_it_was() {
+        use super::FullSyncStart;
+        use crate::replication::ReplState;
+        use std::sync::atomic::Ordering;
+        let rs = ReplState::new_master();
+        rs.become_slave();
+        let generation = rs.begin_replication_epoch();
+        rs.note_in_step();
+        let in_step = rs.in_step_ms.load(Ordering::SeqCst);
+        let unfinished = |rs: &ReplState| rs.full_sync_unfinished.load(Ordering::SeqCst);
+        {
+            let _started = FullSyncStart::begin(&rs, generation);
+            assert!(unfinished(&rs));
+            assert_eq!(rs.in_step_ms.load(Ordering::SeqCst), 0);
+        }
+        assert!(!unfinished(&rs), "refused: as it was");
+        assert_eq!(rs.in_step_ms.load(Ordering::SeqCst), in_step);
+
+        {
+            let mut started = FullSyncStart::begin(&rs, generation);
+            started.dataset_touched();
+        }
+        assert!(unfinished(&rs), "its dataset is being replaced");
+        {
+            let _started = FullSyncStart::begin(&rs, generation);
+        }
+        assert!(
+            unfinished(&rs),
+            "a refused sync does not finish an earlier one"
+        );
+
+        rs.note_in_step();
+        let started = FullSyncStart::begin(&rs, generation);
+        rs.become_master();
+        drop(started);
+        assert!(!unfinished(&rs));
+        assert_eq!(
+            rs.in_step_ms.load(Ordering::SeqCst),
+            0,
+            "a master is in step with no master"
+        );
     }
 
     /// The master restarted without the stream this replica's dataset is

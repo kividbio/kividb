@@ -4669,7 +4669,7 @@ mod tests {
                 l.cluster.slot_deletions.came_here([LOST])
             }),
             ("a failover", |l| {
-                let _ = l.cluster.promote_self(l.other, 1_000_000);
+                let _ = l.cluster.promote_self(l.other, 1_000_000, None, false);
             }),
         ];
         for (how, come) in comings {

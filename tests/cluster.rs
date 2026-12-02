@@ -18849,7 +18849,18 @@ fn a_timed_out_search_is_reported_across_the_cluster() {
 /// started with `extra`. Returns the masters, their replicas (in the same
 /// order) and each master's inclusive slot range.
 fn form_with_replicas(masters: usize, extra: &[&str]) -> (Vec<Node>, Vec<Node>, Vec<(u16, u16)>) {
-    let nodes: Vec<Node> = (0..masters).map(|_| Node::start(extra)).collect();
+    form_with_replicas_env(masters, extra, &[])
+}
+
+/// [`form_with_replicas`], every node's process given `env` besides.
+fn form_with_replicas_env(
+    masters: usize,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> (Vec<Node>, Vec<Node>, Vec<(u16, u16)>) {
+    let nodes: Vec<Node> = (0..masters)
+        .map(|_| Node::start_with_env(extra, env))
+        .collect();
     let per = 16384 / masters;
     let mut ranges = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
@@ -18877,7 +18888,7 @@ fn form_with_replicas(masters: usize, extra: &[&str]) -> (Vec<Node>, Vec<Node>, 
     wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), masters);
     let mut replicas = Vec::new();
     for master in &nodes {
-        let replica = Node::start(extra);
+        let replica = Node::start_with_env(extra, env);
         let r = nodes[0]
             .conn()
             .cmd(&["CLUSTER", "MEET", "127.0.0.1", &replica.port.to_string()]);
@@ -19160,6 +19171,849 @@ fn a_master_back_empty_inside_the_node_timeout_loses_no_acknowledged_write() {
     assert!(log.contains("came back without its dataset"), "{log}");
 }
 
+/// How long a promotion is held, the node's bus muted, between its claim of
+/// the slots and its replication layer made a master, as a node that
+/// answers no one would be: the time between a replica's win and its first
+/// write can be tested.
+const PROMOTION_DELAY: &str = "KIVIDB_TEST_PROMOTION_DELAY_MS";
+/// What a node logs as that delay begins.
+const PROMOTION_HELD: &str = "Promotion held for a test delay";
+/// What a fenced master logs while it waits on a replica that has failed.
+const HOLDING_BACK: &str = "Lost-dataset fence holding back";
+
+/// Wait until `node`'s log has `what` in it.
+fn wait_for_log(node: &Node, what: &str, timeout: Duration) {
+    wait_until(&format!("`{what}` in the log"), timeout, || {
+        node.log().contains(what)
+    });
+}
+
+/// `n` keys of `tag`, written to `master` and acknowledged by a replica.
+fn written_before(master: &Node, tag: &str, n: usize) -> Vec<String> {
+    let keys: Vec<String> = (0..n).map(|i| format!("{{{tag}}}:b{i}")).collect();
+    let mut c = master.conn();
+    for chunk in keys.chunks(500) {
+        let sets: Vec<Vec<&str>> = chunk.iter().map(|k| vec!["SET", k.as_str(), "v"]).collect();
+        assert!(c.pipeline(&sets).iter().all(Resp::is_ok));
+    }
+    assert!(c.cmd(&["WAIT", "1", "5000"]).int() >= 1);
+    keys
+}
+
+/// A write to a node whose promotion is held: refused (`READONLY`), never
+/// acknowledged. Until the promotion goes on, its replication layer is a
+/// replica's: nothing it acknowledges depends on the promotion completing,
+/// nor on the old master.
+fn assert_refuses_writes_while_held(node: &Node, tag: &str) {
+    let r = node
+        .conn()
+        .cmd(&["SET", &format!("{{{tag}}}:during-hold"), "v"]);
+    assert!(
+        !r.is_ok(),
+        "a write was acknowledged while the promotion was held: {r:?}"
+    );
+}
+
+/// Every key of `before` and `during` held by the master serving them.
+fn assert_none_lost(ports: &[u16], before: &[String], during: &[String], logs: &[&Node]) {
+    wait_until(
+        "a master to serve the slot",
+        Duration::from_secs(30),
+        || serving_port(ports, &before[0]).is_some(),
+    );
+    let lost_before = missing_keys(ports, before);
+    let lost_during = if during.is_empty() {
+        Vec::new()
+    } else {
+        missing_keys(ports, during)
+    };
+    assert!(
+        lost_before.is_empty() && lost_during.is_empty(),
+        "{} of {} keys written before and {} of {} acknowledged after are gone (first: {:?}).\n{}",
+        lost_before.len(),
+        before.len(),
+        lost_during.len(),
+        during.len(),
+        lost_before.first().or(lost_during.first()),
+        logs.iter()
+            .map(|n| format!("node {}:\n{}", n.port, n.log()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// The same, with the replica held for six seconds once it has won its
+/// election, during which it answers nobody and is failed (the restarted
+/// master logs that it holds its fence for it). The master holds its fence
+/// for a replica only just failed, the replica takes no full sync once the
+/// cluster has it a master and answers writes `READONLY` while it is held,
+/// and every key written before and every write acknowledged after the
+/// restart is kept.
+#[test]
+fn a_replica_promoted_while_its_master_restarts_keeps_every_acknowledged_write() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut masters, replicas, ranges) =
+        form_with_replicas_env(3, &[], &[(PROMOTION_DELAY, "6000")]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "slowsave");
+    let before = written_before(&masters[0], &tag, 2000);
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .map(|n| n.port)
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let held = Arc::new(AtomicBool::new(false));
+    let writer = acknowledged_writer(&stop, &hold, &held, ports.clone(), &tag);
+    wait_until("the writer to hold", Duration::from_secs(10), || {
+        held.load(Ordering::SeqCst)
+    });
+
+    // Killed and back in well under the node timeout.
+    masters[0].kill();
+    masters[0].spawn();
+    hold.store(false, Ordering::SeqCst);
+
+    wait_for_log(&replicas[0], PROMOTION_HELD, Duration::from_secs(30));
+    assert_refuses_writes_while_held(&replicas[0], &tag);
+    wait_until(
+        "the old master to follow its replica",
+        Duration::from_secs(60),
+        || replicas[0].is_master() && !masters[0].is_master(),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    let during = writer.join().unwrap();
+
+    assert_none_lost(&ports, &before, &during, &[&masters[0], &replicas[0]]);
+    let master_log = masters[0].log();
+    assert!(
+        master_log.contains(HOLDING_BACK),
+        "the window did not open: the master never saw its replica failed while it was held\n\
+         {master_log}"
+    );
+    let replica_log = replicas[0].log();
+    assert!(
+        !replica_log.contains("local keys before loading"),
+        "the replica dropped its dataset for a sync:\n{replica_log}"
+    );
+    assert!(
+        !during.is_empty(),
+        "no write was acknowledged after the kill"
+    );
+}
+
+/// A replica that wins a manual failover with its master alive, and is
+/// killed while its promotion is held (six seconds): it comes back, from its
+/// AOF, and either follows the old master, which serves on, or completes its
+/// promotion, if a majority of the masters hold it as the owner by then, and
+/// the old master follows it. It acknowledges no write while it is held, and
+/// every write acknowledged by either is kept.
+#[test]
+fn a_replica_killed_while_its_promotion_is_held_keeps_every_acknowledged_write() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let aof = ["--aof", "--appendfsync", "always"];
+    let (masters, mut replicas, ranges) =
+        form_with_replicas_env(3, &aof, &[(PROMOTION_DELAY, "6000")]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "killsave");
+    let before = written_before(&masters[0], &tag, 500);
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .map(|n| n.port)
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
+    let writer = acknowledged_writer(&stop, &hold, &held, ports.clone(), &tag);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let r = replicas[0].conn().cmd(&["CLUSTER", "FAILOVER"]);
+    assert!(r.is_ok(), "CLUSTER FAILOVER: {r:?}");
+    wait_for_log(&replicas[0], PROMOTION_HELD, Duration::from_secs(30));
+    assert_refuses_writes_while_held(&replicas[0], &tag);
+    replicas[0].kill();
+    replicas[0].spawn();
+
+    let follows = |master: &Node, replica: &Node| {
+        master.is_master()
+            && !replica.is_master()
+            && replica.repl_info("master_link_status").as_deref() == Some("up")
+    };
+    wait_until(
+        "one of the two to serve, the other following it",
+        Duration::from_secs(60),
+        || follows(&masters[0], &replicas[0]) || follows(&replicas[0], &masters[0]),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    let during = writer.join().unwrap();
+    assert_none_lost(&ports, &before, &during, &[&masters[0], &replicas[0]]);
+    assert!(!during.is_empty(), "no write was acknowledged");
+}
+
+/// A replica with the dataset guard off standing in an election to replace
+/// its master (`CLUSTER FAILOVER FORCE`, its votes slow to count), while the
+/// master comes back with nothing but trusts what it has (`appendonly yes`,
+/// its AOF gone) and so offers a full sync: the replica takes no full sync
+/// until the election is decided, wins it, and keeps every key.
+#[test]
+fn a_replica_in_an_election_keeps_its_dataset_with_the_guard_off() {
+    let (mut masters, replicas, ranges) =
+        form_with_replicas_env(3, &["--aof"], &[("KIVIDB_TEST_VOTE_DELAY_MS", "4000")]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "guardoff");
+    let before = written_before(&masters[0], &tag, 500);
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .map(|n| n.port)
+        .collect();
+    let r = replicas[0]
+        .conn()
+        .cmd(&["CONFIG", "SET", "replica-full-sync-guard", "off"]);
+    assert!(r.is_ok(), "{r:?}");
+    let r = replicas[0].conn().cmd(&["CLUSTER", "FAILOVER", "FORCE"]);
+    assert!(r.is_ok(), "FORCE: {r:?}");
+    wait_for_log(&replicas[0], "starting election", Duration::from_secs(10));
+
+    masters[0].kill();
+    remove_dataset_files(&masters[0]);
+    masters[0].spawn();
+
+    wait_until(
+        "the old master to follow its replica",
+        Duration::from_secs(60),
+        || replicas[0].is_master() && !masters[0].is_master(),
+    );
+    assert_none_lost(&ports, &before, &[], &[&masters[0], &replicas[0]]);
+    let log = replicas[0].log();
+    assert!(
+        log.contains("stands in an election"),
+        "the window was not exercised: no full sync was offered during the election\n{log}"
+    );
+}
+
+/// A master failed outright (an automatic failover, in which it has no
+/// vote) and back empty while its replica, having won, is held (ten
+/// seconds), during which it answers nobody and is failed. The
+/// master holds its fence until its replica has been failed for
+/// `max(30 s, 6 node timeouts)`, by when the promotion is heard of, and
+/// every acknowledged write is kept.
+#[test]
+fn an_automatic_failover_with_the_master_back_empty_keeps_every_write() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut masters, replicas, ranges) =
+        form_with_replicas_env(3, &[], &[(PROMOTION_DELAY, "10000")]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "autosave");
+    let before = written_before(&masters[0], &tag, 2000);
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .map(|n| n.port)
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let held = Arc::new(AtomicBool::new(false));
+    let writer = acknowledged_writer(&stop, &hold, &held, ports.clone(), &tag);
+    wait_until("the writer to hold", Duration::from_secs(10), || {
+        held.load(Ordering::SeqCst)
+    });
+
+    masters[0].kill();
+    hold.store(false, Ordering::SeqCst);
+    wait_for_log(&replicas[0], PROMOTION_HELD, Duration::from_secs(30));
+    masters[0].spawn();
+
+    wait_until(
+        "the old master to follow its replica",
+        Duration::from_secs(60),
+        || replicas[0].is_master() && !masters[0].is_master(),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    let during = writer.join().unwrap();
+    assert_none_lost(&ports, &before, &during, &[&masters[0], &replicas[0]]);
+    let master_log = masters[0].log();
+    assert!(
+        master_log.contains(HOLDING_BACK),
+        "the window did not open: the master never saw its replica failed while it was held\n\
+         {master_log}"
+    );
+}
+
+/// A replica stopped for longer than its master's fence holds, while the
+/// master is killed and back empty: the master waits for the replica, then
+/// serves, and takes writes of its own. `repl-timeout` 5 s.
+struct ServedWithoutItsReplica {
+    masters: Vec<Node>,
+    replicas: Vec<Node>,
+    before: Vec<String>,
+}
+
+/// [`ServedWithoutItsReplica`]: set up, and the replica running again,
+/// once it has refused the master's dataset. It has said why, kept every
+/// key, and not taken over: the master may have acknowledged writes since
+/// it served again, and has (`after`).
+fn served_without_its_replica(tag: &str) -> ServedWithoutItsReplica {
+    let (mut masters, replicas, ranges) = form_with_replicas(3, &["--repl-timeout", "5"]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, tag);
+    let before = written_before(&masters[0], &tag, 2000);
+    signal(&replicas[0], "-STOP");
+    masters[0].kill();
+    masters[0].spawn();
+    let after = format!("{{{tag}}}:after");
+    wait_until(
+        "the master to serve again",
+        Duration::from_secs(120),
+        || masters[0].conn().cmd(&["SET", &after, "v"]).is_ok(),
+    );
+    let log = masters[0].log();
+    assert!(log.contains(HOLDING_BACK), "{log}");
+    assert!(log.contains("Lost-dataset fence lifted"), "{log}");
+    signal(&replicas[0], "-CONT");
+
+    wait_until(
+        "the replica to refuse the master's dataset",
+        Duration::from_secs(60),
+        || {
+            replicas[0]
+                .repl_info("replica_last_sync_refusal")
+                .is_some_and(|r| r.contains("restarted without the stream"))
+        },
+    );
+    // A takeover, had one been asked for, is logged before the refusal is
+    // recorded.
+    let replica_log = replicas[0].log();
+    assert!(
+        !replica_log.contains("Taking over from master"),
+        "the replica took over from a master that had served writes:\n{replica_log}"
+    );
+    assert!(masters[0].is_master() && !replicas[0].is_master());
+    assert_eq!(
+        masters[0].conn().cmd(&["GET", &after]),
+        Resp::Bulk(b"v".to_vec())
+    );
+    let dbsize = replicas[0].conn().cmd(&["DBSIZE"]).int();
+    assert_eq!(dbsize, before.len() as i64);
+    ServedWithoutItsReplica {
+        masters,
+        replicas,
+        before,
+    }
+}
+
+/// A replica back long after its master, back empty, served again: offered
+/// a dataset far smaller than its own from its own master under a new
+/// replication id, it refuses it, says why (`replica_last_sync_refusal`),
+/// keeps its keys, and does not take over, which would give up the writes the
+/// master has acknowledged since. An operator who wants the master's
+/// dataset turns the guard off, and the replica follows the master.
+#[test]
+fn a_replica_back_after_its_master_served_again_keeps_its_dataset_until_told() {
+    let ServedWithoutItsReplica {
+        masters, replicas, ..
+    } = served_without_its_replica("cutoff");
+    let dbsize = |n: &Node| n.conn().cmd(&["DBSIZE"]).int();
+    let r = replicas[0]
+        .conn()
+        .cmd(&["CONFIG", "SET", "replica-full-sync-guard", "off"]);
+    assert!(r.is_ok(), "{r:?}");
+    wait_until("the replica to sync", Duration::from_secs(60), || {
+        replicas[0].repl_info("master_link_status").as_deref() == Some("up")
+            && dbsize(&replicas[0]) == dbsize(&masters[0])
+    });
+}
+
+/// The same refusal, and an operator who wants the replica's dataset:
+/// `CLUSTER FAILOVER TAKEOVER` on the replica (`REPLICAOF NO ONE` is refused
+/// in cluster mode) makes it the master, with every key it held, and the old
+/// master its replica.
+#[test]
+fn a_replica_that_refused_its_masters_dataset_can_be_made_master_with_takeover() {
+    let ServedWithoutItsReplica {
+        masters,
+        replicas,
+        before,
+        ..
+    } = served_without_its_replica("keepmine");
+    let r = replicas[0].conn().cmd(&["CLUSTER", "FAILOVER", "TAKEOVER"]);
+    assert!(r.is_ok(), "CLUSTER FAILOVER TAKEOVER: {r:?}");
+    wait_until(
+        "the old master to follow the replica",
+        Duration::from_secs(60),
+        || replicas[0].is_master() && !masters[0].is_master(),
+    );
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .map(|n| n.port)
+        .collect();
+    assert_none_lost(&ports, &before, &[], &[&masters[0], &replicas[0]]);
+}
+
+/// Remove everything a node keeps on disk but its config and its log: its
+/// AOF and snapshots.
+fn remove_dataset_files(node: &Node) {
+    for entry in std::fs::read_dir(&node.dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.ends_with(".conf") || name == "node.log" {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+}
+
+/// A master killed and back at once with nothing, but trusting what it has
+/// (`appendonly yes`, its AOF gone), so not fenced: it offers its replica,
+/// which was streaming from it a moment ago, a sync of nothing. The replica
+/// refuses it and takes over (an election that does not wait for the master
+/// to be failed), and completes the takeover: it serves the slots with every
+/// key it held, and the old master follows it.
+#[test]
+fn a_replica_that_refuses_its_masters_empty_dataset_takes_over_with_its_keys() {
+    let (mut masters, replicas, ranges) = form_with_replicas(3, &["--aof"]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "ratio");
+    let before = written_before(&masters[0], &tag, 500);
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .map(|n| n.port)
+        .collect();
+    masters[0].kill();
+    remove_dataset_files(&masters[0]);
+    masters[0].spawn();
+
+    wait_until(
+        "the old master to follow its replica",
+        Duration::from_secs(60),
+        || replicas[0].is_master() && !masters[0].is_master(),
+    );
+    assert_none_lost(&ports, &before, &[], &[&masters[0], &replicas[0]]);
+    let log = replicas[0].log();
+    assert!(
+        log.contains("Taking over from master"),
+        "the takeover was not one asked for by a refused sync:\n{log}"
+    );
+    assert!(!log.contains("local keys before loading"), "{log}");
+}
+
+/// A whole shard killed: its master with no persistence, its replica with
+/// an AOF. The master comes back first, empty, holds its fence while the
+/// replica is down, then serves, and takes a write. The replica comes back
+/// from its AOF, which says nothing of where it stood in the master's
+/// stream: it still knows its dataset is that master's (the one its
+/// `nodes.conf` names), refuses a dataset far smaller than its own, says
+/// why, and keeps every key.
+#[test]
+fn a_replica_back_from_its_aof_keeps_its_dataset_from_a_master_that_lost_its_own() {
+    let aof = ["--aof", "--appendfsync", "always"];
+    let (mut masters, mut replicas, ranges) = form_with_replicas(3, &aof);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "aofback");
+    let before = written_before(&masters[0], &tag, 2000);
+    replicas[0].kill();
+    masters[0].kill();
+    // The master runs on without persistence from here.
+    masters[0].extra.retain(|a| !aof.contains(&a.as_str()));
+    remove_dataset_files(&masters[0]);
+    masters[0].spawn();
+    let after = format!("{{{tag}}}:after");
+    wait_until(
+        "the master to serve again",
+        Duration::from_secs(120),
+        || masters[0].conn().cmd(&["SET", &after, "v"]).is_ok(),
+    );
+    let log = masters[0].log();
+    assert!(log.contains("came back without its dataset"), "{log}");
+    assert!(log.contains("Lost-dataset fence lifted"), "{log}");
+
+    replicas[0].spawn();
+    wait_until(
+        "the replica to refuse the master's dataset",
+        Duration::from_secs(60),
+        || {
+            replicas[0]
+                .repl_info("replica_last_sync_refusal")
+                .is_some_and(|r| r.contains("restarted without the stream"))
+        },
+    );
+    let log = replicas[0].log();
+    assert!(!log.contains("local keys before loading"), "{log}");
+    assert!(!log.contains("Taking over from master"), "{log}");
+    assert_eq!(
+        replicas[0].conn().cmd(&["DBSIZE"]).int(),
+        before.len() as i64
+    );
+}
+
+/// What a fenced master logs while it holds for a failed replica, every
+/// live one having answered that it holds nothing.
+const HOLDING_FOR_FAILED: &str = "Every live replica of this master holds nothing";
+
+/// A master with two replicas: one holds the data, the other comes back
+/// empty. The master is killed and back empty while the loaded replica,
+/// having won the automatic election, is held (fifteen seconds), during
+/// which it answers nobody and is failed. The empty replica
+/// answers that it holds nothing: the master holds its fence for the failed
+/// one all the same, until that one's promotion is heard of, and every
+/// acknowledged write is kept.
+#[test]
+fn an_empty_replica_does_not_lift_the_fence_while_the_loaded_one_is_held() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut masters, replicas, ranges) =
+        form_with_replicas_env(3, &[], &[(PROMOTION_DELAY, "15000")]);
+    let mut empty = add_replica(&masters, &masters[0]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "twofence");
+    let before = written_before(&masters[0], &tag, 2000);
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .chain(std::iter::once(&empty))
+        .map(|n| n.port)
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let held = Arc::new(AtomicBool::new(false));
+    let writer = acknowledged_writer(&stop, &hold, &held, ports.clone(), &tag);
+    wait_until("the writer to hold", Duration::from_secs(10), || {
+        held.load(Ordering::SeqCst)
+    });
+
+    // The second replica goes first: the loaded one is left to win.
+    empty.kill();
+    masters[0].kill();
+    hold.store(false, Ordering::SeqCst);
+    wait_for_log(&replicas[0], PROMOTION_HELD, Duration::from_secs(30));
+    masters[0].spawn();
+    // Back with nothing (its snapshot, if it saved one, removed), it
+    // answers the master so.
+    remove_dataset_files(&empty);
+    empty.spawn();
+
+    wait_until(
+        "the old master to follow its replica",
+        Duration::from_secs(90),
+        || replicas[0].is_master() && !masters[0].is_master(),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    let during = writer.join().unwrap();
+    assert_none_lost(
+        &ports,
+        &before,
+        &during,
+        &[&masters[0], &replicas[0], &empty],
+    );
+    let master_log = masters[0].log();
+    assert!(
+        master_log.contains(HOLDING_FOR_FAILED),
+        "the window did not open: the empty replica never answered while the other was \
+         failed\n{master_log}"
+    );
+}
+
+/// A replica restarted empty takes a full sync with a search index to
+/// rebuild; its master is killed as the rebuild begins, after the dataset
+/// is in place and before the replica has streamed. While the index is
+/// rebuilt (it answers `LOADING` meanwhile) a promotion is refused; then the
+/// replica holds the master's whole snapshot, and `CLUSTER FAILOVER
+/// TAKEOVER` makes it the master, with every key of it.
+#[test]
+fn a_replica_whose_master_died_right_after_its_full_sync_can_take_over_with_takeover() {
+    let (mut masters, mut replicas, ranges) = form_with_replicas(3, &[]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "swapped");
+    let prefix = format!("{{{tag}}}:doc:");
+    let docs = 100_000usize;
+    let mut c = masters[0].conn();
+    // The index first: documents are indexed as they are written, and
+    // FT.CREATE has nothing to backfill.
+    let r = c.cmd(&[
+        "FT.CREATE",
+        "docs",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        &prefix,
+        "SCHEMA",
+        "body",
+        "TEXT",
+    ]);
+    assert!(r.is_ok(), "FT.CREATE: {r:?}");
+    let keys: Vec<String> = (0..docs).map(|i| format!("{prefix}{i}")).collect();
+    for chunk in keys.chunks(500) {
+        let sets: Vec<Vec<&str>> = chunk
+            .iter()
+            .map(|k| {
+                vec![
+                    "HSET",
+                    k.as_str(),
+                    "body",
+                    "the quick brown fox jumps over the lazy dog again",
+                ]
+            })
+            .collect();
+        assert!(
+            c.pipeline(&sets)
+                .iter()
+                .all(|r| !matches!(r, Resp::Error(_)))
+        );
+    }
+    wait_until(
+        "the replica to have every document",
+        Duration::from_secs(120),
+        || c.cmd(&["WAIT", "1", "5000"]).int() == 1,
+    );
+
+    let synced = |n: &Node| n.log().matches("Entering command stream").count();
+    replicas[0].kill();
+    let streamed_before = synced(&replicas[0]);
+    replicas[0].spawn();
+    wait_for_log(
+        &replicas[0],
+        "search index(es) from the synced dataset",
+        Duration::from_secs(60),
+    );
+    masters[0].kill();
+    assert_eq!(
+        synced(&replicas[0]),
+        streamed_before,
+        "the window did not open: the replica streamed before its master was killed"
+    );
+
+    let r = replicas[0].conn().cmd(&["CLUSTER", "FAILOVER", "TAKEOVER"]);
+    assert!(
+        r.err()
+            .is_some_and(|e| e.contains("rebuilding its search indexes")),
+        "a promotion while the indexes were rebuilt: {r:?}"
+    );
+    wait_for_log(
+        &replicas[0],
+        "Search indexes rebuilt after the full sync",
+        Duration::from_secs(120),
+    );
+    let r = replicas[0].conn().cmd(&["CLUSTER", "FAILOVER", "TAKEOVER"]);
+    assert!(r.is_ok(), "CLUSTER FAILOVER TAKEOVER: {r:?}");
+    wait_until(
+        "the replica to be a master",
+        Duration::from_secs(30),
+        || replicas[0].is_master(),
+    );
+    wait_until(
+        "the replica to serve every key of the snapshot",
+        Duration::from_secs(30),
+        || replicas[0].conn().cmd(&["DBSIZE"]).int() == docs as i64,
+    );
+}
+
+/// A replica down while most of its keys expire on its master. Back from
+/// its AOF, it loads them all, those past their time too; the master holds
+/// the rest. The replica counts only its keys that have not expired against
+/// the master's, so it is not refused for those, and follows the master.
+#[test]
+fn a_replica_whose_keys_expired_while_it_was_down_follows_its_master() {
+    let aof = ["--aof", "--appendfsync", "always"];
+    let (masters, mut replicas, ranges) = form_with_replicas(3, &aof);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "expired");
+    let kept = written_before(&masters[0], &tag, 100);
+    let mut c = masters[0].conn();
+    let short: Vec<String> = (0..1000).map(|i| format!("{{{tag}}}:s{i}")).collect();
+    for chunk in short.chunks(500) {
+        let sets: Vec<Vec<&str>> = chunk
+            .iter()
+            .map(|k| vec!["SET", k.as_str(), "v", "PX", "3000"])
+            .collect();
+        assert!(c.pipeline(&sets).iter().all(Resp::is_ok));
+    }
+    assert_eq!(c.cmd(&["WAIT", "1", "5000"]).int(), 1);
+    replicas[0].kill();
+    wait_until(
+        "the short-lived keys to expire on the master",
+        Duration::from_secs(60),
+        || masters[0].conn().cmd(&["DBSIZE"]).int() == kept.len() as i64,
+    );
+    replicas[0].spawn();
+    wait_until(
+        "the replica to follow its master",
+        Duration::from_secs(60),
+        || replicas[0].repl_info("master_link_status").as_deref() == Some("up"),
+    );
+    let log = replicas[0].log();
+    assert!(!log.contains("FULL RESYNC REFUSED"), "{log}");
+    assert!(!log.contains("Taking over from master"), "{log}");
+    assert!(masters[0].is_master() && !replicas[0].is_master());
+}
+
+/// A master killed and back empty inside the node timeout, nothing failed:
+/// its loaded replica is told `+LOSTDATA` and takes over, its election slow
+/// (votes four seconds late). Meanwhile another replica, back empty,
+/// answers that it holds nothing from an address the master knows no node
+/// at: a replica outside the cluster's node table (here one that follows
+/// the master with `replicaof`, as one announced at another address, or
+/// one not yet in the master's nodes.conf, would be). The master holds its
+/// fence for the replica it told that has not answered so, and every
+/// acknowledged write is kept.
+#[test]
+fn an_empty_answer_from_an_unknown_address_does_not_lift_the_fence_during_a_takeover() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut masters, replicas, ranges) =
+        form_with_replicas_env(3, &[], &[("KIVIDB_TEST_VOTE_DELAY_MS", "4000")]);
+    let dir = tempfile::tempdir().unwrap();
+    let master_port = masters[0].port.to_string();
+    let mut spawn = |port: u16| {
+        Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .current_dir(dir.path())
+            .args([
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--io-model",
+                "tokio",
+                "--threads",
+                "2",
+                "--replicaof",
+                "127.0.0.1",
+                &master_port,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("could not start kividb")
+    };
+    let (mut outside, port) = common::start_verified(&mut spawn);
+    let link_up = |port: u16| {
+        info_field(
+            &Conn::connect(port).cmd(&["INFO", "replication"]).text(),
+            "master_link_status",
+        )
+        .as_deref()
+            == Some("up")
+    };
+    wait_until("it to sync", Duration::from_secs(20), || link_up(port));
+    let tag = key_in(ranges[0].0..=ranges[0].1, "unknownaddr");
+    // Acknowledged by both replicas (`written_before` waits for one).
+    let before: Vec<String> = (0..2000).map(|i| format!("{{{tag}}}:b{i}")).collect();
+    let mut c = masters[0].conn();
+    for chunk in before.chunks(500) {
+        let sets: Vec<Vec<&str>> = chunk.iter().map(|k| vec!["SET", k.as_str(), "v"]).collect();
+        assert!(c.pipeline(&sets).iter().all(Resp::is_ok));
+    }
+    assert_eq!(c.cmd(&["WAIT", "2", "5000"]).int(), 2);
+    let ports: Vec<u16> = masters
+        .iter()
+        .chain(replicas.iter())
+        .map(|n| n.port)
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let held = Arc::new(AtomicBool::new(false));
+    let writer = acknowledged_writer(&stop, &hold, &held, ports.clone(), &tag);
+    wait_until("the writer to hold", Duration::from_secs(10), || {
+        held.load(Ordering::SeqCst)
+    });
+
+    let _ = outside.kill();
+    let _ = outside.wait();
+    masters[0].kill();
+    masters[0].spawn();
+    // Back with nothing: whatever it saved is removed.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let (mut outside, _, _) = common::restart_verified(&mut spawn, port);
+    hold.store(false, Ordering::SeqCst);
+
+    wait_until(
+        "the old master to follow its replica",
+        Duration::from_secs(90),
+        || replicas[0].is_master() && !masters[0].is_master(),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    let during = writer.join().unwrap();
+    let _ = outside.kill();
+    let _ = outside.wait();
+    let log = masters[0].log();
+    assert!(
+        log.contains("came back without its dataset"),
+        "the master was not fenced:\n{log}"
+    );
+    assert!(
+        log.contains("holds nothing of this master's lost dataset")
+            || log.contains("has not answered that it holds nothing")
+            || log.contains("Lost-dataset fence lifted: its replicas hold nothing"),
+        "the window did not open: the empty replica never answered:\n{log}"
+    );
+    assert!(
+        !log.contains("Lost-dataset fence lifted: its replicas hold nothing"),
+        "the empty replica's answer lifted the fence while the other took over:\n{log}"
+    );
+    assert_none_lost(&ports, &before, &during, &[&masters[0], &replicas[0]]);
+}
+
+/// A replica whose full sync dropped its dataset and did not load the
+/// master's (a test failpoint), its master then gone: it refuses every
+/// promotion, `CLUSTER FAILOVER TAKEOVER` included, until an operator turns
+/// the guard off, accepting that what it held is gone; then `TAKEOVER`
+/// makes it the master.
+#[test]
+fn takeover_with_the_guard_off_promotes_a_replica_whose_load_did_not_complete() {
+    let aof = ["--aof", "--appendfsync", "always"];
+    let (mut masters, mut replicas, ranges) =
+        form_with_replicas_env(3, &aof, &[("KIVIDB_TEST_FAILPOINTS", "full-sync-load")]);
+    let tag = key_in(ranges[0].0..=ranges[0].1, "partial");
+    written_before(&masters[0], &tag, 500);
+    replicas[0].kill();
+    // A dataset the replica does not hold: a full sync, not a continuation.
+    assert!(
+        masters[0]
+            .conn()
+            .cmd(&["SET", &format!("{{{tag}}}:more"), "v"])
+            .is_ok()
+    );
+    replicas[0].spawn();
+    wait_for_log(
+        &replicas[0],
+        "test failpoint full-sync-load",
+        Duration::from_secs(60),
+    );
+    masters[0].kill();
+
+    let r = replicas[0].conn().cmd(&["CLUSTER", "FAILOVER", "TAKEOVER"]);
+    assert!(
+        r.err()
+            .is_some_and(|e| e.contains("has not finished loading its last full sync")),
+        "{r:?}"
+    );
+    let r = replicas[0]
+        .conn()
+        .cmd(&["CONFIG", "SET", "replica-full-sync-guard", "off"]);
+    assert!(r.is_ok(), "{r:?}");
+    let r = replicas[0].conn().cmd(&["CLUSTER", "FAILOVER", "TAKEOVER"]);
+    assert!(r.is_ok(), "CLUSTER FAILOVER TAKEOVER: {r:?}");
+    wait_until(
+        "the replica to be a master",
+        Duration::from_secs(30),
+        || replicas[0].is_master(),
+    );
+}
+
 /// A whole cluster with no persistence killed outright and started again:
 /// every node is empty, so nobody holds anything to protect. Each master
 /// asks its replica, hears that it has nothing, and serves; nobody fails
@@ -19195,7 +20049,8 @@ fn a_cluster_killed_whole_without_persistence_serves_again_without_failovers() {
 
 /// A master back empty whose replica is gone too: there is nothing anyone
 /// could take over with. The master serves nothing at first, and its slots
-/// once the replica is seen to be down.
+/// once the replica is seen to be down, and has been for
+/// `max(30 s, 6 node timeouts)`.
 #[test]
 fn a_master_back_empty_without_its_replica_serves_once_the_replica_is_down() {
     let (mut masters, mut replicas, ranges) = form_with_replicas(3, &[]);
@@ -19208,7 +20063,7 @@ fn a_master_back_empty_without_its_replica_serves_once_the_replica_is_down() {
         first.err().is_some_and(|e| e.starts_with("CLUSTERDOWN")),
         "{first:?}"
     );
-    wait_until("the master to serve again", Duration::from_secs(30), || {
+    wait_until("the master to serve again", Duration::from_secs(90), || {
         masters[0].conn().cmd(&["SET", &key, "v"]).is_ok()
     });
     assert!(masters[0].is_master());
