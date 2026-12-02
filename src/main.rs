@@ -999,7 +999,14 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
-            repl_state.resume_as_master(repl_id, offset, &hub_tx);
+            // Without the AOF, nothing this process writes moves the dump
+            // on: the point is true of the dataset only until its first
+            // write. Taken now, before anything is served, so that a start
+            // after a crash does not resume from it a second time.
+            if !config.aof {
+                crate::replication::consume_saved_point();
+            }
+            repl_state.resume_saved_stream(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
             && store
@@ -1898,7 +1905,14 @@ async fn async_main_tokio(
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
-            repl_state.resume_as_master(repl_id, offset, &hub_tx);
+            // Without the AOF, nothing this process writes moves the dump
+            // on: the point is true of the dataset only until its first
+            // write. Taken now, before anything is served, so that a start
+            // after a crash does not resume from it a second time.
+            if !config.aof {
+                crate::replication::consume_saved_point();
+            }
+            repl_state.resume_saved_stream(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
             && store
