@@ -176,10 +176,11 @@ fn this_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_kividb"))
 }
 
-/// The 1.2 release binary. Asked for by the ignored tests: never skipped.
-fn old_bin() -> PathBuf {
-    let bin = std::env::var("KIVIDB_1_2_BIN")
-        .expect("KIVIDB_1_2_BIN must name a KiviDB 1.2 release binary");
+/// The 1.2 or 1.3 release, from `KIVIDB_1_2_BIN` or `KIVIDB_1_3_BIN`: never skipped.
+fn old_bin(release: &str) -> PathBuf {
+    let var = format!("KIVIDB_{}_BIN", release.replace('.', "_"));
+    let bin = std::env::var(&var)
+        .unwrap_or_else(|_| panic!("{var} must name a KiviDB {release} release binary"));
     let bin = PathBuf::from(bin);
     let out = Command::new(&bin)
         .arg("--version")
@@ -187,8 +188,8 @@ fn old_bin() -> PathBuf {
         .unwrap_or_else(|e| panic!("{} does not run: {e}", bin.display()));
     let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert!(
-        version.starts_with("kividb 1.2."),
-        "{} is {version:?}, not a 1.2 release",
+        version.starts_with(&format!("kividb {release}.")),
+        "{} is {version:?}, not a {release} release",
         bin.display()
     );
     bin
@@ -767,10 +768,20 @@ fn a_checkpoint_first_switch_to_redis_sparse_survives_a_crash_of_both_nodes() {
     assert_same(&capture(&mut r, &keys), &want, "replica restarted");
 }
 
-/// 1.2 reads what redis-sparse writes, from a snapshot and by RESTORE, and writes it dense.
 #[test]
 #[ignore = "needs a 1.2 binary in KIVIDB_1_2_BIN"]
 fn a_1_2_node_reads_sparse_values_and_writes_them_dense() {
+    an_older_node_reads_sparse_values_and_writes_them_dense("1.2");
+}
+
+#[test]
+#[ignore = "needs a 1.3 binary in KIVIDB_1_3_BIN"]
+fn a_1_3_node_reads_sparse_values_and_writes_them_dense() {
+    an_older_node_reads_sparse_values_and_writes_them_dense("1.3");
+}
+
+/// An older release reads what redis-sparse writes, by snapshot and RESTORE, and writes it dense.
+fn an_older_node_reads_sparse_values_and_writes_them_dense(release: &str) {
     let mut server = Server::start(&["--hll-write-format", "redis-sparse"]);
     let mut c = server.conn();
     populate(&mut c);
@@ -791,7 +802,7 @@ fn a_1_2_node_reads_sparse_values_and_writes_them_dense() {
     assert_eq!(c.cmd(&["SAVE"]).s(), "OK");
     server.shutdown();
 
-    server.restart_as(old_bin(), &[]);
+    server.restart_as(old_bin(release), &[]);
     let mut c = server.conn();
     for (key, value, count) in saved {
         assert_eq!(get(&mut c, key), value, "{key}");
@@ -805,16 +816,26 @@ fn a_1_2_node_reads_sparse_values_and_writes_them_dense() {
     }
 }
 
-/// Why sparse writes wait for every node: a 1.2 replica writes changed values dense.
 #[test]
 #[ignore = "needs a 1.2 binary in KIVIDB_1_2_BIN"]
 fn a_1_2_replica_of_a_redis_sparse_master_writes_changed_values_dense() {
+    an_older_replica_of_a_redis_sparse_master_writes_changed_values_dense("1.2");
+}
+
+#[test]
+#[ignore = "needs a 1.3 binary in KIVIDB_1_3_BIN"]
+fn a_1_3_replica_of_a_redis_sparse_master_writes_changed_values_dense() {
+    an_older_replica_of_a_redis_sparse_master_writes_changed_values_dense("1.3");
+}
+
+/// Why sparse writes wait for every node: an older replica writes changed values dense.
+fn an_older_replica_of_a_redis_sparse_master_writes_changed_values_dense(release: &str) {
     let master = Server::start(&["--hll-write-format", "redis-sparse"]);
     let mut m = master.conn();
     populate(&mut m);
     let port = master.port.to_string();
     let replica = Server::start_bin(
-        old_bin(),
+        old_bin(release),
         tempfile::tempdir().unwrap(),
         &["--replicaof", "127.0.0.1", &port],
     );

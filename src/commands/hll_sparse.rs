@@ -123,7 +123,7 @@ fn to_dense(value: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(dense)
 }
 
-// How many registers hold each value, read from the opcodes of a validated body.
+// Registers per value; callers pass a body already checked by `classify_hll`.
 pub(super) fn histogram(body: &[u8]) -> [u32; 64] {
     let mut histogram = [0u32; 64];
     let mut at = 0;

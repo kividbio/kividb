@@ -248,11 +248,11 @@ jobs:
           set -o pipefail
           # Fail if any 1.2 test was skipped, not only if one failed: every
           # test that needs the binary, in each file the filter covers, and
-          # no other. The cluster and checkpoint ones are named after 1.2
-          # (`_1_2_`).
+          # no other. The cluster, checkpoint and HLL ones are named after
+          # 1.2 (`_1_2_`).
           expected=$(cat tests/vset_persistence.rs tests/hll_persistence.rs tests/cluster.rs tests/checkpoint.rs \
             | grep -c '^#\[ignore = "needs a 1.2 binary')
-          for file in tests/cluster.rs tests/checkpoint.rs; do
+          for file in tests/cluster.rs tests/checkpoint.rs tests/hll_persistence.rs; do
             named=$(grep -A1 '^#\[ignore = "needs a 1.2 binary' "$file" \
               | grep -c '^fn [a-z0-9_]*_1_2_')
             in_file=$(grep -c '^#\[ignore = "needs a 1.2 binary' "$file")
@@ -267,7 +267,7 @@ jobs:
               --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
               --workspace-remap "$GITHUB_WORKSPACE" \
               --run-ignored ignored-only \
-              -E 'binary(=vset_persistence) | binary(=hll_persistence) | ((binary(=cluster) | binary(=checkpoint)) & test(/_1_2_/))' -j 1 \
+              -E 'binary(=vset_persistence) | ((binary(=cluster) | binary(=checkpoint) | binary(=hll_persistence)) & test(/_1_2_/))' -j 1 \
             2>&1 | tee "$dir/test.log"
           grep -q "$expected tests run: $expected passed" "$dir/test.log"
 

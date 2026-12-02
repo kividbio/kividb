@@ -17,13 +17,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Switch to `hll-write-format redis-sparse` only once every node runs
   this release.** Releases from 1.2.0 read sparse HyperLogLogs but write one
-  dense when a write changes it, 1.1 cannot read them, and 1.2 refuses
-  `redis-sparse`. Upgrade with the setting as it is, replicas first, then
-  switch every node in the order
+  dense when a write changes it, 1.1 cannot read them, and 1.2 and 1.3.0
+  refuse `redis-sparse`. Upgrade with the setting as it is, replicas first,
+  then switch every node in the order
   [PERSISTENCE.md](docs/PERSISTENCE.md#hyperloglogs-and-hll-write-format)
   gives, which keeps a crash in the middle from replaying earlier writes
-  under the new setting. To go back to 1.2, switch every node to `redis` the
-  same way first.
+  under the new setting. To go back to 1.2 or 1.3.0, switch every node to
+  `redis` the same way first.
 
 - **The default `bind` is `* -::*`: every IPv4 address, and every IPv6
   address where the host has IPv6 (#1085).** A server started without `bind`

@@ -462,16 +462,17 @@ configuration before the AOF is replayed, so replayed writes follow the
 file, including writes logged under an earlier setting. `CONFIG REWRITE`
 writes both.
 
-**Upgrading.** KiviDB reads sparse values from 1.2.0 on: 1.2 loads them from
-a snapshot, a full sync or `RESTORE`, counts them, and writes one dense when
-a write changes a register. 1.1 cannot read them (`INVALIDOBJ`): a 1.1
-replica skips each write to one, logging `Replicated command error
-(non-fatal): -INVALIDOBJ`, and its copy falls behind the master's. 1.2
-refuses `redis-sparse` in its config file and in `CONFIG SET`. Upgrade every
-node, replicas first, on `legacy` or `redis` as before, and switch to
-`redis-sparse` only when all of them run a release that has it. A 1.2 replica of a `redis-sparse` master
-counts correctly but writes every value a write changes dense, so its memory
-and its bytes differ from the master's.
+**Upgrading.** KiviDB reads sparse values from 1.2.0 on: 1.2 and 1.3.0
+load them from a snapshot, a full sync or `RESTORE`, count them, and write
+one dense when a write changes a register. 1.1 cannot read them
+(`INVALIDOBJ`): a 1.1 replica skips each write to one, logging `Replicated
+command error (non-fatal): -INVALIDOBJ`, and its copy falls behind the
+master's. 1.2 and 1.3.0 refuse `redis-sparse` in the config file and in
+`CONFIG SET`. Upgrade every node, replicas first, on `legacy` or `redis` as
+before, and switch to `redis-sparse` only when all of them run a release
+that has it. A 1.2 or 1.3.0 replica of a `redis-sparse` master counts
+correctly but writes every value a write changes dense, so its memory and
+its bytes differ from the master's.
 
 **Switching a running deployment.** Changing either setting changes what
 later writes produce, and what a replayed write produces. After a crash, a
@@ -496,15 +497,16 @@ A single server skips step 2. Writes wait for the whole procedure.
 node one first. Values already written keep their encoding (the tables
 above): the switch only changes what later writes produce.
 
-**Downgrading to 1.2.** 1.2 reads sparse values but refuses `redis-sparse`.
-Switch every node to `redis` first, by the procedure above, then stop the
-nodes and start 1.2 on the same files. Values already sparse stay sparse,
-and 1.2 writes each one dense at its next change. Changing the setting in
-the config file alone is not enough: a write logged under `redis-sparse`
-and not yet in a finished checkpoint would be replayed under `redis` and
-written dense, unlike the copy the other nodes hold. 1.2 also refuses
-directives it does not know, and `CONFIG REWRITE` writes some (for one,
-`worker-cpu-affinity`), so start it with a config file it accepts.
+**Downgrading to 1.2 or 1.3.0.** Both read sparse values but refuse
+`redis-sparse`. Switch every node to `redis` first, by the procedure above,
+then stop the nodes and start the older release on the same files. Values
+already sparse stay sparse, and the older release writes each one dense at
+its next change. Changing the setting in the config file alone is not
+enough: a write logged under `redis-sparse` and not yet in a finished
+checkpoint would be replayed under `redis` and written dense, unlike the
+copy the other nodes hold. An older release also refuses directives it
+does not know, and `CONFIG REWRITE` can write some (1.2 refuses
+`worker-cpu-affinity`, for one), so start it with a config file it accepts.
 
 Two things keep replay fast:
 
