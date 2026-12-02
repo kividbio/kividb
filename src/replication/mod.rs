@@ -2040,7 +2040,7 @@ pub fn save_dataset(
     // The replica's applier is between commands, and stays there until the
     // save is done: the point read here is the dataset written below.
     let _applying = repl_state.apply_lock.lock();
-    save_dataset_with(&turn, store, index_store, repl_state)
+    save_dataset_with(&turn, store, index_store, repl_state, false)
 }
 
 /// [`save_dataset`], with the checkpoint turn and the applier's lock held.
@@ -2049,6 +2049,7 @@ fn save_dataset_with(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
+    clean_shutdown: bool,
 ) -> std::io::Result<()> {
     // First, so that a save that fails half-way cannot leave an old point
     // beside a new dump.
@@ -2058,7 +2059,8 @@ fn save_dataset_with(
     // On a master with its stream live, where the stream stands at the
     // instant the dataset is captured: no write is half-way then.
     let mut master_point: Option<(String, u64)> = None;
-    if crate::aof::AOF_ENABLED.load(Ordering::Relaxed) {
+    let aof_on = crate::aof::AOF_ENABLED.load(Ordering::Relaxed);
+    if aof_on {
         crate::aof::checkpoint_noting(turn, store, index_store, &mut || {
             if !repl_state.is_slave() && repl_state.feeds_hub() {
                 master_point = Some((
@@ -2072,8 +2074,19 @@ fn save_dataset_with(
         // writes held, then written while they go on. It was copied a shard
         // at a time, so a transaction, a script or an MSET whose keys were
         // in two shards could be saved half applied (#148).
+        //
+        // Only a clean `SHUTDOWN SAVE` may save a master's resync point when
+        // the AOF is off: a `BGSAVE` or `SAVE` may be followed by more writes
+        // and a crash, and without an AOF those writes would be lost while
+        // `exact_dump` would still be true on restart.
         let frozen = {
             let _cut = crate::write_gate::cut();
+            if clean_shutdown && !repl_state.is_slave() && repl_state.feeds_hub() {
+                master_point = Some((
+                    repl_state.repl_id(),
+                    repl_state.repl_offset.load(Ordering::Relaxed),
+                ));
+            }
             crate::snapshot::freeze_dataset_for_disk(store, Some(index_store))
         }?;
         let tmp = crate::aof::temp_dump_name();
@@ -2104,17 +2117,35 @@ fn save_dataset_with(
 
     // Best effort: without the file, the next start does a full resync.
     let saved = match (point.filter(|_| repl_state.is_slave()), master_point) {
-        (Some(point), _) => Some((point.repl_id, point.offset, point.db, "replica")),
-        (None, Some((repl_id, offset))) if offset > 0 => Some((repl_id, offset, 0, "master")),
+        (Some(point), _) => Some((point.repl_id, point.offset, point.db, "replica", "")),
+        (None, Some((repl_id, offset))) if offset > 0 => Some((
+            repl_id,
+            offset,
+            0,
+            "master",
+            if aof_on { "" } else { "no-aof\n" },
+        )),
         _ => None,
     };
-    if let Some((repl_id, offset, db, role)) = saved
+    if let Some((repl_id, offset, db, role, source)) = saved
         && let Ok((len, hash)) = dump_fingerprint("dump.kdb")
     {
-        let text = format!("{RESYNC_MAGIC}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n");
+        let text =
+            format!("{RESYNC_MAGIC}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n{source}");
         let tmp = format!("{RESYNC_PATH}.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, RESYNC_PATH);
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, RESYNC_PATH)?;
+            if !source.is_empty() {
+                std::fs::File::open(".")?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
     crate::stats::RDB_SAVES.fetch_add(1, Ordering::Relaxed);
@@ -2131,10 +2162,63 @@ pub fn load_saved_resync_point(loaded: DumpFingerprint) -> Option<ResyncPoint> {
 }
 
 /// The point a master saved at a clean shutdown, if it was saved for the
-/// dump this process loaded: its replication id and offset. Same caveat as
-/// [`load_saved_resync_point`].
-pub fn load_saved_master_point(loaded: DumpFingerprint) -> Option<(String, u64)> {
-    saved_point(RESYNC_PATH, loaded, true).map(|point| (point.repl_id, point.offset))
+/// dump this process loaded (`allow_resume` and `loaded`): its replication id
+/// and offset.
+///
+/// When the point was written without an AOF (`no-aof`), it is removed from
+/// disk and the directory is synced before returning so a subsequent crash
+/// after accepting writes cannot reuse it. If removing or syncing fails,
+/// `None` is returned so the node starts with a fresh replication id.
+pub fn load_saved_master_point(
+    loaded: Option<DumpFingerprint>,
+    allow_resume: bool,
+) -> Option<(String, u64)> {
+    load_saved_master_point_at(RESYNC_PATH, ".", loaded, allow_resume)
+}
+
+fn load_saved_master_point_at(
+    path: &str,
+    dir: &str,
+    loaded: Option<DumpFingerprint>,
+    allow_resume: bool,
+) -> Option<(String, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != RESYNC_MAGIC {
+        return None;
+    }
+    let repl_id = lines.next()?.to_string();
+    let offset: u64 = lines.next()?.parse().ok()?;
+    let _db: usize = lines.next()?.parse().ok()?;
+    let len: u64 = lines.next()?.parse().ok()?;
+    let hash: u64 = lines.next()?.parse().ok()?;
+    let role = lines.next();
+    let source = lines.next();
+    if role == Some("master") && source == Some("no-aof") {
+        let invalidated = (|| -> std::io::Result<()> {
+            std::fs::remove_file(path)?;
+            std::fs::File::open(dir)?.sync_all()
+        })();
+        if let Err(e) = invalidated {
+            log_warn!(
+                "Replication: failed to invalidate {path} durably ({e}) — \
+                 starting with a new replication id"
+            );
+            return None;
+        }
+    }
+    if !allow_resume || role != Some("master") || repl_id.len() != 40 {
+        return None;
+    }
+    let loaded = loaded?;
+    if loaded != (len, hash) {
+        log_info!(
+            "Replication: {path} was saved for another dump than the one loaded — \
+             not continuing from it"
+        );
+        return None;
+    }
+    Some((repl_id, offset))
 }
 
 /// The point saved at `path` by a master (`master`) or a replica (a file
@@ -2245,6 +2329,61 @@ mod dump_fingerprint_tests {
         assert!(saved_point(point, (len, hash), false).is_none());
         let saved = saved_point(point, (len, hash), true).unwrap();
         assert_eq!((saved.repl_id, saved.offset), (repl_id, 4242));
+    }
+
+    #[test]
+    fn no_aof_master_point_is_removed_on_load_and_aof_point_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let point = dir.path().join("dump.kdb.repl");
+        let point_str = point.to_str().unwrap();
+        let repl_id = "b".repeat(40);
+        let fp = (1234, 5678);
+
+        // AOF master point (7 lines) is kept on disk.
+        std::fs::write(
+            &point,
+            format!(
+                "{RESYNC_MAGIC}\n{repl_id}\n100\n0\n{}\n{}\nmaster\n",
+                fp.0, fp.1
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            load_saved_master_point_at(point_str, dir_str, Some(fp), true),
+            Some((repl_id.clone(), 100))
+        );
+        assert!(point.exists());
+
+        // No-AOF master point is removed on load even when allow_resume is false.
+        std::fs::write(
+            &point,
+            format!(
+                "{RESYNC_MAGIC}\n{repl_id}\n200\n0\n{}\n{}\nmaster\nno-aof\n",
+                fp.0, fp.1
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            load_saved_master_point_at(point_str, dir_str, Some(fp), false),
+            None
+        );
+        assert!(!point.exists());
+
+        // No-AOF master point is removed and returned when allow_resume is true.
+        std::fs::write(
+            &point,
+            format!(
+                "{RESYNC_MAGIC}\n{repl_id}\n300\n0\n{}\n{}\nmaster\nno-aof\n",
+                fp.0, fp.1
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            load_saved_master_point_at(point_str, dir_str, Some(fp), true),
+            Some((repl_id, 300))
+        );
+        assert!(!point.exists());
     }
 }
 
@@ -5069,7 +5208,7 @@ pub fn save_dataset_held(
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
 ) -> std::io::Result<()> {
-    save_dataset_with(&hold.turn, store, index_store, repl_state)
+    save_dataset_with(&hold.turn, store, index_store, repl_state, true)
 }
 
 /// What a shutdown logs when [`dataset_for_final_save`] says no.

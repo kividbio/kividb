@@ -986,13 +986,12 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 .repl_offset
                 .store(point.offset, std::sync::atomic::Ordering::Relaxed);
             repl_state.set_resync_point(Some(point));
-        } else if loaded.exact_dump
-            && config.replicaof_addr().is_none()
-            && cluster_state.my_master_id().is_none()
-            && let Some((repl_id, offset)) = loaded
-                .dump_fingerprint
-                .and_then(crate::replication::load_saved_master_point)
-        {
+        } else if let Some((repl_id, offset)) = crate::replication::load_saved_master_point(
+            loaded.dump_fingerprint,
+            loaded.exact_dump
+                && config.replicaof_addr().is_none()
+                && cluster_state.my_master_id().is_none(),
+        ) {
             // And a master stopped cleanly carries on its stream, so that
             // its replicas need not be sent everything again.
             log_info!(
@@ -1892,13 +1891,12 @@ async fn async_main_tokio(
                 .repl_offset
                 .store(point.offset, std::sync::atomic::Ordering::Relaxed);
             repl_state.set_resync_point(Some(point));
-        } else if loaded.exact_dump
-            && config.replicaof_addr().is_none()
-            && cluster_state.my_master_id().is_none()
-            && let Some((repl_id, offset)) = loaded
-                .dump_fingerprint
-                .and_then(crate::replication::load_saved_master_point)
-        {
+        } else if let Some((repl_id, offset)) = crate::replication::load_saved_master_point(
+            loaded.dump_fingerprint,
+            loaded.exact_dump
+                && config.replicaof_addr().is_none()
+                && cluster_state.my_master_id().is_none(),
+        ) {
             // And a master stopped cleanly carries on its stream, so that
             // its replicas need not be sent everything again.
             log_info!(
