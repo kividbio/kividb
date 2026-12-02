@@ -4241,7 +4241,8 @@ mod tests {
         let mut hash = HashT::with_capacity_and_seed(0, 6);
         let mut i = 0;
         while !hash.resizing() || hash.len() < 20 {
-            hash.insert(format!("f{i}").as_bytes(), &vec![b'v'; i % 50], None).unwrap();
+            hash.insert(format!("f{i}").as_bytes(), &vec![b'v'; i % 50], None)
+                .unwrap();
             i += 1;
         }
         drop(hash);
