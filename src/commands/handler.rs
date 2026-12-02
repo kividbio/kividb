@@ -1583,12 +1583,13 @@ fn checked_in_gate(
     write_gate: &mut Option<crate::write_gate::WriteGuard>,
     beside_others: bool,
 ) -> Option<Vec<u8>> {
-    // While the AOF cannot be written, what would be logged is refused, as
-    // Redis refuses it (`MISCONF`): a write, or a script that may make some,
+    // While the AOF cannot be written, or a sync of it has failed that no
+    // checkpoint has cleared, what would be logged is refused, as Redis
+    // refuses it (`MISCONF`): a write, or a script that may make some,
     // before it touches anything. Found by the one load that brought the
     // write here (`pause::writes_must_check`): nothing more for a write
     // otherwise, and nothing for a read.
-    if crate::aof::write_failing()
+    if crate::aof::writes_refused()
         && crate::aof::refused_while_failing(ctx.cmd.as_slice(), name, ctx.apply_replication)
     {
         *write_gate = None;

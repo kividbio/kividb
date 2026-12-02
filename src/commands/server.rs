@@ -431,14 +431,14 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
             "ERR CONFIG SET failed (possibly related to argument 'appendonly') - Unable to turn on AOF: {e}"
         ));
     }
-    crate::aof::AOF_ENABLED.store(true, Relaxed);
+    crate::aof::set_aof_enabled(true);
     crate::aof::failpoint("aof-enabling");
     // Redis CONFIG SET appendonly yes rewrites before OK. Returning first
     // left a window where the next write could miss both the dump and the
     // delta — and on io_uring the connection still carried the boot-time
     // aof_enabled=false, so that write was never logged at all.
     if let Err(e) = crate::aof::checkpoint_noting(&turn, ctx.store, ctx.index_store, &mut || {}) {
-        crate::aof::AOF_ENABLED.store(false, Relaxed);
+        crate::aof::set_aof_enabled(false);
         return resp_error(&format!("ERR enabling AOF failed: {e}"));
     }
     // A `CONFIG SET appendonly no` took no turn, and may have come in the
@@ -722,7 +722,7 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
                     }))
                 }
                 "no" | "0" | "false" => {
-                    crate::aof::AOF_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    crate::aof::set_aof_enabled(false);
                     Some(resp_simple("OK"))
                 }
                 _ => Some(resp_error("ERR Invalid argument for CONFIG SET appendonly")),
@@ -5736,14 +5736,22 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
                 out.push_str(&format!(
                     "aof_last_write_status:{}\r\n",
-                    // Or holds records it cannot write (a full disk) yet.
+                    // Or holds records it cannot write (a full disk) yet,
+                    // or a sync of the log failed that no checkpoint has
+                    // cleared.
                     if crate::aof::AOF_LOST_RECORDS.load(Ordering::Relaxed) == 0
-                        && !crate::aof::write_failing()
+                        && crate::aof::last_write_ok()
                     {
                         "ok"
                     } else {
                         "err"
                     }
+                ));
+                // Bytes of records held because the disk would not take
+                // them: 0 unless the disk is full or failing.
+                out.push_str(&format!(
+                    "aof_buffer_length:{}\r\n",
+                    crate::aof::unwritten_bytes()
                 ));
                 // Replies to writes sent after 5 s without their records in
                 // the file, because the disk fell that far behind: writes a
