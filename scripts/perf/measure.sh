@@ -6,7 +6,7 @@
 # pipelined commands, switch it off. Ir / N is the server's whole cost per
 # command: read, parse, execute, reply, write.
 # Env: N (100000), P (16), MODEL (tokio), PROFILE=<tag> prints that tag's
-# hottest functions for each workload into /out/profile-<workload>.txt
+# hottest functions for each workload into $OUTDIR/profile-<workload>.txt
 # WORKLOADS=lists adds LPUSH, RPUSH and LPOP (full adds them too).
 # WORKLOADS=full adds INCR and DEL, and GET, SET, INCR and DEL with a TTL on
 # every key and under allkeys-lru, and GET, SET and INCR under allkeys-lfu
@@ -28,8 +28,11 @@
 # that do not move with where the stack and the string literals happen to
 # lie (see plaincmp.c). Compare two trees with the same CMP.
 set -u
-N=${N:-100000} P=${P:-16} MODEL=${MODEL:-tokio} PORT=6400
-mkdir -p /out
+N=${N:-100000} P=${P:-16} MODEL=${MODEL:-tokio} PORT=${PORT:-6400}
+# BINROOT: where perf-<tag>/release/kividb lie (the container: /target); OUTDIR: where
+# raw.txt goes (the container: /out). Suite 60 of benchmarks/1.3.0/regressions sets both.
+BINROOT=${BINROOT:-/target} OUTDIR=${OUTDIR:-/out}
+mkdir -p "$OUTDIR"
 CMP_PRELOAD=
 if [ "${CMP:-}" = plain ]; then
   cc -O1 -fno-builtin -fno-tree-loop-distribute-patterns -shared -fPIC \
@@ -49,7 +52,7 @@ one() { # tag, label, redis-benchmark args...
   [ -n "${SEED:-}" ] && cp -r "$SEED"/. /tmp/hp/
   # shellcheck disable=SC2086
   LD_PRELOAD=$CMP_PRELOAD valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=/tmp/hp/out \
-    "/target/perf-$tag/release/kividb" --port $PORT --bind 127.0.0.1 --io-model "$MODEL" \
+    "$BINROOT/perf-$tag/release/kividb" --port $PORT --bind 127.0.0.1 --io-model "$MODEL" \
     --threads 1 --loglevel warning ${SERVER_EXTRA:-} > /tmp/hp/log 2>&1 &
   local vg=$!
   for _ in $(seq 240); do redis-cli -p $PORT ping 2>/dev/null | grep -q PONG && break; sleep 0.5; done
@@ -64,7 +67,7 @@ one() { # tag, label, redis-benchmark args...
   local rp=
   if [ -n "${REPLICA:-}" ]; then
     rm -rf /tmp/hp-r && mkdir -p /tmp/hp-r
-    (cd /tmp/hp-r && exec "/target/perf-$tag/release/kividb" --port $((PORT + 1)) --bind 127.0.0.1 \
+    (cd /tmp/hp-r && exec "$BINROOT/perf-$tag/release/kividb" --port $((PORT + 1)) --bind 127.0.0.1 \
       --threads 1 --loglevel warning --replicaof 127.0.0.1 $PORT > /tmp/hp-r/log 2>&1) &
     rp=$!
     for _ in $(seq 240); do
@@ -116,7 +119,7 @@ one() { # tag, label, redis-benchmark args...
     echo "$label-EXEC $tag $(( ${exec:-0} / N ))"
   fi
   if [ "${PROFILE:-}" = "$tag" ]; then
-    callgrind_annotate --inclusive=no "$f" 2>/dev/null | sed -n '1,70p' | cut -c1-200 > "/out/profile-$label.txt"
+    callgrind_annotate --inclusive=no "$f" 2>/dev/null | sed -n '1,70p' | cut -c1-200 > "$OUTDIR/profile-$label.txt"
   fi
 }
 
@@ -132,7 +135,7 @@ if [ "${WORKLOADS:-}" = acl ]; then
     DSIZE=100; one "$tag" SET-100 -d 100 -t set
     DSIZE=100; SETUP=$USER_SETUP one "$tag" GET-100-KEYS --user bench -a pw -d 100 -t get
     DSIZE=100; SETUP=$USER_SETUP one "$tag" SET-100-KEYS --user bench -a pw -d 100 -t set
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -154,7 +157,7 @@ if [ "${WORKLOADS:-}" = json ]; then
       one "$tag" JSON-SET-EMB-FLAT
     PRELOAD="-t ping" PIPEFILE=/tmp/json/small-set DSIZE=100 one "$tag" JSON-SET-SMALL
     PRELOAD="-t ping" PIPEFILE=/tmp/json/small-get DSIZE=100 one "$tag" JSON-GET-SMALL
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -167,7 +170,7 @@ if [ "${WORKLOADS:-}" = stream ]; then
   # with one replica attached; with the AOF on. GET-100 with nothing reading
   # it either. The hub's own work is in the whole-server rows, not in -EXEC.
   rm -rf /tmp/seed && mkdir -p /tmp/seed
-  (cd /tmp/seed && exec "/target/perf-$1/release/kividb" --port $((PORT + 2)) --bind 127.0.0.1 \
+  (cd /tmp/seed && exec "$BINROOT/perf-$1/release/kividb" --port $((PORT + 2)) --bind 127.0.0.1 \
     --threads 1 --loglevel warning > /tmp/seed/log 2>&1) &
   for _ in $(seq 60); do redis-cli -p $((PORT + 2)) ping 2>/dev/null | grep -q PONG && break; sleep 0.5; done
   redis-cli -p $((PORT + 2)) set seed 1 > /dev/null && redis-cli -p $((PORT + 2)) shutdown > /dev/null 2>&1
@@ -178,8 +181,8 @@ if [ "${WORKLOADS:-}" = stream ]; then
     DSIZE=100; one "$tag" SET-100 -d 100 -t set
     SEED=/tmp/seed DSIZE=100 one "$tag" SET-100-BACKLOG -d 100 -t set
     REPLICA=1 DSIZE=100 one "$tag" SET-100-REPLICA -d 100 -t set
-    SERVER_EXTRA="--appendonly yes" DSIZE=100 one "$tag" SET-100-AOF -d 100 -t set
-  done | tee /out/raw.txt
+    SERVER_EXTRA="--aof" DSIZE=100 one "$tag" SET-100-AOF -d 100 -t set
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -213,7 +216,7 @@ if [ "${WORKLOADS:-}" = tags ]; then
     # The same script on a key without a tag, which runs alone (#880).
     SETUP="SCRIPT LOAD $SCRIPT" DSIZE=100 one "$tag" EVALSHA-ALONE EVALSHA "$SHA" 1 "$K"
     PIPEFILE=/tmp/multi DSIZE=100 one "$tag" MULTI-2SET
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -233,7 +236,7 @@ if [ "${WORKLOADS:-}" = zrand ]; then
     one "$tag" ZRANDMEMBER-M10-WS ZRANDMEMBER z -10 WITHSCORES
     one "$tag" ZRANDMEMBER-M1000 ZRANDMEMBER z -1000
     one "$tag" ZSCORE ZSCORE z m:1
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -346,7 +349,7 @@ if [ "${WORKLOADS:-}" = zsets ]; then
         N=$n PIPEFILE=/tmp/z DSIZE=100 one "$tag" "$op-Z$size"
       done
     done
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -369,7 +372,7 @@ if [ "${WORKLOADS:-}" = access ]; then
       K="key:__rand_int__"
       DSIZE=100 one "$tag" "MGET16-$mode" MGET $K $K $K $K $K $K $K $K $K $K $K $K $K $K $K $K
     done
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -460,7 +463,7 @@ if [ "${WORKLOADS:-}" = sets ]; then
       gen str 1000000 3 5 COPY > /tmp/set
       N=5 PIPEFILE=/tmp/set DSIZE=100 one "$tag" "COPY-S1000000"
     fi
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -533,7 +536,7 @@ if [ "${WORKLOADS:-}" = hashes ]; then
         N=${NBIG:-50} PIPEFILE=/tmp/hash DSIZE=100 one "$tag" "HGETALL-$label"
       fi
     done
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi
@@ -571,5 +574,5 @@ for tag in "$@"; do
     SERVER_EXTRA=$LFU DSIZE=100 one "$tag" SET-100-LFU -d 100 -t set
     SERVER_EXTRA=$LFU PRELOAD="SET counter:__rand_int__ 0" DSIZE=100 one "$tag" INCR-LFU -t incr
   fi
-done | tee /out/raw.txt
+done | tee "$OUTDIR/raw.txt"
 echo done

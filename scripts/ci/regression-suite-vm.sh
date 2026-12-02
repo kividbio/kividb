@@ -27,6 +27,16 @@ echo "=== packages"
 cloud-init status --wait >/dev/null 2>&1 || true
 sudo apt-get -o DPkg::Lock::Timeout=600 update -q
 sudo apt-get -o DPkg::Lock::Timeout=600 install -y -q build-essential git curl pkg-config libssl-dev python3-venv xz-utils || exit 1
+# For 60-instruction-counts (valgrind with perl's callgrind_annotate, and the 7.0.x
+# redis-cli and redis-benchmark its counts were measured with) and 61-eviction-soak.
+sudo apt-get -o DPkg::Lock::Timeout=600 install -y -q valgrind perl redis-tools || exit 1
+# memtier_benchmark 2.6.1 (suites 18, 20, 28, 34, 40, 61 need it): built here when the image has none.
+if ! command -v memtier_benchmark >/dev/null 2>&1; then
+  sudo apt-get -o DPkg::Lock::Timeout=600 install -y -q autoconf automake libpcre3-dev libevent-dev zlib1g-dev || exit 1
+  memtier_src=$(mktemp -d)
+  git clone -q --depth 1 --branch 2.6.1 https://github.com/redis/memtier_benchmark.git "$memtier_src" || exit 1
+  (cd "$memtier_src" && autoreconf -ivf >/dev/null && ./configure >/dev/null && make -j"$(nproc)" >/dev/null && sudo make install >/dev/null) || exit 1
+fi
 
 echo "=== unpack"
 rm -rf cand harness

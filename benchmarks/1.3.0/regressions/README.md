@@ -20,7 +20,7 @@ and why.
 | `01-scan-match` | #751 / #769 | full `SCAN` iterations over 2,002,000 keys (`MATCH schedule:*`, no `MATCH`, `*:1*`, `COUNT 10000`), `KEYS schedule:*`; `HSCAN`/`SSCAN`/`ZSCAN` of 200k-element collections as guard rows for #770 |
 | `02-growth-ping` | #752 / #780 | worst `PING` while 8M keys are loaded in 2,000-`SET` pipelines; Tokio, and io_uring with `--threads 1`; `FULL=1` adds 17.5M keys with `EX` |
 | `03-give-back` | #753 / #763 | RSS 1.5, 5 and 15 s after deleting a 3M-field hash, `HDEL` of 1M fields, and a mixed churn |
-| `04-long-commands` | #754 / #757, #762 | `KEYS` over 2M keys, `SCAN COUNT 2000000`, `DEL` of a 3M-field hash, each with 4 `PING` probes; Tokio and io_uring (`--threads 2`), and io_uring with one ring (`uring1`, `--threads 1`: every probe on the command's thread), which also runs `DEL` of the hash and another key (the command gate held alone) and `HGETALL` of a 1M-field hash, with `GET` and `SET` probes on random keys beside the `PING`s |
+| `04-long-commands` | #754 / #757, #762 | `KEYS` over 2M keys, `SCAN COUNT 2000000`, `DEL` of a 3M-field hash, each with 4 `PING` probes; Tokio and io_uring (`--threads 2`), and io_uring with one ring (`uring1`, `--threads 1`: every probe on the command's thread), which also runs `DEL` of the hash and another key (the command gate held alone) and `HGETALL` of a 1M-field hash, with `GET` and `SET` probes on random keys beside the `PING`s; `min_cpus=8`, recorded on a `Standard_D8s_v5`: runs with `--min-cpus-only` on one (the D4s_v5 run does not run it) |
 | `05-stream-memory` | #639 / #683 (#713) | `used_memory` per stream entry: 1M one-field entries (and RSS), 200k entries of five shared fields, five unique fields, one 200-byte value; `XADD`/`XRANGE` rates as cost guards |
 | `06-stream-consumers` | #637 / #736 | 200k pending over 50 consumers: `XINFO CONSUMERS`, `XPENDING` summary and per consumer, `XREADGROUP` history; `XADD` rate while `XINFO CONSUMERS` is polled every 50 ms; bytes per pending entry |
 | `07-save-ping` | #605 / #696 | worst `PING` during a `SAVE` of 1.5M keys, Tokio `--threads 1` |
@@ -35,7 +35,7 @@ and why.
 | `16-random-sample` | #839 | `ZRANDMEMBER` / `HRANDFIELD` of a sorted set / hash of 100, 10,000 and 1,000,000 members, with no count, 1, 10, -1, -10, `WITHSCORES` / `WITHVALUES`: microseconds a call (mean of 150-3,000 calls, median of 3 rounds) and the replies checked (length, distinct for a positive count) |
 | `17-set-memory` | #297 (step 1), #764 (step 2) | `used_memory` per set member, 1,000,000 members in sets of 10, 100, 1,000 and 100,000, and one set each of 1M, 3M, 3,211,264 and 3,211,265 members (either side of a doubling of the table): 14-byte strings (`membr:<i>`) and integers (`0`..`n-1`); `OBJECT ENCODING` of each size recorded exactly |
 | `18-mastodon-feed-fanout` | #849 | Mastodon's home-feed fan-out (FeedManager mix: `ZADD`, `ZREMRANGEBYRANK 0 -801`, `ZREVRANGE 40 40 WITHSCORES`, `ZSCORE`, `EXISTS`, `ZREVRANGEBYSCORE ... LIMIT 0 20`, `ZRANGEBYSCORE`) over 20,000 feeds of 800 members with memtier_benchmark at 200 and 500 connections: ops/s and the timeline read's p50 against Redis and v1.2.2, p99 shown beside them; the same mix paced at 200k requests a second, its read p50 against v1.2.2; `used_memory` and bytes per member; recorded on a `Standard_D8s_v5` (see [the run](#recorded-run-suite-18)) |
-| `19-hash-memory` | collection storage step 2, #764 (step 3) | `used_memory` per hash field, 1,000,000 fields in hashes of 10, 100, 1,000 and 100,000, and one hash each of 3M, 3,211,264 and 3,211,265 fields (either side of a doubling of the table): 14-byte fields (`field:<i>`) with 32-byte values, plain and with one field TTL a hash; `OBJECT ENCODING` of each size recorded exactly (`listpack`, `listpackex`, `hashtable`); `small-table`: 200,000 hashes of six fields with one 1,822-byte value (the long value forces a hash table at six fields), `used_memory` and RSS a hash (`used_per_key_small_table` 1 %, `rss_per_key_small_table` 10 %) and its encoding recorded exactly; recorded on a D8s_v5 with the default-features (glibc) candidate and the v1.2.2 and Redis 8.10.2 binaries (`results/s19-b510-d8s_v5`; the `small-table` case and a re-record of the rest in `results/pr-1067-19-record`) |
+| `19-hash-memory` | collection storage step 2, #764 (step 3) | `used_memory` per hash field, 1,000,000 fields in hashes of 10, 100, 1,000 and 100,000, and one hash each of 3M, 3,211,264 and 3,211,265 fields (either side of a doubling of the table): 14-byte fields (`field:<i>`) with 32-byte values, plain and with one field TTL a hash; `OBJECT ENCODING` of each size recorded exactly (`listpack`, `listpackex`, `hashtable`); `small-table`: 200,000 hashes of six fields with one 1,822-byte value (the long value forces a hash table at six fields), `used_memory` and RSS a hash (`used_per_key_small_table` 1 %, `rss_per_key_small_table` 10 %) and its encoding recorded exactly; recorded on a D8s_v5 with the default-features (glibc) candidate and the v1.2.2 and Redis 8.10.2 binaries (`results/s19-b510-d8s_v5`; the `small-table` case and a re-record of the rest in `results/pr-1067-19-record`); `min_cpus=8`, recorded on a `Standard_D8s_v5`: runs with `--min-cpus-only` on one (the D4s_v5 run does not run it) |
 | `20-envoy-ratelimit` | #849 | envoyproxy/ratelimit's pipelined `INCRBY` + `EXPIRE` pair on one key (memtier_benchmark, `--pipeline 2 --transaction`, 100,000 keys) at 200 and 500 connections: ops/s against Redis, p99 shown beside it, and keys left without a TTL (must be 0); on Linux the server and the client are pinned to separate halves of the CPUs; recorded on a `Standard_D8s_v5` (see [the run](#recorded-run-suite-20)) |
 | `21-list-memory` | #297 (step 3) | `used_memory` per list element, 1,000,000 32-byte elements in lists of 10, 100, 1,000 and 100,000, packed in chunks; the same made plain (an element over 1,024 bytes pushed and popped first) as guard rows; the same sizes with 6-byte elements (job ids); one list of short elements as a queue leaves it: BullMQ's wait list (ids 1 to 200,000 pushed one `LPUSH` at a time), 200,000 ids after ten full rotations (`LPUSH` one, `RPOP` one), and 1,000,000 drained to 100,000 three times, with `MEMORY USAGE` over the growth of `used_memory` beside each (info); `OBJECT ENCODING` of each size recorded exactly |
 | `22-scan-large-count` | #884 | Argo CD's `SCAN <cursor> MATCH revoked-token\|* COUNT 10000` over 40,000 keys of 50 KB that it never matches (`--threads 4`): microseconds a call, client side and the server's own (`INFO commandstats`), calls and keys returned (exactly 0) for a full iteration, and the p99 of four `PING` probes while four other connections loop the same `SCAN` |
@@ -47,7 +47,7 @@ and why.
 | `28-ft-hnsw` | #760 | `FT.CREATE ... VECTOR HNSW` (384-d, COSINE, M 16, EF_CONSTRUCTION 200) and 50,000 random documents written by one client in pipelines of 1,000: documents a second until all are in the graph (FT.INFO `hnsw_backlog` 0); recall@10 against exact and one client's KNN q/s and p99 at `EF_RUNTIME 100`; RSS a document. `pipeline`: the candidate as it starts (`search-index-threads auto`: no helper on the D4s_v5, below 8 CPUs), build within 10 % and at most 1.05x slower than v1.2.2 in the same session. `pipeline-n3`: the candidate with `--search-index-threads 3` (`auto` on 8 CPUs), build within 10 %, 60 % of the gain over v1.2.2 and at most 1.5x Redis's time when `REGRESS_REDISEARCH_SO` points at the query engine module. Both: q/s within 10 %, recall within 2 %, RSS 5 %. `beside` (`--threads 2`, the server on CPUs 0 and 2, so `auto` starts no helper; memtier GET/SET on 1, the loading client and a KNN probe over 8 connections on 3; 20,000 documents, then five rounds of 20 s): GET/SET p99 beside the build and the probe's fastest connection's KNN p50 beside the ingest, each at most 2x v1.2.2's in the same session and within its recorded value (50 % + 0.5 ms, 30 % + 0.2 ms); documents and GET/SET a second shown. Needs memtier_benchmark. Recorded on a D4s_v5 (`results/pr-942-d4s_v5-r3`) |
 | `29-unpipelined-commands` | 1.3.0 regression, never released | an API gateway's per-request commands (Tyk's) sent one at a time from 64 connections (`redis-benchmark -c 64`, no `-P`), io_uring and Tokio, against `--threads 1` (`uring1`, `tokio1`) and `--threads 2` (`uring2`, `tokio2`): `SET` of 385 bytes, `GET`, `INCR`, `PTTL`, `PUBLISH` of 177 bytes to no subscriber, a second each from the server's own `total_commands_processed`; the server pinned to its first CPUs, the client to the next (at most 6). Gate: each rate at most 1.05x worse than v1.2.2 in the same session; a row where the client used 95 % of its CPUs is shown, not gated (on a `Standard_D4s_v5`, the two-worker rows); `min_cpus=4`: not run on a smaller machine |
 | `30-script-call-cost` | #901 | server CPU per call and calls a second of short scripts by `EVALSHA` (`redis-benchmark`, 32 connections, one KiviDB worker): Tyk's sliding-log limiter over 5,000 keys of 144 members, the compare-and-delete lock release of #880 on keys another owner holds, and `return 1`, each also with its keys under a hash tag. Needs a `lua,tls` candidate (`--candidate-full`, #921). Gates: CPU per call within 10 % of the recorded value and at most 0.93x v1.2.2's for Tyk, 1.03x for the others; calls a second 10 % |
-| `31-zset-memory` | #825, #297 (step 4), #875 (storage half) | `used_memory` per sorted-set member, once settled, 1,000,000 members in sets of 10, 100, 128, 129 and 1,000, and one set each of 100,000 and 3,000,000: 14-byte members (`membr:<i>`), scores whole (`int`) or with a fraction (`float`); `OBJECT ENCODING` of each size recorded exactly (`listpack` up to 128, `skiplist` past it); every size keeps 60 % of its gain over v1.2.2; recorded on a D8s_v5 (`results/s31-branch-d8s_v5`) |
+| `31-zset-memory` | #825, #297 (step 4), #875 (storage half) | `used_memory` per sorted-set member, once settled, 1,000,000 members in sets of 10, 100, 128, 129 and 1,000, and one set each of 100,000 and 3,000,000: 14-byte members (`membr:<i>`), scores whole (`int`) or with a fraction (`float`); `OBJECT ENCODING` of each size recorded exactly (`listpack` up to 128, `skiplist` past it); every size keeps 60 % of its gain over v1.2.2; recorded on a D8s_v5 (`results/s31-branch-d8s_v5`); `min_cpus=8`, recorded on a `Standard_D8s_v5`: runs with `--min-cpus-only` on one (the D4s_v5 run does not run it) |
 | `32-default-threads` | #903 | the default worker count itself: unpipelined `GET` (50 connections), `SET` pipeline 16, suite 05's `XADD` and suite 23's pattern fan-out, each with no `--threads` and with every explicit count from 1 to the CPUs, server and clients sharing the machine; `<row>_default_vs_best` (default / best) recorded but informational (the default is half the CPUs, rounded up, since the change that re-recorded it; it may become a gate at 0.90); `pubsub_lost` exact |
 | `33-ft-aggregate-groupby` | #761 | #761's 2,000,000 hashes (`name TEXT email TAG communityNumber NUMERIC age NUMERIC`, pipelines of 2,000): `FT.AGGREGATE userIdx * GROUPBY 1 @communityNumber REDUCE COUNT 0 AS n LIMIT 0 10`, the same with `REDUCE AVG 1 @age` and `SORTBY 2 @n DESC`, and the first over `@age:[20 40]`: median ms of 5 after a warm-up, and the reply's group total (exactly 1000); `used_memory` and RSS once loaded, the peak RSS (`VmHWM`) after the queries, and FT.INFO's memory parts as info rows. v1.2.2 and the candidate only: the VM image's Redis has no Query Engine |
 | `34-kong-ratelimit` | #849 | Kong's rate-limiting plugin with `policy: redis`: its per-request script (`incr`, and `expire` when the count is 1; Kong 3.9.4's `usage()`, verbatim) sent as Kong sends it (`EVAL` with the script text) and by `EVALSHA`, on one key, `ratelimit:<route>:<service>:<identifier>:<period_date>:minute`, from memtier_benchmark at 200 and 500 connections over 100,000 identifiers; with the key as Kong builds it (`plain`) and with the identifier under a hash tag (`tag`), in two configurations: `default` (`lua-parallel-scripts yes`) and `serial` (`lua-parallel-scripts no` on KiviDB). ops/s against Redis, p99 shown, keys left without a TTL (must be 0); every call's key checked under MONITOR first, for each way of calling. Gates: at least 1.2x Redis at 200 connections and 1.3x at 500 in every configuration and key form. Needs 8 vCPUs and the `lua,tls` builds (`--candidate-full`) |
@@ -72,10 +72,13 @@ and why.
 | `53-large-string-writes` | #1027, #1031, #1016, #1065 | one string of 64 MiB a case (`SETRANGE k 67108863 a`), one connection, one call at a time (2,000 calls a round; v1.2.2, which copies the string on every call: 10), 3 rounds: a `SETBIT` that leaves the bit as it is and a `BITFIELD ... GET u8` (#1027), a `SETBIT` that changes a bit, by turns set and cleared (#1031), `APPEND` of 3 bytes and of 1 KiB (#1016), and `SETRANGE` of 3 bytes at the string's end and 1 KiB past it (#1065): the server's own microseconds a call (`INFO commandstats`) and the client's wall time a call, median of the rounds; `bad_replies` and the lengths the appends and `SETRANGE`s end at. Gates in the same session, with fixed margins: every server time at most 0.01x v1.2.2's (100x faster: v1.2.2 takes 30-130 ms a call, the candidate one or two microseconds), every wall time at most 0.05x v1.2.2's and at most 2x Redis's; no gate on the server times against Redis's (both about a microsecond, on a clock of whole microseconds); `bad_replies` exactly 0 and the lengths as recorded. Recorded through `run-all.sh --candidate <default build> --only 53 --record` on a `Standard_D4s_v5` (`results/pr-1065-53-record`: all seven cases, with the `SETRANGE` ones, from the PR's head built by rustc 1.100.0; the five earlier cases are in `results/pr-append-53-record`) |
 | `54-yii2-mutex` | #1049 | yii2-redis's `Mutex` cycle: `SET <lock> <token> NX PX 30000`, then the release, `EVAL` of the compare-and-delete with the script's text every time, on a lock of the connection's own (no hash tag), from 32 connections one command at a time each (`lib/mutex_load.c`, one thread a connection; needs a C compiler); the calls checked under MONITOR first. `--threads 4` (Redis `--io-threads 4`) on the first half of the CPUs, the load on the other: commands a second, the `EVAL` and `SET` p50 and p99, the server's CPUs, median of 3 rounds of 10 s; the candidate must run 90 % of the releases beside others. Gates in the same session: commands a second at least 1.2x Redis's and 1.6x v1.2.2's, and within 10 % of recorded; the `EVAL` p50 at most 0.9x and its p99 at most 1.1x Redis's. Needs the `lua,tls` builds (`--candidate-full`); `min_cpus=8`, recorded on a `Standard_D8s_v5` (`results/pr-1049-54-final`) |
 | `55-idle-connection-memory` | idle connections | 10,000 connections opened from one client and left idle, on Tokio and on io_uring, each a configuration: ones that send nothing (`*-idle`) and ones that send one `PING` (`*-ping`); `used_memory` and VmRSS growth a connection, 5 s after the last went idle, with Redis's figure beside it; `CONFIG SET maxclients 20000` first. Gates: `used_per_conn` within 5 % (or 256 B) of recorded and at least 60 % of the recorded gain over v1.2.2; `rss_per_conn` within 10 % (or 1 KiB); `clients` as recorded. Recorded through `run-all.sh --candidate <default build> --only 55 --record` on a `Standard_D4s_v5` (`results/idle-connections-55-d4s_v5`) |
-| `56-burst-between-commands` | idle connections, the read buffer kept | one connection, on io_uring and on Tokio, each a configuration (`--threads 2`): 2,000 cycles of a pipelined burst of 400 `SET`s of 100 B (about 50 KiB in one write) then 4 `GET`s one at a time; and 200 `SET`s of an 8 KiB value sent in 2 KiB pieces 2 ms apart. The server's reads a burst (INFO `total_reads_processed`, less the `GET`s'), and its CPU time a burst cycle and a slow request (every thread's schedstat, shown). Gates: `burst_reads` within 0.25 of recorded and at most 1.1x v1.2.2's in the same session (a read buffer given back between bursts makes each burst one read more). Recorded on a `Standard_D8s_v5` (`results/buffer-reuse-56-d8s_v5`) |
+| `56-burst-between-commands` | idle connections, the read buffer kept | one connection, on io_uring and on Tokio, each a configuration (`--threads 2`): 2,000 cycles of a pipelined burst of 400 `SET`s of 100 B (about 50 KiB in one write) then 4 `GET`s one at a time; and 200 `SET`s of an 8 KiB value sent in 2 KiB pieces 2 ms apart. The server's reads a burst (INFO `total_reads_processed`, less the `GET`s'), and its CPU time a burst cycle and a slow request (every thread's schedstat, shown). Gates: `burst_reads` within 0.25 of recorded and at most 1.1x v1.2.2's in the same session (a read buffer given back between bursts makes each burst one read more). Recorded on a `Standard_D8s_v5` (`results/buffer-reuse-56-d8s_v5`); `min_cpus=8`, recorded on a `Standard_D8s_v5`: runs with `--min-cpus-only` on one (the D4s_v5 run does not run it) |
 | `57-xinfo-stream-nodes` | #1086 | `XINFO STREAM` on a long fresh stream (not reloaded: a reloaded stream has no recorded node starts), `--threads 4`, one connection, one call at a time (20 warm-up calls, then 200): the client's mean and p99 ms a call and the server's microseconds a call (`INFO commandstats`); `redis-benchmark -c 1 -n 2000 XADD s * f <value>` alone and while another connection sends `XINFO STREAM` back to back: the mean, p99 and longest `XADD`; `radix-tree-keys` after the load. `s1m`: 1,000,000 entries `f v` (10,000 nodes), all three engines. `per-node`: 100,000 entries of a 2 KiB value, one node each under the default `stream-node-max-bytes 4096`, the candidate only. Gates: `xinfo_srv_us` at most twice the recorded value or 20 us more (it varies by a factor of two between runs: 3 to 6 us at 10,000 nodes, 4 to 8 us at 100,000; a count over every node takes hundreds of microseconds) in both; for `s1m` also at most 0.05x v1.2.2's, `xinfo_avg_ms` at most 0.1x v1.2.2's and 3x Redis's, `xadd_beside_p99_ms` at most 0.2x v1.2.2's; `xinfo_beside_calls` at least 5 and `radix_tree_keys` exactly as recorded. Recorded through `run-all.sh --candidate <default build> --only 57 --record` on a `Standard_D4s_v5` (`results/xinfo-nodes-57-d4s_v5`: `s1m` 6.2 us a call against v1.2.2's 29,219 us and Redis's 2.7 us, the client's mean 0.107 ms against 29.6 ms, the `XADD` p99 beside the polling 0.063 ms against 29.9 ms; `per-node` 7.1 us) |
 | `58-rss-per-key` | #1102 | #1102's datasets: values of 4 KB (and of 1.5 to 12 KB, seeded) under `k:<n>` beside as many 16-byte values under `e:<n>`, 10,000, 50,000 and 200,000 of each, and an idle server; `SET`s 500 a pipeline from one connection; `10k-mixed-conns` then opens 500 connections at once, 3 times, sends 20 `GET`s on each, reads every reply and closes them; each on the default build (glibc) and on the `lua,tls` builds (`full-*`, mimalloc; needs `--candidate-full`): VmRSS 3 s after the load, and VmRSS over `used_memory`. Gates: `rss_over_used` within 5 % of recorded, `rss_mb` at most 1.1x Redis's in the same session (`*-conns` too), and for `full-*` `rss_over_used` keeping 60 % of the recorded gain over v1.2.2; idle `rss_mb` within 10 % (or 2 MiB) of recorded. Recorded through `run-all.sh --candidate <default build> --candidate-full <lua,tls build> --only 58 --record` on a `Standard_D4s_v5` (see [the run](#recorded-run-suite-58)) |
 | `59-zremrangebylex` | #1111 | one sorted set of 10,000, 100,000 and 1,000,000 members (`membr:<8 digits>`, all at score 0, `--threads 2`): `ZREMRANGEBYLEX` of a range between two neighbours (nothing removed) and of ten members (put back by a `ZADD` that is not timed), from one connection, one call at a time, 3 rounds; the client's wall time a call and the server's microseconds a call (`INFO commandstats`). Gates: `bad_replies` exactly 0, `zcard`/`zcard_after` exact; at 100,000 and 1,000,000 members the wall time a call at least 4x / 60x faster than v1.2.2's in the same session and at most 2x Redis's. Shown: the server-time rows and every row at 10,000. Recorded on a D4s_v5 (`results/pr-1111-59-d4s_v5`) |
+| `60-instruction-counts` | #21, #867, #889, #894, #764, #875, search clock | instructions per command, whole server, under callgrind (`scripts/perf/measure.sh`, Tokio loop, one worker, pipeline 16, `CMP=plain`): `core` (GET and SET of 100 B and 1 KB, INCR, DEL, LPUSH, RPUSH, LPOP: #867), `stream` (SET with no backlog, with a kept one, with a replica, with the AOF: #894), `access` (GET, SET, INCR, HGET, LPUSH, LPOP, a 16-key MGET with `key-access-tracking no` and `yes`, and the percentage `yes` adds: #21), `tags` (hash-tag look of a Lua build: #889), `sets`, `hashes`, `zsets` (commands by form and size: #764, #875), `search` (`../search-clock/run.sh`: FT.SEARCH and FT.AGGREGATE per query, with and without a field TTL). Counts do not move with the host: every count within 2 % of recorded (the search rows 1 %), `access_overhead_pct_*` (what `key-access-tracking yes` adds to a command) at most 3. v1.2.2 runs beside the candidate in `core`, `stream`, `tags`, `hashes` and `zsets`, so the gain each note names is in the recorded values. Needs valgrind, perl and `redis-tools` (7.0.x `redis-benchmark`); a D4s_v5, recorded with the candidate built by rustc 1.100.0 (see [the run](#recorded-run-suites-38-60-61-and-62)) |
+| `61-eviction-soak` | #520, #824 | `../eviction-soak/soak.sh`: a master with the AOF (`everysec`) and a replica, `maxmemory 512mb` set once the dataset is past it, ten minutes of memtier `SET`/`GET` pipelined and not, `HSET` + `HEXPIRE` traffic and `redis-benchmark` pushes and adds to lists, sets, hashes and sorted sets at once; `allkeys-lfu` and `allkeys-lru`, the candidate only, `--threads 2`. Gates: `oom` (`errorstat_OOM` after the limit was set) exactly 0, `evicted` at least 1, `writes` at least 1,000,000; the guard's log lines and the longest overshoot of the limit are shown. Needs memtier_benchmark; about 13 minutes a policy (see [the run](#recorded-run-suites-38-60-61-and-62)) |
+| `62-probabilistic-types` | docs/PERFORMANCE.md, "Probabilistic types on one key" | `CMS.INCRBY`/`CMS.QUERY`, `TOPK.ADD`/`TOPK.QUERY`, `CF.ADD` (random items: `redis-benchmark` stops at the first error reply and both engines' cuckoo filters refuse one item after 125 copies)/`CF.EXISTS` and `TDIGEST.ADD`/`TDIGEST.QUANTILE` on one key of each type, `redis-benchmark -P 16 -c 50`, 3 rounds of 8 s, the median; the candidate `--threads 2`, Redis 8.10.2 one thread with `redisbloom.so` (`REGRESS_REDISBLOOM_SO`, from the `redis:8.10.2` image; without it Redis's rows are left out). v1.2.2 has none of these commands. Gates: a rate within 10 % of recorded and, against Redis in the same session, at most the factor in the suite (the recorded one with 5 to 15 % to spare, 1.5 for `TOPK.ADD`) (see [the run](#recorded-run-suites-38-60-61-and-62)) |
 
 ## Running it
 
@@ -2026,15 +2029,119 @@ the same session, against Redis's 130.5, and fails that gate. Earlier recordings
 `results/rss-58-d4s_v5` (the first `*-conns` rows) and `results/rss-58-d4s_v5-rec2` (before
 them). A run takes about 2.5 minutes.
 
+## Recorded run, suites 38, 60, 61 and 62
+
+Run 2026-12-02 on master `21c21724`, built by rustc 1.100.0 (the version v1.2.2's
+release binaries were built by) into the default build and the `lua,tls` build; the
+reference is the v1.2.2 release tarball, Redis 8.10.2 the source build of the VM image
+(`/opt/redis-8.10.2`). `--record` writes `baseline.json`; only the rows of these four suites
+were added to it (`results/gategaps-38-d8s_v5`, `results/gategaps-60-d4s_v5`,
+`results/gategaps-61-d4s_v5`, `results/gategaps-62-d4s_v5`; each holds `env.json`,
+`summary.json` and the run's raw data in `raw.tar.gz`).
+
+**Suites 04, 19, 31 and 56** were recorded on a `Standard_D8s_v5` and now declare
+`min_cpus=8`, so the D4s_v5 run of the release gate does not run them (it would call
+them `INVALID`: the VM size differs from the recorded one) and the D8s_v5 run does
+(`results/gategaps-minc-check-d8s_v5`: all 186 rows of the four judged, none
+`INVALID`; `lib/test_baseline_machines.py` keeps the two in step).
+
+**Suite 38** (Centrifuge history scripts, `Standard_D8s_v5`, 20 gated rows, 12 minutes a run;
+`--only 38 --candidate-full --record`): list and stream calls a second in `threads4` and
+`default`, each within 10 % of recorded. `threads4`, one call at a time from 16 connections:
+
+| metric | v1.2.2 | candidate | Redis 8.10.2 |
+|---|---:|---:|---:|
+| `list_read_one_per_s` | 57,079 | 89,833 | 69,748 |
+| `list_add_one_per_s` | 47,976 | 64,787 | 59,359 |
+| `stream_add_one_per_s` | 46,364 | 61,294 | 47,749 |
+| `xrange_one_per_s` | 27,695 | 63,790 | 44,073 |
+| `xrevrange_one_per_s` | 27,368 | 63,809 | 43,683 |
+
+A second run (`results/gategaps-38-verify-d8s_v5`) judged against the recorded rows: `ok`.
+Suite 29 stays unrecorded on purpose (see [suite 29](#recorded-run-suite-29)): every one of
+its gates is against v1.2.2 in the same session, and the release gate judges such a suite
+without recorded values.
+
+**Suite 60** (a `Standard_D4s_v5`, 124 rows, 19 minutes a run; v1.2.2's release binary and the
+candidate's, both stripped, so the counts are of the shipped code). Instructions per
+command, candidate against v1.2.2 (Tokio loop, pipeline 16):
+
+| row | v1.2.2 | candidate | |
+|---|---:|---:|---|
+| `GET` 100 B / `SET` 100 B | 2,925 / 3,642 | 2,888 / 3,564 | 37 / 78 fewer (#867) |
+| `SET` 100 B, backlog kept / replica attached | 7,234 / 8,369 | 4,610 / 5,020 | 0.64x / 0.60x (#894) |
+| `GET` / `SET` untagged, Lua build | 3,082 / 3,912 | 2,825 / 3,649 | 257 / 263 fewer (#889) |
+| `HGETALL` of 10 / 128 / 100,000 fields | 11,613 / 100,892 / 75.4M | 6,978 / 43,610 / 28.9M | 0.60x / 0.43x / 0.38x |
+| `ZRANK` / `ZRANGE` of 10 from a random rank, 100,000 members | 831,582 / 1,042,782 | 4,027 / 7,424 | 0.005x / 0.007x (#875) |
+| `ZRANGEBYLEX` / `ZLEXCOUNT` on equal scores, 100,000 members | 8.30M / 22.6M | 10,583 / 8,641 | #875 |
+
+`key-access-tracking yes` adds 0.62 % (a 16-key `MGET`) to 2.43 % (`GET` of 100 B) over
+`no`: 1.7 to 1.9 % for `INCR`, `HGET`, `LPUSH`, `LPOP`, 1.9 % for `SET`, 1.9 % for `GET` of 1 KB. That
+is more than the notes' "about 1.5 % of a pipelined `GET`" (+1.01 % and +1.52 %): the same
+rows under the I/O loop of those notes (`--io-model uring`) give 2.2 % for `GET` and `SET` of
+100 B (3,071 and 3,757 instructions with it off, 3,141 and 3,820 on), so it is not the loop.
+The gate is 3 %, the ceiling of what the setting may add; the notes' figure is not what a
+run of this suite gives.
+
+Two runs of one binary (`results/gategaps-60-d4s_v5` and the run before it, `-run1`) differ by under
+1 % for 175 of the 184 values (v1.2.2's and the candidate's), by up to 4.6 % for `GET` of 1 KB and for sorted sets of 100,000
+members (their skiplist levels are drawn at random), and by under 0.06 % for the search rows.
+Hence 3 % for a row, 5 % for those two kinds, 1 % for the search rows. A third run
+(`results/gategaps-60-verify-d4s_v5`) was judged against the recorded rows:
+`ok`, 124 rows, none failed; of the 115 counts the largest differences from the recorded value
+were +1.35 % (`ZRANK`, 128 members), +1.25 %, +1.21 % and +1.19 % (sorted sets of 100,000), the
+rest under 0.65 %.
+
+**Suite 61** (a `Standard_D4s_v5`, `--threads 2`, 13 minutes a policy, ten minutes of load after
+the limit is set; the candidate only):
+
+| policy | run | OOM replies | evicted | writes | guard lines | `peak_over_held` |
+|---|---|---:|---:|---:|---:|---:|
+| `allkeys-lfu` | recorded (`results/gategaps-61-d4s_v5`) | **2** | 34.9M | 55.1M | 0 | 0.20 MB |
+| `allkeys-lfu` | again (`results/gategaps-61-run2-d4s_v5`) | **3** | 35.5M | 57.6M | 0 | 0.18 MB |
+| `allkeys-lru` | recorded | 0 | 37.8M | 63.1M | 0 | 0.10 MB |
+| `allkeys-lru` | again | 0 | 36.1M | 61.1M | 0 | 0.29 MB |
+
+Under `allkeys-lru` no write was refused, as the notes say. Under `allkeys-lfu` two runs of master
+`21c21724` refused 2 and 3 writes with OOM in 55-58 million, the count the eviction soak README gives
+for master before #824 (2 and 3 in 55M), where the fix's rows say 0. In the first run the server
+logged "maxmemory ... reached and nothing more can be evicted ... write commands are refused with
+OOM" with about 440,000 keys in the keyspace. The recorded `oom` row therefore holds the measured 2
+and keeps its gate at exactly 0: the release gate fails on it until `allkeys-lfu` refuses nothing
+again.
+
+**Suite 62** (a `Standard_D4s_v5`, 8 rows, 6.5 minutes a run, the candidate with `--threads 2`, Redis
+with `redisbloom.so` from the `redis:8.10.2` image): commands a second of one command at a time on
+one key, `redis-benchmark -P 16 -c 50`, the median of 3 rounds of 8 s, Redis's rate beside:
+
+| row | candidate | Redis 8.10.2 | Redis / candidate (gate) |
+|---|---:|---:|---|
+| `CMS.INCRBY` | 1,032,857 | 1,013,354 | 0.98 (at most 1.1) |
+| `CMS.QUERY` | 1,086,165 | 1,116,289 | 1.03 (1.15) |
+| `TOPK.ADD` | 854,046 | 1,112,866 | 1.30 (1.5) |
+| `TOPK.QUERY` | 1,124,135 | 1,157,755 | 1.03 (1.2) |
+| `CF.ADD`, random items | 834,185 | 847,458 | 1.02 (1.15) |
+| `CF.EXISTS` | 1,208,834 | 1,144,041 | 0.95 (1.05) |
+| `TDIGEST.ADD` | 1,030,879 | 1,007,829 | 0.98 (1.2) |
+| `TDIGEST.QUANTILE` | 1,034,635 | 965,498 | 0.93 (1.1) |
+
+These are not the figures of the table in docs/PERFORMANCE.md (2026-11-19: `CMS.INCRBY`
++15 %, `TOPK.ADD` -37 %, `CF.ADD` -48 %, `TDIGEST.ADD` -27 %): here the candidate runs 0.85M to
+1.2M for every row, `CMS.INCRBY` is level with Redis, and `TOPK.ADD` is 23 % behind. The
+cuckoo filter row is of random items, because `CF.ADD` of one item fails after 125
+copies (in both engines) and `redis-benchmark` stops at the first error.
+
 ## Not covered
 
 Every row of the gains table in `docs/PERFORMANCE.md` has a suite here (01-13; 14 is #759 and 15 is #758, after that table).
 From its costs table, these are not re-measured by this suite:
 
-- Instructions per command from callgrind (`GET`/`SET` within 0.1 % for #724,
-  the stream commands of #683): that is `scripts/perf/run.sh`, which needs its
-  valgrind container. The stream costs are covered here as `redis-benchmark`
-  rates (`05` cost rows), which catch a large loss, not a 3-7 % one.
+- Instructions per command: suite `60` counts the rows it lists (`core`, `stream`, `access`,
+  `tags`, `sets`, `hashes`, `zsets` and the search clock). What `scripts/perf/run.sh` measures
+  beyond them (the `-EXEC` rows, TTLs and `maxmemory-policy` variants, ACL, JSON, `LRANGE`,
+  collections of 1,000,000 members, the stream commands of #683, `GET`/`SET` within 0.1 % for
+  #724) is not gated; `05`'s `redis-benchmark` rates catch a large loss on the stream commands,
+  not a 3-7 % one.
 - The load of 3.2M out-of-order stream entries (#683: 0.82 s to 2.0 s): it
   needs the crafted snapshot the PR made, which is not in the repository.
 - `EVALSHA` of a script of 20 `string.format` calls (#768: -4.4 %): it needs

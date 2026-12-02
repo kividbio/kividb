@@ -254,9 +254,11 @@ jobs:
       matrix:
         machine: ${{ fromJSON(needs.plan.outputs.machines) }}
     runs-on: ubuntu-latest
-    # Two builds (default and lua,tls; fat LTO on 4 vCPUs) + the suites
-    # (about 13 minutes, 21 with `full`, plus suite 25's scripts).
-    timeout-minutes: 180
+    # Two builds (default and lua,tls; fat LTO on 4 vCPUs, about 25 minutes) + the suites:
+    # the D4s_v5 leg's 42 suites take about 3.5 hours with `full` (the callgrind suite 60 19
+    # minutes, the eviction soak 61 26), the D8s_v5 leg's 20 about 5 hours: the longest a
+    # GitHub-hosted job may run is 360 minutes.
+    timeout-minutes: 355
     env:
       HOST: ${{ matrix.machine == 'big' && needs.create_big.outputs.host || needs.create.outputs.host }}
       SSH_OPTS: -o StrictHostKeyChecking=no -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=10
@@ -338,9 +340,11 @@ jobs:
           git -C cand -c core.autocrlf=false archive --format=tar HEAD > cand.tar
           # The suite and the harnesses next to it that suites run:
           # 09-vector-sets runs <suite>/../vector-sets/bench.py, 10-redisvl
-          # runs benchmarks/redisvl-compat (without them both fail, INVALID).
+          # runs benchmarks/redisvl-compat (without them both fail, INVALID);
+          # 60-instruction-counts runs scripts/perf/measure.sh and
+          # <suite>/../search-clock, 61-eviction-soak <suite>/../eviction-soak.
           extra=()
-          for d in "$(dirname "$DIR")/vector-sets" benchmarks/redisvl-compat; do
+          for d in "$(dirname "$DIR")/vector-sets" benchmarks/redisvl-compat scripts/perf                    "$(dirname "$DIR")/search-clock" "$(dirname "$DIR")/eviction-soak"; do
             [[ -d "harness/$d" ]] && extra+=("$d")
           done
           tar -C harness -cf harness.tar "$DIR" "${extra[@]}"
@@ -367,7 +371,7 @@ jobs:
             code=125
           fi
           dead=0
-          for i in $(seq 1 170); do
+          for i in $(seq 1 345); do
             [[ -z "$code" ]] || break
             sleep 60
             # [r] keeps pgrep from matching this very command line. No run.exit

@@ -13,6 +13,7 @@
 #   POLICY=allkeys-lfu  or allkeys-lru
 #   REPLICA=1           a replica with AOF on (0: none)
 #   PORT=7400           master; the replica is PORT+1
+#   THREADS=            --threads of the master and the replica (default: the server's own)
 #   OUT=./soak-<label>  logs, samples and the result line
 #
 # Needs memtier_benchmark, redis-cli and redis-benchmark on the PATH. Prints
@@ -47,7 +48,7 @@ trap cleanup EXIT
 start() { # dir port extra...
   local dir=$1 port=$2; shift 2
   (cd "$dir" && exec "$BIN" --port "$port" --bind 127.0.0.1 --protected-mode no \
-    --aof --appendfsync everysec "$@" > server.log 2>&1) &
+    --aof --appendfsync everysec ${THREADS:+--threads "$THREADS"} "$@" > server.log 2>&1) &
   pids+=($!)
   for _ in $(seq 100); do redis-cli -p "$port" ping 2>/dev/null | grep -q PONG && return; sleep 0.2; done
   echo "server on $port did not start" >&2; tail -5 "$dir/server.log" >&2; exit 1
