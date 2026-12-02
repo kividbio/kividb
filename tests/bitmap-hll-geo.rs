@@ -1575,6 +1575,70 @@ fn imported_sparse_values_in_each_write_format() {
     assert_eq!(cases, 18);
 }
 
+// Each encoding under each format set at run time: what the next write leaves.
+#[test]
+fn a_format_set_at_run_time_applies_to_the_next_changing_write() {
+    let mut c = sparse_server();
+    for (key, value) in [
+        ("legacy-abcd", LEGACY_HLL_ABCD),
+        ("redis-abcd", REDIS_HLL_DENSE_ABCD),
+    ] {
+        assert!(c.cmd(&[b"SET", key.as_bytes(), value]).is_ok());
+    }
+    let existing: [(&str, &[u8]); 3] = [
+        ("legacy dense", LEGACY_HLL_ABC),
+        ("redis dense", REDIS_HLL_DENSE_ABC),
+        ("redis sparse", REDIS_HLL_SPARSE),
+    ];
+    for format in ["legacy", "redis", "redis-sparse"] {
+        assert!(
+            c.cmds(&["CONFIG", "SET", "hll-write-format", format])
+                .is_ok()
+        );
+        for (encoding, value) in existing {
+            let what = format!("{encoding} in {format}");
+            assert!(c.cmd(&[b"SET", b"k", value]).is_ok());
+            assert_eq!(c.cmds(&["PFADD", "k", "a"]).as_int(), 0, "{what}");
+            assert_eq!(
+                get_blob(&mut c, "k"),
+                value,
+                "{what}: a no-op keeps the bytes"
+            );
+
+            assert_eq!(c.cmds(&["PFADD", "k", "d"]).as_int(), 1, "{what}");
+            let written = get_blob(&mut c, "k");
+            let (byte, sparse, same_as) = match (encoding, format) {
+                ("legacy dense", _) => (1, false, "legacy-abcd"),
+                ("redis sparse", "redis-sparse") => (1, true, "redis-abcd"),
+                _ => (0, false, "redis-abcd"),
+            };
+            assert_eq!(written[4], byte, "{what}");
+            assert_eq!(written.len() < 12304, sparse, "{what}");
+            assert_eq!(
+                registers_of(&mut c, "k"),
+                registers_of(&mut c, same_as),
+                "{what}"
+            );
+        }
+
+        assert_eq!(c.cmds(&["DEL", "k"]).as_int(), 1);
+        assert_eq!(c.cmds(&["PFADD", "k", "a", "b", "c", "d"]).as_int(), 1);
+        let created = get_blob(&mut c, "k");
+        let (byte, sparse, same_as) = match format {
+            "legacy" => (1, false, "legacy-abcd"),
+            "redis" => (0, false, "redis-abcd"),
+            _ => (1, true, "redis-abcd"),
+        };
+        assert_eq!(created[4], byte, "new key in {format}");
+        assert_eq!(created.len() < 12304, sparse, "new key in {format}");
+        assert_eq!(
+            registers_of(&mut c, "k"),
+            registers_of(&mut c, same_as),
+            "new key in {format}"
+        );
+    }
+}
+
 // GET as merge lines record it: "nil", or long sparse values by their hash too.
 fn merge_recorded(c: &mut Conn, key: &str) -> String {
     match c.cmds(&["GET", key]) {

@@ -475,6 +475,9 @@ fn hll_settings_survive_rewrite_and_restart() {
     let mut c = Conn::connect(port);
     assert_eq!(get(&mut c, "hll-write-format"), "redis-sparse");
     assert_eq!(get(&mut c, "hll-sparse-max-bytes"), "1024");
+    let reply = c.cmds(&["PFADD", "hll", "a", "b", "c"]);
+    assert!(matches!(reply, RespValue::Integer(1)), "{reply:?}");
+    assert_eq!(c.cmds(&["PFDEBUG", "ENCODING", "hll"]).as_str(), "sparse");
     drop(c);
     server.kill().unwrap();
     let _ = server.wait();
