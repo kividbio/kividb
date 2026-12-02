@@ -576,91 +576,134 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let now = expire_before(ctx, key);
             let db_ref = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db_ref, key);
-            let map = read_lock!(shard);
+            let ceiling = crate::commands::random_picks::ceiling(ctx);
 
-            match map.get(key) {
-                Some(v) if matches!(v, ValueRef::Hash(_) | ValueRef::HashEx(_)) => {
-                    // Get a borrow into the field map regardless of variant.
-                    let plain_guard;
-                    let ex_guard;
-                    let ex_view;
-                    let inner: &crate::types::HashFields = match v {
-                        ValueRef::Hash(h) => {
-                            plain_guard = h.read();
-                            &plain_guard
-                        }
-                        ValueRef::HashEx(hx) => {
-                            ex_guard = hx.read();
-                            ex_view = visible(ctx, &ex_guard, now);
-                            &ex_view
-                        }
-                        _ => unreachable!(),
-                    };
-                    crate::stats::record_hit();
-                    if inner.is_empty() {
-                        return Some(none);
-                    }
+            // Everything is answered under the lock but more picks than the
+            // hash has fields: those are made from a copy of its fields,
+            // once the lock is let go (`random_picks`).
+            let (copy, picks, entries) = 'locked: {
+                let map = read_lock!(shard);
 
-                    // No count arg — return single random field name
-                    let mut rng = rand::thread_rng();
-                    let Some(count) = count else {
-                        let (field, _) = inner.random(&mut rng).expect("not empty");
-                        return Some(resp_bulk(field));
-                    };
-                    let push =
-                        |result: &mut Vec<Vec<u8>>, f: &[u8], v: crate::hash_fields::Value<'_>| {
-                            if pairs {
-                                result.push(resp_array(vec![resp_bulk(f), resp_bulk(&v)]));
-                            } else {
-                                result.push(resp_bulk(f));
-                                if with_values {
-                                    result.push(resp_bulk(&v));
-                                }
+                match map.get(key) {
+                    Some(v) if matches!(v, ValueRef::Hash(_) | ValueRef::HashEx(_)) => {
+                        // Get a borrow into the field map regardless of variant.
+                        let plain_guard;
+                        let ex_guard;
+                        let ex_view;
+                        let inner: &crate::types::HashFields = match v {
+                            ValueRef::Hash(h) => {
+                                plain_guard = h.read();
+                                &plain_guard
                             }
+                            ValueRef::HashEx(hx) => {
+                                ex_guard = hx.read();
+                                ex_view = visible(ctx, &ex_guard, now);
+                                &ex_view
+                            }
+                            _ => unreachable!(),
                         };
-
-                    let len = inner.len();
-
-                    // Positive count: unique fields up to count
-                    // Negative count: allow repeats, abs(count) total
-                    let mut result: Vec<Vec<u8>> = Vec::new();
-
-                    if count >= 0 && (count as u64) >= len as u64 {
-                        // As many as there are, or more: all of them, in
-                        // the order `HGETALL` has, as Redis answers.
-                        for (f, v) in inner.iter() {
-                            push(&mut result, f, v);
+                        crate::stats::record_hit();
+                        if inner.is_empty() {
+                            return Some(none);
                         }
-                    } else if count >= 0 {
-                        // Distinct fields, in random order: for a few of
-                        // many the work is the count, not the size of the
-                        // hash (`HashFields::random_distinct`).
-                        for (f, v) in inner.random_distinct(count as usize, &mut rng) {
-                            push(&mut result, f, v);
-                        }
-                    } else {
-                        // Negative count — sample with replacement
-                        let take = count.unsigned_abs() as usize;
-                        for _ in 0..take {
-                            if let Some((f, v)) = inner.random(&mut rng) {
+
+                        // No count arg — return single random field name
+                        let mut rng = rand::thread_rng();
+                        let Some(count) = count else {
+                            let (field, _) = inner.random(&mut rng).expect("not empty");
+                            return Some(resp_bulk(field));
+                        };
+                        let push =
+                            |result: &mut Vec<Vec<u8>>,
+                             f: &[u8],
+                             v: crate::hash_fields::Value<'_>| {
+                                if pairs {
+                                    result.push(resp_array(vec![resp_bulk(f), resp_bulk(&v)]));
+                                } else {
+                                    result.push(resp_bulk(f));
+                                    if with_values {
+                                        result.push(resp_bulk(&v));
+                                    }
+                                }
+                            };
+                        // One pick of a negative count, as `push` writes it.
+                        let encode =
+                            |out: &mut Vec<u8>, f: &[u8], v: crate::hash_fields::Value<'_>| {
+                                if pairs {
+                                    out.extend_from_slice(b"*2\r\n");
+                                }
+                                crate::commands::random_picks::push_bulk(out, f);
+                                if with_values {
+                                    crate::commands::random_picks::push_bulk(out, &v);
+                                }
+                            };
+
+                        let len = inner.len();
+
+                        // Positive count: unique fields up to count
+                        // Negative count: allow repeats, abs(count) total
+                        let mut result: Vec<Vec<u8>> = Vec::new();
+
+                        if count >= 0 && (count as u64) >= len as u64 {
+                            // As many as there are, or more: all of them, in
+                            // the order `HGETALL` has, as Redis answers.
+                            for (f, v) in inner.iter() {
                                 push(&mut result, f, v);
                             }
+                        } else if count >= 0 {
+                            // Distinct fields, in random order: for a few of
+                            // many the work is the count, not the size of the
+                            // hash (`HashFields::random_distinct`).
+                            for (f, v) in inner.random_distinct(count as usize, &mut rng) {
+                                push(&mut result, f, v);
+                            }
+                        } else {
+                            // Negative count — sample with replacement, up to
+                            // the reply's ceiling.
+                            let picks = count.unsigned_abs();
+                            let entries = if with_values && !pairs {
+                                picks * 2
+                            } else {
+                                picks
+                            };
+                            if !crate::commands::random_picks::from_copy(picks, len) {
+                                return Some(crate::commands::random_picks::build(
+                                    crate::commands::random_picks::start(entries),
+                                    picks,
+                                    ceiling,
+                                    |out| {
+                                        let (f, v) = inner.random(&mut rng).expect("not empty");
+                                        encode(out, f, v);
+                                    },
+                                ));
+                            }
+                            let mut copy =
+                                crate::commands::random_picks::Elements::with_capacity(len);
+                            for (f, v) in inner.iter() {
+                                copy.add(|out| encode(out, f, v));
+                            }
+                            break 'locked (copy, picks, entries);
                         }
-                    }
 
-                    Some(resp_array(result))
+                        return Some(resp_array(result));
+                    }
+                    Some(_) => {
+                        crate::stats::record_hit();
+                        return Some(resp_error(
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        ));
+                    }
+                    None => {
+                        crate::stats::record_miss();
+                        return Some(none);
+                    }
                 }
-                Some(_) => {
-                    crate::stats::record_hit();
-                    Some(resp_error(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    ))
-                }
-                None => {
-                    crate::stats::record_miss();
-                    Some(none)
-                }
-            }
+            };
+            Some(copy.picks(
+                crate::commands::random_picks::start(entries),
+                picks,
+                ceiling,
+            ))
         }
 
         "HSCAN" => {

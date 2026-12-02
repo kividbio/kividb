@@ -76,6 +76,7 @@ mod lua {
 pub(crate) mod memory;
 pub(crate) mod memory_layout;
 mod pubsub;
+mod random_picks;
 pub(crate) mod search;
 pub(crate) mod search_tools;
 pub mod server;
