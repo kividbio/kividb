@@ -1161,6 +1161,11 @@ pub trait Kind: sealed::Sealed {
     /// `slot` holds a live element of this kind.
     #[doc(hidden)]
     unsafe fn block(slot: *mut u8) -> Option<usize>;
+
+    /// Whether a slot may hold an inline member, which has no block (what
+    /// [`CollectionTable::walk`] is told).
+    #[doc(hidden)]
+    const INLINE: bool;
 }
 
 /// A hash's fields and their values (and TTLs).
@@ -1172,6 +1177,8 @@ impl sealed::Sealed for Fields {}
 impl sealed::Sealed for Members {}
 
 impl Kind for Fields {
+    const INLINE: bool = false;
+
     #[inline]
     unsafe fn hash_of(slot: *mut u8, hasher: &ahash::RandomState) -> u64 {
         // SAFETY: the caller's promise: a hash entry.
@@ -1186,6 +1193,8 @@ impl Kind for Fields {
 }
 
 impl Kind for Members {
+    const INLINE: bool = true;
+
     #[inline]
     unsafe fn hash_of(slot: *mut u8, hasher: &ahash::RandomState) -> u64 {
         if is_inline(slot) {
@@ -2453,13 +2462,17 @@ impl Iterator for Slots<'_> {
 
 impl<K: Kind, A: Memory> Drop for CollectionTable<K, A> {
     fn drop(&mut self) {
-        for slot in self.slots() {
+        // Each element's block is read for its size, a cache miss an
+        // element in a large collection: `walk` asks for the blocks a few
+        // groups ahead, so that the misses overlap. It reads only the
+        // groups, which outlive the blocks freed here.
+        self.walk(K::INLINE, |slot| {
             // SAFETY: each element once; nothing reads it after.
             if let Some(size) = unsafe { K::block(slot) } {
                 // SAFETY: allocated by `new_block` with this size.
                 unsafe { A::free_entry(NonNull::new_unchecked(slot), size) };
             }
-        }
+        });
         // SAFETY: no element or group is used after this.
         unsafe { self.main().free::<A>() };
         drop(self.take_retired());
@@ -3185,6 +3198,8 @@ pub fn detached_scored_entry(member: &[u8]) -> Box<[u64]> {
 }
 
 impl Kind for Scores {
+    const INLINE: bool = false;
+
     #[inline]
     unsafe fn hash_of(slot: *mut u8, hasher: &ahash::RandomState) -> u64 {
         // SAFETY: the caller's promise: a sorted-set entry.
