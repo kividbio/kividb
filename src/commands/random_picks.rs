@@ -40,7 +40,7 @@ pub fn ceiling(ctx: &Ctx) -> usize {
 /// The answer to picks whose reply would be larger than `ceiling`.
 pub fn over(ceiling: usize) -> Vec<u8> {
     resp_error(&format!(
-        "ERR the reply would be larger than {ceiling} bytes (client-output-buffer-limit)"
+        "ERR the reply would be larger than {ceiling} bytes"
     ))
 }
 

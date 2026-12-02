@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 // tests/random_sample.rs
 //
-// `ZRANDMEMBER` and `HRANDFIELD` (and `SRANDMEMBER`) with a count (#839). They copied the whole
+// `ZRANDMEMBER` and `HRANDFIELD` with a count (#839). They copied the whole
 // collection before picking from it, so that a sample of one or ten from a
 // million took as long as reading them all. They now read the members they
 // pick: a hash by position, a sorted set in one walk to the last position
@@ -865,10 +865,11 @@ fn repeated_picks_past_the_size_carry_their_own_scores_and_values() {
     }
 }
 
-/// A negative count far past the size of a one-element key: the reply is
-/// built up to its ceiling (512 MB with no `client-output-buffer-limit`
-/// for normal clients) and then refused, and meanwhile another client
-/// writes to the same key and the server answers it.
+/// `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` with a negative count far
+/// past the size of a one-element key: the shortest element times the
+/// count is past the ceiling (512 MB with no `client-output-buffer-limit`
+/// for normal clients), so the command is refused at once, and another
+/// client writing to the same key is answered meanwhile.
 #[test]
 fn a_huge_negative_count_is_refused_at_the_reply_ceiling_while_the_key_takes_writes() {
     let server = Server::start();

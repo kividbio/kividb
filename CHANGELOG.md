@@ -804,9 +804,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   shard's read lock; more picks than that are made from a copy of the
   elements once the lock is released, so writers to the shard wait for the
   copy only. The reply is checked as it grows against the hard
-  `client-output-buffer-limit` of normal clients, or a fixed ceiling when
-  that limit is off, and a reply that would pass it is answered with an
-  error. Replies within it are the same as Redis's.
+  `client-output-buffer-limit` of normal clients, or 512 MB when that
+  limit is 0, and a reply that would pass it is answered with an error.
+  Inside a script or `MULTI` the same ceiling applies to each command's
+  reply. Replies within it are the same as Redis's.
 - **`ZREMRANGEBYLEX` on a sorted set whose members all have one score finds
   its range through the set's index (#1111, reported by
   @Parikalp-Bhardwaj).** The range's two ends are ranks, each found by a walk
