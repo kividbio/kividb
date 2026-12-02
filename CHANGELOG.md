@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrading
 
+- **Update kividb-operator to 0.7.2 before upgrading masters to 1.3.0.** A
+  master that resumes from its saved replication point takes a new
+  replication ID (see Changed). Operator 0.7.2 reads the old ID in
+  `master_replid2` as the same stream; earlier operators treat the restart
+  as a new stream and fail over.
 - **The default `bind` is `* -::*`: every IPv4 address, and every IPv6
   address where the host has IPv6 (#1085).** A server started without `bind`
   takes connections over IPv6 as well as IPv4. A firewall that covers only
@@ -798,6 +803,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A master that resumes from its saved replication point takes a new
+  replication ID**, with the saved one as `master_replid2` up to the saved
+  offset: a replica stopped at that point continues, and one further along
+  is sent the dataset. Without the AOF, the saved point is removed at
+  startup.
 - **`SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` build repeated picks
   outside the key lock and respect the output limit.** With a negative
   count, up to as many picks as the key has elements are made under the

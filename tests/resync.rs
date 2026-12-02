@@ -1111,7 +1111,7 @@ fn a_master_restored_from_a_copy_of_its_dump_does_not_continue_a_replica_past_th
     wait_offset_reached(&mut m, &mut r);
     let replica_at = r.info("replication", "slave_repl_offset");
 
-    // The master lost, and restored from the backup into an empty directory.
+    // The master's directory replaced by the backup, in an empty directory.
     relay.cut();
     wait_link_down(&mut r);
     drop(m);
@@ -1120,8 +1120,8 @@ fn a_master_restored_from_a_copy_of_its_dump_does_not_continue_a_replica_past_th
     for name in ["dump.kdb", "dump.kdb.repl"] {
         std::fs::copy(backup.path().join(name), restored.join(name)).unwrap();
     }
-    let lost = std::mem::replace(&mut master.dir, restored);
-    let _ = std::fs::remove_dir_all(lost);
+    let old_dir = std::mem::replace(&mut master.dir, restored);
+    let _ = std::fs::remove_dir_all(old_dir);
     master.restart();
     relay.retarget(master.port);
     let mut m = master.conn();
