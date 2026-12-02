@@ -921,8 +921,11 @@ fn a_cleanly_restarted_master_continues_its_replicas() {
     master.shutdown();
     master.restart_master(&mut [&mut replica]);
     let mut m = master.conn();
+    // Under a new id, with the old one as its second up to where the dump
+    // stood: the replica, stopped there, is continued under it.
+    assert_ne!(m.info("replication", "master_replid"), replid);
     assert_eq!(
-        m.info("replication", "master_replid"),
+        m.info("replication", "master_replid2"),
         replid,
         "{}",
         master.log()
@@ -949,6 +952,195 @@ fn a_cleanly_restarted_master_continues_its_replicas() {
     wait_link_up(&mut r);
     assert_same_dataset(&mut m, &mut r);
     assert_eq!(m.stat("sync_full"), 0);
+}
+
+/// `SET <prefix>:<nnnn> <value>` for each of `count`: with the same prefix
+/// and value lengths, every one the same number of bytes of the stream.
+fn set_uniform(c: &mut Conn, prefix: &str, value: &str, count: usize) {
+    for i in 0..count {
+        assert!(c.cmd(&["SET", &format!("{prefix}:{i:04}"), value]).ok());
+    }
+}
+
+/// Wait for the replica to have applied the master's stream as far as the
+/// master's offset now, whichever stream it is on.
+fn wait_offset_reached(master: &mut Conn, replica: &mut Conn) {
+    let offset = master_offset(master);
+    wait_until("the replica to reach the master's offset", || {
+        replica
+            .info("replication", "slave_repl_offset")
+            .parse::<u64>()
+            .is_ok_and(|applied| applied >= offset)
+    });
+}
+
+/// Every key either side holds whose value digest (`DEBUG DIGEST-VALUE`)
+/// differs between them, a key missing on one side included.
+fn differing_keys(master: &mut Conn, replica: &mut Conn) -> Vec<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for c in [&mut *master, &mut *replica] {
+        for k in c.cmd(&["KEYS", "*"]).arr() {
+            keys.insert(k.s().to_string());
+        }
+    }
+    keys.into_iter()
+        .filter(|k| {
+            master.cmd(&["DEBUG", "DIGEST-VALUE", k]) != replica.cmd(&["DEBUG", "DIGEST-VALUE", k])
+        })
+        .collect()
+}
+
+/// After the replica reconnected: how it was synced, and what differs.
+fn report_resync(what: &str, m: &mut Conn, r: &mut Conn) -> Vec<String> {
+    wait_offset_reached(m, r);
+    let differing = differing_keys(m, r);
+    eprintln!(
+        "{what}: master master_replid={} master_replid2={} master_repl_offset={} \
+         sync_full={} sync_partial_ok={} sync_partial_err={}; replica master_replid={} \
+         slave_repl_offset={} dbsize={}/{} differing_keys={}",
+        m.info("replication", "master_replid"),
+        m.info("replication", "master_replid2"),
+        master_offset(m),
+        m.stat("sync_full"),
+        m.stat("sync_partial_ok"),
+        m.stat("sync_partial_err"),
+        r.info("replication", "master_replid"),
+        r.info("replication", "slave_repl_offset"),
+        m.cmd(&["DBSIZE"]).i(),
+        r.cmd(&["DBSIZE"]).i(),
+        differing.len(),
+    );
+    differing
+}
+
+/// A master stopped cleanly with its AOF, started again without it, and
+/// then killed: the dump on disk is still the one the point beside it was
+/// saved for, but the stream went on past it, and the replica with it. The
+/// next start does not take the replica, further along that stream than
+/// the dump, for one that holds what the master holds.
+#[test]
+fn a_master_killed_after_resuming_without_its_aof_does_not_continue_a_replica_past_its_dump() {
+    let quiet = ["--repl-ping-replica-period", "3600"];
+    let mut master = Server::start(&["--aof", quiet[0], quiet[1]]);
+    let relay = Relay::to(master.port);
+    let rport = relay.port.to_string();
+    let replica = Server::start(&["--replicaof", "127.0.0.1", &rport, quiet[0], quiet[1]]);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    set_uniform(&mut m, "base", "v0", 50);
+    wait_link_up(&mut r);
+    wait_offset_reached(&mut m, &mut r);
+    assert!(differing_keys(&mut m, &mut r).is_empty());
+    drop(m);
+
+    // Stopped cleanly with the AOF on: the dump, and the point beside it.
+    master.shutdown();
+    assert!(master.dir.join("dump.kdb.repl").exists());
+    // Started without the AOF; the replica is continued, and follows it.
+    master.args.retain(|a| a != "--aof");
+    master.restart();
+    relay.retarget(master.port);
+    let mut m = master.conn();
+    wait_link_up(&mut r);
+    set_uniform(&mut m, "same", "aa", 40);
+    assert!(report_resync("after the restart without the AOF", &mut m, &mut r).is_empty());
+    let replica_at = r.info("replication", "slave_repl_offset");
+
+    // The replica cut off, and the master killed: nothing saved.
+    relay.cut();
+    wait_link_down(&mut r);
+    drop(m);
+    master.kill();
+    master.restart();
+    relay.retarget(master.port);
+    let mut m = master.conn();
+    eprintln!(
+        "after kill -9: master master_replid={} master_repl_offset={} (replica at {replica_at})",
+        m.info("replication", "master_replid"),
+        master_offset(&mut m)
+    );
+    // Other writes, as many bytes, and then some: the master's stream is
+    // past where the replica stands when it comes back.
+    set_uniform(&mut m, "same", "bb", 40);
+    set_uniform(&mut m, "more", "cc", 5);
+    relay.restore();
+    wait_link_up(&mut r);
+    let differing = report_resync("after kill -9 and restart", &mut m, &mut r);
+    assert!(
+        differing.is_empty(),
+        "the replica holds other data than its master: {differing:?}\n{}\n{}",
+        master.log(),
+        replica.log()
+    );
+}
+
+/// A copy of a master's dump and the point saved beside it (a `SAVE` with
+/// the AOF on), restored after the master went on writing under the same
+/// stream: the restored master does not take a replica that followed the
+/// stream past the copy for one that holds what it holds, once its own
+/// writes have taken it as far.
+#[test]
+fn a_master_restored_from_a_copy_of_its_dump_does_not_continue_a_replica_past_the_copy() {
+    let quiet = ["--repl-ping-replica-period", "3600"];
+    let mut master = Server::start(&["--aof", quiet[0], quiet[1]]);
+    let relay = Relay::to(master.port);
+    let rport = relay.port.to_string();
+    let replica = Server::start(&["--replicaof", "127.0.0.1", &rport, quiet[0], quiet[1]]);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    set_uniform(&mut m, "base", "v0", 50);
+    wait_link_up(&mut r);
+    wait_offset_reached(&mut m, &mut r);
+
+    // A backup: the dump and its point, copied.
+    assert!(m.cmd(&["SAVE"]).ok());
+    let saved_id = m.info("replication", "master_replid");
+    let backup = tempfile::tempdir().unwrap();
+    for name in ["dump.kdb", "dump.kdb.repl"] {
+        std::fs::copy(master.dir.join(name), backup.path().join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    eprintln!("backup at offset {} of {saved_id}", master_offset(&mut m));
+    // The stream goes on, and the replica with it. The first write is 23
+    // bytes longer than the others, the length of the `SELECT` the restored
+    // master's stream starts with: the replica's position is then where a
+    // command begins in that stream too, which a master checks before it
+    // continues a replica.
+    assert!(m.cmd(&["SET", "same:0000", &"a".repeat(24)]).ok());
+    for i in 1..40 {
+        assert!(m.cmd(&["SET", &format!("same:{i:04}"), "aa"]).ok());
+    }
+    wait_offset_reached(&mut m, &mut r);
+    let replica_at = r.info("replication", "slave_repl_offset");
+
+    // The master lost, and restored from the backup into an empty directory.
+    relay.cut();
+    wait_link_down(&mut r);
+    drop(m);
+    master.kill();
+    let restored = tempfile::tempdir().unwrap().keep();
+    for name in ["dump.kdb", "dump.kdb.repl"] {
+        std::fs::copy(backup.path().join(name), restored.join(name)).unwrap();
+    }
+    let lost = std::mem::replace(&mut master.dir, restored);
+    let _ = std::fs::remove_dir_all(lost);
+    master.restart();
+    relay.retarget(master.port);
+    let mut m = master.conn();
+    eprintln!(
+        "restored: master master_replid={} master_repl_offset={} (replica at {replica_at})",
+        m.info("replication", "master_replid"),
+        master_offset(&mut m)
+    );
+    set_uniform(&mut m, "same", "bb", 40);
+    set_uniform(&mut m, "more", "cc", 5);
+    relay.restore();
+    wait_link_up(&mut r);
+    let differing = report_resync("after the restore", &mut m, &mut r);
+    assert!(
+        differing.is_empty(),
+        "the replica holds other data than its master: {differing:?}\n{}\n{}",
+        master.log(),
+        replica.log()
+    );
 }
 
 /// `CLIENT PAUSE WRITE` lets `SELECT` run, and keeps it out of the

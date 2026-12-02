@@ -49,9 +49,10 @@ pub struct ReplState {
     /// The dataset's fingerprint when this node started as a master, at
     /// offset 0 of its stream: see [`Self::fingerprint_at_start`].
     pub startup_digest: parking_lot::Mutex<Option<u64>>,
-    /// Master replication ID (40 hex chars). Generated at startup, or kept
-    /// from before a clean restart (see [`Self::resume_as_master`]); a new
-    /// one whenever this node becomes a replica. Read with [`Self::repl_id`].
+    /// Master replication ID (40 hex chars). Generated at startup (a
+    /// master resuming the stream a clean restart left keeps the old id as
+    /// its second: see [`Self::resume_saved_stream`]); a new one whenever
+    /// this node becomes a replica. Read with [`Self::repl_id`].
     repl_id: RwLock<String>,
     pub replica_acks: parking_lot::Mutex<std::collections::HashMap<u64, u64>>, // NEW
     /// `(replica_id, ip, port)` in registration order — for INFO `slaveN:` lines.
@@ -1769,6 +1770,23 @@ impl ReplState {
         let _ = hub_tx.send(HubMsg::Resume { offset });
     }
 
+    /// Carry on from a point a save left beside the dump just loaded
+    /// ([`load_saved_master_point`]): the dataset is `saved_id`'s stream up
+    /// to `offset`. The stream goes on under a new id from `offset`, with
+    /// `saved_id` kept as the second, up to `offset`, as a promoted replica
+    /// keeps the stream it followed: a replica stopped at that point (or
+    /// before it, within the backlog) is continued, and one that holds more
+    /// of `saved_id`'s stream than the dump does is sent the dataset. The
+    /// dump and its point can be the one a later start loads again (no AOF,
+    /// a restored copy), and a stream started from it under the old id
+    /// would number other writes with the same offsets.
+    pub fn resume_saved_stream(&self, saved_id: String, offset: u64, hub_tx: &HubTx) {
+        let repl_id = generate_repl_id();
+        log_info!("Replication: The stream {saved_id} goes on as {repl_id} from offset {offset}");
+        *self.repl_id2.write() = Some((saved_id, offset + 1));
+        self.resume_as_master(repl_id, offset, hub_tx);
+    }
+
     /// Hot-path: relaxed load only (no [`Self::role`] lock — use [`Self::become_master`] /
     /// [`Self::become_slave`] whenever the string changes).
     #[inline]
@@ -1857,6 +1875,23 @@ pub fn take_clean_exit_marker(loaded: Option<DumpFingerprint>) -> bool {
 
 /// Where a save leaves the resync point of the dataset it wrote.
 pub const RESYNC_PATH: &str = "dump.kdb.repl";
+
+/// Remove the point saved beside the dump, durably: for a master that
+/// resumes from it with nothing (no AOF) to carry the dataset past it
+/// on disk. See `main`.
+pub fn consume_saved_point() {
+    match std::fs::remove_file(RESYNC_PATH) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log_warn!("Replication: {RESYNC_PATH} could not be removed: {e}");
+            return;
+        }
+    }
+    if let Ok(dir) = std::fs::File::open(".") {
+        let _ = dir.sync_all();
+    }
+}
 const RESYNC_MAGIC: &str = "kividb-resync 1";
 
 /// A dump's length, and a hash of its first and last 64 KiB: enough to tell
