@@ -1890,9 +1890,9 @@ pub fn consume_saved_point() {
     }
     match std::fs::File::open(".").and_then(|dir| dir.sync_all()) {
         Ok(()) => {}
-        Err(e) => log_warn!(
-            "Replication: removed {RESYNC_PATH}, but syncing the directory failed: {e}"
-        ),
+        Err(e) => {
+            log_warn!("Replication: removed {RESYNC_PATH}, but syncing the directory failed: {e}")
+        }
     }
 }
 const RESYNC_MAGIC: &str = "kividb-resync 1";
