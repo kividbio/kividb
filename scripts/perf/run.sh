@@ -65,6 +65,11 @@
 #                       default) and of a small document (N), JSON.SET of
 #                       the embedding document into an `ON JSON` FLAT vector
 #                       index, and GET-100 and SET-100 (see measure.sh)
+#   WORKLOADS=hll       PFADD, PFCOUNT and PFMERGE on two dense HLLs of
+#                       100,000 elements in each format (labels end in -R
+#                       and -L) and on small sparse ones (-S, written dense
+#                       by a build without redis-sparse); see hll_gen.py and
+#                       hll_sparse_gen.py
 #   DNS=1 OFFLINE=    let cargo fetch a new dependency (the image's DNS is
 #                       not always usable; this points it at 1.1.1.1)
 #   FEATURES=lua,tls    build that variant instead of the default one

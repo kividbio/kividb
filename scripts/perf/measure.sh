@@ -16,7 +16,7 @@
 # not depend on the default): GET and SET with 100 B and 1 KB values,
 # pipelined (-P 16) and not (-P 1); and pipelined INCR, HGET, LPUSH, LPOP and
 # a 16-key MGET. Labels end in -no / -yes.
-# WORKLOADS=sets and WORKLOADS=hashes: see their blocks below.
+# WORKLOADS=sets, WORKLOADS=hashes and WORKLOADS=hll: see their blocks below.
 # WORKLOADS=tags runs what the hash-tag locks of a build with Lua cost a
 # command (#889; `tag_locks`, on with lua-parallel-scripts): GET and SET of
 # keys without a tag and of keys with one ({t}:<n>), a 10-key MGET, a
@@ -532,6 +532,35 @@ if [ "${WORKLOADS:-}" = hashes ]; then
         hgen "$size" 3 "${NBIG:-50}" HGETALL > /tmp/hash
         N=${NBIG:-50} PIPEFILE=/tmp/hash DSIZE=100 one "$tag" "HGETALL-$label"
       fi
+    done
+  done | tee /out/raw.txt
+  echo done
+  exit 0
+fi
+if [ "${WORKLOADS:-}" = hll ]; then
+  # Labels and streams: see hll_gen.py and hll_sparse_gen.py.
+  for format in redis legacy; do
+    mkdir -p "/tmp/hll-$format"
+    python3 "$(dirname "$0")/hll_gen.py" "/tmp/hll-$format" "$N" "${NBIG:-5000}" "$format"
+  done
+  mkdir -p /tmp/hll-sparse
+  python3 "$(dirname "$0")/hll_sparse_gen.py" /tmp/hll-sparse
+  for tag in "$@"; do
+    for format in redis legacy; do
+      suffix=R; [ "$format" = legacy ] && suffix=L
+      for op in PFADD-CHANGE PFADD-NOOP PFADD-10 PFADD-100 PFCOUNT-CACHED PFADD-PFCOUNT PFMERGE; do
+        n=$N
+        case $op in PFADD-PFCOUNT | PFMERGE) n=${NBIG:-5000} ;; esac
+        SERVER_EXTRA="--hll-write-format $format" N=$n PIPEFILE="/tmp/hll-$format/$op" DSIZE=100 \
+          one "$tag" "$op-$suffix"
+      done
+    done
+    # A build without redis-sparse refuses the CONFIG SET, so these rows measure dense there.
+    for op in SP-ADD1-10:20000 SP-ADD1-100:20000 SP-ADD1-1000:4000 SP-NOOP:20000 SP-B10:20000 \
+      SP-B100:2000 SP-B1000:1000 SP-PROMOTE:1000 SP-COUNT-STALE:5000 SP-COUNT-CACHED:20000 \
+      SP-MERGE:5000 SP-MERGE-MIXED:5000; do
+      SERVER_EXTRA="--hll-write-format redis" SETUP="CONFIG SET hll-write-format redis-sparse" \
+        N=${op#*:} PIPEFILE="/tmp/hll-sparse/${op%%:*}" DSIZE=100 one "$tag" "${op%%:*}-S"
     done
   done | tee /out/raw.txt
   echo done
