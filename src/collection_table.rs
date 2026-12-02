@@ -4237,6 +4237,53 @@ mod tests {
         }
         drop(set);
         assert_eq!(live(), (blocks0, chunks0, bytes0));
+        // A hash dropped in the middle of a resize.
+        let mut hash = HashT::with_capacity_and_seed(0, 6);
+        let mut i = 0;
+        while !hash.resizing() || hash.len() < 20 {
+            hash.insert(format!("f{i}").as_bytes(), &vec![b'v'; i % 50], None).unwrap();
+            i += 1;
+        }
+        drop(hash);
+        assert_eq!(live(), (blocks0, chunks0, bytes0));
+    }
+
+    type ScoresT = CollectionTable<Scores, Counted>;
+
+    fn add_scored(table: &mut ScoresT, member: &[u8], score: f64) {
+        let at = table.lookup(member).unwrap_err();
+        table.insert_vacant(at, member, score).unwrap();
+    }
+
+    #[test]
+    fn drop_frees_everything_scores() {
+        let (blocks0, chunks0, bytes0) = live();
+        let n = scale(30_000);
+        for stop in [10, n / 3, n] {
+            let mut zset = ScoresT::with_capacity_and_seed(0, 5);
+            for i in 0..stop {
+                add_scored(&mut zset, i.to_string().as_bytes(), i as f64);
+                add_scored(&mut zset, format!("member-{i:0>7}").as_bytes(), -(i as f64));
+            }
+            for i in 0..stop / 2 {
+                assert_eq!(
+                    zset.remove_scored_if(format!("member-{i:0>7}").as_bytes(), |_| true),
+                    Some(true)
+                );
+            }
+            assert!(live().0 > blocks0);
+            drop(zset);
+            assert_eq!(live(), (blocks0, chunks0, bytes0), "after {stop}");
+        }
+        // Dropped in the middle of a resize.
+        let mut zset = ScoresT::with_capacity_and_seed(0, 6);
+        let mut i = 0;
+        while !zset.resizing() || zset.len() < 20 {
+            add_scored(&mut zset, format!("member-{i:0>7}").as_bytes(), i as f64);
+            i += 1;
+        }
+        drop(zset);
+        assert_eq!(live(), (blocks0, chunks0, bytes0));
     }
 
     /// What `allocation_size` counts besides `Memory`'s blocks: the rare
