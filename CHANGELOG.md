@@ -9,6 +9,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrading
 
+- **`hll-sparse-max-bytes` is checked as Redis checks it.** It used to be
+  remembered and ignored, so any value was taken. A value Redis refuses
+  (`-1`, `abc`, `1.5`, more than 9223372036854775807) in the config file or
+  on the command line now stops the server at startup, naming the line, and
+  `CONFIG SET` refuses it with Redis's error. Check the value before
+  upgrading.
+
+- **Switch to `hll-write-format redis-sparse` only once every node runs
+  this release.** Releases from 1.2.0 read sparse HyperLogLogs but write one
+  dense when a write changes it, 1.1 cannot read them, and 1.2 refuses
+  `redis-sparse`. Upgrade with the setting as it
+  is, replicas first, then switch every node in the order
+  [PERSISTENCE.md](docs/PERSISTENCE.md#hyperloglogs-and-hll-write-format)
+  gives, which keeps a crash in the middle from replaying earlier writes
+  under the new setting.
+
 - **The default `bind` is `* -::*`: every IPv4 address, and every IPv6
   address where the host has IPv6 (#1085).** A server started without `bind`
   takes connections over IPv6 as well as IPv4. A firewall that covers only
@@ -186,6 +202,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CLUSTER SLOTS` until it comes back.
 
 ### Added
+
+- **`hll-write-format redis-sparse` keeps small HyperLogLogs sparse, as
+  Redis does.** A new value, or a Redis sparse one, stays in Redis's sparse
+  encoding until a write would take it past `hll-sparse-max-bytes` (default
+  3000) or a register past 32, then turns dense for good: for the same
+  commands, the bytes Redis 8.10 writes. `PFMERGE` of sparse values into a
+  sparse or missing destination keeps it sparse the same way; any dense
+  input gives a dense result. A single-key `PFCOUNT` counts a sparse value
+  without expanding it and stores the count in it, on that node only, as
+  for a dense value. A HyperLogLog of 100 elements takes 334 bytes of
+  `used_memory` rather than 12,546 (Redis 8.10.3: 512); writes to sparse
+  values cost more, most for large batches to large values (see
+  [PERFORMANCE.md](docs/PERFORMANCE.md#memory-of-small-hyperloglogs)).
+  The default stays `legacy`, and `legacy` and `redis` write what they
+  wrote: on those, a sparse value from elsewhere keeps its bytes until a
+  write changes a register, and is then written dense. `hll-sparse-max-bytes`
+  is set per server, in the file, on the command line or with
+  `CONFIG SET`, and written by `CONFIG REWRITE`. The sparse encoding follows
+  Valkey's `hyperloglog.c` (BSD-3-Clause, see NOTICE).
 
 - **`RESTORE` and `MIGRATE` take `DUMP` payloads written by Redis 8.12 (RDB
   17).** What comes across from Redis 8.10 comes across from 8.12, in each

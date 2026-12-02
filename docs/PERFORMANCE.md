@@ -11,6 +11,7 @@
 - [Memory of small sets](#memory-of-small-sets)
 - [Memory of small hashes](#memory-of-small-hashes)
 - [Memory of JSON documents](#memory-of-json-documents)
+- [Memory of small HyperLogLogs](#memory-of-small-hyperloglogs)
 - [Worker threads](#worker-threads)
 - [Worker CPU affinity](#worker-cpu-affinity)
 - [Earlier runs](#earlier-runs)
@@ -300,6 +301,85 @@ document of seven members `JSON.SET` 28 % and `JSON.GET` 54 % fewer
 `45-json-embedding-memory` of
 [the regression suite](../benchmarks/1.3.0/regressions/README.md) measures
 it again and fails a build that loses it, or prints a number otherwise.
+
+## Memory of small HyperLogLogs
+
+Under `hll-write-format redis-sparse` a small HyperLogLog is kept in Redis's
+sparse encoding, as Redis keeps it, where `legacy` and `redis` write every
+one dense, 12,304 bytes
+([PERSISTENCE.md](PERSISTENCE.md#hyperloglogs-and-hll-write-format)). Bytes
+of `used_memory` a key, 10,000 HyperLogLogs of each size made by one `PFADD`
+each, a fresh server for every run, medians of three runs (which differed by
+at most 0.1 byte). Measured in Linux containers on an Apple M3 Pro (arm64),
+not on the reference VM: KiviDB with glibc's allocator, Redis 8.10.3 built
+with jemalloc (its default) and with libc.
+
+| elements an HLL | encoding | `STRLEN` | `legacy` | `redis-sparse` | Redis, jemalloc | Redis, libc |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | sparse | 20 | 12,547 | **67** | 102 | 121 |
+| 10 | sparse | 47 | 12,546 | **98** | 154 | 121 |
+| 100 | sparse | 283 | 12,546 | **334** | 512 | 569 |
+| 300 | sparse | 694 | 12,546 | **754** | 865 | 876 |
+| 1,000 | sparse | 1,899 | 12,546 | **1,957** | 2,597 | 2,114 |
+| 1,500 | sparse | 2,721 | 12,546 | **2,792** | 3,126 | 3,019 |
+| 5,000 | dense | 12,304 | 12,543 | 12,543 | 14,390 | 12,378 |
+
+`STRLEN` is the average value, the bytes Redis writes, and Redis keeps the
+same encoding at each size. KiviDB counts its own `used_memory`, so it is the
+same with mimalloc (the `lua,tls` build); Redis's comes from its allocator.
+RSS depends on the allocator, so here it is apart, bytes a key:
+
+| elements an HLL | `legacy` | `redis-sparse`, glibc | `redis-sparse`, mimalloc | Redis, jemalloc | Redis, libc |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 12,769 | 144 | 122 | 66 | 131 |
+| 10 | 12,776 | 170 | 148 | 79 | 131 |
+| 100 | 12,769 | 414 | 401 | 446 | 603 |
+| 1,000 | 12,769 | 2,054 | 2,066 | 2,543 | 2,556 |
+| 5,000 | 12,795 | 12,654 | 12,669 | 14,405 | 13,998 |
+
+Suite `60-hll-memory` of
+[the regression suite](../benchmarks/1.3.0/regressions/README.md) measures
+the 1, 10 and 100-element rows again and fails a build that loses them. It
+has not been recorded on the reference VM yet.
+
+A sparse value costs more to write. It is edited opcode by opcode, as in
+Redis, and each element finds its register from the start of the value, so
+a `PFADD` of many elements to a large sparse value costs much more than one
+to a dense value. Instructions a command (`scripts/perf/run.sh`, fat LTO),
+`redis-sparse` against `redis`:
+
+| command | `redis` | `redis-sparse` |
+|---|---:|---:|
+| `PFADD` of 1 new element, 10-element HLL | 8,065 | 7,569 |
+| `PFADD` of 1 new element, 1,000-element HLL | 8,037 | 63,820 |
+| `PFADD` of 100 elements | 25,396 | 339,623 |
+| `PFADD` of 1,000 elements | 142,131 | 10,360,057 |
+| the `PFADD` that turns the value dense | 142,029 | 14,602,896 |
+| `PFCOUNT`, count not cached, 100 elements | 286,202 | 14,350 |
+| `PFCOUNT`, count cached | 4,363 | 7,620 |
+| `PFMERGE` of two 100-element HLLs | 799,100 | 1,970,607 |
+
+A cached count costs more on a sparse value because the value is checked
+opcode by opcode before its count is read, so that a corrupt one is
+refused rather than counted.
+
+Redis does the same work for sparse values, on its one thread. In a
+wall-clock run on one machine (macOS, so indicative only), `PFADD`s of 100
+and 1,000 elements to sparse values were 1.7 and 2.6 times Redis's rate, and
+0.7 and 0.15 times the rate of the same writes to dense values. Sparse
+`PFMERGE` was 25–40 % slower than Redis's.
+
+`PFADD` computes the new value outside the shard's lock and puts it in if
+the key has not changed meanwhile; if it has, it computes again under the
+lock. With the default limit a busy key soon turns dense, and from then on
+the recompute is rare (at most 0.5 % of writes, 16 clients on one key) and
+short. A high limit keeps large values sparse: with
+`hll-sparse-max-bytes 16000` and the same 16 clients adding 100 or 1,000
+elements a write, 67 % and 73 % of writes computed again under the lock,
+holding it 0.4 and 4 ms on average (10.6 ms at most), and a `GET` of another
+key in the same shard waited for it (p99 5.5 and 51 ms, against 1.2 and
+10 ms in another shard). Redis, at the same limit, makes every client wait
+for that work (`GET` p99 6.9 and 55 ms).
 
 ## Snapshot size
 
