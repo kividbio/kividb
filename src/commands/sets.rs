@@ -1,5 +1,6 @@
 use crate::commands::ctx::Ctx;
 use crate::commands::helpers::{applying_stream, integer_arg, lazy_expire_on_read};
+use crate::commands::random_picks;
 use crate::commands::set_card::{collect_set, diff_each, inter_each, sets_at, union_of};
 use crate::keyspace_events::{KS_SET, notify};
 use crate::member_set::{MemberSet, after_write};
@@ -454,57 +455,78 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             let db_ref = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db_ref, key);
-            let map = read_lock!(shard);
+            let ceiling = random_picks::ceiling(ctx);
 
-            match map.get(key) {
-                None => match count {
+            // Everything is answered under the lock but more picks than the
+            // set has members: those are made from a copy of its members,
+            // once the lock is let go (`random_picks`).
+            let (copy, picks) = {
+                let map = read_lock!(shard);
+                match map.get(key) {
                     None => {
                         crate::stats::record_miss();
-                        Some(resp_null_bulk())
-                    }
-                    Some(_) => {
-                        crate::stats::record_miss();
-                        Some(resp_array(vec![]))
-                    }
-                },
-                Some(ValueRef::Set(s)) => {
-                    let inner = s.read(); // read-only — no removal
-                    let mut rng = rand::thread_rng();
-                    crate::stats::record_hit();
-                    match count {
-                        None => Some(match inner.random(&mut rng) {
-                            Some(member) => resp_bulk(&member),
+                        return Some(match count {
                             None => resp_null_bulk(),
-                        }),
-                        // A count: that many distinct members, or all of them.
-                        Some(n) if n >= 0 => Some(resp_array(
-                            inner
-                                .random_distinct(n as usize, &mut rng)
-                                .iter()
-                                .map(|member| resp_bulk(member))
-                                .collect(),
-                        )),
-                        // A negative count: that many picks, each from the
-                        // whole set, so a member may come up more than once.
-                        Some(n) => {
-                            let mut items: Vec<Vec<u8>> = Vec::new();
-                            for _ in 0..n.unsigned_abs() {
-                                match inner.random(&mut rng) {
-                                    Some(member) => items.push(resp_bulk(&member)),
-                                    None => break,
-                                }
+                            Some(_) => resp_array(vec![]),
+                        });
+                    }
+                    Some(ValueRef::Set(s)) => {
+                        let inner = s.read(); // read-only — no removal
+                        let mut rng = rand::thread_rng();
+                        crate::stats::record_hit();
+                        match count {
+                            None => {
+                                return Some(match inner.random(&mut rng) {
+                                    Some(member) => resp_bulk(&member),
+                                    None => resp_null_bulk(),
+                                });
                             }
-                            Some(resp_array(items))
+                            // A count: that many distinct members, or all of them.
+                            Some(n) if n >= 0 => {
+                                return Some(resp_array(
+                                    inner
+                                        .random_distinct(n as usize, &mut rng)
+                                        .iter()
+                                        .map(|member| resp_bulk(member))
+                                        .collect(),
+                                ));
+                            }
+                            // A negative count: that many picks, each from the
+                            // whole set, so a member may come up more than once.
+                            Some(n) => {
+                                let picks = n.unsigned_abs();
+                                let len = inner.len();
+                                if len == 0 {
+                                    return Some(resp_array(vec![]));
+                                }
+                                if !random_picks::from_copy(picks, len) {
+                                    return Some(random_picks::build(
+                                        random_picks::start(picks),
+                                        picks,
+                                        ceiling,
+                                        |out| {
+                                            let member = inner.random(&mut rng).expect("not empty");
+                                            random_picks::push_bulk(out, &member);
+                                        },
+                                    ));
+                                }
+                                let mut copy = random_picks::Elements::with_capacity(len);
+                                for member in inner.iter() {
+                                    copy.add(|out| random_picks::push_bulk(out, &member));
+                                }
+                                (copy, picks)
+                            }
                         }
                     }
+                    Some(_) => {
+                        crate::stats::record_hit();
+                        return Some(resp_error(
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        ));
+                    }
                 }
-                Some(_) => {
-                    crate::stats::record_hit();
-                    Some(resp_error(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    ))
-                }
-            }
+            };
+            Some(copy.picks(random_picks::start(picks), picks, ceiling))
         }
 
         "SMOVE" => {

@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // tests/random_sample.rs
 //
 // `ZRANDMEMBER` and `HRANDFIELD` with a count (#839). They copied the whole
@@ -798,4 +799,206 @@ fn draining_a_big_sorted_set_does_not_stall_a_pop() {
     }
     let x = chi_square(&counts);
     assert!(x < bound(99, 7.0), "chi-square {x}");
+}
+
+/// More picks than the key has elements, with repeats: every pick is one of
+/// them, each as likely as another, and carries its own score or value,
+/// flat under RESP2 and a pair each under RESP3. `SRANDMEMBER` too.
+#[test]
+fn repeated_picks_past_the_size_carry_their_own_scores_and_values() {
+    let server = Server::start();
+    let mut c = server.conn();
+    let n = 20;
+    fill_zset(&mut c, "z", n);
+    fill_hash(&mut c, "h", n);
+    for i in 1..=n {
+        assert_eq!(c.cmd(&["SADD", "s", &format!("m{i}")]), V::Int(1));
+    }
+    let limit = bound(n - 1, 7.0);
+
+    let picks = c.cmd(&["SRANDMEMBER", "s", "-40000"]);
+    let mut counts = vec![0u64; n];
+    for m in picks.arr() {
+        counts[index_of(&m.text())] += 1;
+    }
+    assert_eq!(counts.iter().sum::<u64>(), 40000);
+    let x = chi_square(&counts);
+    assert!(x < limit, "SRANDMEMBER -40000: chi-square {x}");
+
+    for resp in ["2", "3"] {
+        c.cmd(&["HELLO", resp]);
+        let z = c.cmd(&["ZRANDMEMBER", "z", "-30000", "WITHSCORES"]);
+        let h = c.cmd(&["HRANDFIELD", "h", "-30000", "WITHVALUES"]);
+        type Picks = Vec<(String, V)>;
+        let (z, h): (Picks, Picks) = if resp == "2" {
+            let flat = |r: &V| {
+                r.arr()
+                    .chunks(2)
+                    .map(|p| (p[0].text(), p[1].clone()))
+                    .collect::<Vec<_>>()
+            };
+            (flat(&z), flat(&h))
+        } else {
+            let paired = |r: &V| {
+                r.arr()
+                    .iter()
+                    .map(|p| (p.arr()[0].text(), p.arr()[1].clone()))
+                    .collect::<Vec<_>>()
+            };
+            (paired(&z), paired(&h))
+        };
+        assert_eq!((z.len(), h.len()), (30000, 30000), "RESP{resp}");
+        let mut zc = vec![0u64; n];
+        for (name, score) in &z {
+            assert_eq!(score.num() as usize, index_of(name) + 1, "RESP{resp}");
+            zc[index_of(name)] += 1;
+        }
+        let mut hc = vec![0u64; n];
+        for (name, value) in &h {
+            assert_eq!(value.text(), format!("v{}", &name[1..]), "RESP{resp}");
+            hc[index_of(name)] += 1;
+        }
+        let x = chi_square(&zc);
+        assert!(x < limit, "ZRANDMEMBER RESP{resp}: chi-square {x}");
+        let x = chi_square(&hc);
+        assert!(x < limit, "HRANDFIELD RESP{resp}: chi-square {x}");
+    }
+}
+
+/// `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` with a negative count far
+/// past the size of a one-element key: the shortest element times the
+/// count is past the ceiling (512 MB with no `client-output-buffer-limit`
+/// for normal clients), so the command is refused at once, and another
+/// client writing to the same key is answered meanwhile.
+#[test]
+fn a_huge_negative_count_is_refused_at_the_reply_ceiling_while_the_key_takes_writes() {
+    let server = Server::start();
+    let mut c = server.conn();
+    assert_eq!(c.cmd(&["SADD", "s", "a"]), V::Int(1));
+    assert_eq!(c.cmd(&["HSET", "h", "f", "v"]), V::Int(1));
+    assert_eq!(c.cmd(&["ZADD", "z", "1", "m"]), V::Int(1));
+    let huge = "-9223372036854775807";
+    // The most a reply of pairs can count.
+    let half = "-4611686018427387903";
+    type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], V);
+    let cases: [Case; 5] = [
+        (
+            &["SRANDMEMBER", "s", huge],
+            &["SADD", "s", "w1"],
+            &["SISMEMBER", "s", "w1"],
+            V::Int(1),
+        ),
+        (
+            &["HRANDFIELD", "h", huge],
+            &["HSET", "h", "w1", "x"],
+            &["HGET", "h", "w1"],
+            V::Str(b"x".to_vec()),
+        ),
+        (
+            &["HRANDFIELD", "h", half, "WITHVALUES"],
+            &["HSET", "h", "w2", "y"],
+            &["HGET", "h", "w2"],
+            V::Str(b"y".to_vec()),
+        ),
+        (
+            &["ZRANDMEMBER", "z", huge],
+            &["ZADD", "z", "2", "w1"],
+            &["ZSCORE", "z", "w1"],
+            V::Str(b"2".to_vec()),
+        ),
+        (
+            &["ZRANDMEMBER", "z", half, "WITHSCORES"],
+            &["ZADD", "z", "3", "w2"],
+            &["ZSCORE", "z", "w2"],
+            V::Str(b"3".to_vec()),
+        ),
+    ];
+    for (picks, write, check, written) in cases {
+        // Back to one element, so that the picks are past its size.
+        c.cmd(&["DEL", "s", "h", "z"]);
+        c.cmd(&["SADD", "s", "a"]);
+        c.cmd(&["HSET", "h", "f", "v"]);
+        c.cmd(&["ZADD", "z", "1", "m"]);
+
+        let port = server.port;
+        let owned: Vec<String> = picks.iter().map(|s| s.to_string()).collect();
+        let picker = std::thread::spawn(move || {
+            let mut p = Conn::connect(port);
+            let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+            let reply = p.cmd(&args);
+            // The connection goes on.
+            (reply, p.cmd(&["PING"]))
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        let mut w = server.conn();
+        assert!(
+            matches!(w.cmd(write), V::Int(1)),
+            "{write:?} during {picks:?}"
+        );
+        assert_eq!(w.cmd(&["PING"]), V::Str(b"PONG".to_vec()));
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(20), "{write:?} took {took:?}");
+
+        let (reply, ping) = picker.join().unwrap();
+        assert!(
+            matches!(&reply, V::Err(e) if e.contains("larger than 536870912 bytes")),
+            "{picks:?}: {reply:?}"
+        );
+        assert_eq!(ping, V::Str(b"PONG".to_vec()));
+        // The write is there.
+        assert_eq!(c.cmd(check), written, "{check:?}");
+    }
+}
+
+/// With a hard `client-output-buffer-limit` for normal clients, that is the
+/// ceiling of a reply of repeated picks; picks within it are answered.
+#[test]
+fn repeated_picks_follow_the_normal_output_buffer_limit() {
+    let server = Server::start();
+    let mut c = server.conn();
+    assert_eq!(
+        c.cmd(&[
+            "CONFIG",
+            "SET",
+            "client-output-buffer-limit",
+            "normal 1mb 0 0"
+        ]),
+        V::Str(b"OK".to_vec())
+    );
+    c.cmd(&["SADD", "s", "a"]);
+    c.cmd(&["HSET", "h", "f", "v"]);
+    c.cmd(&["ZADD", "z", "1", "m"]);
+    for (command, key) in [
+        ("SRANDMEMBER", "s"),
+        ("HRANDFIELD", "h"),
+        ("ZRANDMEMBER", "z"),
+    ] {
+        let start = Instant::now();
+        let reply = c.cmd(&[command, key, "-9223372036854775807"]);
+        assert!(
+            matches!(&reply, V::Err(e) if e.contains("larger than 1048576 bytes")),
+            "{command}: {reply:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5), "{command}");
+        let reply = c.cmd(&[command, key, "-1000"]);
+        assert_eq!(reply.arr().len(), 1000, "{command}");
+    }
+    // Picks of a short and a long member: the reply passes the limit as it
+    // grows.
+    let long = "x".repeat(2000);
+    c.cmd(&["SADD", "two", "a", &long]);
+    let reply = c.cmd(&["SRANDMEMBER", "two", "-2000"]);
+    assert!(
+        matches!(&reply, V::Err(e) if e.contains("larger than 1048576 bytes")),
+        "{reply:?}"
+    );
+    // A sample of many members under the lock is held to it as well.
+    fill_zset(&mut c, "big", 200_000);
+    let reply = c.cmd(&["ZRANDMEMBER", "big", "-150000", "WITHSCORES"]);
+    assert!(
+        matches!(&reply, V::Err(e) if e.contains("larger than 1048576 bytes")),
+        "{reply:?}"
+    );
+    assert_eq!(c.cmd(&["PING"]), V::Str(b"PONG".to_vec()));
 }
