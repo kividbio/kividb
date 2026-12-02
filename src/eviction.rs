@@ -1058,14 +1058,8 @@ fn room_on_its_way(policy: Policy, used: usize, limit: usize) -> bool {
 /// Delete `key` to make room, with everything a deletion entails. Returns
 /// about how much memory that gives back (see `store::Taken::footprint`),
 /// or None if the key was gone already.
-/// `freeing_slowly`: `KIVIDB_TEST_FAILPOINTS` names `eviction-frees-slowly`.
-fn evict(
-    ctx: &mut Ctx,
-    db: usize,
-    key: &[u8],
-    ordered: bool,
-    freeing_slowly: bool,
-) -> Option<usize> {
+/// `hooks`: the test hooks `KIVIDB_TEST_FAILPOINTS` names ([`test_hooks`]).
+fn evict(ctx: &mut Ctx, db: usize, key: &[u8], ordered: bool, hooks: u8) -> Option<usize> {
     // Not a key a script that runs beside others holds, or has its turn
     // for: left as if gone, and another chosen. Its turn held until it has
     // gone, its `DEL` with it, so that no such script starts on it meanwhile.
@@ -1075,18 +1069,29 @@ fn evict(
     let _order = (ordered && !crate::command_gate::alone_on_this_thread())
         .then(|| crate::write_order::lock_keys(db, std::iter::once(key)));
 
-    // A document left its indexes when the shard was let go of
-    // (`ShardMap::remove`).
-    let taken = crate::commands::helpers::take_entry(ctx.store, db, key)?;
+    // Taken out of its shard, and what freeing it gives back counted as on
+    // its way back until it is freed (see `room_on_its_way`), under one hold
+    // of the shard: a write on another thread that finds the keyspace
+    // without the key finds its bytes counted. Under `allkeys-lfu` the keys
+    // used most, often the largest collections, are the last to go, and the
+    // last of them can be the last key: counted only once the shard was let
+    // go of, it was for a moment neither a key to evict nor bytes on their
+    // way back, and a write on another thread was refused with OOM. A string
+    // kept in the entry goes with it. A document left its indexes when the
+    // shard was let go of (`ShardMap::remove`).
+    let (taken, freeing) = crate::commands::helpers::take_entry(ctx.store, db, key, |taken| {
+        if hooks & RECKONS_SLOWLY != 0 {
+            // A test's other clients write meanwhile.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if taken.is_inline() {
+            None
+        } else {
+            Freeing::start(freeing_at_least(taken.value()))
+        }
+    })?;
     let given = taken.footprint();
-    // Until it is freed (see `room_on_its_way`). A string kept in the entry
-    // goes with it.
-    let freeing = if taken.is_inline() {
-        None
-    } else {
-        Freeing::start(freeing_at_least(taken.value()))
-    };
-    if freeing_slowly {
+    if hooks & FREES_SLOWLY != 0 {
         // A large value, slow to free: a test's other clients write
         // meanwhile.
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1226,6 +1231,8 @@ fn others_allocate(given: usize) {
 const OTHERS_ALLOCATE: u8 = 1;
 /// [`test_hooks`]: `eviction-frees-slowly` (see [`evict`]).
 const FREES_SLOWLY: u8 = 2;
+/// [`test_hooks`]: `eviction-reckons-slowly` (see [`evict`]).
+const RECKONS_SLOWLY: u8 = 4;
 
 /// The test hooks `KIVIDB_TEST_FAILPOINTS` names, looked up once: a load on
 /// every eviction after that.
@@ -1241,6 +1248,10 @@ fn test_hooks() -> u8 {
         0
     } | if crate::aof::injected("eviction-frees-slowly") {
         FREES_SLOWLY
+    } else {
+        0
+    } | if crate::aof::injected("eviction-reckons-slowly") {
+        RECKONS_SLOWLY
     } else {
         0
     };
@@ -1270,7 +1281,6 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
     let mut given = 0usize;
     let hooks = test_hooks();
     let others_allocating = hooks & OTHERS_ALLOCATE != 0;
-    let freeing_slowly = hooks & FREES_SLOWLY != 0;
     loop {
         let used = crate::memory_use::counted();
         if used <= limit {
@@ -1305,7 +1315,7 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
             continue;
         };
         fresh = false;
-        match evict(ctx, db, &key, ordered, freeing_slowly) {
+        match evict(ctx, db, &key, ordered, hooks) {
             Some(size) => {
                 misses = 0;
                 given = given.saturating_add(size);

@@ -2828,6 +2828,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`allkeys-lfu` keeps evicting while evictable keys remain.** An evicted
+  key leaves its shard and what freeing it gives back is counted as on its
+  way back at one moment, under one hold of the shard. A write served by
+  another thread meanwhile finds either the key to evict or its bytes
+  counted, so it is not refused with OOM when the last key left, under
+  `allkeys-lfu` typically a large collection used often, is being evicted.
+
 - **A script's error says where in the script it happened, as in Redis
   (#1054).** A runtime error keeps the `user_script:N:` Lua gives it, and
   its reply ends `script: <sha>, on @user_script:N.`, `N` being the line
