@@ -6095,7 +6095,19 @@ impl EncodedPart {
             match piece {
                 Piece::Held(bytes) => {
                     out.write_all(&bytes)?;
-                    not_counted.release(bytes.capacity());
+                    // Freed first, and counted again after: a piece can be
+                    // a large collection laid out whole, hundreds of
+                    // megabytes that the allocator takes tens of
+                    // milliseconds to give back, and its bytes stay out of
+                    // what `maxmemory` is measured against until it has.
+                    let capacity = bytes.capacity();
+                    drop(bytes);
+                    if capacity >= 1 << 20 && crate::aof::injected("snapshot-frees-slowly") {
+                        // A large piece, slow to give back: a test's other
+                        // clients write meanwhile.
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    not_counted.release(capacity);
                 }
                 Piece::Spilled {
                     stream,

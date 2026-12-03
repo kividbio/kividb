@@ -2372,6 +2372,74 @@ fn allkeys_lfu_lets_writes_through_while_its_last_key_is_taken_out() {
     );
 }
 
+/// A replica's full sync lays the dataset out from a capture whose copies
+/// are not counted against `maxmemory` (#284). Under `allkeys-lfu` the
+/// largest collections are often the keys used most, and a copy of one can
+/// be hundreds of megabytes. Once written out, a copy is freed before its
+/// bytes are counted again: while the allocator gives it back (held half a
+/// second here, `snapshot-frees-slowly`), writes from other clients find
+/// memory use as it is, and are let through without evicting.
+#[test]
+fn a_full_sync_frees_a_large_copy_before_counting_it_again() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let server = Server::start_in_env(
+        dir,
+        &["--maxmemory-policy", "allkeys-lfu", "--threads", "2"],
+        &[(
+            "KIVIDB_TEST_FAILPOINTS",
+            "snapshot-writing,snapshot-frees-slowly",
+        )],
+    );
+    let mut c = server.conn();
+    c.big_packed_list("big");
+    let value = big_value('k');
+    for i in 0..100 {
+        assert!(c.cmd(&["SET", &format!("k{i}"), &value]).ok());
+    }
+    let conns = ready_conns(&server, 4);
+    // A replica asks for the dataset: the capture copies the list, and
+    // stops before it is written out.
+    let mut replica = Conn::connect(server.port);
+    assert!(replica.cmd(&["REPLCONF", "listening-port", "1"]).ok());
+    replica
+        .writer
+        .write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+        .unwrap();
+    let held = server.snapshot_held(1);
+    // The list leaves the keyspace; its copy stays, not counted. 1 MB of
+    // room over what is counted: less than the copy, more than the writes.
+    assert_eq!(c.cmd(&["DEL", "big"]).i(), 1);
+    let limit = c.counted() + MB;
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    std::fs::remove_file(held).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let writes: Vec<_> = conns
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut conn)| {
+            std::thread::spawn(move || {
+                (0..10)
+                    .map(|n| {
+                        let reply = conn.cmd(&["SET", &format!("w{i}:{n}"), "v"]);
+                        std::thread::sleep(Duration::from_millis(25));
+                        reply
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for write in writes {
+        for reply in write.join().unwrap() {
+            assert!(reply.ok(), "a write while the copy is freed: {reply:?}");
+        }
+    }
+    assert_eq!(c.surviving("k", 100), 100, "keys evicted for the copy");
+    drop(replica);
+}
+
 /// What is being freed is not enough to bring memory under the limit: the
 /// writes meanwhile are refused, as before.
 #[test]

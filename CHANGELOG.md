@@ -2838,6 +2838,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A full sync frees each piece of its laid-out dataset before counting
+  it against `maxmemory` again.** A replica's full sync lays the dataset
+  out from a capture whose copies are not counted against `maxmemory`.
+  Each copy written out is freed first and counted again after, so the
+  time the allocator takes to give back a large one (tens of milliseconds
+  for hundreds of megabytes) does not count against the limit. Under
+  `allkeys-lfu`, where the largest collections are often the keys used
+  most, writes during a full sync are let through rather than refused with
+  OOM after the keyspace is evicted.
+
 - **Eviction counts a collection's bytes as being freed before its key
   leaves the shard.** A write served by another thread finds either the key
   to evict or its bytes counted as on their way back, and is let through
