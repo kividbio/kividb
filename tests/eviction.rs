@@ -2440,6 +2440,69 @@ fn a_full_sync_frees_a_large_copy_before_counting_it_again() {
     drop(replica);
 }
 
+/// `BACKUP START` writes its base snapshot from an image that is not
+/// counted against `maxmemory` while it is written. Once written, the image
+/// is freed before its bytes are counted again: while the allocator gives
+/// it back (held half a second here, `snapshot-frees-slowly`, as is each
+/// large piece of the capture it is laid out from), writes from other
+/// clients find memory use as it is, and are let through without evicting.
+#[test]
+fn a_backup_frees_its_base_image_before_counting_it_again() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let server = Server::start_in_env(
+        dir,
+        &["--maxmemory-policy", "allkeys-lfu", "--threads", "2"],
+        &[(
+            "KIVIDB_TEST_FAILPOINTS",
+            "snapshot-writing,snapshot-frees-slowly",
+        )],
+    );
+    let mut c = server.conn();
+    c.big_packed_list("big");
+    let value = big_value('k');
+    for i in 0..100 {
+        assert!(c.cmd(&["SET", &format!("k{i}"), &value]).ok());
+    }
+    let conns = ready_conns(&server, 4);
+    // The capture copies the list, and stops before the image is laid out.
+    assert!(c.cmd(&["BACKUP", "START"]).ok());
+    let held = server.snapshot_held(1);
+    // The list leaves the keyspace; its copy stays, not counted. 1 MB of
+    // room over what is counted: less than the image, more than the writes.
+    assert_eq!(c.cmd(&["DEL", "big"]).i(), 1);
+    let limit = c.counted() + MB;
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    std::fs::remove_file(held).unwrap();
+    // The writes run for a second and a half: through the list's piece
+    // being given back, the image being written, and the image being
+    // given back.
+    let writes: Vec<_> = conns
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut conn)| {
+            std::thread::spawn(move || {
+                (0..60)
+                    .map(|n| {
+                        let reply = conn.cmd(&["SET", &format!("w{i}:{n}"), "v"]);
+                        std::thread::sleep(Duration::from_millis(25));
+                        reply
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for write in writes {
+        for reply in write.join().unwrap() {
+            assert!(reply.ok(), "a write while the image is freed: {reply:?}");
+        }
+    }
+    assert_eq!(c.surviving("k", 100), 100, "keys evicted for the image");
+    let _ = c.cmd(&["BACKUP", "ABORT"]);
+}
+
 /// What is being freed is not enough to bring memory under the limit: the
 /// writes meanwhile are refused, as before.
 #[test]
