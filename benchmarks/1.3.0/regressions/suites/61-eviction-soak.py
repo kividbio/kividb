@@ -15,7 +15,7 @@ only (v1.2.2 and Redis are not run: the claim is the candidate's). `--threads
 2`, the count the soak was recorded with on a `Standard_D4s_v5` (half of its
 CPUs, the default worker count); the load generators share the VM.
 
-Gates: `oom` exactly 0 (the notes' claim; 2-3 before the fix, 214 once);
+Gates: `oom` exactly 0 (the notes' claim);
 `evicted` at least 1 (eviction ran) and `writes` at least 1,000,000 (the load
 ran). Shown: `fruitless_logs` (the eviction guard's "did not go down" lines),
 `peak_over_held` (the most `used_memory` less what is not counted for eviction

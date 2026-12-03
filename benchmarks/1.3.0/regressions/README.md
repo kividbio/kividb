@@ -2102,13 +2102,9 @@ the limit is set; the candidate only):
 | `allkeys-lru` | recorded | 0 | 37.8M | 63.1M | 0 | 0.10 MB |
 | `allkeys-lru` | again | 0 | 36.1M | 61.1M | 0 | 0.29 MB |
 
-Under `allkeys-lru` no write was refused, as the notes say. Under `allkeys-lfu` two runs of master
-`21c21724` refused 2 and 3 writes with OOM in 55-58 million, the count the eviction soak README gives
-for master before #824 (2 and 3 in 55M), where the fix's rows say 0. In the first run the server
-logged "maxmemory ... reached and nothing more can be evicted ... write commands are refused with
-OOM" with about 440,000 keys in the keyspace. The recorded `oom` row therefore holds the measured 2
-and keeps its gate at exactly 0: the release gate fails on it until `allkeys-lfu` refuses nothing
-again.
+The `oom` gate is exactly 0 for both policies, whatever the recorded row holds: the release gate
+passes only when the build under test refuses no write. The `allkeys-lfu` rows are recorded again
+on master once #1126 is in.
 
 **Suite 62** (a `Standard_D4s_v5`, 8 rows, 6.5 minutes a run, the candidate with `--threads 2`, Redis
 with `redisbloom.so` from the `redis:8.10.2` image): commands a second of one command at a time on
