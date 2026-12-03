@@ -6095,7 +6095,19 @@ impl EncodedPart {
             match piece {
                 Piece::Held(bytes) => {
                     out.write_all(&bytes)?;
-                    not_counted.release(bytes.capacity());
+                    // Freed first, and counted again after: a piece can be
+                    // a large collection laid out whole, hundreds of
+                    // megabytes that the allocator takes tens of
+                    // milliseconds to give back, and its bytes stay out of
+                    // what `maxmemory` is measured against until it has.
+                    let capacity = bytes.capacity();
+                    if capacity >= 1 << 20 && crate::aof::injected("snapshot-frees-slowly") {
+                        // A large piece, slow to give back: a test's other
+                        // clients write meanwhile.
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    drop(bytes);
+                    not_counted.release(capacity);
                 }
                 Piece::Spilled {
                     stream,
@@ -6713,7 +6725,13 @@ impl FrozenDataset {
         })?;
         let mut not_counted = crate::memory_use::NotCounted::new(out.capacity());
         let before = out.capacity();
-        self.write_to(&mut out)?;
+        if let Err(e) = self.write_to(&mut out) {
+            // Freed first, and counted again after (see
+            // `EncodedPart::write_to`).
+            drop(out);
+            drop(not_counted);
+            return Err(e);
+        }
         // Grown past what was reckoned (the sections after the keys).
         not_counted.add(out.capacity().saturating_sub(before));
         Ok((out, not_counted))
