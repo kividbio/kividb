@@ -2320,6 +2320,58 @@ fn a_write_while_the_last_key_evicted_is_being_freed_is_let_through() {
     );
 }
 
+/// Under `allkeys-lfu` a collection used often is kept while every other
+/// key goes, and can be the last key left. An evicted collection's bytes
+/// are counted as being freed before its key leaves the shard: writes from
+/// other clients while it is out of the keyspace and not yet freed (held
+/// half a second there, `eviction-taken-slowly`), some served by another
+/// thread, find nothing left to evict and those bytes counted, and are let
+/// through.
+#[test]
+fn allkeys_lfu_lets_writes_through_while_its_last_key_is_taken_out() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let server = Server::start_in_env(
+        dir,
+        &["--maxmemory-policy", "allkeys-lfu", "--threads", "2"],
+        &[("KIVIDB_TEST_FAILPOINTS", "eviction-taken-slowly")],
+    );
+    let mut c = server.conn();
+    c.big_packed_list("big");
+    for _ in 0..200 {
+        assert_eq!(c.cmd(&["LLEN", "big"]).i(), 100_000);
+    }
+    let conns = ready_conns(&server, 6);
+    // 2 MB under what is used: the list's 10.4 MB make the room.
+    let limit = c.used_memory() - 2 * MB;
+    let mut setter = server.conn();
+    let limit_arg = limit.to_string();
+    let lowered =
+        std::thread::spawn(move || setter.cmd(&["CONFIG", "SET", "maxmemory", &limit_arg]));
+    // The list is evicted at once and held out of its shard for half a
+    // second: the writes come in that half second.
+    std::thread::sleep(Duration::from_millis(100));
+    let value = big_value('v');
+    let writes: Vec<_> = conns
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut conn)| {
+            let value = value.clone();
+            std::thread::spawn(move || conn.cmd(&["SET", &format!("w{i}"), &value]))
+        })
+        .collect();
+    for write in writes {
+        let reply = write.join().unwrap();
+        assert!(reply.ok(), "a write meanwhile: {reply:?}");
+    }
+    assert!(lowered.join().unwrap().ok());
+    assert_eq!(c.cmd(&["EXISTS", "big"]).i(), 0);
+    let counted = c.counted();
+    assert!(
+        counted <= limit,
+        "{counted} counted once freed, limit {limit}"
+    );
+}
+
 /// What is being freed is not enough to bring memory under the limit: the
 /// writes meanwhile are refused, as before.
 #[test]

@@ -2838,6 +2838,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Eviction counts a collection's bytes as being freed before its key
+  leaves the shard.** A write served by another thread finds either the key
+  to evict or its bytes counted as on their way back, and is let through
+  while the last key left, under `allkeys-lfu` often a large collection
+  used most, is being freed. With nothing left to evict, what is being
+  freed is read before memory use.
+
 - **A script's error says where in the script it happened, as in Redis
   (#1054).** A runtime error keeps the `user_script:N:` Lua gives it, and
   its reply ends `script: <sha>, on @user_script:N.`, `N` being the line
