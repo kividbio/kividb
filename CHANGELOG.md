@@ -192,6 +192,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A master without the AOF keeps its replicas on `+CONTINUE` across a
+  clean `SHUTDOWN SAVE` (part of #1004).** On a clean `SHUTDOWN SAVE`
+  without the AOF, a master records its replication ID and offset beside
+  `dump.kdb` (`kividb-resync 2`), and on restart resumes under a fresh
+  replication ID with the saved ID kept as `master_replid2` up to the saved
+  offset while removing the resync file durably before opening the listener.
+  Any unclean restart, `BGSAVE` followed by writes, mismatched `dump.kdb`,
+  `replicaof` start, or replica ahead of the saved offset falls back to a
+  full resync.
+
 - **`RESTORE` and `MIGRATE` take `DUMP` payloads written by Redis 8.12 (RDB
   17).** What comes across from Redis 8.10 comes across from 8.12, in each
   encoding 8.12 writes, a sorted set in its `btree` encoding included. Two

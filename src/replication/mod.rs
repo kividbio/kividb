@@ -1770,16 +1770,6 @@ impl ReplState {
         let _ = hub_tx.send(HubMsg::Resume { offset });
     }
 
-    /// Carry on from a point a save left beside the dump just loaded
-    /// ([`load_saved_master_point`]): the dataset is `saved_id`'s stream up
-    /// to `offset`. The stream goes on under a new id from `offset`, with
-    /// `saved_id` kept as the second, up to `offset`, as a promoted replica
-    /// keeps the stream it followed: a replica stopped at that point (or
-    /// before it, within the backlog) is continued, and one that holds more
-    /// of `saved_id`'s stream than the dump does is sent the dataset. The
-    /// dump and its point can be the one a later start loads again (no AOF,
-    /// a restored copy), and a stream started from it under the old id
-    /// would number other writes with the same offsets.
     pub fn resume_saved_stream(&self, saved_id: String, offset: u64, hub_tx: &HubTx) {
         let repl_id = generate_repl_id();
         log_info!("Replication: The stream {saved_id} goes on as {repl_id} from offset {offset}");
@@ -1896,6 +1886,10 @@ pub fn consume_saved_point() {
     }
 }
 const RESYNC_MAGIC: &str = "kividb-resync 1";
+/// Magic for a master resync point written by a clean `SHUTDOWN SAVE` without
+/// an AOF. Older releases only accept [`RESYNC_MAGIC`], so they ignore this
+/// file on a downgrade rather than reusing it without removing it.
+const RESYNC_NO_AOF_MAGIC: &str = "kividb-resync 2";
 
 /// A dump's length, and a hash of its first and last 64 KiB: enough to tell
 /// whether a dump is the one a resync point or a clean-exit marker was
@@ -2040,7 +2034,7 @@ pub fn save_dataset(
     // The replica's applier is between commands, and stays there until the
     // save is done: the point read here is the dataset written below.
     let _applying = repl_state.apply_lock.lock();
-    save_dataset_with(&turn, store, index_store, repl_state)
+    save_dataset_with(&turn, store, index_store, repl_state, false)
 }
 
 /// [`save_dataset`], with the checkpoint turn and the applier's lock held.
@@ -2049,6 +2043,7 @@ fn save_dataset_with(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
+    clean_shutdown: bool,
 ) -> std::io::Result<()> {
     // First, so that a save that fails half-way cannot leave an old point
     // beside a new dump.
@@ -2058,7 +2053,8 @@ fn save_dataset_with(
     // On a master with its stream live, where the stream stands at the
     // instant the dataset is captured: no write is half-way then.
     let mut master_point: Option<(String, u64)> = None;
-    if crate::aof::AOF_ENABLED.load(Ordering::Relaxed) {
+    let aof_on = crate::aof::AOF_ENABLED.load(Ordering::Relaxed);
+    if aof_on {
         crate::aof::checkpoint_noting(turn, store, index_store, &mut || {
             if !repl_state.is_slave() && repl_state.feeds_hub() {
                 master_point = Some((
@@ -2072,8 +2068,19 @@ fn save_dataset_with(
         // writes held, then written while they go on. It was copied a shard
         // at a time, so a transaction, a script or an MSET whose keys were
         // in two shards could be saved half applied (#148).
+        //
+        // Only a clean `SHUTDOWN SAVE` may save a master's resync point when
+        // the AOF is off: a `BGSAVE` or `SAVE` may be followed by more writes
+        // and a crash, and without an AOF those writes would be lost while
+        // `exact_dump` would still be true on restart.
         let frozen = {
             let _cut = crate::write_gate::cut();
+            if clean_shutdown && !repl_state.is_slave() && repl_state.feeds_hub() {
+                master_point = Some((
+                    repl_state.repl_id(),
+                    repl_state.repl_offset.load(Ordering::Relaxed),
+                ));
+            }
             crate::snapshot::freeze_dataset_for_disk(store, Some(index_store))
         }?;
         let tmp = crate::aof::temp_dump_name();
@@ -2104,17 +2111,44 @@ fn save_dataset_with(
 
     // Best effort: without the file, the next start does a full resync.
     let saved = match (point.filter(|_| repl_state.is_slave()), master_point) {
-        (Some(point), _) => Some((point.repl_id, point.offset, point.db, "replica")),
-        (None, Some((repl_id, offset))) if offset > 0 => Some((repl_id, offset, 0, "master")),
+        (Some(point), _) => Some((
+            RESYNC_MAGIC,
+            point.repl_id,
+            point.offset,
+            point.db,
+            "replica",
+        )),
+        (None, Some((repl_id, offset))) if offset > 0 => Some((
+            if aof_on {
+                RESYNC_MAGIC
+            } else {
+                RESYNC_NO_AOF_MAGIC
+            },
+            repl_id,
+            offset,
+            0,
+            "master",
+        )),
         _ => None,
     };
-    if let Some((repl_id, offset, db, role)) = saved
+    if let Some((magic, repl_id, offset, db, role)) = saved
         && let Ok((len, hash)) = dump_fingerprint("dump.kdb")
     {
-        let text = format!("{RESYNC_MAGIC}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n");
+        let text = format!("{magic}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n");
         let tmp = format!("{RESYNC_PATH}.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, RESYNC_PATH);
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, RESYNC_PATH)?;
+            if magic == RESYNC_NO_AOF_MAGIC {
+                std::fs::File::open(".")?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
     crate::stats::RDB_SAVES.fetch_add(1, Ordering::Relaxed);
@@ -2134,16 +2168,26 @@ pub fn load_saved_resync_point(loaded: DumpFingerprint) -> Option<ResyncPoint> {
 /// dump this process loaded: its replication id and offset. Same caveat as
 /// [`load_saved_resync_point`].
 pub fn load_saved_master_point(loaded: DumpFingerprint) -> Option<(String, u64)> {
-    saved_point(RESYNC_PATH, loaded, true).map(|point| (point.repl_id, point.offset))
+    saved_point_with(RESYNC_PATH, loaded, true, true).map(|point| (point.repl_id, point.offset))
 }
 
 /// The point saved at `path` by a master (`master`) or a replica (a file
 /// without the role is a replica's, from before masters saved theirs), if
 /// it was saved for the dump whose fingerprint is `loaded`.
 fn saved_point(path: &str, loaded: DumpFingerprint, master: bool) -> Option<ResyncPoint> {
+    saved_point_with(path, loaded, master, false)
+}
+
+fn saved_point_with(
+    path: &str,
+    loaded: DumpFingerprint,
+    master: bool,
+    accept_no_aof: bool,
+) -> Option<ResyncPoint> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
-    if lines.next()? != RESYNC_MAGIC {
+    let magic = lines.next()?;
+    if magic != RESYNC_MAGIC && !(accept_no_aof && magic == RESYNC_NO_AOF_MAGIC) {
         return None;
     }
     let repl_id = lines.next()?.to_string();
@@ -2245,6 +2289,28 @@ mod dump_fingerprint_tests {
         assert!(saved_point(point, (len, hash), false).is_none());
         let saved = saved_point(point, (len, hash), true).unwrap();
         assert_eq!((saved.repl_id, saved.offset), (repl_id, 4242));
+    }
+
+    #[test]
+    fn no_aof_master_point_is_rejected_by_saved_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let point = dir.path().join("dump.kdb.repl");
+        let point_str = point.to_str().unwrap();
+        let repl_id = "b".repeat(40);
+        let fp = (1234, 5678);
+
+        std::fs::write(
+            &point,
+            format!(
+                "{RESYNC_NO_AOF_MAGIC}\n{repl_id}\n200\n0\n{}\n{}\nmaster\n",
+                fp.0, fp.1
+            ),
+        )
+        .unwrap();
+        assert!(saved_point(point_str, fp, true).is_none());
+        assert!(saved_point(point_str, fp, false).is_none());
+        let loaded = saved_point_with(point_str, fp, true, true).unwrap();
+        assert_eq!((loaded.repl_id, loaded.offset), (repl_id, 200));
     }
 }
 
@@ -5069,7 +5135,7 @@ pub fn save_dataset_held(
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
 ) -> std::io::Result<()> {
-    save_dataset_with(&hold.turn, store, index_store, repl_state)
+    save_dataset_with(&hold.turn, store, index_store, repl_state, true)
 }
 
 /// What a shutdown logs when [`dataset_for_final_save`] says no.
