@@ -2759,6 +2759,14 @@ impl Backlog {
         self.end - self.buf.len() as u64
     }
 
+    /// What the ring has allocated: its capacity. The ring grows to
+    /// `repl-backlog-size` and no further ([`Backlog::push`]); after the
+    /// setting is lowered it keeps what it had until a push finds it holding
+    /// more than twice the new size ([`Backlog::fit`]).
+    fn allocated(&self) -> usize {
+        self.buf.capacity()
+    }
+
     /// A full sync was cut at `base`. If the backlog already ends there it
     /// carries on; if not — it was inactive, so writes went by unrecorded —
     /// it starts again from `base`.
@@ -2785,11 +2793,30 @@ impl Backlog {
         if payload.len() >= capacity {
             self.buf.clear();
             self.buf.extend(&payload[payload.len() - capacity..]);
+            self.fit(capacity);
             return;
         }
         let overflow = (self.buf.len() + payload.len()).saturating_sub(capacity);
         self.buf.drain(..overflow);
+        // Grown by doubling while that stays within `capacity`, and then
+        // to it exactly: a ring left to grow by itself doubles to twice it.
+        let needed = self.buf.len() + payload.len();
+        if needed > self.buf.capacity() {
+            let to = (self.buf.capacity().max(4096) * 2)
+                .max(needed)
+                .min(capacity);
+            self.buf.reserve_exact(to - self.buf.len());
+        }
         self.buf.extend(payload);
+        self.fit(capacity);
+    }
+
+    /// After `repl-backlog-size` was lowered: shrink to it, on the next push,
+    /// once the ring holds more than twice it.
+    fn fit(&mut self, capacity: usize) {
+        if self.buf.capacity() > 2 * capacity {
+            self.buf.shrink_to(capacity);
+        }
     }
 
     /// Everything after `offset`, if all of it is still here.
@@ -3246,8 +3273,46 @@ enum Inbox {
 /// What the hub's end of the inbox hands over, in the stream's order.
 enum Delivery {
     /// A run of writes, whole.
-    Run(Vec<u8>),
+    Run(Run),
     Msg(HubMsg),
+}
+
+/// A run of writes the hub has taken off its inbox. The bytes of writes in
+/// a run, from the moment a writer copies one in ([`HubTx::append`]) until
+/// the hub is done with the run, are not counted against `maxmemory`, as
+/// Redis does not count its replicas' output buffers
+/// (`memory_use::in_flight`): the `DEL` of an evicted key adds nothing to
+/// what is counted. The writer counts them on its thread as it appends;
+/// this counts them back on the hub's when it is let go of
+/// ([`Run::into_buf`]) or dropped. The run's room is counted as any
+/// allocation is.
+struct Run(Vec<u8>);
+
+impl Run {
+    /// The run's buffer, to be filled again ([`WriteRuns::give_back`]): its
+    /// writes counted again first.
+    fn into_buf(mut self) -> Vec<u8> {
+        let buf = std::mem::take(&mut self.0);
+        if !buf.is_empty() {
+            crate::memory_use::in_flight(crate::memory_use::Queue::Hub, -(buf.len() as isize));
+        }
+        buf
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            crate::memory_use::in_flight(crate::memory_use::Queue::Hub, -(self.0.len() as isize));
+        }
+    }
+}
+
+impl std::ops::Deref for Run {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
 }
 
 /// [`HubTx`] that does not keep the hub alive.
@@ -3396,6 +3461,9 @@ impl HubTx {
         if write.len() >= OWN_MESSAGE_FROM {
             return self.append_large(write);
         }
+        // Not counted against `maxmemory` until the hub is done with it
+        // (see `Run`).
+        crate::memory_use::in_flight(crate::memory_use::Queue::Hub, write.len() as isize);
         let opened = {
             let mut queue = self.writes.queue.lock();
             let fits = queue.open && {
@@ -3459,7 +3527,8 @@ impl WeakHubTx {
 impl WriteRuns {
     /// A run the hub is done with, to be filled again. Freed outside the
     /// lock when it is not kept.
-    fn give_back(&self, mut run: Vec<u8>) {
+    fn give_back(&self, run: Run) {
+        let mut run = run.into_buf();
         if run.capacity() > RUN_ROOM_MAX {
             return;
         }
@@ -3554,7 +3623,7 @@ impl HubRx {
             if run.len() < queue.room / 4 {
                 queue.room = (queue.room / 2).max(RUN_ROOM_MIN);
             }
-            self.ready.push_back(Delivery::Run(run));
+            self.ready.push_back(Delivery::Run(Run(run)));
         }
         if queue.runs.is_empty() {
             queue.open = false;
@@ -3972,6 +4041,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                 .max()
                 .unwrap_or(0);
             crate::memory_use::set_replica_queued(queued as usize);
+            // Nor is what the backlog has allocated, bounded by
+            // `repl-backlog-size`.
+            crate::memory_use::set_backlog_allocated(backlog.allocated());
             if state.replica_queued_memory.load(Ordering::Relaxed) != queued {
                 state.replica_queued_memory.store(queued, Ordering::Relaxed);
             }

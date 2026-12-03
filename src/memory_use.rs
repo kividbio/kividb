@@ -73,9 +73,29 @@ const OWNED: usize = 512;
 const SHARED: usize = OWNED;
 
 #[repr(align(128))]
-struct Stripe(AtomicIsize);
+struct Stripe {
+    /// What the thread allocated, less what it freed, and less what it put
+    /// in flight ([`in_flight`]): its share of what is counted against
+    /// `maxmemory`, all [`counted`] has to add up.
+    counted: AtomicIsize,
+    /// What it queued for the AOF's writer, less what it took off that
+    /// queue: see [`in_flight`]. Allocated, and left out of [`counted`].
+    aof: AtomicIsize,
+    /// The same, for the replication hub.
+    hub: AtomicIsize,
+}
 
-static COUNTS: [Stripe; OWNED + 1] = [const { Stripe(AtomicIsize::new(0)) }; OWNED + 1];
+impl Stripe {
+    const fn new() -> Self {
+        Stripe {
+            counted: AtomicIsize::new(0),
+            aof: AtomicIsize::new(0),
+            hub: AtomicIsize::new(0),
+        }
+    }
+}
+
+static COUNTS: [Stripe; OWNED + 1] = [const { Stripe::new() }; OWNED + 1];
 static THREADS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -84,28 +104,47 @@ thread_local! {
     static MINE: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
+/// The calling thread's counters.
+#[inline(always)]
+fn stripe() -> usize {
+    MINE.try_with(|mine| {
+        let mut stripe = mine.get();
+        if stripe == usize::MAX {
+            stripe = THREADS.fetch_add(1, Ordering::Relaxed).min(SHARED);
+            mine.set(stripe);
+        }
+        stripe
+    })
+    // A thread on its way out, its thread-locals gone.
+    .unwrap_or(SHARED)
+}
+
 #[inline]
 fn count(delta: isize) {
-    let stripe = MINE
-        .try_with(|mine| {
-            let mut stripe = mine.get();
-            if stripe == usize::MAX {
-                stripe = THREADS.fetch_add(1, Ordering::Relaxed).min(SHARED);
-                mine.set(stripe);
-            }
-            stripe
-        })
-        // A thread on its way out, its thread-locals gone.
-        .unwrap_or(SHARED);
-    let counter = &COUNTS[stripe].0;
+    let stripe = stripe();
+    add_to(&COUNTS[stripe].counted, stripe, delta);
+    #[cfg(test)]
+    if stripe < OWNED {
+        let counters = &COUNTS[stripe];
+        note_peak(
+            counters
+                .counted
+                .load(Ordering::Relaxed)
+                .wrapping_add(counters.aof.load(Ordering::Relaxed))
+                .wrapping_add(counters.hub.load(Ordering::Relaxed)),
+        );
+    }
+}
+
+/// Add `delta` to `counter`, one of `stripe`'s.
+#[inline(always)]
+fn add_to(counter: &AtomicIsize, stripe: usize, delta: isize) {
     if stripe < OWNED {
         // This thread's own: nobody else writes it.
         counter.store(
             counter.load(Ordering::Relaxed).wrapping_add(delta),
             Ordering::Relaxed,
         );
-        #[cfg(test)]
-        note_peak(counter.load(Ordering::Relaxed));
     } else {
         counter.fetch_add(delta, Ordering::Relaxed);
     }
@@ -196,17 +235,81 @@ pub fn note(delta: isize) {
 /// one: for a test that has the eviction it watches find other threads
 /// writing meanwhile (`eviction::others_allocate`).
 pub fn note_by_another_thread(delta: isize) {
-    COUNTS[SHARED].0.fetch_add(delta, Ordering::Relaxed);
+    COUNTS[SHARED].counted.fetch_add(delta, Ordering::Relaxed);
 }
 
-/// Bytes allocated and not yet freed, by the whole process.
+/// Bytes allocated and not yet freed, by the whole process: what is
+/// counted, and what is in flight besides ([`in_flight`]). Read for `INFO`,
+/// not on a command's way.
 pub fn allocated() -> usize {
     // The counters that have been given out, and the shared one.
+    let total: isize = stripes()
+        .map(|stripe| {
+            stripe
+                .counted
+                .load(Ordering::Relaxed)
+                .wrapping_add(stripe.aof.load(Ordering::Relaxed))
+                .wrapping_add(stripe.hub.load(Ordering::Relaxed))
+        })
+        .fold(0isize, |sum, count| sum.wrapping_add(count));
+    total.max(0) as usize
+}
+
+/// The counters given out, and the shared one.
+fn stripes() -> impl Iterator<Item = &'static Stripe> {
     let owned = THREADS.load(Ordering::Relaxed).min(OWNED);
-    let total: isize = COUNTS[..owned]
+    COUNTS[..owned]
         .iter()
         .chain(std::iter::once(&COUNTS[SHARED]))
-        .map(|stripe| stripe.0.load(Ordering::Relaxed))
+}
+
+/// A queue whose payloads are not counted against `maxmemory` while they
+/// are in it: see [`in_flight`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queue {
+    /// The AOF's: records on their way to the file.
+    Aof,
+    /// The replication hub's: writes on their way to the replicas' queues
+    /// and the backlog.
+    Hub,
+}
+
+/// `delta` bytes put on `queue` (taken off it, if negative): what a write
+/// hands the AOF's writer and the replication hub, on its way there.
+///
+/// The AOF and replication queues are not counted against `maxmemory`, as
+/// in Redis, which leaves out its AOF buffer and its replicas' output
+/// buffers: evicting keys does not reclaim this memory. `INFO` reports
+/// the AOF's as `mem_aof_buffer`, and both in `mem_not_counted_for_evict`.
+/// Past a cap ([`in_flight_cap`]) the rest is counted again.
+///
+/// Put on by the thread that queues and taken off by the one that takes,
+/// each on its own counters, as the allocator counts: moved from what the
+/// thread counts to what it has in flight, and back by the taker (which
+/// then frees it, or keeps it, counted). A thread's counters may go below
+/// nought; only the sums mean anything, and they are exact. So [`counted`]
+/// reads one counter a thread, as it does with nothing in flight, and what
+/// a thread queued is left out of its share ([`counted_by_this_thread`]).
+#[inline]
+pub fn in_flight(queue: Queue, delta: isize) {
+    let stripe = stripe();
+    let counters = &COUNTS[stripe];
+    let counter = match queue {
+        Queue::Aof => &counters.aof,
+        Queue::Hub => &counters.hub,
+    };
+    add_to(counter, stripe, delta);
+    add_to(&counters.counted, stripe, delta.wrapping_neg());
+}
+
+/// Bytes on `queue` now ([`in_flight`]): `mem_aof_buffer` in `INFO`, for
+/// the AOF's.
+pub fn queued(queue: Queue) -> usize {
+    let total = stripes()
+        .map(|stripe| match queue {
+            Queue::Aof => stripe.aof.load(Ordering::Relaxed),
+            Queue::Hub => stripe.hub.load(Ordering::Relaxed),
+        })
         .fold(0isize, |sum, count| sum.wrapping_add(count));
     total.max(0) as usize
 }
@@ -223,7 +326,14 @@ pub fn allocated_by_this_thread() -> Option<isize> {
         // nought.
         return Some(0);
     }
-    (stripe < OWNED).then(|| COUNTS[stripe].0.load(Ordering::Relaxed))
+    (stripe < OWNED).then(|| {
+        let counters = &COUNTS[stripe];
+        counters
+            .counted
+            .load(Ordering::Relaxed)
+            .wrapping_add(counters.aof.load(Ordering::Relaxed))
+            .wrapping_add(counters.hub.load(Ordering::Relaxed))
+    })
 }
 
 /// Bytes allocated that deleting keys would not give back: Redis's
@@ -241,7 +351,8 @@ pub fn allocated_by_this_thread() -> Option<isize> {
 ///   and a full-sync or backup image built in memory ([`NotCounted`]).
 ///
 /// And, kept apart, what is queued for replicas ([`set_replica_queued`]):
-/// Redis does not count its replicas' output buffers either.
+/// Redis does not count its replicas' output buffers either; and what is on
+/// its way to the AOF and to the replication hub ([`in_flight`]).
 ///
 /// Without this, a write during a snapshot found memory over the limit and
 /// evicted a key, which gave nothing back while the snapshot held it, and
@@ -273,10 +384,22 @@ thread_local! {
 /// negative), not moved by what other threads do meanwhile. A key evicted
 /// here that a snapshot still holds is not freed, but is no longer counted
 /// either (#284): it is given back, as far as `maxmemory` is concerned.
+/// Nor is what the thread has queued for the AOF and the replicas, and not
+/// yet seen taken: the `DEL` of a key it evicts adds nothing ([`in_flight`]).
 /// `None` while the thread shares the last counter.
 pub fn counted_by_this_thread() -> Option<isize> {
     let left_out = LEFT_OUT_HERE.try_with(Cell::get).ok()?;
-    allocated_by_this_thread().map(|allocated| allocated.wrapping_sub(left_out as isize))
+    let stripe = MINE.try_with(Cell::get).ok()?;
+    if stripe == usize::MAX {
+        // Nothing counted yet.
+        return Some((left_out as isize).wrapping_neg());
+    }
+    (stripe < OWNED).then(|| {
+        COUNTS[stripe]
+            .counted
+            .load(Ordering::Relaxed)
+            .wrapping_sub(left_out as isize)
+    })
 }
 
 /// Take back `bytes` [`not_counted_add`] counted.
@@ -297,18 +420,99 @@ pub fn set_replica_queued(bytes: usize) {
     }
 }
 
+/// What the replication backlog has allocated: the replication hub says,
+/// as for [`REPLICA_QUEUED`]. Not counted against `maxmemory`, as what is
+/// queued for replicas is not: deleting keys gives none of it back, and
+/// `repl-backlog-size` bounds it. (Redis counts its backlog, a megabyte by
+/// default; ours is 64 MB by default.) `mem_replication_backlog` in `INFO`.
+static BACKLOG_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+/// The replication hub's word on what its backlog has allocated.
+#[inline]
+pub fn set_backlog_allocated(bytes: usize) {
+    if BACKLOG_ALLOCATED.load(Ordering::Relaxed) != bytes {
+        BACKLOG_ALLOCATED.store(bytes, Ordering::Relaxed);
+    }
+}
+
+/// What the replication backlog has allocated ([`set_backlog_allocated`]).
+pub fn backlog_allocated() -> usize {
+    BACKLOG_ALLOCATED.load(Ordering::Relaxed)
+}
+
 /// Bytes allocated that deleting keys would not give back (see
-/// [`NOT_COUNTED`]), and what is queued for replicas:
+/// [`NOT_COUNTED`]), what is queued for replicas, and what is on its way to
+/// the AOF and the replication hub ([`in_flight`]) up to its cap:
 /// `mem_not_counted_for_evict` in `INFO`.
 pub fn not_counted() -> usize {
+    let in_flight = queued(Queue::Aof).saturating_add(queued(Queue::Hub));
+    held_besides().saturating_add(in_flight.min(in_flight_cap()))
+}
+
+/// How much of what is on its way to the AOF and the replication hub is not
+/// counted against `maxmemory`, at most: an eighth of `maxmemory`, and 64 MB
+/// at least; under a limit of 128 MB, half the limit. Past it (a disk that
+/// does not keep up, under `appendfsync everysec` or `aof-ack-after-write
+/// no`; a replication hub behind), the rest is counted, and writes that find
+/// memory over the limit for it are refused with OOM rather than keys
+/// evicted (`eviction::make_room`), rather than memory growing without
+/// bound. Below it nothing changes.
+pub fn in_flight_cap() -> usize {
+    let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
+    if limit < 2 * IN_FLIGHT_CAP_AT_LEAST {
+        limit / 2
+    } else {
+        (limit / 8).max(IN_FLIGHT_CAP_AT_LEAST)
+    }
+}
+
+/// [`in_flight_cap`]'s floor.
+pub const IN_FLIGHT_CAP_AT_LEAST: usize = 64 << 20;
+
+/// What is in flight past [`in_flight_cap`], as last reckoned
+/// ([`reckon_in_flight_over_cap`]): counted against `maxmemory`.
+static IN_FLIGHT_OVER_CAP: AtomicUsize = AtomicUsize::new(0);
+
+/// What is in flight past its cap, as last reckoned: 0 unless the AOF or
+/// the replication hub are far behind.
+#[inline]
+pub fn in_flight_over_cap() -> usize {
+    IN_FLIGHT_OVER_CAP.load(Ordering::Relaxed)
+}
+
+/// Reckon [`in_flight_over_cap`] again: the queues' counters of every
+/// thread, read now and then by [`over`], not on every command. Kept out
+/// of line: `over` is on every command's path.
+#[cold]
+#[inline(never)]
+fn reckon_in_flight_over_cap() -> usize {
+    let in_flight = queued(Queue::Aof).saturating_add(queued(Queue::Hub));
+    let over = in_flight.saturating_sub(in_flight_cap());
+    if IN_FLIGHT_OVER_CAP.load(Ordering::Relaxed) != over {
+        IN_FLIGHT_OVER_CAP.store(over, Ordering::Relaxed);
+    }
+    over
+}
+
+/// [`not_counted`] but for what is in flight, which the threads' counters
+/// leave out already.
+#[inline]
+fn held_besides() -> usize {
     (NOT_COUNTED.0.load(Ordering::Relaxed).max(0) as usize)
         .saturating_add(REPLICA_QUEUED.load(Ordering::Relaxed))
+        .saturating_add(BACKLOG_ALLOCATED.load(Ordering::Relaxed))
 }
 
 /// What `maxmemory` is measured against: what is allocated, less what
-/// deleting keys would not give back.
+/// deleting keys would not give back. What is in flight is left out
+/// ([`in_flight`]), but for what is past its cap.
 pub fn counted() -> usize {
-    allocated().saturating_sub(not_counted())
+    let total: isize = stripes()
+        .map(|stripe| stripe.counted.load(Ordering::Relaxed))
+        .fold(0isize, |sum, count| sum.wrapping_add(count));
+    (total.max(0) as usize)
+        .saturating_sub(held_besides())
+        .saturating_add(in_flight_over_cap())
 }
 
 /// Bytes a snapshot laid out, not counted against `maxmemory` while this
@@ -445,6 +649,12 @@ pub fn over(limit: usize) -> bool {
         NEAR.store(near, Ordering::Relaxed);
     }
     let now = if near || calls.is_multiple_of(32) {
+        // What is in flight past its cap, reckoned again now and then: a
+        // sum over the threads, like `counted`'s. Every 16th call near the
+        // limit, so that at most 16 writes go by on stale figures there.
+        if calls.is_multiple_of(if near { 16 } else { 64 }) {
+            reckon_in_flight_over_cap();
+        }
         let now = counted();
         RECENT.store(now, Ordering::Relaxed);
         now
@@ -539,6 +749,46 @@ mod tests {
         let then = counted_by_this_thread().unwrap();
         assert!(then.abs_diff(after) < 64 << 10, "{after}, then {then}");
         counted_again(2 * HELD);
+    }
+
+    /// What a thread queues for the AOF or the hub is left out of its share
+    /// until it is taken off, by whichever thread takes it; what is on the
+    /// queues is the sum, whoever put it on or took it off.
+    #[test]
+    fn what_is_in_flight_is_left_out_until_it_is_taken() {
+        let _alone = WHOLE_PROCESS.lock();
+        const SENT: usize = 1 << 20;
+        let before = counted_by_this_thread().expect("a counter of its own");
+        let queued_before = queued(Queue::Aof);
+        // Queued here: allocated, and left out as much.
+        let record = vec![0u8; SENT];
+        in_flight(Queue::Aof, SENT as isize);
+        let sent = counted_by_this_thread().unwrap();
+        assert!(sent.abs_diff(before) < 64 << 10, "{before}, then {sent}");
+        // Other tests may queue meanwhile: a megabyte is far more.
+        assert!(queued(Queue::Aof) >= queued_before + SENT / 2);
+        // Taken and freed by another thread: this one's share is as it was,
+        // and nothing is left on the queue for it.
+        crate::cpus::spawn(move || {
+            in_flight(Queue::Aof, -(SENT as isize));
+            drop(record);
+        })
+        .join()
+        .unwrap();
+        let then = counted_by_this_thread().unwrap();
+        assert!(
+            then.abs_diff(before) < 64 << 10,
+            "{before} before, {then} after: taken and freed elsewhere"
+        );
+        assert!(queued(Queue::Aof) < queued_before + SENT / 2);
+        // Writes for the hub, taken on another thread.
+        in_flight(Queue::Hub, SENT as isize);
+        let hub_before = queued(Queue::Hub);
+        assert!(hub_before >= SENT / 2);
+        crate::cpus::spawn(|| in_flight(Queue::Hub, -(SENT as isize)))
+            .join()
+            .unwrap();
+        assert!(queued(Queue::Hub) + SENT / 2 <= hub_before);
     }
 
     /// Many threads allocating and freeing each other's blocks at once come

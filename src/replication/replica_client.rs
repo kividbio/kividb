@@ -2792,7 +2792,7 @@ pub async fn handle_replica_connection<R, W>(
     write_task: tokio::task::JoinHandle<()>,
     store: store::Store,
     _lastsave: Arc<parking_lot::RwLock<i64>>,
-    _aof_tx: mpsc::UnboundedSender<Vec<u8>>,
+    _aof_tx: crate::aof::AofTx,
     _aof_enabled: bool,
     _config: Arc<crate::config::Config>,
     _started_at: Arc<std::time::Instant>,

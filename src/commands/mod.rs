@@ -51,7 +51,7 @@ pub(crate) use lua::{
     busy_reply as script_busy_reply, cached_script_declares_no_writes,
     cached_script_declares_writes, function_declares_no_writes, library_snapshot,
     lua_command_runs_long_sync_vm, restore_library_snapshot, running_script_is_over_its_time_limit,
-    script_declares_no_writes, script_declares_writes, script_keeps_to_its_keys,
+    script_declares_no_writes, script_declares_writes, script_denies_oom, script_keeps_to_its_keys,
     take_last_vm_run_us, with_client_resp,
 };
 #[cfg(not(feature = "lua"))]

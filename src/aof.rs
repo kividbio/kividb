@@ -1263,6 +1263,69 @@ pub(crate) fn dump_saved_without_log() {
     LOG_SUPERSEDED.store(true, Ordering::Relaxed);
 }
 
+/// What `item` takes while it is queued for the writer: its bytes, and its
+/// slot in the queue, taken as the size of a `Vec` (24 bytes). The queue's
+/// own node is larger, so `mem_aof_buffer` is an approximation, a little
+/// under what the queue holds.
+#[inline]
+fn queued_size(item: &Vec<u8>) -> isize {
+    (item.capacity() + std::mem::size_of::<Vec<u8>>()) as isize
+}
+
+/// `bytes` put on the writer's queue (taken off, if negative): not counted
+/// against `maxmemory` while there, as Redis does not count its AOF buffer
+/// (see `memory_use::in_flight`). Everything put on the queue is counted
+/// as it is sent ([`AofTx`]), and taken off as it is taken ([`drain_into`]):
+/// records, barriers and turn-over marks alike.
+#[inline]
+fn queued_for_writer(bytes: isize) {
+    crate::memory_use::in_flight(crate::memory_use::Queue::Aof, bytes);
+}
+
+/// The sending end of the AOF writer's queue. The only way onto the queue:
+/// what it sends is counted as queued ([`queued_for_writer`]) until
+/// [`drain_into`] takes it, so a sender cannot put a record on the queue
+/// without it.
+#[derive(Clone, Debug)]
+pub struct AofTx(mpsc::UnboundedSender<Vec<u8>>);
+
+/// The AOF writer's queue: [`AofTx`] for the connections, the receiver for
+/// [`start_aof_writer`].
+pub fn queue() -> (AofTx, mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (AofTx(tx), rx)
+}
+
+impl AofTx {
+    /// Put `item` on the queue, counted as queued. False if the writer is
+    /// gone, and `item` with it.
+    #[inline]
+    fn send(&self, item: Vec<u8>) -> bool {
+        // Before it is sent: it may be taken off at once.
+        let queued = queued_size(&item);
+        queued_for_writer(queued);
+        if self.0.send(item).is_err() {
+            queued_for_writer(-queued);
+            return false;
+        }
+        true
+    }
+}
+
+impl crate::commands::ctx::AofSender for AofTx {
+    fn send_aof(&self, data: Vec<u8>) {
+        if self.send(data) {
+            records_queued();
+        } else {
+            record_lost_aof_record();
+        }
+    }
+
+    fn try_send_aof(&self, data: Vec<u8>) -> bool {
+        self.send(data)
+    }
+}
+
 /// Wakes the writer thread: a record or a barrier has been queued. Kept as a
 /// permit if it is busy, so nothing queued is left behind.
 static QUEUED: std::sync::LazyLock<tokio::sync::Notify> =
@@ -1460,7 +1523,7 @@ const ACK_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// [`ACK_WAIT_LIMIT`] behind, a reply is late, not lost — and is sent
 /// without its write, which a process killed then can lose. With the AOF
 /// off, or no writer, nothing to wait for.
-pub async fn written(tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+pub async fn written(tx: &AofTx) {
     if !acks_wait() || !WRITER_RUNNING.load(Ordering::Acquire) {
         return;
     }
@@ -1469,7 +1532,7 @@ pub async fn written(tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
     BARRIERS.lock().insert(id, done);
     let mut mark = BARRIER_MARK.to_vec();
     mark.extend_from_slice(&id.to_le_bytes());
-    if tx.send(mark).is_err() {
+    if !tx.send(mark) {
         BARRIERS.lock().remove(&id);
         return;
     }
@@ -1932,6 +1995,10 @@ fn write_queued(
     let mut released = false;
     let mut barriers = Vec::new();
     let mut drained = 0usize;
+    // `first` is not taken off what is queued here: only what
+    // `drain_into` takes from the queue is, once. From then on it is
+    // counted against `maxmemory` like any other allocation, until it is
+    // written and freed. (Every caller passes `None` today.)
     loop {
         let mut batch = Vec::new();
         let mark = match first.take() {
@@ -2400,17 +2467,30 @@ fn drain_into(
     rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     barriers: &mut Vec<u64>,
 ) -> Option<u64> {
+    // Taken off the queue: counted again (see [`queued_for_writer`]), once
+    // for the batch.
+    let mut taken = 0isize;
+    let mut mark = None;
     while batch.len() < MAX_AOF_BATCH_BYTES {
         match rx.try_recv() {
-            Ok(more) => match (as_turn_over_mark(&more), as_barrier(&more)) {
-                (Some(generation), _) => return Some(generation),
-                (None, Some(id)) => barriers.push(id),
-                (None, None) => batch.extend_from_slice(&more),
-            },
+            Ok(more) => {
+                taken += queued_size(&more);
+                match (as_turn_over_mark(&more), as_barrier(&more)) {
+                    (Some(generation), _) => {
+                        mark = Some(generation);
+                        break;
+                    }
+                    (None, Some(id)) => barriers.push(id),
+                    (None, None) => batch.extend_from_slice(&more),
+                }
+            }
             Err(_) => break,
         }
     }
-    None
+    if taken != 0 {
+        queued_for_writer(-taken);
+    }
+    mark
 }
 
 /// Records the writer could not write, in order, and the barriers waiting
@@ -2799,6 +2879,8 @@ fn write_batch(file: &mut std::fs::File, batch: &[u8]) -> bool {
     if batch.is_empty() {
         return true;
     }
+    // A test holds the writer here, and the queue grows behind it.
+    failpoint("aof-write");
     let mut done = 0;
     let failed = loop {
         if done == batch.len() {
@@ -6107,11 +6189,11 @@ mod backlog_tests {
             .append(true)
             .open(&path)
             .expect("open");
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = queue();
         let record = vec![b'x'; 64 * 1024];
         let records = 3 * MAX_AOF_BATCH_BYTES / record.len() + 7;
         for _ in 0..records {
-            tx.send(record.clone()).expect("send");
+            crate::commands::ctx::AofSender::send_aof(&tx, record.clone());
         }
         let (wrote, released) = write_queued(&mut file, &mut rx, None, true);
         assert!(wrote);
@@ -6133,11 +6215,11 @@ mod backlog_tests {
             .append(true)
             .open(&path)
             .expect("open");
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = queue();
         let record = vec![b'x'; MAX_AOF_BATCH_BYTES];
         let records = MAX_AOF_PASS_BYTES / record.len() + 3;
         for _ in 0..records {
-            tx.send(record.clone()).expect("send");
+            crate::commands::ctx::AofSender::send_aof(&tx, record.clone());
         }
         write_queued(&mut file, &mut rx, None, true);
         let len = std::fs::metadata(&path).expect("metadata").len();

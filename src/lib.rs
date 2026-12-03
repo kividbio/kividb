@@ -142,7 +142,6 @@ async fn server_tokio(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use parking_lot::RwLock;
     use std::sync::Arc;
-    use tokio::sync::mpsc;
 
     // Never `store::shard_by_slot()` here, even with `cluster_enabled`: the
     // switch is the whole process's, and the in-process servers of one test
@@ -160,7 +159,7 @@ async fn server_tokio(
     let ts_index = store::new_ts_index();
     let pubsub = pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
     // Unbounded: a bounded AOF queue drops durability records under load.
-    let (aof_tx, aof_rx) = mpsc::unbounded_channel();
+    let (aof_tx, aof_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));

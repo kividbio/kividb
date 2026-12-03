@@ -113,6 +113,14 @@ impl Drop for RunningQueued {
     }
 }
 
+/// Whether this thread is running a transaction's commands, or a script's
+/// (`running_queued`): inside an `EXEC` or a script, nothing is evicted or
+/// refused for memory command by command.
+#[inline]
+pub fn in_exec() -> bool {
+    !flush_counts()
+}
+
 /// Whether a plain flush now counts its keys as lazily freed: outside a
 /// transaction and a script.
 pub fn flush_counts() -> bool {

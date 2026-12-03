@@ -174,7 +174,7 @@ impl Conn {
 
     /// Allow the server `room` bytes more than it is using now.
     fn limit_to(&mut self, room: i64) -> i64 {
-        let limit = self.used_memory() + room;
+        let limit = self.counted_now() + room;
         assert!(
             self.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
                 .ok()
@@ -280,6 +280,8 @@ impl Server {
                 "4",
                 "--configfile",
                 "kividb.conf",
+                "--enable-debug-command",
+                "yes",
             ])
             .args(io_model)
             .args(extra)
@@ -1610,6 +1612,14 @@ impl Conn {
             .unwrap()
     }
 
+    /// What is not counted against `maxmemory` besides the replication
+    /// backlog, which stays (`mem_replication_backlog`): what is on its way
+    /// somewhere, and left out only while it is.
+    fn not_counted_besides_the_backlog(&mut self) -> i64 {
+        let fields = self.memory_fields(&["mem_not_counted_for_evict", "mem_replication_backlog"]);
+        fields[0] - fields[1]
+    }
+
     /// Fill `s0 ..` with 8 KB values, and limit the server to 4 MB more
     /// than it then uses.
     fn fill_to_the_limit(&mut self) -> i64 {
@@ -1645,7 +1655,7 @@ impl Conn {
     fn snapshot_let_go(&mut self, limit: i64) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let held = self.not_counted();
+            let held = self.not_counted_besides_the_backlog();
             if held == 0 {
                 break;
             }
@@ -2770,7 +2780,7 @@ fn writes_queued_for_a_replica_that_is_behind_evict_nothing() {
     r.wait_for("replication", "master_link_status", "up");
     assert_eq!(m.cmd(&["WAIT", "1", "30000"]).i(), 1);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while m.not_counted() != 0 {
+    while m.not_counted_besides_the_backlog() != 0 {
         assert!(Instant::now() < deadline, "memory is still not counted");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2833,7 +2843,7 @@ fn a_replica_that_stops_reading_during_its_full_sync_is_let_go_of() {
         // counted out.
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let held = m.not_counted();
+            let held = m.not_counted_besides_the_backlog();
             let replicas = m.info("replication", "connected_slaves");
             if held == 0 && replicas == "0" {
                 break;
@@ -3393,4 +3403,1521 @@ fn an_evicted_document_leaves_its_indexes() {
             .map(|at| info[at + 1].i());
         assert_eq!(counted, Some(left as i64), "num_docs of {index}");
     }
+}
+
+// ── Small keys, with the AOF and replicas ────────────────────────────────────
+//
+// What is on its way to the AOF and to the replicas is not counted against
+// `maxmemory`, as in Redis, which leaves out its AOF buffer and its
+// replicas' output buffers: a key evicted gives back what it took, and its
+// `DEL` on the way to the AOF and the replicas is not counted. `INFO`
+// reports the AOF's as `mem_aof_buffer`. Keys of 40 bytes with values of a
+// byte, the smallest an eviction gives back.
+
+/// Old keys written before the limit is set, and new keys written after.
+const SMALL_KEYS: usize = 100_000;
+const SMALL_WRITES: usize = 20_000;
+
+fn small_key(prefix: &str, i: usize) -> String {
+    format!("{prefix}:{i:036}")
+}
+
+/// The I/O models to run a test on: both, where there are two.
+fn io_models() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["tokio", "uring"]
+    } else {
+        &["tokio"]
+    }
+}
+
+impl Conn {
+    /// Fields of one `INFO memory` reply.
+    fn memory_fields(&mut self, names: &[&str]) -> Vec<i64> {
+        let reply = self.cmd(&["INFO", "memory"]);
+        names
+            .iter()
+            .map(|name| {
+                reply
+                    .s()
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{name}:")))
+                    .unwrap_or_else(|| panic!("no {name} in INFO memory"))
+                    .trim()
+                    .parse()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// [`Conn::counted`], from one `INFO memory` reply.
+    fn counted_now(&mut self) -> i64 {
+        let fields = self.memory_fields(&["used_memory", "mem_not_counted_for_evict"]);
+        fields[0] - fields[1]
+    }
+
+    /// Wait until nothing is on its way to the AOF.
+    #[cfg(feature = "lua")]
+    fn aof_caught_up(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let queued = self.memory_fields(&["mem_aof_buffer"])[0];
+            if queued == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{queued} bytes still queued for the AOF"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct SmallKeysRun {
+    master: Server,
+    replica: Option<Server>,
+    limit: i64,
+    evicted: i64,
+    refused: Vec<(usize, V)>,
+    /// The most memory use (`used_memory` less `mem_not_counted_for_evict`)
+    /// went over the limit by, read after each batch of writes.
+    most_over: i64,
+}
+
+impl SmallKeysRun {
+    /// `SMALL_KEYS` keys of 40 bytes with values of a byte; the limit set
+    /// 256 KB over what that uses; then `SMALL_WRITES` new keys, pipelined
+    /// a thousand at a time. On the I/O model `model`.
+    fn run(aof: bool, replica: bool, model: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let master = Server::start_in(
+            dir,
+            &[
+                "--io-model",
+                model,
+                "--maxmemory-policy",
+                "allkeys-lru",
+                "--appendonly",
+                if aof { "yes" } else { "no" },
+                "--appendfsync",
+                "everysec",
+                "--repl-backlog-size",
+                "1048576",
+            ],
+        );
+        let mut m = master.conn();
+        if model == "uring" {
+            assert_eq!(m.info("server", "multiplexing_api"), "io_uring");
+        }
+        let replica = replica.then(|| {
+            let replica = Server::start(&[]);
+            let mut r = replica.conn();
+            assert!(
+                r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                    .ok()
+            );
+            r.wait_for("replication", "master_link_status", "up");
+            replica
+        });
+        for batch in 0..SMALL_KEYS / 1000 {
+            let keys: Vec<String> = (0..1000)
+                .map(|i| small_key("old", batch * 1000 + i))
+                .collect();
+            let mut args = vec!["MSET"];
+            for k in &keys {
+                args.extend([k.as_str(), "v"]);
+            }
+            assert!(m.cmd(&args).ok());
+        }
+        let limit = m.limit_to(256 * KB);
+        let mut refused = Vec::new();
+        let mut most_over = i64::MIN;
+        for batch in 0..SMALL_WRITES / 1000 {
+            let mut buf = Vec::new();
+            for i in 0..1000 {
+                let k = small_key("new", batch * 1000 + i);
+                buf.extend_from_slice(
+                    format!("*3\r\n$3\r\nSET\r\n${}\r\n{k}\r\n$1\r\nv\r\n", k.len()).as_bytes(),
+                );
+            }
+            m.writer.write_all(&buf).unwrap();
+            for i in 0..1000 {
+                let reply = m.read();
+                if !reply.ok() {
+                    refused.push((batch * 1000 + i, reply));
+                }
+            }
+            most_over = most_over.max(m.counted_now() - limit);
+        }
+        m.lift_the_limit();
+        let evicted = m.evicted();
+        SmallKeysRun {
+            master,
+            replica,
+            limit,
+            evicted,
+            refused,
+            most_over,
+        }
+    }
+
+    /// Every write went through; about as many keys were evicted as the
+    /// new ones needed room for, not the keyspace; and memory use stayed
+    /// within a batch's worth of the limit.
+    fn took_only_the_room_needed(&self, model: &str) {
+        assert!(
+            self.refused.is_empty(),
+            "{model}: {} writes refused, the first {:?}, with {} keys evicted",
+            self.refused.len(),
+            self.refused.first(),
+            self.evicted
+        );
+        // The new keys are the old ones' size: room for each is made by
+        // evicting about one, less the 256 KB there was room for.
+        let needed = SMALL_WRITES as i64;
+        assert!(
+            self.evicted > 0 && self.evicted <= 2 * needed,
+            "{model}: {} keys evicted to make room for {needed}",
+            self.evicted
+        );
+        assert!(
+            self.most_over <= 256 * KB,
+            "{model}: memory use went {} bytes over the limit of {}",
+            self.most_over,
+            self.limit
+        );
+    }
+}
+
+#[test]
+fn small_keys_evicted_with_the_aof_and_a_replica_on_take_only_the_room_needed() {
+    for &model in io_models() {
+        SmallKeysRun::run(true, true, model).took_only_the_room_needed(model);
+    }
+}
+
+#[test]
+fn small_keys_evicted_with_a_replica_take_only_the_room_needed() {
+    SmallKeysRun::run(false, true, "tokio").took_only_the_room_needed("tokio");
+}
+
+#[test]
+fn small_keys_evicted_with_the_aof_on_take_only_the_room_needed() {
+    for &model in io_models() {
+        SmallKeysRun::run(true, false, model).took_only_the_room_needed(model);
+    }
+}
+
+/// Every key, by `SCAN`, sorted.
+fn all_keys(c: &mut Conn) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut cursor = "0".to_string();
+    loop {
+        let V::Arr(reply) = c.cmd(&["SCAN", &cursor, "COUNT", "10000"]) else {
+            panic!("SCAN");
+        };
+        cursor = reply[0].s().to_string();
+        let V::Arr(batch) = &reply[1] else {
+            panic!("SCAN keys");
+        };
+        keys.extend(batch.iter().map(|k| k.s().to_string()));
+        if cursor == "0" {
+            break;
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Evictions reach the replica and the AOF as `DEL`s, in order with the
+/// writes: once the replica has the whole stream, it has exactly the
+/// master's keys, and so does the AOF, loaded again.
+#[test]
+fn the_replica_and_the_aof_end_with_the_masters_keys_after_small_keys_are_evicted() {
+    let run = SmallKeysRun::run(true, true, "tokio");
+    run.took_only_the_room_needed("tokio");
+    let mut m = run.master.conn();
+    let mut r = run.replica.as_ref().unwrap().conn();
+    let keys = all_keys(&mut m);
+    assert_eq!(
+        keys.len() as i64,
+        (SMALL_KEYS + SMALL_WRITES) as i64 - run.evicted
+    );
+    assert_eq!(m.cmd(&["WAIT", "1", "20000"]).i(), 1);
+    // The replica has applied the whole stream: its offset is the master's
+    // (or past it, by a PING since).
+    let offset: i64 = m.info("replication", "master_repl_offset").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let at: i64 = r.info("replication", "slave_repl_offset").parse().unwrap();
+        if at >= offset {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replica is at {at}, not {offset}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(r.evicted(), 0, "replica evicted_keys");
+    assert!(all_keys(&mut r) == keys, "replica keyspace check");
+    let synced = m.cmd(&["WAITAOF", "1", "0", "50000"]);
+    assert!(
+        matches!(&synced, V::Arr(counts) if counts[0].i() >= 1),
+        "WAITAOF: {synced:?}"
+    );
+    // Once the AOF and the replica have it all, nothing is left out of what
+    // is counted: what was on its way is left out only while it is.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (held, aof) = (
+            m.not_counted_besides_the_backlog(),
+            m.info("memory", "mem_aof_buffer"),
+        );
+        if held == 0 && aof == "0" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{held} bytes still not counted, {aof} of them for the AOF"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(m);
+    let dir = run.master.kill_keeping_its_files();
+    let reloaded = Server::start_in(dir, &["--appendonly", "yes"]);
+    let mut l = reloaded.conn();
+    assert!(
+        all_keys(&mut l) == keys,
+        "the keys loaded from the AOF are not the master's"
+    );
+}
+
+/// What scripts write reaches the AOF through the same queue, and is
+/// counted the same way: once the AOF has it all, memory use is where it
+/// was, whatever went through the queue meanwhile. With a limit 2 MB over
+/// what is used, under `noeviction`, 7 MB through the queue refuses no
+/// write.
+#[cfg(feature = "lua")]
+#[test]
+fn what_scripts_queue_for_the_aof_is_not_counted_once_written() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let server = Server::start_in(dir, &["--appendonly", "yes", "--appendfsync", "everysec"]);
+    let mut c = server.conn();
+    let value = "x".repeat(100);
+    let script = "return redis.call('SET', KEYS[1], ARGV[1])";
+    let evals = |c: &mut Conn, n: usize| {
+        for _ in 0..n / 1000 {
+            let mut buf = Vec::new();
+            for _ in 0..1000 {
+                buf.extend_from_slice(
+                    format!(
+                        "*5\r\n$4\r\nEVAL\r\n${}\r\n{script}\r\n$1\r\n1\r\n$1\r\nk\r\n${}\r\n{value}\r\n",
+                        script.len(),
+                        value.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            c.writer.write_all(&buf).unwrap();
+            for _ in 0..1000 {
+                let reply = c.read();
+                assert!(reply.ok(), "a script was refused: {reply:?}");
+            }
+        }
+        c.aof_caught_up();
+    };
+    // Warmed up: the script compiled and cached, the queues' blocks made.
+    evals(&mut c, 2_000);
+    let before = c.counted_now();
+    let limit = (before + 2 * MB).to_string();
+    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", &limit]).ok());
+    // Each a record of about 140 bytes: 7 MB through the queue.
+    evals(&mut c, 50_000);
+    let after = c.counted_now();
+    assert!(
+        after - before < MB,
+        "memory use went from {before} to {after} over 50,000 scripts writing one key"
+    );
+}
+
+/// Past its cap, what is on its way to the AOF is counted again: with the
+/// writer held (`aof-write`) and replies not waiting for it, records pile
+/// up, and once more than the cap is queued, writes that find memory over
+/// the limit are refused rather than evicting for it, and memory does not
+/// grow without bound. Below the cap every write goes through, and once the
+/// AOF has caught up, writes go through again.
+#[test]
+fn writes_are_refused_while_more_than_the_cap_is_queued_for_the_aof() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let server = Server::start_in_env(
+        dir,
+        &[
+            "--maxmemory-policy",
+            "allkeys-lru",
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "everysec",
+        ],
+        &[("KIVIDB_TEST_FAILPOINTS", "aof-write")],
+    );
+    let mut c = server.conn();
+    assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+    let mb = "m".repeat(1 << 20);
+    // The first write holds the writer, and everything after it queues.
+    assert!(c.cmd(&["SET", "first", "x"]).ok());
+    let held = server.dir.join("failpoint.aof-write.1");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the AOF writer never got to {held:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for i in 0..16 {
+        assert!(c.cmd(&["SET", &format!("old{i}"), &mb]).ok());
+    }
+    let limit = c.counted_now() + 8 * MB;
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    // An eighth of the limit, 64 MB at least; half of it under 128 MB.
+    let cap = if limit < 128 * MB {
+        limit / 2
+    } else {
+        (limit / 8).max(64 * MB)
+    };
+    let mut refused_at = None;
+    for i in 0..200 {
+        let queued = c.memory_fields(&["mem_aof_buffer"])[0];
+        let reply = c.cmd(&["SET", &format!("new{i}"), &mb]);
+        if reply.ok() {
+            continue;
+        }
+        assert!(
+            queued >= cap,
+            "write {i} refused with {queued} bytes queued, under the cap {cap}: {reply:?}"
+        );
+        refused_at = Some(queued);
+        break;
+    }
+    let queued = refused_at.expect("no write was refused with the writer held");
+    // Within a few reckonings of the cap.
+    assert!(
+        queued <= cap + 32 * MB,
+        "the first write refused found {queued} bytes queued"
+    );
+    // The writer goes on; once the AOF has caught up, writes go through.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        for entry in std::fs::read_dir(&server.dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("failpoint.aof-write.") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        if c.memory_fields(&["mem_aof_buffer"])[0] == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the AOF never caught up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let reply = c.cmd(&["SET", "after", &mb]);
+        if reply.ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "writes are still refused: {reply:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Eviction takes the key's hash tag lock as any write to the key does. A
+/// script running beside others under its hash tag writes a key of the tag
+/// it was not given in `KEYS`, with that key the only one to evict
+/// (`volatile-ttl`), while clients write over `maxmemory`: eviction waits
+/// for the tag; replica and AOF match the master.
+#[cfg(feature = "lua")]
+#[test]
+fn eviction_takes_the_victims_hash_tag_lock() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let master = Server::start_in(
+        dir,
+        &[
+            "--maxmemory-policy",
+            "volatile-ttl",
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "everysec",
+        ],
+    );
+    let replica = Server::start(&[]);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    assert!(
+        r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+            .ok()
+    );
+    r.wait_for("replication", "master_link_status", "up");
+    // Nothing else can be evicted: no other key has a time to live.
+    let filler = "f".repeat(1024);
+    for i in 0..1000 {
+        assert!(m.cmd(&["SET", &format!("fill{i}"), &filler]).ok());
+    }
+    // Writes a key of its tag, then counts for a while: under the tag's
+    // lock, beside other clients, once it has been seen to be quick. Not
+    // refused for memory once it runs (`allow-oom`): what the writes below
+    // read into their buffers would otherwise refuse its write.
+    // It spins for two seconds (of CPU, `os.clock`), well within the
+    // script time limit, rather than for a count of loops.
+    let script = "#!lua flags=allow-oom\n\
+                  if ARGV[1] == 'warm' then return 0 end \
+                  redis.call('SET', ARGV[2], 'v', 'PX', 100000) \
+                  local s = os.clock() while os.clock() - s < tonumber(ARGV[1]) do end return 1";
+    let sha = warmed(&mut m, script, "{t}given");
+    m.limit_to(256 * KB);
+    let mut long = master.conn();
+    assert!(long.cmd(&["CLIENT", "SETNAME", "long"]).ok());
+    let watchers = ready_conns(&master, 8);
+    let writers = ready_conns(&master, 8);
+    let running =
+        std::thread::spawn(move || long.cmd(&["EVALSHA", &sha, "1", "{t}given", "2", "{t}victim"]));
+    self::running(watchers, "long");
+    // Writes over the limit while it runs: the script's key, once written,
+    // is the only one there is to evict (each write is refused until then,
+    // and once it is gone).
+    // From connections on every worker thread at once: one on the script's
+    // own thread waits for the script to end.
+    let big = "b".repeat(512 * 1024);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for mut writer in writers {
+            let (big, done) = (&big, &done);
+            scope.spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = writer.cmd(&["SET", "big", big]);
+                }
+            });
+        }
+        while m.evicted() == 0 && !running.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert!(matches!(running.join().unwrap(), V::Int(_)));
+    if m.evicted() == 0 {
+        let _ = m.cmd(&["SET", "big", &big]);
+    }
+    assert_eq!(m.evicted(), 1, "evicted_keys");
+    m.lift_the_limit();
+    let keys = all_keys(&mut m);
+    assert_eq!(m.cmd(&["WAIT", "1", "20000"]).i(), 1);
+    let offset: i64 = m.info("replication", "master_repl_offset").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let at: i64 = r.info("replication", "slave_repl_offset").parse().unwrap();
+        if at >= offset {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replica is at {at}, not {offset}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(all_keys(&mut r), keys, "replica keyspace check");
+    let synced = m.cmd(&["WAITAOF", "1", "0", "50000"]);
+    assert!(
+        matches!(&synced, V::Arr(counts) if counts[0].i() >= 1),
+        "WAITAOF: {synced:?}"
+    );
+    drop(m);
+    let dir = master.kill_keeping_its_files();
+    let reloaded = Server::start_in(dir, &["--appendonly", "yes"]);
+    let mut l = reloaded.conn();
+    assert_eq!(all_keys(&mut l), keys, "AOF reload keyspace check");
+}
+
+// ── Memory at the start of a script or a transaction ─────────────────────────
+//
+// As in Redis, memory is looked at once for a script or an `EXEC`: room is
+// made before it starts, and what memory was then holds for the whole of
+// it. Nothing is evicted while it runs, and a write in it is refused only
+// if memory was over the limit when it started and nothing has been
+// written yet.
+
+/// `EVAL`, its body and arguments, as one command's bytes.
+fn eval_bytes(body: &str, keys: &[&str], args: &[&str]) -> Vec<u8> {
+    let numkeys = keys.len().to_string();
+    let mut parts: Vec<&str> = vec!["EVAL", body, &numkeys];
+    parts.extend_from_slice(keys);
+    parts.extend_from_slice(args);
+    command_bytes(&parts)
+}
+
+fn command_bytes(parts: &[&str]) -> Vec<u8> {
+    let mut buf = format!("*{}\r\n", parts.len()).into_bytes();
+    for part in parts {
+        buf.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
+        buf.extend_from_slice(part.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+    buf
+}
+
+/// A script that starts under the limit writes past it: none of its
+/// writes is refused, and nothing is evicted while it runs. The command
+/// after it makes room.
+#[cfg(feature = "lua")]
+#[test]
+fn a_script_started_under_the_limit_writes_past_it_and_evicts_nothing_while_it_runs() {
+    let server = Server::start(&["--maxmemory-policy", "allkeys-lru"]);
+    let mut c = server.conn();
+    let value = "o".repeat(1000);
+    for i in 0..1000 {
+        assert!(c.cmd(&["SET", &format!("old{i}"), &value]).ok());
+    }
+    c.limit_to(64 * KB);
+    // 2,000 keys of a kilobyte, 2 MB past the limit; the keys there are, as
+    // the script sees them, before and after. (Room may have been made
+    // before it started; none is made while it runs.)
+    let body = "local before = redis.call('DBSIZE') \
+                for i = 1, 2000 do redis.call('SET', 'new' .. i, string.rep('x', 1000)) end \
+                return {before, redis.call('DBSIZE')}";
+    let reply = c.cmd(&["EVAL", body, "0"]);
+    let V::Arr(counts) = &reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(counts[1].i(), counts[0].i() + 2000, "{reply:?}");
+    // The next command makes room.
+    assert!(c.cmd(&["SET", "after", "x"]).ok());
+    assert!(c.evicted() > 0, "nothing was evicted after the script");
+}
+
+/// A script that starts with memory over the limit, and nothing to evict
+/// (`noeviction`), has its writes refused until it has written once (a
+/// `DEL` is a write that adds nothing); one with a first line has to say
+/// `allow-oom` or `no-writes` to run; reads are not refused.
+#[cfg(feature = "lua")]
+#[test]
+fn a_script_started_over_the_limit_has_its_writes_refused_until_its_first() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    assert!(c.cmd(&["SET", "pad", &"p".repeat(100_000)]).ok());
+    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", "1"]).ok());
+    assert_eq!(c.cmd(&["EVAL", "return 1", "0"]), V::Int(1));
+    let refused = c.cmd(&["EVAL", "return redis.call('SET', 'a', 'b')", "0"]);
+    assert!(
+        matches!(&refused, V::Err(e) if e.starts_with("OOM")),
+        "{refused:?}"
+    );
+    let after_a_write = c.cmd(&[
+        "EVAL",
+        "redis.call('DEL', 'nothing') return redis.call('SET', 'a', 'b')",
+        "0",
+    ]);
+    assert!(after_a_write.ok(), "{after_a_write:?}");
+    let first_line = c.cmd(&["EVAL", "#!lua\nreturn 1", "0"]);
+    assert!(
+        matches!(&first_line, V::Err(e) if e.starts_with("OOM")),
+        "{first_line:?}"
+    );
+    let allowed = c.cmd(&[
+        "EVAL",
+        "#!lua flags=allow-oom\nreturn redis.call('SET', 'b', 'c')",
+        "0",
+    ]);
+    assert!(allowed.ok(), "{allowed:?}");
+    let reads = c.cmd(&[
+        "EVAL",
+        "#!lua flags=no-writes\nreturn redis.call('GET', 'a')",
+        "0",
+    ]);
+    assert_eq!(reads.s(), "b");
+}
+
+/// Groups of writes at the limit, with the AOF on and a replica: a
+/// thousand `SET`s of small keys at a time in one `EXEC` (or one script,
+/// `script`). Room is made before each group, and none inside it: about as
+/// many keys are evicted as the groups need, no write is refused, and the
+/// replica ends with the master's keys. On I/O model `model`.
+fn small_keys_in_groups(script: bool, model: &str) {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let master = Server::start_in(
+        dir,
+        &[
+            "--io-model",
+            model,
+            "--maxmemory-policy",
+            "allkeys-lru",
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "everysec",
+            "--repl-backlog-size",
+            "1048576",
+        ],
+    );
+    let replica = Server::start(&[]);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    assert!(
+        r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+            .ok()
+    );
+    r.wait_for("replication", "master_link_status", "up");
+    const KEYS: usize = 50_000;
+    const GROUPS: usize = 10;
+    const GROUP: usize = 1000;
+    for batch in 0..KEYS / 1000 {
+        let keys: Vec<String> = (0..1000)
+            .map(|i| small_key("old", batch * 1000 + i))
+            .collect();
+        let mut args = vec!["MSET"];
+        for k in &keys {
+            args.extend([k.as_str(), "v"]);
+        }
+        assert!(m.cmd(&args).ok());
+    }
+    m.limit_to(256 * KB);
+    let body = "for i, k in ipairs(KEYS) do redis.call('SET', k, ARGV[1]) end return #KEYS";
+    for g in 0..GROUPS {
+        let keys: Vec<String> = (0..GROUP)
+            .map(|i| small_key("new", g * GROUP + i))
+            .collect();
+        if script {
+            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            m.writer
+                .write_all(&eval_bytes(body, &refs, &["v"]))
+                .unwrap();
+            let reply = m.read();
+            assert_eq!(reply, V::Int(GROUP as i64), "group {g}: {reply:?}");
+        } else {
+            let mut buf = command_bytes(&["MULTI"]);
+            for k in &keys {
+                buf.extend_from_slice(&command_bytes(&["SET", k, "v"]));
+            }
+            buf.extend_from_slice(&command_bytes(&["EXEC"]));
+            m.writer.write_all(&buf).unwrap();
+            assert!(m.read().ok());
+            for _ in 0..GROUP {
+                assert_eq!(m.read().s(), "QUEUED");
+            }
+            let V::Arr(replies) = m.read() else {
+                panic!("group {g}: EXEC did not run");
+            };
+            assert!(
+                replies.iter().all(V::ok),
+                "group {g}: a write was refused: {:?}",
+                replies.iter().find(|reply| !reply.ok())
+            );
+        }
+    }
+    m.lift_the_limit();
+    let needed = (GROUPS * GROUP) as i64;
+    let evicted = m.evicted();
+    assert!(
+        evicted > 0 && evicted <= 2 * needed,
+        "{evicted} keys evicted to make room for {needed}"
+    );
+    let keys = all_keys(&mut m);
+    assert_eq!(m.cmd(&["WAIT", "1", "20000"]).i(), 1);
+    let offset: i64 = m.info("replication", "master_repl_offset").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let at: i64 = r.info("replication", "slave_repl_offset").parse().unwrap();
+        if at >= offset {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replica is at {at}, not {offset}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(all_keys(&mut r) == keys, "replica keyspace check");
+}
+
+#[test]
+fn small_keys_written_in_transactions_at_the_limit_take_only_the_room_needed() {
+    for &model in io_models() {
+        small_keys_in_groups(false, model);
+    }
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn small_keys_written_by_scripts_at_the_limit_take_only_the_room_needed() {
+    for &model in io_models() {
+        small_keys_in_groups(true, model);
+    }
+}
+
+// ── Memory checks in scripts and transactions, in detail ─────────────────────
+
+/// A script that spins for `ARGV[1]` seconds of CPU, or returns at once
+/// for `warm`; for the scripts that hold a hash tag while other clients
+/// work. Run thrice with `warm` first, so that it is seen to be quick and
+/// runs beside others under its tag.
+#[cfg(feature = "lua")]
+const SPINS: &str = "if ARGV[1] == 'warm' then return 0 end \
+                     local s = os.clock() while os.clock() - s < tonumber(ARGV[1]) do end \
+                     return 1";
+
+/// Load `script` and run it thrice, quickly, with `KEYS[1]` `given`.
+#[cfg(feature = "lua")]
+fn warmed(c: &mut Conn, script: &str, given: &str) -> String {
+    assert!(c.cmd(&["CONFIG", "SET", "lua-time-limit", "60000"]).ok());
+    let sha = c.cmd(&["SCRIPT", "LOAD", script]).s().to_string();
+    for _ in 0..3 {
+        let reply = c.cmd(&["EVALSHA", &sha, "1", given, "warm", "warm"]);
+        assert!(!reply.is_err(), "{reply:?}");
+    }
+    sha
+}
+
+/// Wait until the client named `name` is running a script, asking from
+/// `watchers`, connections made before it started, all at once: one on the
+/// script's own thread is not answered until the script ends. Returns one
+/// that was answered while it ran, on another thread.
+#[cfg(feature = "lua")]
+fn running(watchers: Vec<Conn>, name: &str) -> Conn {
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for mut c in watchers {
+        let (seen_tx, stop) = (seen_tx.clone(), stop.clone());
+        let name = format!("name={name} ");
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+                let list = c.cmd(&["CLIENT", "LIST"]);
+                if list
+                    .s()
+                    .lines()
+                    .any(|line| line.contains(&name) && line.contains("cmd=evalsha"))
+                {
+                    let _ = seen_tx.send(c);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+    let seen = seen_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the script never started");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    seen
+}
+
+/// Memory over the limit from here: `room` bytes allowed, then a script
+/// writing five times that, to `push1` .. `push10`, which is let through,
+/// being under the limit when it starts. Nothing is evicted: the next
+/// command makes room. (Not one big value: its command, read in, would
+/// itself be over the limit.)
+#[cfg(feature = "lua")]
+fn push_over_the_limit(server: &Server, room: i64) -> i64 {
+    push_over_the_limit_with(server, room, "push")
+}
+
+/// [`push_over_the_limit`], to keys `prefix1` .. `prefix10`.
+#[cfg(feature = "lua")]
+fn push_over_the_limit_with(server: &Server, room: i64, prefix: &str) -> i64 {
+    let mut other = server.conn();
+    let limit = other.limit_to(room);
+    let body = "for i = 1, 10 do redis.call('SET', ARGV[2] .. i, string.rep('p', ARGV[1])) end \
+                return 1";
+    let reply = other.cmd(&["EVAL", body, "0", &(room / 2).to_string(), prefix]);
+    assert_eq!(reply, V::Int(1));
+    limit
+}
+
+/// A write refused inside a script (by its ACL rules, or for memory, by
+/// `pcall`) is no write: the script's next write, memory having been over
+/// the limit when it started, is also refused. (The `DEL` refused by the
+/// ACL is one a script may run with memory over the limit.)
+#[cfg(feature = "lua")]
+#[test]
+fn a_write_refused_inside_a_script_does_not_let_its_next_write_through() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    assert!(
+        c.cmd(&["ACL", "SETUSER", "u", "on", ">pw", "~a*", "+@all"])
+            .ok()
+    );
+    assert!(c.cmd(&["AUTH", "u", "pw"]).ok());
+    push_over_the_limit(&server, 64 * KB);
+    let after_acl = c.cmd(&[
+        "EVAL",
+        "redis.pcall('DEL', 'x') return redis.call('SET', 'a1', '1')",
+        "0",
+    ]);
+    assert!(
+        matches!(&after_acl, V::Err(e) if e.starts_with("OOM")),
+        "after a write the ACL refused: {after_acl:?}"
+    );
+    let after_oom = c.cmd(&[
+        "EVAL",
+        "redis.pcall('SET', 'a2', '1') return redis.call('SET', 'a3', '1')",
+        "0",
+    ]);
+    assert!(
+        matches!(&after_oom, V::Err(e) if e.starts_with("OOM")),
+        "after a write refused for memory: {after_oom:?}"
+    );
+    assert_eq!(c.cmd(&["EXISTS", "a1", "a2", "a3"]).i(), 0);
+}
+
+/// A function that may write is refused, memory over the limit when it is
+/// called, unless it was registered `allow-oom`, as in Redis.
+#[cfg(feature = "lua")]
+#[test]
+fn a_function_called_over_the_limit_runs_only_with_allow_oom() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    let library = "#!lua name=lib\n\
+        redis.register_function('w', function(keys, args) return redis.call('SET', keys[1], 'v') end)\n\
+        redis.register_function{function_name='wo', \
+            callback=function(keys, args) return redis.call('SET', keys[1], 'v') end, \
+            flags={'allow-oom'}}";
+    assert_eq!(c.cmd(&["FUNCTION", "LOAD", library]).s(), "lib");
+    push_over_the_limit(&server, 64 * KB);
+    let refused = c.cmd(&["FCALL", "w", "1", "f1"]);
+    assert_eq!(
+        refused,
+        V::Err("OOM command not allowed when used memory > 'maxmemory'.".into())
+    );
+    let allowed = c.cmd(&["FCALL", "wo", "1", "f2"]);
+    assert!(allowed.ok(), "{allowed:?}");
+    assert_eq!(c.cmd(&["EXISTS", "f1", "f2"]).i(), 1);
+}
+
+/// Inside a transaction, memory over the limit when the `EXEC` starts, as
+/// Redis: a script with a first line that does not say `allow-oom` keeps
+/// the transaction from running, as a write does; one that says it runs;
+/// one without a first line runs, and has its write refused.
+#[cfg(feature = "lua")]
+#[test]
+fn scripts_in_a_transaction_over_the_limit_go_by_their_flags() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    assert!(c.cmd(&["MULTI"]).ok());
+    let body = "#!lua\nreturn redis.call('SET', 'e1', 'v')";
+    assert_eq!(c.cmd(&["EVAL", body, "0"]).s(), "QUEUED");
+    push_over_the_limit(&server, 64 * KB);
+    let refused = c.cmd(&["EXEC"]);
+    assert_eq!(
+        refused,
+        V::Err(
+            "EXECABORT Transaction discarded because of: OOM command not allowed when used \
+             memory > 'maxmemory'."
+                .into()
+        )
+    );
+    assert!(c.cmd(&["MULTI"]).ok());
+    for body in [
+        "#!lua flags=allow-oom\nreturn redis.call('SET', 'e2', 'v')",
+        "return redis.call('SET', 'e3', 'v')",
+    ] {
+        assert_eq!(c.cmd(&["EVAL", body, "0"]).s(), "QUEUED");
+    }
+    let V::Arr(replies) = c.cmd(&["EXEC"]) else {
+        panic!("EXEC did not run");
+    };
+    assert!(replies[0].ok(), "{:?}", replies[0]);
+    assert!(
+        matches!(&replies[1], V::Err(e) if e.starts_with("OOM command not allowed")),
+        "{:?}",
+        replies[1]
+    );
+    assert_eq!(c.cmd(&["EXISTS", "e1", "e2", "e3"]).i(), 1);
+}
+
+/// An `EXEC` that finds memory over the limit and can make no room (under
+/// `noeviction`, or a policy with nothing to evict), with a write queued
+/// that adds to memory, is refused whole and the transaction discarded, as
+/// Redis refuses it; one of reads only runs.
+#[cfg(feature = "lua")]
+#[test]
+fn an_exec_that_can_make_no_room_for_its_writes_is_refused_whole() {
+    for policy in ["noeviction", "volatile-lru"] {
+        let server = Server::start(&["--maxmemory-policy", policy]);
+        let mut c = server.conn();
+        assert!(c.cmd(&["MULTI"]).ok());
+        assert_eq!(c.cmd(&["SET", "t1", "v"]).s(), "QUEUED");
+        assert_eq!(c.cmd(&["GET", "t1"]).s(), "QUEUED");
+        push_over_the_limit(&server, 64 * KB);
+        assert_eq!(
+            c.cmd(&["EXEC"]),
+            V::Err(
+                "EXECABORT Transaction discarded because of: OOM command not allowed when used \
+                 memory > 'maxmemory'."
+                    .into()
+            ),
+            "{policy}"
+        );
+        assert_eq!(
+            c.cmd(&["EXEC"]),
+            V::Err("ERR EXEC without MULTI".into()),
+            "{policy}"
+        );
+        assert_eq!(c.cmd(&["EXISTS", "t1"]).i(), 0, "{policy}");
+        assert!(c.cmd(&["MULTI"]).ok());
+        assert_eq!(c.cmd(&["GET", "push1"]).s(), "QUEUED");
+        let V::Arr(replies) = c.cmd(&["EXEC"]) else {
+            panic!("{policy}: a transaction of reads was refused");
+        };
+        assert_eq!(replies.len(), 1, "{policy}");
+    }
+}
+
+/// An `EXEC` makes room before its commands, whatever the first of them
+/// is: one the connection answers itself (`WAIT`, `AUTH`) too. The keys
+/// counted inside it are those left once room was made.
+#[cfg(feature = "lua")]
+#[test]
+fn an_exec_makes_room_before_its_commands_whatever_the_first_is() {
+    for first in ["WAIT", "AUTH"] {
+        let server = Server::start(&["--maxmemory-policy", "allkeys-lru"]);
+        let mut c = server.conn();
+        assert!(
+            c.cmd(&["ACL", "SETUSER", "u", "on", ">pw", "~*", "&*", "+@all"])
+                .ok()
+        );
+        let value = "o".repeat(1000);
+        for i in 0..1000 {
+            assert!(c.cmd(&["SET", &format!("old{i}"), &value]).ok());
+        }
+        assert!(c.cmd(&["MULTI"]).ok());
+        let queued = if first == "WAIT" {
+            c.cmd(&["WAIT", "0", "0"])
+        } else {
+            c.cmd(&["AUTH", "u", "pw"])
+        };
+        assert_eq!(queued.s(), "QUEUED");
+        assert_eq!(c.cmd(&["DBSIZE"]).s(), "QUEUED");
+        push_over_the_limit(&server, 64 * KB);
+        let V::Arr(replies) = c.cmd(&["EXEC"]) else {
+            panic!("{first}: EXEC did not run");
+        };
+        assert!(
+            replies[1].i() < 1001,
+            "{first}: nothing was evicted before the EXEC's commands ({:?})",
+            replies[1]
+        );
+    }
+}
+
+/// A script that went past the limit (it started under it), applied by a
+/// replica and replayed from the AOF, each with the same limit: nothing of
+/// it is refused there and nothing evicted, and both end with the master's
+/// keys.
+#[cfg(feature = "lua")]
+#[test]
+fn a_script_that_went_past_the_limit_is_applied_whole_by_the_replica_and_the_aof() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let master = Server::start_in(
+        dir,
+        &[
+            "--maxmemory-policy",
+            "allkeys-lru",
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "everysec",
+            "--repl-backlog-size",
+            "1048576",
+        ],
+    );
+    let mut m = master.conn();
+    let value = "o".repeat(1000);
+    for i in 0..1000 {
+        assert!(m.cmd(&["SET", &format!("old{i}"), &value]).ok());
+    }
+    let limit = m.limit_to(64 * KB);
+    // The replica with the same limit from its start.
+    let replica = Server::start(&[
+        "--maxmemory",
+        &limit.to_string(),
+        "--maxmemory-policy",
+        "allkeys-lru",
+    ]);
+    let mut r = replica.conn();
+    assert!(
+        r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+            .ok()
+    );
+    r.wait_for("replication", "master_link_status", "up");
+    let body = "for i = 1, 2000 do redis.call('SET', 'new' .. i, string.rep('x', 1000)) end \
+                return 2000";
+    assert_eq!(m.cmd(&["EVAL", body, "0"]), V::Int(2000));
+    // The next command makes room, on the master.
+    assert!(m.cmd(&["SET", "after", "x"]).ok());
+    assert!(m.evicted() > 0, "nothing was evicted after the script");
+    m.lift_the_limit();
+    let keys = all_keys(&mut m);
+    assert_eq!(m.cmd(&["WAIT", "1", "20000"]).i(), 1);
+    let offset: i64 = m.info("replication", "master_repl_offset").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let at: i64 = r.info("replication", "slave_repl_offset").parse().unwrap();
+        if at >= offset {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replica is at {at}, not {offset}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(r.evicted(), 0, "replica evicted_keys");
+    assert!(all_keys(&mut r) == keys, "replica keyspace check");
+    let synced = m.cmd(&["WAITAOF", "1", "0", "50000"]);
+    assert!(
+        matches!(&synced, V::Arr(counts) if counts[0].i() >= 1),
+        "WAITAOF: {synced:?}"
+    );
+    drop(m);
+    let dir = master.kill_keeping_its_files();
+    // Under `noeviction`, so that reading the keys back evicts none: a
+    // write of the replay refused for memory would leave a key out.
+    let reloaded = Server::start_in(
+        dir,
+        &[
+            "--appendonly",
+            "yes",
+            "--maxmemory",
+            &limit.to_string(),
+            "--maxmemory-policy",
+            "noeviction",
+        ],
+    );
+    let mut l = reloaded.conn();
+    assert!(all_keys(&mut l) == keys, "AOF reload keyspace check");
+}
+
+/// Every key under one hash tag, which a script holds: eviction finds them
+/// all busy, and gives up in a bounded time, the write refused, rather
+/// than holding the write gate while it tries each. (A connection on the
+/// script's own thread waits for the script; the others do not.)
+#[cfg(feature = "lua")]
+#[test]
+fn eviction_gives_up_quickly_when_every_key_is_under_a_busy_tag() {
+    // Under `noeviction` until the script runs, so that nothing is evicted
+    // before it holds the tag.
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    let value = "o".repeat(200);
+    for batch in 0..5 {
+        let keys: Vec<String> = (0..1000)
+            .map(|i| format!("{{t}}k{}", batch * 1000 + i))
+            .collect();
+        let mut args = vec!["MSET"];
+        for k in &keys {
+            args.extend([k.as_str(), value.as_str()]);
+        }
+        assert!(c.cmd(&args).ok());
+    }
+    let sha = warmed(&mut c, SPINS, "{t}given");
+    // Nothing outside the tag to evict.
+    push_over_the_limit_with(&server, 64 * KB, "{t}push");
+    let mut long = server.conn();
+    assert!(long.cmd(&["CLIENT", "SETNAME", "long"]).ok());
+    let watchers = ready_conns(&server, 8);
+    let spinning =
+        std::thread::spawn(move || long.cmd(&["EVALSHA", &sha, "1", "{t}given", "6", "x"]));
+    let mut beside = running(watchers, "long");
+    assert!(
+        beside
+            .cmd(&["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"])
+            .ok()
+    );
+    let writers = ready_conns(&server, 8);
+    let longest: Vec<(Duration, bool)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = writers
+            .into_iter()
+            .map(|mut writer| {
+                scope.spawn(move || {
+                    // The longest of three writes, and whether they were
+                    // refused (nothing could be evicted while the script
+                    // ran).
+                    let mut longest = (Duration::ZERO, true);
+                    for _ in 0..3 {
+                        let started = Instant::now();
+                        let reply = writer.cmd(&["SET", "w", "v"]);
+                        longest.0 = longest.0.max(started.elapsed());
+                        longest.1 &= matches!(&reply, V::Err(e) if e.starts_with("OOM"));
+                    }
+                    longest
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(
+        !spinning.is_finished(),
+        "the script ended before the writes"
+    );
+    let quickest = longest.iter().min().unwrap();
+    assert!(
+        quickest.0 < Duration::from_secs(1) && quickest.1,
+        "eviction under a busy tag took {:?} at the least: {longest:?}",
+        quickest.0
+    );
+    assert_eq!(spinning.join().unwrap(), V::Int(1));
+}
+
+/// `FT.DROPINDEX ... DD` deletes a document a running script has written
+/// under its hash tag after the script, as any write to the key waits for
+/// it: the script reads back what it wrote. (Or before the script, if the
+/// script had not yet started on its keys: then the script writes the
+/// document again, after the index has gone. Either is a serial order.)
+#[cfg(feature = "lua")]
+#[test]
+fn ft_dropindex_dd_deletes_a_document_a_running_script_wrote_after_it() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    let script = "if ARGV[1] == 'warm' then return 0 end \
+                  redis.call('HSET', ARGV[2], 'f', 'new') \
+                  local s = os.clock() while os.clock() - s < tonumber(ARGV[1]) do end \
+                  return redis.call('HGET', ARGV[2], 'f')";
+    let sha = warmed(&mut c, script, "{t}given");
+    // Rounds from fresh connections, so that the `DD` is sent from a
+    // thread other than the script's at least once.
+    for round in 0..4 {
+        let index = format!("idx{round}");
+        let prefix = format!("{{t}}doc{round}:");
+        assert!(
+            c.cmd(&[
+                "FT.CREATE",
+                &index,
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                &prefix,
+                "SCHEMA",
+                "f",
+                "TAG",
+            ])
+            .ok()
+        );
+        for i in 0..100 {
+            assert_eq!(c.cmd(&["HSET", &format!("{prefix}{i}"), "f", "v"]).i(), 1);
+        }
+        let mut long = server.conn();
+        let name = format!("long{round}");
+        assert!(long.cmd(&["CLIENT", "SETNAME", &name]).ok());
+        let watchers = ready_conns(&server, 8);
+        let doc = format!("{prefix}0");
+        let sha = sha.clone();
+        let spinning =
+            std::thread::spawn(move || long.cmd(&["EVALSHA", &sha, "1", "{t}given", "1", &doc]));
+        // From a connection answered while the script runs, once the
+        // script has had time to write.
+        let mut dropper = running(watchers, &name);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(dropper.cmd(&["FT.DROPINDEX", &index, "DD"]).ok());
+        assert_eq!(
+            spinning.join().unwrap(),
+            V::Str("new".into()),
+            "round {round}: script read-back"
+        );
+    }
+}
+
+// ── A replica and its limit ──────────────────────────────────────────────────
+
+/// Wait until `r` has applied all its master `m` has sent.
+fn caught_up(m: &mut Conn, r: &mut Conn) {
+    assert_eq!(m.cmd(&["WAIT", "1", "20000"]).i(), 1);
+    let offset: i64 = m.info("replication", "master_repl_offset").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let at: i64 = r.info("replication", "slave_repl_offset").parse().unwrap();
+        if at >= offset {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replica is at {at}, not {offset}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `DEBUG DIGEST-VALUE` of each of `keys`, a hundred at a time.
+fn digests(c: &mut Conn, keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for chunk in keys.chunks(100) {
+        let mut args = vec!["DEBUG", "DIGEST-VALUE"];
+        args.extend(chunk.iter().map(String::as_str));
+        let V::Arr(reply) = c.cmd(&args) else {
+            panic!("DEBUG DIGEST-VALUE");
+        };
+        out.extend(reply.iter().map(|d| d.s().to_string()));
+    }
+    out
+}
+
+/// A replica leaves eviction to its master, as Redis's do
+/// (`replica-ignore-maxmemory yes`): given a limit below its dataset by
+/// `CONFIG SET`, under an evicting policy, it keeps what its master has,
+/// whatever it is sent (a read, a transaction, the master's writes).
+/// Promoted, it evicts as a master does, at its next command.
+#[test]
+fn a_replica_leaves_eviction_to_its_master() {
+    for &model in io_models() {
+        let master = Server::start(&["--io-model", model]);
+        let replica = Server::start(&["--io-model", model, "--maxmemory-policy", "allkeys-lru"]);
+        let (mut m, mut r) = (master.conn(), replica.conn());
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        r.wait_for("replication", "master_link_status", "up");
+        let value = "o".repeat(1000);
+        for i in 0..4000 {
+            assert!(m.cmd(&["SET", &format!("k{i}"), &value]).ok());
+        }
+        caught_up(&mut m, &mut r);
+        // Well below what the keys take, and well above what the replica
+        // takes without them (which moves by a megabyte or so).
+        let limit = r.counted_now() - 1024 * KB;
+        assert!(
+            r.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+                .ok()
+        );
+        assert_eq!(r.cmd(&["GET", "k0"]).s(), value, "{model}");
+        assert!(r.cmd(&["MULTI"]).ok());
+        assert_eq!(r.cmd(&["GET", "k1"]).s(), "QUEUED");
+        assert!(matches!(r.cmd(&["EXEC"]), V::Arr(_)), "{model}");
+        for i in 4000..4050 {
+            assert!(m.cmd(&["SET", &format!("k{i}"), &value]).ok());
+        }
+        caught_up(&mut m, &mut r);
+        assert_eq!(r.evicted(), 0, "{model}: replica evicted_keys");
+        assert_eq!(
+            r.cmd(&["DBSIZE"]).i(),
+            m.cmd(&["DBSIZE"]).i(),
+            "{model}: DBSIZE"
+        );
+        let keys = all_keys(&mut m);
+        assert_eq!(digests(&mut r, &keys), digests(&mut m, &keys), "{model}");
+        // Promoted: the next command finds memory over the limit and evicts.
+        assert!(r.cmd(&["REPLICAOF", "NO", "ONE"]).ok());
+        let after = r.cmd(&["SET", "after", "x"]);
+        assert!(after.ok(), "{model}: {after:?}");
+        assert!(r.evicted() > 0, "{model}: evicted_keys");
+        assert!(
+            r.cmd(&["DBSIZE"]).i() > 0,
+            "{model}: DBSIZE after promotion"
+        );
+    }
+}
+
+/// The replication backlog is not counted against `maxmemory`, nor is what
+/// is queued for replicas: deleting keys gives none of it back. A master
+/// with a replica, under `allkeys-lru`, its limit a little above its
+/// dataset, takes a stream of writes of new keys and holds about as many
+/// keys as the limit allows, the backlog (64 MB by default, far above the
+/// limit; or 1 MB) filling meanwhile; its replica holds the same.
+#[test]
+fn the_replication_backlog_is_not_counted_against_maxmemory() {
+    for &model in io_models() {
+        for backlog in ["67108864", "1048576"] {
+            let master = Server::start(&[
+                "--io-model",
+                model,
+                "--maxmemory-policy",
+                "allkeys-lru",
+                "--repl-backlog-size",
+                backlog,
+            ]);
+            let replica = Server::start(&["--io-model", model]);
+            let (mut m, mut r) = (master.conn(), replica.conn());
+            assert!(
+                r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                    .ok()
+            );
+            r.wait_for("replication", "master_link_status", "up");
+            let value = "o".repeat(1000);
+            for i in 0..2000 {
+                assert!(m.cmd(&["SET", &format!("old{i}"), &value]).ok());
+            }
+            caught_up(&mut m, &mut r);
+            // 256 KB over what is counted now: the backlog is not.
+            let limit = m.counted_now() + 256 * KB;
+            assert!(
+                m.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+                    .ok()
+            );
+            // As many new keys again, a hundred to a pipeline.
+            for batch in 0..20 {
+                let mut buf = Vec::new();
+                for i in 0..100 {
+                    buf.extend_from_slice(&command_bytes(&[
+                        "SET",
+                        &format!("new{}", batch * 100 + i),
+                        &value,
+                    ]));
+                }
+                m.writer.write_all(&buf).unwrap();
+                for _ in 0..100 {
+                    let reply = m.read();
+                    assert!(reply.ok(), "{model}, backlog {backlog}: {reply:?}");
+                }
+            }
+            // Any command over the limit makes room first: the limit taken
+            // away, nothing more is evicted while the two are compared.
+            m.lift_the_limit();
+            caught_up(&mut m, &mut r);
+            let keys = m.cmd(&["DBSIZE"]).i();
+            // The limit holds the 2,000 keys there were and a little more:
+            // Redis 8.10.2 holds 2,192 in the same run (its 1 MB backlog
+            // counted, and full before the limit was set). Within a fifth.
+            assert!(
+                (1750..=2650).contains(&keys),
+                "{model}, backlog {backlog}: {keys} keys held under a limit set for 2,000"
+            );
+            assert_eq!(r.cmd(&["DBSIZE"]).i(), keys, "{model}, backlog {backlog}");
+            let names = all_keys(&mut m);
+            assert_eq!(
+                digests(&mut r, &names),
+                digests(&mut m, &names),
+                "{model}, backlog {backlog}"
+            );
+        }
+    }
+}
+
+/// While writes are paused (`CLIENT PAUSE ... WRITE`), a transaction of
+/// reads, which the pause does not hold, makes no room: nothing is evicted
+/// and nothing goes down the replication stream, as for a single command.
+#[test]
+fn an_exec_makes_no_room_while_writes_are_paused() {
+    for &model in io_models() {
+        let master = Server::start(&["--io-model", model, "--maxmemory-policy", "allkeys-lru"]);
+        let replica = Server::start(&["--io-model", model]);
+        let (mut m, mut r) = (master.conn(), replica.conn());
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        r.wait_for("replication", "master_link_status", "up");
+        let value = "o".repeat(1000);
+        for i in 0..1000 {
+            assert!(m.cmd(&["SET", &format!("old{i}"), &value]).ok());
+        }
+        caught_up(&mut m, &mut r);
+        let mut pauser = master.conn();
+        let mut c = master.conn();
+        assert!(c.cmd(&["MULTI"]).ok());
+        assert_eq!(c.cmd(&["GET", "old0"]).s(), "QUEUED");
+        // Paused, then a limit under what is used: nothing makes room
+        // while the pause lasts (`CONFIG SET maxmemory` included).
+        assert!(pauser.cmd(&["CLIENT", "PAUSE", "5000", "WRITE"]).ok());
+        m.limit_to(-200 * KB);
+        let evicted = m.evicted();
+        let offset = m.info("replication", "master_repl_offset");
+        assert!(matches!(c.cmd(&["EXEC"]), V::Arr(_)), "{model}");
+        assert_eq!(m.evicted(), evicted, "{model}: evicted_keys");
+        assert_eq!(
+            m.info("replication", "master_repl_offset"),
+            offset,
+            "{model}: master_repl_offset"
+        );
+        assert!(pauser.cmd(&["CLIENT", "UNPAUSE"]).ok());
+    }
+}
+
+/// A `FUNCTION LOAD` queued in a transaction keeps it from running with
+/// memory over the limit and no room to be made, as in Redis (`denyoom`).
+#[cfg(feature = "lua")]
+#[test]
+fn a_function_load_queued_over_the_limit_is_refused_whole() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    assert!(c.cmd(&["MULTI"]).ok());
+    let library = "#!lua name=queued\n\
+        redis.register_function('q', function(keys, args) return 1 end)";
+    assert_eq!(c.cmd(&["FUNCTION", "LOAD", library]).s(), "QUEUED");
+    push_over_the_limit(&server, 64 * KB);
+    assert_eq!(
+        c.cmd(&["EXEC"]),
+        V::Err(
+            "EXECABORT Transaction discarded because of: OOM command not allowed when used \
+             memory > 'maxmemory'."
+                .into()
+        )
+    );
+}
+
+/// A script that started with memory over the limit has its first write
+/// let through while `maxmemory` is off (0): that is its first write, and
+/// its next one is not refused after a limit is set again, as in Redis.
+#[cfg(feature = "lua")]
+#[test]
+fn a_write_let_through_while_maxmemory_is_off_is_a_scripts_first() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    let script = "if ARGV[1] == 'warm' then return 0 end \
+                  local s = os.clock() while os.clock() - s < tonumber(ARGV[1]) do end \
+                  redis.call('SET', KEYS[1] .. ':a', 'v') \
+                  s = os.clock() while os.clock() - s < tonumber(ARGV[1]) do end \
+                  return redis.call('SET', KEYS[1] .. ':b', 'v')";
+    let sha = warmed(&mut c, script, "{t}k");
+    let limit = c.limit_to(-200 * KB);
+    let mut long = server.conn();
+    assert!(long.cmd(&["CLIENT", "SETNAME", "long"]).ok());
+    let watchers = ready_conns(&server, 8);
+    let spinning = std::thread::spawn(move || long.cmd(&["EVALSHA", &sha, "1", "{t}k", "1", "x"]));
+    let mut beside = running(watchers, "long");
+    assert!(beside.cmd(&["CONFIG", "SET", "maxmemory", "0"]).ok());
+    // The first write goes through at about a second; the limit is back
+    // before the second, at about two.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        beside
+            .cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    let reply = spinning.join().unwrap();
+    assert!(reply.ok(), "the script's second write: {reply:?}");
+    assert_eq!(c.cmd(&["EXISTS", "{t}k:a", "{t}k:b"]).i(), 2);
+}
+
+/// A write queued in a transaction on a replica, which ignores
+/// `maxmemory`, is not refused for memory: a replica answers it as a
+/// replica does (its write is refused as read-only when the `EXEC` runs).
+/// (On a master while writes are paused, a queued write is held by the
+/// pause, and looked at when it ends, as in Redis.)
+#[test]
+fn a_write_queued_on_a_replica_is_not_refused_for_memory() {
+    let master = Server::start(&[]);
+    let replica = Server::start(&[]);
+    let mut r = replica.conn();
+    assert!(
+        r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+            .ok()
+    );
+    r.wait_for("replication", "master_link_status", "up");
+    r.limit_to(-200 * KB);
+    assert!(r.cmd(&["MULTI"]).ok());
+    let queued = r.cmd(&["SET", "inside", "v"]);
+    assert!(
+        !matches!(&queued, V::Err(e) if e.starts_with("OOM")),
+        "{queued:?}"
+    );
+    let exec = r.cmd(&["EXEC"]);
+    assert!(!matches!(&exec, V::Err(e) if e.contains("OOM")), "{exec:?}");
 }

@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::{sync::Arc, time::Instant};
 #[allow(unused_imports)]
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 
 // First, so its logging macros are in scope in every module after it.
 #[macro_use]
@@ -1156,7 +1155,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     // sleeps, which on a one-CPU machine is the worker's own time. Under
     // BullMQ on one CPU it was about a sixth of every script call, and more
     // than half of the server's system time.
-    let (aof_tx, tokio_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (aof_tx, tokio_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
@@ -1765,7 +1764,7 @@ async fn async_main_tokio(
     let ts_index = store::new_ts_index();
     let pubsub = crate::pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
     // Unbounded: a bounded AOF queue drops durability records under load.
-    let (aof_tx, aof_rx) = mpsc::unbounded_channel();
+    let (aof_tx, aof_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));

@@ -803,6 +803,35 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **maxmemory: what is on its way to the AOF and the replication hub is not
+  counted, as in Redis.** Records queued for the AOF writer, and the buffers
+  writes are copied into for the replication hub, are left out of what
+  `maxmemory` is measured against, up to a cap of an eighth of `maxmemory`
+  (64 MB at least, half of `maxmemory` under 128 MB). The `DEL` of an
+  evicted key adds nothing to what is counted. Past the cap, writes that
+  find memory over the limit are refused with OOM rather than keys evicted,
+  until the AOF or replication catches up. `mem_aof_buffer` reports the AOF
+  queue; both are part of `mem_not_counted_for_evict`.
+- **maxmemory: the replication backlog is not counted.** What the backlog
+  has allocated (bounded by `repl-backlog-size`, 64 MB by default) is left
+  out of what `maxmemory` is measured against, with what is queued for
+  replicas, and is part of `mem_not_counted_for_evict`; `used_memory`
+  includes it. `mem_replication_backlog` reports what the backlog has
+  allocated, as Redis's does. Redis counts its backlog, which is 1 MB by
+  default.
+- **Scripts and `MULTI`/`EXEC` look at memory once, when they start, as in
+  Redis 8.10.** Room is made before a script or an `EXEC` runs, and nothing
+  is evicted while it runs. A write inside a script is refused for memory
+  only if memory was over the limit when the script started and the script
+  has had no write let through yet; a script with a first line, or a
+  function, needs `allow-oom` or `no-writes` to run then. An `EXEC` that
+  can make no room, with a queued command that may add to memory (a write,
+  `FUNCTION LOAD`, or a script or function whose flags do not allow it),
+  is refused whole with `EXECABORT`, as in Redis.
+- **Replicas ignore `maxmemory`, as Redis's do (`replica-ignore-maxmemory
+  yes`).** A replica applies its master's deletes and evicts nothing
+  itself, `CONFIG SET maxmemory` included; its `maxmemory` and policy apply
+  once it is promoted, from its next command.
 - **A master that resumes from its saved replication point takes a new
   replication ID**, with the saved one as `master_replid2` up to the saved
   offset: a replica stopped at that point continues, and one further along
