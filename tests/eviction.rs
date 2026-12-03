@@ -4784,11 +4784,13 @@ fn the_replication_backlog_is_not_counted_against_maxmemory() {
             let keys = m.cmd(&["DBSIZE"]).i();
             // The limit holds the 2,000 keys there were and a little more:
             // Redis 8.10.2 holds 2,192 in the same run (its 1 MB backlog
-            // counted, and full before the limit was set). Within a quarter:
-            // the buffers writes are copied into for the hub are counted,
-            // and how far they have grown varies from run to run.
+            // counted, and full before the limit was set). With the backlog
+            // counted it would hold a few hundred at most. The buffers writes
+            // are copied into for the hub are counted (up to a megabyte or
+            // two, against a limit set 256 KB over the dataset), and how far
+            // they have grown varies from run to run: half the keys at least.
             assert!(
-                (1500..=2650).contains(&keys),
+                (1000..=2650).contains(&keys),
                 "{model}, backlog {backlog}: {keys} keys held under a limit set for 2,000"
             );
             assert_eq!(r.cmd(&["DBSIZE"]).i(), keys, "{model}, backlog {backlog}");
