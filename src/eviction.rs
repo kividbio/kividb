@@ -1030,12 +1030,16 @@ impl Drop for Freeing {
     }
 }
 
-/// Nothing is left to evict, memory use is `used`: whether the write is
-/// let through all the same, because what evictions under way are freeing
-/// brings memory use under `limit` by itself (#520). Only under an
-/// `allkeys-*` policy, where what the write adds can itself be evicted:
-/// under a `volatile-*` one, nothing left to evict means no key with a time
-/// to live, and a key written without one could never be.
+/// Nothing is left to evict: whether the write is let through all the
+/// same, because what evictions under way are freeing brings memory use
+/// under `limit` by itself (#520). What is being freed is read first and
+/// memory use after it: an eviction lets go of its count only once its
+/// memory is freed, so the two read in this order never miss bytes that
+/// have been freed and taken off the count of what is being freed.
+///
+/// Only under an `allkeys-*` policy, where what the write adds can itself
+/// be evicted: under a `volatile-*` one, nothing left to evict means no key
+/// with a time to live, and a key written without one could never be.
 ///
 /// How far over the limit that lets memory go is bounded, and does not add
 /// up: a write is let through only while memory use, with every write let
@@ -1051,8 +1055,12 @@ impl Drop for Freeing {
 /// then refuses the write; it lets a write through without making room
 /// (`EVICT_RUNNING`) only when keys are left to evict and it ran out of
 /// time evicting them.
-fn room_on_its_way(policy: Policy, used: usize, limit: usize) -> bool {
-    !policy.volatile() && used.saturating_sub(FREEING_BYTES.load(Ordering::Acquire)) <= limit
+fn room_on_its_way(policy: Policy, limit: usize) -> bool {
+    if policy.volatile() {
+        return false;
+    }
+    let freeing = FREEING_BYTES.load(Ordering::Acquire);
+    crate::memory_use::counted().saturating_sub(freeing) <= limit
 }
 
 /// Delete `key` to make room, with everything a deletion entails. Returns
@@ -1072,24 +1080,23 @@ fn evict(ctx: &mut Ctx, db: usize, key: &[u8], ordered: bool, hooks: u8) -> Opti
     // Taken out of its shard, and what freeing it gives back counted as on
     // its way back until it is freed (see `room_on_its_way`), under one hold
     // of the shard: a write on another thread that finds the keyspace
-    // without the key finds its bytes counted. Under `allkeys-lfu` the keys
-    // used most, often the largest collections, are the last to go, and the
-    // last of them can be the last key: counted only once the shard was let
-    // go of, it was for a moment neither a key to evict nor bytes on their
-    // way back, and a write on another thread was refused with OOM. A string
-    // kept in the entry goes with it. A document left its indexes when the
-    // shard was let go of (`ShardMap::remove`).
+    // without the key finds its bytes counted. A string kept in the entry
+    // goes with it. A document left its indexes when the shard was let go
+    // of (`ShardMap::remove`).
     let (taken, freeing) = crate::commands::helpers::take_entry(ctx.store, db, key, |taken| {
-        if hooks & RECKONS_SLOWLY != 0 {
-            // A test's other clients write meanwhile.
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
+        // Runs under the shard's write lock: for a vector set,
+        // `freeing_at_least` takes its graph's locks.
         if taken.is_inline() {
             None
         } else {
             Freeing::start(freeing_at_least(taken.value()))
         }
     })?;
+    if hooks & TAKEN_SLOWLY != 0 {
+        // Out of its shard, not yet freed: a test's other clients write
+        // meanwhile.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     let given = taken.footprint();
     if hooks & FREES_SLOWLY != 0 {
         // A large value, slow to free: a test's other clients write
@@ -1231,8 +1238,8 @@ fn others_allocate(given: usize) {
 const OTHERS_ALLOCATE: u8 = 1;
 /// [`test_hooks`]: `eviction-frees-slowly` (see [`evict`]).
 const FREES_SLOWLY: u8 = 2;
-/// [`test_hooks`]: `eviction-reckons-slowly` (see [`evict`]).
-const RECKONS_SLOWLY: u8 = 4;
+/// [`test_hooks`]: `eviction-taken-slowly` (see [`evict`]).
+const TAKEN_SLOWLY: u8 = 4;
 
 /// The test hooks `KIVIDB_TEST_FAILPOINTS` names, looked up once: a load on
 /// every eviction after that.
@@ -1250,8 +1257,8 @@ fn test_hooks() -> u8 {
         FREES_SLOWLY
     } else {
         0
-    } | if crate::aof::injected("eviction-reckons-slowly") {
-        RECKONS_SLOWLY
+    } | if crate::aof::injected("eviction-taken-slowly") {
+        TAKEN_SLOWLY
     } else {
         0
     };
@@ -1308,7 +1315,7 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
             if fresh {
                 // Nothing left to evict: refused, unless what is being
                 // freed makes the room (#520).
-                return room_on_its_way(policy, used, limit);
+                return room_on_its_way(policy, limit);
             }
             // Nothing where there were keys: ask again where they are.
             fresh = true;
@@ -1330,7 +1337,7 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
                     // deleted by others. Once more, from where the keys
                     // are now; then as when nothing is left.
                     if looked_again {
-                        return room_on_its_way(policy, used, limit);
+                        return room_on_its_way(policy, limit);
                     }
                     looked_again = true;
                     misses = 0;
