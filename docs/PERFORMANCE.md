@@ -1074,6 +1074,10 @@ depend on their order). The writes behind Redis's here are not chased yet.
 | `TDIGEST.ADD` of one value | 0.67M | 0.92M | -27% |
 | `TDIGEST.QUANTILE` of one quantile | 0.85M | 0.81M | +5% |
 
+Suite `62-probabilistic-types` of `benchmarks/1.3.0/regressions` measures these commands again, a fixed time and three rounds a row,
+and gates them; its recorded run (2026-12-02, one D4s_v5, Redis 8.10.2 with `redisbloom.so`) is in its README. `CF.ADD` there is of random items:
+`redis-benchmark` stops at the first error reply, and both engines' cuckoo filters answer `Maximum expansions reached` after 125 copies of one item.
+
 ## XINFO STREAM on a long stream
 
 `XINFO STREAM` counts the nodes behind `radix-tree-keys` and `radix-tree-nodes`

@@ -55,7 +55,8 @@ from suite import Suite, Config, KEEP_IMPROVEMENT, EXACT, rel, info, scaled  # n
 from rss import vmrss_mib, MIB  # noqa: E402
 
 S = Suite("19-hash-memory", [Config("plain", threads=2), Config("ttl", threads=2),
-                           Config("small-table", threads=2)])
+                           Config("small-table", threads=2)],
+          min_cpus=8)
 SIZES = [10, 100, 1000, 100_000, 3_000_000, 3_211_264, 3_211_265]
 TOTAL = 1_000_000
 BATCH = 250

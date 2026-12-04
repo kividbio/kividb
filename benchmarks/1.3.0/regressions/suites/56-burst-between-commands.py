@@ -44,7 +44,7 @@ from suite import Suite, Config, rel, info, vs_v1_2_2, scaled  # noqa: E402
 S = Suite("56-burst-between-commands", [
     Config("uring", io="uring", threads=2),
     Config("tokio", io="tokio", threads=2),
-])
+], min_cpus=8)
 CYCLES = 2000
 SLOW = 200
 BURST = 400

@@ -52,7 +52,7 @@ S = Suite("04-long-commands", [
     Config("uring", io="uring", engines=("v1_2_2", "candidate"), threads=2),
     # One ring: every probe is on the long command's thread (#762).
     Config("uring1", io="uring", engines=("v1_2_2", "candidate"), threads=1),
-])
+], min_cpus=8)
 CMDS = {
     "keys": ("KEYS", "user:99*"),
     "scan": ("SCAN", "0", "MATCH", "user:99*", "COUNT", "2000000"),
