@@ -44649,8 +44649,7 @@
       },
       "gate": [
         {
-          "kind": "bound",
-          "max": 0
+          "kind": "info"
         }
       ]
     },
@@ -44802,8 +44801,7 @@
       },
       "gate": [
         {
-          "kind": "bound",
-          "max": 0
+          "kind": "info"
         }
       ]
     },

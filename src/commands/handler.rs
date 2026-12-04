@@ -210,19 +210,9 @@ fn replace_watch_end(ctx: &Ctx, watch: ReplaceWatch) {
 pub fn make_room_for_exec(ctx: &mut Ctx) -> bool {
     let _evicting = crate::write_gate::enter();
     let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
-    let made = limit == 0 || crate::eviction::make_room(ctx, limit, true);
-    if !made {
-        log_throttled!(
-            60,
-            crate::loglevel::WARN,
-            "maxmemory ({} bytes) reached and nothing more can be evicted under \
-             maxmemory-policy {}: write commands are refused with OOM. Raise maxmemory, \
-             use an evicting policy such as allkeys-lru, or delete data",
-            limit,
-            crate::eviction::policy().name()
-        );
-    }
-    made
+    // Logged and counted only if the `EXEC` is refused for it
+    // (`eviction::exec_starts`): one of reads runs all the same.
+    limit == 0 || crate::eviction::make_room(ctx, limit, true)
 }
 
 /// Whether the running script's writes are refused for memory: it started
@@ -1035,14 +1025,8 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
         && !crate::eviction::allowed_when_out_of_memory(name2)
         && !skip_mem
     {
-        log_throttled!(
-            60,
-            crate::loglevel::WARN,
-            "maxmemory ({} bytes) reached and nothing more can be evicted under \
-             maxmemory-policy {}: write commands are refused with OOM. Raise maxmemory, \
-             use an evicting policy such as allkeys-lru, or delete data",
+        crate::eviction::refused_in_script(
             crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed),
-            crate::eviction::policy().name()
         );
         return resp_error("OOM command not allowed when used memory > 'maxmemory'.");
     }
@@ -1765,15 +1749,7 @@ fn make_room_or_refuse(ctx: &mut Ctx, in_order: bool, needs_room: bool) -> Optio
     // What a script this command starts is held to (`eviction::oom_at_start`).
     crate::eviction::room_asked(made);
     if !made && needs_room {
-        log_throttled!(
-            60,
-            crate::loglevel::WARN,
-            "maxmemory ({} bytes) reached and nothing more can be evicted under \
-             maxmemory-policy {}: write commands are refused with OOM. Raise maxmemory, \
-             use an evicting policy such as allkeys-lru, or delete data",
-            crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed),
-            crate::eviction::policy().name()
-        );
+        crate::eviction::refused(limit);
         return Some(crate::tracking::with_what_came_before(resp_error(
             "OOM command not allowed when used memory > 'maxmemory'.",
         )));
@@ -1964,6 +1940,7 @@ fn make_room_in_steps(ctx: &mut Ctx, wanted: usize) -> Option<Vec<u8>> {
             return None;
         }
         if !crate::eviction::make_room(ctx, target.max(used.saturating_sub(EVICTION_STEP)), true) {
+            crate::eviction::refused(limit);
             return Some(sketch_oom());
         }
     }
