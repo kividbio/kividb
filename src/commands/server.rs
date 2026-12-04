@@ -5107,6 +5107,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "evicted_scripts:{}\r\n",
                     crate::stats::EVICTED_SCRIPTS.load(Ordering::Relaxed)
                 ));
+                out.push_str(&format!(
+                    "oom_refused_queues_behind:{}\r\n",
+                    crate::stats::OOM_REFUSED_QUEUES_BEHIND.load(Ordering::Relaxed)
+                ));
                 // How scripts were run: beside others, or alone and why (#871).
                 #[cfg(feature = "lua")]
                 crate::stats::scripts::info(&mut out);
@@ -5990,6 +5994,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     crate::stats::EXPIRED_KEYS.store(0, Ordering::Relaxed);
                     crate::stats::EXPIRED_SUBKEYS.store(0, Ordering::Relaxed);
                     crate::stats::EXPIRED_KEYS_ACTIVE.store(0, Ordering::Relaxed);
+                    crate::stats::OOM_REFUSED_QUEUES_BEHIND.store(0, Ordering::Relaxed);
                     crate::lazyfree::reset_freed();
                     // `active_defrag_hits`, `_misses` and `_panics`, as Redis
                     // resets its `stat_active_defrag_*` (#370).

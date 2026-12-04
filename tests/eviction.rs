@@ -3842,6 +3842,112 @@ fn writes_are_refused_while_more_than_the_cap_is_queued_for_the_aof() {
     }
 }
 
+/// With no limit, a disk that does not keep up with the AOF (here the
+/// writer held, `aof-write`) leaves records queued past what any cap would
+/// leave out. When a limit is then set, the part past the cap is counted,
+/// and a write from another client that finds memory over the limit for it
+/// is refused with OOM although keys are left to evict: the refusal is
+/// logged as the queues being behind, with the figures, and counted in
+/// `oom_refused_queues_behind` as well as `errorstat_OOM`. Once the writer
+/// has drained the queue, writes go through.
+#[test]
+fn a_write_refused_while_the_aof_is_behind_is_logged_and_counted_as_such() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let server = Server::start_in_env(
+        dir,
+        &[
+            "--maxmemory-policy",
+            "allkeys-lfu",
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "everysec",
+        ],
+        &[("KIVIDB_TEST_FAILPOINTS", "aof-write")],
+    );
+    let mut c = server.conn();
+    assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+    let mb = "m".repeat(1 << 20);
+    // The first write holds the writer, and everything after it queues.
+    assert!(c.cmd(&["SET", "first", "x"]).ok());
+    let held = server.dir.join("failpoint.aof-write.1");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the AOF writer never got to {held:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // 100 MB of keys, and 100 MB queued for the AOF, with no limit.
+    for i in 0..100 {
+        assert!(c.cmd(&["SET", &format!("old{i}"), &mb]).ok());
+    }
+    let queued = c.memory_fields(&["mem_aof_buffer"])[0];
+    assert!(queued >= 100 * MB, "{queued} bytes queued for the AOF");
+    // Room for the keys and 8 MB more, not for what is queued past the cap.
+    let limit = c.counted_now() - queued + 8 * MB;
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    assert!(c.cmd(&["CONFIG", "RESETSTAT"]).ok());
+    let mut other = server.conn();
+    let reply = other.cmd(&["SET", "new", "v"]);
+    assert!(
+        reply.is_err() && reply.s().starts_with("OOM"),
+        "a write with {queued} bytes queued for the AOF: {reply:?}"
+    );
+    assert_eq!(c.info("stats", "oom_refused_queues_behind"), "1");
+    assert!(
+        c.cmd(&["INFO", "errorstats"])
+            .s()
+            .contains("errorstat_OOM:count=1"),
+        "the refusal is an OOM error reply too"
+    );
+    assert!(
+        c.cmd(&["EXISTS", "old99"]).i() == 1,
+        "keys were left to evict"
+    );
+    let log = std::fs::read_to_string(server.dir.join("server.log")).unwrap();
+    assert!(
+        log.contains("bytes on their way to the AOF and the replicas, more than the"),
+        "no line names the queues being behind:\n{log}"
+    );
+    assert!(
+        !log.contains("nothing more can be evicted"),
+        "the refusal was logged as nothing left to evict:\n{log}"
+    );
+    // The writer goes on; once the AOF has caught up, writes go through.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        for entry in std::fs::read_dir(&server.dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("failpoint.aof-write.") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        if c.memory_fields(&["mem_aof_buffer"])[0] == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the AOF never caught up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let reply = other.cmd(&["SET", "after", "v"]);
+        if reply.ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "writes are still refused: {reply:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A command that allocates as much as its arguments say (`BF.RESERVE`)
 /// makes room for that before it runs when a client sends it, evicting
 /// keys. Inside a transaction or a script it makes none, as Redis evicts

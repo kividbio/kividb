@@ -18,8 +18,13 @@
 #
 # Needs memtier_benchmark, redis-cli and redis-benchmark on the PATH. Prints
 # and writes to $OUT/result.txt one line:
-#   <label> oom=<n> fruitless_logs=<n> evicted=<n> writes=<n> oom_per_million=<x>
-#           peak_over=<bytes> peak_over_held=<bytes>
+#   <label> oom=<n> oom_queues_behind=<n> fruitless_logs=<n> evicted=<n> writes=<n>
+#           oom_per_million=<x> peak_over=<bytes> peak_over_held=<bytes>
+# oom: errorstat_OOM from the moment the limit is set (the counters are
+# reset just before). oom_queues_behind: those of them refused while more
+# was on its way to the AOF and the replicas than the cap left out of what
+# maxmemory is measured against (oom_refused_queues_behind; 0 where the
+# server has no such field).
 # peak_over: the most that used_memory less mem_not_counted_for_evict (what
 # maxmemory is measured against) was over maxmemory, sampled every 100 ms
 # from 30 s after the limit is set. peak_over_held: the same, of the lower
@@ -85,8 +90,8 @@ pids+=($!)
 
 # The dataset grows past the limit, then the limit is set.
 sleep 60
-redis-cli -p "$PORT" config set maxmemory "$MAXMEMORY" >/dev/null
 redis-cli -p "$PORT" config resetstat >/dev/null
+redis-cli -p "$PORT" config set maxmemory "$MAXMEMORY" >/dev/null
 echo "t used_memory evicted_keys oom keys" > "$OUT/samples.txt"
 t0=$SECONDS
 LIMIT=$(redis-cli -p "$PORT" config get maxmemory | tail -1)
@@ -117,11 +122,13 @@ while [ $((SECONDS - t0)) -lt "$DURATION" ]; do
 done
 oom=$(info errorstats errorstat_OOM | sed 's/count=//;s/,.*//')
 oom=${oom:-0}
+queues=$(info stats oom_refused_queues_behind)
+queues=${queues:-0}
 evicted=$(info stats evicted_keys)
 writes=$(redis-cli -p "$PORT" info commandstats | tr -d '\r' |
   awk -F'[:=,]' '/^cmdstat_(set|hset|hexpire|lpush|rpush|sadd|zadd):/ { n += $3 } END { print n + 0 }')
 fruitless=$(grep -c "did not go down" "$OUT/master/server.log")
-line="$LABEL oom=$oom fruitless_logs=$fruitless evicted=$evicted writes=$writes \
+line="$LABEL oom=$oom oom_queues_behind=$queues fruitless_logs=$fruitless evicted=$evicted writes=$writes \
 oom_per_million=$(awk -v o="$oom" -v w="$writes" 'BEGIN { printf "%.3f", w ? o * 1e6 / w : 0 }') \
 peak_over=$(cat "$OUT/peak_over.txt" 2>/dev/null || echo 0) peak_over_held=$(cat "$OUT/peak_over_held.txt" 2>/dev/null || echo 0)"
 echo "$line" | tee "$OUT/result.txt"

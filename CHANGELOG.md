@@ -192,6 +192,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Writes refused with OOM while the AOF and replication queues hold more
+  than their cap are logged and counted as such.** The warning names what is
+  on its way to the AOF and the replicas and the cap, in place of "nothing
+  more can be evicted", and `INFO stats` counts these refusals in
+  `oom_refused_queues_behind` (also counted in `errorstat_OOM`, and reset by
+  `CONFIG RESETSTAT`).
+
 - **`RESTORE` and `MIGRATE` take `DUMP` payloads written by Redis 8.12 (RDB
   17).** What comes across from Redis 8.10 comes across from 8.12, in each
   encoding 8.12 writes, a sorted set in its `btree` encoding included. Two

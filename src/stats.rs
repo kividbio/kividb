@@ -89,6 +89,10 @@ pub static EXPIRED_KEYS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 pub static EVICTED_SCRIPTS: AtomicU64 = AtomicU64::new(0);
 /// Keys deleted to get under `maxmemory` — `evicted_keys`.
 pub static EVICTED_KEYS: AtomicU64 = AtomicU64::new(0);
+/// Writes refused with OOM while more was on its way to the AOF and the
+/// replication hub than its cap (`eviction::refused`) —
+/// `oom_refused_queues_behind`. Also in `errorstat_OOM`.
+pub static OOM_REFUSED_QUEUES_BEHIND: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_INPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_ERROR_REPLIES: AtomicU64 = AtomicU64::new(0);
