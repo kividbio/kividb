@@ -5550,22 +5550,30 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "mem_not_counted_for_evict:{}\r\n",
                     crate::memory_use::not_counted()
                 ));
-                // The backlog's bytes, and the clients' query buffers: they
-                // were 0 (#152).
+                // What the backlog has allocated, as Redis reports it (it
+                // was 0, #152): not counted against `maxmemory`, and part
+                // of `mem_not_counted_for_evict`.
                 out.push_str(&format!(
                     "mem_replication_backlog:{}\r\n",
-                    ctx.repl_state.backlog_histlen.load(Ordering::Relaxed)
+                    crate::memory_use::backlog_allocated()
                 ));
                 let (clients_normal, clients_replicas) = ctx.client_registry.buffer_totals();
-                // What the backlog holds is all KiviDB keeps for replicas
-                // besides each one's own queue (`mem_clients_slaves`).
+                // The backlog is all KiviDB keeps for replicas besides each
+                // one's own queue (`mem_clients_slaves`): what it has
+                // allocated, as `mem_replication_backlog`.
                 out.push_str(&format!(
                     "mem_total_replication_buffers:{}\r\n",
-                    ctx.repl_state.backlog_histlen.load(Ordering::Relaxed)
+                    crate::memory_use::backlog_allocated()
                 ));
                 out.push_str(&format!("mem_clients_slaves:{clients_replicas}\r\n"));
                 out.push_str(&format!("mem_clients_normal:{clients_normal}\r\n"));
-                out.push_str("mem_aof_buffer:0\r\n");
+                // Records on their way to the file: not counted against
+                // `maxmemory`, as in Redis (part of
+                // `mem_not_counted_for_evict`).
+                out.push_str(&format!(
+                    "mem_aof_buffer:{}\r\n",
+                    crate::memory_use::queued(crate::memory_use::Queue::Aof)
+                ));
                 // `active_defrag_running`, `_hits`, `_misses`, `_panics`
                 // and `_disabled_by_panics` (#358).
                 out.push_str(&crate::compaction::info());

@@ -1142,12 +1142,26 @@ fn evict(ctx: &mut Ctx, db: usize, key: &[u8], ordered: bool, hooks: u8) -> Opti
 /// Called with the write gate held and before the command has locked its
 /// own keys' order.
 pub fn make_room(ctx: &mut Ctx, limit: usize, ordered: bool) -> bool {
+    // A replica leaves eviction to its master, whose deletes it applies, as
+    // Redis's replicas do (`replica-ignore-maxmemory yes`): whatever asks
+    // for room here (a command, `CONFIG SET maxmemory`, an `EXEC`), and
+    // whatever its limit and policy. Promoted, it evicts at its next
+    // command, as any master.
+    if ctx.repl_state.is_slave() {
+        return true;
+    }
     let policy = policy();
     let used = crate::memory_use::counted();
     if used <= limit {
         return true;
     }
     if policy == Policy::NoEviction {
+        return false;
+    }
+    // More is on its way to the AOF and the replication hub than is left
+    // uncounted (`memory_use::in_flight_cap`): evicting would add a `DEL`
+    // to it for each key. The write is refused until they catch up.
+    if crate::memory_use::in_flight_over_cap() > 0 {
         return false;
     }
     if stalled(used) {
@@ -1179,10 +1193,152 @@ fn stalled(used: usize) -> bool {
     false
 }
 
+thread_local! {
+    /// Whether memory was over the limit, room made, when the `EXEC` this
+    /// thread runs started: what the scripts inside it are held to (Redis's
+    /// `pre_command_oom_state`). Set as it makes room ([`exec_starts`]),
+    /// cleared when it ends ([`ExecRoom`]).
+    static EXEC_OOM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether `cmd`, queued in a transaction, keeps the transaction from
+/// running with memory over the limit, as Redis's `denyoom` does: a write
+/// that may add to memory, a library of functions loaded, or a script whose
+/// flags say it may write (`lua::script_denies_oom`).
+pub fn denied_when_out_of_memory(name: &str, cmd: &[&[u8]]) -> bool {
+    // A library of functions is memory too (`FUNCTION LOAD`, `RESTORE`:
+    // `denyoom` in Redis), as `handler::run_command` takes it.
+    if name == "FUNCTION" {
+        return cmd.get(1).is_some_and(|sub| {
+            sub.eq_ignore_ascii_case(b"LOAD") || sub.eq_ignore_ascii_case(b"RESTORE")
+        });
+    }
+    if crate::replication::command_mutates_for_replication(name, cmd) {
+        return !allowed_when_out_of_memory(name);
+    }
+    #[cfg(feature = "lua")]
+    {
+        crate::commands::script_denies_oom(name, cmd)
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        false
+    }
+}
+
+/// Whether memory was over the limit when the script now starting on this
+/// thread started, room made: what its writes are held to (Redis's
+/// `pre_command_oom_state`). Inside an `EXEC`, what memory was when the
+/// `EXEC` started. As in Redis, memory is looked at once: a script that
+/// started under the limit may write past it, and its writes go through
+/// (the next command makes room); one that started over it has its writes
+/// refused until its first is let through (`handler::run_from_script`).
+/// Never for what a master sends, the AOF replayed, or on a replica, nor
+/// while writes are paused.
+#[cfg(feature = "lua")]
+pub fn oom_at_start(ctx: &Ctx) -> bool {
+    if crate::lazyfree::in_exec() {
+        return EXEC_OOM.with(Cell::get);
+    }
+    ROOM_NOT_MADE.with(|not_made| not_made.replace(false))
+        && !ctx.apply_replication
+        && !ctx.repl_state.is_slave()
+        && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
+        && over_after_room()
+}
+
+thread_local! {
+    /// Room was asked for before the command now running on this thread,
+    /// memory over the limit, and none could be made ([`room_asked`]).
+    static ROOM_NOT_MADE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Room was asked for before a command (`handler::run_command`), memory
+/// being over the limit, and `made` says whether it was made: what a
+/// script that command starts is held to ([`oom_at_start`]). Each time
+/// room is asked for, the last word: a command that found memory under
+/// the limit makes no room, and its script starts under it.
+#[inline]
+pub fn room_asked(made: bool) {
+    ROOM_NOT_MADE.with(|not_made| not_made.set(!made));
+}
+
+/// Whether memory is over the limit as [`make_room`] judges it, read
+/// afresh: room could not be made before the script's command, and
+/// whether memory is still over now is what the script is held to.
+#[cfg(feature = "lua")]
+#[cold]
+#[inline(never)]
+fn over_after_room() -> bool {
+    let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
+    limit != 0 && crate::memory_use::counted() > limit && !room_on_its_way(policy(), limit)
+}
+
+/// An `EXEC` running its commands, room made before them, as Redis makes
+/// it before the `EXEC`; nothing is evicted or refused for memory for any
+/// of them (`handler::run_command`, inside it).
+pub struct ExecRoom(());
+
+/// An `EXEC` is about to run its commands: room is made now, if memory is
+/// over the limit (`make`, which says whether it was made). `Err` with the
+/// refusal if it could not be, and a command queued may add to memory
+/// ([`denied_when_out_of_memory`]): the transaction is discarded, as Redis
+/// refuses such an `EXEC`.
+#[inline]
+pub fn exec_starts(
+    queue: &[Vec<Vec<u8>>],
+    make: impl FnOnce() -> bool,
+) -> Result<ExecRoom, Vec<u8>> {
+    let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
+    // Not while writes are paused, as for any command (#424): nothing is
+    // evicted, and nothing refused for memory, then.
+    if limit != 0
+        && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
+    {
+        return exec_room_over_limit(queue, make);
+    }
+    Ok(ExecRoom(()))
+}
+
+#[cold]
+#[inline(never)]
+fn exec_room_over_limit(
+    queue: &[Vec<Vec<u8>>],
+    make: impl FnOnce() -> bool,
+) -> Result<ExecRoom, Vec<u8>> {
+    let made = make();
+    if !made
+        && queue.iter().any(|queued| {
+            let Some(cmd0) = queued.first() else {
+                return false;
+            };
+            let parts: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
+            denied_when_out_of_memory(&String::from_utf8_lossy(cmd0).to_ascii_uppercase(), &parts)
+        })
+    {
+        return Err(crate::resp::write::resp_error(
+            "EXECABORT Transaction discarded because of: OOM command not allowed when used \
+             memory > 'maxmemory'.",
+        ));
+    }
+    EXEC_OOM.with(|oom| oom.set(!made));
+    Ok(ExecRoom(()))
+}
+
+impl Drop for ExecRoom {
+    fn drop(&mut self) {
+        EXEC_OOM.with(|oom| oom.set(false));
+    }
+}
+
 /// `maxmemory` changed: whatever made deleting keys no use is looked at
 /// again.
 pub fn limit_changed() {
     STALLED_AT.store(0, Ordering::Relaxed);
+    // The cap on what is in flight moves with the limit.
+    crate::memory_use::reckon_in_flight_over_cap();
 }
 
 /// Whether keys that took `given` bytes have been evicted to no effect:

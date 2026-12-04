@@ -648,8 +648,18 @@ fn room_is_made_before_the_command_takes_its_keys() {
     wait_until("the replica to sync", || {
         info_field(&mut r, "replication", "master_link_status") == "up"
     });
-    let used: u64 = info_field(&mut m, "memory", "used_memory").parse().unwrap();
-    let limit = (used + 4_000_000).to_string();
+    // What `maxmemory` is measured against: the replication backlog is not
+    // counted.
+    let used: u64 = info_field(&mut m, "memory", "used_memory")
+        .parse::<u64>()
+        .unwrap()
+        - info_field(&mut m, "memory", "mem_not_counted_for_evict")
+            .parse::<u64>()
+            .unwrap();
+    // 1 MB over what is counted: the strings written below (300 keys of
+    // 8 KB) and the t-digests go past it, and room is made for them. (The
+    // replication backlog, which grows with them, is not counted.)
+    let limit = (used + 1_000_000).to_string();
     assert_eq!(m.cmd(&["CONFIG", "SET", "maxmemory", &limit]), b"+OK\r\n");
     let stop = std::sync::atomic::AtomicBool::new(false);
     let value = "v".repeat(8_000);

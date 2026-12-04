@@ -202,6 +202,44 @@ fn replace_watch_end(ctx: &Ctx, watch: ReplaceWatch) {
     crate::keyspace_events::replay(ctx.pubsub, held);
 }
 
+/// Make room for an `EXEC` about to run, memory being over the limit
+/// (`eviction::exec_starts`): as a command makes it in [`run_command`],
+/// before its writes. Whether it was made.
+#[cold]
+#[inline(never)]
+pub fn make_room_for_exec(ctx: &mut Ctx) -> bool {
+    let _evicting = crate::write_gate::enter();
+    let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    let made = limit == 0 || crate::eviction::make_room(ctx, limit, true);
+    if !made {
+        log_throttled!(
+            60,
+            crate::loglevel::WARN,
+            "maxmemory ({} bytes) reached and nothing more can be evicted under \
+             maxmemory-policy {}: write commands are refused with OOM. Raise maxmemory, \
+             use an evicting policy such as allkeys-lru, or delete data",
+            limit,
+            crate::eviction::policy().name()
+        );
+    }
+    made
+}
+
+/// Whether the running script's writes are refused for memory: it started
+/// with memory over the limit and has had no write let through yet (see
+/// `lua::script_refuses_writes`).
+#[inline]
+fn script_refuses_writes() -> bool {
+    #[cfg(feature = "lua")]
+    {
+        crate::commands::lua::script_refuses_writes()
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        false
+    }
+}
+
 /// Run one Redis command from inside a Lua script (`redis.call` / `redis.pcall`).
 /// `parts` are owned; switched into `ctx.cmd` for the duration of the call.
 #[cfg_attr(not(feature = "lua"), allow(dead_code))]
@@ -978,23 +1016,22 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
     #[cfg_attr(not(feature = "lua"), allow(unused_variables))]
     let writes_data = inner_write && replication::writes_the_dataset(name2, ctx.cmd.as_slice());
 
-    // Room for a command that allocates as much as its arguments say, as
-    // for one from a client, where that can be made (`room_in_script`):
-    // before the refusal of a write over the limit, which it may make room
-    // for.
-    if inner_write
-        && !repl_is_slave
-        && !ctx.apply_replication
-        && !skip_mem
-        && crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) != 0
-        && let Some(refusal) = room_in_script(ctx, name2)
-    {
-        return refusal;
-    }
+    // No room is made for a command a script calls, as in Redis, which
+    // evicts before a script and never while it runs: one that allocates
+    // as much as its arguments say runs if that fits under `maxmemory`, and
+    // is refused with `OOM` if it does not.
 
+    // As in Redis (`scriptVerifyOOM`): a write that may add to memory is
+    // refused only if memory was over the limit when the script started,
+    // room made (`eviction::oom_at_start`), and the script has had no write
+    // let through yet. Started under the limit, it writes on, however far;
+    // and nothing is evicted while it runs. Not for what a master or the
+    // AOF sends.
+    let refuses = inner_write && script_refuses_writes();
     if !repl_is_slave
-        && check_memory_limit()
-        && inner_write
+        && !ctx.apply_replication
+        && refuses
+        && crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) != 0
         && !crate::eviction::allowed_when_out_of_memory(name2)
         && !skip_mem
     {
@@ -1043,6 +1080,15 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
 
     // What a script calls is shown to MONITOR as called by `lua`.
     crate::monitor::feed(ctx.monitor_registry, &ctx.cmd, *ctx.selected_db, "lua");
+
+    // A write let through, after the checks of its permissions: the script
+    // has written, and its next writes are not refused for memory (Redis's
+    // `SCRIPT_WRITE_DIRTY`). Noted only where it can matter: its writes
+    // were being refused.
+    #[cfg(feature = "lua")]
+    if refuses && writes_data {
+        crate::commands::lua::script_mark_write_dirty();
+    }
 
     // Unknown-command message must match Redis's wording (Tcl tests use glob `*Unknown Redis*`).
     let started = std::time::Instant::now();
@@ -1715,7 +1761,10 @@ fn make_room_or_refuse(ctx: &mut Ctx, in_order: bool, needs_room: bool) -> Optio
     // command takes the order of its own keys.
     let _evicting = crate::write_gate::enter();
     let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
-    if limit != 0 && !crate::eviction::make_room(ctx, limit, in_order) && needs_room {
+    let made = limit == 0 || crate::eviction::make_room(ctx, limit, in_order);
+    // What a script this command starts is held to (`eviction::oom_at_start`).
+    crate::eviction::room_asked(made);
+    if !made && needs_room {
         log_throttled!(
             60,
             crate::loglevel::WARN,
@@ -1753,7 +1802,11 @@ fn make_room_or_refuse(ctx: &mut Ctx, in_order: bool, needs_room: bool) -> Optio
 #[cold]
 #[inline(never)]
 fn room_on_arrival(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
+    // Not inside an `EXEC`: room was made before it, as Redis makes it, and
+    // nothing is evicted while it runs. The command runs if what it
+    // allocates fits, and is refused with `OOM` if it does not.
     if crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed) == 0
+        || crate::lazyfree::in_exec()
         || ctx.apply_replication
         || ctx.repl_state.is_slave()
         || refused_before_the_gates(ctx, name)
@@ -1873,9 +1926,8 @@ const EVICTION_STEP: usize = 4 << 20;
 /// gates in which every command's room is made (see `make_room_or_refuse`),
 /// let go between steps. One command that wants a 1 GiB filter evicts all
 /// it needs, but a cut (a full sync, a snapshot), a script, a transaction
-/// or a flush waits for no more than one step of it; inside a script or a
-/// transaction, which hold the gates already, it holds them throughout, as
-/// they do. It stops, refused, after twice the steps its size takes (and a
+/// or a flush waits for no more than one step of it. (Inside a script or a
+/// transaction no room is made: see [`room_on_arrival`].) It stops, refused, after twice the steps its size takes (and a
 /// few more), should writes elsewhere fill memory as fast as it frees it.
 ///
 /// What it was asked under is looked at again in each step, in the gates:
@@ -1935,40 +1987,6 @@ fn sketch_oom() -> Vec<u8> {
     crate::tracking::with_what_came_before(resp_error(
         "OOM command not allowed when used memory > 'maxmemory'.",
     ))
-}
-
-/// For a command a script calls that allocates as much as its arguments
-/// say, under `maxmemory`: room made for it as for one from a client
-/// ([`room_before_dispatch`]), when the script runs alone (as it holds the
-/// gates, the eviction is a part of it, as in a transaction). Not for one
-/// that runs beside other scripts under its tags (`lua-parallel-scripts`):
-/// eviction would delete keys of theirs from under them. Such a command is
-/// refused with `OOM` if what it allocates does not fit. Nor for one that
-/// the script's checks after this refuse (too few replicas, the ACL), which
-/// are asked first, as they would answer.
-#[cold]
-#[inline(never)]
-fn room_in_script(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
-    if !crate::commands::arity::allocates(name) || crate::tag_locks::beside_others() {
-        return None;
-    }
-    #[cfg(feature = "lua")]
-    if crate::commands::lua::script_min_replicas_gate(ctx, ctx.cmd[0]).is_some() {
-        return None;
-    }
-    if (crate::acl::ACL_CMD_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0
-        || crate::acl::RESTRICTED_KEY_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0)
-        && ctx
-            .acl_store
-            .read()
-            .get(ctx.authenticated_user)
-            .is_some_and(|user| {
-                crate::acl::check_permission(user, name, ctx.cmd.as_slice()).is_err()
-            })
-    {
-        return None;
-    }
-    room_before_dispatch(ctx, name)
 }
 
 /// With Lua, for a command `arity::fits_with_shape` did not let through:
@@ -2301,7 +2319,9 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
         return reply;
     }
 
-    if over_limit {
+    // Inside an `EXEC` nothing is evicted or refused for memory, as in
+    // Redis: room was made before it (`eviction::exec_starts`).
+    if over_limit && !crate::lazyfree::in_exec() {
         let in_order = ordered || (!gated && !ctx.apply_replication);
         if let Some(refusal) = make_room_or_refuse(ctx, in_order, needs_room) {
             return refusal;

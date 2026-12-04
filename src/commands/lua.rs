@@ -280,6 +280,60 @@ pub(crate) fn cached_script_declares_writes(sha: &[u8]) -> bool {
 }
 
 /// The same, of the cached script with this SHA1.
+/// Whether a script command, queued in a transaction, is one Redis refuses
+/// with memory over the limit (its `denyoom`, from the script's flags): a
+/// script with a first line that says neither `allow-oom` nor `no-writes`,
+/// a function registered with neither. One not known (no such script
+/// cached, no such function) is not: it is held to its flags when it runs.
+pub(crate) fn script_denies_oom(name: &str, cmd: &[&[u8]]) -> bool {
+    let Some(&first) = cmd.get(1) else {
+        return false;
+    };
+    match name {
+        "EVAL" => source_denies_oom(first),
+        "EVALSHA" => {
+            let sha = String::from_utf8_lossy(first).to_ascii_lowercase();
+            script_store()
+                .read()
+                .get(&sha)
+                .is_some_and(|source| source_denies_oom(source.as_bytes()))
+        }
+        "FCALL" => function_denies_oom(first),
+        _ => false,
+    }
+}
+
+fn source_denies_oom(source: &[u8]) -> bool {
+    let Ok(source) = std::str::from_utf8(source) else {
+        return false;
+    };
+    source.starts_with("#!")
+        && preprocess_eval_script(source)
+            .is_ok_and(|(_, flags)| !flags.allow_oom && !flags.no_writes)
+}
+
+fn function_denies_oom(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    let Ok(canon_name) = resolve_registered_function_name(name) else {
+        return false;
+    };
+    let Some(library) = fn_name_to_library().read().get(&canon_name).cloned() else {
+        return false;
+    };
+    let store = function_store().read();
+    store
+        .get(&library)
+        .and_then(|library| library.registered.iter().find(|f| f.name == canon_name))
+        .is_some_and(|function| {
+            !function
+                .flags
+                .iter()
+                .any(|flag| flag == "allow-oom" || flag == "no-writes")
+        })
+}
+
 pub(crate) fn cached_script_declares_no_writes(sha: &[u8]) -> bool {
     let sha = String::from_utf8_lossy(sha).to_ascii_lowercase();
     script_store()
@@ -916,6 +970,7 @@ fn arguments_worth_releasing<A: AsRef<[u8]>>(keys: &[A], argv: &[A]) -> bool {
 
 impl Drop for ClearScriptEval<'_> {
     fn drop(&mut self) {
+        REFUSES_WRITES.with(|refuses| refuses.set(false));
         SCRIPT_EVAL.with(|c| {
             *c.borrow_mut() = None;
         });
@@ -1342,6 +1397,42 @@ pub(crate) fn lua_time_limit_ms() -> u64 {
 
 pub(crate) fn lua_time_limit_ms_set(ms: u64) {
     LUA_TIME_LIMIT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Whether the running script's writes are refused for memory: it started
+/// with memory over the limit and has had none let through yet.
+#[inline]
+pub(crate) fn script_refuses_writes() -> bool {
+    REFUSES_WRITES.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The running script's writes are refused for memory: memory was over
+    /// the limit, room made, when it started (`eviction::oom_at_start`), and
+    /// no write of it has been let through yet (Redis's `SCRIPT_WRITE_DIRTY`
+    /// unset). Set as the script starts, cleared at its first write let
+    /// through and when it ends.
+    static REFUSES_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The running script's write was let through (see
+/// [`script_refuses_writes`]).
+#[inline]
+pub(crate) fn script_mark_write_dirty() {
+    REFUSES_WRITES.with(|refuses| refuses.set(false));
+}
+
+/// The refusal of a script that may write, started with memory over the
+/// limit (`eviction::oom_at_start`). As Redis answers it: with the plain
+/// OOM error where the script is the command, refused before it runs; with
+/// the flag named inside a transaction, where it is not.
+fn refused_for_memory() -> String {
+    if !crate::lazyfree::in_exec() {
+        "OOM command not allowed when used memory > 'maxmemory'.".into()
+    } else {
+        "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
+            .into()
+    }
 }
 
 /// Called after a successful mutating command executed from `redis.call`.
@@ -5204,17 +5295,17 @@ fn eval_script(
     let effective_ro = read_only || sb.no_writes;
     let allow_oom = sb.allow_oom || sb.no_writes;
 
-    // Redis `script.c`: shebang (non-compat) scripts must set allow-oom or no-writes to run under maxmemory.
-    if had_shebang && !allow_oom && crate::commands::handler::check_memory_limit() {
-        return Err(
-            "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
-                .into(),
-        );
+    // Redis `script.c`: shebang (non-compat) scripts must set allow-oom or
+    // no-writes to run with memory over the limit when they start.
+    let oom_at_start = crate::eviction::oom_at_start(ctx);
+    if had_shebang && !allow_oom && oom_at_start {
+        return Err(refused_for_memory());
     }
 
     let _script_clock_guard = crate::script_clock::freeze();
 
     let slot = first_key_slot(ctx, keys.first().copied());
+    REFUSES_WRITES.with(|refuses| refuses.set(oom_at_start));
     SCRIPT_EVAL.with(|c| {
         *c.borrow_mut() = Some(ScriptEval {
             ctx_addr: ctx_ptr as usize,
@@ -5334,6 +5425,7 @@ fn eval_function_call(
     let _script_clock_guard = crate::script_clock::freeze();
 
     let slot = first_key_slot(ctx, keys.first().map(|k| k.as_slice()));
+    REFUSES_WRITES.with(|refuses| refuses.set(run.oom_at_start));
     SCRIPT_EVAL.with(|c| {
         *c.borrow_mut() = Some(ScriptEval {
             ctx_addr: ctx_ptr as usize,
@@ -5455,11 +5547,10 @@ fn fcall_inner(
         return Err("ERR Can not execute a script with write flag using *_ro command.".into());
     }
     let allow_oom = has("allow-oom") || no_writes;
-    if !allow_oom && crate::commands::handler::check_memory_limit() {
-        return Err(
-            "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
-                .into(),
-        );
+    // What memory was as it started (see `eval_script`).
+    let oom_at_start = crate::eviction::oom_at_start(unsafe { &*ctx_ptr });
+    if !allow_oom && oom_at_start {
+        return Err(refused_for_memory());
     }
 
     eval_function_call(
@@ -5471,6 +5562,7 @@ fn fcall_inner(
         FunctionRun {
             read_only: read_only || no_writes,
             allow_oom,
+            oom_at_start,
             no_writes,
             allow_cross_slot: has("allow-cross-slot-keys"),
         },
@@ -5481,6 +5573,9 @@ fn fcall_inner(
 struct FunctionRun {
     read_only: bool,
     allow_oom: bool,
+    /// Memory was over the limit when it was called
+    /// (`eviction::oom_at_start`).
+    oom_at_start: bool,
     no_writes: bool,
     allow_cross_slot: bool,
 }

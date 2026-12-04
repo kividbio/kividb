@@ -3354,7 +3354,12 @@ fn switching_eviction_under_keys_only_scripts_ends_the_same_on_replica_and_aof()
             assert!(reply.ok());
         }
     }
-    let used: u64 = m.info("memory", "used_memory").parse().unwrap();
+    // What `maxmemory` is measured against: the replication backlog and
+    // what is on its way to the AOF and the replica are not counted.
+    let used: u64 = m.info("memory", "used_memory").parse::<u64>().unwrap()
+        - m.info("memory", "mem_not_counted_for_evict")
+            .parse::<u64>()
+            .unwrap();
     let mp = master.port;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flipper = {

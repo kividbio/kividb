@@ -1018,7 +1018,7 @@ pub async fn handle_client<S>(
     mut stream: S,
     store: store::Store,
     lastsave: Arc<RwLock<i64>>,
-    aof_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    aof_tx: crate::aof::AofTx,
     aof_enabled: bool,
     config: Arc<crate::config::Config>,
     started_at: Arc<Instant>,
@@ -2605,19 +2605,11 @@ where
                         ) {
                             dirty_flag.store(true, std::sync::atomic::Ordering::Release);
                         }
-                        // And to replicas and the AOF as one: its writes in the
-                        // stream between a `MULTI` and an `EXEC`, its records
-                        // written together (#172). Dropped first, while the
-                        // gates are still held.
-                        let _propagation = crate::replication::PropagationGroup::begin(
-                            &repl_state,
-                            &hub_tx,
-                            &aof_tx,
-                        );
                         // A `MIGRATE` is moving one of its keys, or its keys
                         // have left since it was routed (#331): it is given up
-                        // whole. See `routing::exec_refusal_in_gate`.
-                        let refused = crate::cluster::routing::exec_refusal_in_gate(
+                        // whole (`routing::exec_refusal_in_gate`), before it
+                        // makes room, as a command routes before it makes room.
+                        let in_gate = crate::cluster::routing::exec_refusal_in_gate(
                             &crate::cluster::routing::Caller {
                                 cluster: &cluster_state,
                                 registry: &client_registry,
@@ -2629,6 +2621,73 @@ where
                             &tx.queue,
                             routed,
                         );
+                        // Room made now, if memory is over the limit, before
+                        // any of its commands and before its writes are
+                        // grouped, as Redis makes it before the `EXEC`; none
+                        // while they run (`eviction::ExecRoom`). A key evicted
+                        // that it watches has been modified. If none could be
+                        // made and a command queued may add to memory, it is
+                        // refused whole.
+                        let exec_room = if in_gate.is_some() {
+                            Ok(None)
+                        } else {
+                            crate::eviction::exec_starts(&tx.queue, || {
+                                commands::handler::make_room_for_exec(&mut Ctx {
+                                    cmd: Vec::new(),
+                                    store: &store,
+                                    lastsave: &lastsave,
+                                    selected_db: &mut selected_db,
+                                    aof_tx: &aof_tx,
+                                    aof_enabled: crate::aof::AOF_ENABLED
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                    config: &config,
+                                    started_at: &started_at,
+                                    index_store: &index_store,
+                                    dict_store: &dict_store,
+                                    wait_table: &wait_table,
+                                    ts_index: &ts_index,
+                                    pubsub: &pubsub,
+                                    hub_tx: &hub_tx,
+                                    repl_state: &repl_state,
+                                    watch_registry: watch_registry.as_ref(),
+                                    client_id,
+                                    client_registry: &client_registry,
+                                    resp: resp_version,
+                                    acl_store: &acl_store,
+                                    acl_log: &acl_log,
+                                    slowlog: &slowlog,
+                                    latency: &latency,
+                                    compaction_tx: &compaction_tx,
+                                    cluster: &cluster_state,
+                                    bypass_cluster_check: false,
+                                    apply_replication: false,
+                                    skip_write_side_effects: false,
+                                    peer_addr: &peer_addr,
+                                    peer_ipv6,
+                                    monitor_registry: &monitor_registry,
+                                    authenticated_user: authenticated_user
+                                        .as_deref()
+                                        .unwrap_or("default"),
+                                    tracking_table: &tracking_table,
+                                    blocking: None,
+                                })
+                            })
+                            .map(Some)
+                        };
+                        let (_exec_room, no_room) = match exec_room {
+                            Ok(room) => (room, None),
+                            Err(refusal) => (None, Some(refusal)),
+                        };
+                        // And to replicas and the AOF as one: its writes in the
+                        // stream between a `MULTI` and an `EXEC`, its records
+                        // written together (#172). Dropped first, while the
+                        // gates are still held.
+                        let _propagation = crate::replication::PropagationGroup::begin(
+                            &repl_state,
+                            &hub_tx,
+                            &aof_tx,
+                        );
+                        let refused = in_gate.or(no_room);
                         if refused.is_some()
                             || dirty_flag.load(std::sync::atomic::Ordering::Acquire)
                         {

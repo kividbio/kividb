@@ -84,7 +84,7 @@ pub fn queue_refusal(
     if busy(cmd) {
         return Some(crate::resp::write::resp_error(BUSY));
     }
-    no_room(name, cmd).then(|| crate::resp::write::resp_error(OOM))
+    no_room(name, cmd, repl_state).then(|| crate::resp::write::resp_error(OOM))
 }
 
 const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
@@ -210,14 +210,17 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
     })
 }
 
-/// A write, with the server over `maxmemory` and no policy that could make
-/// room for it. (With a policy that evicts, room is made when the command
-/// runs, as it is for a command outside a transaction.)
-fn no_room(name: &str, cmd: &[&[u8]]) -> bool {
-    crate::commands::handler::check_memory_limit()
+/// A command that may add to memory (`eviction::denied_when_out_of_memory`),
+/// with the server over `maxmemory` and no policy that could make room for
+/// it. (With a policy that evicts, room is made when the `EXEC` starts,
+/// `eviction::exec_starts`.) Not on a replica, nor while writes are paused:
+/// a command outside a transaction is not refused for memory then either.
+fn no_room(name: &str, cmd: &[&[u8]], repl_state: &crate::replication::ReplState) -> bool {
+    !repl_state.is_slave()
+        && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
         && crate::eviction::policy() == crate::eviction::Policy::NoEviction
-        && crate::replication::command_mutates_for_replication(name, cmd)
-        && !crate::eviction::allowed_when_out_of_memory(name)
+        && crate::eviction::denied_when_out_of_memory(name, cmd)
 }
 
 /// The reply to an `EXEC` that cannot run its transaction: the server is
@@ -263,7 +266,11 @@ pub fn exec_refusal(
                 return false;
             };
             let parts: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
-            no_room(&String::from_utf8_lossy(cmd0).to_ascii_uppercase(), &parts)
+            no_room(
+                &String::from_utf8_lossy(cmd0).to_ascii_uppercase(),
+                &parts,
+                repl_state,
+            )
         })
     {
         OOM
