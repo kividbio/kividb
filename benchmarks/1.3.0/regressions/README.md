@@ -2095,20 +2095,23 @@ rest under 0.65 %.
 **Suite 61** (a `Standard_D4s_v5`, `--threads 2`, 13 minutes a policy, ten minutes of load after
 the limit is set; the candidate only):
 
-| policy | run | OOM replies | evicted | writes | guard lines | `peak_over_held` |
-|---|---|---:|---:|---:|---:|---:|
-| `allkeys-lfu` | recorded (`results/gategaps-61-d4s_v5`) | **2** | 34.9M | 55.1M | 0 | 0.20 MB |
-| `allkeys-lfu` | again (`results/gategaps-61-run2-d4s_v5`) | **3** | 35.5M | 57.6M | 0 | 0.18 MB |
-| `allkeys-lru` | recorded | 0 | 37.8M | 63.1M | 0 | 0.10 MB |
-| `allkeys-lru` | again | 0 | 36.1M | 61.1M | 0 | 0.29 MB |
+| policy | run | writes | evicted | OOM replies | `oom_queues_behind` | `oom_other` (gate) | guard lines | `peak_over_held` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `allkeys-lfu` | recorded (`results/s61-rec-d4s_v5`) | 54.8M | 34.6M | 0 | 0 | **0** | 0 | 0.24 MB |
+| `allkeys-lfu` | judged (`results/s61-judge-d4s_v5`) | 60.4M | 35.9M | 0 | 0 | **0** | 0 | 0.87 MB |
+| `allkeys-lru` | recorded | 57.3M | 33.6M | 0 | 0 | **0** | 0 | 0.18 MB |
+| `allkeys-lru` | judged | 59.0M | 34.9M | 0 | 0 | **0** | 0 | 0.21 MB |
+
+Both runs are of master `a91d24c0`, built by rustc 1.100.0; the judged run passed every gate
+against the recorded rows. The counters are reset just before the limit is set, so the
+rows hold every OOM reply from that moment on, and the `oom_other` and `oom_queues_behind` rows
+are recorded for both policies.
 
 The gate is `oom_other`, exactly 0 for both policies, whatever the recorded row holds: the release
 gate passes only when the build under test refuses no write that eviction could have made room for.
 Writes refused while the AOF or replication is more than its cap behind (`oom_queues_behind`, from
 `oom_refused_queues_behind`) are shown, not gated: in this soak the disk can fall that far behind
-while the dataset grows with no limit, and those refusals come as the limit is set. The rows above
-were recorded before the counters were reset ahead of the limit and before the split; the
-`allkeys-lfu` rows are recorded again on master.
+while the dataset grows with no limit, and those refusals come as the limit is set.
 
 **Suite 62** (a `Standard_D4s_v5`, 8 rows, 6.5 minutes a run, the candidate with `--threads 2`, Redis
 with `redisbloom.so` from the `redis:8.10.2` image): commands a second of one command at a time on
