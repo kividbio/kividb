@@ -827,7 +827,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   function, needs `allow-oom` or `no-writes` to run then. An `EXEC` that
   can make no room, with a queued command that may add to memory (a write,
   `FUNCTION LOAD`, or a script or function whose flags do not allow it),
-  is refused whole with `EXECABORT`, as in Redis.
+  is refused whole with `EXECABORT`, as in Redis. A command that sizes what
+  it allocates from its arguments (`BF.RESERVE`, `CF.RESERVE`, `CMS.INITBYDIM`
+  and the like) makes no room inside a script or an `EXEC`: it runs if what
+  it allocates fits, and is refused with `OOM` if not.
 - **Replicas ignore `maxmemory`, as Redis's do (`replica-ignore-maxmemory
   yes`).** A replica applies its master's deletes and evicts nothing
   itself, `CONFIG SET maxmemory` included; its `maxmemory` and policy apply

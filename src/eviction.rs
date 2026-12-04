@@ -1244,6 +1244,7 @@ pub fn oom_at_start(ctx: &Ctx) -> bool {
         && !ctx.apply_replication
         && !ctx.repl_state.is_slave()
         && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
         && over_after_room()
 }
 
@@ -1336,6 +1337,8 @@ impl Drop for ExecRoom {
 /// again.
 pub fn limit_changed() {
     STALLED_AT.store(0, Ordering::Relaxed);
+    // The cap on what is in flight moves with the limit.
+    crate::memory_use::reckon_in_flight_over_cap();
 }
 
 /// Whether keys that took `given` bytes have been evicted to no effect:

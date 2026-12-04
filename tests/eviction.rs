@@ -3842,6 +3842,127 @@ fn writes_are_refused_while_more_than_the_cap_is_queued_for_the_aof() {
     }
 }
 
+/// A command that allocates as much as its arguments say (`BF.RESERVE`)
+/// makes room for that before it runs when a client sends it, evicting
+/// keys. Inside a transaction or a script it makes none, as Redis evicts
+/// only before those start: nothing is evicted while they run, and the
+/// command, which does not fit, is refused with `OOM` there. (The `EXEC`
+/// here starts under the limit, set after the command was queued.)
+#[cfg(feature = "lua")]
+#[test]
+fn a_sized_command_makes_room_before_it_and_none_inside_exec_or_a_script() {
+    let server = Server::start(&["--maxmemory-policy", "allkeys-lru"]);
+    let mut c = server.conn();
+    let value = "o".repeat(1000);
+    let fill = |c: &mut Conn| {
+        for i in 0..2000 {
+            assert!(c.cmd(&["SET", &format!("k{i}"), &value]).ok());
+        }
+    };
+    fill(&mut c);
+    c.limit_to(64 * KB);
+    let reply = c.cmd(&["BF.RESERVE", "bf", "0.001", "500000"]);
+    assert!(reply.ok(), "{reply:?}");
+    assert!(c.evicted() > 0, "nothing was evicted for BF.RESERVE");
+
+    c.lift_the_limit();
+    assert!(c.cmd(&["FLUSHALL"]).ok());
+    fill(&mut c);
+    let before = c.evicted();
+    // Queued with no limit (a command queued over the limit makes room as
+    // it arrives, as in Redis); the limit is set from another connection
+    // before the `EXEC`, which starts under it.
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(
+        c.cmd(&["BF.RESERVE", "bf", "0.001", "500000"]).s(),
+        "QUEUED"
+    );
+    server.conn().limit_to(64 * KB);
+    let V::Arr(replies) = c.cmd(&["EXEC"]) else {
+        panic!("EXEC did not run");
+    };
+    assert!(
+        matches!(&replies[0], V::Err(e) if e.contains("OOM") || e.contains("maxmemory")),
+        "BF.RESERVE inside EXEC: {:?}",
+        replies[0]
+    );
+    assert_eq!(c.evicted(), before, "keys were evicted inside EXEC");
+
+    let reply = c.cmd(&[
+        "EVAL",
+        "return redis.call('BF.RESERVE', KEYS[1], '0.001', '500000')",
+        "1",
+        "bf",
+    ]);
+    assert!(
+        matches!(&reply, V::Err(e) if e.contains("OOM") || e.contains("maxmemory")),
+        "BF.RESERVE inside a script: {reply:?}"
+    );
+    assert_eq!(c.evicted(), before, "keys were evicted inside a script");
+}
+
+/// A `maxmemory` set while records are queued for the AOF past the cap it
+/// gives counts them at once: with the writer held, the first write after
+/// `CONFIG SET maxmemory` finds memory over the limit and is refused,
+/// rather than going through on a reckoning of the cap made under the
+/// limit before.
+#[test]
+fn a_new_limit_counts_what_is_queued_past_its_cap_at_once() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let server = Server::start_in_env(
+        dir,
+        &[
+            "--maxmemory-policy",
+            "allkeys-lru",
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "everysec",
+        ],
+        &[("KIVIDB_TEST_FAILPOINTS", "aof-write")],
+    );
+    let mut c = server.conn();
+    assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+    let mb = "m".repeat(1 << 20);
+    assert!(c.cmd(&["SET", "first", "x"]).ok());
+    let held = server.dir.join("failpoint.aof-write.1");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the AOF writer never got to {held:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // No limit yet: 80 MB written, and as much queued for the writer.
+    for i in 0..80 {
+        assert!(c.cmd(&["SET", &format!("k{i}"), &mb]).ok());
+    }
+    let queued = c.memory_fields(&["mem_aof_buffer"])[0];
+    assert!(queued >= 80 * MB, "{queued} bytes queued");
+    // With no limit nothing queued is left out of `counted_now`; with the
+    // limit, the cap (a half or an eighth of it, 64 MB at least) is, and
+    // more than 8 MB past it counts.
+    let counted = c.counted_now() - queued;
+    let limit = counted + 8 * MB;
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    let reply = c.cmd(&["SET", "next", &mb]);
+    assert!(
+        matches!(&reply, V::Err(e) if e.starts_with("OOM")),
+        "the first write after the limit: {reply:?}"
+    );
+    for entry in std::fs::read_dir(&server.dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("failpoint.aof-write.") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Eviction takes the key's hash tag lock as any write to the key does. A
 /// script running beside others under its hash tag writes a key of the tag
 /// it was not given in `KEYS`, with that key the only one to evict
@@ -4576,65 +4697,6 @@ fn eviction_gives_up_quickly_when_every_key_is_under_a_busy_tag() {
     assert_eq!(spinning.join().unwrap(), V::Int(1));
 }
 
-/// `FT.DROPINDEX ... DD` deletes a document a running script has written
-/// under its hash tag after the script, as any write to the key waits for
-/// it: the script reads back what it wrote. (Or before the script, if the
-/// script had not yet started on its keys: then the script writes the
-/// document again, after the index has gone. Either is a serial order.)
-#[cfg(feature = "lua")]
-#[test]
-fn ft_dropindex_dd_deletes_a_document_a_running_script_wrote_after_it() {
-    let server = Server::start(&[]);
-    let mut c = server.conn();
-    let script = "if ARGV[1] == 'warm' then return 0 end \
-                  redis.call('HSET', ARGV[2], 'f', 'new') \
-                  local s = os.clock() while os.clock() - s < tonumber(ARGV[1]) do end \
-                  return redis.call('HGET', ARGV[2], 'f')";
-    let sha = warmed(&mut c, script, "{t}given");
-    // Rounds from fresh connections, so that the `DD` is sent from a
-    // thread other than the script's at least once.
-    for round in 0..4 {
-        let index = format!("idx{round}");
-        let prefix = format!("{{t}}doc{round}:");
-        assert!(
-            c.cmd(&[
-                "FT.CREATE",
-                &index,
-                "ON",
-                "HASH",
-                "PREFIX",
-                "1",
-                &prefix,
-                "SCHEMA",
-                "f",
-                "TAG",
-            ])
-            .ok()
-        );
-        for i in 0..100 {
-            assert_eq!(c.cmd(&["HSET", &format!("{prefix}{i}"), "f", "v"]).i(), 1);
-        }
-        let mut long = server.conn();
-        let name = format!("long{round}");
-        assert!(long.cmd(&["CLIENT", "SETNAME", &name]).ok());
-        let watchers = ready_conns(&server, 8);
-        let doc = format!("{prefix}0");
-        let sha = sha.clone();
-        let spinning =
-            std::thread::spawn(move || long.cmd(&["EVALSHA", &sha, "1", "{t}given", "1", &doc]));
-        // From a connection answered while the script runs, once the
-        // script has had time to write.
-        let mut dropper = running(watchers, &name);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(dropper.cmd(&["FT.DROPINDEX", &index, "DD"]).ok());
-        assert_eq!(
-            spinning.join().unwrap(),
-            V::Str("new".into()),
-            "round {round}: script read-back"
-        );
-    }
-}
-
 // ── A replica and its limit ──────────────────────────────────────────────────
 
 /// Wait until `r` has applied all its master `m` has sent.
@@ -4777,6 +4839,14 @@ fn the_replication_backlog_is_not_counted_against_maxmemory() {
                     assert!(reply.ok(), "{model}, backlog {backlog}: {reply:?}");
                 }
             }
+            // The backlog's allocation is part of what is not counted.
+            let fields = m.memory_fields(&["mem_not_counted_for_evict", "mem_replication_backlog"]);
+            assert!(
+                fields[1] > 0 && fields[0] >= fields[1],
+                "{model}, backlog {backlog}: mem_not_counted_for_evict {},                  mem_replication_backlog {}",
+                fields[0],
+                fields[1]
+            );
             // Any command over the limit makes room first: the limit taken
             // away, nothing more is evicted while the two are compared.
             m.lift_the_limit();

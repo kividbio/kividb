@@ -481,11 +481,12 @@ pub fn in_flight_over_cap() -> usize {
 }
 
 /// Reckon [`in_flight_over_cap`] again: the queues' counters of every
-/// thread, read now and then by [`over`], not on every command. Kept out
-/// of line: `over` is on every command's path.
+/// thread, read now and then by [`over`], not on every command, and when
+/// `maxmemory` changes (`eviction::limit_changed`), which moves the cap.
+/// Kept out of line: `over` is on every command's path.
 #[cold]
 #[inline(never)]
-fn reckon_in_flight_over_cap() -> usize {
+pub fn reckon_in_flight_over_cap() -> usize {
     let in_flight = queued(Queue::Aof).saturating_add(queued(Queue::Hub));
     let over = in_flight.saturating_sub(in_flight_cap());
     if IN_FLIGHT_OVER_CAP.load(Ordering::Relaxed) != over {
