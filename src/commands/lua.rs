@@ -1427,6 +1427,9 @@ pub(crate) fn script_mark_write_dirty() {
 /// OOM error where the script is the command, refused before it runs; with
 /// the flag named inside a transaction, where it is not.
 fn refused_for_memory() -> String {
+    crate::eviction::refused_in_script(
+        crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed),
+    );
     if !crate::lazyfree::in_exec() {
         "OOM command not allowed when used memory > 'maxmemory'.".into()
     } else {

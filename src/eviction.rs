@@ -1195,15 +1195,16 @@ thread_local! {
 pub fn refused(limit: usize) {
     if QUEUES_BEHIND.with(Cell::get) {
         crate::stats::OOM_REFUSED_QUEUES_BEHIND.fetch_add(1, Ordering::Relaxed);
-        let in_flight = crate::memory_use::queued(crate::memory_use::Queue::Aof)
-            .saturating_add(crate::memory_use::queued(crate::memory_use::Queue::Hub));
+        // The figures the refusal went by, as last reckoned
+        // (`memory_use::reckon_in_flight_over_cap`).
+        let over = crate::memory_use::in_flight_over_cap();
         log_throttled!(
             60,
             crate::loglevel::WARN,
-            "maxmemory ({limit} bytes) reached with {in_flight} bytes on their way to the AOF \
-             and the replicas, more than the {} bytes of them left out of what maxmemory is \
-             measured against: write commands are refused with OOM until the AOF and \
-             replication catch up (oom_refused_queues_behind in INFO stats)",
+            "maxmemory ({limit} bytes) reached with {over} bytes on their way to the AOF and \
+             the replicas past the {} bytes of them left out of what maxmemory is measured \
+             against: write commands are refused with OOM until the AOF and replication \
+             catch up (oom_refused_queues_behind in INFO stats)",
             crate::memory_use::in_flight_cap()
         );
     } else {
@@ -1216,6 +1217,19 @@ pub fn refused(limit: usize) {
             policy().name()
         );
     }
+}
+
+/// A write in a script is refused with OOM, memory having been over
+/// `limit` when the script started ([`oom_at_start`]): logged and counted
+/// as [`refused`] does. Whether more is on its way to the AOF and the
+/// replication hub than its cap is asked again here, as [`make_room`] asks
+/// it before anything else, rather than taken from the last `make_room` on
+/// this thread, which may have been for an earlier command.
+#[cold]
+#[inline(never)]
+pub fn refused_in_script(limit: usize) {
+    QUEUES_BEHIND.with(|behind| behind.set(crate::memory_use::in_flight_over_cap() > 0));
+    refused(limit);
 }
 
 /// Memory use when deleting keys last stopped giving memory back (see
@@ -1362,6 +1376,9 @@ fn exec_room_over_limit(
             denied_when_out_of_memory(&String::from_utf8_lossy(cmd0).to_ascii_uppercase(), &parts)
         })
     {
+        // Refused: what kept the room from being made, logged and counted
+        // (`make` ran `make_room` on this thread just now).
+        refused(crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed));
         return Err(crate::resp::write::resp_error(
             "EXECABORT Transaction discarded because of: OOM command not allowed when used \
              memory > 'maxmemory'.",
