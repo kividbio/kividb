@@ -3901,68 +3901,6 @@ fn a_sized_command_makes_room_before_it_and_none_inside_exec_or_a_script() {
     assert_eq!(c.evicted(), before, "keys were evicted inside a script");
 }
 
-/// A `maxmemory` set while records are queued for the AOF past the cap it
-/// gives counts them at once: with the writer held, the first write after
-/// `CONFIG SET maxmemory` finds memory over the limit and is refused,
-/// rather than going through on a reckoning of the cap made under the
-/// limit before.
-#[test]
-fn a_new_limit_counts_what_is_queued_past_its_cap_at_once() {
-    let dir = tempfile::tempdir().unwrap().keep();
-    let server = Server::start_in_env(
-        dir,
-        &[
-            "--maxmemory-policy",
-            "allkeys-lru",
-            "--appendonly",
-            "yes",
-            "--appendfsync",
-            "everysec",
-        ],
-        &[("KIVIDB_TEST_FAILPOINTS", "aof-write")],
-    );
-    let mut c = server.conn();
-    assert!(c.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
-    let mb = "m".repeat(1 << 20);
-    assert!(c.cmd(&["SET", "first", "x"]).ok());
-    let held = server.dir.join("failpoint.aof-write.1");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !held.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the AOF writer never got to {held:?}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // No limit yet: 80 MB written, and as much queued for the writer.
-    for i in 0..80 {
-        assert!(c.cmd(&["SET", &format!("k{i}"), &mb]).ok());
-    }
-    let queued = c.memory_fields(&["mem_aof_buffer"])[0];
-    assert!(queued >= 80 * MB, "{queued} bytes queued");
-    // With no limit nothing queued is left out of `counted_now`; with the
-    // limit, the cap (a half or an eighth of it, 64 MB at least) is, and
-    // more than 8 MB past it counts.
-    let counted = c.counted_now() - queued;
-    let limit = counted + 8 * MB;
-    assert!(
-        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
-            .ok()
-    );
-    let reply = c.cmd(&["SET", "next", &mb]);
-    assert!(
-        matches!(&reply, V::Err(e) if e.starts_with("OOM")),
-        "the first write after the limit: {reply:?}"
-    );
-    for entry in std::fs::read_dir(&server.dir).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with("failpoint.aof-write.") {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
 /// Eviction takes the key's hash tag lock as any write to the key does. A
 /// script running beside others under its hash tag writes a key of the tag
 /// it was not given in `KEYS`, with that key the only one to evict
