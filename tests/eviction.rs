@@ -2899,7 +2899,10 @@ fn a_replica_that_stops_reading_while_it_streams_is_let_go_of_at_its_limit() {
         assert!(m.cmd(&["SET", "first", "x"]).ok());
         let deadline = Instant::now() + Duration::from_secs(10);
         while !m.info("replication", "slave0").contains("state=online") {
-            assert!(Instant::now() < deadline, "{model}: the replica never came online");
+            assert!(
+                Instant::now() < deadline,
+                "{model}: the replica never came online"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
 
@@ -3983,6 +3986,24 @@ impl Server {
             .unwrap()
             .contains("on their way to the AOF and the replicas past the")
     }
+}
+
+/// What is left out of `maxmemory` for an AOF behind, with no replica, is
+/// held to the cap (half the limit, under 128 MB): the room the replication
+/// hub keeps for its buffers is the hub's, not the AOF's.
+#[test]
+fn what_is_left_out_for_an_aof_behind_is_held_to_the_cap() {
+    let (_server, mut c) = Server::with_the_aof_behind("allkeys-lfu");
+    let limit = c.memory_fields(&["maxmemory"])[0];
+    assert!(limit < 128 * MB, "{limit}");
+    let queued = c.memory_fields(&["mem_aof_buffer"])[0];
+    assert!(queued > limit / 2 + 8 * MB, "{queued} bytes queued");
+    let left_out = c.not_counted_besides_the_backlog();
+    assert!(
+        (limit / 2 - MB..=limit / 2).contains(&left_out),
+        "{left_out} bytes left out for the AOF, with a cap of {} bytes",
+        limit / 2
+    );
 }
 
 /// An `EXEC` with memory over the limit for what is queued for the AOF is
@@ -5086,10 +5107,14 @@ fn the_replication_backlog_is_not_counted_against_maxmemory() {
             // backlog doubles to 6.6 MB meanwhile: counted, that would leave
             // a few hundred at most. Nor are the buffers writes are copied
             // into for the hub counted, full or empty, however far they have
-            // grown. Measured in 400 runs on 4 CPUs, idle and under load,
-            // each I/O model and backlog in each: 1,969 to 2,697 keys.
+            // grown; nor what is queued for the replica when the writes end,
+            // the batch its connection is writing included, which lets more
+            // keys in the further behind it is. Measured on 4 CPUs, idle and
+            // under load, each I/O model and backlog in each run: 1,969 to
+            // 2,697 keys in 400 runs; with the batch in the replica's queue,
+            // 2,061 to 2,935 in 100 runs under load.
             assert!(
-                (1750..=2900).contains(&keys),
+                (1750..=3500).contains(&keys),
                 "{model}, backlog {backlog}: {keys} keys held under a limit set for 2,000"
             );
             assert_eq!(r.cmd(&["DBSIZE"]).i(), keys, "{model}, backlog {backlog}");

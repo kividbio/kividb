@@ -1205,7 +1205,7 @@ pub fn refused(limit: usize) {
              the replicas past the {} bytes of them left out of what maxmemory is measured \
              against: write commands are refused with OOM until the AOF and replication \
              catch up (oom_refused_queues_behind in INFO stats)",
-            crate::memory_use::in_flight_cap()
+            crate::memory_use::in_flight_left_out_at_most()
         );
     } else {
         log_throttled!(

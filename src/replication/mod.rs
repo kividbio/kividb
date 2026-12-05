@@ -3295,9 +3295,10 @@ enum Delivery {
 /// Counted out on the thread that allocates it, as it is allocated, and
 /// back in on the thread that frees it, as it is freed; the sum over the
 /// threads is exact. It is never grown (a write that does not fit opens
-/// another run), so what was counted out is its capacity throughout. What
-/// is kept of them empty is bounded: [`SPARE_RUNS`] and the open run, of
-/// [`RUN_ROOM_MAX`] at most (`memory_use::HUB_ROOM_KEPT`).
+/// another run), so what was counted out is its capacity throughout. While
+/// the hub keeps up, the open run, the one it is copying and the
+/// [`SPARE_RUNS`] it keeps, of [`RUN_ROOM_MAX`] at most, are left out
+/// besides the cap on what is in flight (`memory_use::HUB_ROOM_KEPT`).
 struct Run(Vec<u8>);
 
 impl Run {
@@ -3396,9 +3397,10 @@ impl Default for RunQueue {
 
 /// How many emptied runs are kept to be filled again.
 const SPARE_RUNS: usize = 2;
-// What is kept of runs empty, at most, is what `in_flight_cap` makes room
-// for besides its share of `maxmemory`.
-const _: () = assert!((SPARE_RUNS + 1) * RUN_ROOM_MAX <= crate::memory_use::HUB_ROOM_KEPT);
+// What the hub has of runs alive while it keeps up, at most (the open run,
+// the one being copied, the spares), is what is left out for it besides the
+// cap on what is in flight (`memory_use::HUB_ROOM_KEPT`).
+const _: () = assert!((SPARE_RUNS + 2) * RUN_ROOM_MAX <= crate::memory_use::HUB_ROOM_KEPT);
 /// The room a run is opened with, at least and at most. A run is never
 /// grown under the lock: a write that does not fit in the open run opens
 /// another (whose room is then doubled), so no write waits for a run to be
@@ -3975,13 +3977,15 @@ mod write_run_tests {
 
     /// A run's room, full or empty, is left out of what is counted from the
     /// moment a writer opens it until it is freed, on whichever thread frees
-    /// it: the writer's share of memory use is as it was while its runs are
-    /// queued, the hub's is as it was once it has taken them and let go of
-    /// the room it kept, and what the writer allocated the hub freed (but
-    /// for what starting a thread and queuing the news of runs take).
+    /// it. While runs are queued, what is in flight for the hub is their
+    /// whole room, a run opened for one byte included, and the writer's
+    /// share of memory use is as it was. Taken by the hub, emptied and kept,
+    /// they are still in flight and the hub's share is as it was; let go of,
+    /// what the writer allocated the hub has freed (but for what starting a
+    /// thread and queuing the news of runs take).
     #[test]
     fn a_runs_room_is_left_out_until_it_is_freed_on_any_thread() {
-        use crate::memory_use::{allocated_by_this_thread, counted_by_this_thread};
+        use crate::memory_use::{Queue, allocated_by_this_thread, counted_by_this_thread, queued};
         // In a process of its own: other tests' hubs open and free runs at
         // the same time, and a test binary that has run many tests has no
         // counters of their own left to give its threads.
@@ -4008,11 +4012,25 @@ mod write_run_tests {
         for _ in 0..3000 {
             assert!(tx.append(&write));
         }
-        let room = {
+        // A message closes the open run: one byte then opens another, all
+        // but empty.
+        tx.send(HubMsg::Deregister(0)).unwrap();
+        assert!(tx.append(b"x"));
+        let (room, last) = {
             let queue = tx.writes.queue.lock();
-            queue.runs.iter().map(|run| run.capacity()).sum::<usize>() as isize
+            let room = queue.runs.iter().map(|run| run.capacity()).sum::<usize>();
+            let last = queue.runs.back().expect("a run");
+            assert_eq!(last.len(), 1);
+            (room, last.capacity())
         };
         assert!(room >= 3_000_000, "{room} bytes of runs");
+        let in_flight = queued(Queue::Hub);
+        assert!(
+            in_flight >= room,
+            "{in_flight} bytes in flight for the hub, with {room} bytes of runs queued, \
+             {last} of them in a run holding one byte"
+        );
+        let room = room as isize;
         let counted_now = counted_by_this_thread().unwrap();
         assert!(
             (counted_now - counted).abs() < SLACK,
@@ -4024,38 +4042,53 @@ mod write_run_tests {
             "{allocated} allocated here before, {allocated_now} with {room} bytes of runs"
         );
         // Taken, emptied, kept and let go of by another thread, as the hub.
-        let hub = crate::cpus::spawn(move || {
-            let counted = counted_by_this_thread()?;
-            let allocated = allocated_by_this_thread()?;
-            while let Ok(delivery) = rx.try_next() {
-                if let super::Delivery::Run(run) = delivery {
-                    rx.writes.give_back(run);
+        let (kept, in_flight_kept, counted_kept, counted_there, allocated_there) =
+            crate::cpus::spawn(move || {
+                let counted = counted_by_this_thread().expect("a counter of its own");
+                let allocated = allocated_by_this_thread().unwrap();
+                while let Ok(delivery) = rx.try_next() {
+                    if let super::Delivery::Run(run) = delivery {
+                        rx.writes.give_back(run);
+                    }
                 }
-            }
-            rx.writes.trim_if_idle();
-            rx.writes.trim_if_idle();
-            {
-                let queue = rx.writes.queue.lock();
-                assert!(queue.runs.is_empty() && queue.spare.is_empty());
-            }
-            Some((
-                counted_by_this_thread()? - counted,
-                allocated_by_this_thread()? - allocated,
-            ))
-        })
-        .join()
-        .unwrap();
-        if let Some((counted_there, allocated_there)) = hub {
-            assert!(
-                counted_there.abs() < SLACK,
-                "the hub's share moved by {counted_there}"
-            );
-            assert!(
-                (allocated_there + room).abs() < SLACK,
-                "the hub freed {} of {room} bytes of runs",
-                -allocated_there
-            );
-        }
+                let kept = {
+                    let queue = rx.writes.queue.lock();
+                    assert!(queue.runs.is_empty());
+                    queue.spare.iter().map(|run| run.capacity()).sum::<usize>()
+                };
+                let in_flight_kept = queued(Queue::Hub);
+                let counted_kept = counted_by_this_thread().unwrap() - counted;
+                rx.writes.trim_if_idle();
+                rx.writes.trim_if_idle();
+                assert!(rx.writes.queue.lock().spare.is_empty());
+                (
+                    kept,
+                    in_flight_kept,
+                    counted_kept,
+                    counted_by_this_thread().unwrap() - counted,
+                    allocated_by_this_thread().unwrap() - allocated,
+                )
+            })
+            .join()
+            .unwrap();
+        assert!(kept > 0, "no run was kept");
+        assert!(
+            in_flight_kept >= kept,
+            "{in_flight_kept} bytes in flight for the hub with {kept} bytes of runs kept"
+        );
+        assert!(
+            counted_kept.abs() < SLACK,
+            "the hub's share moved by {counted_kept} as it took and kept the runs"
+        );
+        assert!(
+            counted_there.abs() < SLACK,
+            "the hub's share moved by {counted_there}"
+        );
+        assert!(
+            (allocated_there + room).abs() < SLACK,
+            "the hub freed {} of {room} bytes of runs",
+            -allocated_there
+        );
         // Nothing was freed here.
         let allocated_after = allocated_by_this_thread().unwrap();
         assert!((allocated_after - allocated_now).abs() < SLACK);
