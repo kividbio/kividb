@@ -4720,6 +4720,49 @@ fn a_sorted_aggregation_reports_the_rows_that_reached_the_sort() {
             "RESP3 page {query}"
         );
     }
+    // `WITHCURSOR`: the first chunk of a sorted aggregation reports the rows
+    // of the chunk, a grouped one its groups.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "SORTBY",
+        "2",
+        "@n",
+        "ASC",
+        "WITHCURSOR",
+        "COUNT",
+        "2",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let cursor = reply.arr()[1].i().to_string();
+    let reply = c.cmd(&["FT.CURSOR", "READ", "stot", &cursor, "COUNT", "2"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "GROUPBY",
+        "1",
+        "@t",
+        "REDUCE",
+        "COUNT",
+        "0",
+        "AS",
+        "c",
+        "SORTBY",
+        "2",
+        "@c",
+        "DESC",
+        "WITHCURSOR",
+        "COUNT",
+        "1",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 1);
+
     // No SORTBY: the page, as it was.
     let reply = c.cmd(&[
         "FT.AGGREGATE",

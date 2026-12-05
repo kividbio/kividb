@@ -2883,7 +2883,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   client that pages through a sorted aggregation reads how many pages there
   are from the first reply. A `FILTER` or `APPLY` before the `SORTBY`
   decides which rows reach it; a grouped aggregation still reports its
-  number of groups; without a `SORTBY` the total is the page.
+  number of groups; without a `SORTBY`, or with `WITHCURSOR`, the total
+  is the rows of the page or chunk.
 
 - **A full sync frees each piece of its laid-out dataset before counting
   it against `maxmemory` again.** A replica's full sync, and the base

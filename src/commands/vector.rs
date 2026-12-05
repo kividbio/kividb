@@ -1299,8 +1299,11 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         })
         .collect();
 
-    // `WITHCURSOR`: the first rows now, the rest as they are asked for.
+    // `WITHCURSOR`: the first rows now, the rest as they are asked for. The
+    // first chunk of a grouped aggregation reports its groups; a sorted one
+    // with no `GROUPBY` reports the rows of the chunk.
     if let Some((count, max_idle)) = cursor {
+        let groups = groups.filter(|_| grouped);
         return Some(crate::commands::search_tools::open_cursor(
             crate::commands::search::search_shape(ctx),
             &index_name,
