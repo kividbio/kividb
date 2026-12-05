@@ -1311,8 +1311,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             groups,
         ));
     }
-    // A grouped aggregation reports how many groups there were, not how many
-    // are on this page; any other reports the page.
+    // A grouped aggregation reports how many groups there were, and a sorted
+    // one how many rows reached the sort, not how many are on this page; any
+    // other reports the page.
     let total = groups.unwrap_or(rows_out.len());
     let (resp, valkey) = crate::commands::search::search_shape(ctx);
     Some(crate::commands::search_tools::rows_reply(

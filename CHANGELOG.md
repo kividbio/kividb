@@ -2877,6 +2877,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports the rows that
+  reached the sort as `total_results` (#1130).** `LIMIT` and `SORTBY ...
+  MAX` choose the page and leave the total alone, as in Redis 8.10, so a
+  client that pages through a sorted aggregation reads how many pages there
+  are from the first reply. A `FILTER` or `APPLY` before the `SORTBY`
+  decides which rows reach it; a grouped aggregation still reports its
+  number of groups; without a `SORTBY` the total is the page.
+
 - **A full sync frees each piece of its laid-out dataset before counting
   it against `maxmemory` again.** A replica's full sync, and the base
   snapshot of `BACKUP START`, lay the dataset out from a capture whose

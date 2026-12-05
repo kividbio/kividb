@@ -410,9 +410,11 @@ pub fn run_within(
 /// [`run_within`], and the number of groups the last `GROUPBY` made, before
 /// any `LIMIT` or `SORTBY ... MAX` cut them down: it is what Redis reports
 /// as the total of a grouped aggregation, so that a client can page through
-/// the groups. `None` when there is no `GROUPBY`, or a `FILTER` follows it
-/// (Redis's total then depends on how many rows it read before the page was
-/// full, and is not the same under RESP2 and RESP3).
+/// the groups. With no `GROUPBY`, a `SORTBY` gives the number of rows that
+/// reached it, which is Redis's total of a sorted aggregation. `None` when
+/// there is neither, or a `FILTER` follows (Redis's total then depends on
+/// how many rows it read before the page was full, and is not the same under
+/// RESP2 and RESP3).
 pub fn run_counted(
     rows: Vec<Row>,
     cmd: &[&[u8]],
@@ -575,6 +577,13 @@ pub fn run_from(
                 if no_time_for(deadline, rows.len()) {
                     cut = true;
                 } else {
+                    // The rows that reach the sort are the total of a
+                    // query with no `GROUPBY` (Redis counts them in the
+                    // sorter), whatever `MAX` or `LIMIT` keep of them. A
+                    // `SORTBY 0` sorts nothing and counts nothing.
+                    if groups.is_none() && !sort_keys.is_empty() {
+                        groups = Some(rows.len());
+                    }
                     // Rows level on every key keep their order so far (that
                     // of their documents' writes, before a GROUPBY), or its
                     // reverse where the last key is descending, as in Redis.
