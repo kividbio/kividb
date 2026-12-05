@@ -5004,13 +5004,14 @@ fn the_replication_backlog_is_not_counted_against_maxmemory() {
             let keys = m.cmd(&["DBSIZE"]).i();
             // The limit holds the 2,000 keys there were and a little more:
             // Redis 8.10.2 holds 2,192 in the same run (its 1 MB backlog
-            // counted, and full before the limit was set). With the backlog
-            // counted it would hold a few hundred at most. The buffers writes
-            // are copied into for the hub are counted (up to a megabyte or
-            // two, against a limit set 256 KB over the dataset), and how far
-            // they have grown varies from run to run: half the keys at least.
+            // counted, and full before the limit was set). The 64 MB
+            // backlog doubles to 6.6 MB meanwhile: counted, that would leave
+            // a few hundred at most. Nor are the buffers writes are copied
+            // into for the hub counted, full or empty, however far they have
+            // grown. Measured in 400 runs on 4 CPUs, idle and under load,
+            // each I/O model and backlog in each: 1,969 to 2,697 keys.
             assert!(
-                (1000..=2650).contains(&keys),
+                (1750..=2900).contains(&keys),
                 "{model}, backlog {backlog}: {keys} keys held under a limit set for 2,000"
             );
             assert_eq!(r.cmd(&["DBSIZE"]).i(), keys, "{model}, backlog {backlog}");
@@ -5020,6 +5021,21 @@ fn the_replication_backlog_is_not_counted_against_maxmemory() {
                 digests(&mut m, &names),
                 "{model}, backlog {backlog}"
             );
+            // The room the hub kept for writes is let go of once it has
+            // taken none for a second: nothing is left out then but the
+            // backlog.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left_out = m.not_counted_besides_the_backlog();
+                if left_out == 0 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{model}, backlog {backlog}: {left_out} bytes still left out besides the backlog"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }

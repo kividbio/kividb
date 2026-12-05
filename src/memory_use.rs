@@ -275,7 +275,9 @@ pub enum Queue {
 }
 
 /// `delta` bytes put on `queue` (taken off it, if negative): what a write
-/// hands the AOF's writer and the replication hub, on its way there.
+/// hands the AOF's writer, on its way there, and the buffers writes are
+/// copied into for the replication hub, whether full or empty, from when
+/// they are allocated until they are freed (`replication::Run`).
 ///
 /// The AOF and replication queues are not counted against `maxmemory`, as
 /// in Redis, which leaves out its AOF buffer and its replicas' output
@@ -451,20 +453,30 @@ pub fn not_counted() -> usize {
 
 /// How much of what is on its way to the AOF and the replication hub is not
 /// counted against `maxmemory`, at most: an eighth of `maxmemory`, and 64 MB
-/// at least; under a limit of 128 MB, half the limit. Past it (a disk that
-/// does not keep up, under `appendfsync everysec` or `aof-ack-after-write
-/// no`; a replication hub behind), the rest is counted, and writes that find
-/// memory over the limit for it are refused with OOM rather than keys
-/// evicted (`eviction::make_room`), rather than memory growing without
-/// bound. Below it nothing changes.
+/// at least; under a limit of 128 MB, half the limit; and besides, the room
+/// the hub keeps in its buffers for writes to come ([`HUB_ROOM_KEPT`]), so
+/// that a hub that keeps up never has writes refused for it, whatever the
+/// limit. Past it (a disk that does not keep up, under `appendfsync
+/// everysec` or `aof-ack-after-write no`; a replication hub behind), the
+/// rest is counted, and writes that find memory over the limit for it are
+/// refused with OOM rather than keys evicted (`eviction::make_room`),
+/// rather than memory growing without bound. Below it nothing changes.
 pub fn in_flight_cap() -> usize {
     let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
-    if limit < 2 * IN_FLIGHT_CAP_AT_LEAST {
+    let share = if limit < 2 * IN_FLIGHT_CAP_AT_LEAST {
         limit / 2
     } else {
         (limit / 8).max(IN_FLIGHT_CAP_AT_LEAST)
-    }
+    };
+    share.saturating_add(HUB_ROOM_KEPT)
 }
+
+/// What the replication hub keeps, at most, of the buffers writes are
+/// copied into, with no write in them: the open one, and those emptied
+/// and kept to be filled again (`replication::SPARE_RUNS`), each of a
+/// megabyte at most. Let go of once the hub has taken no writes for a
+/// second.
+pub const HUB_ROOM_KEPT: usize = 3 << 20;
 
 /// [`in_flight_cap`]'s floor.
 pub const IN_FLIGHT_CAP_AT_LEAST: usize = 64 << 20;
