@@ -4637,6 +4637,149 @@ fn a_grouped_aggregation_reports_the_number_of_groups() {
     c.cmd(&["FT.DROPINDEX", "gtot", "DD"]);
 }
 
+/// A sorted aggregation with no `GROUPBY` reports the rows that reached the
+/// sort as `total_results`, whatever `LIMIT` or `MAX` keep of them, as Redis
+/// 8.10 does: a client pages through it by that number. A `FILTER` or `APPLY`
+/// before the `SORTBY` changes what reaches it; after a `GROUPBY` the total
+/// is still the number of groups; a `SORTBY` with no keys, a `FILTER` after
+/// the `SORTBY`, and a query with no `SORTBY` report their page.
+#[test]
+fn a_sorted_aggregation_reports_the_rows_that_reached_the_sort() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "stot",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "stot:",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+            "SORTABLE",
+            "t",
+            "TAG",
+        ])
+        .ok()
+    );
+    for i in 1..=5 {
+        let t = if i % 2 == 1 { "red" } else { "blue" };
+        c.cmd(&["HSET", &format!("stot:{i}"), "n", &i.to_string(), "t", t]);
+    }
+    let mut c3 = conn();
+    assert!(matches!(c3.cmd(&["HELLO", "3"]), V::Map(_)));
+    // (the query after the index name, the total, the rows on the page)
+    let cases: &[(&str, usize, usize)] = &[
+        ("* SORTBY 2 @n ASC", 5, 5),
+        ("* SORTBY 2 @n ASC MAX 2", 5, 2),
+        ("* SORTBY 2 @n ASC LIMIT 0 2", 5, 2),
+        ("* SORTBY 2 @n ASC LIMIT 3 2", 5, 2),
+        ("* LOAD 1 @n SORTBY 2 @n DESC LIMIT 0 1", 5, 1),
+        ("* APPLY @n*2 AS m SORTBY 2 @m ASC LIMIT 0 1", 5, 1),
+        ("* FILTER @n>2 SORTBY 2 @n ASC LIMIT 0 1", 3, 1),
+        ("@n:[2~4] SORTBY 2 @n ASC LIMIT 0 1", 3, 1),
+        // After a GROUPBY: the groups (2), and those that reach the sort
+        // after a FILTER.
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c SORTBY 2 @c DESC LIMIT 0 1",
+            2,
+            1,
+        ),
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c SORTBY 2 @c DESC MAX 1",
+            2,
+            1,
+        ),
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c FILTER @c>2 SORTBY 2 @c DESC LIMIT 0 1",
+            1,
+            1,
+        ),
+        // Not counted: the page.
+        ("* SORTBY 0 LIMIT 0 2", 2, 2),
+        ("* SORTBY 2 @n ASC FILTER @n>2", 3, 3),
+    ];
+    for (query, total, page) in cases {
+        let words: Vec<String> = query.split(' ').map(|w| w.replace('~', " ")).collect();
+        let mut cmd = vec!["FT.AGGREGATE", "stot"];
+        cmd.extend(words.iter().map(|w| w.as_str()));
+        let reply = c.cmd(&cmd);
+        assert_eq!(reply.arr()[0].i(), *total as i64, "RESP2 {query}");
+        assert_eq!(reply.arr().len() - 1, *page, "RESP2 page {query}");
+        let reply = c3.cmd(&cmd);
+        assert_eq!(
+            reply.get("total_results").i(),
+            *total as i64,
+            "RESP3 {query}"
+        );
+        assert_eq!(
+            reply.get("results").arr().len(),
+            *page,
+            "RESP3 page {query}"
+        );
+    }
+    // `WITHCURSOR`: the first chunk of a sorted aggregation reports the rows
+    // of the chunk, a grouped one its groups.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "SORTBY",
+        "2",
+        "@n",
+        "ASC",
+        "WITHCURSOR",
+        "COUNT",
+        "2",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let cursor = reply.arr()[1].i().to_string();
+    let reply = c.cmd(&["FT.CURSOR", "READ", "stot", &cursor, "COUNT", "2"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "GROUPBY",
+        "1",
+        "@t",
+        "REDUCE",
+        "COUNT",
+        "0",
+        "AS",
+        "c",
+        "SORTBY",
+        "2",
+        "@c",
+        "DESC",
+        "WITHCURSOR",
+        "COUNT",
+        "1",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 1);
+
+    // No SORTBY: the page, as it was.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "LOAD",
+        "1",
+        "@n",
+        "LIMIT",
+        "0",
+        "2",
+    ]);
+    assert_eq!(reply.arr()[0].i(), 2);
+
+    c.cmd(&["FT.DROPINDEX", "stot", "DD"]);
+}
+
 /// An aggregation over hashes that begins with a `GROUPBY` whose reducers
 /// keep a running value groups the documents as it reads them, without
 /// making each one a row first (#761). What it answers is what grouping the
