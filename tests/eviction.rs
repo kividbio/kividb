@@ -2859,6 +2859,87 @@ fn a_replica_that_stops_reading_during_its_full_sync_is_let_go_of() {
     }
 }
 
+/// A replica that stops reading once it streams (a stopped process, whose
+/// kernel still answers) is let go of once its queue passes its limit, the
+/// batch its connection is writing counted in that queue: what is left out
+/// of `maxmemory` for it stays bounded meanwhile, and nothing is left out
+/// for it once it is gone. On both I/O models where there are two.
+#[test]
+fn a_replica_that_stops_reading_while_it_streams_is_let_go_of_at_its_limit() {
+    let models: &[&str] = if cfg!(target_os = "linux") {
+        &["tokio", "uring"]
+    } else {
+        &["tokio"]
+    };
+    for &model in models {
+        let master = Server::start(&["--io-model", model, "--repl-backlog-size", "1048576"]);
+        let mut m = master.conn();
+        for name in [
+            "repl-replica-max-backlog-bytes",
+            "repl-replica-sync-max-backlog-bytes",
+        ] {
+            assert!(m.cmd(&["CONFIG", "SET", name, "1048576"]).ok());
+        }
+        // A replica that takes its full sync of an empty dataset, says it
+        // has loaded it, and then reads nothing more.
+        let mut replica = TcpStream::connect(("127.0.0.1", master.port)).unwrap();
+        replica
+            .write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+            .unwrap();
+        m.wait_for("replication", "connected_slaves", "1");
+        replica
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut sync = [0u8; 1 << 16];
+        while matches!(std::io::Read::read(&mut replica, &mut sync), Ok(n) if n > 0) {}
+        replica
+            .write_all(b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n")
+            .unwrap();
+        // Streaming from the first write that finds its queue short.
+        assert!(m.cmd(&["SET", "first", "x"]).ok());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !m.info("replication", "slave0").contains("state=online") {
+            assert!(
+                Instant::now() < deadline,
+                "{model}: the replica never came online"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 64 MB written: far more than the socket's buffers and the
+        // replica's limit.
+        let value = big_value('a');
+        let mut most = 0;
+        for i in 0..8000 {
+            assert!(m.cmd(&["SET", &format!("w{i}"), &value]).ok());
+            if i % 100 == 0 {
+                most = most.max(m.not_counted_besides_the_backlog());
+            }
+        }
+        // Its queue, the batch being written to it and the room the hub
+        // keeps for writes, at most: never the stream written.
+        assert!(
+            most <= 16 * MB,
+            "{model}: {most} bytes left out of maxmemory for a replica held to 1 MB"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let held = m.not_counted_besides_the_backlog();
+            let replicas = m.info("replication", "connected_slaves");
+            if held == 0 && replicas == "0" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{model}: {held} bytes still not counted, {replicas} replica(s) connected"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(m.cmd(&["DBSIZE"]).i(), 8001);
+        drop(replica);
+    }
+}
+
 #[test]
 fn debug_object_shows_the_idle_time_and_is_not_a_use() {
     let server = Server::start(&[
@@ -3905,6 +3986,24 @@ impl Server {
             .unwrap()
             .contains("on their way to the AOF and the replicas past the")
     }
+}
+
+/// What is left out of `maxmemory` for an AOF behind, with no replica, is
+/// held to the cap (half the limit, under 128 MB): the room the replication
+/// hub keeps for its buffers is the hub's, not the AOF's.
+#[test]
+fn what_is_left_out_for_an_aof_behind_is_held_to_the_cap() {
+    let (_server, mut c) = Server::with_the_aof_behind("allkeys-lfu");
+    let limit = c.memory_fields(&["maxmemory"])[0];
+    assert!(limit < 128 * MB, "{limit}");
+    let queued = c.memory_fields(&["mem_aof_buffer"])[0];
+    assert!(queued > limit / 2 + 8 * MB, "{queued} bytes queued");
+    let left_out = c.not_counted_besides_the_backlog();
+    assert!(
+        (limit / 2 - MB..=limit / 2).contains(&left_out),
+        "{left_out} bytes left out for the AOF, with a cap of {} bytes",
+        limit / 2
+    );
 }
 
 /// An `EXEC` with memory over the limit for what is queued for the AOF is
@@ -5004,13 +5103,18 @@ fn the_replication_backlog_is_not_counted_against_maxmemory() {
             let keys = m.cmd(&["DBSIZE"]).i();
             // The limit holds the 2,000 keys there were and a little more:
             // Redis 8.10.2 holds 2,192 in the same run (its 1 MB backlog
-            // counted, and full before the limit was set). With the backlog
-            // counted it would hold a few hundred at most. The buffers writes
-            // are copied into for the hub are counted (up to a megabyte or
-            // two, against a limit set 256 KB over the dataset), and how far
-            // they have grown varies from run to run: half the keys at least.
+            // counted, and full before the limit was set). The 64 MB
+            // backlog doubles to 6.6 MB meanwhile: counted, that would leave
+            // a few hundred at most. Nor are the buffers writes are copied
+            // into for the hub counted, full or empty, however far they have
+            // grown; nor what is queued for the replica when the writes end,
+            // the batch its connection is writing included, which lets more
+            // keys in the further behind it is. Measured on 4 CPUs, idle and
+            // under load, each I/O model and backlog in each run: 1,969 to
+            // 2,697 keys in 400 runs; with the batch in the replica's queue,
+            // 2,061 to 2,935 in 100 runs under load.
             assert!(
-                (1000..=2650).contains(&keys),
+                (1750..=3500).contains(&keys),
                 "{model}, backlog {backlog}: {keys} keys held under a limit set for 2,000"
             );
             assert_eq!(r.cmd(&["DBSIZE"]).i(), keys, "{model}, backlog {backlog}");
@@ -5020,6 +5124,21 @@ fn the_replication_backlog_is_not_counted_against_maxmemory() {
                 digests(&mut m, &names),
                 "{model}, backlog {backlog}"
             );
+            // The room the hub kept for writes is let go of once it has
+            // taken none for a second: nothing is left out then but the
+            // backlog.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left_out = m.not_counted_besides_the_backlog();
+                if left_out == 0 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{model}, backlog {backlog}: {left_out} bytes still left out besides the backlog"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }

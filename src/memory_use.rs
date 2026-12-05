@@ -275,7 +275,9 @@ pub enum Queue {
 }
 
 /// `delta` bytes put on `queue` (taken off it, if negative): what a write
-/// hands the AOF's writer and the replication hub, on its way there.
+/// hands the AOF's writer, on its way there, and the buffers writes are
+/// copied into for the replication hub, whether full or empty, from when
+/// they are allocated until they are freed (`replication::Run`).
 ///
 /// The AOF and replication queues are not counted against `maxmemory`, as
 /// in Redis, which leaves out its AOF buffer and its replicas' output
@@ -442,21 +444,41 @@ pub fn backlog_allocated() -> usize {
 
 /// Bytes allocated that deleting keys would not give back (see
 /// [`NOT_COUNTED`]), what is queued for replicas, and what is on its way to
-/// the AOF and the replication hub ([`in_flight`]) up to its cap:
-/// `mem_not_counted_for_evict` in `INFO`.
+/// the AOF and the replication hub ([`in_flight`]) but for what is past its
+/// cap ([`past_cap`]): `mem_not_counted_for_evict` in `INFO`.
 pub fn not_counted() -> usize {
-    let in_flight = queued(Queue::Aof).saturating_add(queued(Queue::Hub));
-    held_besides().saturating_add(in_flight.min(in_flight_cap()))
+    let (aof, hub) = (queued(Queue::Aof), queued(Queue::Hub));
+    let in_flight = aof.saturating_add(hub);
+    held_besides().saturating_add(in_flight - past_cap(aof, hub, in_flight_cap()))
+}
+
+/// Of `aof` bytes on their way to the AOF and `hub` to the replication hub,
+/// what is past `cap` ([`in_flight_cap`]), and counted: the room the hub
+/// keeps in its buffers for the writes to come ([`HUB_ROOM_KEPT`]) is taken
+/// off the hub's figure first, so that a hub that keeps up never has writes
+/// refused for it, whatever the limit, and the cap is what the AOF and a
+/// hub behind share.
+pub fn past_cap(aof: usize, hub: usize, cap: usize) -> usize {
+    aof.saturating_add(hub.saturating_sub(HUB_ROOM_KEPT))
+        .saturating_sub(cap)
+}
+
+/// What is left out of what `maxmemory` is measured against, at most, of
+/// what is on its way to the AOF and the replication hub now: the cap, and
+/// the hub's kept room ([`past_cap`]). For the log line of a refusal.
+pub fn in_flight_left_out_at_most() -> usize {
+    in_flight_cap().saturating_add(queued(Queue::Hub).min(HUB_ROOM_KEPT))
 }
 
 /// How much of what is on its way to the AOF and the replication hub is not
-/// counted against `maxmemory`, at most: an eighth of `maxmemory`, and 64 MB
-/// at least; under a limit of 128 MB, half the limit. Past it (a disk that
-/// does not keep up, under `appendfsync everysec` or `aof-ack-after-write
-/// no`; a replication hub behind), the rest is counted, and writes that find
-/// memory over the limit for it are refused with OOM rather than keys
-/// evicted (`eviction::make_room`), rather than memory growing without
-/// bound. Below it nothing changes.
+/// counted against `maxmemory`, at most, besides the hub's kept room
+/// ([`past_cap`]): an eighth of `maxmemory`, and 64 MB at least; under a
+/// limit of 128 MB, half the limit. Past it (a disk that does not keep up,
+/// under `appendfsync everysec` or `aof-ack-after-write no`; a replication
+/// hub behind), the rest is counted, and writes that find memory over the
+/// limit for it are refused with OOM rather than keys evicted
+/// (`eviction::make_room`), rather than memory growing without bound.
+/// Below it nothing changes.
 pub fn in_flight_cap() -> usize {
     let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
     if limit < 2 * IN_FLIGHT_CAP_AT_LEAST {
@@ -465,6 +487,14 @@ pub fn in_flight_cap() -> usize {
         (limit / 8).max(IN_FLIGHT_CAP_AT_LEAST)
     }
 }
+
+/// What the replication hub has, at most, of the buffers writes are copied
+/// into while it keeps up: the open one, the one it is copying, and those
+/// emptied and kept to be filled again (`replication::SPARE_RUNS`), each of
+/// a megabyte at most. Left out besides [`in_flight_cap`] ([`past_cap`]);
+/// what it keeps empty is let go of once it has taken no writes for a
+/// second.
+pub const HUB_ROOM_KEPT: usize = 4 << 20;
 
 /// [`in_flight_cap`]'s floor.
 pub const IN_FLIGHT_CAP_AT_LEAST: usize = 64 << 20;
@@ -487,8 +517,7 @@ pub fn in_flight_over_cap() -> usize {
 #[cold]
 #[inline(never)]
 pub fn reckon_in_flight_over_cap() -> usize {
-    let in_flight = queued(Queue::Aof).saturating_add(queued(Queue::Hub));
-    let over = in_flight.saturating_sub(in_flight_cap());
+    let over = past_cap(queued(Queue::Aof), queued(Queue::Hub), in_flight_cap());
     if IN_FLIGHT_OVER_CAP.load(Ordering::Relaxed) != over {
         IN_FLIGHT_OVER_CAP.store(over, Ordering::Relaxed);
     }
@@ -586,6 +615,23 @@ mod not_counted_tests {
         // More than there is: all of it, and no more.
         count.release(1000);
         assert_eq!(count.bytes(), 0);
+    }
+
+    /// The hub's kept room is left out besides the cap, and only the hub's:
+    /// what is queued for the AOF has the cap and no more.
+    #[test]
+    fn the_hubs_kept_room_is_left_out_besides_the_cap_and_only_the_hubs() {
+        use super::{HUB_ROOM_KEPT, past_cap};
+        const MB: usize = 1 << 20;
+        // The AOF alone: past the cap is past it.
+        assert_eq!(past_cap(100 * MB, 0, 54 * MB), 46 * MB);
+        assert_eq!(past_cap(54 * MB, 0, 54 * MB), 0);
+        // The hub's kept room, with no cap at all.
+        assert_eq!(past_cap(0, HUB_ROOM_KEPT, 0), 0);
+        assert_eq!(past_cap(0, HUB_ROOM_KEPT + 1, 0), 1);
+        // Both: the kept room comes off the hub's figure, not the AOF's.
+        assert_eq!(past_cap(10 * MB, 2 * MB, 8 * MB), 2 * MB);
+        assert_eq!(past_cap(10 * MB, HUB_ROOM_KEPT + 3 * MB, 8 * MB), 5 * MB);
     }
 
     #[test]

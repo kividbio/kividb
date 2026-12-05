@@ -2839,7 +2839,7 @@ where
     let (replica_tx, replica_rx) = mpsc::unbounded_channel::<crate::replication::ReplPayload>();
     let (rdb_enqueued_tx, rdb_enqueued_rx) = tokio::sync::oneshot::channel();
     // Shared with the hub: it increments this on enqueue, we decrement it after each
-    // successful flush. Lets the hub evict us if we fall far enough behind instead of
+    // batch is written. Lets the hub evict us if we fall far enough behind instead of
     // queueing an unbounded backlog — see `replication::mod::start_hub`.
     let pending_bytes = Arc::new(crate::replication::ReplicaQueue::default());
     // Frees what is queued however the forwarder ends, and says so.
@@ -2889,7 +2889,12 @@ where
                 return;
             }
 
-            let mut batch = Vec::with_capacity(first.len().min(BATCH_MAX_BYTES));
+            // Room for what is queued now, so that the batch is about the
+            // size of the payloads it is made of: it is left out of what
+            // `maxmemory` is measured against, as they were, until it is
+            // written (see `ReplicaQueue::taken` below).
+            let queued = (pending_bytes_fwd.bytes() as usize).max(first.len());
+            let mut batch = Vec::with_capacity(queued.min(BATCH_MAX_BYTES));
             batch.extend_from_slice(first.as_ref());
             // The memory the payloads took while queued (see `ReplicaQueue`).
             let mut held = crate::replication::ReplicaQueue::held_for(first.len());
@@ -2906,17 +2911,25 @@ where
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        pending_bytes_fwd.taken(batch.len(), held);
+                        let len = batch.len();
                         if !pending_bytes_fwd.abandoned() {
                             write_batch(batch).await;
                         }
+                        pending_bytes_fwd.taken(len, held);
                         return;
                     }
                 }
             }
 
-            pending_bytes_fwd.taken(batch.len(), held);
-            if !write_batch(batch).await {
+            // Part of the replica's queue until it is written, as Redis's
+            // output buffer is until it reaches the socket: left out of what
+            // `maxmemory` is measured against, and held to the replica's
+            // limits (a replica that stops reading is let go of at its limit,
+            // and this write with it).
+            let len = batch.len();
+            let written = write_batch(batch).await;
+            pending_bytes_fwd.taken(len, held);
+            if !written {
                 break;
             }
         }

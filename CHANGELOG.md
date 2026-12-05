@@ -812,13 +812,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **maxmemory: what is on its way to the AOF and the replication hub is not
   counted, as in Redis.** Records queued for the AOF writer, and the buffers
-  writes are copied into for the replication hub, are left out of what
-  `maxmemory` is measured against, up to a cap of an eighth of `maxmemory`
-  (64 MB at least, half of `maxmemory` under 128 MB). The `DEL` of an
-  evicted key adds nothing to what is counted. Past the cap, writes that
-  find memory over the limit are refused with OOM rather than keys evicted,
-  until the AOF or replication catches up. `mem_aof_buffer` reports the AOF
-  queue; both are part of `mem_not_counted_for_evict`.
+  writes are copied into for the replication hub, whether full or empty,
+  are left out of what `maxmemory` is measured against, up to a cap of an
+  eighth of `maxmemory` (64 MB at least, half of `maxmemory` under 128 MB).
+  Besides the cap, the hub's own buffer room is left out, 4 MB at most
+  while it keeps up (what it keeps empty for the writes to come is let go
+  of after a second with no writes): keys are not evicted for it, under
+  however small a limit. The `DEL` of an evicted key adds nothing to what
+  is counted. Past the cap, writes that find memory over the limit are
+  refused with OOM rather than keys evicted, until the AOF or replication
+  catches up. `mem_aof_buffer` reports the AOF queue; both are part of
+  `mem_not_counted_for_evict`.
 - **maxmemory: the replication backlog is not counted.** What the backlog
   has allocated (bounded by `repl-backlog-size`, 64 MB by default) is left
   out of what `maxmemory` is measured against, with what is queued for
