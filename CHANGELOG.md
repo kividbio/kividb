@@ -2746,15 +2746,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hashes and sorted sets keep their classes and 64 KiB slabs, and the
   formats of snapshots, the AOF and replication do not change.
 
-- **`key-access-tracking yes` costs about 1.5% of a pipelined `GET` instead
+- **`key-access-tracking yes` costs about 2% of a pipelined `GET` instead
   of about 10% (#21).** The setting that keeps `OBJECT IDLETIME`, `OBJECT
   FREQ` and `RESTORE ... IDLETIME` working under `noeviction`, as Redis does,
   took about 320 instructions a command: 9.9% of a pipelined 100-byte `GET`,
   8.0% of a `SET`, 6 to 8% of `INCR`, `HGET`, `LPUSH` and `LPOP`. It takes
-  about 50 now (callgrind, Azure D4s_v5, one run, `benchmarks/1.3.0/key-access-tracking`):
-  a pipelined `GET` costs +1.01% (100 B) and +1.52% (1 KB) over master with it
-  off, a `SET` +0.73% and +1.02%, a 16-key `MGET` +0.27%; not pipelined it
-  is +0.5% to +1.5% (one +3.58% outlier, `SET` 1 KB, is noise). There is no
+  about 70 to 120 now (callgrind, Azure D4s_v5, rustc 1.100.0, `LTO=fat`, `scripts/perf/run.sh`
+  with `WORKLOADS=access`): a pipelined `GET` costs +2.16% (100 B) and +3.33% (1 KB)
+  over the same binary with it off, a `SET` +1.82% and +1.76%; not pipelined it
+  is +0.7% for each of the four. There is no
   memory cost per key. It is still off by default; with it off the
   per-command path is what it was minus one atomic load, by construction.
   Callgrind numbers differ by about 0.7% per command between runs. Raised by

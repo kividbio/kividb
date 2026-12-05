@@ -2128,11 +2128,10 @@ one key, `redis-benchmark -P 16 -c 50`, the median of 3 rounds of 8 s, Redis's r
 | `TDIGEST.ADD` | 1,030,879 | 1,007,829 | 0.98 (1.2) |
 | `TDIGEST.QUANTILE` | 1,034,635 | 965,498 | 0.93 (1.1) |
 
-These are not the figures of the table in docs/PERFORMANCE.md (2026-11-19: `CMS.INCRBY`
-+15 %, `TOPK.ADD` -37 %, `CF.ADD` -48 %, `TDIGEST.ADD` -27 %): here the candidate runs 0.85M to
-1.2M for every row, `CMS.INCRBY` is level with Redis, and `TOPK.ADD` is 23 % behind. The
-cuckoo filter row is of random items, because `CF.ADD` of one item fails after 125
-copies (in both engines) and `redis-benchmark` stops at the first error.
+The table in [docs/PERFORMANCE.md](../../../docs/PERFORMANCE.md#probabilistic-types-on-one-key) holds these figures.
+The candidate runs 0.83M to 1.21M a second on every row, `CMS.INCRBY` is level with Redis, and
+`TOPK.ADD` is 23 % behind. The cuckoo filter row is of random items, because `CF.ADD` of one
+item fails after 125 copies (in both engines) and `redis-benchmark` stops at the first error.
 
 ## Not covered
 

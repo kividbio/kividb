@@ -1056,27 +1056,35 @@ its own (see its [recorded run](../benchmarks/1.3.0/regressions/README.md#record
 
 ## Probabilistic types on one key
 
-A type's commands on one key, `redis-benchmark -P 16 -c 50 -n 1000000` on one
-D4s_v5 VM (4 vCPUs), KiviDB 1.3 (unreleased) at its default threads against Redis 8.10.2
-(one thread), commands a second (2026-11-19). Writes to one key take its lock in turn,
-so one key's writes do not spread over the threads; many keys do. `CMS.INCRBY` runs
+A type's commands on one key, `redis-benchmark -P 16 -c 50`, the median of 3 rounds
+of 8 s each, on one D4s_v5 VM (4 vCPUs): KiviDB 1.3 (unreleased) with `--threads 2`
+against Redis 8.10.2 (one thread) with `redisbloom.so` from the `redis:8.10.2` image,
+commands a second (suite 62, recorded 2026-12-02). Writes to one key take its lock in
+turn, so one key's writes do not spread over the threads; many keys do. `CMS.INCRBY` runs
 beside others on its key (its additions commute); `TOPK.*`'s do not (their draws
-depend on their order). The writes behind Redis's here are not chased yet.
+depend on their order).
 
 | Command | KiviDB | Redis 8.10.2 | |
 |---|---:|---:|---:|
-| `CMS.INCRBY` of one item | 0.97M | 0.84M | +15% |
-| `CMS.QUERY` of one item | 0.98M | 1.05M | -7% |
-| `TOPK.ADD` of one item | 0.55M | 0.87M | -37% |
-| `TOPK.QUERY` of one item | 1.03M | 1.11M | -7% |
-| `CF.ADD` of one item | 0.50M | 0.96M | -48% |
-| `CF.EXISTS` of one item | 1.07M | 0.97M | +10% |
-| `TDIGEST.ADD` of one value | 0.67M | 0.92M | -27% |
-| `TDIGEST.QUANTILE` of one quantile | 0.85M | 0.81M | +5% |
+| `CMS.INCRBY` of one item | 1.03M | 1.01M | +2% |
+| `CMS.QUERY` of one item | 1.09M | 1.12M | -3% |
+| `TOPK.ADD` of one item | 0.85M | 1.11M | -23% |
+| `TOPK.QUERY` of one item | 1.12M | 1.16M | -3% |
+| `CF.ADD` of random items | 0.83M | 0.85M | -2% |
+| `CF.EXISTS` of one item | 1.21M | 1.14M | +6% |
+| `TDIGEST.ADD` of one value | 1.03M | 1.01M | +2% |
+| `TDIGEST.QUANTILE` of one quantile | 1.03M | 0.97M | +7% |
 
-Suite `62-probabilistic-types` of `benchmarks/1.3.0/regressions` measures these commands again, a fixed time and three rounds a row,
-and gates them; its recorded run (2026-12-02, one D4s_v5, Redis 8.10.2 with `redisbloom.so`) is in its README. `CF.ADD` there is of random items:
-`redis-benchmark` stops at the first error reply, and both engines' cuckoo filters answer `Maximum expansions reached` after 125 copies of one item.
+Every row is between 0.83M and 1.21M a second. KiviDB is ahead of Redis on `CMS.INCRBY`,
+`CF.EXISTS`, `TDIGEST.ADD` and `TDIGEST.QUANTILE`, 2 to 7% behind on `CMS.QUERY`, `TOPK.QUERY`
+and `CF.ADD`, and 23% behind on `TOPK.ADD`; the `TOPK.ADD` gap is not closed. `CF.ADD` is
+of random items: `redis-benchmark` stops at the first error reply, and both engines'
+cuckoo filters answer `Maximum expansions reached` after 125 copies of one item.
+
+Suite `62-probabilistic-types` of `benchmarks/1.3.0/regressions` measures these commands, and
+gates them: a rate within 10% of the recorded one and, against Redis in the same session, a
+ratio of at most the factor it records. Its recorded run is in its
+[README](../benchmarks/1.3.0/regressions/README.md#recorded-run-suites-38-60-61-and-62).
 
 ## XINFO STREAM on a long stream
 

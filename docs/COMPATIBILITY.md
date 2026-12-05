@@ -559,7 +559,7 @@ other files:
   counts the key it looked up before it refused the argument.
 - `OBJECT IDLETIME` is `0` unless a `maxmemory-policy` that uses it is set,
   or `key-access-tracking yes` is (Redis always keeps it; the setting costs
-  about 50 instructions a command, 1 to 1.5% of a pipelined `GET` or `SET`).
+  about 70 to 120 instructions a command, 1.8 to 3.3% of a pipelined `GET` or `SET`).
 - `CLIENT NO-TOUCH`: the client's reads leave a key's idle time and LFU
   count alone, and `TOUCH` still touches, as in Redis. Its writes count as
   uses of their keys, and so do the keys a script declares when the client
