@@ -209,7 +209,10 @@ pub async fn handle_replica_connection_uring(
                 // `ReplicaQueue::abandon`).
                 return;
             }
-            let mut batch = Vec::with_capacity(first.len().min(BATCH_MAX_BYTES));
+            // Room for what is queued now: see the tokio forwarder
+            // (`replica_client`).
+            let queued = (pending_bytes.bytes() as usize).max(first.len());
+            let mut batch = Vec::with_capacity(queued.min(BATCH_MAX_BYTES));
             batch.extend_from_slice(first.as_ref());
             // The memory the payloads took while queued (see `ReplicaQueue`).
             let mut held = crate::replication::ReplicaQueue::held_for(first.len());
@@ -225,21 +228,27 @@ pub async fn handle_replica_connection_uring(
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        pending_bytes.taken(batch.len(), held);
+                        let len = batch.len();
                         if !pending_bytes.abandoned() {
-                            let len = batch.len() as u64;
-                            if stream_fwd.write_all(batch).await.0.is_ok() {
+                            let (written, batch) = stream_fwd.write_all(batch).await;
+                            drop(batch);
+                            if written.is_ok() {
                                 crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
-                                    .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                                    .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
+                        pending_bytes.taken(len, held);
                         return;
                     }
                 }
             }
-            pending_bytes.taken(batch.len(), held);
+            // Part of the replica's queue until it is written: see the tokio
+            // forwarder (`replica_client`).
             let len = batch.len() as u64;
-            if stream_fwd.write_all(batch).await.0.is_err() {
+            let (written, batch) = stream_fwd.write_all(batch).await;
+            drop(batch);
+            pending_bytes.taken(len as usize, held);
+            if written.is_err() {
                 break;
             }
             crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES

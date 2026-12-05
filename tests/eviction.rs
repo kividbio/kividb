@@ -2859,6 +2859,84 @@ fn a_replica_that_stops_reading_during_its_full_sync_is_let_go_of() {
     }
 }
 
+/// A replica that stops reading once it streams (a stopped process, whose
+/// kernel still answers) is let go of once its queue passes its limit, the
+/// batch its connection is writing counted in that queue: what is left out
+/// of `maxmemory` for it stays bounded meanwhile, and nothing is left out
+/// for it once it is gone. On both I/O models where there are two.
+#[test]
+fn a_replica_that_stops_reading_while_it_streams_is_let_go_of_at_its_limit() {
+    let models: &[&str] = if cfg!(target_os = "linux") {
+        &["tokio", "uring"]
+    } else {
+        &["tokio"]
+    };
+    for &model in models {
+        let master = Server::start(&["--io-model", model, "--repl-backlog-size", "1048576"]);
+        let mut m = master.conn();
+        for name in [
+            "repl-replica-max-backlog-bytes",
+            "repl-replica-sync-max-backlog-bytes",
+        ] {
+            assert!(m.cmd(&["CONFIG", "SET", name, "1048576"]).ok());
+        }
+        // A replica that takes its full sync of an empty dataset, says it
+        // has loaded it, and then reads nothing more.
+        let mut replica = TcpStream::connect(("127.0.0.1", master.port)).unwrap();
+        replica
+            .write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+            .unwrap();
+        m.wait_for("replication", "connected_slaves", "1");
+        replica
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut sync = [0u8; 1 << 16];
+        while matches!(std::io::Read::read(&mut replica, &mut sync), Ok(n) if n > 0) {}
+        replica
+            .write_all(b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n")
+            .unwrap();
+        // Streaming from the first write that finds its queue short.
+        assert!(m.cmd(&["SET", "first", "x"]).ok());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !m.info("replication", "slave0").contains("state=online") {
+            assert!(Instant::now() < deadline, "{model}: the replica never came online");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 64 MB written: far more than the socket's buffers and the
+        // replica's limit.
+        let value = big_value('a');
+        let mut most = 0;
+        for i in 0..8000 {
+            assert!(m.cmd(&["SET", &format!("w{i}"), &value]).ok());
+            if i % 100 == 0 {
+                most = most.max(m.not_counted_besides_the_backlog());
+            }
+        }
+        // Its queue, the batch being written to it and the room the hub
+        // keeps for writes, at most: never the stream written.
+        assert!(
+            most <= 16 * MB,
+            "{model}: {most} bytes left out of maxmemory for a replica held to 1 MB"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let held = m.not_counted_besides_the_backlog();
+            let replicas = m.info("replication", "connected_slaves");
+            if held == 0 && replicas == "0" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{model}: {held} bytes still not counted, {replicas} replica(s) connected"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(m.cmd(&["DBSIZE"]).i(), 8001);
+        drop(replica);
+    }
+}
+
 #[test]
 fn debug_object_shows_the_idle_time_and_is_not_a_use() {
     let server = Server::start(&[
