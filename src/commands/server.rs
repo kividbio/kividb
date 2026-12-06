@@ -5429,10 +5429,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 // measured against — as distinct from what the operating
                 // system has given it, which is the RSS below.
                 let (used, peak) = crate::commands::memory::used_and_peak();
-                // Read right after `used_memory`, not lines later: what
-                // `maxmemory` is measured against is the one less the other,
-                // and memory on its way to the AOF and the replicas moves
-                // between the two as it is queued, copied and written.
+                // Read next to `used_memory`: what `maxmemory` is measured
+                // against is the one less the other, and memory on its way
+                // to the AOF and the replicas moves between the two as it is
+                // queued, copied and written.
                 let not_counted = crate::memory_use::not_counted();
                 let (frag_ratio, frag_bytes) = crate::commands::memory::fragmentation(rss, used);
                 // What the server had allocated before any data; KiviDB

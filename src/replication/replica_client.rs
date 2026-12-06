@@ -2842,7 +2842,8 @@ where
     // queueing an unbounded backlog — see `replication::mod::start_hub`.
     let pending_bytes = Arc::new(crate::replication::ReplicaQueue::default());
     // Frees what is queued however the forwarder ends, and says so.
-    let mut replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes));
+    let mut replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes))
+        .publishing_to(&repl_state);
 
     // The forwarder writes to the socket itself, one batch at a time, as the
     // io_uring loop's does. Handed to the writer task, the replica's queue
@@ -2862,7 +2863,6 @@ where
         }
     };
     let pending_bytes_fwd = Arc::clone(&pending_bytes);
-    let repl_state_fwd = Arc::clone(&repl_state);
     let forward_task = tokio::spawn(async move {
         if rdb_enqueued_rx.await.is_err() {
             return;
@@ -2907,11 +2907,11 @@ where
                 } else {
                     write_batch(batch).await;
                 }
-                replica_rx.written(len, held, &repl_state_fwd);
+                replica_rx.written(len, held);
                 return;
             }
             let written = write_batch(batch).await;
-            replica_rx.written(len, held, &repl_state_fwd);
+            replica_rx.written(len, held);
             if !written {
                 break;
             }

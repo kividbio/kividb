@@ -100,7 +100,8 @@ pub async fn handle_replica_connection_uring(
     let pending_bytes = Arc::new(crate::replication::ReplicaQueue::default());
     // Frees what is queued however the connection ends, also before the
     // forwarder runs, and says so.
-    let replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes));
+    let replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes))
+        .publishing_to(&repl_state);
 
     // ── 2. A replica that only lost its connection is sent what it missed.
     // Failing that, take the cut: register with the hub and serialise the
@@ -184,7 +185,6 @@ pub async fn handle_replica_connection_uring(
     // Blocks on `recv()` (event-driven) — no polling, no re-issued ops.
     let (rdb_enqueued_tx, rdb_enqueued_rx) = tokio::sync::oneshot::channel::<()>();
     let stream_fwd = Rc::clone(&stream);
-    let repl_state_fwd = Arc::clone(&repl_state);
     let mut forward_task = tokio_uring::spawn(async move {
         if rdb_enqueued_rx.await.is_err() {
             return;
@@ -230,12 +230,12 @@ pub async fn handle_replica_connection_uring(
                             .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                replica_rx.written(len as usize, held, &repl_state_fwd);
+                replica_rx.written(len as usize, held);
                 return;
             }
             let (written, batch) = stream_fwd.write_all(batch).await;
             drop(batch);
-            replica_rx.written(len as usize, held, &repl_state_fwd);
+            replica_rx.written(len as usize, held);
             if written.is_err() {
                 break;
             }
