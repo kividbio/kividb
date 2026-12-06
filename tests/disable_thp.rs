@@ -70,7 +70,7 @@ fn plan_here() -> ThpStartup {
 #[test]
 fn the_process_has_huge_pages_off_but_for_what_asks_unless_told_not_to() {
     // `THP_enabled` is 0 only when they are off for everything.
-    let default = if plan_here() == ThpStartup::Off {
+    let default = if plan_here().off_for_process() {
         "0"
     } else {
         "1"
@@ -103,6 +103,24 @@ fn call(conn: &mut BufReader<TcpStream>, args: &[&[u8]]) -> String {
     let mut line = String::new();
     conn.read_line(&mut line).unwrap();
     line.trim_end().to_string()
+}
+
+/// `thp_fault_fallback` of `/proc/vmstat`: faults that asked for a huge page
+/// and got small pages, as none was free.
+fn fault_fallbacks() -> u64 {
+    std::fs::read_to_string("/proc/vmstat")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("thp_fault_fallback "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Whether the host's `defrag` setting lets a fault take small pages at once
+/// where no huge page is free (`defer` or `never`).
+fn defrag_never_waits() -> bool {
+    let defrag = std::fs::read_to_string(format!("{THP_SYSFS}/defrag")).unwrap_or_default();
+    defrag.contains("[never]") || defrag.contains("[defer]")
 }
 
 /// Whether 2 MiB pages are never given on this host: `never` in
@@ -156,6 +174,7 @@ fn a_vector_index_has_its_blocks_in_huge_pages_by_default() {
         ],
     );
     assert_eq!(created, "+OK");
+    let fallbacks_before = fault_fallbacks();
     // 2,200 documents of 1,536 dimensions reach the blocks of 512 and of
     // 1,024 slots, of 3 and 6 MiB, which start on a huge page and ask for
     // huge pages.
@@ -175,7 +194,7 @@ fn a_vector_index_has_its_blocks_in_huge_pages_by_default() {
     };
     let until = Instant::now() + Duration::from_secs(10);
     let mut got = huge_kb();
-    while plan != ThpStartup::Off && got == Some(0) && Instant::now() < until {
+    while !plan.off_for_process() && got == Some(0) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
         got = huge_kb();
     }
@@ -185,8 +204,14 @@ fn a_vector_index_has_its_blocks_in_huge_pages_by_default() {
         eprintln!("no AnonHugePages line in /proc/<pid>/smaps_rollup: not checked");
         return;
     };
-    if plan == ThpStartup::Off {
+    if plan.off_for_process() {
+        // `PR_SET_THP_DISABLE` keeps every mapping of the process out of
+        // huge pages, the vector blocks' among them.
         assert_eq!(got, 0, "huge pages are off for the whole process here");
+    } else if got == 0 && (fault_fallbacks() > fallbacks_before || defrag_never_waits()) {
+        eprintln!(
+            "no huge page was free when the blocks were faulted in (thp_fault_fallback rose, or defrag does not wait for one): not checked"
+        );
     } else {
         assert!(got >= 2048, "{plan:?}: {got} kB in huge pages");
     }

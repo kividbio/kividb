@@ -893,8 +893,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED`; on an older
   kernel it sets nothing where the host gives huge pages only to memory that
   asks (`madvise` or `never`), and turns them off for the whole process,
-  vector index blocks included, where the host gives them unasked (`always`).
-  `disable-thp no` leaves the host's setting in effect; it is read at
+  vector index blocks included, where the host gives them unasked (`always`)
+  or its settings cannot be read. The server logs at startup which of these
+  it took, and why. `disable-thp no` leaves the host's setting in effect; it is read at
   startup, and `CONFIG GET disable-thp` shows it.
   `benchmarks/1.3.0/regressions` suite 58 checks RSS against `used_memory`
   for #1102's datasets on both builds. Measured on a Standard_D8s_v5 (Xeon

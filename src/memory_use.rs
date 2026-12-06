@@ -51,7 +51,8 @@ static INNER: std::alloc::System = std::alloc::System;
 /// (Linux 6.18). An older kernel refuses that; there the process is left as
 /// it is where the host gives huge pages only to ranges that ask (the same
 /// thing), and has them off altogether where it gives them unasked (the
-/// vector blocks then have none either). See [`thp_plan`].
+/// vector blocks then have none either). See [`thp_plan`]. The caller logs
+/// what was done ([`ThpStartup::reason`]).
 pub fn disable_thp(on: bool) -> ThpStartup {
     #[cfg(target_os = "linux")]
     {
@@ -73,25 +74,16 @@ pub fn disable_thp(on: bool) -> ThpStartup {
             HostThp::Unread
         };
         let plan = thp_plan(on, except_advised, host);
-        match plan {
-            ThpStartup::Off => {
-                // SAFETY: as above.
-                let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, one, zero, zero, zero) };
-                if r != 0 {
-                    crate::log_warn!(
-                        "could not turn transparent huge pages off for the process (disable-thp): {}",
-                        std::io::Error::last_os_error()
-                    );
-                } else if host == HostThp::Unasked {
-                    crate::log_info!(
-                        "transparent huge pages are off for the whole process (disable-thp): the host gives them to memory that does not ask, and this kernel cannot keep them for the vector index blocks that do (that needs Linux 6.18)"
-                    );
-                }
+        if plan.off_for_process() {
+            // SAFETY: as above.
+            let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, one, zero, zero, zero) };
+            if r != 0 {
+                crate::log_warn!(
+                    "could not turn transparent huge pages off for the process (disable-thp): {}",
+                    std::io::Error::last_os_error()
+                );
+                return ThpStartup::OffRefused;
             }
-            ThpStartup::ExceptAdvised => crate::log_verbose!(
-                "transparent huge pages off for the process but for the memory that asks for them (disable-thp)"
-            ),
-            ThpStartup::HostAsked | ThpStartup::Host => {}
         }
         plan
     }
@@ -124,9 +116,48 @@ pub enum ThpStartup {
     /// or to none, and the kernel has no way to say so for the process.
     HostAsked,
     /// Off for the whole process (`PR_SET_THP_DISABLE`): the host gives
-    /// huge pages to ranges that do not ask (or its setting could not be
-    /// read), and the kernel cannot keep them for the ones that do.
-    Off,
+    /// huge pages to ranges that do not ask, and the kernel cannot keep them
+    /// for the ones that do.
+    OffUnasked,
+    /// Off for the whole process (`PR_SET_THP_DISABLE`): the host's settings
+    /// could not be read, and the kernel cannot keep huge pages for the
+    /// ranges that ask.
+    OffUnread,
+    /// The process could not turn them off (`PR_SET_THP_DISABLE` refused):
+    /// the host's setting applies.
+    OffRefused,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+impl ThpStartup {
+    /// Whether transparent huge pages are to be off for the whole process.
+    pub fn off_for_process(self) -> bool {
+        matches!(self, ThpStartup::OffUnasked | ThpStartup::OffUnread)
+    }
+
+    /// What was done and why, for the startup log.
+    pub fn reason(self) -> &'static str {
+        match self {
+            ThpStartup::Host => {
+                "transparent huge pages: the host's setting applies to the process (disable-thp no)"
+            }
+            ThpStartup::ExceptAdvised => {
+                "transparent huge pages: off for the process but for the memory that asks for them, the vector index blocks (disable-thp yes, PR_THP_DISABLE_EXCEPT_ADVISED)"
+            }
+            ThpStartup::HostAsked => {
+                "transparent huge pages: nothing set, as the host gives them only to memory that asks for them, the vector index blocks (disable-thp yes; this kernel has no PR_THP_DISABLE_EXCEPT_ADVISED, which is Linux 6.18)"
+            }
+            ThpStartup::OffUnasked => {
+                "transparent huge pages: off for the whole process, the vector index blocks included, as the host gives them to memory that does not ask and this kernel cannot keep them for the memory that does (disable-thp yes; PR_THP_DISABLE_EXCEPT_ADVISED is Linux 6.18)"
+            }
+            ThpStartup::OffUnread => {
+                "transparent huge pages: off for the whole process, the vector index blocks included, as the host's settings under /sys/kernel/mm/transparent_hugepage could not be read and this kernel has no PR_THP_DISABLE_EXCEPT_ADVISED, which is Linux 6.18 (disable-thp yes)"
+            }
+            ThpStartup::OffRefused => {
+                "transparent huge pages: the host's setting applies to the process, which could not turn them off (disable-thp yes)"
+            }
+        }
+    }
 }
 
 /// Whether the host gives transparent huge pages to anonymous memory that
@@ -150,7 +181,8 @@ pub fn thp_plan(on: bool, except_advised: bool, host: HostThp) -> ThpStartup {
         (false, _, _) => ThpStartup::Host,
         (true, true, _) => ThpStartup::ExceptAdvised,
         (true, false, HostThp::Asked) => ThpStartup::HostAsked,
-        (true, false, HostThp::Unasked | HostThp::Unread) => ThpStartup::Off,
+        (true, false, HostThp::Unasked) => ThpStartup::OffUnasked,
+        (true, false, HostThp::Unread) => ThpStartup::OffUnread,
     }
 }
 
@@ -979,8 +1011,40 @@ mod tests {
         // An older kernel: nothing to do where nothing is given unasked;
         // off for the whole process otherwise, or where it is not known.
         assert_eq!(thp_plan(true, false, Asked), HostAsked);
-        assert_eq!(thp_plan(true, false, Unasked), Off);
-        assert_eq!(thp_plan(true, false, Unread), Off);
+        assert_eq!(thp_plan(true, false, Unasked), OffUnasked);
+        assert_eq!(thp_plan(true, false, Unread), OffUnread);
+        assert!(OffUnasked.off_for_process() && OffUnread.off_for_process());
+        for plan in [Host, ExceptAdvised, HostAsked, OffRefused] {
+            assert!(!plan.off_for_process(), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn every_startup_plan_is_logged_with_its_reason() {
+        use ThpStartup::*;
+        let all = [
+            Host,
+            ExceptAdvised,
+            HostAsked,
+            OffUnasked,
+            OffUnread,
+            OffRefused,
+        ];
+        for (i, plan) in all.iter().enumerate() {
+            assert!(plan.reason().starts_with("transparent huge pages: "));
+            for other in &all[i + 1..] {
+                assert_ne!(plan.reason(), other.reason(), "{plan:?} {other:?}");
+            }
+        }
+        // Settings that cannot be read, on a kernel without the flag: off
+        // for the whole process, and the log says why.
+        let plan = thp_plan(true, false, HostThp::Unread);
+        assert_eq!(plan, OffUnread);
+        assert!(
+            plan.reason().contains("could not be read"),
+            "{}",
+            plan.reason()
+        );
     }
 
     /// Held by each test here that measures what the whole process has

@@ -365,22 +365,34 @@ of vector indexes, which ask for them (`disable-thp yes`). A huge page is two Mi
 whole as soon as one byte of it is touched, however little of it is in use, and a host whose
 `/sys/kernel/mm/transparent_hugepage/enabled` is `always` backs every mapping so. The value
 slabs ask for no huge pages, and mimalloc, the allocator of the builds with Lua, is built not to
-ask for them for its memory. The blocks of a FLAT or HNSW index do ask (`MADV_HUGEPAGE`, and
-`MADV_COLLAPSE` once filled): a KNN reads vectors from all over them, and in 4 KiB pages nearly
-every vector costs a page-table walk. Filtered FLAT KNN of 1536-dimension vectors
-(`benchmarks/1.3.0/regressions` suite 51, `big` rows) answers 17-21 % more queries a second
-with them than with huge pages off for the whole process.
+ask for them for its memory. The blocks of a FLAT or HNSW index do ask: a block of 2 MiB or
+more asks (`MADV_HUGEPAGE`) when it is allocated, and smaller blocks, past the first few of an
+index, are cut from chunks of whole huge pages, each of which is collapsed (`MADV_COLLAPSE`)
+once the blocks over it are all in use. A KNN reads vectors from all over these blocks, and in
+4 KiB pages nearly every vector costs a page-table walk: filtered FLAT KNN of 1536-dimension
+vectors (`benchmarks/1.3.0/regressions` suite 51, `big` rows) answers 17-21 % more queries a
+second with them than with huge pages off for the whole process. A block of 2 MiB or more that
+is only partly filled can be resident in full, so an index with few vectors of many dimensions
+can hold up to about 2 MiB more resident memory than in 4 KiB pages; the block is counted in
+`used_memory` at its size.
 
 How the server does this depends on the kernel:
 
 - Linux 6.18 and later: `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED`, whatever
   the host's setting. Huge pages are then given only to the ranges that ask for them.
-- An older kernel, on a host that gives huge pages only to memory that asks (`madvise`, the
-  default of most distributions, or `never`; and no page size under
-  `hugepages-<size>kB/enabled` set to `always`): nothing is set, which comes to the same.
-- An older kernel, on a host that gives huge pages to memory that does not ask (`always`, or a
-  page size set to `always`), or whose settings cannot be read: huge pages are off for the whole
-  process, the vector index blocks included, and the server says so in its log at startup.
+- An older kernel, on a host that gives huge pages only to memory that asks (`madvise`, which
+  is Ubuntu's default, or `never`; and no page size under `hugepages-<size>kB/enabled` set to
+  `always`): nothing is set, which comes to the same.
+- An older kernel, on a host that gives huge pages to memory that does not ask (`always`, which
+  some distributions ship, or a page size set to `always`), or whose settings cannot be read:
+  huge pages are off for the whole process, the vector index blocks included.
+
+The server logs at startup which of these it took, and why. The host's setting is read at
+startup only: on a kernel before 6.18, a host switched to `always` after the server started
+gives its heap huge pages until the server is restarted. An operator who asks the allocator
+for huge pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` on the default build,
+`MIMALLOC_LARGE_OS_PAGES=1` on the builds with Lua) gets them for the heap too, except where
+the whole process has them off.
 
 `disable-thp no` leaves the host's setting in effect. It is read at startup only:
 `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as immutable.
