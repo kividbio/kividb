@@ -31,7 +31,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TryRecvError;
 
 /// Owns the replica link state for the *current* replication task only.
 ///
@@ -2843,7 +2842,8 @@ where
     // queueing an unbounded backlog — see `replication::mod::start_hub`.
     let pending_bytes = Arc::new(crate::replication::ReplicaQueue::default());
     // Frees what is queued however the forwarder ends, and says so.
-    let mut replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes));
+    let mut replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes))
+        .publishing_to(&repl_state);
 
     // The forwarder writes to the socket itself, one batch at a time, as the
     // io_uring loop's does. Handed to the writer task, the replica's queue
@@ -2889,46 +2889,29 @@ where
                 return;
             }
 
-            // Room for what is queued now, so that the batch is about the
-            // size of the payloads it is made of: it is left out of what
-            // `maxmemory` is measured against, as they were, until it is
-            // written (see `ReplicaQueue::taken` below).
-            let queued = (pending_bytes_fwd.bytes() as usize).max(first.len());
-            let mut batch = Vec::with_capacity(queued.min(BATCH_MAX_BYTES));
-            batch.extend_from_slice(first.as_ref());
-            // The memory the payloads took while queued (see `ReplicaQueue`).
-            let mut held = crate::replication::ReplicaQueue::held_for(first.len());
-            drop(first);
-
-            loop {
-                if batch.len() >= BATCH_MAX_BYTES {
-                    break;
-                }
-                match replica_rx.try_recv() {
-                    Ok(p) => {
-                        batch.extend_from_slice(p.as_ref());
-                        held += crate::replication::ReplicaQueue::held_for(p.len());
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        let len = batch.len();
-                        if !pending_bytes_fwd.abandoned() {
-                            write_batch(batch).await;
-                        }
-                        pending_bytes_fwd.taken(len, held);
-                        return;
-                    }
-                }
-            }
-
-            // Part of the replica's queue until it is written, as Redis's
-            // output buffer is until it reaches the socket: left out of what
-            // `maxmemory` is measured against, and held to the replica's
-            // limits (a replica that stops reading is let go of at its limit,
-            // and this write with it).
+            // What is queued now, in one buffer of its size. Part of the
+            // replica's queue until it is written, as Redis's output buffer
+            // is until it reaches the socket: left out of what `maxmemory`
+            // is measured against, and held to the replica's limits (a
+            // replica that stops reading is let go of at its limit, and this
+            // write with it). See `QueueRx::batch`.
+            let crate::replication::StreamBatch {
+                buf: batch,
+                held,
+                closed,
+            } = replica_rx.batch(first, BATCH_MAX_BYTES);
             let len = batch.len();
+            if closed {
+                if pending_bytes_fwd.abandoned() {
+                    drop(batch);
+                } else {
+                    write_batch(batch).await;
+                }
+                replica_rx.written(len, held);
+                return;
+            }
             let written = write_batch(batch).await;
-            pending_bytes_fwd.taken(len, held);
+            replica_rx.written(len, held);
             if !written {
                 break;
             }
