@@ -664,6 +664,20 @@ pub fn save_from_state_then(
     save_then(state, mine, Some(publish), false)
 }
 
+/// Sync the directory a side file of the cluster config file at `path`
+/// is in (`.came-at`, `.handovers`, `.followed-imports`, `.not-held`),
+/// once it is replaced or removed: best effort, as for those files. The
+/// directory of a relative path is the working directory.
+pub(crate) fn sync_side_file_dir(path: &Path) {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
+}
+
 /// Sync the file at `path`.
 fn sync_file(path: &Path) -> std::io::Result<()> {
     // Opened for writing: Windows will not flush a file opened to read.

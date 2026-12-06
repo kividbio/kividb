@@ -445,13 +445,7 @@ fn write_file(path: &std::path::Path, text: &str) -> Result<(), (std::io::Error,
             }
         }
     };
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => std::path::Path::new("."),
-    };
-    if let Ok(dir) = std::fs::File::open(dir) {
-        let _ = dir.sync_all();
-    }
+    crate::cluster::persist::sync_side_file_dir(path);
     saved.map_err(|e| (e, left))
 }
 
