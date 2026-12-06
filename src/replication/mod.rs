@@ -284,6 +284,12 @@ pub struct ReplState {
     /// Mirror of `resync_point.is_some()`, for the write path: a write made
     /// here by a client takes the dataset off the stream it was following.
     pub has_resync_point: AtomicBool,
+    /// Replica side: how far this node's AOF is known to hold the stream it
+    /// follows, while its acknowledgements wait for the AOF; `u64::MAX` when
+    /// not known. Kept by a session for the next, which carries it over if
+    /// it continues this one (a partial resync), and dropped by any other.
+    /// In memory only: a process starts without it.
+    pub aof_holds: AtomicU64,
     /// Replica side: held while a batch of the master's commands is applied
     /// and the resync point moved past them, and by a save that records the
     /// point beside the dataset. Holding it means: the dataset is exactly the
@@ -642,6 +648,7 @@ impl ReplState {
             sync_partial_err: AtomicU64::new(0),
             resync_point: parking_lot::Mutex::new(None),
             has_resync_point: AtomicBool::new(false),
+            aof_holds: AtomicU64::new(u64::MAX),
             apply_lock: parking_lot::Mutex::new(()),
             flush_before_load: AtomicBool::new(true),
             repl_id2: RwLock::new(None),

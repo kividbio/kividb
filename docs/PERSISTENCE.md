@@ -810,9 +810,10 @@ default is `yes`.
 A replica acknowledges how far it has taken its master's stream with
 `REPLCONF ACK <offset>`: after each batch it applies, in answer to a
 `REPLCONF GETACK` in the stream, and once a second besides. The master's
-`WAIT` counts a replica by it, as do a shutdown that waits for its replicas
-and `min-replicas-to-write`. What the offset means follows the replica's
-own settings:
+`WAIT`, and a shutdown that waits for its replicas, compare the offset with
+the one they wait for; `min-replicas-to-write` counts a replica by the time
+of its last acknowledgement (`min-replicas-max-lag`), whatever offset it
+carries. What the offset means follows the replica's own settings:
 
 | Replica's settings | A replica acknowledges an offset once |
 | --- | --- |
@@ -830,11 +831,17 @@ what it serves to reads). Its AOF writer is asked for one write (and, with
 An acknowledgement waits for its records however long the disk takes: the
 5-second limit on a reply's wait does not apply to it, and while the disk
 is behind, the replica's heartbeat acknowledgements carry the last offset
-its AOF holds. The first acknowledgement after a sync with the master is
-sent once the AOF the replica rebased onto the dataset is written. So with
-these settings, `WAIT 1` returning 1 means the replica's AOF has the write,
-and the replica keeps it if its process is killed (with `always`, if it
-loses power too).
+its AOF holds. The first acknowledgement after a full sync is sent once the
+AOF the replica rebased onto the dataset is written; after a partial
+resync, the replica first acknowledges the offset its AOF was known to hold
+when the link went down (kept in memory only: after a restart it waits for
+its AOF). While its AOF does not describe its dataset, a replica
+acknowledges nothing new: from `CONFIG SET appendonly yes` until that
+command's rewrite is done, and, if the rebase onto a full sync fails, until
+a rewrite (`BGREWRITEAOF`, or an automatic one) succeeds. So with these
+settings, `WAIT 1` returning 1 means the replica's AOF has the write, and
+the replica keeps it if its process is killed (with `always`, if it loses
+power too).
 
 ## Verifying
 

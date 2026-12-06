@@ -1459,7 +1459,13 @@ async fn run_replication_session(
             let index_for_rewrite = Arc::clone(index_store);
             let repl_state_for_rewrite = Arc::clone(repl_state);
             log_info!("Replication: AOF is on — rebasing it onto the synced dataset");
+            // A test makes the rebase fail while `inject.replica-aof-rebase`
+            // is in the data directory.
+            let injected = crate::aof::injected_failure_for_now("replica-aof-rebase");
             let rebased = crate::cpus::spawn_blocking(move || {
+                if injected {
+                    return Err(std::io::Error::other("failed by a test"));
+                }
                 crate::replication::save_dataset(
                     &store_for_rewrite,
                     &index_for_rewrite,
@@ -1470,10 +1476,15 @@ async fn run_replication_session(
             if !matches!(rebased, Ok(Ok(()))) {
                 // The stream is about to append to an AOF that does not describe
                 // the synced dataset. Say so loudly rather than log onto a base
-                // that was never rebased.
+                // that was never rebased; and while acknowledgements wait for
+                // the AOF, acknowledge nothing of the stream until a checkpoint
+                // has written the dataset out (see `AckPoint`).
+                crate::aof::log_set_apart();
                 log_error!(
                     "Replication: post-sync AOF rebase failed ({rebased:?}); this replica's AOF \
-                 does not match its dataset — run BGREWRITEAOF before relying on it"
+                 does not match its dataset — run BGREWRITEAOF before relying on it. Until a \
+                 rewrite succeeds, a replica whose acknowledgements wait for its AOF \
+                 acknowledges nothing of the stream"
                 );
             }
         }
@@ -1495,9 +1506,11 @@ async fn run_replication_session(
     // What may be acknowledged: what has been applied, or, while
     // acknowledgements wait for the AOF, what this node's AOF holds of it.
     // The first acknowledgement of the session too: after a full sync, once
-    // the AOF rebased onto the dataset is written; after a partial one, once
-    // what was queued for it before is.
-    let mut on_disk = AckPoint::default();
+    // the AOF rebased onto the dataset is written; after a partial one, what
+    // the last session knew its AOF to hold, at once, so that the master,
+    // which counts the replica online from the start, hears from it while
+    // the first barrier waits for the disk.
+    let mut on_disk = AckPoint::carried(repl_state, cmd0 == "CONTINUE", applied);
     // The offset last acknowledged in this session.
     let mut last_sent: Option<u64> = None;
     if !ack_held && let Some(at) = on_disk.point(applied) {
@@ -1842,7 +1855,7 @@ async fn run_replication_session(
             }
         }
 
-        // Its records to this node's AOF, written by the AOF's writer thread.
+        // The AOF's writer thread woken for the batch's records.
         if applied_commands {
             crate::aof::stream_applied();
         }
@@ -1857,8 +1870,13 @@ async fn run_replication_session(
         // for more of its stream; once a second otherwise, the same offset
         // again, as a heartbeat. A `REPLCONF GETACK` in the stream is a
         // command applied like any other, and answered so.
-        if !ack_held
-            && let Some(at) = on_disk.point(applied)
+        let ack_at = if ack_held {
+            None
+        } else {
+            on_disk.point(applied)
+        };
+        on_disk.keep(repl_state);
+        if let Some(at) = ack_at
             && (last_sent != Some(at)
                 || std::mem::take(&mut ack_owed)
                 || last_ack.elapsed() >= ack_interval)
@@ -2432,16 +2450,49 @@ enum Woke {
 /// write. The replica goes on applying the stream meanwhile; one barrier is
 /// out at a time, behind everything applied when it was queued, and the
 /// next one, once it is answered, covers all that was applied since.
+///
+/// While the AOF does not describe the dataset ([`crate::aof::log_epoch`]
+/// odd: an enable before its checkpoint has completed, a rebase onto a
+/// full sync that failed), nothing new is acknowledged: the last offset is
+/// repeated, and a barrier counts only if the log described the dataset
+/// from its queueing to its answer.
 #[derive(Default)]
 struct AckPoint {
-    /// How far the AOF is known to hold the stream; `None` before the first
-    /// barrier of the session is answered.
+    /// The offset acknowledged; `None` while there is none to acknowledge.
+    acked: Option<u64>,
+    /// How far the AOF is known to hold the stream, by a barrier answered
+    /// in this session or carried over from the last one ([`Self::carried`]).
     on_disk: Option<u64>,
-    /// A barrier queued behind the records up to the offset beside it.
-    barrier: Option<(tokio::sync::oneshot::Receiver<()>, u64)>,
+    /// A barrier queued behind the records up to the offset beside it,
+    /// with the [`crate::aof::log_epoch`] it was queued in.
+    barrier: Option<(tokio::sync::oneshot::Receiver<()>, u64, u64)>,
 }
 
 impl AckPoint {
+    /// For a session that continues the last one from `applied`: what the
+    /// last one knew to be in this node's AOF (`ReplState::aof_holds`), if
+    /// it is no further than `applied`. For any other session, nothing, and
+    /// nothing is kept for the next one either.
+    fn carried(repl_state: &ReplState, continues: bool, applied: u64) -> Self {
+        let kept = repl_state.aof_holds.swap(u64::MAX, Ordering::AcqRel);
+        let on_disk = (continues && kept != u64::MAX && kept <= applied).then_some(kept);
+        Self {
+            acked: on_disk,
+            on_disk,
+            barrier: None,
+        }
+    }
+
+    /// What the AOF is known to hold, for the next session to carry over
+    /// (`ReplState::aof_holds`): only while acknowledgements wait for it.
+    fn keep(&self, repl_state: &ReplState) {
+        let kept = match self.on_disk {
+            Some(at) if crate::aof::acks_wait() => at,
+            _ => u64::MAX,
+        };
+        repl_state.aof_holds.store(kept, Ordering::Release);
+    }
+
     /// Whether a barrier is out.
     fn waiting(&self) -> bool {
         self.barrier.is_some()
@@ -2450,46 +2501,63 @@ impl AckPoint {
     /// Once the barrier out is answered. Never, if none is. Cancel-safe:
     /// nothing changes until it is answered.
     async fn settled(&mut self) {
-        let Some((written, at)) = self.barrier.as_mut() else {
+        let Some((written, at, epoch)) = self.barrier.as_mut() else {
             return std::future::pending().await;
         };
-        let at = *at;
+        let (at, epoch) = (*at, *epoch);
         let answered = written.await.is_ok();
         self.barrier = None;
         if answered {
+            self.answered(at, epoch);
+        }
+    }
+
+    /// The barrier queued for `at` in `epoch` is answered.
+    fn answered(&mut self, at: u64, epoch: u64) {
+        if crate::aof::log_epoch() == epoch {
             self.on_disk = self.on_disk.max(Some(at));
         }
     }
 
     /// The offset to acknowledge, `applied` being how far the stream has
-    /// been applied; `None` while nothing is to be. A barrier is queued
+    /// been applied; `None` while there is none. A barrier is queued
     /// behind what has been applied and is not yet known to be on disk.
     fn point(&mut self, applied: u64) -> Option<u64> {
         if !crate::aof::acks_wait() {
             self.barrier = None;
-            self.on_disk = Some(applied);
-            return self.on_disk;
+            self.on_disk = None;
+            self.acked = Some(applied);
+            return self.acked;
         }
-        if let Some((written, at)) = self.barrier.as_mut() {
-            let at = *at;
+        let epoch = crate::aof::log_epoch();
+        if !epoch.is_multiple_of(2) {
+            // The AOF does not describe the dataset: the last offset again.
+            self.barrier = None;
+            return self.acked;
+        }
+        if let Some((written, at, queued_in)) = self.barrier.as_mut() {
+            let (at, queued_in) = (*at, *queued_in);
             match written.try_recv() {
                 Ok(()) => {
                     self.barrier = None;
-                    self.on_disk = self.on_disk.max(Some(at));
+                    self.answered(at, queued_in);
                 }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return self.on_disk,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 // Not answered, and never will be: asked again below.
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => self.barrier = None,
             }
         }
-        if self.on_disk.is_none_or(|on_disk| on_disk < applied) {
+        if self.barrier.is_none() && self.on_disk.is_none_or(|on_disk| on_disk < applied) {
             match crate::aof::barrier_behind_queued() {
-                Some(written) => self.barrier = Some((written, applied)),
+                Some(written) => self.barrier = Some((written, applied, epoch)),
                 // No writer to wait for, as a reply finds it.
                 None => self.on_disk = Some(applied),
             }
         }
-        self.on_disk
+        if self.on_disk.is_some() {
+            self.acked = self.acked.max(self.on_disk);
+        }
+        self.acked
     }
 }
 

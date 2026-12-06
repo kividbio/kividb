@@ -5458,7 +5458,7 @@ fn wait_counts_a_replica_with_appendfsync_always_once_its_aof_is_synced() {
 }
 
 #[test]
-fn wait_counts_a_replica_with_appendfsync_always_once_its_aof_is_written() {
+fn wait_does_not_count_a_replica_with_appendfsync_always_before_its_aof_is_written() {
     wait_counts_the_replica_once_its_aof_has_the_write("always", "yes", "aof-write");
 }
 
@@ -5628,4 +5628,180 @@ fn stand_in_master(
             return;
         }
     }
+}
+
+/// A replica whose AOF could not be rebased onto a full sync acknowledges
+/// nothing of the stream while its acknowledgements wait for the AOF,
+/// though it applies the stream; once a rewrite has written its dataset
+/// out, it acknowledges again.
+#[test]
+fn a_replica_whose_aof_rebase_failed_acknowledges_once_a_rewrite_succeeds() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let replica = Server::start_with_env(
+            &["--io-model", io, "--appendonly", "yes"],
+            &[("KIVIDB_TEST_FAILPOINTS", "replica-aof-rebase")],
+        );
+        let inject = replica.dir.join("inject.replica-aof-rebase");
+        std::fs::write(&inject, b"").unwrap();
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        wait_link_up(&mut r);
+        wait_until("the rebase to fail", || {
+            replica.log().contains("post-sync AOF rebase failed")
+        });
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "k", "v"]).ok());
+        wait_until("the replica to apply the write", || {
+            r.cmd(&["GET", "k"]) == V::Str("v".into())
+        });
+        assert_eq!(
+            m.cmd(&["WAIT", "1", "1500"]).i(),
+            0,
+            "{io}: a replica whose AOF does not describe its dataset was counted"
+        );
+        std::fs::remove_file(&inject).unwrap();
+        assert!(!matches!(r.cmd(&["BGREWRITEAOF"]), V::Err(_)), "{io}");
+        assert_eq!(
+            m.cmd(&["WAIT", "1", "20000"]).i(),
+            1,
+            "{io}: not counted once the rewrite had written the dataset out"
+        );
+    }
+}
+
+/// After a partial resync, a replica acknowledges at once the offset its
+/// AOF was known to hold, and goes on doing so once a second while the
+/// sync of the AOF (`appendfsync always`) is held: the master keeps it,
+/// past its `repl-timeout`, and counts the write that followed only once
+/// the sync is let go.
+#[test]
+fn after_a_partial_resync_a_replica_acknowledges_what_its_aof_held() {
+    for io in io_models() {
+        let (master, replica, holder) =
+            replica_with_aof_held_at(io, &["--appendfsync", "always"], "aof-fsync-before-reply");
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "2"]).ok());
+        holder.hold();
+        let partial = m.stat("sync_partial_ok");
+        assert_eq!(
+            r.cmd(&["CLIENT", "KILL", "TYPE", "master"]),
+            V::Int(1),
+            "{io}"
+        );
+        wait_until("the replica to resume by partial resync", || {
+            m.stat("sync_partial_ok") == partial + 1
+        });
+        wait_link_up(&mut r);
+        assert!(m.cmd(&["SET", "held", "v"]).ok());
+        wait_until("the replica to apply the write", || {
+            r.cmd(&["GET", "held"]) == V::Str("v".into())
+        });
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(
+            m.stat("sync_partial_ok"),
+            partial + 1,
+            "{io}: the master let the replica go while its AOF's sync was held"
+        );
+        assert_eq!(m.info("replication", "connected_slaves"), "1", "{io}");
+        assert_eq!(m.cmd(&["WAIT", "1", "500"]).i(), 0, "{io}");
+        holder.release();
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+    }
+}
+
+/// `CONFIG SET appendonly yes` on a replica: from the moment the AOF is on
+/// until its checkpoint has written the dataset out, the replica repeats
+/// the offset it last acknowledged; then it acknowledges again.
+#[test]
+fn a_replica_turning_its_aof_on_acknowledges_new_writes_once_the_aof_is_written_out() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let port = master.port.to_string();
+        let replica = Server::start_with_env(
+            &["--io-model", io, "--replicaof", "127.0.0.1", &port],
+            &[("KIVIDB_TEST_FAILPOINTS", "aof-enabling")],
+        );
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "a", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let replica_port = replica.port;
+        let enable = std::thread::spawn(move || {
+            Conn::connect(replica_port).cmd(&["CONFIG", "SET", "appendonly", "yes"])
+        });
+        let held = replica.dir.join("failpoint.aof-enabling.1");
+        wait_until("the enable to reach its checkpoint", || held.exists());
+        assert!(m.cmd(&["SET", "b", "2"]).ok());
+        wait_until("the replica to apply the write", || {
+            r.cmd(&["GET", "b"]) == V::Str("2".into())
+        });
+        assert_eq!(
+            m.cmd(&["WAIT", "1", "1500"]).i(),
+            0,
+            "{io}: acknowledged before the AOF being turned on held the dataset"
+        );
+        std::fs::remove_file(&held).unwrap();
+        assert!(enable.join().unwrap().ok(), "{io}");
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+    }
+}
+
+/// Every write `WAIT 1` counted a replica for is in that replica after it
+/// is killed (`SIGKILL`) and started again on its own, from its AOF.
+fn writes_waited_for_are_on_a_replica_killed_and_started_alone(fsync: &str) {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&[
+            "--io-model",
+            io,
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            fsync,
+            "--replicaof",
+            "127.0.0.1",
+            &port,
+        ]);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        let mut m = master.conn();
+        let n = 200;
+        for i in 0..n {
+            assert!(m.cmd(&["SET", &format!("w:{i}"), &i.to_string()]).ok());
+            assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}: write {i}");
+        }
+        replica.kill();
+        let at = replica
+            .args
+            .iter()
+            .position(|a| a == "--replicaof")
+            .unwrap();
+        replica.args.drain(at..at + 3);
+        replica.restart();
+        let mut r = replica.conn();
+        for i in 0..n {
+            assert_eq!(
+                r.cmd(&["GET", &format!("w:{i}")]),
+                V::Str(i.to_string()),
+                "{io} ({fsync}): write {i}, counted by WAIT, is not on the restarted replica"
+            );
+        }
+    }
+}
+
+#[test]
+fn writes_waited_for_are_on_a_replica_with_appendfsync_always_after_a_kill() {
+    writes_waited_for_are_on_a_replica_killed_and_started_alone("always");
+}
+
+#[test]
+fn writes_waited_for_are_on_a_replica_with_aof_ack_after_write_after_a_kill() {
+    writes_waited_for_are_on_a_replica_killed_and_started_alone("everysec");
 }

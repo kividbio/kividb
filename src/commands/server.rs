@@ -431,6 +431,9 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
             "ERR CONFIG SET failed (possibly related to argument 'appendonly') - Unable to turn on AOF: {e}"
         ));
     }
+    // Until its checkpoint completes, the log does not describe the
+    // dataset: a replica acknowledges nothing new of its master's stream.
+    crate::aof::log_set_apart();
     crate::aof::set_aof_enabled(true);
     crate::aof::failpoint("aof-enabling");
     // Redis CONFIG SET appendonly yes rewrites before OK. Returning first
