@@ -409,6 +409,26 @@ impl<'scope, 'env> ScopeExt<'scope> for &'scope std::thread::Scope<'scope, 'env>
     }
 }
 
+/// `std::thread::Builder::spawn_scoped`, named and released: an error, not
+/// a panic, when the system refuses a thread.
+#[allow(clippy::disallowed_methods)]
+pub fn try_spawn_scoped<'scope, 'env, F, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    name: &str,
+    f: F,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn_scoped(scope, move || {
+            release_this_thread();
+            f()
+        })
+}
+
 /// `tokio::task::spawn_blocking`, released.
 #[allow(clippy::disallowed_methods)]
 pub fn spawn_blocking<F, R>(f: F) -> tokio::task::JoinHandle<R>

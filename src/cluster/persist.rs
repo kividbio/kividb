@@ -664,6 +664,20 @@ pub fn save_from_state_then(
     save_then(state, mine, Some(publish), false)
 }
 
+/// Sync the directory a side file of the cluster config file at `path`
+/// is in (`.came-at`, `.handovers`, `.followed-imports`, `.not-held`),
+/// once it is replaced or removed: best effort, as for those files. The
+/// directory of a relative path is the working directory.
+pub(crate) fn sync_side_file_dir(path: &Path) {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
+}
+
 /// Sync the file at `path`.
 fn sync_file(path: &Path) -> std::io::Result<()> {
     // Opened for writing: Windows will not flush a file opened to read.
@@ -815,9 +829,96 @@ fn save_then(
     // that takes the slots), which the source's writes wait for: the file
     // names each slot's owner, and one written before a save that moved a
     // slot reads back for it at the owner's config epoch (`came_at::load`).
-    if with_came_at {
-        crate::cluster::came_at::save(state);
+    // Begun once this save has its number and its state of nodes.conf
+    // (`CameAtSave::begin`), on a thread of its own while nodes.conf's
+    // temporary file is written; done before nodes.conf is put in place,
+    // before this save counts as done for what waits on it, and before this
+    // returns (`CameAtSave::done`).
+    let (saved, panicked) = std::thread::scope(|scope| {
+        let mut came_at = CameAtSave {
+            scope,
+            state,
+            wanted: with_came_at && crate::cluster::came_at::kept(state),
+            writing: None,
+            panicked: None,
+        };
+        let saved = save_nodes_conf(state, mine, publish, &mut came_at);
+        let _ = came_at.done();
+        (saved, came_at.panicked)
+    });
+    // Passed up once the save has ended as a failed one.
+    if let Some(panicked) = panicked {
+        std::panic::resume_unwind(panicked);
     }
+    saved
+}
+
+/// The save of `<cluster-config-file>.came-at` that goes with a save of
+/// nodes.conf ([`save_then`]).
+struct CameAtSave<'scope, 'env> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    state: &'env crate::cluster::ClusterState,
+    /// Still to begin.
+    wanted: bool,
+    writing: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+    panicked: Option<Box<dyn std::any::Any + Send + 'static>>,
+}
+
+impl CameAtSave<'_, '_> {
+    /// Begin it: the file's state is taken from here on, under its writer's
+    /// lock (`came_at::save`), so that what is written follows the order the
+    /// states were taken in. Called once the save has its number and has
+    /// taken nodes.conf's state: the file then has at least what nodes.conf
+    /// has, and what every save numbered up to this one has. Here, if the
+    /// system refuses a thread.
+    fn begin(&mut self) {
+        if !std::mem::take(&mut self.wanted) {
+            return;
+        }
+        let state = self.state;
+        match crate::cpus::try_spawn_scoped(self.scope, "kividb-came-at", move || {
+            crate::cluster::came_at::save(state)
+        }) {
+            Ok(writing) => self.writing = Some(writing),
+            Err(_) => {
+                if let Err(panicked) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::cluster::came_at::save(state)
+                    }))
+                {
+                    self.panicked = Some(panicked);
+                }
+            }
+        }
+    }
+
+    /// Wait for it to be done (begun first, if it was not): an error if it
+    /// panicked, and the save is then not to be put in place nor counted as
+    /// done (the panic is passed up once the save has ended).
+    fn done(&mut self) -> std::io::Result<()> {
+        self.begin();
+        if let Some(writing) = self.writing.take()
+            && let Err(panicked) = writing.join()
+        {
+            self.panicked = Some(panicked);
+        }
+        match self.panicked {
+            Some(_) => Err(std::io::Error::other(
+                "the save of when each slot came to its owner did not end",
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The save of nodes.conf of [`save_then`], with `came_at` the save of
+/// `<cluster-config-file>.came-at` that goes with it.
+fn save_nodes_conf(
+    state: &crate::cluster::ClusterState,
+    mine: &[u16],
+    publish: Option<impl FnOnce()>,
+    came_at: &mut CameAtSave<'_, '_>,
+) -> std::io::Result<()> {
     let path = match state.config_path.as_ref() {
         Some(p) => p,
         None => {
@@ -863,6 +964,7 @@ fn save_then(
         }
         (nodes, slots_copy, epoch, last_vote)
     };
+    came_at.begin();
     // `tookOverFrom` / `yieldedTo` (#743), on the `vars` line.
     let links = state.takeover_links_vars();
     let fingerprint = {
@@ -882,10 +984,27 @@ fn save_then(
         && state.last_saved_fingerprint.load(Ordering::SeqCst) == fingerprint
         && path.exists()
     {
+        // The lock is let go first when there is nothing to publish: a
+        // takeover's save does not wait behind this save's came-at write. A
+        // save with something to publish keeps it until that is published,
+        // and writes no came-at file.
+        let saving = if publish.is_some() {
+            Some(saving)
+        } else {
+            drop(saving);
+            None
+        };
+        // Done once the file of when slots came is: what waits on this save
+        // (a vote) waits for that too, or has its error at once.
+        if let Err(e) = came_at.done() {
+            state.saves.note_failed(generation, &e);
+            return Err(e);
+        }
         state.saves.note_saved(generation, false);
         if let Some(publish) = publish {
             publish();
         }
+        drop(saving);
         return Ok(());
     }
     state.saves.in_flight.fetch_add(1, Ordering::SeqCst);
@@ -913,6 +1032,7 @@ fn save_then(
     let (tmp, spare) = match write_save(&state.saves, path, generation, &out, !deferred) {
         Ok(written) => written,
         Err(e) => {
+            let _ = came_at.done();
             state.last_saved_fingerprint.store(0, Ordering::SeqCst);
             state.saves.in_flight.fetch_sub(1, Ordering::SeqCst);
             state.saves.note_failed(generation, &e);
@@ -928,6 +1048,7 @@ fn save_then(
                 if !deferred && !spare {
                     sync_file(&tmp)?;
                 }
+                came_at.done()?;
                 // For the tests of a crash between the write and the rename.
                 crate::aof::failpoint_noting("nodes-conf-written", &tmp.to_string_lossy());
                 let exchanged = put_in_place(&tmp, path, !deferred)?;
@@ -993,6 +1114,7 @@ fn save_then(
                 if !spare {
                     sync_file(&tmp)?;
                 }
+                came_at.done()?;
                 crate::aof::failpoint_noting("nodes-conf-written", &tmp.to_string_lossy());
                 let saving = state.save_lock.lock();
                 if state.saves.in_place.load(Ordering::SeqCst) < generation {
@@ -1732,6 +1854,132 @@ mod tests {
                 "{left:?}"
             );
         }
+    }
+
+    /// With one save's write of `<cluster-config-file>.came-at` held (with
+    /// the file's writer lock), a save numbered after it is not put in place,
+    /// neither save counts as done, and a wait for either (`wait_for_save`,
+    /// what a vote and a node met wait in) is not over; let go, both are,
+    /// and the file and nodes.conf have every slot.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn no_save_is_done_before_the_came_at_file_of_its_number() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nodes.conf");
+        let came_at_file = dir.path().join("nodes.conf.came-at");
+        let cs = std::sync::Arc::new(state_saving_to(&conf, 1));
+        crate::cluster::came_at::load(&cs);
+        cs.claim_slot_range(0, 99).unwrap();
+        save_from_state(&cs).unwrap();
+        cs.claim_slot_range(100, 199).unwrap();
+        save_from_state(&cs).unwrap();
+        let in_place = fs::read(&conf).unwrap();
+
+        use crate::cluster::came_at::held;
+        let reached = held::REACHED.load(SeqCst);
+        *held::PATH.lock() = Some(came_at_file.clone());
+        cs.claim_slot_range(200, 299).unwrap();
+        let first = {
+            let cs = std::sync::Arc::clone(&cs);
+            std::thread::spawn(move || save_from_state(&cs))
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while held::REACHED.load(SeqCst) == reached {
+            assert!(
+                Instant::now() < deadline,
+                "the first save's write was not held"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first_number = cs.saves.written.load(SeqCst);
+        cs.claim_slot_range(300, 399).unwrap();
+        let second = {
+            let cs = std::sync::Arc::clone(&cs);
+            std::thread::spawn(move || save_from_state(&cs))
+        };
+        while cs.saves.written.load(SeqCst) == first_number {
+            assert!(
+                Instant::now() < deadline,
+                "the second save was not numbered"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let waits: Vec<_> = [first_number, first_number + 1]
+            .into_iter()
+            .map(|from| {
+                let cs = std::sync::Arc::clone(&cs);
+                std::thread::spawn(move || {
+                    wait_for_save(&cs, from, Instant::now() + Duration::from_secs(60))
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!first.is_finished() && !second.is_finished());
+        assert!(waits.iter().all(|w| !w.is_finished()));
+        assert_eq!(
+            fs::read(&conf).unwrap(),
+            in_place,
+            "nodes.conf put in place"
+        );
+        assert!(cs.saves.synced.load(SeqCst) < first_number);
+
+        *held::PATH.lock() = None;
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        for w in waits {
+            w.join().unwrap().unwrap();
+        }
+        let me = cs.myself();
+        let loaded = load(&conf).unwrap().unwrap();
+        assert!((0..400).all(|s| loaded.slots[s] == Some(me)));
+        let came = String::from_utf8_lossy(&fs::read(&came_at_file).unwrap()).into_owned();
+        assert!(came.contains("-399 "), "{came}");
+
+        // A save that leaves nodes.conf as it is, with its came-at write
+        // held, does not keep a takeover's save waiting for the save lock.
+        let reached = held::REACHED.load(SeqCst);
+        *held::PATH.lock() = Some(came_at_file.clone());
+        cs.came_at.set([5], 1_000);
+        let unchanged = {
+            let cs = std::sync::Arc::clone(&cs);
+            std::thread::spawn(move || save_from_state(&cs))
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while held::REACHED.load(SeqCst) == reached {
+            assert!(
+                Instant::now() < deadline,
+                "the unchanged save's came-at write was not held"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let taking: Vec<u16> = (400..=409).collect();
+        let takeover = {
+            let cs = std::sync::Arc::clone(&cs);
+            std::thread::spawn(move || {
+                save_from_state_then(&cs, &taking, || {
+                    let mut slots = cs.slots.write();
+                    for &slot in &taking {
+                        slots[slot as usize] = Some(me);
+                    }
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !takeover.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the takeover's save waited behind the held came-at write"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        takeover.join().unwrap().unwrap();
+        assert!(!unchanged.is_finished());
+        let loaded = load(&conf).unwrap().unwrap();
+        assert!((400..410).all(|s| loaded.slots[s] == Some(me)));
+        *held::PATH.lock() = None;
+        unchanged.join().unwrap().unwrap();
     }
 
     /// nodes.conf as a symbolic or hard link: the save replaces it, as a

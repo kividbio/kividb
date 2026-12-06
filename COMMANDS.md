@@ -1507,10 +1507,14 @@ that later epoch: a replica that has not read its master's claim at that
 epoch is not elected for the slot.
 
 A master writes these epochs down, synced, with each slot's owner, in
-`<cluster-config-file>.came-at` before its saves of `nodes.conf` (not the
+`<cluster-config-file>.came-at` before its saves put `nodes.conf` in place (not the
 save that takes slots over at the end of an import, which the source's
-writes wait for), and reads them back when it starts. A slot the file does
-not have with the owner `nodes.conf` has (no file; a file that does not
+writes wait for), and reads them back when it starts. The file holds two
+copies of the same size, each behind a line `came-at <number> <size>
+<length> <sum>`: a save writes the older copy over, in place, synced, and a
+copy a crash cut short does not pass its sum, so the other one is read. A
+file written by a version that kept the text alone is read too, and written
+in copies at its next save. A slot the file does not have with the owner `nodes.conf` has (no file; a file that does not
 read; one written before the save that moved the slot) is taken to have
 come at its owner's config epoch in `nodes.conf`, until the owner's next
 claim of it says when: such a master refuses only a replica whose newest
