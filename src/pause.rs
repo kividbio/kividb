@@ -112,6 +112,14 @@ pub fn active() -> Option<bool> {
     Some(PAUSE_MODE_WRITE_ONLY.load(Ordering::Relaxed))
 }
 
+/// Whether a pause is in force, or the clients an ended one held are still
+/// being let go: read without changing anything, for the active defrag
+/// thread, which takes a paused server for a busy one.
+pub fn in_force() -> bool {
+    let until = PAUSE_UNTIL_MS.load(Ordering::Relaxed);
+    until < 0 || (until > 0 && now_ms() < until)
+}
+
 /// `CLIENT PAUSE timeout [WRITE | ALL]`.
 ///
 /// A pause given while clients are already paused does not shorten the

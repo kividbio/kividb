@@ -324,8 +324,9 @@ pub struct Config {
     #[arg(long, default_value_t = 20)]
     pub active_defrag_threshold_lower: u32,
 
-    /// The most of one core active defrag uses, a percentage (Redis
-    /// `active-defrag-cycle-max`).
+    /// The most of one core an active defrag pass uses, a percentage (Redis
+    /// `active-defrag-cycle-max`); the pass started right after a delete on
+    /// a quiet server runs without rests until a command arrives.
     #[arg(long, default_value_t = 10)]
     pub active_defrag_cycle_max: u32,
 

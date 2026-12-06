@@ -2689,12 +2689,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   slabs are kept to a 128th of the slabs, or to what is left below the most
   the slabs have taken before (up to an eighth). No pass starts until the
   blocks in the slabs have changed by less than a 32nd of them each second
-  for 5 seconds, and a round that sees such a change ends there; the
+  for 5 seconds, and a round that sees such a change ends there; but after a
+  delete that the writes have not filled again, a pass starts at the second
+  look in a row (100 ms apart) that finds the server quiet (fewer than 10
+  commands since the look before, no client pause, what is in the slabs no
+  more than a 320th of them lower), once until the calm seconds are next
+  met if it is cut short; and the defrag thread's own slabs count block by
+  block, so that its moves look like neither a delete nor a refill. On a
+  D4s_v5 (suite 03, 300,000 strings of 32 to 4,096 bytes, about half
+  deleted), RSS 1.5 s after the last command is 379-382 MiB from 686 MiB
+  loaded. The
   slab-waste trigger waits while a snapshot, an AOF rewrite or a backup is
   written, and after a pass that got little back or was cut short it stays
   off for 10 s, doubling up to a minute. The defrag thread now rests after
   every 100 us of work instead of every millisecond: with a millisecond,
-  `GET`/`SET` p99.9 during a pass was 1.2-1.3 ms where 1.2.2 had 0.6. New
+  `GET`/`SET` p99.9 during a pass was 1.2-1.3 ms where 1.2.2 had 0.6.
+  `active-defrag-cycle-max` applies to every pass, except that the pass
+  started right after a delete on a quiet server runs without rests until a
+  command arrives. New
   `INFO memory` fields: `value_slab_full_free_bytes`,
   `active_defrag_passes`, `active_defrag_slabs_emptied`,
   `active_defrag_last_pass_ms`. Measured on an Azure D8s_v5
