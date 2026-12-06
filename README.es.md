@@ -93,6 +93,9 @@ En [docs/PERFORMANCE.md](docs/PERFORMANCE.md) se incluye la tabla y metodología
 
 ## Documentación
 
+> [!NOTE]
+> Algunos enlaces de este documento apuntan a archivos de documentación (`docs/*.md`, `COMMANDS.md`, `CONTRIBUTING.md`, etc.) que se encuentran actualmente en inglés.
+
 [Instalación](docs/INSTALL.md) · [Compilación desde el código fuente](docs/BUILDING.md) ·
 [Ejecución y configuración](docs/CONFIGURATION.md) · [Persistencia](docs/PERSISTENCE.md) ·
 [Migración desde Redis](docs/MIGRATING_FROM_REDIS.md) ·
