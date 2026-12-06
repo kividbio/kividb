@@ -28,9 +28,10 @@
 // counts toward a quorum only (`ClusterState::moved_refusals_give_up`).
 //
 // Written down, synced, in `<cluster-config-file>.came-at`, with each slot's
-// owner and class, before the saves of the cluster config
-// (`persist::save_then`, as `.not-held`; not by the saves of a takeover,
-// whose source holds writes meanwhile), and read back at start-up.
+// owner and class, by the saves of the cluster config, before they put
+// nodes.conf in place (`persist::save_then`: beside the write of its
+// temporary file; not by the saves of a takeover, whose source holds writes
+// meanwhile), and read back at start-up.
 //
 // The file holds two copies of that text, each in a region of its own of the
 // same size, behind a line that numbers the copy and sums it ([`copy_bytes`]).
@@ -313,19 +314,33 @@ fn tmp_path(path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(tmp)
 }
 
+/// The file's text for this node's state now: `None` if it has no file
+/// (no cluster config file), or saves do not write it yet (`loaded`).
+fn text_now(cluster: &ClusterState) -> Option<String> {
+    if !kept(cluster) {
+        return None;
+    }
+    // The table before the epochs, the order the two are taken in where a
+    // slot moves (`apply_peer_slot_claims_from`).
+    let owners = cluster.slots.read();
+    Some(cluster.came_at.text(&owners[..]))
+}
+
+/// Whether this node keeps the file, and its saves write it: a cluster
+/// config file, read back at start-up (`loaded`).
+pub(crate) fn kept(cluster: &ClusterState) -> bool {
+    cluster.config_path.is_some() && cluster.came_at.loaded.load(Ordering::SeqCst)
+}
+
 /// Write the file down, synced, if it changed since it was last written.
 pub(crate) fn save(cluster: &ClusterState) {
     let Some(path) = path(cluster) else {
         return;
     };
-    if !cluster.came_at.loaded.load(Ordering::SeqCst) {
-        return;
-    }
     let _writing = WRITING.lock();
-    // The table before the epochs, the order the two are taken in where a
-    // slot moves (`apply_peer_slot_claims_from`).
-    let owners: Vec<Option<NodeId>> = cluster.slots.read().to_vec();
-    let text = cluster.came_at.text(&owners);
+    let Some(text) = text_now(cluster) else {
+        return;
+    };
     if WRITTEN.lock().as_deref() == Some(text.as_str()) {
         return;
     }

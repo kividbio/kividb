@@ -1507,7 +1507,7 @@ that later epoch: a replica that has not read its master's claim at that
 epoch is not elected for the slot.
 
 A master writes these epochs down, synced, with each slot's owner, in
-`<cluster-config-file>.came-at` before its saves of `nodes.conf` (not the
+`<cluster-config-file>.came-at` before its saves put `nodes.conf` in place (not the
 save that takes slots over at the end of an import, which the source's
 writes wait for), and reads them back when it starts. The file holds two
 copies of the same size, each behind a line `came-at <number> <size>

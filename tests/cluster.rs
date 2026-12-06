@@ -1896,7 +1896,7 @@ fn came_at_newer_copy(path: &std::path::Path) -> String {
 }
 
 /// `<cluster-config-file>.came-at` is saved in place, over the older of its
-/// two copies, before nodes.conf: a node killed just before that write
+/// two copies, before nodes.conf is put in place: a node killed just before that write
 /// (the failpoint `came-at-copy-writing`) or just after it, before the save
 /// of nodes.conf (`came-at-copy-written`), finds a whole copy at start-up,
 /// the one before or the one written, and starts again as the same node
@@ -1965,6 +1965,15 @@ fn a_node_killed_around_a_save_of_its_came_at_file_starts_from_a_whole_copy() {
             &format!("the save to be held at {point}"),
             Duration::from_secs(30),
             || held.lock().is_some(),
+        );
+        // nodes.conf is not put in place before the save of the file is
+        // done, though written beside it meanwhile.
+        std::thread::sleep(Duration::from_millis(500));
+        let conf = std::fs::read_to_string(node.dir.join("nodes.conf")).unwrap();
+        assert!(
+            conf.lines()
+                .any(|l| l.starts_with(&id) && l.ends_with(" 0-99")),
+            "{point}: {conf}"
         );
         // The file on disk as the kill leaves it: whole, the copy before or
         // the one written.

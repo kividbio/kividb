@@ -815,9 +815,35 @@ fn save_then(
     // that takes the slots), which the source's writes wait for: the file
     // names each slot's owner, and one written before a save that moved a
     // slot reads back for it at the owner's config epoch (`came_at::load`).
-    if with_came_at {
-        crate::cluster::came_at::save(state);
-    }
+    // Taken, compared with what was last written and written if it changed
+    // on a thread of its own while nodes.conf's temporary file is written,
+    // and waited for before nodes.conf is put in place and before this save
+    // counts as done (`came_at_saved`), and in any case before this returns:
+    // its state is taken after this save was asked for, as nodes.conf's is.
+    std::thread::scope(|scope| {
+        use crate::cpus::ScopeExt;
+        let mut came_at = (with_came_at && crate::cluster::came_at::kept(state))
+            .then(|| scope.spawn_released(|| crate::cluster::came_at::save(state)));
+        let mut came_at_saved = || {
+            if let Some(writing) = came_at.take()
+                && let Err(panicked) = writing.join()
+            {
+                std::panic::resume_unwind(panicked);
+            }
+        };
+        save_nodes_conf(state, mine, publish, &mut came_at_saved)
+    })
+}
+
+/// The save of nodes.conf of [`save_then`]: `came_at_saved` returns once
+/// the save of `<cluster-config-file>.came-at` begun with it is done, and is
+/// called before nodes.conf is put in place.
+fn save_nodes_conf(
+    state: &crate::cluster::ClusterState,
+    mine: &[u16],
+    publish: Option<impl FnOnce()>,
+    came_at_saved: &mut dyn FnMut(),
+) -> std::io::Result<()> {
     let path = match state.config_path.as_ref() {
         Some(p) => p,
         None => {
@@ -882,6 +908,9 @@ fn save_then(
         && state.last_saved_fingerprint.load(Ordering::SeqCst) == fingerprint
         && path.exists()
     {
+        // Done once the file of when slots came is: what waits on this save
+        // (a vote) waits for that too.
+        came_at_saved();
         state.saves.note_saved(generation, false);
         if let Some(publish) = publish {
             publish();
@@ -913,6 +942,7 @@ fn save_then(
     let (tmp, spare) = match write_save(&state.saves, path, generation, &out, !deferred) {
         Ok(written) => written,
         Err(e) => {
+            came_at_saved();
             state.last_saved_fingerprint.store(0, Ordering::SeqCst);
             state.saves.in_flight.fetch_sub(1, Ordering::SeqCst);
             state.saves.note_failed(generation, &e);
@@ -928,6 +958,7 @@ fn save_then(
                 if !deferred && !spare {
                     sync_file(&tmp)?;
                 }
+                came_at_saved();
                 // For the tests of a crash between the write and the rename.
                 crate::aof::failpoint_noting("nodes-conf-written", &tmp.to_string_lossy());
                 let exchanged = put_in_place(&tmp, path, !deferred)?;
@@ -993,6 +1024,7 @@ fn save_then(
                 if !spare {
                     sync_file(&tmp)?;
                 }
+                came_at_saved();
                 crate::aof::failpoint_noting("nodes-conf-written", &tmp.to_string_lossy());
                 let saving = state.save_lock.lock();
                 if state.saves.in_place.load(Ordering::SeqCst) < generation {
