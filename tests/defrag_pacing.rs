@@ -215,7 +215,13 @@ fn switched_off_mid_pass_it_stops_soon_and_every_value_reads_back() {
     c.ok(&["CONFIG", "SET", "activedefrag", "yes"]);
     // The defrag thread looks once a second.
     c.wait_for("active_defrag_running", 1, Duration::from_secs(10));
-    thread::sleep(Duration::from_millis(300));
+    // Commands keep coming meanwhile: a pass on a server that serves none
+    // does not rest.
+    let busy_until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < busy_until {
+        assert!(matches!(c.cmd(&["PING"]), Reply::Simple(_)));
+        thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(
         c.info("active_defrag_running"),
         1,

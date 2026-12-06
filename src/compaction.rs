@@ -48,7 +48,13 @@
 //! one [`REFILL`]th of them each second for [`CALM_TICKS`] seconds: a large
 //! delete, and the writes that fill its room again, take that room
 //! themselves, and the new slabs a pass takes meanwhile would come on top
-//! of theirs. A round ends early, and the pass with it, when a delete or a
+//! of theirs. But after a delete that nothing has filled again, once the
+//! server is quiet (fewer than [`QUIET_COMMANDS`] commands between two
+//! looks, [`QUICK_LOOK`] apart while it waits for that), a pass starts at
+//! once ([`Streak::deleted`]): no client is writing to take the room, and
+//! the memory the delete left in sparse slabs goes back within about a
+//! second of the last command. A pass rests between its quanta of work only
+//! while commands come ([`QUIET_REST`]). A round ends early, and the pass with it, when a delete or a
 //! refill starts while it runs ([`Calm`]). A round's new slabs are what the process holds
 //! twice until the round ends, so a round is kept small ([`BUDGET_SHARE`]).
 //! A pass
@@ -142,6 +148,24 @@ const REFILL: usize = 32;
 /// active defrag off.
 const CALM_TICKS: u32 = 5;
 
+/// How often the thread looks, between its ticks, while a delete waits for
+/// the server to go quiet ([`Streak::deleted`]). A look while the server is
+/// busy reads one counter; one while it is quiet reads the slabs' headers.
+const QUICK_LOOK: Duration = Duration::from_millis(100);
+
+/// Commands served between two looks under which the server is quiet: a
+/// hundred a second at [`QUICK_LOOK`], what the allocator's give-back counts
+/// as idle (`give_back`), so that a monitor's `INFO` now and then does not
+/// count as load.
+const QUIET_COMMANDS: u64 = 10;
+
+/// A pass does not rest while the server has served no command for this
+/// long ([`Pacer::server_quiet`]): the rest is there for the workers, which
+/// wait for a CPU or a shard while the thread works, and with no client
+/// there is nobody to wait. The first command makes it rest again, at the
+/// next quantum.
+const QUIET_REST: Duration = Duration::from_millis(20);
+
 /// A round's budget: bytes of the values moved that may go into new slabs,
 /// one this-many-th of the slabs (at least [`BUDGET_MIN`]). They are held
 /// twice until the slabs they left empty, at the end of the round: what a
@@ -185,10 +209,10 @@ fn churning(before: usize, now: usize, slabs: usize) -> bool {
 }
 
 /// What a round watches while it runs: the bytes of the blocks handed out of
-/// the slabs, but for this thread's own (`Fill::others_bytes`), when it
-/// started: the measure the calm before a pass is judged on, which neither
-/// the round's own moves nor the clients' buffers, the AOF's or a replica's
-/// move. A delete or a refill that starts meanwhile moves it by more than
+/// the slabs, this thread's own slabs counted block by block
+/// (`Fill::others_bytes`), when it started: the measure the calm before a
+/// pass is judged on, which neither the round's own moves nor the clients'
+/// buffers, the AOF's or a replica's move. A delete or a refill that starts meanwhile moves it by more than
 /// one [`REFILL`]th of the slabs, and the round ends there: the partial
 /// slabs it chose go back to their list for the writes to fill, and it takes
 /// no more new slabs on top of theirs. Looked at every [`CALM_EVERY`] at
@@ -338,7 +362,8 @@ pub fn set_threshold_lower(percent: u32) {
     THRESHOLD_LOWER.store(percent, Ordering::Relaxed);
 }
 
-/// `active-defrag-cycle-max`, a percentage of one core.
+/// `active-defrag-cycle-max`, a percentage of one core: what a pass uses
+/// at most while the server serves commands ([`QUIET_REST`]).
 pub fn cycle_max() -> u32 {
     CYCLE_MAX.load(Ordering::Relaxed)
 }
@@ -523,6 +548,22 @@ struct Streak {
     /// row it has moved by less than [`churning`] counts.
     live_before: Option<usize>,
     calm: u32,
+    /// When the last tick was: the calm is counted a [`TICK`] at a time,
+    /// whatever the looks between ticks ([`QUICK_LOOK`]).
+    ticked: Option<Instant>,
+    /// After a tick that saw what is in the slabs fall by more than a
+    /// [`REFILL`]th of them (a delete), the least it has been since: a pass
+    /// starts as soon as the server is quiet ([`QUIET_COMMANDS`]), without
+    /// waiting for [`CALM_TICKS`], unless what is in the slabs has grown
+    /// back by a [`REFILL`]th of them (a refill: the writes take the room
+    /// themselves) or is still falling. None again once a pass starts, or
+    /// the slabs waste too little for one.
+    deleted: Option<usize>,
+    /// The commands the server had served at the last look, and where that
+    /// count and the objects waiting to be freed in the background come
+    /// from (tests have their own).
+    commands_seen: Option<u64>,
+    activity: fn() -> (u64, u64),
     /// Until when the slab-waste trigger is off, and how long it was off
     /// the last time (0: it got enough back since).
     waste_off_until: Option<Instant>,
@@ -536,8 +577,28 @@ impl Streak {
             turned_on: TURNED_ON.load(Ordering::Relaxed),
             live_before: None,
             calm: 0,
+            ticked: None,
+            deleted: None,
+            commands_seen: None,
+            activity: || {
+                (
+                    crate::stats::TOTAL_COMMANDS_PROCESSED.total(),
+                    crate::lazyfree::pending_objects(),
+                )
+            },
             waste_off_until: None,
             waste_off: Duration::ZERO,
+        }
+    }
+
+    /// How long the thread sleeps before its next look: [`QUICK_LOOK`]
+    /// while a delete waits for the server to go quiet, a [`TICK`]
+    /// otherwise.
+    fn next_look(&self) -> Duration {
+        if self.deleted.is_some() {
+            QUICK_LOOK
+        } else {
+            TICK
         }
     }
 
@@ -655,10 +716,10 @@ fn report(panic: &Panicked, in_a_row: u32, outcome: Outcome) -> String {
 /// how long to sleep before the next.
 fn step(store: &Store, streak: &mut Streak) -> Duration {
     match pass(store, streak) {
-        Ok(false) => TICK,
+        Ok(false) => streak.next_look(),
         Ok(true) => {
             streak.in_a_row = 0;
-            TICK
+            streak.next_look()
         }
         Err(Failed::PuttingBack(message)) => {
             log_error(format!(
@@ -696,33 +757,88 @@ fn pass(store: &Store, streak: &mut Streak) -> Result<bool, Failed> {
         catch_unwind(AssertUnwindSafe(|| {
             if !enabled() {
                 streak.live_before = None;
+                streak.ticked = None;
+                streak.deleted = None;
+                streak.commands_seen = None;
+                return false;
+            }
+            let now = Instant::now();
+            // Commands served since the last look: few, and nothing waiting
+            // to be freed in the background, is a quiet server.
+            let (commands, freeing) = (streak.activity)();
+            let served = streak
+                .commands_seen
+                .replace(commands)
+                .map(|before| commands.abs_diff(before));
+            let quiet = served.is_some_and(|served| served < QUIET_COMMANDS) && freeing == 0;
+            // Tests that do not wait out refills step a tick at a time.
+            let tick = !WAIT_FOR_REFILL.load(Ordering::Relaxed)
+                || streak
+                    .ticked
+                    .is_none_or(|at| now.duration_since(at) + QUICK_LOOK / 2 >= TICK);
+            // A look between ticks is for a delete waiting for quiet only:
+            // while the server is busy it reads no more than the count.
+            if !tick && !(streak.deleted.is_some() && quiet) {
                 return false;
             }
             let fill = value_slab::fill();
-            // A large delete, or its room being filled again: the clients
-            // take the room themselves. Calm for [`CALM_TICKS`] in a row
-            // first: a churn that comes in cycles a few seconds apart would
-            // otherwise cut each pass short, the new slabs it took kept.
-            let churned = streak
-                .live_before
-                .is_none_or(|before| churning(before, fill.others_bytes, fill.slab_bytes));
-            streak.calm = if churned {
-                0
-            } else {
-                streak.calm.saturating_add(1)
+            let within = fill.slab_bytes / REFILL;
+            if tick {
+                streak.ticked = Some(now);
+                // A large delete, or its room being filled again: the
+                // clients take the room themselves. Calm for [`CALM_TICKS`]
+                // in a row first: a churn that comes in cycles a few seconds
+                // apart would otherwise cut each pass short, the new slabs
+                // it took kept.
+                let before = streak.live_before;
+                let churned = before
+                    .is_none_or(|before| churning(before, fill.others_bytes, fill.slab_bytes));
+                streak.calm = if churned {
+                    0
+                } else {
+                    streak.calm.saturating_add(1)
+                };
+                if churned && before.is_some_and(|before| before > fill.others_bytes) {
+                    let low = streak
+                        .deleted
+                        .map_or(fill.others_bytes, |low| low.min(fill.others_bytes));
+                    streak.deleted = Some(low);
+                }
+                streak.live_before = Some(fill.others_bytes);
+                SLABS_HIGH.fetch_max(fill.slab_bytes, Ordering::Relaxed);
+            }
+            // After a delete: refilled since (the writes take the room), or
+            // still deleting (wait for its end), or done, the server quiet.
+            let after_delete = match streak.deleted {
+                Some(low) if fill.others_bytes > low.saturating_add(within) => {
+                    streak.deleted = None;
+                    false
+                }
+                Some(low) if low > fill.others_bytes.saturating_add(within) => {
+                    streak.deleted = Some(fill.others_bytes);
+                    false
+                }
+                Some(low) => {
+                    streak.deleted = Some(low.min(fill.others_bytes));
+                    quiet && WAIT_FOR_REFILL.load(Ordering::Relaxed)
+                }
+                None => false,
             };
-            streak.live_before = Some(fill.others_bytes);
-            SLABS_HIGH.fetch_max(fill.slab_bytes, Ordering::Relaxed);
             let Some(trigger) = wasting(&fill, false, streak.slab_waste_on()) else {
+                // Nothing worth a pass: the delete is not waited on.
+                streak.deleted = None;
                 return false;
             };
-            let waiting = WAIT_FOR_REFILL.load(Ordering::Relaxed) && streak.calm < CALM_TICKS;
+            let waiting = WAIT_FOR_REFILL.load(Ordering::Relaxed)
+                && streak.calm < CALM_TICKS
+                && !after_delete;
             // The ratio trigger runs beside a snapshot, as it always has, so
             // that a server that saves all the time is still compacted; the
             // slab-waste one waits for the snapshot's old values to be freed.
             if waiting || (trigger == Trigger::SlabWaste && snapshotting()) {
                 return false;
             }
+            streak.deleted = None;
             let started = Instant::now();
             let got = compact(store);
             PASSES.fetch_add(1, Ordering::Relaxed);
@@ -1011,7 +1127,9 @@ fn compact_shard(shard: &Shard, regions: &[usize], pacer: &mut Pacer, calm: &Cal
             drop(old);
         }
         if let Some(rest) = pacer.worked(started.elapsed(), cycle_max()) {
-            std::thread::sleep(rest);
+            if !pacer.server_quiet() {
+                std::thread::sleep(rest);
+            }
             // Switched off while asleep: the rest of the shard can wait.
             if !enabled() {
                 return moved;
@@ -1031,6 +1149,9 @@ fn compact_shard(shard: &Shard, regions: &[usize], pacer: &mut Pacer, calm: &Cal
 struct Pacer {
     worked: Duration,
     owed: Duration,
+    /// The commands served when the count last moved, and since when it
+    /// has not.
+    still: Option<(u64, Instant)>,
 }
 
 impl Pacer {
@@ -1049,6 +1170,19 @@ impl Pacer {
         }
         self.worked = Duration::ZERO;
         Some(std::mem::take(&mut self.owed)).filter(|rest| !rest.is_zero())
+    }
+
+    /// Whether the server has served no command for [`QUIET_REST`]: asked
+    /// once a quantum, when a rest is owed.
+    fn server_quiet(&mut self) -> bool {
+        let served = crate::stats::TOTAL_COMMANDS_PROCESSED.total();
+        match self.still {
+            Some((seen, since)) if seen == served => since.elapsed() >= QUIET_REST,
+            _ => {
+                self.still = Some((served, Instant::now()));
+                false
+            }
+        }
     }
 }
 
@@ -2163,6 +2297,74 @@ mod tests {
             passes + 1,
             "a pass ran a tick after one cut short"
         );
+        assert!(streak.calm < CALM_TICKS);
+        check(&store, &INLINE);
+    }
+
+    /// Commands served as the streaks of [`after_a_delete_a_pass_waits_only_for_a_quiet_server`]
+    /// see them, and nothing waiting to be freed: the process's own count
+    /// moves with every other test's commands.
+    static SERVED: AtomicU64 = AtomicU64::new(0);
+
+    fn served() -> (u64, u64) {
+        (SERVED.load(Ordering::Relaxed), 0)
+    }
+
+    /// After a delete, with deletes and refills waited out as in the server:
+    /// no pass while commands keep coming (each look a [`QUICK_LOOK`] apart,
+    /// reading the count alone), none once what is in the slabs has grown
+    /// back by a [`REFILL`]th of them, and one at the first look that finds
+    /// the server quiet, without waiting for [`CALM_TICKS`].
+    #[test]
+    fn after_a_delete_a_pass_waits_only_for_a_quiet_server() {
+        let _setup = Setup::new();
+        let store = sparse_store(&INLINE);
+        WAIT_FOR_REFILL.store(true, Ordering::Relaxed);
+        let passes = PASSES.load(Ordering::Relaxed);
+        let mut streak = Streak::new();
+        streak.activity = served;
+        // The last tick saw far more in the slabs than this one will.
+        let fill = value_slab::fill();
+        streak.live_before = Some(fill.others_bytes + fill.slab_bytes);
+        streak.commands_seen = Some(SERVED.load(Ordering::Relaxed));
+        // Busy: a thousand commands since the last look.
+        SERVED.fetch_add(1000, Ordering::Relaxed);
+        assert_eq!(stepped(&store, &mut streak), QUICK_LOOK);
+        assert!(streak.deleted.is_some(), "the delete not seen");
+        assert_eq!(streak.calm, 0);
+        for _ in 0..4 {
+            SERVED.fetch_add(QUIET_COMMANDS, Ordering::Relaxed);
+            assert_eq!(stepped(&store, &mut streak), QUICK_LOOK);
+        }
+        assert_eq!(
+            PASSES.load(Ordering::Relaxed),
+            passes,
+            "a pass started while commands kept coming"
+        );
+        // Quiet, but filled again since the delete: the writes took the
+        // room, and the thread goes back to its ticks.
+        let fill = value_slab::fill();
+        streak.deleted = Some(fill.others_bytes.saturating_sub(fill.slab_bytes / 8));
+        assert_eq!(stepped(&store, &mut streak), TICK);
+        assert!(
+            streak.deleted.is_none(),
+            "a refill left the delete waited on"
+        );
+        assert_eq!(
+            PASSES.load(Ordering::Relaxed),
+            passes,
+            "a pass started after a refill"
+        );
+        // Quiet after a delete: a pass at once. Other tests' values come and
+        // go in the same slabs, and may look like a refill between two
+        // looks: a few tries.
+        let started = (0..20).any(|_| {
+            streak.deleted = Some(value_slab::fill().others_bytes);
+            stepped(&store, &mut streak);
+            PASSES.load(Ordering::Relaxed) > passes
+        });
+        assert!(started, "no pass on a quiet server after a delete");
+        assert!(streak.deleted.is_none());
         assert!(streak.calm < CALM_TICKS);
         check(&store, &INLINE);
     }
