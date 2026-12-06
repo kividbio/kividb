@@ -301,12 +301,7 @@ pub async fn handle_replica_connection_uring(
                     while let Some((consumed, cmd)) =
                         crate::resp::parse::parse_resp_command(&ack_buf[parse_offset..])
                     {
-                        if cmd.len() == 3
-                            && cmd[0].eq_ignore_ascii_case(b"REPLCONF")
-                            && cmd[1].eq_ignore_ascii_case(b"ACK")
-                            && let Ok(s) = std::str::from_utf8(cmd[2])
-                            && let Ok(offset) = s.parse::<u64>()
-                        {
+                        if let Some(offset) = crate::replication::replica_client::ack_offset(&cmd) {
                             // Out of the writes' order: see `HubTx::send_ack`.
                             let _ = hub_tx.send_ack(replica_id, offset);
                         }

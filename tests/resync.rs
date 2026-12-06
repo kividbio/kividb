@@ -5927,6 +5927,31 @@ fn a_link_from_the_same_replica_process_takes_the_place_of_the_earlier_one() {
     }
 }
 
+/// A replica that acknowledges in Redis 7's and Valkey's form,
+/// `REPLCONF ACK <offset> FACK <aof offset>`, is counted by `WAIT` by the
+/// offset (here a stand-in replica that acknowledges past the stream).
+#[test]
+fn wait_counts_a_replica_that_acknowledges_with_fack() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "a", "1"]).ok());
+        let mut stand_in = master.conn();
+        assert!(stand_in.cmd(&["REPLCONF", "listening-port", "1"]).ok());
+        send_only(&mut stand_in, &["PSYNC", "?", "-1"]);
+        let mut line = String::new();
+        stand_in.reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("+FULLRESYNC"), "{io}: {line}");
+        assert!(m.cmd(&["SET", "b", "2"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "300"]).i(), 0, "{io}");
+        send_only(
+            &mut stand_in,
+            &["REPLCONF", "ACK", "1000000000000", "FACK", "1000000000000"],
+        );
+        assert_eq!(m.cmd(&["WAIT", "1", "5000"]).i(), 1, "{io}");
+    }
+}
+
 /// `CONFIG SET appendonly yes` on a replica: from the moment the AOF is on
 /// until its checkpoint has written the dataset out, the replica repeats
 /// the offset it last acknowledged; then it acknowledges again.

@@ -324,8 +324,8 @@ pub struct ReplState {
     replica_node_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
     /// Master side: by replica link, the run id of the replica it came from
     /// (`REPLCONF run-id`, replicas of this release and later) and the port
-    /// it announced. Two links with the same are the same replica: the
-    /// newer one takes the older one's place (`supersede_links`).
+    /// it announced. Two links with the same are the same replica: the one
+    /// that started later takes the other's place (`supersede_links`).
     replica_run_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
     /// What the replication client needs to ask of the cluster layer; see
     /// [`ClusterLink`]. Not set outside cluster mode.
@@ -871,7 +871,7 @@ impl ReplState {
     /// The other links registered from the replica link `replica_id` came
     /// from (the same run id and port): none for a replica that gave no run
     /// id.
-    fn earlier_links_of(&self, replica_id: u64) -> Vec<u64> {
+    fn other_links_of(&self, replica_id: u64) -> Vec<u64> {
         let ids = self.replica_run_ids.lock();
         let Some(run_id) = ids.get(&replica_id) else {
             return Vec::new();
@@ -4661,7 +4661,6 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             ReplicaState::Online,
                         );
                         let _ = progress.queue.set(Arc::clone(&registration.pending_bytes));
-                        supersede_links(&state, &mut channel_replicas, registration.replica_id);
                         // The imports under way first, as they stand at the
                         // end of what it missed (#741): what it knew of
                         // those that ended meanwhile goes, and those begun
@@ -4740,11 +4739,19 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             soft_armed: false,
                             slot_imports: registration.slot_imports,
                         });
+                        let replica_id = registration.replica_id;
                         if reply.send(Ok(())).is_err() {
                             // The connection went away while it was asking.
                             if let Some(gone) = channel_replicas.pop() {
                                 forget_replica(&state, gone.id);
                             }
+                        } else {
+                            supersede_links(
+                                &state,
+                                &mut channel_replicas,
+                                &mut leaving,
+                                replica_id,
+                            );
                         }
                     }
                     None => {
@@ -4891,7 +4898,6 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     // through it.
                     let progress = state.register_replica(replica_id, peer_ip, peer_port, base);
                     let _ = progress.queue.set(Arc::clone(&pending_bytes));
-                    supersede_links(&state, &mut channel_replicas, replica_id);
                     // The imports under way as the dataset it is sent has
                     // them, ahead of the writes that follow it (#741).
                     // The claim of slots this master took over first, then
@@ -4926,6 +4932,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         slot_imports,
                     });
                     log_info!("Replication: Channel replica registered: {addr}");
+                    supersede_links(&state, &mut channel_replicas, &mut leaving, replica_id);
                 }
 
                 HubMsg::SlotImports { live, sync } => {
@@ -5104,9 +5111,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             // need a full resync to catch back up. What is in its
                             // queue is let go of rather than sent: see
                             // `ReplicaQueue::abandon`.
-                            replica.pending_bytes.abandon();
-                            leaving.push(Arc::clone(&replica.pending_bytes));
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                             if over_soft_too_long && now_pending <= limit {
                                 log_warn!(
                                     "Replication: Channel replica {} has had {now_pending} bytes \
@@ -5377,32 +5382,57 @@ pub async fn request_continuation(
     }
 }
 
-/// A replica fed through a channel (every replica today; the socket-backed
-/// list above is legacy).
-/// A replica registered again (link `replica_id`) while links of the same
-/// replica (run id and port) are still registered: those are let go of, as a replica
-/// over its queue limit is (their forwarders end with their queues, and so
-/// do their connections). Each replica is then counted once, by its newest
-/// link: by `WAIT`, a shutdown's wait, `connected_slaves`, `INFO`'s replica
-/// lines and `min-replicas-to-write`. The newest, because the replica has
-/// moved on to it: it reads what is sent on that one only, and what
-/// it acknowledged on them is carried by the new link's own first
-/// acknowledgement where that still holds (the same stream).
-fn supersede_links(state: &ReplState, channel_replicas: &mut Vec<ChannelReplica>, replica_id: u64) {
-    for earlier in state.earlier_links_of(replica_id) {
-        channel_replicas.retain(|r| {
-            if r.id == earlier {
-                log_info!(
-                    "Replication: Replica {} connected again: its earlier link is closed",
-                    r.addr
-                );
-            }
-            r.id != earlier
-        });
-        forget_replica(state, earlier);
-    }
+/// The hub lets go of a replica whose connection may still be running (its
+/// queue over its limit, or a newer link of the same replica): what is in
+/// its queue is not to be sent ([`ReplicaQueue::abandon`]), and is kept in
+/// `leaving`, out of `maxmemory` like any replica's queue, until its
+/// forwarder has let go of it. The caller drops the replica's `tx`, which
+/// ends its forwarder and so its connection.
+fn let_go(state: &ReplState, replica: &ChannelReplica, leaving: &mut Vec<Arc<ReplicaQueue>>) {
+    replica.pending_bytes.abandon();
+    leaving.push(Arc::clone(&replica.pending_bytes));
+    forget_replica(state, replica.id);
 }
 
+/// Link `replica_id` has registered, and is in `channel_replicas`. Of the
+/// links of the same replica (run id and port) fed here, all but the one
+/// that started last (the highest link id: ids are taken as connections
+/// turn into replica links) are let go of ([`let_go`]): the earlier links,
+/// or this one, if it started before a link already registered (an older
+/// link whose full sync was cut after a newer one had continued). A link
+/// of the same replica registered but not yet fed here (its full sync
+/// still being cut) is looked at when it is. Each replica is then counted
+/// once, by its newest link: by `WAIT`, a shutdown's wait,
+/// `connected_slaves`, `INFO`'s replica lines and `min-replicas-to-write`.
+/// The newest, because the replica reads what is sent on that one only,
+/// and what it acknowledged on the others is carried by the new link's own
+/// first acknowledgement where that still holds (the same stream).
+fn supersede_links(
+    state: &ReplState,
+    channel_replicas: &mut Vec<ChannelReplica>,
+    leaving: &mut Vec<Arc<ReplicaQueue>>,
+    replica_id: u64,
+) {
+    let others = state.other_links_of(replica_id);
+    if others.is_empty() {
+        return;
+    }
+    let newest = others.iter().copied().fold(replica_id, u64::max);
+    channel_replicas.retain(|r| {
+        let goes = r.id != newest && (r.id == replica_id || others.contains(&r.id));
+        if goes {
+            log_info!(
+                "Replication: Replica {} has a newer link: this one is closed",
+                r.addr
+            );
+            let_go(state, r, leaving);
+        }
+        !goes
+    });
+}
+
+/// A replica fed through a channel (every replica today; the socket-backed
+/// list above is legacy).
 struct ChannelReplica {
     id: u64,
     addr: String,
@@ -5668,12 +5698,20 @@ pub fn report_replicas_at_shutdown(
                  ({waited} ms); it can be continued after the restart"
             );
         } else {
+            let acked = p.acked.load(Ordering::Relaxed);
+            let at = if acked < p.base {
+                format!(
+                    "it has acknowledged no offset since its link began at offset {}, of {end}",
+                    p.base
+                )
+            } else {
+                format!("it is at offset {acked} of {end}")
+            };
             log_warn!(
                 "Replication: Shutdown: replica {addr} did not acknowledge the end of the stream \
-                 within shutdown-timeout ({} s): it is at offset {} of {end}; it will be sent \
-                 the dataset after the restart",
+                 within shutdown-timeout ({} s): {at}; it will be sent the dataset after the \
+                 restart",
                 state.shutdown_timeout_secs.load(Ordering::Relaxed),
-                p.acked.load(Ordering::Relaxed)
             );
         }
     }
@@ -7913,6 +7951,122 @@ mod replication_invariants_tests {
         drop(rx);
         assert_eq!(pending.memory(), 0);
         assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A link of a replica that registers again takes the earlier link's
+    /// place: the earlier one's queue (here a megabyte, as a full sync's
+    /// can be) is let go of, not sent, and stays out of `maxmemory` until
+    /// its forwarder has dropped it.
+    #[tokio::test]
+    async fn a_superseded_link_keeps_its_queue_out_of_maxmemory_until_it_is_freed() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let run_id = Some("ab".repeat(20));
+        state.note_replica_run_id(9101, run_id.clone(), Some(7000));
+        state.note_replica_run_id(9102, run_id, Some(7000));
+        let old = Arc::new(ReplicaQueue::default());
+        let old_rx = QueueRx::new(register_syncing(&hub, 9101, &old), Arc::clone(&old))
+            .publishing_to(&state);
+        await_connected(&state, 1).await;
+        write_alone(&hub, vec![8u8; 1 << 20]);
+        barrier(&hub).await;
+        let queued = old.memory();
+        assert!(queued >= 1 << 20);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+
+        // Registered at the stream's end, as a full sync cut now would be.
+        let new = Arc::new(ReplicaQueue::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ReplPayload>();
+        hub.send(HubMsg::RegisterChannel {
+            addr: "replica-9102".into(),
+            peer_ip: "127.0.0.1".into(),
+            peer_port: 7000,
+            tx,
+            replica_id: 9102,
+            pending_bytes: Arc::clone(&new),
+            base: 1 << 20,
+            slot_imports: false,
+        })
+        .unwrap();
+        let _new_rx = QueueRx::new(rx, Arc::clone(&new)).publishing_to(&state);
+        barrier(&hub).await;
+        assert!(
+            state.replica(9101).is_none(),
+            "the earlier link is let go of"
+        );
+        assert!(state.replica(9102).is_some());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+        assert!(old.abandoned(), "its queue is not to be sent");
+        assert_eq!(
+            state.replica_queued_memory.load(Ordering::Relaxed),
+            queued,
+            "its queue is still left out of maxmemory"
+        );
+
+        drop(old_rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// Of two links of one replica, the one that started later stays,
+    /// whichever registers last: an earlier link whose full sync was cut
+    /// after the later one had registered is let go of.
+    #[tokio::test]
+    async fn a_link_that_started_earlier_does_not_take_a_later_ones_place() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let run_id = Some("cd".repeat(20));
+        state.note_replica_run_id(9201, run_id.clone(), Some(7001));
+        state.note_replica_run_id(9202, run_id, Some(7001));
+        let later = Arc::new(ReplicaQueue::default());
+        let _later_rx = QueueRx::new(register_syncing(&hub, 9202, &later), Arc::clone(&later));
+        await_connected(&state, 1).await;
+        let earlier = Arc::new(ReplicaQueue::default());
+        let _earlier_rx =
+            QueueRx::new(register_syncing(&hub, 9201, &earlier), Arc::clone(&earlier));
+        barrier(&hub).await;
+        assert!(state.replica(9202).is_some());
+        assert!(state.replica(9201).is_none());
+        assert!(earlier.abandoned());
+        assert!(!later.abandoned());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+    }
+
+    /// Links of replicas with different run ids, or the same run id and
+    /// another port, are different replicas.
+    #[tokio::test]
+    async fn links_of_different_replicas_are_all_kept() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        state.note_replica_run_id(9301, Some("ef".repeat(20)), Some(7002));
+        state.note_replica_run_id(9302, Some("ef".repeat(20)), Some(7003));
+        state.note_replica_run_id(9303, Some("01".repeat(20)), Some(7002));
+        let mut rxs = Vec::new();
+        for id in [9301, 9302, 9303, 9304] {
+            let queue = Arc::new(ReplicaQueue::default());
+            rxs.push(QueueRx::new(register_syncing(&hub, id, &queue), queue));
+        }
+        await_connected(&state, 4).await;
+        barrier(&hub).await;
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 4);
+    }
+
+    /// `REPLCONF ACK <offset>`, and Redis 7's and Valkey's
+    /// `REPLCONF ACK <offset> FACK <aof offset>`, carry the offset.
+    #[test]
+    fn an_ack_with_fack_carries_its_offset() {
+        let ack = |args: &[&str]| {
+            let cmd: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+            super::replica_client::ack_offset(&cmd)
+        };
+        assert_eq!(ack(&["REPLCONF", "ACK", "120"]), Some(120));
+        assert_eq!(ack(&["replconf", "ack", "120"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "FACK", "100"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "fack", "0"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "x"]), None);
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "OTHER", "1"]), None);
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "FACK"]), None);
+        assert_eq!(ack(&["REPLCONF", "GETACK", "*"]), None);
     }
 
     #[test]

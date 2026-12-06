@@ -2452,6 +2452,19 @@ async fn send_command(
 /// The most a replica may have sent that is not yet a whole `REPLCONF ACK`.
 pub(crate) const ACK_PENDING_MAX: usize = 64 * 1024;
 
+/// The offset a replica's `REPLCONF ACK <offset>` carries, or `None` if
+/// `cmd` is not one. Redis 7 and later, and Valkey, send
+/// `REPLCONF ACK <offset> FACK <aof offset>`: the offset is taken, and the
+/// `FACK` part, which says how far that replica's AOF is synced, is not
+/// read.
+pub(crate) fn ack_offset(cmd: &[&[u8]]) -> Option<u64> {
+    let form = cmd.len() == 3 || (cmd.len() == 5 && cmd[3].eq_ignore_ascii_case(b"FACK"));
+    if !form || !cmd[0].eq_ignore_ascii_case(b"REPLCONF") || !cmd[1].eq_ignore_ascii_case(b"ACK") {
+        return None;
+    }
+    std::str::from_utf8(cmd[2]).ok()?.parse::<u64>().ok()
+}
+
 /// What woke the stream's loop while it waited for its master.
 enum Woke {
     /// Bytes of the stream, this many; none if the master closed the link.
@@ -3303,13 +3316,7 @@ where
                     while let Some((consumed, cmd)) =
                         crate::resp::parse::parse_resp_command(&buf[pos..])
                     {
-                        // REPLCONF ACK <offset>
-                        if cmd.len() == 3
-                            && cmd[0].eq_ignore_ascii_case(b"REPLCONF")
-                            && cmd[1].eq_ignore_ascii_case(b"ACK")
-                            && let Ok(s) = std::str::from_utf8(cmd[2])
-                            && let Ok(offset) = s.parse::<u64>()
-                        {
+                        if let Some(offset) = ack_offset(&cmd) {
                             // Out of the writes' order: see `HubTx::send_ack`.
                             let _ = hub_tx_ack.send_ack(replica_id, offset);
                         }
