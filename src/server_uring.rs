@@ -1843,6 +1843,11 @@ pub async fn handle_client(
         // dispatch again (`exec_waits_for_scripts`).
         #[cfg(feature = "lua")]
         let mut exec_waits: Option<crate::tag_locks::ExecWaits> = None;
+        // A script that runs alone sent back to wait for the scripts running
+        // beside others: what it waits with, for its dispatch again
+        // (`lua_vm_blocking::run_lua_vm_blocking`).
+        #[cfg(feature = "lua")]
+        let mut script_waits: Option<crate::tag_locks::ExecWaits> = None;
         // What is due before the next command (`output_limits::REDISPATCH`,
         // `WATCH`). REDISPATCH: the next turn dispatches the command of this
         // one again: a parked command resumed, or a write a pause sent back
@@ -2118,8 +2123,53 @@ pub async fn handle_client(
                         env,
                         aof_enabled,
                         resp_version & RESP_VERSION,
+                        &mut script_waits,
                     )
                     .await;
+                    // Sent back to wait for the scripts running beside others: asleep,
+                    // as an `EXEC` (`exec_waits_for_scripts`); dispatched again after.
+                    #[cfg(feature = "lua")]
+                    if crate::lua_vm_blocking::waits_for_scripts_beside(&response) {
+                        let waits = script_waits
+                            .take()
+                            .expect("a script sent back holds what it waits with");
+                        if std::mem::take(&mut aof_wait) {
+                            crate::aof::written(&aof_tx).await;
+                        }
+                        let limit = crate::server::HardLimit::new(
+                            pubsub.limits(),
+                            subscriptions.is_some(),
+                            out_buf.len() + carried.len() - carried_from + unpresented,
+                            client_id,
+                        );
+                        match Box::pin(exec_waits_for_scripts(
+                            waits,
+                            Asleep {
+                                stream: &stream,
+                                write_guard: &write_guard,
+                                out_buf: &mut out_buf,
+                                subscriptions: subscriptions.as_ref(),
+                                watch: &peer_watch,
+                                carried: &mut carried,
+                                carried_from,
+                                held_elsewhere: parse_buf.len() - (parse_offset + consumed),
+                                activity: &activity,
+                                limit,
+                            },
+                        ))
+                        .await
+                        {
+                            Some(waits) => {
+                                script_waits = Some(waits);
+                                due |= crate::output_limits::REDISPATCH;
+                                continue;
+                            }
+                            None => {
+                                quit_requested = true;
+                                break;
+                            }
+                        }
+                    }
                     // A script that got past a `CLIENT PAUSE` before it was
                     // set, and did not run (`pause::HELD_IN_GATE`): read
                     // again, and held by the pause check.
@@ -3807,6 +3857,7 @@ pub async fn handle_client(
                                 env,
                                 aof_enabled,
                                 resp_version & RESP_VERSION,
+                                &mut script_waits,
                             )
                             .await
                         } else {
@@ -3907,6 +3958,50 @@ pub async fn handle_client(
                     result
                 }
             };
+            // Sent back to wait for the scripts running beside others: asleep,
+            // as an `EXEC` (`exec_waits_for_scripts`); dispatched again after.
+            #[cfg(feature = "lua")]
+            if crate::lua_vm_blocking::waits_for_scripts_beside(&response) {
+                let waits = script_waits
+                    .take()
+                    .expect("a script sent back holds what it waits with");
+                if std::mem::take(&mut aof_wait) {
+                    crate::aof::written(&aof_tx).await;
+                }
+                let limit = crate::server::HardLimit::new(
+                    pubsub.limits(),
+                    subscriptions.is_some(),
+                    out_buf.len() + carried.len() - carried_from + unpresented,
+                    client_id,
+                );
+                match Box::pin(exec_waits_for_scripts(
+                    waits,
+                    Asleep {
+                        stream: &stream,
+                        write_guard: &write_guard,
+                        out_buf: &mut out_buf,
+                        subscriptions: subscriptions.as_ref(),
+                        watch: &peer_watch,
+                        carried: &mut carried,
+                        carried_from,
+                        held_elsewhere: parse_buf.len() - (parse_offset + consumed),
+                        activity: &activity,
+                        limit,
+                    },
+                ))
+                .await
+                {
+                    Some(waits) => {
+                        script_waits = Some(waits);
+                        due |= crate::output_limits::REDISPATCH;
+                        continue;
+                    }
+                    None => {
+                        quit_requested = true;
+                        break;
+                    }
+                }
+            }
             // A write that got past a `CLIENT PAUSE` before it was set, and
             // went no further (`pause::HELD_IN_GATE`): read again, and held.
             if crate::pause::is_held(&response) {

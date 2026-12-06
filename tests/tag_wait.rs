@@ -1042,6 +1042,95 @@ fn an_exec_whose_client_goes_while_it_waits_uring() {
     an_exec_whose_client_goes_while_it_waits("uring");
 }
 
+/// Runs alone (no keys): sets `ARGV[1]`.
+const SETS_ALONE: &str = "redis.call('SET', ARGV[1], 'ran') return 1";
+
+/// The `scripts_run_alone_*` counts of `INFO stats`, summed.
+fn scripts_run_alone(c: &mut Conn) -> u64 {
+    let V::Str(text) = c.cmd(&["INFO", "stats"]) else {
+        panic!("INFO did not answer with text")
+    };
+    text.lines()
+        .filter_map(|line| line.strip_prefix("scripts_run_alone_"))
+        .filter_map(|rest| rest.split_once(':'))
+        .map(|(_, n)| n.trim().parse::<u64>().unwrap())
+        .sum()
+}
+
+/// Scripts that run alone, sent while a script beside others is held, wait
+/// for it asleep on their connections: one whose client goes, and one whose
+/// client is killed, run nothing and leave nothing waiting; one whose client
+/// stays runs once it has ended, and is counted once in `INFO`.
+fn an_alone_script_whose_client_goes_while_it_waits(io: &str) {
+    let server = Server::start(io, 4);
+    let mut c = server.conn();
+    let sha = quick_script(&mut c, &["a"]);
+    let script = start_held_script(&server, &sha, "a", "after");
+    let alone_before = scripts_run_alone(&mut free_conn(&server));
+    let evals_before = free_conn(&server).info("commandstats", "cmdstat_eval");
+
+    let mut closed = free_conn(&server);
+    closed.send(&["EVAL", SETS_ALONE, "0", "gone:closed"]);
+    let mut killed = free_conn(&server);
+    let V::Int(id) = killed.cmd(&["CLIENT", "ID"]) else {
+        panic!("CLIENT ID")
+    };
+    killed.send(&["EVAL", SETS_ALONE, "0", "gone:killed"]);
+    let mut stays = free_conn(&server);
+    stays.send(&["EVAL", SETS_ALONE, "0", "stays"]);
+    std::thread::sleep(Duration::from_millis(50));
+    drop(closed);
+    assert_eq!(
+        free_conn(&server).cmd(&["CLIENT", "KILL", "ID", &id.to_string()]),
+        V::Int(1)
+    );
+    // Gone while their scripts still waited, if the held script is held
+    // still: those scripts are not to run.
+    let gone_while_waiting = server.holding();
+    let (reply, _) = script.join().unwrap();
+    assert_eq!(reply, V::Int(1));
+    assert_eq!(stays.read(), V::Int(1));
+
+    let asked = Instant::now();
+    if gone_while_waiting {
+        assert_eq!(
+            c.cmd(&["EXISTS", "gone:closed", "gone:killed"]),
+            V::Int(0),
+            "{io}: the script of a client that went while it waited ran"
+        );
+        // Each script run once, and counted once: the one that stayed.
+        assert_eq!(scripts_run_alone(&mut c) - alone_before, 1, "{io}");
+        let evals = c.info("commandstats", "cmdstat_eval");
+        let calls = |s: &str| -> u64 {
+            s.split(',')
+                .find_map(|kv| kv.strip_prefix("calls="))
+                .map_or(0, |n| n.parse().unwrap())
+        };
+        assert_eq!(calls(&evals) - calls(&evals_before), 1, "{io}: {evals}");
+    }
+    // Nothing is left waiting: a script runs beside others at once, and an
+    // `EXEC` runs.
+    assert_eq!(
+        c.cmd(&["EVALSHA", &sha, "1", "{a}:k", "again", "no-stall"]),
+        V::Int(1)
+    );
+    assert_eq!(c.cmd(&["MULTI"]), V::Str("OK".into()));
+    assert_eq!(c.cmd(&["SET", "{a}:k", "free"]), V::Str("QUEUED".into()));
+    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Str("OK".into())]));
+    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert_eq!(c.info("clients", "blocked_clients"), "0");
+}
+
+#[test]
+fn an_alone_script_whose_client_goes_while_it_waits_tokio() {
+    an_alone_script_whose_client_goes_while_it_waits("tokio");
+}
+
+#[test]
+fn an_alone_script_whose_client_goes_while_it_waits_uring() {
+    an_alone_script_whose_client_goes_while_it_waits("uring");
+}
+
 /// An `EXEC` that waited for a script and is then held by a `CLIENT PAUSE`
 /// set meanwhile runs once the pause ends, not before, and whole. As in
 /// `a_waiting_write_is_then_held_by_a_pause`, a round counts only if the

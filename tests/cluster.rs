@@ -1125,6 +1125,114 @@ fn a_script_uses_only_keys_this_node_serves() {
     assert!(here.conn().cmd(&["FCALL", "loose", "1", &mine]).is_ok());
 }
 
+/// A script that runs alone, sent with `ASKING` for a key of a slot this
+/// node imports, while a script runs beside others here: it waits for that
+/// script, asleep, and then runs here, as `ASKING` says, rather than being
+/// sent to the slot's owner. On both I/O loops.
+#[cfg(feature = "lua")]
+fn asking_script_waits_for_scripts_beside(io: &str) {
+    let start = || {
+        Node::start_with_env(
+            &["--io-model", io, "--threads", "4"],
+            &[("KIVIDB_TEST_KEEP_FAST_SCRIPTS", "1")],
+        )
+    };
+    let (nodes, ranges) = form_cluster_of(vec![start(), start()]);
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let imported = key_in(ranges[0].0..=ranges[0].1, "imported");
+    let slot = slot_of(&imported).to_string();
+    let r = b
+        .conn()
+        .cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &a.id()]);
+    assert!(r.is_ok(), "{r:?}");
+    // Counts to ARGV[1], then writes its key: beside others, as it keeps to it.
+    let counts = "local n = 0 for i = 1, tonumber(ARGV[1]) do n = n + 1 end \
+                  redis.call('SET', KEYS[1], n) return n";
+    let long_key = key_in(ranges[1].0..=ranges[1].1, "long");
+    let mut c = b.conn();
+    let sha = c.cmd(&["SCRIPT", "LOAD", counts]).text();
+    for _ in 0..4 {
+        assert_eq!(c.cmd(&["EVALSHA", &sha, "1", &long_key, "1"]), Resp::Int(1));
+    }
+    let port = b.port;
+    let long = {
+        let (sha, key) = (sha.clone(), long_key.clone());
+        std::thread::spawn(move || {
+            Conn::connect(port).cmd(&["EVALSHA", &sha, "1", &key, "100000000000"])
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    // A connection on a worker the long script leaves free: the first of
+    // several to answer.
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..16 {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut s = Conn::connect(port);
+            if s.cmd(&["PING"]) == Resp::Simple("PONG".into()) {
+                let _ = tx.send(s);
+            }
+        });
+    }
+    let mut asker = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a connection answered");
+    assert_eq!(asker.cmd(&["ASKING"]), Resp::Simple("OK".into()));
+    // Runs alone: its key is not one it names as `KEYS[n]` where it uses it.
+    let alone = "local k = KEYS[1] redis.call('SET', k, ARGV[1]) return 1";
+    let sent = {
+        let imported = imported.clone();
+        std::thread::spawn(move || {
+            let reply = asker.cmd(&["EVAL", alone, "1", &imported, "here"]);
+            (reply, Instant::now())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let killed_at = Instant::now();
+    let mut killed = false;
+    for _ in 0..64 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Conn::connect(port).cmd(&["SCRIPT", "KILL"]));
+        });
+        if rx.recv_timeout(Duration::from_millis(500)) == Ok(Resp::Simple("OK".into())) {
+            killed = true;
+            break;
+        }
+    }
+    assert!(killed, "{io}: SCRIPT KILL never answered OK");
+    let reply = long.join().unwrap();
+    assert!(
+        reply.err().is_some_and(|e| e.contains("killed")),
+        "{reply:?}"
+    );
+    let (reply, at) = sent.join().unwrap();
+    assert_eq!(
+        reply,
+        Resp::Int(1),
+        "{io}: ASKING was not kept for the script"
+    );
+    assert!(
+        at >= killed_at,
+        "{io}: the script did not wait for the long one"
+    );
+    let mut check = b.conn();
+    assert_eq!(check.cmd(&["ASKING"]), Resp::Simple("OK".into()));
+    assert_eq!(check.cmd(&["GET", &imported]), Resp::Bulk(b"here".to_vec()));
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn an_asking_script_runs_here_after_waiting_for_scripts_beside() {
+    asking_script_waits_for_scripts_beside("tokio");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn an_asking_script_runs_here_after_waiting_for_scripts_beside_uring() {
+    asking_script_waits_for_scripts_beside("uring");
+}
+
 /// A script whose `KEYS` carry several hash tags (#871): on a cluster node,
 /// tags of different slots are refused with `CROSSSLOT` before the script
 /// runs, as any command's keys are; tags of one slot are let through, run

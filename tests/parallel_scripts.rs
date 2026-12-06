@@ -2147,7 +2147,9 @@ fn long_script_and_scripts_that_run_alone(io: &str, long_alone: bool) {
         } else {
             from_fresh_connections(port, 32, &["GET", "plain"], started)
         };
-        std::thread::sleep(Duration::from_millis(400));
+        // Long enough for a connection on every worker that reads its
+        // connections to be answered, on a loaded machine too.
+        std::thread::sleep(Duration::from_millis(2000));
         let killed_at = started.elapsed();
         let kills = from_fresh_connections(port, 32, &["SCRIPT", "KILL"], started);
 
@@ -2269,6 +2271,126 @@ fn scripts_that_run_alone_wait_for_a_long_script_alone() {
 #[test]
 fn scripts_that_run_alone_wait_for_a_long_script_alone_uring() {
     long_script_and_scripts_that_run_alone("uring", true);
+}
+
+/// Scripts counted among those running beside others that then run alone
+/// (`lua-parallel-scripts tags` set after they were counted, before they
+/// ran; `KIVIDB_TEST_COUNTED_HOLD` holds them there): each takes the command
+/// gate in turn, and none waits for another. All of them end, and an
+/// `EXEC`, a `DBSIZE` and a script beside others are then answered at once.
+fn counted_scripts_that_run_alone(io: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("hold");
+    let hold_env = format!("@env:KIVIDB_TEST_COUNTED_HOLD={}", hold.display());
+    let server = Server::start(&[
+        "--io-model",
+        io,
+        "@env:KIVIDB_TEST_KEEP_FAST_SCRIPTS=1",
+        &hold_env,
+    ]);
+    let port = server.port;
+    let mut c = server.conn();
+    let V::Str(sha) = c.cmd(&["SCRIPT", "LOAD", COUNTS_BESIDE]) else {
+        panic!("SCRIPT LOAD did not answer with a digest")
+    };
+    made_quick(&mut c, &["EVALSHA", &sha, "1", "held:0", "1"]);
+    let before = script_counts(&mut c);
+    assert_eq!(c.cmd(&["EVALSHA", &sha, "1", "held:0", "1"]), V::Int(1));
+    assert_eq!(
+        script_counts(&mut c)["scripts_run_beside_others"] - before["scripts_run_beside_others"],
+        1
+    );
+    let alone = |counts: &std::collections::BTreeMap<String, u64>| -> u64 {
+        counts
+            .iter()
+            .filter(|(name, _)| name.starts_with("scripts_run_alone_"))
+            .map(|(_, n)| *n)
+            .sum()
+    };
+    let alone_before = alone(&script_counts(&mut c));
+
+    std::fs::write(&hold, b"").unwrap();
+    // Each counts about 20 ms, on a key of its own: no turn is shared.
+    let held: Vec<_> = (0..6)
+        .map(|i| {
+            let sha = sha.clone();
+            std::thread::spawn(move || {
+                let key = format!("held:{}", i + 1);
+                timed(|| {
+                    Conn::connect(port).cmd(&[
+                        "EVALSHA",
+                        &sha,
+                        "1",
+                        &key,
+                        "300000",
+                        "counted-hold:1",
+                    ])
+                })
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    // From a connection on a worker the held scripts leave free: under
+    // io_uring a connection stays on the worker that accepted it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..16 {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut s = Conn::connect(port);
+            s.writer
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let _ = tx.send(s.cmd(&["CONFIG", "SET", "lua-parallel-scripts", "tags"]));
+        });
+    }
+    let set = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("CONFIG SET answered");
+    assert!(set.ok(), "{set:?}");
+    std::fs::remove_file(&hold).unwrap();
+
+    for h in held {
+        let (reply, took) = h.join().unwrap();
+        assert_eq!(reply, V::Int(300000), "{io}");
+        assert!(
+            took < Duration::from_secs(20),
+            "{io}: a held script took {took:?}"
+        );
+    }
+    let alone_after = alone(&script_counts(&mut c));
+    eprintln!(
+        "{io}: {} of the six ran alone after they were counted",
+        alone_after - alone_before
+    );
+    assert!(
+        alone_after - alone_before >= 2,
+        "{io}: {alone_before} -> {alone_after}"
+    );
+    let asked = Instant::now();
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["INCR", "after"]), V::Str("QUEUED".into()));
+    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Int(1)]));
+    assert!(matches!(c.cmd(&["DBSIZE"]), V::Int(_)));
+    assert!(
+        c.cmd(&["CONFIG", "SET", "lua-parallel-scripts", "yes"])
+            .ok()
+    );
+    assert_eq!(c.cmd(&["EVALSHA", &sha, "1", "held:0", "1"]), V::Int(1));
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+}
+
+#[test]
+fn counted_scripts_that_run_alone_take_the_gate_in_turn() {
+    counted_scripts_that_run_alone("tokio");
+}
+
+#[test]
+fn counted_scripts_that_run_alone_take_the_gate_in_turn_uring() {
+    counted_scripts_that_run_alone("uring");
 }
 
 /// A worker thread that has the turn runs the scripts queued meanwhile; one

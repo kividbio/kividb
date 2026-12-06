@@ -19,9 +19,9 @@
 //! A script that runs alone waits for the scripts running beside others (which hold the gate
 //! shared for as long as they run) asleep, on its connection, as an `EXEC` does: one that finds
 //! them in its way is sent back from the gate, not run, holding nothing
-//! (`tag_locks::alone_after_scripts_beside`), and is run again once they have ended
+//! (`tag_locks::alone_after_scripts_beside`), and its connection waits and dispatches it again
 //! (`WAITS_FOR_SCRIPTS_BESIDE`). Once a script has run for longer than `lua-time-limit`, the
-//! scripts waiting here are answered `BUSY`, as every other client's command is.
+//! scripts waiting are answered `BUSY`, as every other client's command is.
 
 #[cfg(feature = "lua")]
 use crate::commands::ctx::Ctx;
@@ -225,16 +225,21 @@ impl Job {
 
 /// The reply of a script that runs alone, sent back from the command gate to
 /// wait for the scripts running beside others
-/// (`tag_locks::sending_back_for_scripts_beside`): it has not run, and its
-/// connection waits for them asleep and runs it again. Never sent to a
-/// client; no reply begins with a 0 byte.
+/// (`tag_locks::sending_back_for_scripts_beside`): it has not run. Its
+/// connection waits for them asleep, as for an `EXEC`, reading what its
+/// client sends meanwhile, and dispatches it again; a client gone or killed
+/// meanwhile has nothing run. Never sent to a client; no reply begins with a
+/// 0 byte.
 #[cfg(feature = "lua")]
 const WAITS_FOR_SCRIPTS_BESIDE: &[u8] = b"\0waits for the scripts running beside others\0";
 
-/// Whether `reply` is [`WAITS_FOR_SCRIPTS_BESIDE`].
+/// Whether `reply` is [`WAITS_FOR_SCRIPTS_BESIDE`]: the connection is to
+/// wait with the [`crate::tag_locks::ExecWaits`] [`run_lua_vm_blocking`] left
+/// it (`tag_locks::scripts_beside_done`), and dispatch the script again
+/// with it.
 #[cfg(feature = "lua")]
 #[inline]
-fn waits_for_scripts_beside(reply: &[u8]) -> bool {
+pub(crate) fn waits_for_scripts_beside(reply: &[u8]) -> bool {
     reply.first() == Some(&0) && reply == WAITS_FOR_SCRIPTS_BESIDE
 }
 
@@ -249,18 +254,6 @@ fn run_alone(db: usize, run: impl FnOnce() -> (Vec<u8>, usize)) -> (Vec<u8>, usi
         return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), db);
     }
     out
-}
-
-/// For a script sent back from the gate ([`WAITS_FOR_SCRIPTS_BESIDE`]): wait,
-/// asleep, for the scripts running beside others to end, or for one of them
-/// to run past `lua-time-limit` (its next run is then answered `BUSY`), and
-/// hold what keeps new ones back meanwhile, until the script has run
-/// (`waits`).
-#[cfg(feature = "lua")]
-#[cold]
-async fn wait_for_scripts_beside(waits: &mut Option<crate::tag_locks::ExecWaits>) {
-    let waits = waits.get_or_insert_with(crate::tag_locks::alone_waits);
-    crate::tag_locks::scripts_beside_done(waits).await;
 }
 
 /// Called from the hook of a script that has run for longer than
@@ -799,6 +792,14 @@ fn wake_the_runner_if_left() {
     }
 }
 
+/// Run a script command (`EVAL`, `EVALSHA`, `FCALL`, ...) for a client's
+/// connection.
+///
+/// `waited`: what the connection holds from an earlier dispatch of this
+/// command that was sent back to wait for the scripts running beside others
+/// (`None` otherwise). A script sent back is answered
+/// [`WAITS_FOR_SCRIPTS_BESIDE`] and leaves `waited` holding what it waits
+/// with; any other answer leaves it `None`.
 #[cfg(feature = "lua")]
 pub(crate) async fn run_lua_vm_blocking(
     cmd: &[&[u8]],
@@ -806,9 +807,44 @@ pub(crate) async fn run_lua_vm_blocking(
     env: &ClientExecEnv,
     aof_enabled: bool,
     client_resp: u8,
+    waited: &mut Option<crate::tag_locks::ExecWaits>,
 ) -> (Vec<u8>, u64) {
     let key = script_key(cmd);
     let sel = *selected_db;
+    // `ASKING` is used up by the dispatch that routes the command: one sent
+    // back is given it again, as a command sent back to wait out a handoff
+    // is (`handler::checked_in_gate`).
+    let asking = env.cluster_state.enabled && env.client_registry.get_asking(env.client_id);
+    let (resp, elapsed_us) =
+        run_script(cmd, selected_db, env, aof_enabled, client_resp, key, waited).await;
+    if waits_for_scripts_beside(&resp) {
+        if asking {
+            env.client_registry
+                .update(env.client_id, |info| info.asking = true);
+        }
+        waited.get_or_insert_with(crate::tag_locks::alone_waits);
+        *selected_db = sel;
+        return (resp, 0);
+    }
+    // Let go of once it has run: the scripts beside others held back for it
+    // go on.
+    *waited = None;
+    (resp, elapsed_us)
+}
+
+/// One dispatch of [`run_lua_vm_blocking`].
+#[cfg(feature = "lua")]
+async fn run_script(
+    cmd: &[&[u8]],
+    selected_db: &mut usize,
+    env: &ClientExecEnv,
+    aof_enabled: bool,
+    client_resp: u8,
+    key: Option<u64>,
+    waited: &mut Option<crate::tag_locks::ExecWaits>,
+) -> (Vec<u8>, u64) {
+    let sel = *selected_db;
+    let again = waited.is_some();
     // Copied only to be handed to another thread.
     let owned = || -> Vec<Vec<u8>> { cmd.iter().map(|c| c.to_vec()).collect() };
 
@@ -837,10 +873,15 @@ pub(crate) async fn run_lua_vm_blocking(
             // reads again whether keys are locked (`tag_locks::whole_keys`):
             // keys stay locked while it runs.
             let _keys_only = crate::tag_locks::count_keys_only(&tags);
+            // What it held from a dispatch that ran alone and was sent back
+            // is let go of first: it would hold back this very script.
+            *waited = None;
             // Counted among the scripts running beside others, which an
             // `EXEC` waits for asleep; or, while one does, waiting for it
             // here, asleep (#882).
             let running = crate::tag_locks::run_beside_others().await;
+            #[cfg(debug_assertions)]
+            crate::tag_locks::test_hold_counted(cmd);
             crate::tag_locks::allow_next_script();
             let (resp, sel_out, elapsed_us) = {
                 // A walk that started since is waited for here, on the
@@ -859,87 +900,72 @@ pub(crate) async fn run_lua_vm_blocking(
             *selected_db = sel_out;
             return (resp, elapsed_us);
         }
-        // Held from the first time it is sent back to wait for the scripts
-        // running beside others until it has run.
-        let mut waits = None;
-        let (resp, sel_out, elapsed_us) = loop {
-            let done = match Turn::take() {
-                // No other script is running: run this one here, on the command
-                // where it lies, and then the ones that came meanwhile, in a run
-                // (`Runner::run_queued`): the gate this one closes, after its
-                // checks, as it would on its own, stays closed for them. If a
-                // script elsewhere is past its time limit, this one is told
-                // `BUSY`, as it would have been. If scripts running beside
-                // others hold the gate, it is sent back, and waits below.
-                Some(turn) => {
-                    let started = std::time::Instant::now();
-                    let run = crate::command_gate::for_a_run();
-                    let done = ran_quick(key, sel, || {
-                        run_alone(sel, || {
-                            env.run_execute_borrowed(cmd.to_vec(), sel, aof_enabled, client_resp)
-                        })
-                    });
-                    if run.is_some() && !waits_for_scripts_beside(&done.0) {
-                        runner().run_queued(started, true);
-                    }
-                    // The gate opens, and then the turn is given up.
-                    drop(run);
-                    drop(turn);
-                    done
+        let (resp, sel_out, elapsed_us) = match Turn::take() {
+            // No other script is running: run this one here, on the command
+            // where it lies, and then the ones that came meanwhile, in a run
+            // (`Runner::run_queued`): the gate this one closes, after its
+            // checks, as it would on its own, stays closed for them. If a
+            // script elsewhere is past its time limit, this one is told
+            // `BUSY`, as it would have been. If scripts running beside
+            // others hold the gate, it is sent back.
+            Some(turn) => {
+                let started = std::time::Instant::now();
+                let run = crate::command_gate::for_a_run();
+                let done = ran_quick(key, sel, || {
+                    run_alone(sel, || {
+                        env.run_execute_borrowed(cmd.to_vec(), sel, aof_enabled, client_resp)
+                    })
+                });
+                if run.is_some() && !waits_for_scripts_beside(&done.0) {
+                    runner().run_queued(started, true);
                 }
-                // One is. Scripts run one at a time, and a worker thread that
-                // waited for its turn would be woken for it — a thread hand-off
-                // for every script, which is what made scripts slow under load.
-                // So it is queued: whoever has the turn runs it before giving
-                // the turn up, or the runner thread does, and this connection
-                // waits without holding its worker (`queued_reply`).
-                None => {
-                    let job = Job::new(env.clone(), cmd, sel, aof_enabled, client_resp, key);
-                    let (reply, done) = tokio::sync::oneshot::channel();
-                    crate::stats::scripts::handed_to_runner();
-                    runner().submit(job, reply);
-                    queued_reply(done)
-                        .await
-                        .unwrap_or_else(|| (resp_error("ERR the script could not be run"), sel, 0))
-                }
-            };
-            if !waits_for_scripts_beside(&done.0) {
-                break done;
+                // The gate opens, and then the turn is given up.
+                drop(run);
+                drop(turn);
+                done
             }
-            wait_for_scripts_beside(&mut waits).await;
+            // One is. Scripts run one at a time, and a worker thread that
+            // waited for its turn would be woken for it — a thread hand-off
+            // for every script, which is what made scripts slow under load.
+            // So it is queued: whoever has the turn runs it before giving
+            // the turn up, or the runner thread does, and this connection
+            // waits without holding its worker (`queued_reply`).
+            None => {
+                let job = Job::new(env.clone(), cmd, sel, aof_enabled, client_resp, key);
+                let (reply, done) = tokio::sync::oneshot::channel();
+                if !again {
+                    crate::stats::scripts::handed_to_runner();
+                }
+                runner().submit(job, reply);
+                queued_reply(done)
+                    .await
+                    .unwrap_or_else(|| (resp_error("ERR the script could not be run"), sel, 0))
+            }
         };
-        drop(waits);
         *selected_db = sel_out;
         return (resp, elapsed_us);
     }
 
+    let owned = owned();
+    let env = env.clone();
     // Not `FUNCTION LOAD`, which always goes there and is not a script run.
-    if key.is_some() {
+    if key.is_some() && !again {
         crate::stats::scripts::offloaded_to_pool();
     }
-    // As on a worker: sent back while scripts running beside others hold the
-    // gate, and run again once they have ended.
-    let mut waits = None;
-    let (resp, sel_out, elapsed_us, ran_us) = loop {
-        let owned = owned();
-        let env = env.clone();
-        let done = crate::cpus::spawn_blocking(move || {
-            let t0 = std::time::Instant::now();
-            let (r, db) = run_alone(sel, || {
-                env.run_execute(owned, sel, aof_enabled, client_resp)
-            });
-            let elapsed_us = t0.elapsed().as_micros() as u64;
-            (r, db, elapsed_us, crate::commands::take_last_vm_run_us())
-        })
-        .await
-        .expect("Lua VM offload thread panicked");
-        if !waits_for_scripts_beside(&done.0) {
-            break done;
-        }
-        wait_for_scripts_beside(&mut waits).await;
-    };
-    drop(waits);
-    if (ran_us < PROMOTE_US || test_keeps_fast_scripts())
+    // As on a worker: sent back while scripts running beside others hold
+    // the gate.
+    let (resp, sel_out, elapsed_us, ran_us) = crate::cpus::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        let (r, db) = run_alone(sel, || {
+            env.run_execute(owned, sel, aof_enabled, client_resp)
+        });
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        (r, db, elapsed_us, crate::commands::take_last_vm_run_us())
+    })
+    .await
+    .expect("Lua VM offload thread panicked");
+    if !waits_for_scripts_beside(&resp)
+        && (ran_us < PROMOTE_US || test_keeps_fast_scripts())
         && let Some(key) = key
     {
         let mut fast = FAST_SCRIPTS.write();

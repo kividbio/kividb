@@ -823,7 +823,9 @@ fn count_script_alone(cmd: &[&[u8]], name: &str, tag_locks: bool, in_another: bo
             ScriptKeys::Tagged => Alone::NotQuick,
         }
     };
-    crate::stats::scripts::ran_alone(why);
+    // Counted once it has run: not for a dispatch sent back to wait for
+    // the scripts running beside others (`tag_locks::counts_alone`).
+    crate::tag_locks::counts_alone(why);
 }
 
 /// For a script held to a hash tag: the refusal of a `SORT` or `SORT_RO`

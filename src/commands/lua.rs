@@ -514,8 +514,9 @@ pub(crate) fn functions_vm_bytes() -> u64 {
 
 /// Whether a script has been running for longer than `lua-time-limit`: the
 /// script that holds the shared VM, or one running beside others on its
-/// thread's own (`beside_script_over_its_time_limit`). The point at which
-/// waiting for it stops and `BUSY` begins. Never, with the limit set to 0.
+/// thread's own, found so by its hook or here, by its start
+/// ([`BESIDE_STARTED`]). The point at which waiting for it stops and `BUSY`
+/// begins. Never, with the limit set to 0.
 pub(crate) fn running_script_is_over_its_time_limit() -> bool {
     let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
     let busy = SCRIPT_BUSY.load(Ordering::Acquire);
@@ -524,15 +525,10 @@ pub(crate) fn running_script_is_over_its_time_limit() -> bool {
             || (busy & VM_HELD != 0
                 && crate::replication::unix_ms()
                     .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed))
-                    > limit));
+                    > limit)
+            || beside_found_over(limit));
     if over {
-        log_throttled!(
-            10,
-            crate::loglevel::WARN,
-            "A script has run for more than lua-time-limit ({limit} ms): other clients now get \
-             BUSY. SCRIPT KILL (or FUNCTION KILL) stops it if it has not written yet; otherwise \
-             only SHUTDOWN NOSAVE does"
-        );
+        say_over_its_time_limit(limit);
     }
     over
 }
@@ -555,8 +551,9 @@ thread_local! {
     /// For the script running beside others on this thread: [`BESIDE_KILLS`]
     /// as it started. `None` on a thread that runs no such script.
     static BESIDE_KILL_FROM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// The script running beside others on this thread has run for longer
-    /// than `lua-time-limit`, and is counted in [`SCRIPT_BUSY`].
+    /// The script running beside others on this thread, which has no entry
+    /// of [`BESIDE_STARTED`], has run for longer than `lua-time-limit`, and
+    /// is counted in [`SCRIPT_BUSY`].
     static BESIDE_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The script running beside others on this thread has written, and is
     /// counted in [`TAG_SCRIPTS_WROTE`].
@@ -577,29 +574,145 @@ fn kill_requested() -> bool {
     }
 }
 
+/// When each script running beside others started: one entry for each
+/// thread that runs them ([`MY_BESIDE_SLOT`]), in ms since
+/// [`BESIDE_EPOCH`] plus one, 0 while it runs none, and [`OVER_MARK`] added
+/// once the script is counted in [`SCRIPT_BUSY`]. A script is found past
+/// `lua-time-limit` by its hook, and by whoever waits for scripts
+/// ([`running_script_is_over_its_time_limit`]): one waiting in a long
+/// `redis.call` runs no Lua, and its hook does not run.
+const BESIDE_SLOTS: usize = 1024;
+static BESIDE_STARTED: [AtomicU64; BESIDE_SLOTS] = [const { AtomicU64::new(0) }; BESIDE_SLOTS];
+/// Which entries of [`BESIDE_STARTED`] a thread has.
+static BESIDE_SLOT_TAKEN: [AtomicBool; BESIDE_SLOTS] =
+    [const { AtomicBool::new(false) }; BESIDE_SLOTS];
+/// One past the highest entry ever given: the entries a look reads.
+static BESIDE_SLOTS_SEEN: AtomicUsize = AtomicUsize::new(0);
+const OVER_MARK: u64 = 1 << 63;
+/// A thread with no entry (more threads than [`BESIDE_SLOTS`] run such
+/// scripts at once): only its hook finds its script past the limit
+/// ([`BESIDE_OVER`]).
+const NO_SLOT: usize = usize::MAX;
+static BESIDE_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+/// A thread's entry of [`BESIDE_STARTED`], given back when the thread ends.
+struct BesideSlot(usize);
+
+impl Drop for BesideSlot {
+    fn drop(&mut self) {
+        if self.0 != NO_SLOT {
+            BESIDE_STARTED[self.0].store(0, Ordering::SeqCst);
+            BESIDE_SLOT_TAKEN[self.0].store(false, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static MY_BESIDE_SLOT: BesideSlot = BesideSlot(take_beside_slot());
+}
+
+fn take_beside_slot() -> usize {
+    for at in 0..BESIDE_SLOTS {
+        if BESIDE_SLOT_TAKEN[at]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            BESIDE_SLOTS_SEEN.fetch_max(at + 1, Ordering::SeqCst);
+            return at;
+        }
+    }
+    NO_SLOT
+}
+
+fn beside_ms(at: std::time::Instant) -> u64 {
+    at.saturating_duration_since(*BESIDE_EPOCH).as_millis() as u64
+}
+
+/// Whether the script in entry `slot` of [`BESIDE_STARTED`] has run for
+/// longer than `limit` ms at `now_ms`: counted in [`SCRIPT_BUSY`] the first
+/// time, once, by whoever finds it, until it ends.
+fn beside_entry_over(slot: usize, now_ms: u64, limit: u64) -> bool {
+    let entry = &BESIDE_STARTED[slot];
+    let started = entry.load(Ordering::Acquire);
+    if started == 0 {
+        return false;
+    }
+    if started & OVER_MARK != 0 {
+        return true;
+    }
+    if now_ms.saturating_sub(started - 1) <= limit {
+        return false;
+    }
+    match entry.compare_exchange(
+        started,
+        started | OVER_MARK,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+            true
+        }
+        // Ended meanwhile (0, or another script's start), or found by
+        // another.
+        Err(now) => now & OVER_MARK != 0,
+    }
+}
+
+/// Whether any script running beside others has run longer than `limit`
+/// ms: counted as such if so ([`beside_entry_over`]).
+fn beside_found_over(limit: u64) -> bool {
+    if TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let now = beside_ms(std::time::Instant::now());
+    (0..BESIDE_SLOTS_SEEN.load(Ordering::SeqCst)).any(|slot| beside_entry_over(slot, now, limit))
+}
+
 /// For the script running beside others on this thread, from its hook:
 /// whether it has run for longer than `lua-time-limit`. The first time it
 /// has, it is counted in [`SCRIPT_BUSY`] until it ends, and every other
 /// client's command is answered `BUSY` meanwhile, as for a script that runs
 /// alone ([`running_script_is_over_its_time_limit`]).
 fn beside_script_over_its_time_limit(now: std::time::Instant) -> bool {
-    if BESIDE_OVER.with(std::cell::Cell::get) {
-        return true;
-    }
     let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
-    let over = limit > 0
-        && VM_RUN_STARTED
+    if limit == 0 {
+        return false;
+    }
+    let slot = MY_BESIDE_SLOT.with(|s| s.0);
+    let over = if slot != NO_SLOT {
+        beside_entry_over(slot, beside_ms(now), limit)
+    } else {
+        if BESIDE_OVER.with(std::cell::Cell::get) {
+            return true;
+        }
+        let over = VM_RUN_STARTED
             .with(std::cell::Cell::get)
             .is_some_and(|started| {
                 now.duration_since(started) > std::time::Duration::from_millis(limit)
             });
+        if over {
+            BESIDE_OVER.with(|o| o.set(true));
+            SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+        }
+        over
+    };
     if over {
-        BESIDE_OVER.with(|o| o.set(true));
-        SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
-        // Said in the log as for any script.
-        running_script_is_over_its_time_limit();
+        say_over_its_time_limit(limit);
     }
     over
+}
+
+/// The log line of a script past `lua-time-limit`, at most every 10 s.
+fn say_over_its_time_limit(limit: u64) {
+    log_throttled!(
+        10,
+        crate::loglevel::WARN,
+        "A script has run for more than lua-time-limit ({limit} ms): other clients now get \
+         BUSY. SCRIPT KILL (or FUNCTION KILL) stops it if it has not written yet; otherwise \
+         only SHUTDOWN NOSAVE does"
+    );
 }
 
 thread_local! {
@@ -1367,7 +1480,13 @@ where
             if BESIDE_WROTE.with(|w| w.replace(false)) {
                 TAG_SCRIPTS_WROTE.fetch_sub(1, Ordering::SeqCst);
             }
-            if BESIDE_OVER.with(|o| o.replace(false)) {
+            let slot = MY_BESIDE_SLOT.with(|s| s.0);
+            let counted = if slot != NO_SLOT {
+                BESIDE_STARTED[slot].swap(0, Ordering::SeqCst) & OVER_MARK != 0
+            } else {
+                BESIDE_OVER.with(|o| o.replace(false))
+            };
+            if counted {
                 SCRIPT_BUSY.fetch_sub(BESIDE_OVER_LIMIT, Ordering::SeqCst);
             }
             TAG_SCRIPTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
@@ -1405,6 +1524,12 @@ where
         let _clear_exec = ClearExecLua;
 
         let started = std::time::Instant::now();
+        // For whoever waits for scripts to find it past its time limit
+        // without its hook.
+        let slot = MY_BESIDE_SLOT.with(|s| s.0);
+        if slot != NO_SLOT {
+            BESIDE_STARTED[slot].store(beside_ms(started) + 1, Ordering::SeqCst);
+        }
         VM_RUN_STARTED.with(|c| c.set(Some(started)));
         let out = f(lua);
         VM_RUN_STARTED.with(|c| c.set(None));
