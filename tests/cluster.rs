@@ -2013,6 +2013,9 @@ fn a_node_killed_around_a_save_of_its_came_at_file_starts_from_a_whole_copy() {
             newer.starts_with("0-99 ") && !newer.contains("-199 "),
             "{point}: {newer}"
         );
+        // Read back from the file, not taken from the owner's epoch for want
+        // of one that reads.
+        assert!(!newer.contains(" fallback"), "{point}: {newer}");
         assert_eq!(std::fs::read(&file).unwrap().len(), before.len(), "{point}");
         let left: Vec<String> = std::fs::read_dir(&node.dir)
             .unwrap()

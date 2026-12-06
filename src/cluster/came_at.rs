@@ -203,7 +203,14 @@ impl CameAt {
     /// `a-b epoch owner`, `a-b epoch owner provisional` (a `Lower` run) or
     /// `a-b epoch owner fallback`, for the owned slots, then `end`.
     fn text(&self, owners: &[Option<NodeId>]) -> String {
-        let inner = self.inner.lock();
+        // Copied under the lock, formatted outside it.
+        let inner = {
+            let held = self.inner.lock();
+            Inner {
+                epochs: held.epochs.clone(),
+                class: held.class.clone(),
+            }
+        };
         let mut out = String::new();
         type Run = (usize, usize, u64, NodeId, Class);
         let flush = |run: Option<Run>, out: &mut String| {
@@ -321,9 +328,10 @@ fn text_now(cluster: &ClusterState) -> Option<String> {
         return None;
     }
     // The table before the epochs, the order the two are taken in where a
-    // slot moves (`apply_peer_slot_claims_from`).
-    let owners = cluster.slots.read();
-    Some(cluster.came_at.text(&owners[..]))
+    // slot moves (`apply_peer_slot_claims_from`); each copied under its
+    // lock, the text made outside both.
+    let owners: Vec<Option<NodeId>> = cluster.slots.read().to_vec();
+    Some(cluster.came_at.text(&owners))
 }
 
 /// Whether this node keeps the file, and its saves write it: a cluster
@@ -345,17 +353,7 @@ pub(crate) fn save(cluster: &ClusterState) {
         return;
     }
     let mut copies = cluster.came_at.copies.lock();
-    let before = *copies;
-    // Over the older copy, in place; else the file whole.
-    let in_place = before.and_then(|c| write_copy(&path, c, &text).ok());
-    let written = match in_place {
-        Some(c) => Ok(c),
-        None => {
-            let (whole, c) = whole_file(before.map_or(1, |c| c.number + 1), &text);
-            write_file(&path, &whole).map(|()| c)
-        }
-    };
-    match written {
+    match write_down(&path, *copies, &text) {
         Ok(c) => {
             *copies = Some(c);
             *WRITTEN.lock() = Some(text);
@@ -382,6 +380,23 @@ pub(crate) fn save(cluster: &ClusterState) {
             );
         }
     }
+}
+
+/// Write `text` down at `path`, whose copies are `before`: over the older
+/// copy, in place; else, or if that fails, the file whole. The copies it
+/// holds then.
+fn write_down(
+    path: &std::path::Path,
+    before: Option<Copies>,
+    text: &str,
+) -> Result<Copies, (std::io::Error, Left)> {
+    if let Some(c) = before
+        && let Ok(written) = write_copy(path, c, text)
+    {
+        return Ok(written);
+    }
+    let (whole, c) = whole_file(before.map_or(1, |c| c.number + 1), text);
+    write_file(path, &whole).map(|()| c)
 }
 
 /// What a failed write leaves in place.
@@ -576,6 +591,8 @@ fn write_copy(path: &std::path::Path, copies: Copies, text: &str) -> std::io::Re
         .ok_or_else(|| std::io::Error::other("the text outgrows its region"))?;
     // For the tests of a crash before the write.
     crate::aof::failpoint_noting("came-at-copy-writing", text);
+    #[cfg(test)]
+    held::wait_at(path);
     write_region(
         path,
         (next.newer * next.region) as u64,
@@ -614,7 +631,7 @@ fn write_region(
         }
     };
     #[cfg(target_os = "linux")]
-    {
+    if !test_hooks::direct_refused() {
         use std::os::unix::fs::{FileExt, OpenOptionsExt};
         match std::fs::OpenOptions::new()
             .write(true)
@@ -651,8 +668,72 @@ fn write_region(
     as_left(&file)?;
     use std::io::{Seek, Write};
     file.seek(std::io::SeekFrom::Start(offset))?;
+    if let Some(n) = test_hooks::fails_after() {
+        file.write_all(&bytes[..n.min(bytes.len())])?;
+        file.sync_data()?;
+        return Err(std::io::Error::other("a test's write in place, failed"));
+    }
     file.write_all(bytes)?;
     file.sync_data()
+}
+
+/// What the tests make of a write in place: the filesystem refusing
+/// `O_DIRECT` (both ways of writing run, whatever the test's filesystem),
+/// and a write that fails after so many bytes (which is never past the page
+/// cache). Set on the test's own thread; nothing outside the unit tests.
+mod test_hooks {
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static DIRECT_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static FAILS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn direct_refused() -> bool {
+        #[cfg(test)]
+        {
+            DIRECT_REFUSED.with(|d| d.get()) || FAILS_AFTER.with(|f| f.get()).is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn fails_after() -> Option<usize> {
+        #[cfg(test)]
+        {
+            FAILS_AFTER.with(|f| f.get())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+}
+
+/// For the tests of saves that overlap: a write in place of the file at
+/// the path held here waits, before it writes (and with the file's writer
+/// lock held), until the path is let go.
+#[cfg(test)]
+pub(crate) mod held {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) static PATH: parking_lot::Mutex<Option<std::path::PathBuf>> =
+        parking_lot::Mutex::new(None);
+    /// Writes that reached the hold.
+    pub(crate) static REACHED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn wait_at(path: &std::path::Path) {
+        let mut counted = false;
+        while PATH.lock().as_deref() == Some(path) {
+            if !counted {
+                REACHED.fetch_add(1, Ordering::SeqCst);
+                counted = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 /// The lower bound noted for a slot given here to `new_owner` from
@@ -1046,8 +1127,19 @@ mod tests {
     /// size throughout.
     #[test]
     fn saves_in_place_read_back_as_the_newest() {
+        for refused in [false, true] {
+            test_hooks::DIRECT_REFUSED.with(|d| d.set(refused));
+            saves_in_place_read_back(refused);
+        }
+        test_hooks::DIRECT_REFUSED.with(|d| d.set(false));
+    }
+
+    /// [`saves_in_place_read_back_as_the_newest`], with `O_DIRECT` refused or
+    /// not.
+    fn saves_in_place_read_back(refused: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nodes.conf.came-at");
+        let _ = refused;
         let (whole, mut copies) = whole_file(1, &text_of(1));
         write_file(&path, &whole).unwrap();
         let len = std::fs::metadata(&path).unwrap().len();
@@ -1065,6 +1157,42 @@ mod tests {
             let text = text_of(n);
             assert_eq!(read_file(&bytes), Some((text.as_str(), Some(copies))));
         }
+    }
+
+    /// A write in place that fails partway leaves the newer copy whole: the
+    /// file reads as the save before. The save then writes the file whole,
+    /// as the text it has, in two copies again.
+    #[test]
+    fn a_save_in_place_that_fails_is_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.conf.came-at");
+        let (whole, c1) = whole_file(1, &text_of(1));
+        write_file(&path, &whole).unwrap();
+        let c2 = write_copy(&path, c1, &text_of(2)).unwrap();
+        test_hooks::FAILS_AFTER.with(|f| f.set(Some(70)));
+        assert!(write_copy(&path, c2, &text_of(3)).is_err());
+        let bytes = std::fs::read(&path).unwrap();
+        let text = text_of(2);
+        assert_eq!(read_file(&bytes), Some((text.as_str(), Some(c2))));
+        // The older copy was written into, and does not read.
+        assert_eq!(read_copy(&bytes, c1.newer), None);
+        let written = write_down(&path, Some(c2), &text_of(3)).unwrap();
+        test_hooks::FAILS_AFTER.with(|f| f.set(None));
+        assert_eq!(
+            written,
+            Copies {
+                region: c2.region,
+                newer: 0,
+                number: 3
+            }
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let text = text_of(3);
+        assert_eq!(read_file(&bytes), Some((text.as_str(), Some(written))));
+        assert_eq!(read_copy(&bytes, 1).map(|(n, _)| n), Some(3));
+        // And in place after it.
+        let c4 = write_down(&path, Some(written), &text_of(4)).unwrap();
+        assert_eq!((c4.newer, c4.number), (1, 4));
     }
 
     /// Killed or cut off at any point of a save in place, the file reads
