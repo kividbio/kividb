@@ -1300,40 +1300,57 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     let rows_out: Vec<crate::commands::search_tools::ShownRow> = rows
         .into_iter()
-        .map(|row| {
-            let mut pairs: Vec<(String, String)> = Vec::new();
+        .map(|mut row| {
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(row.len());
             if everything || grouped {
                 // A group is not a document: it has no score, and what it
                 // holds of a distance is what it groups or reduces.
                 let first: &[String] = if grouped { &[] } else { &yielded };
+                // What is shown is moved out of the row, not copied.
                 for name in first {
-                    if let Some(value) = row.get(name) {
-                        pairs.push((name.clone(), value.clone()));
+                    if let Some(pair) = row.remove_entry(name) {
+                        pairs.push(pair);
+                    } else if let Some(pair) = pairs.iter().find(|p| &p.0 == name).cloned() {
+                        // A name asked for twice is shown twice.
+                        pairs.push(pair);
                     }
                 }
-                if let Some(score) = row.get("__score").filter(|_| addscores && !grouped) {
-                    pairs.push(("__score".to_string(), score.clone()));
+                if addscores
+                    && !grouped
+                    && let Some(score) = row.remove("__score")
+                {
+                    pairs.push(("__score".to_string(), score));
                 }
-                let mut fields: Vec<(&String, &String)> = row
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with("__") && !first.contains(k))
+                let mut fields: Vec<(String, String)> = row
+                    .into_iter()
+                    .filter(|(k, _)| !k.starts_with("__"))
                     .collect();
-                fields.sort_by_key(|(k, _)| {
-                    let at = group_order.iter().position(|c| c == *k);
-                    (at.unwrap_or(usize::MAX), (*k).clone())
+                let place = |k: &String| group_order.iter().position(|c| c == k);
+                fields.sort_by(|(a, _), (b, _)| {
+                    (place(a).unwrap_or(usize::MAX), a).cmp(&(place(b).unwrap_or(usize::MAX), b))
                 });
-                for (k, v) in fields {
-                    pairs.push((k.clone(), v.clone()));
-                }
+                pairs.extend(fields);
             } else {
                 let mut seen: Vec<&str> = Vec::new();
-                for (field, label) in &shown {
+                for (at, (field, label)) in shown.iter().enumerate() {
                     if seen.contains(&label.as_str()) {
                         continue;
                     }
-                    if let Some(value) = row.get(field) {
+                    // A field shown once is moved out of the row, one shown
+                    // under more than one name is copied.
+                    let again = shown[at + 1..].iter().any(|(f, _)| f == field);
+                    if again {
+                        if let Some(value) = row.get(field) {
+                            seen.push(label);
+                            pairs.push((label.clone(), value.clone()));
+                        }
+                    } else if let Some((key, value)) = row.remove_entry(field) {
                         seen.push(label);
-                        pairs.push((label.clone(), value.clone()));
+                        if key == *label {
+                            pairs.push((key, value));
+                        } else {
+                            pairs.push((label.clone(), value));
+                        }
                     }
                 }
             }
