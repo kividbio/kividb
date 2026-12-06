@@ -525,7 +525,7 @@ fn read_file(bytes: &[u8]) -> Option<(&str, Option<Copies>)> {
         return Some((text, None));
     }
     let region = bytes.len() / 2;
-    if region == 0 || bytes.len() % 2 != 0 || region % BLOCK != 0 {
+    if region == 0 || !bytes.len().is_multiple_of(2) || !region.is_multiple_of(BLOCK) {
         return None;
     }
     let mut newest: Option<(&str, Copies)> = None;

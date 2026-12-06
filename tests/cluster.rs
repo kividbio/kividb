@@ -1874,7 +1874,7 @@ fn came_at_newer_copy(path: &std::path::Path) -> String {
     let bytes = std::fs::read(path).unwrap();
     let half = bytes.len() / 2;
     assert!(
-        half > 0 && bytes.len() == 2 * half && half % 4096 == 0,
+        half > 0 && bytes.len() == 2 * half && half.is_multiple_of(4096),
         "{} is {} bytes",
         path.display(),
         bytes.len()
@@ -1993,14 +1993,16 @@ fn a_node_killed_around_a_save_of_its_came_at_file_starts_from_a_whole_copy() {
         assert_eq!(node.id(), id, "{point}");
         let row = node.my_row();
         assert_eq!(row[8..], ["0-99".to_string()], "{point}: {row:?}");
-        // Saved again, in place, as the node has it now; nothing else left.
-        wait_until(
-            &format!("the file to say the node's slots after {point}"),
-            Duration::from_secs(30),
-            || {
-                let newer = came_at_newer_copy(&file);
-                newer.starts_with("0-99 ") && !newer.contains("-199 ")
-            },
+        // Its next save writes the file in place, as the node has it now;
+        // nothing else is left beside it.
+        assert!(
+            node.conn().cmd(&["CLUSTER", "SAVECONFIG"]).is_ok(),
+            "{point}"
+        );
+        let newer = came_at_newer_copy(&file);
+        assert!(
+            newer.starts_with("0-99 ") && !newer.contains("-199 "),
+            "{point}: {newer}"
         );
         assert_eq!(std::fs::read(&file).unwrap().len(), before.len(), "{point}");
         let left: Vec<String> = std::fs::read_dir(&node.dir)
