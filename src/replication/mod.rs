@@ -322,6 +322,11 @@ pub struct ReplState {
     /// Master side: by replica link, the node id it gave with
     /// `REPLCONF node-id` (cluster replicas of this release and later).
     replica_node_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
+    /// Master side: by replica link, the run id of the replica it came from
+    /// (`REPLCONF run-id`, replicas of this release and later) and the port
+    /// it announced. Two links with the same are the same replica: the one
+    /// that started later takes the other's place (`supersede_links`).
+    replica_run_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
     /// What the replication client needs to ask of the cluster layer; see
     /// [`ClusterLink`]. Not set outside cluster mode.
     cluster_link: std::sync::OnceLock<ClusterLink>,
@@ -509,7 +514,10 @@ pub struct ReplicaProgress {
     pub base: u64,
     /// Stream bytes queued for this replica since it registered.
     pub sent: AtomicU64,
-    /// Its latest `REPLCONF ACK` value (absolute: `base` + bytes it received).
+    /// Its latest `REPLCONF ACK` value (absolute: `base` + bytes it received);
+    /// 0 until the replica's first. Not `base`: a replica whose
+    /// acknowledgements wait for its AOF may not hold `base` there yet, and
+    /// only its own acknowledgement says so (see [`Self::reached`]).
     pub acked: AtomicU64,
     /// Unix ms of the latest ACK; registration time until the first arrives.
     pub last_ack_ms: AtomicU64,
@@ -527,7 +535,7 @@ impl ReplicaProgress {
         Self {
             base,
             sent: AtomicU64::new(0),
-            acked: AtomicU64::new(base),
+            acked: AtomicU64::new(0),
             last_ack_ms: AtomicU64::new(unix_ms()),
             state: AtomicU8::new(ReplicaState::WaitBgsave as u8),
             queue: std::sync::OnceLock::new(),
@@ -555,6 +563,18 @@ impl ReplicaProgress {
     /// Stream bytes this replica has acknowledged receiving.
     pub fn delivered(&self) -> u64 {
         self.acked.load(Ordering::Relaxed).saturating_sub(self.base)
+    }
+
+    /// Whether the replica has itself acknowledged the stream up to the end
+    /// of the first `sent` bytes queued for it: offset `base + sent`, in the
+    /// offsets its acknowledgements carry. A partial resync registers it at
+    /// the offset it continues from, a full sync at the offset the sync
+    /// announced; either way it counts only from an acknowledgement of its
+    /// own at or past that offset. A replica that acknowledges what it has
+    /// applied does so at once; one whose acknowledgements wait for its AOF
+    /// does so once its AOF holds it.
+    pub fn reached(&self, sent: u64) -> bool {
+        self.acked.load(Ordering::Relaxed) >= self.base.saturating_add(sent)
     }
 
     /// Bytes sent but not yet acknowledged.
@@ -699,6 +719,7 @@ impl ReplState {
             stream_origin: RwLock::new(None),
             my_node_id: RwLock::new(None),
             replica_node_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            replica_run_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cluster_link: std::sync::OnceLock::new(),
         }
     }
@@ -825,6 +846,43 @@ impl ReplState {
         ids.insert(replica_id, node_id);
     }
 
+    /// Master side: the run id replica link `replica_id` gave
+    /// (`REPLCONF run-id`), with the port it announced: the replica is the
+    /// server of that run id that serves that port (one process can hold
+    /// several servers, in tests). Kept and let go of as the node ids are.
+    pub fn note_replica_run_id(
+        &self,
+        replica_id: u64,
+        run_id: Option<String>,
+        listening_port: Option<u16>,
+    ) {
+        let Some(run_id) = run_id else {
+            return;
+        };
+        let run_id = format!("{run_id}:{}", listening_port.unwrap_or(0));
+        let mut ids = self.replica_run_ids.lock();
+        if ids.len() >= 1024 {
+            let live = self.replica_progress.lock();
+            ids.retain(|id, _| live.contains_key(id));
+        }
+        ids.insert(replica_id, run_id);
+    }
+
+    /// The other links registered from the replica link `replica_id` came
+    /// from (the same run id and port): none for a replica that gave no run
+    /// id.
+    fn other_links_of(&self, replica_id: u64) -> Vec<u64> {
+        let ids = self.replica_run_ids.lock();
+        let Some(run_id) = ids.get(&replica_id) else {
+            return Vec::new();
+        };
+        let live = self.replica_progress.lock();
+        ids.iter()
+            .filter(|(id, other)| **id != replica_id && *other == run_id && live.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// On a thread that may block (off the runtime, holding no gate or
     /// lock): wait until each replica in `required` has a link to this
     /// master, online, that has acknowledged everything written before now,
@@ -907,7 +965,7 @@ impl ReplState {
             links.retain(|l| targets.contains_key(&l.id));
             let caught_up = |id: u64| {
                 targets.get(&id).is_some_and(|(p, target)| {
-                    p.state() == ReplicaState::Online && p.delivered() >= *target
+                    p.state() == ReplicaState::Online && p.reached(*target)
                 })
             };
             let of = links_of_replicas(&wanted, &links);
@@ -1364,7 +1422,8 @@ impl ReplState {
     /// `sent` bytes and is in `replica_state`: a partial resync, sent its
     /// backlog and online at once. Both are set before anything can see the
     /// replica, so that a `WAIT` never takes it for one that has been sent
-    /// nothing.
+    /// nothing. It has acknowledged nothing until it says so, not even
+    /// `base` ([`ReplicaProgress::acked`]).
     pub fn register_replica_at(
         &self,
         replica_id: u64,
@@ -1422,7 +1481,7 @@ impl ReplState {
     pub fn count_reached(targets: &[(Arc<ReplicaProgress>, u64)]) -> i64 {
         targets
             .iter()
-            .filter(|(p, target)| p.state() == ReplicaState::Online && p.delivered() >= *target)
+            .filter(|(p, target)| p.state() == ReplicaState::Online && p.reached(*target))
             .count() as i64
     }
 
@@ -4590,7 +4649,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         // Online, and sent the backlog, from the moment it is
                         // seen: a `WAIT` must not count it before it has
                         // acknowledged the backlog, which may hold the very
-                        // writes the `WAIT` is for.
+                        // writes the `WAIT` is for; nor before it has
+                        // acknowledged `offset` itself, which may follow
+                        // writes its AOF does not hold yet.
                         let progress = state.register_replica_at(
                             registration.replica_id,
                             registration.peer_ip.clone(),
@@ -4678,11 +4739,19 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             soft_armed: false,
                             slot_imports: registration.slot_imports,
                         });
+                        let replica_id = registration.replica_id;
                         if reply.send(Ok(())).is_err() {
                             // The connection went away while it was asking.
                             if let Some(gone) = channel_replicas.pop() {
-                                forget_replica(&state, gone.id);
+                                let_go(&state, &gone, &mut leaving);
                             }
+                        } else {
+                            supersede_links(
+                                &state,
+                                &mut channel_replicas,
+                                &mut leaving,
+                                replica_id,
+                            );
                         }
                     }
                     None => {
@@ -4739,9 +4808,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     slot_claims_sync.clear();
                     claims_floor = backlog.end;
                     // Dropping each `tx` ends its forwarder, and so its
-                    // connection, as an eviction does.
+                    // connection, as an eviction does: let go of as one.
                     for replica in channel_replicas.drain(..) {
-                        forget_replica(&state, replica.id);
+                        let_go(&state, &replica, &mut leaving);
                         log_info!(
                             "Replication: Replica {} disconnected: this node is now a replica \
                              itself",
@@ -4798,7 +4867,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             backlog.end
                         );
                         for replica in channel_replicas.drain(..) {
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                         }
                         *state.repl_id.write() = generate_repl_id();
                         *state.repl_id2.write() = None;
@@ -4863,6 +4932,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         slot_imports,
                     });
                     log_info!("Replication: Channel replica registered: {addr}");
+                    supersede_links(&state, &mut channel_replicas, &mut leaving, replica_id);
                 }
 
                 HubMsg::SlotImports { live, sync } => {
@@ -4873,7 +4943,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                 }
@@ -4885,7 +4955,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                     slot_claims_sync.push((marker, backlog.end));
@@ -4899,7 +4969,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                 }
@@ -4988,7 +5058,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             drop(copy_in_flight.take());
                         }
                         if let Err(_closed) = sent {
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                             log_warn!(
                                 "Replication: Channel replica {} disconnected (hub send failed)",
                                 replica.addr
@@ -5041,9 +5111,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             // need a full resync to catch back up. What is in its
                             // queue is let go of rather than sent: see
                             // `ReplicaQueue::abandon`.
-                            replica.pending_bytes.abandon();
-                            leaving.push(Arc::clone(&replica.pending_bytes));
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                             if over_soft_too_long && now_pending <= limit {
                                 log_warn!(
                                     "Replication: Channel replica {} has had {now_pending} bytes \
@@ -5314,6 +5382,61 @@ pub async fn request_continuation(
     }
 }
 
+/// The hub lets go of a replica whose connection may still be running:
+/// every path that takes one out of `channel_replicas` other than the
+/// link's own `Deregister` (its queue over its limit, a newer link of the
+/// same replica, this node becoming a replica, the stream's offset moving
+/// apart from what the replicas were sent, a payload or marker that could
+/// not be queued). What is in its queue is not to be sent
+/// ([`ReplicaQueue::abandon`]), and is kept in `leaving`, out of
+/// `maxmemory` like any replica's queue, until its forwarder has let go of
+/// it (`leaving` drops a queue once it holds nothing). The caller drops the
+/// replica's `tx`, which ends its forwarder and so its connection; that
+/// connection's own `Deregister` then finds nothing left to undo
+/// ([`forget_replica`] is idempotent).
+fn let_go(state: &ReplState, replica: &ChannelReplica, leaving: &mut Vec<Arc<ReplicaQueue>>) {
+    replica.pending_bytes.abandon();
+    leaving.push(Arc::clone(&replica.pending_bytes));
+    forget_replica(state, replica.id);
+}
+
+/// Link `replica_id` has registered, and is in `channel_replicas`. Of the
+/// links of the same replica (run id and port) fed here, all but the one
+/// that started last (the highest link id: ids are taken as connections
+/// turn into replica links) are let go of ([`let_go`]): the earlier links,
+/// or this one, if it started before a link already registered (an older
+/// link whose full sync was cut after a newer one had continued). A link
+/// of the same replica registered but not yet fed here (its full sync
+/// still being cut) is looked at when it is. Each replica is then counted
+/// once, by its newest link: by `WAIT`, a shutdown's wait,
+/// `connected_slaves`, `INFO`'s replica lines and `min-replicas-to-write`.
+/// The newest, because the replica reads what is sent on that one only,
+/// and what it acknowledged on the others is carried by the new link's own
+/// first acknowledgement where that still holds (the same stream).
+fn supersede_links(
+    state: &ReplState,
+    channel_replicas: &mut Vec<ChannelReplica>,
+    leaving: &mut Vec<Arc<ReplicaQueue>>,
+    replica_id: u64,
+) {
+    let others = state.other_links_of(replica_id);
+    if others.is_empty() {
+        return;
+    }
+    let newest = others.iter().copied().fold(replica_id, u64::max);
+    channel_replicas.retain(|r| {
+        let goes = r.id != newest && (r.id == replica_id || others.contains(&r.id));
+        if goes {
+            log_info!(
+                "Replication: Replica {} has a newer link: this one is closed",
+                r.addr
+            );
+            let_go(state, r, leaving);
+        }
+        !goes
+    });
+}
+
 /// A replica fed through a channel (every replica today; the socket-backed
 /// list above is legacy).
 struct ChannelReplica {
@@ -5390,6 +5513,7 @@ fn forget_replica(state: &ReplState, replica_id: u64) {
         .lock()
         .retain(|(id, _, _)| *id != replica_id);
     state.replica_node_ids.lock().remove(&replica_id);
+    state.replica_run_ids.lock().remove(&replica_id);
     state.replica_progress.lock().remove(&replica_id);
     if state.replica_acks.lock().remove(&replica_id).is_some() {
         // Pairs with fetch_add on successful RegisterChannel in the hub task.
@@ -5574,18 +5698,26 @@ pub fn report_replicas_at_shutdown(
                  will be sent it again after the restart",
                 p.state().as_str()
             );
-        } else if p.delivered() >= sent {
+        } else if p.reached(sent) {
             log_info!(
                 "Replication: Shutdown: replica {addr} has the whole stream, to offset {end} \
                  ({waited} ms); it can be continued after the restart"
             );
         } else {
+            let acked = p.acked.load(Ordering::Relaxed);
+            let at = if acked < p.base {
+                format!(
+                    "it has acknowledged no offset since its link began at offset {}, of {end}",
+                    p.base
+                )
+            } else {
+                format!("it is at offset {acked} of {end}")
+            };
             log_warn!(
                 "Replication: Shutdown: replica {addr} did not acknowledge the end of the stream \
-                 within shutdown-timeout ({} s): it is at offset {} of {end}; it will be sent \
-                 the dataset after the restart",
+                 within shutdown-timeout ({} s): {at}; it will be sent the dataset after the \
+                 restart",
                 state.shutdown_timeout_secs.load(Ordering::Relaxed),
-                p.acked.load(Ordering::Relaxed)
             );
         }
     }
@@ -5628,7 +5760,7 @@ fn wait_for_replicas_until(state: &ReplState, hub_tx: &HubTx, deadline: std::tim
     while std::time::Instant::now() < deadline
         && !crate::shutdown::abort_requested()
         && replicas_at_shutdown(state).iter().any(|(_, p)| {
-            p.state() == ReplicaState::Online && p.delivered() < p.sent.load(Ordering::Relaxed)
+            p.state() == ReplicaState::Online && !p.reached(p.sent.load(Ordering::Relaxed))
         })
     {
         std::thread::sleep(pause);
@@ -6777,6 +6909,13 @@ pub struct WaitEnd {
 /// written before the `WAIT`; for one that connected since, its full sync or
 /// its partial resync's backlog (registered with `sent` already counting
 /// it) covers those writes, and the rest is what was sent after.
+///
+/// Reached is judged in the replica's own acknowledged offset
+/// ([`ReplicaProgress::reached`]), never assumed from where it registered:
+/// a replica continued past a write it applied in its last session counts
+/// for that write only once it acknowledges the offset it continued from,
+/// which a replica whose acknowledgements wait for its AOF does once its
+/// AOF holds it.
 #[derive(Default)]
 pub struct WaitTargets(std::collections::HashMap<u64, (Arc<ReplicaProgress>, u64)>);
 
@@ -6793,7 +6932,7 @@ impl WaitTargets {
         }
         self.0
             .values()
-            .filter(|(p, target)| p.state() == ReplicaState::Online && p.delivered() >= *target)
+            .filter(|(p, target)| p.state() == ReplicaState::Online && p.reached(*target))
             .count() as i64
     }
 }
@@ -7820,6 +7959,189 @@ mod replication_invariants_tests {
         assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
     }
 
+    /// A link of a replica that registers again takes the earlier link's
+    /// place: the earlier one's queue (here a megabyte, as a full sync's
+    /// can be) is let go of, not sent, and stays out of `maxmemory` until
+    /// its forwarder has dropped it.
+    #[tokio::test]
+    async fn a_superseded_link_keeps_its_queue_out_of_maxmemory_until_it_is_freed() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let run_id = Some("ab".repeat(20));
+        state.note_replica_run_id(9101, run_id.clone(), Some(7000));
+        state.note_replica_run_id(9102, run_id, Some(7000));
+        let old = Arc::new(ReplicaQueue::default());
+        let old_rx = QueueRx::new(register_syncing(&hub, 9101, &old), Arc::clone(&old))
+            .publishing_to(&state);
+        await_connected(&state, 1).await;
+        write_alone(&hub, vec![8u8; 1 << 20]);
+        barrier(&hub).await;
+        let queued = old.memory();
+        assert!(queued >= 1 << 20);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+
+        // Registered at the stream's end, as a full sync cut now would be.
+        let new = Arc::new(ReplicaQueue::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ReplPayload>();
+        hub.send(HubMsg::RegisterChannel {
+            addr: "replica-9102".into(),
+            peer_ip: "127.0.0.1".into(),
+            peer_port: 7000,
+            tx,
+            replica_id: 9102,
+            pending_bytes: Arc::clone(&new),
+            base: 1 << 20,
+            slot_imports: false,
+        })
+        .unwrap();
+        let _new_rx = QueueRx::new(rx, Arc::clone(&new)).publishing_to(&state);
+        barrier(&hub).await;
+        assert!(
+            state.replica(9101).is_none(),
+            "the earlier link is let go of"
+        );
+        assert!(state.replica(9102).is_some());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+        assert!(old.abandoned(), "its queue is not to be sent");
+        assert_eq!(
+            state.replica_queued_memory.load(Ordering::Relaxed),
+            queued,
+            "its queue is still left out of maxmemory"
+        );
+
+        drop(old_rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A replica with a megabyte queued, registered with the hub: its
+    /// queue, the receiving end and what the queue takes.
+    async fn replica_with_a_queue(
+        state: &Arc<ReplState>,
+        hub: &super::HubTx,
+        id: u64,
+    ) -> (Arc<ReplicaQueue>, QueueRx, u64) {
+        let queue = Arc::new(ReplicaQueue::default());
+        let rx = QueueRx::new(register_syncing(hub, id, &queue), Arc::clone(&queue))
+            .publishing_to(state);
+        await_connected(state, 1).await;
+        write_alone(hub, vec![8u8; 1 << 20]);
+        barrier(hub).await;
+        let queued = queue.memory();
+        assert!(queued >= 1 << 20);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        (queue, rx, queued)
+    }
+
+    /// The hub lets go of its replicas as this node becomes a replica: each
+    /// queue is let go of, not sent, and stays out of `maxmemory` until
+    /// its forwarder has dropped it.
+    #[tokio::test]
+    async fn replicas_dropped_as_the_node_becomes_a_replica_keep_their_queues_out_of_maxmemory() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let (queue, rx, queued) = replica_with_a_queue(&state, &hub, 9401).await;
+        hub.send(HubMsg::DropReplicas).unwrap();
+        barrier(&hub).await;
+        assert!(state.replica(9401).is_none());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 0);
+        assert!(queue.abandoned(), "its queue is not to be sent");
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        // The link's own teardown afterwards changes nothing.
+        hub.send(HubMsg::Deregister(9401)).unwrap();
+        barrier(&hub).await;
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 0);
+        drop(rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A registration at an offset that is not where the replicas attached
+    /// were sent the stream to lets them go: each queue is let go of, not
+    /// sent, and stays out of `maxmemory` until its forwarder has dropped
+    /// it. The new replica stays.
+    #[tokio::test]
+    async fn replicas_let_go_for_a_moved_offset_keep_their_queues_out_of_maxmemory() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let (queue, rx, queued) = replica_with_a_queue(&state, &hub, 9501).await;
+        // Registered at offset 0, where the backlog is a megabyte further.
+        let new = Arc::new(ReplicaQueue::default());
+        let _new_rx = QueueRx::new(register_syncing(&hub, 9502, &new), Arc::clone(&new))
+            .publishing_to(&state);
+        barrier(&hub).await;
+        assert!(state.replica(9501).is_none());
+        assert!(state.replica(9502).is_some());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+        assert!(queue.abandoned(), "its queue is not to be sent");
+        assert!(!new.abandoned());
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        drop(rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// Of two links of one replica, the one that started later stays,
+    /// whichever registers last: an earlier link whose full sync was cut
+    /// after the later one had registered is let go of.
+    #[tokio::test]
+    async fn a_link_that_started_earlier_does_not_take_a_later_ones_place() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let run_id = Some("cd".repeat(20));
+        state.note_replica_run_id(9201, run_id.clone(), Some(7001));
+        state.note_replica_run_id(9202, run_id, Some(7001));
+        let later = Arc::new(ReplicaQueue::default());
+        let _later_rx = QueueRx::new(register_syncing(&hub, 9202, &later), Arc::clone(&later));
+        await_connected(&state, 1).await;
+        let earlier = Arc::new(ReplicaQueue::default());
+        let _earlier_rx =
+            QueueRx::new(register_syncing(&hub, 9201, &earlier), Arc::clone(&earlier));
+        barrier(&hub).await;
+        assert!(state.replica(9202).is_some());
+        assert!(state.replica(9201).is_none());
+        assert!(earlier.abandoned());
+        assert!(!later.abandoned());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+    }
+
+    /// Links of replicas with different run ids, or the same run id and
+    /// another port, are different replicas.
+    #[tokio::test]
+    async fn links_of_different_replicas_are_all_kept() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        state.note_replica_run_id(9301, Some("ef".repeat(20)), Some(7002));
+        state.note_replica_run_id(9302, Some("ef".repeat(20)), Some(7003));
+        state.note_replica_run_id(9303, Some("01".repeat(20)), Some(7002));
+        let mut rxs = Vec::new();
+        for id in [9301, 9302, 9303, 9304] {
+            let queue = Arc::new(ReplicaQueue::default());
+            rxs.push(QueueRx::new(register_syncing(&hub, id, &queue), queue));
+        }
+        await_connected(&state, 4).await;
+        barrier(&hub).await;
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 4);
+    }
+
+    /// `REPLCONF ACK <offset>`, and Redis 7's and Valkey's
+    /// `REPLCONF ACK <offset> FACK <aof offset>`, carry the offset.
+    #[test]
+    fn an_ack_with_fack_carries_its_offset() {
+        let ack = |args: &[&str]| {
+            let cmd: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+            super::replica_client::ack_offset(&cmd)
+        };
+        assert_eq!(ack(&["REPLCONF", "ACK", "120"]), Some(120));
+        assert_eq!(ack(&["replconf", "ack", "120"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "FACK", "100"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "fack", "0"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "x"]), None);
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "OTHER", "1"]), None);
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "FACK"]), None);
+        assert_eq!(ack(&["REPLCONF", "GETACK", "*"]), None);
+    }
+
     #[test]
     fn slave_loading_whitelist_allows_ping_not_get() {
         assert!(slave_command_allowed_during_loading("PING"));
@@ -8617,6 +8939,34 @@ mod replication_invariants_tests {
         assert_eq!(targets.count(&state), 0);
         seen.acked.store(50 + 37, Ordering::Relaxed);
         assert_eq!(targets.count(&state), 1);
+    }
+
+    /// A replica continued with nothing to send it (it has every write) is
+    /// counted by `WAIT`, the shutdown's wait and the per-link wait only
+    /// once it has itself acknowledged the offset it continued from: not on
+    /// registering, not on an acknowledgement below it (what its AOF held),
+    /// and at once on one that reaches it.
+    #[test]
+    fn a_replica_continued_with_no_backlog_counts_from_its_own_acknowledgement() {
+        let state = ReplState::new_master();
+        let progress =
+            state.register_replica_at(7005, "127.0.0.1".into(), 7005, 500, 0, ReplicaState::Online);
+        let mut targets = super::WaitTargets::default();
+        assert_eq!(targets.count(&state), 0, "registered");
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 0);
+        assert!(!progress.reached(0));
+        for below in [0, 120, 499] {
+            progress.acked.store(below, Ordering::Relaxed);
+            assert_eq!(targets.count(&state), 0, "acknowledged {below}");
+        }
+        progress.acked.store(500, Ordering::Relaxed);
+        assert_eq!(targets.count(&state), 1);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
+        // What is sent after it is counted from there.
+        progress.sent.store(30, Ordering::Relaxed);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 0);
+        progress.acked.store(530, Ordering::Relaxed);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
     }
 
     /// A master that becomes a replica keeps where its own stream stands as

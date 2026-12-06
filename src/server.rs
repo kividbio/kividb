@@ -3955,6 +3955,9 @@ where
                 let node_id = client_registry
                     .get(client_id)
                     .and_then(|info| info.replica_node_id);
+                let run_id = client_registry
+                    .get(client_id)
+                    .and_then(|info| info.replica_run_id);
                 let vset_quant_announced = client_registry
                     .get(client_id)
                     .is_some_and(|info| info.replica_vset_quant == Some(true));
@@ -3994,6 +3997,7 @@ where
                     buffer,
                     listening_port,
                     node_id,
+                    run_id,
                     psync,
                     vset_quant_announced,
                     slot_imports_announced,
