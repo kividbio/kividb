@@ -1163,7 +1163,8 @@ mod tests {
         let (whole, c1) = whole_file(1, &text_of(1));
         write_file(&path, &whole).unwrap();
         let c2 = write_copy(&path, c1, &text_of(2)).unwrap();
-        test_hooks::FAILS_AFTER.with(|f| f.set(Some(70)));
+        // Cut inside the copy's first line: what follows it is copy 1's.
+        test_hooks::FAILS_AFTER.with(|f| f.set(Some(20)));
         assert!(write_copy(&path, c2, &text_of(3)).is_err());
         let bytes = std::fs::read(&path).unwrap();
         let text = text_of(2);

@@ -881,9 +881,11 @@ impl CameAtSave<'_, '_> {
         }) {
             Ok(writing) => self.writing = Some(writing),
             Err(_) => {
-                if let Err(panicked) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || crate::cluster::came_at::save(state),
-                )) {
+                if let Err(panicked) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::cluster::came_at::save(state)
+                    }))
+                {
                     self.panicked = Some(panicked);
                 }
             }
@@ -1871,7 +1873,10 @@ mod tests {
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while held::REACHED.load(SeqCst) == reached {
-            assert!(Instant::now() < deadline, "the first save's write was not held");
+            assert!(
+                Instant::now() < deadline,
+                "the first save's write was not held"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         let first_number = cs.saves.written.load(SeqCst);
@@ -1881,7 +1886,10 @@ mod tests {
             std::thread::spawn(move || save_from_state(&cs))
         };
         while cs.saves.written.load(SeqCst) == first_number {
-            assert!(Instant::now() < deadline, "the second save was not numbered");
+            assert!(
+                Instant::now() < deadline,
+                "the second save was not numbered"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         let waits: Vec<_> = [first_number, first_number + 1]
@@ -1896,7 +1904,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(!first.is_finished() && !second.is_finished());
         assert!(waits.iter().all(|w| !w.is_finished()));
-        assert_eq!(fs::read(&conf).unwrap(), in_place, "nodes.conf put in place");
+        assert_eq!(
+            fs::read(&conf).unwrap(),
+            in_place,
+            "nodes.conf put in place"
+        );
         assert!(cs.saves.synced.load(SeqCst) < first_number);
 
         *held::PATH.lock() = None;
