@@ -368,8 +368,11 @@ unsafe impl Memory for EntryPool {
 // ---------------------------------------------------------------------------
 
 /// The smallest group array or arena chunk [`EntryPool`] maps on its own:
-/// 64 KiB, the array of a table of about 6,000 elements, and an arena's
-/// largest chunk (a table of about 200,000 elements or more has only those).
+/// 64 KiB, and an arena's largest chunk. The array of 1,024 groups is
+/// 64 KiB: a table grows to it at its 3,137th element (past 0.875 of 512
+/// groups' slots) and keeps it until it is under an eighth full, below 896
+/// elements. Arena chunks reach 64 KiB once the arena holds 1,024 groups,
+/// or at once for a main array of 65,536 groups or more.
 ///
 /// Such a block is an anonymous mapping (`mmap`), with no transparent
 /// huge pages (as the value slabs), unmapped when it is freed: its pages go
@@ -379,50 +382,64 @@ unsafe impl Memory for EntryPool {
 /// at its layout's size, as from the system allocator, and fresh pages are
 /// zero, so a zeroed array costs no `memset`.
 ///
-/// From the system allocator such arrays do not reliably go back. glibc
-/// maps a block of 128 KiB or more itself, but freeing such a block raises
-/// that threshold to the block's size (up to 32 MiB), and the free memory a
-/// heap keeps at its top before trimming to twice that. A table's next,
-/// smaller arrays are then cut from the heap of the thread that allocated
-/// them (a worker's, not the main heap), and once freed stay there as free
-/// memory, which `malloc_trim` does not give back from a thread's heap.
-/// Measured (glibc 2.39, a probe allocating on one thread and freeing on
-/// another): after a 16 MiB array is freed, a 4 MiB one comes from the
-/// thread's heap, and freeing it leaves 4 MiB resident, after `malloc_trim`
-/// too. Smaller blocks, below glibc's default threshold (128 KiB), stay
-/// with the system allocator: freeing them raises nothing. On mimalloc (the
-/// allocator of the builds with Lua) the blocks of a deleted table, freed
-/// on `lazyfree`'s thread, stayed with the worker's heap until a `MEMORY
-/// PURGE`: 40 MiB 15 s after `DEL` of a 3,000,000-field hash.
+/// Blocks below 64 KiB, and blocks past [`MAPPED_MAX`], come from the
+/// system allocator. glibc maps a block of 128 KiB or more itself, and
+/// freeing such a block raises that threshold to the block's size (up to
+/// 32 MiB) and the free memory a heap keeps at its top to twice that;
+/// blocks under the threshold are cut from the heap of the thread that
+/// allocates them, and once freed stay there as free memory, which
+/// `malloc_trim` does not give back from a thread's heap (glibc 2.39, a
+/// probe allocating on one thread and freeing on another: after a 16 MiB
+/// block is freed, a 4 MiB one comes from the thread's heap, and freeing it
+/// leaves 4 MiB resident, after `malloc_trim` too). mimalloc, the allocator
+/// of the builds with Lua, keeps a block freed on another thread with the
+/// heap of the thread that allocated it. The tables' blocks of 64 KiB or
+/// more are not subject to either.
 ///
-/// At most [`MAPPED_MAX`] blocks are mapped at once; past that, they come
-/// from the system allocator.
+/// A mapping that `munmap` cannot remove (it would split a mapping when the
+/// process is at `vm.max_map_count`) has its pages released with
+/// `MADV_DONTNEED` instead and stays mapped, empty: it leaves
+/// `used_memory` but keeps its place under [`MAPPED_MAX`]
+/// ([`mapped_kept`]; a warning is logged the first time).
 pub const MAPPED_MIN: usize = 64 * 1024;
 
 /// The most blocks mapped at once: a quarter of the kernel's default
 /// `vm.max_map_count` (65,530), which the slabs, the threads' stacks and
 /// the system allocator's own mappings share: 1 GiB of 64 KiB blocks.
+/// Past it, a table's new blocks come from the system allocator until
+/// mapped ones are freed.
 pub const MAPPED_MAX: usize = 16_384;
 
-/// Bytes of the blocks mapped now ([`MAPPED_MIN`]), in whole pages: 0
-/// where tables map nothing (not Unix, or Miri).
+/// Bytes of the blocks in use that are mapped ([`MAPPED_MIN`]), in whole
+/// pages: INFO `mem_tables_mapped_bytes`. 0 where tables map nothing (not
+/// Unix, or Miri).
 pub fn mapped_bytes() -> usize {
     mapped::bytes()
 }
 
-/// How many blocks are mapped now ([`mapped_bytes`]).
+/// How many mappings the tables hold, counted against [`MAPPED_MAX`]: the
+/// blocks in use and those kept after a failed `munmap`
+/// ([`mapped_kept`]). INFO `mem_tables_mapped_blocks`.
 pub fn mapped_arrays() -> usize {
     mapped::arrays()
+}
+
+/// How many freed blocks `munmap` could not remove, released with
+/// `MADV_DONTNEED` and kept mapped, empty. INFO `mem_tables_mapped_kept`.
+pub fn mapped_kept() -> usize {
+    mapped::kept()
 }
 
 #[cfg(all(unix, not(miri)))]
 mod mapped {
     use std::alloc::Layout;
     use std::ptr::{self, NonNull};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static BYTES: AtomicUsize = AtomicUsize::new(0);
     static ARRAYS: AtomicUsize = AtomicUsize::new(0);
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    static WARNED: AtomicBool = AtomicBool::new(false);
 
     #[cfg(test)]
     thread_local! {
@@ -430,6 +447,15 @@ mod mapped {
         /// counted for them in `used_memory`: the tests' counts, which other
         /// tests' tables do not move.
         static MINE: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+        /// Make this thread's next `unmap` act as if `munmap` failed.
+        static FAIL_NEXT_UNMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Make the calling thread's next [`unmap`] take the path of a failed
+    /// `munmap` (the mapping is left in place).
+    #[cfg(test)]
+    pub(super) fn fail_next_unmap() {
+        FAIL_NEXT_UNMAP.with(|fail| fail.set(true));
     }
 
     /// [`MINE`]'s mapped bytes.
@@ -460,6 +486,10 @@ mod mapped {
 
     pub(super) fn arrays() -> usize {
         ARRAYS.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn kept() -> usize {
+        KEPT.load(Ordering::Relaxed)
     }
 
     /// `size` rounded up to whole pages: what the kernel maps.
@@ -502,6 +532,12 @@ mod mapped {
             ARRAYS.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
+        let Some(block) = NonNull::new(at.cast::<u8>()) else {
+            // Never at address zero without MAP_FIXED; if it were, leave it
+            // alone and let the system allocator serve.
+            ARRAYS.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        };
         // No transparent huge pages, as for the value slabs: a huge page is
         // resident whole. A kernel without them refuses the advice, and
         // there is nothing to keep off.
@@ -511,20 +547,52 @@ mod mapped {
         BYTES.fetch_add(len, Ordering::Relaxed);
         note_mine(len as isize, layout.size() as isize);
         crate::memory_use::note(layout.size() as isize);
-        let block = NonNull::new(at.cast::<u8>())?;
         debug_assert_eq!(block.as_ptr().addr() % layout.align(), 0);
         Some(block)
     }
 
     /// # Safety
     /// `block` came from `map(layout)` and is not used again.
+    ///
+    /// When `munmap` fails (removing part of a merged mapping needs one more
+    /// mapping, refused at `vm.max_map_count`), the pages are released with
+    /// `MADV_DONTNEED`, which splits nothing, and the mapping stays, empty:
+    /// its bytes leave `used_memory` and [`bytes`], its place under the cap
+    /// stays taken, and [`kept`] counts it.
     pub(super) unsafe fn unmap(block: NonNull<u8>, layout: Layout) {
         let len = span(layout.size());
-        // SAFETY: the caller's promise: the whole mapping `map` made.
-        let undone = unsafe { libc::munmap(block.as_ptr().cast(), len) };
-        debug_assert_eq!(undone, 0, "munmap of a table's block");
+        #[cfg(test)]
+        let fail = FAIL_NEXT_UNMAP.with(|fail| fail.replace(false));
+        #[cfg(not(test))]
+        let fail = false;
+        let undone = if fail {
+            -1
+        } else {
+            // SAFETY: the caller's promise: the whole mapping `map` made.
+            unsafe { libc::munmap(block.as_ptr().cast(), len) }
+        };
+        if undone == 0 {
+            ARRAYS.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: the mapping is still there, and nothing reads it again.
+            let released =
+                unsafe { libc::madvise(block.as_ptr().cast(), len, libc::MADV_DONTNEED) };
+            KEPT.fetch_add(1, Ordering::Relaxed);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                crate::log_warn!(
+                    "could not unmap a collection table's block of {len} bytes ({error}); \
+                     its pages are {} and the mapping is kept, empty \
+                     (INFO mem_tables_mapped_kept counts them; vm.max_map_count may be too low)",
+                    if released == 0 {
+                        "released"
+                    } else {
+                        "not released"
+                    }
+                );
+            }
+        }
         BYTES.fetch_sub(len, Ordering::Relaxed);
-        ARRAYS.fetch_sub(1, Ordering::Relaxed);
         note_mine(-(len as isize), -(layout.size() as isize));
         crate::memory_use::note(-(layout.size() as isize));
     }
@@ -541,6 +609,10 @@ mod mapped {
     }
 
     pub(super) fn arrays() -> usize {
+        0
+    }
+
+    pub(super) fn kept() -> usize {
         0
     }
 
@@ -5864,6 +5936,44 @@ mod tests {
         assert_eq!(mapped::mine(), mine);
     }
 
+    /// A block whose `munmap` fails has its pages released and stays
+    /// mapped: its bytes leave `used_memory`, [`mapped_kept`] counts it.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_failed_unmap_releases_the_pages() {
+        let layout = Array::layout(11);
+        let len = mapped::span(layout.size());
+        let page = len / mapped::span(1);
+        let resident = |block: NonNull<u8>| -> usize {
+            let mut vec = vec![0u8; page];
+            // SAFETY: the range is mapped (the test never unmaps it).
+            let r = unsafe { libc::mincore(block.as_ptr().cast(), len, vec.as_mut_ptr()) };
+            assert_eq!(r, 0, "mincore: {}", std::io::Error::last_os_error());
+            vec.iter().filter(|&&b| b & 1 != 0).count()
+        };
+        let Some(block) = mapped::map(layout) else {
+            // Only when other tests hold `MAPPED_MAX` mappings.
+            return;
+        };
+        let (mapped0, counted0) = (mapped::mine(), mapped::mine_counted());
+        let used0 = crate::memory_use::allocated_by_this_thread();
+        let kept0 = mapped_kept();
+        // SAFETY: the whole block, ours.
+        unsafe { ptr::write_bytes(block.as_ptr(), 0x5a, layout.size()) };
+        assert_eq!(resident(block), page, "every page written is resident");
+        mapped::fail_next_unmap();
+        // SAFETY: made by `map(layout)`; not used again (but for mincore).
+        unsafe { mapped::unmap(block, layout) };
+        assert_eq!(resident(block), 0, "the pages are released");
+        assert_eq!(mapped_kept(), kept0 + 1);
+        assert_eq!(mapped::mine(), mapped0 - len as isize);
+        assert_eq!(mapped::mine_counted(), counted0 - layout.size() as isize);
+        if let (Some(before), Some(after)) = (used0, crate::memory_use::allocated_by_this_thread())
+        {
+            assert_eq!(after - before, -(layout.size() as isize));
+        }
+    }
+
     /// A table that grows past [`MAPPED_MIN`], shrinks back and is
     /// dropped, with each finished resize's array and arena freed on
     /// another thread as `lazyfree` frees them, unmaps every block it
@@ -5892,22 +6002,40 @@ mod tests {
         fn less(a: Counts, b: Counts) -> Counts {
             (a.0 - b.0, a.1 - b.1, a.2 - b.2)
         }
+        thread_local! {
+            /// Set when a freeing thread had no counter of its own (past
+            /// `memory_use`'s per-thread counters, in a process that has
+            /// started many threads): the `used_memory` checks are skipped,
+            /// the mapping checks, counted per thread here, are not.
+            static INEXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         /// What dropping `x` on another thread counts there (negative for a
         /// free). Less, for `used_memory`, what starting and joining the
         /// thread leaves counted on this one (its handle, and its closure,
         /// which it frees itself): not the table's.
         fn drop_elsewhere<T: Send + 'static>(x: T) -> Counts {
             let before = here().expect("a counter of this thread's own");
-            let there = std::thread::spawn(move || {
-                let before = here()?;
+            let (counted, counted_mapped, mapped) = std::thread::spawn(move || {
+                let used = crate::memory_use::allocated_by_this_thread();
+                let (counted_mapped, mapped) = (mapped::mine_counted(), mapped::mine());
                 drop(x);
-                Some(less(here()?, before))
+                let used = used
+                    .zip(crate::memory_use::allocated_by_this_thread())
+                    .map(|(before, after)| after - before);
+                (
+                    used,
+                    mapped::mine_counted() - counted_mapped,
+                    mapped::mine() - mapped,
+                )
             })
             .join()
-            .unwrap()
-            .expect("a counter of the freeing thread's own");
+            .unwrap();
             let spawning = less(here().unwrap(), before);
-            (there.0 - spawning.0, there.1, there.2)
+            let counted = counted.unwrap_or_else(|| {
+                INEXACT.with(|inexact| inexact.set(true));
+                0
+            });
+            (counted - spawning.0, counted_mapped, mapped)
         }
         /// The table's mapped arrays and arena chunks: (bytes counted,
         /// bytes mapped).
@@ -5974,7 +6102,7 @@ mod tests {
             assert_eq!(mapped, expect_mapped as isize);
             let off = counted - table.allocation_size() as isize;
             assert!(
-                off.abs() <= SLACK,
+                INEXACT.with(std::cell::Cell::get) || off.abs() <= SLACK,
                 "used_memory counts {off} more than the table holds"
             );
         };
@@ -6041,7 +6169,7 @@ mod tests {
         let (counted, counted_mapped, mapped) = total(elsewhere);
         assert_eq!((counted_mapped, mapped), (0, 0), "nothing left mapped");
         assert!(
-            counted.abs() <= SLACK,
+            INEXACT.with(std::cell::Cell::get) || counted.abs() <= SLACK,
             "used_memory's count is balanced: {counted} left"
         );
     }

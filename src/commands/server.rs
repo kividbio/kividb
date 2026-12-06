@@ -5465,6 +5465,20 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "value_slab_pool_bytes:{}\r\n",
                     crate::value_slab::pool_slab_bytes()
                 ));
+                // The large collections' arrays and arena chunks that are
+                // mappings of their own (`collection_table::MAPPED_MIN`).
+                out.push_str(&format!(
+                    "mem_tables_mapped_blocks:{}\r\n",
+                    crate::collection_table::mapped_arrays()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_bytes:{}\r\n",
+                    crate::collection_table::mapped_bytes()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_kept:{}\r\n",
+                    crate::collection_table::mapped_kept()
+                ));
                 // Times freed memory was given back to the system after a
                 // large fall in what is allocated (#753).
                 out.push_str(&format!(

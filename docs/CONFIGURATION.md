@@ -413,22 +413,31 @@ the whole process has them off.
 **The arrays of large collections** go back to the system as soon as they are freed. A large
 hash, set or sorted set (`OBJECT ENCODING` `hashtable` or `skiplist`) keeps its elements in a
 table: an array of slots, and overflow groups in chunks of up to 64 KiB. An array or chunk of
-64 KiB or more (an array once the collection has about 6,000 elements) is a memory mapping of
-its own, with no transparent huge pages, unmapped when the table shrinks past it (a table
-shrinks once it is under an eighth full) or the key is deleted, on whichever thread frees it,
-on both builds and whatever the allocator's settings. Smaller ones come from the allocator. At
-most 16,384 are mapped at once (a quarter of the kernel's default `vm.max_map_count`); past
-that, they come from the allocator too. Through the allocator they did not reliably go back:
-on glibc, freeing a block glibc had mapped itself raises the size it maps from (up to 32 MiB),
-and the next, smaller arrays came from a worker thread's heap, whose free top `malloc_trim`
-does not hand back; on mimalloc, the blocks of a deleted key (freed on `lazyfree`'s thread)
-stayed with the worker's heap until a `MEMORY PURGE`. Anonymous memory (`RssAnon`) above an
-idle server's, 1.5 s after the command, measured on a `Standard_D4s_v5` with `--threads 2`
-(default build; build with Lua): `HDEL` of every field of a 1,000,000-field hash 0.4 MiB (0.5),
-of a 10,000,000-field hash 0.6 MiB (0.6), `DEL` of a 3,000,000-field hash 0.4 MiB (0.6); with
-the arrays and chunks from the allocator 6.0 to 6.9 MiB (23.1 to 23.3, 1.1 at 15 s), 15.2 MiB
-(49.4, 1.6 at 15 s) and 2.3 to 2.6 MiB (40.0 to 40.2, the same at 15 s). Nothing changes in
-`used_memory`, which counts an array or chunk at its size either way.
+64 KiB or more is a memory mapping of its own, with no transparent huge pages, unmapped when
+it is freed, on whichever thread frees it, on both builds and whatever the allocator's
+settings. The array reaches 64 KiB at the collection's 3,137th element and keeps that size
+until the collection is under an eighth full, below 896 elements; a resize then frees it.
+Deleting the key frees all of them. `used_memory` counts each at its size.
+
+Smaller arrays and chunks come from the allocator, and so do new ones while 16,384 are mapped
+(a quarter of the kernel's default `vm.max_map_count`), until mapped ones are freed. glibc
+maps a block of 128 KiB or more itself, and freeing one raises that size (up to 32 MiB); a
+smaller block comes from the heap of the thread that allocates it, and once freed stays there
+as free memory, which `malloc_trim` does not hand back from a thread's heap. mimalloc keeps a
+block freed on another thread (a deleted key is freed on `lazyfree`'s) with the heap of the
+thread that allocated it.
+
+If the kernel refuses to unmap a block (taking out part of a merged mapping needs one more
+mapping, which `vm.max_map_count` can refuse), its pages are released with `MADV_DONTNEED` and
+the empty mapping is kept: it leaves `used_memory` and keeps its place among the 16,384. A
+warning is logged the first time. `INFO memory` reports `mem_tables_mapped_blocks` (mappings
+held, kept ones included), `mem_tables_mapped_bytes` (bytes of the mapped arrays and chunks in
+use) and `mem_tables_mapped_kept` (mappings kept after a refused unmap).
+
+Anonymous memory (`RssAnon`) above an idle server's, 1.5 s and 15 s after the command, measured
+on a `Standard_D4s_v5` with `--threads 2`, default build (build with Lua): `HDEL` of every
+field of a 1,000,000-field hash 0.4 MiB (0.5), of a 10,000,000-field hash 0.6 MiB (0.6), `DEL`
+of a 3,000,000-field hash 0.4 MiB (0.6).
 
 **The slabs' free room** goes back to the system through active defrag (see above): an empty
 slab's pages at once, and the free blocks inside slabs that still hold values once a pass has

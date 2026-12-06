@@ -2385,22 +2385,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     before). `DEL` of a 3,000,000-field hash takes 196 ms (147 ms before;
     Redis 373 ms); `UNLINK` is unchanged.
   - A table's array, and each 64 KiB chunk of its overflow groups, is a
-    memory mapping of its own once it is 64 KiB or more (a hash, set or
-    sorted set of about 6,000 elements), unmapped when the table shrinks
-    past it or the key is deleted, so the memory goes back to the system
-    at once, on both builds (at most 16,384 mappings; past that, and below
-    64 KiB, from the allocator). From glibc's allocator, a large array
-    freed raised glibc's own mapping threshold, and the smaller arrays of
-    the shrinks that followed stayed in a worker's heap after they were
-    freed. Anonymous memory above an idle server's 1.5 s after `HDEL` of
-    every field of a 1,000,000-field hash, on a D4s_v5 (default build;
-    build with Lua): 0.4 MiB (0.5), 6.0 to 6.9 (23.1 to 23.3) with the
-    arrays from the allocator; 10,000,000 fields 0.6 (0.6), 15.2 (49.4);
-    `DEL` of a 3,000,000-field hash 0.4 (0.6), 2.3 to 2.6 (40.0 to 40.2,
-    the same 15 s later on the build with Lua). Suite 03's `hdel` row
-    (resident memory 1.5 s after the `HDEL`s; limit 18.6 MiB), three runs:
-    15.7 to 16.6 MiB (19.6 to 20.1 with the arrays from the allocator);
-    `hashdel` (after the `DEL`) 16.7 to 16.8 MiB (18.1 to 18.3).
+    memory mapping of its own once it is 64 KiB or more, unmapped when it
+    is freed, so the memory goes back to the system at once on both
+    builds. The array reaches 64 KiB at a hash's, set's or sorted set's
+    3,137th element and keeps it until the collection is below 896
+    elements. Smaller blocks, and new ones while 16,384 are mapped, come
+    from the allocator. A block the kernel refuses to unmap has its pages
+    released with `MADV_DONTNEED` and is kept, empty (a warning the first
+    time). `INFO memory` reports `mem_tables_mapped_blocks`,
+    `mem_tables_mapped_bytes` and `mem_tables_mapped_kept`. Anonymous
+    memory above an idle server's 1.5 s and 15 s after `HDEL` of every
+    field of a 1,000,000-field hash, on a D4s_v5 (default build; build
+    with Lua): 0.4 MiB (0.5); 10,000,000 fields 0.6 (0.6); `DEL` of a
+    3,000,000-field hash 0.4 (0.6). Suite 03's `hdel` row (resident memory
+    1.5 s after the `HDEL`s; limit 18.6 MiB), four runs: 15.7 to 16.7 MiB;
+    `hashdel` (after the `DEL`) 16.7 to 16.8 MiB.
   - Field TTLs are kept beside the table as before, a second copy of each
     name with its deadline: a field with a TTL costs 83 bytes more, as
     before (Redis 25). Keeping the deadline in the field's entry is a later
