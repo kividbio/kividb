@@ -2244,6 +2244,13 @@ pub fn walk() -> Walk {
 #[cold]
 #[inline(never)]
 pub fn walk_unless(slice: Duration, overrun: fn() -> bool) -> Option<Walk> {
+    // On a thread that holds the gate already (a turn of the master's stream
+    // on a replica), it waits, and is never refused.
+    let overrun: fn() -> bool = if crate::command_gate::closes_here() {
+        overrun
+    } else {
+        || false
+    };
     WALKS.fetch_add(1, Ordering::SeqCst);
     WALKS_STARTED.fetch_add(1, Ordering::SeqCst);
     // Each let go of in `Drop`, or in `end_walk_here`. Those free now are

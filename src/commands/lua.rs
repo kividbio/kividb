@@ -1575,6 +1575,13 @@ pub(crate) fn lua_server_busy_for_command(cmd: &[&[u8]]) -> bool {
     if SCRIPT_EVAL.with(|c| c.borrow().is_some()) || EXEC_LUA.with(|c| c.borrow().is_some()) {
         return false;
     }
+    // A command on a thread that holds the command gate already is part of
+    // what holds it: a transaction's, or a turn of the master's stream on a
+    // replica, which applies its writes beside the read-only scripts of the
+    // replica's clients that run beside others, whatever their time.
+    if !crate::command_gate::closes_here() {
+        return false;
+    }
     if lua_command_allowed_while_busy(cmd) {
         return false;
     }
