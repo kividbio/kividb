@@ -984,13 +984,27 @@ fn save_nodes_conf(
         && state.last_saved_fingerprint.load(Ordering::SeqCst) == fingerprint
         && path.exists()
     {
+        // The lock is let go first when there is nothing to publish: a
+        // takeover's save does not wait behind this save's came-at write. A
+        // save with something to publish keeps it until that is published,
+        // and writes no came-at file.
+        let saving = if publish.is_some() {
+            Some(saving)
+        } else {
+            drop(saving);
+            None
+        };
         // Done once the file of when slots came is: what waits on this save
-        // (a vote) waits for that too.
-        came_at.done()?;
+        // (a vote) waits for that too, or has its error at once.
+        if let Err(e) = came_at.done() {
+            state.saves.note_failed(generation, &e);
+            return Err(e);
+        }
         state.saves.note_saved(generation, false);
         if let Some(publish) = publish {
             publish();
         }
+        drop(saving);
         return Ok(());
     }
     state.saves.in_flight.fetch_add(1, Ordering::SeqCst);
@@ -1922,6 +1936,50 @@ mod tests {
         assert!((0..400).all(|s| loaded.slots[s] == Some(me)));
         let came = String::from_utf8_lossy(&fs::read(&came_at_file).unwrap()).into_owned();
         assert!(came.contains("-399 "), "{came}");
+
+        // A save that leaves nodes.conf as it is, with its came-at write
+        // held, does not keep a takeover's save waiting for the save lock.
+        let reached = held::REACHED.load(SeqCst);
+        *held::PATH.lock() = Some(came_at_file.clone());
+        cs.came_at.set([5], 1_000);
+        let unchanged = {
+            let cs = std::sync::Arc::clone(&cs);
+            std::thread::spawn(move || save_from_state(&cs))
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while held::REACHED.load(SeqCst) == reached {
+            assert!(
+                Instant::now() < deadline,
+                "the unchanged save's came-at write was not held"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let taking: Vec<u16> = (400..=409).collect();
+        let takeover = {
+            let cs = std::sync::Arc::clone(&cs);
+            std::thread::spawn(move || {
+                save_from_state_then(&cs, &taking, || {
+                    let mut slots = cs.slots.write();
+                    for &slot in &taking {
+                        slots[slot as usize] = Some(me);
+                    }
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !takeover.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the takeover's save waited behind the held came-at write"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        takeover.join().unwrap().unwrap();
+        assert!(!unchanged.is_finished());
+        let loaded = load(&conf).unwrap().unwrap();
+        assert!((400..410).all(|s| loaded.slots[s] == Some(me)));
+        *held::PATH.lock() = None;
+        unchanged.join().unwrap().unwrap();
     }
 
     /// nodes.conf as a symbolic or hard link: the save replaces it, as a
