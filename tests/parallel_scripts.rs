@@ -2084,8 +2084,8 @@ fn busy(reply: &V) -> bool {
 ///   connection is read once the script has been killed), and so are the
 ///   quick scripts still waiting; `SCRIPT KILL` is answered as above.
 ///
-/// No connection is left waiting either way, and the server runs scripts,
-/// beside others and alone, as before.
+/// No connection is left waiting either way, and the server then runs
+/// scripts at once, beside others and alone.
 fn long_script_and_scripts_that_run_alone(io: &str, long_alone: bool) {
     let server = Server::start(&["--io-model", io, "@env:KIVIDB_TEST_KEEP_FAST_SCRIPTS=1"]);
     let port = server.port;
