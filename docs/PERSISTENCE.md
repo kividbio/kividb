@@ -834,11 +834,17 @@ is behind, the replica's heartbeat acknowledgements carry the last offset
 its AOF holds. The first acknowledgement after a full sync is sent once the
 AOF the replica rebased onto the dataset is written; after a partial
 resync, the replica first acknowledges the offset its AOF was known to hold
-when the link went down (kept in memory only: after a restart it waits for
-its AOF). While its AOF does not describe its dataset, a replica
-acknowledges nothing new: from `CONFIG SET appendonly yes` until that
-command's rewrite is done, and, if the rebase onto a full sync fails, until
-a rewrite (`BGREWRITEAOF`, or an automatic one) succeeds. So with these
+when the link went down, if the master continues the same stream (its
+replication id) and, under `always`, that offset was proven by a sync. That
+offset is kept in memory only: after a restart the replica waits for its
+AOF. With nothing proven, a replica continued by a partial resync
+acknowledges offset 0 until it has more: it counts for no `WAIT`, and keeps
+the master from letting the replica go after `repl-timeout`. While its AOF
+does not describe its dataset, a replica acknowledges nothing new: from
+`CONFIG SET appendonly yes` until that command's rewrite is done, and, if
+the rebase onto a full sync fails, until a rewrite (`BGREWRITEAOF`, or an
+automatic one) succeeds; a replica in that state after a full sync is not
+online for its master until then. So with these
 settings, `WAIT 1` returning 1 means the replica's AOF has the write, and
 the replica keeps it if its process is killed (with `always`, if it loses
 power too).

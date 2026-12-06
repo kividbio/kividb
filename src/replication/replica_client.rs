@@ -1510,7 +1510,12 @@ async fn run_replication_session(
     // the last session knew its AOF to hold, at once, so that the master,
     // which counts the replica online from the start, hears from it while
     // the first barrier waits for the disk.
-    let mut on_disk = AckPoint::carried(repl_state, cmd0 == "CONTINUE", applied);
+    let stream = repl_state
+        .resync_point
+        .lock()
+        .as_ref()
+        .map(|point| point.repl_id.clone());
+    let mut on_disk = AckPoint::carried(repl_state, stream, cmd0 == "CONTINUE", applied);
     // The offset last acknowledged in this session.
     let mut last_sent: Option<u64> = None;
     if !ack_held && let Some(at) = on_disk.point(applied) {
@@ -2456,41 +2461,85 @@ enum Woke {
 /// full sync that failed), nothing new is acknowledged: the last offset is
 /// repeated, and a barrier counts only if the log described the dataset
 /// from its queueing to its answer.
+///
+/// A session that continues the last one (a partial resync) starts from
+/// what the last one proved its AOF to hold, on the same stream, if the
+/// proof still holds under the settings now; with nothing proven, from 0,
+/// which claims nothing (the master starts the replica's acknowledged
+/// offset at the session's start, and counts it for `WAIT` only past it)
+/// and keeps the link alive: the master counts a continued replica online
+/// from the start, and lets go of one that acknowledges nothing for
+/// `repl-timeout`. A full sync's session acknowledges nothing until it has
+/// something to: its replica is not online until then.
 #[derive(Default)]
 struct AckPoint {
     /// The offset acknowledged; `None` while there is none to acknowledge.
     acked: Option<u64>,
     /// How far the AOF is known to hold the stream, by a barrier answered
-    /// in this session or carried over from the last one ([`Self::carried`]).
-    on_disk: Option<u64>,
-    /// A barrier queued behind the records up to the offset beside it,
-    /// with the [`crate::aof::log_epoch`] it was queued in.
-    barrier: Option<(tokio::sync::oneshot::Receiver<()>, u64, u64)>,
+    /// in this session or carried over from the last one ([`Self::carried`]),
+    /// and whether that was proven by a sync (`appendfsync always`).
+    on_disk: Option<(u64, bool)>,
+    /// A barrier queued behind the records up to the offset beside it, with
+    /// the [`crate::aof::log_epoch`] it was queued in and whether it was
+    /// queued under `appendfsync always`.
+    barrier: Option<(tokio::sync::oneshot::Receiver<()>, u64, u64, bool)>,
+    /// The stream this session follows (its replication id), for the next
+    /// session to carry what is proven over only on the same stream.
+    stream: Option<String>,
+    /// What was last left in `ReplState::aof_holds`.
+    kept: Option<(u64, bool)>,
 }
 
 impl AckPoint {
-    /// For a session that continues the last one from `applied`: what the
-    /// last one knew to be in this node's AOF (`ReplState::aof_holds`), if
-    /// it is no further than `applied`. For any other session, nothing, and
-    /// nothing is kept for the next one either.
-    fn carried(repl_state: &ReplState, continues: bool, applied: u64) -> Self {
-        let kept = repl_state.aof_holds.swap(u64::MAX, Ordering::AcqRel);
-        let on_disk = (continues && kept != u64::MAX && kept <= applied).then_some(kept);
+    /// The start of a session on `stream` at `applied`, continuing the last
+    /// one (`continues`) or not. What the last one proved its AOF to hold
+    /// (`ReplState::aof_holds`) is taken, and carried over if this session
+    /// continues it on the same stream, no further than `applied`, and it
+    /// was proven by a sync if acknowledgements wait for one now.
+    fn carried(
+        repl_state: &ReplState,
+        stream: Option<String>,
+        continues: bool,
+        applied: u64,
+    ) -> Self {
+        let kept = repl_state.aof_holds.lock().take();
+        let on_disk = kept
+            .filter(|kept| {
+                continues
+                    && stream.as_deref() == Some(kept.repl_id.as_str())
+                    && kept.offset <= applied
+                    && (kept.synced || !crate::aof::syncs_before_acks())
+            })
+            .map(|kept| (kept.offset, kept.synced));
+        let acked = match on_disk {
+            Some((at, _)) => Some(at),
+            None => continues.then_some(0),
+        };
         Self {
-            acked: on_disk,
+            acked,
             on_disk,
             barrier: None,
+            stream,
+            kept: None,
         }
     }
 
-    /// What the AOF is known to hold, for the next session to carry over
+    /// What the AOF is proven to hold, for the next session to carry over
     /// (`ReplState::aof_holds`): only while acknowledgements wait for it.
-    fn keep(&self, repl_state: &ReplState) {
-        let kept = match self.on_disk {
-            Some(at) if crate::aof::acks_wait() => at,
-            _ => u64::MAX,
+    fn keep(&mut self, repl_state: &ReplState) {
+        let kept = self.on_disk.filter(|_| crate::aof::acks_wait());
+        if kept == self.kept {
+            return;
+        }
+        self.kept = kept;
+        *repl_state.aof_holds.lock() = match (kept, &self.stream) {
+            (Some((offset, synced)), Some(repl_id)) => Some(crate::replication::AofHolds {
+                repl_id: repl_id.clone(),
+                offset,
+                synced,
+            }),
+            _ => None,
         };
-        repl_state.aof_holds.store(kept, Ordering::Release);
     }
 
     /// Whether a barrier is out.
@@ -2501,21 +2550,23 @@ impl AckPoint {
     /// Once the barrier out is answered. Never, if none is. Cancel-safe:
     /// nothing changes until it is answered.
     async fn settled(&mut self) {
-        let Some((written, at, epoch)) = self.barrier.as_mut() else {
+        let Some((written, at, epoch, synced)) = self.barrier.as_mut() else {
             return std::future::pending().await;
         };
-        let (at, epoch) = (*at, *epoch);
+        let (at, epoch, synced) = (*at, *epoch, *synced);
         let answered = written.await.is_ok();
         self.barrier = None;
         if answered {
-            self.answered(at, epoch);
+            self.answered(at, epoch, synced);
         }
     }
 
-    /// The barrier queued for `at` in `epoch` is answered.
-    fn answered(&mut self, at: u64, epoch: u64) {
-        if crate::aof::log_epoch() == epoch {
-            self.on_disk = self.on_disk.max(Some(at));
+    /// The barrier queued for `at` in `epoch` is answered; `synced` if it
+    /// was queued under `appendfsync always`.
+    fn answered(&mut self, at: u64, epoch: u64, synced: bool) {
+        if crate::aof::log_epoch() == epoch && self.on_disk.is_none_or(|(on_disk, _)| on_disk < at)
+        {
+            self.on_disk = Some((at, synced && crate::aof::syncs_before_acks()));
         }
     }
 
@@ -2535,27 +2586,28 @@ impl AckPoint {
             self.barrier = None;
             return self.acked;
         }
-        if let Some((written, at, queued_in)) = self.barrier.as_mut() {
-            let (at, queued_in) = (*at, *queued_in);
+        if let Some((written, at, queued_in, synced)) = self.barrier.as_mut() {
+            let (at, queued_in, synced) = (*at, *queued_in, *synced);
             match written.try_recv() {
                 Ok(()) => {
                     self.barrier = None;
-                    self.answered(at, queued_in);
+                    self.answered(at, queued_in, synced);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 // Not answered, and never will be: asked again below.
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => self.barrier = None,
             }
         }
-        if self.barrier.is_none() && self.on_disk.is_none_or(|on_disk| on_disk < applied) {
+        if self.barrier.is_none() && self.on_disk.is_none_or(|(on_disk, _)| on_disk < applied) {
+            let synced = crate::aof::syncs_before_acks();
             match crate::aof::barrier_behind_queued() {
-                Some(written) => self.barrier = Some((written, applied, epoch)),
+                Some(written) => self.barrier = Some((written, applied, epoch, synced)),
                 // No writer to wait for, as a reply finds it.
-                None => self.on_disk = Some(applied),
+                None => self.on_disk = Some((applied, false)),
             }
         }
-        if self.on_disk.is_some() {
-            self.acked = self.acked.max(self.on_disk);
+        if let Some((at, _)) = self.on_disk {
+            self.acked = self.acked.max(Some(at));
         }
         self.acked
     }

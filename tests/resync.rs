@@ -5685,7 +5685,7 @@ fn after_a_partial_resync_a_replica_acknowledges_what_its_aof_held() {
             replica_with_aof_held_at(io, &["--appendfsync", "always"], "aof-fsync-before-reply");
         let mut m = master.conn();
         let mut r = replica.conn();
-        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "2"]).ok());
+        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "4"]).ok());
         holder.hold();
         let partial = m.stat("sync_partial_ok");
         assert_eq!(
@@ -5701,7 +5701,7 @@ fn after_a_partial_resync_a_replica_acknowledges_what_its_aof_held() {
         wait_until("the replica to apply the write", || {
             r.cmd(&["GET", "held"]) == V::Str("v".into())
         });
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(8));
         assert_eq!(
             m.stat("sync_partial_ok"),
             partial + 1,
@@ -5804,4 +5804,55 @@ fn writes_waited_for_are_on_a_replica_with_appendfsync_always_after_a_kill() {
 #[test]
 fn writes_waited_for_are_on_a_replica_with_aof_ack_after_write_after_a_kill() {
     writes_waited_for_are_on_a_replica_killed_and_started_alone("everysec");
+}
+
+/// A partial resync while the replica's AOF is being turned on (held
+/// before the enable's checkpoint): with nothing proven on its AOF, the
+/// replica acknowledges 0, which the master counts for no write, and so
+/// stays connected past the master's `repl-timeout`; once the checkpoint is
+/// done it acknowledges the stream again.
+#[test]
+fn a_replica_continued_while_its_aof_is_turned_on_stays_connected() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let port = master.port.to_string();
+        let replica = Server::start_with_env(
+            &["--io-model", io, "--replicaof", "127.0.0.1", &port],
+            &[("KIVIDB_TEST_FAILPOINTS", "aof-enabling")],
+        );
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        let mut m = master.conn();
+        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "4"]).ok());
+        assert!(m.cmd(&["SET", "a", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let replica_port = replica.port;
+        let enable = std::thread::spawn(move || {
+            Conn::connect(replica_port).cmd(&["CONFIG", "SET", "appendonly", "yes"])
+        });
+        let held = replica.dir.join("failpoint.aof-enabling.1");
+        wait_until("the enable to reach its checkpoint", || held.exists());
+        let partial = m.stat("sync_partial_ok");
+        assert_eq!(
+            r.cmd(&["CLIENT", "KILL", "TYPE", "master"]),
+            V::Int(1),
+            "{io}"
+        );
+        wait_until("the replica to resume by partial resync", || {
+            m.stat("sync_partial_ok") == partial + 1
+        });
+        wait_link_up(&mut r);
+        assert!(m.cmd(&["SET", "b", "2"]).ok());
+        std::thread::sleep(Duration::from_secs(8));
+        assert_eq!(
+            m.stat("sync_partial_ok"),
+            partial + 1,
+            "{io}: the master let the replica go while its AOF was being turned on"
+        );
+        assert_eq!(m.info("replication", "connected_slaves"), "1", "{io}");
+        assert_eq!(m.cmd(&["WAIT", "1", "500"]).i(), 0, "{io}");
+        std::fs::remove_file(&held).unwrap();
+        assert!(enable.join().unwrap().ok(), "{io}");
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+    }
 }
