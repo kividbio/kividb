@@ -2147,8 +2147,8 @@ fn long_script_and_scripts_that_run_alone(io: &str, long_alone: bool) {
         } else {
             from_fresh_connections(port, 32, &["GET", "plain"], started)
         };
-        // Long enough for a connection on every worker that reads its
-        // connections to be answered, on a loaded machine too.
+        // Long enough for the `GET`s to be answered before the kill, on a
+        // loaded machine too.
         std::thread::sleep(Duration::from_millis(2000));
         let killed_at = started.elapsed();
         let kills = from_fresh_connections(port, 32, &["SCRIPT", "KILL"], started);
