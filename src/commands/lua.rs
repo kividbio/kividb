@@ -613,8 +613,8 @@ thread_local! {
 }
 
 fn take_beside_slot() -> usize {
-    for at in 0..BESIDE_SLOTS {
-        if BESIDE_SLOT_TAKEN[at]
+    for (at, taken) in BESIDE_SLOT_TAKEN.iter().enumerate() {
+        if taken
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
