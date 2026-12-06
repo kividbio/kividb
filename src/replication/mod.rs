@@ -4743,7 +4743,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         if reply.send(Ok(())).is_err() {
                             // The connection went away while it was asking.
                             if let Some(gone) = channel_replicas.pop() {
-                                forget_replica(&state, gone.id);
+                                let_go(&state, &gone, &mut leaving);
                             }
                         } else {
                             supersede_links(
@@ -4808,9 +4808,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     slot_claims_sync.clear();
                     claims_floor = backlog.end;
                     // Dropping each `tx` ends its forwarder, and so its
-                    // connection, as an eviction does.
+                    // connection, as an eviction does: let go of as one.
                     for replica in channel_replicas.drain(..) {
-                        forget_replica(&state, replica.id);
+                        let_go(&state, &replica, &mut leaving);
                         log_info!(
                             "Replication: Replica {} disconnected: this node is now a replica \
                              itself",
@@ -4867,7 +4867,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             backlog.end
                         );
                         for replica in channel_replicas.drain(..) {
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                         }
                         *state.repl_id.write() = generate_repl_id();
                         *state.repl_id2.write() = None;
@@ -4943,7 +4943,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                 }
@@ -4955,7 +4955,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                     slot_claims_sync.push((marker, backlog.end));
@@ -4969,7 +4969,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                 }
@@ -5058,7 +5058,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             drop(copy_in_flight.take());
                         }
                         if let Err(_closed) = sent {
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                             log_warn!(
                                 "Replication: Channel replica {} disconnected (hub send failed)",
                                 replica.addr
@@ -5382,12 +5382,18 @@ pub async fn request_continuation(
     }
 }
 
-/// The hub lets go of a replica whose connection may still be running (its
-/// queue over its limit, or a newer link of the same replica): what is in
-/// its queue is not to be sent ([`ReplicaQueue::abandon`]), and is kept in
-/// `leaving`, out of `maxmemory` like any replica's queue, until its
-/// forwarder has let go of it. The caller drops the replica's `tx`, which
-/// ends its forwarder and so its connection.
+/// The hub lets go of a replica whose connection may still be running:
+/// every path that takes one out of `channel_replicas` other than the
+/// link's own `Deregister` (its queue over its limit, a newer link of the
+/// same replica, this node becoming a replica, the stream's offset moving
+/// apart from what the replicas were sent, a payload or marker that could
+/// not be queued). What is in its queue is not to be sent
+/// ([`ReplicaQueue::abandon`]), and is kept in `leaving`, out of
+/// `maxmemory` like any replica's queue, until its forwarder has let go of
+/// it (`leaving` drops a queue once it holds nothing). The caller drops the
+/// replica's `tx`, which ends its forwarder and so its connection; that
+/// connection's own `Deregister` then finds nothing left to undo
+/// ([`forget_replica`] is idempotent).
 fn let_go(state: &ReplState, replica: &ChannelReplica, leaving: &mut Vec<Arc<ReplicaQueue>>) {
     replica.pending_bytes.abandon();
     leaving.push(Arc::clone(&replica.pending_bytes));
@@ -8004,6 +8010,73 @@ mod replication_invariants_tests {
         );
 
         drop(old_rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A replica with a megabyte queued, registered with the hub: its
+    /// queue, the receiving end and what the queue takes.
+    async fn replica_with_a_queue(
+        state: &Arc<ReplState>,
+        hub: &super::HubTx,
+        id: u64,
+    ) -> (Arc<ReplicaQueue>, QueueRx, u64) {
+        let queue = Arc::new(ReplicaQueue::default());
+        let rx = QueueRx::new(register_syncing(hub, id, &queue), Arc::clone(&queue))
+            .publishing_to(state);
+        await_connected(state, 1).await;
+        write_alone(hub, vec![8u8; 1 << 20]);
+        barrier(hub).await;
+        let queued = queue.memory();
+        assert!(queued >= 1 << 20);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        (queue, rx, queued)
+    }
+
+    /// The hub lets go of its replicas as this node becomes a replica: each
+    /// queue is let go of, not sent, and stays out of `maxmemory` until
+    /// its forwarder has dropped it.
+    #[tokio::test]
+    async fn replicas_dropped_as_the_node_becomes_a_replica_keep_their_queues_out_of_maxmemory() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let (queue, rx, queued) = replica_with_a_queue(&state, &hub, 9401).await;
+        hub.send(HubMsg::DropReplicas).unwrap();
+        barrier(&hub).await;
+        assert!(state.replica(9401).is_none());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 0);
+        assert!(queue.abandoned(), "its queue is not to be sent");
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        // The link's own teardown afterwards changes nothing.
+        hub.send(HubMsg::Deregister(9401)).unwrap();
+        barrier(&hub).await;
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 0);
+        drop(rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A registration at an offset that is not where the replicas attached
+    /// were sent the stream to lets them go: each queue is let go of, not
+    /// sent, and stays out of `maxmemory` until its forwarder has dropped
+    /// it. The new replica stays.
+    #[tokio::test]
+    async fn replicas_let_go_for_a_moved_offset_keep_their_queues_out_of_maxmemory() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let (queue, rx, queued) = replica_with_a_queue(&state, &hub, 9501).await;
+        // Registered at offset 0, where the backlog is a megabyte further.
+        let new = Arc::new(ReplicaQueue::default());
+        let _new_rx = QueueRx::new(register_syncing(&hub, 9502, &new), Arc::clone(&new))
+            .publishing_to(&state);
+        barrier(&hub).await;
+        assert!(state.replica(9501).is_none());
+        assert!(state.replica(9502).is_some());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+        assert!(queue.abandoned(), "its queue is not to be sent");
+        assert!(!new.abandoned());
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        drop(rx);
         barrier(&hub).await;
         assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
     }
