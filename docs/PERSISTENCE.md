@@ -843,6 +843,23 @@ settings, `WAIT 1` returning 1 means the replica's AOF has the write, and
 the replica keeps it if its process is killed (with `always`, if it loses
 power too).
 
+What it costs, measured on a 4-vCPU Azure VM (`Standard_D4s_v5`) with the
+master's AOF and the replica's each on a premium SSD of its own (P10), one
+replica, the same settings on both nodes, 50 connections writing 100-byte
+values (pipeline 4) and one more doing `SET` then `WAIT 1`:
+
+| Settings | Master `SET`s a second | `WAIT 1` p50 / p99 |
+| --- | --- | --- |
+| `appendfsync always` | about 26,000 | 12.0-12.1 / 18.3-18.9 ms |
+| `everysec`, `aof-ack-after-write yes` | about 270,000 | 1.65-1.74 / 5.0-5.5 ms |
+
+Under `always` a `WAIT 1` includes one sync of the replica's AOF, about
+5 ms of the 12 here; the master's own rate is set by its own syncs. A replica
+whose AOF shares a disk with its master's takes part of that disk's syncs a
+second from the master. Under `everysec` the acknowledgement trails what the
+replica has applied by about one write of its AOF (p99 of 135-141 KB of
+stream in this run).
+
 ## Verifying
 
 ```bash
