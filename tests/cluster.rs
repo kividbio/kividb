@@ -1866,6 +1866,167 @@ fn a_node_killed_while_saving_its_nodes_conf_starts_from_the_old_one() {
     );
 }
 
+/// The text of the newer copy in `<cluster-config-file>.came-at`, a file of
+/// two copies of the same size (`came_at`), each a line
+/// `came-at <number> <region> <length> <sum>` and the text. Panics on a
+/// file of another layout.
+fn came_at_newer_copy(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    let half = bytes.len() / 2;
+    assert!(
+        half > 0 && bytes.len() == 2 * half && half.is_multiple_of(4096),
+        "{} is {} bytes",
+        path.display(),
+        bytes.len()
+    );
+    let copy = |i: usize| -> (u64, String) {
+        let region = &bytes[i * half..(i + 1) * half];
+        let end = region.iter().position(|&b| b == b'\n').unwrap();
+        let line = std::str::from_utf8(&region[..end]).unwrap();
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 5, "{line}");
+        assert_eq!(words[0], "came-at", "{line}");
+        assert_eq!(words[2].parse::<usize>().unwrap(), half, "{line}");
+        let len: usize = words[3].parse().unwrap();
+        let text = String::from_utf8(region[end + 1..end + 1 + len].to_vec()).unwrap();
+        (words[1].parse().unwrap(), text)
+    };
+    let (a, b) = (copy(0), copy(1));
+    if a.0 >= b.0 { a.1 } else { b.1 }
+}
+
+/// `<cluster-config-file>.came-at` is saved in place, over the older of its
+/// two copies, before nodes.conf is put in place: a node killed just before that write
+/// (the failpoint `came-at-copy-writing`) or just after it, before the save
+/// of nodes.conf (`came-at-copy-written`), finds a whole copy at start-up,
+/// the one before or the one written, and starts again as the same node
+/// with the slots nodes.conf has; its next save of the file is in place, a
+/// whole copy of what it has then.
+#[test]
+fn a_node_killed_around_a_save_of_its_came_at_file_starts_from_a_whole_copy() {
+    for (point, written) in [
+        ("came-at-copy-writing", false),
+        ("came-at-copy-written", true),
+    ] {
+        let mut node = Node::start(&[]);
+        let id = node.id();
+        assert!(
+            node.conn()
+                .cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "99"])
+                .is_ok()
+        );
+        let file = node.dir.join("nodes.conf.came-at");
+        node.kill();
+        node.env
+            .push(("KIVIDB_TEST_FAILPOINTS".to_string(), point.to_string()));
+        node.spawn();
+        let before = std::fs::read(&file).unwrap();
+        assert!(came_at_newer_copy(&file).starts_with("0-99 "), "{point}");
+
+        // Every save goes past the failpoint, but the one that has the
+        // slots added below: held there, and the node killed.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = std::sync::Arc::new(parking_lot::Mutex::new(None::<PathBuf>));
+        let gate = {
+            let (dir, stop, held) = (
+                node.dir.clone(),
+                std::sync::Arc::clone(&stop),
+                std::sync::Arc::clone(&held),
+            );
+            let prefix = format!("failpoint.{point}.");
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !name.starts_with(&prefix) || held.lock().as_ref() == Some(&entry.path())
+                        {
+                            continue;
+                        }
+                        // Not yet written, the next time round.
+                        let note = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                        if note.is_empty() {
+                            continue;
+                        }
+                        if note.contains("-199 ") {
+                            held.lock().get_or_insert(entry.path());
+                        } else {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        let port = node.port;
+        let adding = std::thread::spawn(move || {
+            Conn::connect(port).try_cmd(&["CLUSTER", "ADDSLOTSRANGE", "100", "199"])
+        });
+        wait_until(
+            &format!("the save to be held at {point}"),
+            Duration::from_secs(30),
+            || held.lock().is_some(),
+        );
+        // nodes.conf is not put in place before the save of the file is
+        // done, though written beside it meanwhile.
+        std::thread::sleep(Duration::from_millis(500));
+        let conf = std::fs::read_to_string(node.dir.join("nodes.conf")).unwrap();
+        assert!(
+            conf.lines()
+                .any(|l| l.starts_with(&id) && l.ends_with(" 0-99")),
+            "{point}: {conf}"
+        );
+        // The file on disk as the kill leaves it: whole, the copy before or
+        // the one written.
+        let newer = came_at_newer_copy(&file);
+        if written {
+            assert!(newer.contains("-199 "), "{point}: {newer}");
+        } else {
+            assert_eq!(std::fs::read(&file).unwrap(), before, "{point}");
+        }
+        node.kill();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        gate.join().unwrap();
+        // Never acknowledged.
+        assert!(adding.join().unwrap().is_err(), "{point}");
+        for entry in std::fs::read_dir(&node.dir).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("failpoint.")
+            {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        node.env.clear();
+        node.spawn();
+        assert_eq!(node.id(), id, "{point}");
+        let row = node.my_row();
+        assert_eq!(row[8..], ["0-99".to_string()], "{point}: {row:?}");
+        // Its next save writes the file in place, as the node has it now;
+        // nothing else is left beside it.
+        assert!(
+            node.conn().cmd(&["CLUSTER", "SAVECONFIG"]).is_ok(),
+            "{point}"
+        );
+        let newer = came_at_newer_copy(&file);
+        assert!(
+            newer.starts_with("0-99 ") && !newer.contains("-199 "),
+            "{point}: {newer}"
+        );
+        // Read back from the file, not taken from the owner's epoch for want
+        // of one that reads.
+        assert!(!newer.contains(" fallback"), "{point}: {newer}");
+        assert_eq!(std::fs::read(&file).unwrap().len(), before.len(), "{point}");
+        let left: Vec<String> = std::fs::read_dir(&node.dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("nodes.conf.came-at."))
+            .collect();
+        assert!(left.is_empty(), "{point}: {left:?}");
+    }
+}
+
 /// `KIVIDB_TEST_FAILPOINTS` for the failpoint `nodes-conf-written`: every
 /// save of nodes.conf stops once its temporary file is written and synced,
 /// before it is put in place (the failpoint's file names the temporary one).

@@ -1871,6 +1871,27 @@ This suite declares `min_cpus=8`: run it on a Standard_D8s_v5 with
 `run-all.sh --candidate <bin> --candidate-full <bin> --min-cpus-only --label
 <label>-d8s_v5`, or `--only 42` on a machine with 8 CPUs.
 
+Three more runs, 2026-12-06, on one `Standard_D8s_v5` (Xeon Platinum 8370C,
+calibration 94-103 ms), master `ba5f883c`, rustc 1.100.0 for every binary,
+`run-all.sh --only 42` with all three engines and the `lua,tls` builds
+(`results/suite42-8370c-r1` to `-r3`); every gate passed, host speed 0.99x
+(the median of the suite's 14 rate rows, from v1.2.2). `superset`, operations
+a second at 200 / 500 connections (v1.2.2 / candidate / Redis 8.10.2, and the
+limit of its `rel` gate):
+
+| run | v1.2.2 | candidate | Redis | limit |
+|---|---:|---:|---:|---:|
+| r1 | 102,291 / 88,635 | 103,868 / 88,682 | 54,332 / 50,331 | 99,637 / 86,451 |
+| r2 | 102,208 / 88,954 | 104,570 / 89,107 | 54,187 / 49,112 | 99,100 / 85,985 |
+| r3 | 102,086 / 89,281 | 103,495 / 88,765 | 54,306 / 50,203 | 99,707 / 86,512 |
+
+On this VM v1.2.2's `superset` rows read 0.96 / 0.96 of the recorded ones
+(106,061 / 92,990) and the candidate's 0.93 / 0.92 of its own (111,666 /
+96,888), while the median over the 14 rate rows was 0.99: the `superset` rows
+(50 KB values) moved more than the rest. The limit uses the median unless a
+row's own v1.2.2 value is below 1/1.3 of it (see "Host speed"), so a `superset`
+rate 4-8 % under the recorded one on a VM like this one is 4 % from its limit.
+
 ## Recorded run, suite 43
 
 Recorded 2026-11-21 on an Azure Standard_D8s_v5 (Xeon Platinum 8370C),
@@ -1991,6 +2012,37 @@ parts of 4,096 buckets. Master before the change (`d97bda1e`), run as the
 candidate on the same VM, failed the `keys_ms` gates at 44.1 ms (0.22x
 v1.2.2, 0.25x Redis) and passed the others (GET p99.9 with scans 4.0 ms,
 slowest GET 6.1 ms). A run takes about 2 minutes.
+
+Which CPU each recording is from: every value of this suite in `baseline.json`
+was recorded on the Xeon Platinum 8573C of the run above
+(`recorded.cpu`); there is no recording from another CPU.
+
+Judged on the Xeon Platinum 8370C (the CPU Azure gives a `Standard_D8s_v5`
+most of the time; calibration 93 ms against 89 ms on the 8573C), master
+`ba5f883c`, rustc 1.100.0 for every binary, `run-all.sh --only 50`
+(`results/anchor-50-8370c-r1` and `-r2`). The GET rates here are lower than
+on the 8573C for every engine: v1.2.2 146-147k a second with `KEYS` every
+250 ms against 167k recorded, the candidate 149.6-149.9k against 182.5k. The
+rows that are not rates (`KEYS` alone 19.5-19.8 ms, GET p99.9 with `KEYS`
+4.5-4.7 ms, slowest GET 6.8-7.3 ms) pass the same limits as on the 8573C.
+Before the change below, the same build read 147,753 against a limit of
+158,703: the limit was the recorded rate scaled by 0.97, the median over the
+suite's eight v1.2.2 rows, and most of those rows are tails and times that
+move little between the two CPUs, while v1.2.2's own `get_ops_scan` was
+0.88x of its recorded one. Now `get_ops_scan` is judged by v1.2.2's own
+`get_ops_scan` of the session (`"anchor": true`, as for other rows whose rate
+moves on its own): 0.87-0.88x here, a limit of 143,534 and 144,892, and the
+candidate passes at 149,895 and 149,643. Nothing was re-recorded, and the
+gate's 10 % is unchanged.
+
+| row (8370C) | v1.2.2 r1 / r2 | candidate r1 / r2 | Redis 8.10.2 r1 / r2 |
+|---|---:|---:|---:|
+| `KEYS` alone, ms | 196.4 / 194.5 | 19.84 / 19.48 | 170.2 / 170.7 |
+| GETs a second, no `KEYS` | 143,329 / 142,437 | 148,176 / 149,077 | 153,385 / 152,280 |
+| GETs a second, `KEYS` every 250 ms | 145,935 / 147,316 | 149,895 / 149,643 | 47,466 / 46,368 |
+| GET p99.9 with `KEYS`, ms | 322.5 / 320.8 | 4.67 / 4.50 | 176.1 / 184.2 |
+| slowest GET with `KEYS`, ms | 1,000 / 1,000 | 6.84 / 7.30 | 178.4 / 188.2 |
+
 ## Recorded run, suite 51
 
 Run 2026-11-24 on an Azure `Standard_D8s_v5` (Xeon Platinum 8370C),
@@ -2041,7 +2093,7 @@ built from source; its values spliced into `baseline.json`, the `*-conns` `rss_m
 | `full-200k-4k` | 807.0 / 1104.3 | 823.8 / 842.1 | 998.5 / 1022.4 | 1.368 / 1.022 / 1.024 |
 
 In the candidate's `lua,tls` build mimalloc asks for no transparent huge pages and the process
-has them off (`disable-thp`), and value blocks of 2 KiB to 26 KB are in KiviDB's slabs (a
+has them off but for vector index blocks (`disable-thp`), and value blocks of 2 KiB to 26 KB are in KiviDB's slabs (a
 4,104-byte block in one of 4,192 bytes, where mimalloc's next size class is 5,120). The idle
 and 10,000-key rows of the candidate are 3 to 6 MiB above Redis's, which is the binary's own
 pages (`used_memory` does not count them); with 1.5 to 12 KB values that is all that separates

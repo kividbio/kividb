@@ -30,8 +30,9 @@ static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(not(all(target_os = "linux", feature = "mimalloc")))]
 static INNER: std::alloc::System = std::alloc::System;
 
-/// Transparent huge pages off for the whole process (`disable-thp`, on by
-/// default, as in Redis), called once at startup.
+/// Transparent huge pages off for the process but for the memory that asks
+/// for them (`disable-thp`, on by default, as in Redis), set once at
+/// startup. Returns what was done.
 ///
 /// The kernel backs a range it gives huge pages for two MiB at a time from
 /// the first byte touched in it, and keeps a huge page resident whole
@@ -40,23 +41,203 @@ static INNER: std::alloc::System = std::alloc::System;
 /// size class's pages). On a host whose `transparent_hugepage/enabled` is
 /// `always` every anonymous mapping is backed so, the system allocator's
 /// heap among them. Where it is `madvise`, only ranges marked for them are:
-/// none of KiviDB's, as the value slabs ask for none (`value_slab`) and
+/// of KiviDB's, the blocks of vector indexes that are filled
+/// (`vector::slots`); the value slabs ask for none (`value_slab`) and
 /// mimalloc, the allocator of the builds with Lua, is built not to mark its
 /// memory (its `no_thp` feature, in Cargo.toml).
-pub fn disable_thp(on: bool) {
+///
+/// So the process keeps huge pages for the ranges marked for them and for
+/// nothing else, whatever the host's setting: `PR_THP_DISABLE_EXCEPT_ADVISED`
+/// (Linux 6.18). An older kernel refuses that; there the process is left as
+/// it is where the host gives huge pages only to ranges that ask (the same
+/// thing), and has them off altogether where it gives them unasked (the
+/// vector blocks then have none either). See [`thp_plan`]. The caller logs
+/// what was done ([`ThpStartup::reason`]).
+pub fn disable_thp(on: bool) -> ThpStartup {
     #[cfg(target_os = "linux")]
-    if on {
-        // SAFETY: a prctl with integer arguments only.
-        let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
-        if r != 0 {
-            crate::log_warn!(
-                "could not turn transparent huge pages off for the process (disable-thp): {}",
-                std::io::Error::last_os_error()
-            );
+    {
+        let (one, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
+        // SAFETY: prctls with integer arguments only.
+        let except_advised = on
+            && unsafe {
+                libc::prctl(
+                    libc::PR_SET_THP_DISABLE,
+                    one,
+                    PR_THP_DISABLE_EXCEPT_ADVISED,
+                    zero,
+                    zero,
+                )
+            } == 0;
+        let host = if on && !except_advised {
+            host_thp(std::path::Path::new(THP_SYSFS))
+        } else {
+            HostThp::Unread
+        };
+        let plan = thp_plan(on, except_advised, host);
+        if plan.off_for_process() {
+            // SAFETY: as above.
+            let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, one, zero, zero, zero) };
+            if r != 0 {
+                crate::log_warn!(
+                    "could not turn transparent huge pages off for the process (disable-thp): {}",
+                    std::io::Error::last_os_error()
+                );
+                return ThpStartup::OffRefused;
+            }
         }
+        plan
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = on;
+    {
+        let _ = on;
+        ThpStartup::Host
+    }
+}
+
+/// `PR_THP_DISABLE_EXCEPT_ADVISED` (Linux 6.18): with `PR_SET_THP_DISABLE`,
+/// huge pages stay on for ranges marked `MADV_HUGEPAGE`.
+#[cfg(target_os = "linux")]
+const PR_THP_DISABLE_EXCEPT_ADVISED: libc::c_ulong = 1 << 1;
+
+/// Where the host's transparent huge page settings are.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub const THP_SYSFS: &str = "/sys/kernel/mm/transparent_hugepage";
+
+/// What `disable-thp` did at startup ([`disable_thp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub enum ThpStartup {
+    /// `disable-thp no`: the host's setting applies to the process.
+    Host,
+    /// Off but for the ranges marked for huge pages
+    /// (`PR_THP_DISABLE_EXCEPT_ADVISED`).
+    ExceptAdvised,
+    /// Nothing set: the host gives huge pages only to ranges marked for them,
+    /// or to none, and the kernel has no way to say so for the process.
+    HostAsked,
+    /// Off for the whole process (`PR_SET_THP_DISABLE`): the host gives
+    /// huge pages to ranges that do not ask, and the kernel cannot keep them
+    /// for the ones that do.
+    OffUnasked,
+    /// Off for the whole process (`PR_SET_THP_DISABLE`): the host's settings
+    /// could not be read, and the kernel cannot keep huge pages for the
+    /// ranges that ask.
+    OffUnread,
+    /// The process could not turn them off (`PR_SET_THP_DISABLE` refused):
+    /// the host's setting applies.
+    OffRefused,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+impl ThpStartup {
+    /// Whether transparent huge pages are to be off for the whole process.
+    pub fn off_for_process(self) -> bool {
+        matches!(self, ThpStartup::OffUnasked | ThpStartup::OffUnread)
+    }
+
+    /// What was done and why, for the startup log.
+    pub fn reason(self) -> &'static str {
+        match self {
+            ThpStartup::Host => {
+                "transparent huge pages: the host's setting applies to the process (disable-thp no)"
+            }
+            ThpStartup::ExceptAdvised => {
+                "transparent huge pages: off for the process but for the memory that asks for them, the vector index blocks (disable-thp yes, PR_THP_DISABLE_EXCEPT_ADVISED)"
+            }
+            ThpStartup::HostAsked => {
+                "transparent huge pages: nothing set, as the host gives them only to memory that asks for them, the vector index blocks (disable-thp yes; this kernel has no PR_THP_DISABLE_EXCEPT_ADVISED, which is Linux 6.18)"
+            }
+            ThpStartup::OffUnasked => {
+                "transparent huge pages: off for the whole process, the vector index blocks included, as the host gives them to memory that does not ask and this kernel cannot keep them for the memory that does (disable-thp yes; PR_THP_DISABLE_EXCEPT_ADVISED is Linux 6.18)"
+            }
+            ThpStartup::OffUnread => {
+                "transparent huge pages: off for the whole process, the vector index blocks included, as the host's settings under /sys/kernel/mm/transparent_hugepage could not be read and this kernel has no PR_THP_DISABLE_EXCEPT_ADVISED, which is Linux 6.18 (disable-thp yes)"
+            }
+            ThpStartup::OffRefused => {
+                "transparent huge pages: the host's setting applies to the process, which could not turn them off (disable-thp yes)"
+            }
+        }
+    }
+}
+
+/// Whether the host gives transparent huge pages to anonymous memory that
+/// has not asked for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub enum HostThp {
+    /// `madvise` or `never`, and no page size set to `always`.
+    Asked,
+    /// `always`, or a page size set to `always` (or to `inherit` it).
+    Unasked,
+    /// The settings could not be read.
+    Unread,
+}
+
+/// What `disable-thp` (`on`) does, given whether the kernel took
+/// `PR_THP_DISABLE_EXCEPT_ADVISED` and what the host's setting is.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub fn thp_plan(on: bool, except_advised: bool, host: HostThp) -> ThpStartup {
+    match (on, except_advised, host) {
+        (false, _, _) => ThpStartup::Host,
+        (true, true, _) => ThpStartup::ExceptAdvised,
+        (true, false, HostThp::Asked) => ThpStartup::HostAsked,
+        (true, false, HostThp::Unasked) => ThpStartup::OffUnasked,
+        (true, false, HostThp::Unread) => ThpStartup::OffUnread,
+    }
+}
+
+/// Read the host's setting from `dir` (`/sys/kernel/mm/transparent_hugepage`):
+/// `enabled`, and each page size's `hugepages-<size>kB/enabled` (Linux 6.8),
+/// where `inherit` follows `enabled`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub fn host_thp(dir: &std::path::Path) -> HostThp {
+    fn chosen(text: &str) -> Option<&str> {
+        let start = text.find('[')? + 1;
+        let end = start + text[start..].find(']')?;
+        Some(&text[start..end])
+    }
+    let Some(top) = std::fs::read_to_string(dir.join("enabled"))
+        .ok()
+        .and_then(|t| chosen(&t).map(str::to_string))
+    else {
+        return HostThp::Unread;
+    };
+    let mut unasked = top == "always";
+    if let Ok(sizes) = std::fs::read_dir(dir) {
+        let mut any_size = false;
+        let mut sized_unasked = false;
+        for entry in sizes.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hugepages-")
+            {
+                continue;
+            }
+            let Some(own) = std::fs::read_to_string(entry.path().join("enabled"))
+                .ok()
+                .and_then(|t| chosen(&t).map(str::to_string))
+            else {
+                return HostThp::Unread;
+            };
+            any_size = true;
+            let own = if own == "inherit" {
+                top.as_str()
+            } else {
+                own.as_str()
+            };
+            sized_unasked |= own == "always";
+        }
+        // A kernel with page sizes decides by them alone.
+        if any_size {
+            unasked = sized_unasked;
+        }
+    }
+    if unasked {
+        HostThp::Unasked
+    } else {
+        HostThp::Asked
+    }
 }
 
 /// Counters that are each one thread's own: only that thread writes it, so
@@ -731,6 +912,140 @@ fn still_over(limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake `/sys/kernel/mm/transparent_hugepage`: `enabled` set to
+    /// `top`, and one `hugepages-<size>/enabled` for each of `sizes`.
+    fn fake_sysfs(top: Option<&str>, sizes: &[(&str, &str)]) -> tempfile::TempDir {
+        fn line(chosen: &str, choices: &[&str]) -> String {
+            let words: Vec<String> = choices
+                .iter()
+                .map(|c| {
+                    if *c == chosen {
+                        format!("[{c}]")
+                    } else {
+                        (*c).to_string()
+                    }
+                })
+                .collect();
+            words.join(" ") + "\n"
+        }
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(top) = top {
+            std::fs::write(
+                dir.path().join("enabled"),
+                line(top, &["always", "madvise", "never"]),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("defrag"), "[madvise] never\n").unwrap();
+        for (size, setting) in sizes {
+            let sub = dir.path().join(format!("hugepages-{size}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(
+                sub.join("enabled"),
+                line(setting, &["always", "inherit", "madvise", "never"]),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    /// `enabled`, each page size's setting, and what [`host_thp`] makes of
+    /// them.
+    type HostCase<'a> = (Option<&'a str>, &'a [(&'a str, &'a str)], HostThp);
+
+    #[test]
+    fn the_host_setting_is_read_from_enabled_and_each_page_size() {
+        let cases: &[HostCase] = &[
+            // Before Linux 6.8: `enabled` alone.
+            (Some("madvise"), &[], HostThp::Asked),
+            (Some("never"), &[], HostThp::Asked),
+            (Some("always"), &[], HostThp::Unasked),
+            // Page sizes: `inherit` follows `enabled`.
+            (
+                Some("madvise"),
+                &[("2048kB", "inherit"), ("64kB", "never")],
+                HostThp::Asked,
+            ),
+            (
+                Some("always"),
+                &[("2048kB", "inherit"), ("64kB", "never")],
+                HostThp::Unasked,
+            ),
+            // A smaller size given unasked on a `madvise` host.
+            (
+                Some("madvise"),
+                &[("2048kB", "inherit"), ("64kB", "always")],
+                HostThp::Unasked,
+            ),
+            // `always`, but no size takes it.
+            (
+                Some("always"),
+                &[("2048kB", "madvise"), ("64kB", "never")],
+                HostThp::Asked,
+            ),
+            (None, &[], HostThp::Unread),
+        ];
+        for (top, sizes, want) in cases {
+            let dir = fake_sysfs(*top, sizes);
+            assert_eq!(host_thp(dir.path()), *want, "{top:?} {sizes:?}");
+        }
+        assert_eq!(
+            host_thp(std::path::Path::new("/no/such/transparent_hugepage")),
+            HostThp::Unread
+        );
+    }
+
+    #[test]
+    fn what_disable_thp_does_on_each_kind_of_host_and_kernel() {
+        use HostThp::*;
+        use ThpStartup::*;
+        for host in [Asked, Unasked, Unread] {
+            for except_advised in [false, true] {
+                // `no`: the host's setting, always.
+                assert_eq!(thp_plan(false, except_advised, host), Host);
+            }
+            // A kernel that keeps huge pages for the ranges that ask.
+            assert_eq!(thp_plan(true, true, host), ExceptAdvised);
+        }
+        // An older kernel: nothing to do where nothing is given unasked;
+        // off for the whole process otherwise, or where it is not known.
+        assert_eq!(thp_plan(true, false, Asked), HostAsked);
+        assert_eq!(thp_plan(true, false, Unasked), OffUnasked);
+        assert_eq!(thp_plan(true, false, Unread), OffUnread);
+        assert!(OffUnasked.off_for_process() && OffUnread.off_for_process());
+        for plan in [Host, ExceptAdvised, HostAsked, OffRefused] {
+            assert!(!plan.off_for_process(), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn every_startup_plan_is_logged_with_its_reason() {
+        use ThpStartup::*;
+        let all = [
+            Host,
+            ExceptAdvised,
+            HostAsked,
+            OffUnasked,
+            OffUnread,
+            OffRefused,
+        ];
+        for (i, plan) in all.iter().enumerate() {
+            assert!(plan.reason().starts_with("transparent huge pages: "));
+            for other in &all[i + 1..] {
+                assert_ne!(plan.reason(), other.reason(), "{plan:?} {other:?}");
+            }
+        }
+        // Settings that cannot be read, on a kernel without the flag: off
+        // for the whole process, and the log says why.
+        let plan = thp_plan(true, false, HostThp::Unread);
+        assert_eq!(plan, OffUnread);
+        assert!(
+            plan.reason().contains("could not be read"),
+            "{}",
+            plan.reason()
+        );
+    }
 
     /// Held by each test here that measures what the whole process has
     /// allocated: they move it by hundreds of megabytes, far more than the
