@@ -835,6 +835,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   acknowledgements wait for its AOF, once its AOF holds the offset.
   `min-replicas-to-write` counts a replica by the time of its last
   acknowledgement.
+- **Replication: each replica is counted once, by its newest link.** A
+  replica says its run id when it connects (`REPLCONF run-id`); a link
+  that registers with the run id and listening port of links already
+  registered takes their place, and they are closed. `WAIT`, a shutdown's wait,
+  `connected_slaves`, the `slaveN` lines of `INFO replication` and
+  `min-replicas-to-write` count that replica once. A link whose replica
+  closes it ends at once on both I/O models.
 - **maxmemory: what is on its way to the AOF and the replication hub is not
   counted, as in Redis.** Records queued for the AOF writer, and the buffers
   writes are copied into for the replication hub, whether full or empty,

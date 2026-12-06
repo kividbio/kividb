@@ -5834,6 +5834,99 @@ fn wait_counts_a_continued_replica_without_an_aof_at_once() {
     }
 }
 
+/// One replica, its link killed on its side: until it has continued and
+/// after, `WAIT 2` never counts it twice, and `INFO replication` lists it
+/// once.
+#[test]
+fn a_replica_whose_link_is_killed_is_counted_once() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let port = master.port.to_string();
+        let replica = Server::start(&["--io-model", io, "--replicaof", "127.0.0.1", &port]);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "a", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let partial = m.stat("sync_partial_ok");
+        assert_eq!(
+            r.cmd(&["CLIENT", "KILL", "TYPE", "master"]),
+            V::Int(1),
+            "{io}"
+        );
+        let n = m.cmd(&["WAIT", "2", "500"]).i();
+        assert!(n <= 1, "{io}: WAIT 2 answered {n} with one replica");
+        wait_until("the replica to resume by partial resync", || {
+            m.stat("sync_partial_ok") == partial + 1
+        });
+        for _ in 0..5 {
+            let n = m.cmd(&["WAIT", "2", "200"]).i();
+            assert!(n <= 1, "{io}: WAIT 2 answered {n} with one replica");
+        }
+        assert_eq!(m.cmd(&["WAIT", "2", "500"]).i(), 1, "{io}");
+        assert_eq!(m.info("replication", "connected_slaves"), "1", "{io}");
+        let info = m.cmd(&["INFO", "replication"]).s().to_string();
+        assert!(info.contains("slave0:"), "{io}: {info}");
+        assert!(!info.contains("slave1:"), "{io}: {info}");
+    }
+}
+
+/// A link that registers from the same replica (the same `REPLCONF
+/// run-id` and listening port) takes the place of the one before it,
+/// which is closed: here a stand-in link takes the replica's, and the
+/// replica, let go of, comes back and takes its place in turn. One replica
+/// is listed and counted throughout.
+#[test]
+fn a_link_from_the_same_replica_process_takes_the_place_of_the_earlier_one() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let port = master.port.to_string();
+        let replica = Server::start(&["--io-model", io, "--replicaof", "127.0.0.1", &port]);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "a", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let run_id = r.info("server", "run_id");
+        let partial = m.stat("sync_partial_ok");
+
+        let mut stand_in = master.conn();
+        let replica_port = replica.port.to_string();
+        assert!(
+            stand_in
+                .cmd(&["REPLCONF", "listening-port", &replica_port])
+                .ok()
+        );
+        assert!(stand_in.cmd(&["REPLCONF", "run-id", &run_id]).ok());
+        send_only(&mut stand_in, &["PSYNC", "?", "-1"]);
+        let mut line = String::new();
+        stand_in.reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("+FULLRESYNC"), "{io}: {line}");
+        send_only(&mut stand_in, &["REPLCONF", "ACK", "1000000000000"]);
+
+        // The replica's link is let go of; it continues, and the stand-in's
+        // is let go of in turn.
+        wait_until("the replica to resume by partial resync", || {
+            m.stat("sync_partial_ok") > partial
+        });
+        stand_in
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut rest = Vec::new();
+        let closed = stand_in.reader.read_to_end(&mut rest).is_ok();
+        assert!(closed, "{io}: the stand-in's link was not closed");
+        wait_link_up(&mut r);
+        wait_until("one replica to be listed", || {
+            m.info("replication", "connected_slaves") == "1"
+        });
+        assert!(m.cmd(&["SET", "b", "2"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "2", "1000"]).i(), 1, "{io}");
+        assert_eq!(r.cmd(&["GET", "b"]), V::Str("2".into()), "{io}");
+    }
+}
+
 /// `CONFIG SET appendonly yes` on a replica: from the moment the AOF is on
 /// until its checkpoint has written the dataset out, the replica repeats
 /// the offset it last acknowledged; then it acknowledges again.

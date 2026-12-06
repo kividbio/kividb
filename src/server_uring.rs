@@ -71,6 +71,8 @@ pub async fn handle_replica_connection_uring(
     listening_port: Option<u16>,
     // The cluster node id it gave with `REPLCONF node-id`, if any.
     node_id: Option<String>,
+    // The run id it gave with `REPLCONF run-id`, if any.
+    run_id: Option<String>,
     // What the replica asked to continue from (`PSYNC <replid> <offset>`).
     psync: Option<crate::replication::PsyncRequest>,
     // It sent `REPLCONF capa vset-quant`.
@@ -92,6 +94,7 @@ pub async fn handle_replica_connection_uring(
     let (replica_tx, replica_rx) = mpsc::unbounded_channel::<crate::replication::ReplPayload>();
     let replica_id = crate::replication::next_replica_id();
     repl_state.note_replica_node_id(replica_id, node_id);
+    repl_state.note_replica_run_id(replica_id, run_id, listening_port);
 
     // Shared with the hub: it increments this on enqueue, the forwarder below
     // decrements it after each successful flush. Lets the hub evict us if we fall
@@ -4454,6 +4457,9 @@ pub async fn handle_client(
                 let node_id = client_registry
                     .get(client_id)
                     .and_then(|info| info.replica_node_id);
+                let run_id = client_registry
+                    .get(client_id)
+                    .and_then(|info| info.replica_run_id);
                 let vset_quant_announced = client_registry
                     .get(client_id)
                     .is_some_and(|info| info.replica_vset_quant == Some(true));
@@ -4479,6 +4485,7 @@ pub async fn handle_client(
                     legacy_sync,
                     listening_port,
                     node_id,
+                    run_id,
                     psync,
                     vset_quant_announced,
                     slot_imports_announced,

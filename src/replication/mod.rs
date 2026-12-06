@@ -322,6 +322,11 @@ pub struct ReplState {
     /// Master side: by replica link, the node id it gave with
     /// `REPLCONF node-id` (cluster replicas of this release and later).
     replica_node_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
+    /// Master side: by replica link, the run id of the replica it came from
+    /// (`REPLCONF run-id`, replicas of this release and later) and the port
+    /// it announced. Two links with the same are the same replica: the
+    /// newer one takes the older one's place (`supersede_links`).
+    replica_run_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
     /// What the replication client needs to ask of the cluster layer; see
     /// [`ClusterLink`]. Not set outside cluster mode.
     cluster_link: std::sync::OnceLock<ClusterLink>,
@@ -714,6 +719,7 @@ impl ReplState {
             stream_origin: RwLock::new(None),
             my_node_id: RwLock::new(None),
             replica_node_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            replica_run_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cluster_link: std::sync::OnceLock::new(),
         }
     }
@@ -838,6 +844,43 @@ impl ReplState {
             ids.retain(|id, _| live.contains_key(id));
         }
         ids.insert(replica_id, node_id);
+    }
+
+    /// Master side: the run id replica link `replica_id` gave
+    /// (`REPLCONF run-id`), with the port it announced: the replica is the
+    /// server of that run id that serves that port (one process can hold
+    /// several servers, in tests). Kept and let go of as the node ids are.
+    pub fn note_replica_run_id(
+        &self,
+        replica_id: u64,
+        run_id: Option<String>,
+        listening_port: Option<u16>,
+    ) {
+        let Some(run_id) = run_id else {
+            return;
+        };
+        let run_id = format!("{run_id}:{}", listening_port.unwrap_or(0));
+        let mut ids = self.replica_run_ids.lock();
+        if ids.len() >= 1024 {
+            let live = self.replica_progress.lock();
+            ids.retain(|id, _| live.contains_key(id));
+        }
+        ids.insert(replica_id, run_id);
+    }
+
+    /// The other links registered from the replica link `replica_id` came
+    /// from (the same run id and port): none for a replica that gave no run
+    /// id.
+    fn earlier_links_of(&self, replica_id: u64) -> Vec<u64> {
+        let ids = self.replica_run_ids.lock();
+        let Some(run_id) = ids.get(&replica_id) else {
+            return Vec::new();
+        };
+        let live = self.replica_progress.lock();
+        ids.iter()
+            .filter(|(id, other)| **id != replica_id && *other == run_id && live.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// On a thread that may block (off the runtime, holding no gate or
@@ -4618,6 +4661,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             ReplicaState::Online,
                         );
                         let _ = progress.queue.set(Arc::clone(&registration.pending_bytes));
+                        supersede_links(&state, &mut channel_replicas, registration.replica_id);
                         // The imports under way first, as they stand at the
                         // end of what it missed (#741): what it knew of
                         // those that ended meanwhile goes, and those begun
@@ -4847,6 +4891,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     // through it.
                     let progress = state.register_replica(replica_id, peer_ip, peer_port, base);
                     let _ = progress.queue.set(Arc::clone(&pending_bytes));
+                    supersede_links(&state, &mut channel_replicas, replica_id);
                     // The imports under way as the dataset it is sent has
                     // them, ahead of the writes that follow it (#741).
                     // The claim of slots this master took over first, then
@@ -5334,6 +5379,30 @@ pub async fn request_continuation(
 
 /// A replica fed through a channel (every replica today; the socket-backed
 /// list above is legacy).
+/// A replica registered again (link `replica_id`) while links of the same
+/// replica (run id and port) are still registered: those are let go of, as a replica
+/// over its queue limit is (their forwarders end with their queues, and so
+/// do their connections). Each replica is then counted once, by its newest
+/// link: by `WAIT`, a shutdown's wait, `connected_slaves`, `INFO`'s replica
+/// lines and `min-replicas-to-write`. The newest, because the replica has
+/// moved on to it: it reads what is sent on that one only, and what
+/// it acknowledged on them is carried by the new link's own first
+/// acknowledgement where that still holds (the same stream).
+fn supersede_links(state: &ReplState, channel_replicas: &mut Vec<ChannelReplica>, replica_id: u64) {
+    for earlier in state.earlier_links_of(replica_id) {
+        channel_replicas.retain(|r| {
+            if r.id == earlier {
+                log_info!(
+                    "Replication: Replica {} connected again: its earlier link is closed",
+                    r.addr
+                );
+            }
+            r.id != earlier
+        });
+        forget_replica(state, earlier);
+    }
+}
+
 struct ChannelReplica {
     id: u64,
     addr: String,
@@ -5408,6 +5477,7 @@ fn forget_replica(state: &ReplState, replica_id: u64) {
         .lock()
         .retain(|(id, _, _)| *id != replica_id);
     state.replica_node_ids.lock().remove(&replica_id);
+    state.replica_run_ids.lock().remove(&replica_id);
     state.replica_progress.lock().remove(&replica_id);
     if state.replica_acks.lock().remove(&replica_id).is_some() {
         // Pairs with fetch_add on successful RegisterChannel in the hub task.

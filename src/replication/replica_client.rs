@@ -668,6 +668,24 @@ async fn run_replication_session(
         .await?;
     }
 
+    // ── Phase 2c: REPLCONF run-id ───────────────────────────────────────
+    // This process's run id: the master counts the links of one replica
+    // (its run id and the port it announced) as one replica, the newest
+    // taking the others' place, whatever address they come from. Any answer is taken, as for `node-id`.
+    send_command(
+        &mut writer,
+        &["REPLCONF", "run-id", crate::stats::RUN_ID.as_str()],
+    )
+    .await?;
+    guarded(
+        read_line(&mut reader),
+        timeout,
+        repl_state,
+        my_generation,
+        "REPLCONF run-id",
+    )
+    .await?;
+
     // ── Phase 3: REPLCONF capa psync2 ───────────────────────────────────
     send_command(&mut writer, &["REPLCONF", "capa", "psync2"]).await?;
     expect_ok(
@@ -3029,6 +3047,8 @@ pub async fn handle_replica_connection<R, W>(
     listening_port: Option<u16>,
     // The cluster node id it gave with `REPLCONF node-id`, if any.
     node_id: Option<String>,
+    // The run id it gave with `REPLCONF run-id`, if any.
+    run_id: Option<String>,
     // What the replica asked to continue from (`PSYNC <replid> <offset>`).
     psync: Option<crate::replication::PsyncRequest>,
     // It sent `REPLCONF capa vset-quant`.
@@ -3050,6 +3070,7 @@ where
 
     let replica_id = crate::replication::next_replica_id();
     repl_state.note_replica_node_id(replica_id, node_id);
+    repl_state.note_replica_run_id(replica_id, run_id, listening_port);
 
     // ── 1. The stream queue. The hub starts filling it at the cut below.
     // Must be **unbounded**: the forwarding task doesn't drain until the payload is sent; a bounded
@@ -3267,7 +3288,7 @@ where
     // The replica sends REPLCONF ACK <offset> every second.
     // We must drain the socket or the kernel buffer fills and TCP stalls.
     let hub_tx_ack = hub_tx.clone();
-    let ack_reader_task = tokio::spawn(async move {
+    let mut ack_reader_task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut reader = reader;
         let mut buf = Vec::with_capacity(128);
@@ -3328,6 +3349,13 @@ where
         // continued from the backlog.
         Ok(()) = &mut kill_rx => {
             log_info!("Replication: Link to replica {endpoint} killed by CLIENT KILL");
+            forward_task.abort();
+            write_task.abort();
+        }
+        // The replica closed its side, or sent what is not an ACK: the
+        // link ends now, as on the io_uring loop, not at the next write
+        // that fails or at `repl-timeout`.
+        _ = &mut ack_reader_task => {
             forward_task.abort();
             write_task.abort();
         }

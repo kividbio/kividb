@@ -814,8 +814,10 @@ A replica acknowledges how far it has taken its master's stream with
 the one they wait for. A replica that comes back, by a partial resync or a
 full sync, counts for them only once an acknowledgement of its own reaches
 that offset: the master takes neither the offset it continues from nor the
-one a full sync announces as acknowledged. `min-replicas-to-write` counts a
-replica by the time
+one a full sync announces as acknowledged. A replica is counted once, by
+the newest of its links (its run id, `REPLCONF run-id`, and its
+listening port tell its links apart from other replicas'). `min-replicas-to-write` counts a replica by
+the time
 of its last acknowledgement (`min-replicas-max-lag`), whatever offset it
 carries. What the offset means follows the replica's own settings:
 
