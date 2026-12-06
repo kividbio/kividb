@@ -477,8 +477,18 @@ thread_local! {
 }
 /// Nested `try_with_lua` / nested eval on the same OS thread.
 static LUA_HOLD_DEPTH: AtomicUsize = AtomicUsize::new(0);
-/// True while at least one thread holds `LUA_VM` (outermost acquisition).
-static LUA_SCRIPT_BUSY_OTHERS: AtomicBool = AtomicBool::new(false);
+/// Whether other clients wait for a script, or are told `BUSY`: [`VM_HELD`]
+/// while a thread holds `LUA_VM` (outermost acquisition), and
+/// [`BESIDE_OVER_LIMIT`] for each script running beside others that has run
+/// for longer than `lua-time-limit`. One word, so that the look every
+/// command takes at it (`lua_server_busy_for_command`) is one load.
+static SCRIPT_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// [`SCRIPT_BUSY`]: a thread holds `LUA_VM`.
+const VM_HELD: usize = 1;
+/// [`SCRIPT_BUSY`]: added by a script running beside others once it has run
+/// for longer than `lua-time-limit` (`beside_script_over_its_time_limit`),
+/// and taken away when it ends.
+const BESIDE_OVER_LIMIT: usize = 2;
 /// Unix ms at which the script now holding the VM took it.
 static LUA_SCRIPT_STARTED_MS: AtomicU64 = AtomicU64::new(0);
 /// Whether the script now holding the VM has written. `SCRIPT KILL` comes
@@ -502,16 +512,19 @@ pub(crate) fn functions_vm_bytes() -> u64 {
     FUNCTIONS_VM_BYTES.load(Ordering::Relaxed)
 }
 
-/// Whether the script that holds the VM has been running for longer than
-/// `lua-time-limit`: the point at which waiting for it stops and `BUSY`
-/// begins. Never, with the limit set to 0.
+/// Whether a script has been running for longer than `lua-time-limit`: the
+/// script that holds the shared VM, or one running beside others on its
+/// thread's own (`beside_script_over_its_time_limit`). The point at which
+/// waiting for it stops and `BUSY` begins. Never, with the limit set to 0.
 pub(crate) fn running_script_is_over_its_time_limit() -> bool {
     let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
+    let busy = SCRIPT_BUSY.load(Ordering::Acquire);
     let over = limit > 0
-        && LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire)
-        && crate::replication::unix_ms()
-            .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed))
-            > limit;
+        && (busy >= BESIDE_OVER_LIMIT
+            || (busy & VM_HELD != 0
+                && crate::replication::unix_ms()
+                    .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed))
+                    > limit));
     if over {
         log_throttled!(
             10,
@@ -529,10 +542,65 @@ pub(crate) fn running_script_is_over_its_time_limit() -> bool {
 const VM_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
 /// Max script runtime in ms (0 = no limit). Default matches Redis.
 static LUA_TIME_LIMIT_MS: AtomicU64 = AtomicU64::new(5000);
+/// `SCRIPT KILL` (or `FUNCTION KILL`) of the script that holds the shared VM.
 static LUA_SCRIPT_KILL_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// After the first SCRIPT KILL hook fires, we escalate to `every_line` (Redis `script_lua.c`) so
-/// `pcall` cannot swallow the kill error and spin forever on an outer `while` loop.
-static LUA_KILL_HOOK_ESCALATED: AtomicBool = AtomicBool::new(false);
+/// `SCRIPT KILL`s of the scripts running beside others, ever: each such
+/// script is killed by one that comes after it started
+/// ([`BESIDE_KILL_FROM`]), however the others end meanwhile.
+static BESIDE_KILLS: AtomicU64 = AtomicU64::new(0);
+/// Scripts running beside others that have written, for `SCRIPT KILL`.
+static TAG_SCRIPTS_WROTE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// For the script running beside others on this thread: [`BESIDE_KILLS`]
+    /// as it started. `None` on a thread that runs no such script.
+    static BESIDE_KILL_FROM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The script running beside others on this thread has run for longer
+    /// than `lua-time-limit`, and is counted in [`SCRIPT_BUSY`].
+    static BESIDE_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The script running beside others on this thread has written, and is
+    /// counted in [`TAG_SCRIPTS_WROTE`].
+    static BESIDE_WROTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// After the first SCRIPT KILL hook fires, we escalate to `every_line` (Redis `script_lua.c`) so
+    /// `pcall` cannot swallow the kill error and spin forever on an outer `while` loop. Of the VM
+    /// this thread runs its script in: the shared one, or its own.
+    static KILL_HOOK_ESCALATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the script running on this thread is to be killed: by a `SCRIPT
+/// KILL` since it started, for one running beside others; by the request
+/// to the script holding the shared VM otherwise.
+fn kill_requested() -> bool {
+    match BESIDE_KILL_FROM.with(std::cell::Cell::get) {
+        Some(from) => BESIDE_KILLS.load(Ordering::SeqCst) != from,
+        None => LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst),
+    }
+}
+
+/// For the script running beside others on this thread, from its hook:
+/// whether it has run for longer than `lua-time-limit`. The first time it
+/// has, it is counted in [`SCRIPT_BUSY`] until it ends, and every other
+/// client's command is answered `BUSY` meanwhile, as for a script that runs
+/// alone ([`running_script_is_over_its_time_limit`]).
+fn beside_script_over_its_time_limit(now: std::time::Instant) -> bool {
+    if BESIDE_OVER.with(std::cell::Cell::get) {
+        return true;
+    }
+    let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
+    let over = limit > 0
+        && VM_RUN_STARTED
+            .with(std::cell::Cell::get)
+            .is_some_and(|started| {
+                now.duration_since(started) > std::time::Duration::from_millis(limit)
+            });
+    if over {
+        BESIDE_OVER.with(|o| o.set(true));
+        SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+        // Said in the log as for any script.
+        running_script_is_over_its_time_limit();
+    }
+    over
+}
 
 thread_local! {
     /// Populated during `FUNCTION LOAD` via `redis.register_function`.
@@ -1209,7 +1277,7 @@ where
         impl Drop for NestedDepth {
             fn drop(&mut self) {
                 LUA_HOLD_DEPTH.fetch_sub(1, Ordering::SeqCst);
-                // Do not touch [`LUA_SCRIPT_BUSY_OTHERS`] here — only the outermost guard in this
+                // Do not touch [`SCRIPT_BUSY`] here — only the outermost guard in this
                 // thread drops it when the Lua VM is truly released (Redis CMD_ALLOW_BUSY relies on
                 // other connections still seeing `-BUSY` while nested `redis.call` unwinds).
             }
@@ -1239,14 +1307,14 @@ where
     if prev == 0 {
         LUA_SCRIPT_STARTED_MS.store(crate::replication::unix_ms(), Ordering::Relaxed);
         LUA_HOLDER_WROTE.store(false, Ordering::SeqCst);
-        LUA_SCRIPT_BUSY_OTHERS.store(true, Ordering::SeqCst);
+        SCRIPT_BUSY.fetch_or(VM_HELD, Ordering::SeqCst);
     }
     struct OuterDepth;
     impl Drop for OuterDepth {
         fn drop(&mut self) {
             let p = LUA_HOLD_DEPTH.fetch_sub(1, Ordering::SeqCst);
             if p == 1 {
-                LUA_SCRIPT_BUSY_OTHERS.store(false, Ordering::SeqCst);
+                SCRIPT_BUSY.fetch_and(!VM_HELD, Ordering::SeqCst);
             }
         }
     }
@@ -1290,11 +1358,20 @@ fn with_this_threads_vm<F, R>(vm: Vm, f: F) -> R
 where
     F: FnOnce(&Lua) -> R,
 {
+    // Read before it is counted: a `SCRIPT KILL` that counts it comes after.
+    BESIDE_KILL_FROM.with(|from| from.set(Some(BESIDE_KILLS.load(Ordering::SeqCst))));
     TAG_SCRIPTS_RUNNING.fetch_add(1, Ordering::SeqCst);
     struct Running;
     impl Drop for Running {
         fn drop(&mut self) {
+            if BESIDE_WROTE.with(|w| w.replace(false)) {
+                TAG_SCRIPTS_WROTE.fetch_sub(1, Ordering::SeqCst);
+            }
+            if BESIDE_OVER.with(|o| o.replace(false)) {
+                SCRIPT_BUSY.fetch_sub(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+            }
             TAG_SCRIPTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            BESIDE_KILL_FROM.with(|from| from.set(None));
         }
     }
     let _running = Running;
@@ -1445,9 +1522,16 @@ pub(crate) fn script_note_successful_write() {
             se.wrote = true;
         }
     });
-    // The script holding the shared VM: for `SCRIPT KILL`, from elsewhere.
+    // For `SCRIPT KILL`, from elsewhere: the script holding the shared VM,
+    // or one running beside others on its thread's own.
     if EXEC_LUA.with(|c| c.borrow().is_some()) {
-        LUA_HOLDER_WROTE.store(true, Ordering::SeqCst);
+        if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_some() {
+            if !BESIDE_WROTE.with(|w| w.replace(true)) {
+                TAG_SCRIPTS_WROTE.fetch_add(1, Ordering::SeqCst);
+            }
+        } else {
+            LUA_HOLDER_WROTE.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1472,16 +1556,19 @@ pub(crate) fn lua_command_runs_long_sync_vm(cmd: &[&[u8]]) -> bool {
     name.eq_ignore_ascii_case(b"FUNCTION") && cmd.len() >= 2 && cmd[1].eq_ignore_ascii_case(b"LOAD")
 }
 
-/// Called before every command. While another client's script is running,
-/// this waits for it to finish — a script is one step, as far as everybody
-/// else is concerned — and returns false. It returns true, meaning "reply
-/// `-BUSY`", only if that script has been running for longer than
-/// `lua-time-limit`.
+/// Called before every command. While another client's script holds the
+/// shared VM, this waits for it to finish — a script is one step, as far as
+/// everybody else is concerned — and returns false. It returns true,
+/// meaning "reply `-BUSY`", once a script has been running for longer than
+/// `lua-time-limit`: that one, or one running beside others (which nothing
+/// waits for here: a command waits for it only if it needs its keys, or the
+/// gate alone).
 ///
-/// With no script running — nearly always — it is one atomic load.
+/// With no script running past its limit or holding the shared VM —
+/// nearly always — it is one atomic load.
 pub(crate) fn lua_server_busy_for_command(cmd: &[&[u8]]) -> bool {
     // Pair with SeqCst stores in `try_with_lua`: Relaxed loads could miss the busy transition on weak memory models.
-    if !LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) {
+    if SCRIPT_BUSY.load(Ordering::Acquire) == 0 {
         return false;
     }
     // The script's own `redis.call`s, on the thread that is running it.
@@ -1494,11 +1581,11 @@ pub(crate) fn lua_server_busy_for_command(cmd: &[&[u8]]) -> bool {
     // The VM's lock is released exactly when the script ends, so waiting for
     // it — and letting go of it at once — is waiting for the script.
     loop {
-        if !LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) {
-            return false;
-        }
         if running_script_is_over_its_time_limit() {
             return true;
+        }
+        if SCRIPT_BUSY.load(Ordering::Acquire) & VM_HELD == 0 {
+            return false;
         }
         if LUA_VM.try_lock_for(VM_WAIT_SLICE).is_some() {
             return false;
@@ -1542,6 +1629,9 @@ const BUSY_WITH_FUNCTION: &str =
     "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 /// `SCRIPT KILL` or `FUNCTION KILL` with nothing running.
 const NOT_BUSY: &str = "NOTBUSY No scripts in execution right now.";
+/// `SCRIPT KILL` of a script that has written.
+const UNKILLABLE: &str =
+    "UNKILLABLE Sorry the script already executed write commands against the dataset.";
 
 /// The `BUSY` reply to a command refused while a script runs: it names the
 /// command that stops what is running, `FUNCTION KILL` for a function and
@@ -1584,12 +1674,16 @@ fn script_compiles(source: &str) -> Result<(), String> {
 fn kill_running(function: bool) -> Vec<u8> {
     // Scripts running under a tag's lock, each on its thread's VM, are all
     // told: there is no saying which of them the caller means. Those that
-    // have written carry on, as ever.
+    // have written carry on, as ever; if every one has, nothing is killed,
+    // and the answer says so, as for a script that runs alone.
     if !function
         && LUA_HOLD_DEPTH.load(Ordering::SeqCst) == 0
         && TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) > 0
     {
-        LUA_SCRIPT_KILL_REQUESTED.store(true, Ordering::SeqCst);
+        if TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) <= TAG_SCRIPTS_WROTE.load(Ordering::SeqCst) {
+            return resp_error(UNKILLABLE);
+        }
+        BESIDE_KILLS.fetch_add(1, Ordering::SeqCst);
         return resp_simple("OK");
     }
     if LUA_HOLD_DEPTH.load(Ordering::SeqCst) == 0 {
@@ -1607,9 +1701,7 @@ fn dispatch_lua_script_kill() -> Vec<u8> {
         return resp_error(NOT_BUSY);
     }
     if LUA_HOLDER_WROTE.load(Ordering::SeqCst) {
-        return resp_error(
-            "UNKILLABLE Sorry the script already executed write commands against the dataset.",
-        );
+        return resp_error(UNKILLABLE);
     }
     LUA_SCRIPT_KILL_REQUESTED.store(true, Ordering::SeqCst);
     resp_simple("OK")
@@ -5165,11 +5257,15 @@ fn clean_lua_error(e: &LuaError) -> String {
 struct LuaHookGuard<'a>(&'a Lua);
 impl Drop for LuaHookGuard<'_> {
     fn drop(&mut self) {
-        LUA_SCRIPT_KILL_REQUESTED.store(false, Ordering::SeqCst);
+        // A kill of scripts beside others is no request to clear: each
+        // compares the kills since it started (`kill_requested`).
+        if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_none() {
+            LUA_SCRIPT_KILL_REQUESTED.store(false, Ordering::SeqCst);
+        }
         // The hook stays for the next script, which wants the same one —
         // unless a kill replaced it with the one that fires on every line:
         // that one goes, and the next script installs the ordinary one.
-        if LUA_KILL_HOOK_ESCALATED.swap(false, Ordering::SeqCst) {
+        if KILL_HOOK_ESCALATED.with(|e| e.replace(false)) {
             self.0.remove_hook();
             self.0.remove_app_data::<KillHookInstalled>();
         }
@@ -5180,7 +5276,7 @@ impl Drop for LuaHookGuard<'_> {
 struct KillHookInstalled;
 
 fn script_kill_hook_reply_if_requested() -> mlua::Result<VmState> {
-    if LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst) {
+    if kill_requested() {
         let may_kill = SCRIPT_EVAL.with(|c| c.borrow().as_ref().map(|s| !s.wrote).unwrap_or(true));
         if may_kill {
             return Err(LuaError::RuntimeError("Script killed by user".into()));
@@ -5199,13 +5295,13 @@ fn install_eval_timeout_hook(lua: &Lua) -> Result<(), String> {
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(2000),
         move |lua_vm, _dbg| {
-            if LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst) {
+            if kill_requested() {
                 let may_kill =
                     SCRIPT_EVAL.with(|c| c.borrow().as_ref().map(|s| !s.wrote).unwrap_or(true));
                 if may_kill {
                     // Redis `luaMaskCountHook`: reinstall so user code cannot catch with pcall and
                     // respin — clear kill only when eval unwinds (`LuaHookGuard::drop`).
-                    if !LUA_KILL_HOOK_ESCALATED.swap(true, Ordering::SeqCst) {
+                    if !KILL_HOOK_ESCALATED.with(|e| e.replace(true)) {
                         lua_vm.set_hook(HookTriggers::new().every_line(), move |_lua2, _dbg2| {
                             script_kill_hook_reply_if_requested()
                         });
@@ -5214,11 +5310,22 @@ fn install_eval_timeout_hook(lua: &Lua) -> Result<(), String> {
                 }
             }
             keep_the_runtime_listening();
-            // As Redis's `scriptInterrupt` refreshing its cached time:
-            // past the threshold `TIME` moves, so a script waiting for it
-            // can end (#676).
-            if running_script_is_over_its_time_limit() {
+            // This script past its time limit: the one holding the shared
+            // VM, or this thread's beside others.
+            let over = if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_some() {
+                beside_script_over_its_time_limit(std::time::Instant::now())
+            } else {
+                running_script_is_over_its_time_limit()
+            };
+            if over {
+                // As Redis's `scriptInterrupt` refreshing its cached time:
+                // past the threshold `TIME` moves, so a script waiting for
+                // it can end (#676).
                 crate::script_clock::let_time_move();
+                // And the scripts queued to run alone are answered `BUSY`,
+                // as every other client's command is now, rather than left
+                // waiting for the turn this script, or another, holds.
+                crate::lua_vm_blocking::answer_queued_scripts_busy();
             }
             // Redis: exceeding lua-time-limit makes the server BUSY for other clients; the script
             // keeps running until SCRIPT KILL (read-only) — do not abort here on time alone.
@@ -5957,7 +6064,7 @@ fn function_stats(ctx: &Ctx) -> Vec<u8> {
 
     // The function that is running, if one is, and for how long it has been.
     let running = match RUNNING_FUNCTION.lock().clone() {
-        Some((name, command)) if LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) => {
+        Some((name, command)) if SCRIPT_BUSY.load(Ordering::Acquire) & VM_HELD != 0 => {
             let duration = crate::replication::unix_ms()
                 .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed));
             Some((name, command, duration as i64))

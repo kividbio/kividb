@@ -28,9 +28,9 @@ What it means for clients:
 * A write from outside a transaction cannot land between `EXEC`'s check of
   its watched keys and its first command: the check is made inside the gate.
 * While a script runs, other clients' commands that it holds back wait for
-  it. They are told `BUSY` only once it has run longer than
-  `lua-time-limit` (default 5 s), and then `SCRIPT KILL`, `FUNCTION KILL`
-  and `SHUTDOWN` still get through.
+  it. Once it has run longer than `lua-time-limit` (default 5 s), whether
+  alone or beside others, they are told `BUSY`, and `SCRIPT KILL`,
+  `FUNCTION KILL` and `SHUTDOWN` still get through.
 * A slow transaction or script is paid for by every client it holds back,
   as in Redis. A command that blocks (`BLPOP` and the like) does not hold
   the gate while it waits, and inside a transaction or a script does not
