@@ -6187,7 +6187,11 @@ fn test_aggregate_with_knn_keeps_the_nearest() {
     ]);
     let rows = r.as_array();
     assert_eq!(rows.len(), 2, "{r:?}");
-    assert_eq!(rows[1].as_array()[1].as_str(), "near", "{r:?}");
+    // The distance first, as in Redis, then what LOAD names.
+    let row = rows[1].as_array();
+    assert_eq!(row[0].as_str(), "d", "{r:?}");
+    assert_eq!(row[2].as_str(), "name", "{r:?}");
+    assert_eq!(row[3].as_str(), "near", "{r:?}");
 }
 
 // ── A document that leaves its key leaves its indexes (#619) ────────────────

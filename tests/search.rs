@@ -6641,3 +6641,328 @@ fn ft_create_filter_redis_8_10_3_edge_cases() {
         V::Arr(vec![V::Int(0)])
     );
 }
+
+// ── The distance a VECTOR_RANGE clause yields, in FT.AGGREGATE ───────────────
+//
+// `$YIELD_DISTANCE_AS` names a number each row holds for the steps after
+// the query, as RedisVL's SemanticRouter reads it: the replies are Redis
+// 8.10.2's for the same commands.
+
+/// Three routes' references: `greeting` at distance 0 and 0.292893230915
+/// (cosine, from the query `[1, 0]`), `farewell` at 1.
+fn route_index(c: &mut Conn, index: &str, prefix: &str) {
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        index,
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        prefix,
+        "SCHEMA",
+        "route_name",
+        "TAG",
+        "vector",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "COSINE",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    for (id, route, v) in [
+        ("1", "greeting", [1.0f32, 0.0]),
+        ("2", "greeting", [1.0, 1.0]),
+        ("3", "farewell", [0.0, 1.0]),
+    ] {
+        hset_vector(
+            c,
+            &format!("{prefix}{id}"),
+            &[("route_name", route)],
+            "vector",
+            &v,
+        );
+    }
+}
+
+/// FT.AGGREGATE over `route_index` with the range clause RedisVL sends,
+/// then `steps`: each row as its fields, by their names.
+fn aggregate_routes(c: &mut Conn, index: &str, steps: &[&str]) -> Vec<Vec<(String, V)>> {
+    aggregate_routes_by(
+        c,
+        index,
+        "@vector:[VECTOR_RANGE $distance_threshold $vector]=>{$YIELD_DISTANCE_AS: vector_distance}",
+        steps,
+    )
+}
+
+/// FT.AGGREGATE over `route_index` with `query`, its `$vector` `[1, 0]`.
+fn aggregate_routes_by(
+    c: &mut Conn,
+    index: &str,
+    query: &str,
+    steps: &[&str],
+) -> Vec<Vec<(String, V)>> {
+    let blob = vector(&[1.0, 0.0]);
+    let mut args: Vec<&[u8]> = vec![b"FT.AGGREGATE", index.as_bytes(), query.as_bytes()];
+    args.extend(steps.iter().map(|s| s.as_bytes()));
+    args.extend([
+        b"PARAMS".as_slice(),
+        b"4",
+        b"vector",
+        &blob,
+        b"distance_threshold",
+        b"2",
+        b"DIALECT",
+        b"2",
+    ]);
+    let reply = c.raw(&args);
+    reply.arr()[1..]
+        .iter()
+        .map(|row| {
+            row.arr()
+                .chunks(2)
+                .map(|pair| (pair[0].s().to_string(), pair[1].clone()))
+                .collect()
+        })
+        .collect()
+}
+
+/// The text of `name` in `row`.
+fn field<'a>(row: &'a [(String, V)], name: &str) -> &'a str {
+    row.iter()
+        .find(|(k, _)| k == name)
+        .unwrap_or_else(|| panic!("no {name} in {row:?}"))
+        .1
+        .s()
+}
+
+/// The row whose `route_name` is `route`.
+fn route<'a>(rows: &'a [Vec<(String, V)>], route: &str) -> &'a [(String, V)] {
+    rows.iter()
+        .find(|row| row.iter().any(|(k, v)| k == "route_name" && v.s() == route))
+        .unwrap_or_else(|| panic!("no {route} in {rows:?}"))
+}
+
+/// The names of a row's fields, in the order the reply gives them.
+fn names(row: &[(String, V)]) -> Vec<&str> {
+    row.iter().map(|(k, _)| k.as_str()).collect()
+}
+
+#[test]
+fn aggregate_rows_show_the_range_distance_first_under_its_yielded_name() {
+    let mut c = conn();
+    route_index(&mut c, "yd_rows", "yd_rows:");
+    let rows = aggregate_routes(&mut c, "yd_rows", &[]);
+    let mut distances: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    distances.sort();
+    assert_eq!(distances, ["0", "0.292893230915", "1"]);
+    assert!(
+        rows.iter().all(|row| names(row) == ["vector_distance"]),
+        "{rows:?}"
+    );
+
+    let rows = aggregate_routes(&mut c, "yd_rows", &["LOAD", "1", "@route_name"]);
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(names(row), ["vector_distance", "route_name"]);
+    }
+    let rows = aggregate_routes(&mut c, "yd_rows", &["ADDSCORES"]);
+    for row in &rows {
+        assert_eq!(names(row), ["vector_distance", "__score"]);
+    }
+    let rows = aggregate_routes(&mut c, "yd_rows", &["LOAD", "*"]);
+    for row in &rows {
+        assert_eq!(names(row)[0], "vector_distance", "{row:?}");
+        assert!(names(row).contains(&"route_name"), "{row:?}");
+    }
+}
+
+#[test]
+fn aggregate_rows_show_the_knn_distance_first_under_its_name() {
+    let mut c = conn();
+    route_index(&mut c, "yd_knn", "yd_knn:");
+    let query = "*=>[KNN 2 @vector $vector AS d]";
+    let rows = aggregate_routes_by(&mut c, "yd_knn", query, &[]);
+    let distances: Vec<&str> = rows.iter().map(|row| field(row, "d")).collect();
+    assert_eq!(distances, ["0", "0.292893230915"]);
+    assert!(rows.iter().all(|row| names(row) == ["d"]), "{rows:?}");
+
+    let rows = aggregate_routes_by(&mut c, "yd_knn", query, &["LOAD", "1", "@route_name"]);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(names(row), ["d", "route_name"]);
+    }
+    let rows = aggregate_routes_by(
+        &mut c,
+        "yd_knn",
+        query,
+        &[
+            "GROUPBY",
+            "1",
+            "@route_name",
+            "REDUCE",
+            "AVG",
+            "1",
+            "@d",
+            "AS",
+            "x",
+        ],
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(names(&rows[0]), ["route_name", "x"]);
+    assert_eq!(field(&rows[0], "x"), "0.146446615458");
+}
+
+/// SemanticRouter's route match: the average distance of each route's
+/// references, kept by a FILTER on it.
+#[test]
+fn avg_of_a_yielded_distance_is_its_mean_and_a_filter_keeps_it() {
+    let mut c = conn();
+    route_index(&mut c, "yd_avg", "yd_avg:");
+    let group = [
+        "GROUPBY",
+        "1",
+        "@route_name",
+        "REDUCE",
+        "AVG",
+        "1",
+        "vector_distance",
+        "AS",
+        "distance",
+    ];
+    let rows = aggregate_routes(&mut c, "yd_avg", &group);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        field(route(&rows, "greeting"), "distance"),
+        "0.146446615458"
+    );
+    assert_eq!(field(route(&rows, "farewell"), "distance"), "1");
+
+    let mut filtered = group.to_vec();
+    filtered.extend([
+        "FILTER",
+        "(@route_name == 'greeting' && @distance <= 0.5) || (@route_name == 'farewell' && @distance <= 0.5)",
+    ]);
+    let rows = aggregate_routes(&mut c, "yd_avg", &filtered);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(field(&rows[0], "route_name"), "greeting");
+    assert_eq!(field(&rows[0], "distance"), "0.146446615458");
+}
+
+#[test]
+fn every_reducer_reads_a_yielded_distance_as_a_number() {
+    let mut c = conn();
+    route_index(&mut c, "yd_reduce", "yd_reduce:");
+    for (reducer, args, greeting, farewell) in [
+        ("SUM", &["@vector_distance"][..], "0.292893230915", "1"),
+        ("MIN", &["@vector_distance"][..], "0", "1"),
+        ("MAX", &["@vector_distance"][..], "0.292893230915", "1"),
+        ("STDDEV", &["@vector_distance"][..], "0.207106789744", "0"),
+        ("QUANTILE", &["@vector_distance", "0.5"][..], "0", "1"),
+        ("COUNT_DISTINCT", &["@vector_distance"][..], "2", "1"),
+    ] {
+        let count = args.len().to_string();
+        let mut steps = vec!["GROUPBY", "1", "@route_name", "REDUCE", reducer, &count];
+        steps.extend(args);
+        steps.extend(["AS", "x"]);
+        let rows = aggregate_routes(&mut c, "yd_reduce", &steps);
+        assert_eq!(field(route(&rows, "greeting"), "x"), greeting, "{reducer}");
+        assert_eq!(field(route(&rows, "farewell"), "x"), farewell, "{reducer}");
+    }
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_reduce",
+        &[
+            "GROUPBY",
+            "1",
+            "@route_name",
+            "REDUCE",
+            "TOLIST",
+            "1",
+            "@vector_distance",
+            "AS",
+            "x",
+        ],
+    );
+    let listed = route(&rows, "greeting")
+        .iter()
+        .find(|(k, _)| k == "x")
+        .map(|(_, v)| {
+            v.arr()
+                .iter()
+                .map(|v| v.s().to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    let mut listed = listed;
+    listed.sort();
+    assert_eq!(listed, ["0", "0.292893230915"]);
+}
+
+#[test]
+fn apply_filter_sortby_and_groupby_read_a_yielded_distance() {
+    let mut c = conn();
+    route_index(&mut c, "yd_steps", "yd_steps:");
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &["APPLY", "@vector_distance * 2", "AS", "x"],
+    );
+    let mut doubled: Vec<&str> = rows.iter().map(|row| field(row, "x")).collect();
+    doubled.sort();
+    assert_eq!(doubled, ["0", "0.58578646183", "2"]);
+    assert!(
+        rows.iter()
+            .all(|row| names(row) == ["vector_distance", "x"]),
+        "{rows:?}"
+    );
+
+    let rows = aggregate_routes(&mut c, "yd_steps", &["FILTER", "@vector_distance < 0.5"]);
+    let mut kept: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["0", "0.292893230915"]);
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &["SORTBY", "2", "@vector_distance", "DESC"],
+    );
+    let order: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    assert_eq!(order, ["1", "0.292893230915", "0"]);
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &[
+            "GROUPBY",
+            "1",
+            "@vector_distance",
+            "REDUCE",
+            "COUNT",
+            "0",
+            "AS",
+            "c",
+        ],
+    );
+    let mut groups: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (field(row, "vector_distance"), field(row, "c")))
+        .collect();
+    groups.sort();
+    assert_eq!(groups, [("0", "1"), ("0.292893230915", "1"), ("1", "1")]);
+}
