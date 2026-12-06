@@ -883,14 +883,26 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them until the keys are deleted; a script that runs beside others under
   one of those tags is waited for first. `MIGRATE ... COPY` takes the tags'
   locks only.
-- **Transparent huge pages are off for the process by default, as in Redis
+- **Transparent huge pages are off by default for all of the process's
+  memory but the blocks of vector indexes, which ask for them
   (`disable-thp yes`, #1102).** A huge page is resident whole however little
   of it is in use, and a host whose `transparent_hugepage/enabled` is
-  `always` backs every mapping so. mimalloc, the allocator of the builds with
-  Lua, is built not to ask for huge pages for its memory. `disable-thp no`
-  leaves the host's setting in effect; it is read at startup, and `CONFIG GET
-  disable-thp` shows it. `benchmarks/1.3.0/regressions` suite 58 checks RSS
-  against `used_memory` for #1102's datasets on both builds.
+  `always` backs every mapping so. The value slabs ask for no huge pages, and
+  mimalloc, the allocator of the builds with Lua, is built not to ask for
+  them for its memory. On Linux 6.18 and later the server sets
+  `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED`; on an older
+  kernel it sets nothing where the host gives huge pages only to memory that
+  asks (`madvise` or `never`), and turns them off for the whole process,
+  vector index blocks included, where the host gives them unasked (`always`).
+  `disable-thp no` leaves the host's setting in effect; it is read at
+  startup, and `CONFIG GET disable-thp` shows it.
+  `benchmarks/1.3.0/regressions` suite 58 checks RSS against `used_memory`
+  for #1102's datasets on both builds. Measured on a Standard_D8s_v5 (Xeon
+  8573C, Linux 7.0) against the same code with huge pages off for the whole
+  process: RSS over `used_memory` the same on hosts set to `madvise` and to
+  `always` (200,000 4 KB values: 1.022 on the default build, 1.023-1.031 on
+  the `lua,tls` build), and filtered FLAT KNN of 1536-dimension vectors
+  (suite 51, `big` rows) 1,012-1,075 queries a second against 851-890.
 
 - **On the builds with Lua, worker threads hand mimalloc's free pages back
   to the system after a busy period (`allocator-give-back`).** Once the rate

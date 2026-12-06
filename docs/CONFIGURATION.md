@@ -128,7 +128,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--maxmemory <bytes>` | `0` (unlimited) | Memory limit, on what the process has allocated (`used_memory`) less `mem_not_counted_for_evict`. As in Redis, the replicas' output queues are not counted (they are bounded by `repl-replica-max-backlog-bytes`). Unlike Redis, the replication backlog is not counted either (it is bounded by `repl-backlog-size`, 64 MB by default where Redis's is 1 MB, and deleting keys gives none of it back): both are in `mem_not_counted_for_evict`, and in `used_memory`. Nor are writes on their way to the AOF (`mem_aof_buffer`), nor the buffers writes are copied into for the replication hub, whether full or empty: up to a cap of an eighth of `maxmemory`, 64 MB at least (half of `maxmemory` when it is under 128 MB), and besides the cap, for the hub only, the 4 MB of buffer room it has while it keeps up (what it keeps empty for the writes to come is let go of after a second with no writes); past the cap the rest is counted, and writes that find memory over the limit are refused with OOM rather than keys evicted, until the AOF or replication catches up. Those refusals are logged as such, with what is in flight and the cap, and counted in `oom_refused_queues_behind` (`INFO stats`, reset by `CONFIG RESETSTAT`) as well as in `errorstat_OOM`; keys may be left to evict meanwhile. A disk that does not keep up with the AOF while there is no limit can leave far more than the cap queued when a limit is first set: writes are refused until it drains. Scripts and `MULTI`/`EXEC` look at memory once, when they start, as in Redis: one that starts under the limit is not refused for memory part-way, and nothing is evicted while it runs. In all, memory in use can reach `maxmemory` plus the replication backlog (`repl-backlog-size`), plus what is queued for the AOF and replication up to its cap and the hub's 4 MB of buffer room, plus the replicas' queues and what a snapshot being written holds: size a container for that. A replica leaves eviction to its master, as Redis's replicas do (`replica-ignore-maxmemory yes`) |
 | `--maxmemory-policy` | `noeviction` | What happens at the limit: `noeviction`, or the `allkeys-*` / `volatile-*` eviction policies (`kividb --help` lists them) |
 | `--key-access-tracking <yes\|no>` | `no` | `yes` keeps when each key was last used, and how often, under every `maxmemory-policy`, so that `OBJECT IDLETIME`, `OBJECT FREQ` and `RESTORE ... IDLETIME` work under `noeviction` as in Redis. It costs about 1.8 to 3.3% more instructions on a pipelined `GET` or `SET` (2.0% at the median), about 0.7% unpipelined, and no memory. `no` records only under an LRU, LFU or LRM policy. Changeable with `CONFIG SET` |
-| `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process, as in Redis; startup only (see [Resident memory](#resident-memory)) |
+| `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process but for the blocks of vector indexes, which ask for them; startup only (see [Resident memory](#resident-memory)) |
 | `--allocator-give-back <yes\|no>` | `yes` | Give free memory back to the system once the server is idle (see [Resident memory](#resident-memory)). Changeable with `CONFIG SET` |
 | `--loglevel` | `info` | `debug`, `verbose`, `notice` (or `info`), `warning`, `nothing` |
 | `--logfile <path>` | standard error | Write the log to a file |
@@ -360,14 +360,30 @@ server would not load, and an existing output unless `--force` is given).
 process holds. RSS holds besides the binary's own pages (about 15 MB), the threads' stacks,
 the free room of the slabs, and free memory the allocator keeps.
 
-**Transparent huge pages** are off for the process by default (`disable-thp yes`, as in
-Redis). A huge page is two MiB resident whole as soon as one byte of it is touched, however
-little of it is in use, and a host whose `/sys/kernel/mm/transparent_hugepage/enabled` is
-`always` backs every mapping so. mimalloc, the allocator of the builds with Lua, is built not to
-ask for huge pages for its memory (where the setting is `madvise`, none of the process's memory
-is in huge pages). `disable-thp no` leaves the host's setting in effect. It is read at startup
-only: `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as
-immutable.
+**Transparent huge pages** are off by default for all of the process's memory but the blocks
+of vector indexes, which ask for them (`disable-thp yes`). A huge page is two MiB resident
+whole as soon as one byte of it is touched, however little of it is in use, and a host whose
+`/sys/kernel/mm/transparent_hugepage/enabled` is `always` backs every mapping so. The value
+slabs ask for no huge pages, and mimalloc, the allocator of the builds with Lua, is built not to
+ask for them for its memory. The blocks of a FLAT or HNSW index do ask (`MADV_HUGEPAGE`, and
+`MADV_COLLAPSE` once filled): a KNN reads vectors from all over them, and in 4 KiB pages nearly
+every vector costs a page-table walk. Filtered FLAT KNN of 1536-dimension vectors
+(`benchmarks/1.3.0/regressions` suite 51, `big` rows) answers 17-21 % more queries a second
+with them than with huge pages off for the whole process.
+
+How the server does this depends on the kernel:
+
+- Linux 6.18 and later: `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED`, whatever
+  the host's setting. Huge pages are then given only to the ranges that ask for them.
+- An older kernel, on a host that gives huge pages only to memory that asks (`madvise`, the
+  default of most distributions, or `never`; and no page size under
+  `hugepages-<size>kB/enabled` set to `always`): nothing is set, which comes to the same.
+- An older kernel, on a host that gives huge pages to memory that does not ask (`always`, or a
+  page size set to `always`), or whose settings cannot be read: huge pages are off for the whole
+  process, the vector index blocks included, and the server says so in its log at startup.
+
+`disable-thp no` leaves the host's setting in effect. It is read at startup only:
+`CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as immutable.
 
 **Free memory** goes back to the system with `allocator-give-back` (on by default). On the
 default build (glibc) a thread trims the allocator once the server is idle, after a large fall
