@@ -731,7 +731,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Vector sets store vectors quantized when `VADD` asks for it (#697).**
   `Q8` keeps each vector as int8 with its norm and range, and `BIN` as one
   bit per component, as Redis 8 does: about 3.6-3.8x and 15-22x less memory
-  than f32 at 768-1536 dimensions. Quantization, dequantization and scores
+  than f32 at 768-1536 dimensions for the vectors themselves (a set of 4,096
+  elements or more also holds the HNSW graph of #710: 50,000 768-d vectors
+  take 1,255 B each as `Q8` and 551.9 B as `BIN`, against 3,168 B as f32).
+  Quantization, dequantization and scores
   follow Redis 8.10.3's formulas, and the Q8 distance is clamped to [0, 2]
   as in Redis. The norm is computed in f64, so a stored component, norm or
   range can differ from Redis's in the last bit (Redis's own bytes differ

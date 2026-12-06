@@ -25,7 +25,7 @@ and why.
 | `06-stream-consumers` | #637 / #736 | 200k pending over 50 consumers: `XINFO CONSUMERS`, `XPENDING` summary and per consumer, `XREADGROUP` history; `XADD` rate while `XINFO CONSUMERS` is polled every 50 ms; bytes per pending entry |
 | `07-save-ping` | #605 / #696 | worst `PING` during a `SAVE` of 1.5M keys, Tokio `--threads 1` |
 | `08-ft-info` | #590 / #727 | `FT.INFO` of 1,000-document indexes (TEXT, vectors alone) beside 5.4M keys; `SET` rate beside 4 `FT.INFO` pollers; `HSET` and bytes per document of a vector-only index as cost guards |
-| `09-vector-sets` | #697 / #730 | runs `../vector-sets/bench.py`: bytes per vector and recall@10 of 50,000 768-d vectors in `Q8` and `BIN`; `VSIM` q/s of 10,000 `Q8` vectors from 8 clients |
+| `09-vector-sets` | #697 / #730, #710 | runs `../vector-sets/bench.py`: bytes per vector and recall@10 of 50,000 768-d vectors in `Q8` and `BIN` (a set of 4,096 or more elements holds an HNSW graph since #710, so these bytes include it); `VSIM` q/s and `VADD` a second of 10,000 `Q8` and f32 vectors from 8 clients, `VSIM` through the graph; recorded on master `5da74c98` (`results/master-5da74c98-09-record-d4s_v5`) |
 | `10-redisvl` | #767 / #779 | the RedisVL 0.32.0 harness of `benchmarks/redisvl-compat/` (67 checks), in its own venv |
 | `11-migrate-conns` | #726 / #733 | connections the target of 2,000 `MIGRATE`s receives (a second server of the engine) |
 | `12-search-fanout` | #723 / #725 | 3-master cluster on one VM: connections each other master receives for 2,000 `FT.SEARCH` calls |
@@ -426,8 +426,11 @@ Why a few rows differ from the plan's defaults:
   not gated (the same build's `SAVE` took 339 and 503 ms in two runs).
 - `09-vector-sets` `VSIM` q/s: rel 25 % (#730 saw 15 % between repeats). Q8 at
   10K also keeps 60 % of its gain over v1.2.2's f32 search, measured within the
-  run: since #793 (run-time AVX-512BW / AVX2 int8 kernel) it is 3.7x on this VM
-  size; before it, Q8 was 0.9x and had no gain to keep.
+  run: since #793 (run-time AVX-512BW / AVX2 int8 kernel) it was 3.7x on this VM
+  size; before it, Q8 was 0.9x and had no gain to keep. Since #710 `VSIM`
+  searches the set's graph and the recorded gain is 12.9x (11,876 against
+  921 q/s), so the same rule now keeps 60 % of that: at least 7.7x, which
+  holds the graph's gain and the kernel's together.
 
 ## Baselines
 
@@ -792,6 +795,15 @@ Runs, all in `results/`:
   failed its absolute q/s gate in both while the f32 code did not change.
   Only `q8_768_10k` `vsim_qps` was re-recorded from the first, with the new
   ratio gate; the rerun is its noise check.
+- `master-5da74c98-09-record-d4s_v5` and `master-5da74c98-09-judge-d4s_v5`:
+  suite 09 recorded again on master `5da74c98` (2026-12-06; the first
+  recording is from `d66f0f93`, before the graph of #710 and its 4,096-element
+  threshold), `run-all.sh --candidate target/release/kividb --candidate-full
+  target-full/release/kividb --only 09 --record`, both builds by rustc 1.100.0,
+  and the same command without `--record` as the judging run: verdict `ok`,
+  16 metrics, none failed. The record run itself, judged against the old
+  values, failed 4 gates (`bin_768_50k` and `q8_768_50k` `bytes_per_vector`,
+  `f32_768_10k` and `q8_768_10k` `vadd_per_s`): the changes #710 makes.
 
 Run time per suite: 05 109 s, 06 27 s, 07 10 s, 08 59 s, 09 180 s, 10 2 s
 (after the RedisVL venv exists; its first install takes about a minute),
@@ -817,10 +829,10 @@ gates compare within this suite):
 | another client's `PING` during a `SAVE` of 1.5M keys | #696 | 532 ms / at once / - | 292-336 / 1.1-2.0 / 501-588 ms (Redis blocks all clients by design) |
 | `FT.INFO` beside 5.4M keys (p50) | #727 | 53 / 0.06 ms / - | 115-117 / 0.096-0.125 ms / - |
 | `SET`s a second beside 4 `FT.INFO` pollers | #727 | 15-20k / 50-65k / - | 33-113 / 47,400-53,700 / - |
-| vector set, 768-d, 50k, `Q8`, B a vector | #730 | 3,168 / 864 / 1,526 | 3,168 / 863.7 / 1,526 |
-| the same, `BIN` | #730 | 3,168 / 192 / 854 | 3,168 / 191.7 / 853 |
-| `VSIM` q/s, 768-d, 10k, `Q8`, 8 clients | #730 | 1,637 / 12,635 / 23,625 (HNSW) | 1,093-1,151 / 970-986 / 7,840-7,880 (HNSW) |
-| the same after #793 (another D4s_v5, slower: v1.2.2 f32 639-679) | #793 | 686 / 2,621 / 6,960 (HNSW) | 679 / 2,493 / 6,732 (HNSW) |
+| vector set, 768-d, 50k, `Q8`, B a vector | #730, #710 | 3,168 / 864 / 1,526 (#730's run kept no graph) | 3,168 / 1,255 / 1,526 (master, with the graph of #710; 863.7 in this suite's first recording, without it) |
+| the same, `BIN` | #730, #710 | 3,168 / 192 / 854 (no graph) | 3,168 / 551.9 / 854 (with the graph; 191.7 without it) |
+| `VSIM` q/s, 768-d, 10k, `Q8`, 8 clients | #730, #710 | 1,637 / 12,635 / 23,625 (HNSW) | 902-921 / 11,876-12,060 / 7,461-7,466 (HNSW): master's `VSIM` searches its graph (970-986 q/s in this suite's first recording, an exact scan) |
+| the same, before #710 (another D4s_v5, slower: v1.2.2 f32 639-679) | #793 | 686 / 2,621 / 6,960 (HNSW) | 679 / 2,493 / 6,732 (HNSW): an exact scan with the int8 kernel of #793 |
 | RedisVL 0.32.0 checks passed | #779 | 59 / 67 / 67 | 59 / 67 / not run (no Query Engine module in this Redis build) |
 
 Recorded values (counts, timings shown for information and the rows of
@@ -850,16 +862,16 @@ Recorded values (counts, timings shown for information and the rows of
 | 08-ft-info / ftinfo | hset_vec_doc_rps (req/s) | 110,865 | 107,797 | - | rel 15% |
 | 08-ft-info / ftinfo | set_rps_beside_ft_info (req/s) | 113.1 | 47,430 | - | rel 20% |
 | 08-ft-info / ftinfo | vec_doc_bytes (B) | 474.5 | 494.1 | - | rel 5% or +4 |
-| 09-vector-sets / bin_768_50k | bytes_per_vector (B) | 3,168 | 191.7 | 853.2 | rel 5%; keep 60% of gain |
-| 09-vector-sets / bin_768_50k | recall_at_10 (ratio) | 1 | 0.103 | 0.107 | rel 2% |
+| 09-vector-sets / bin_768_50k | bytes_per_vector (B) | 3,168 | 551.9 | 854.2 | rel 5%; keep 60% of gain |
+| 09-vector-sets / bin_768_50k | recall_at_10 (ratio) | 1 | 0.103 | 0.105 | rel 2% |
 | 09-vector-sets / f32_768_10k | recall_at_10 (ratio) | 1 | 1 | 1 | rel 2% |
-| 09-vector-sets / f32_768_10k | vadd_per_s (VADD/s) | 66,395 | 62,038 | 2,350 | rel 25% |
-| 09-vector-sets / f32_768_10k | vsim_qps (q/s) | 1,124 | 1,116 | 6,629 | rel 25% |
+| 09-vector-sets / f32_768_10k | vadd_per_s (VADD/s) | 66,104 | 7,101 | 2,130 | rel 25% |
+| 09-vector-sets / f32_768_10k | vsim_qps (q/s) | 913.5 | 6,954 | 5,949 | rel 25% |
 | 09-vector-sets / q8_768_10k | recall_at_10 (ratio) | 1 | 0.972 | 0.972 | rel 2% |
-| 09-vector-sets / q8_768_10k | vadd_per_s (VADD/s) | 66,887 | 52,817 | 3,991 | rel 25% |
-| 09-vector-sets / q8_768_10k | vsim_qps (q/s) | 678.6 | 2,493 | 6,732 | rel 25%; keep 60% of gain |
-| 09-vector-sets / q8_768_50k | bytes_per_vector (B) | 3,168 | 863.7 | 1,526 | rel 5%; keep 60% of gain |
-| 09-vector-sets / q8_768_50k | recall_at_10 (ratio) | 1 | 0.965 | 0.963 | rel 2% |
+| 09-vector-sets / q8_768_10k | vadd_per_s (VADD/s) | 66,450 | 12,202 | 3,697 | rel 25% |
+| 09-vector-sets / q8_768_10k | vsim_qps (q/s) | 921.0 | 11,876 | 7,461 | rel 25%; keep 60% of gain |
+| 09-vector-sets / q8_768_50k | bytes_per_vector (B) | 3,168 | 1,255 | 1,526 | rel 5%; keep 60% of gain |
+| 09-vector-sets / q8_768_50k | recall_at_10 (ratio) | 1 | 0.964 | 0.963 | rel 2% |
 | 10-redisvl / redisvl | checks_failed (checks) | 8 | 0 | - | max 0 |
 | 10-redisvl / redisvl | checks_passed (checks) | 59.00 | 67.00 | - | exact |
 | 11-migrate-conns / migrate | keys_left_on_source (keys) | 0 | 0 | 0 | exact |
@@ -883,19 +895,26 @@ RedisVL checks exact.
 
 What these runs show besides the gated gains:
 
-- **The `Q8` search speed-up of #730 does not reproduce on this x86-64 VM.**
-  Stored as `Q8`, 10,000 768-d vectors answer `VSIM` at 970-986 q/s, against
-  1,081-1,116 q/s for the same build storing f32 (`NOQUANT`) and 1,093-1,151
-  for v1.2.2: about 12 % slower than f32, where #730 measured 7.7x faster on an
-  Apple M3 Pro. At 50k, `Q8` gives 107-139 q/s against v1.2.2's 115-116; `BIN`
-  is 6.4x faster (732-750 q/s). The int8 distance (`vector::quant::dot_i8`)
-  relies on auto-vectorization, and the default x86-64 target has no AVX2;
-  the memory gains (3.7x for `Q8`, 16.5x for `BIN`) and recall (equal to
-  Redis's) do reproduce. The q/s gate holds today's value.
-- `VADD` of `Q8` vectors runs at 52,800-54,900 a second against 62,000-62,600
-  for f32 on the same build (and 66,300-78,800 on v1.2.2): quantizing costs
-  about 15 % here. The unquantized path is unchanged within noise
-  (`f32_768_10k`).
+- **Suite 09's rows are the ones of a set with an HNSW graph (#710).** A set of
+  4,096 elements or more has one, so the 10,000-vector configurations and the
+  50,000-vector ones all search it. `VSIM` of 10,000 768-d vectors answers
+  11,876-12,060 q/s as `Q8` and 6,954-6,995 as f32, against v1.2.2's 902-923
+  (an exact scan) and Redis's 7,461-7,466 and 5,949-6,132 (Redis's HNSW);
+  50,000 `Q8` vectors 8,031-8,865 q/s against v1.2.2's 105-109 and Redis's
+  5,782-6,289, and `BIN` 12,194-12,563 against 103-108 and 7,349-7,378 (the
+  50k rows are shown, not gated). The graph holds each vector once, as the
+  set stores it, and its links are the memory cost: 50,000 vectors take 1,255 B
+  each as `Q8` (v1.2.2 3,168 B stored as f32, Redis 1,526 B with its graph) and
+  551.9 B as `BIN` (Redis 854 B), a gain of 2.5x and 5.7x over v1.2.2's; this
+  suite's first recording, which was made before the graph and kept no links,
+  has 863.7 B and 191.7 B (3.7x and 16.5x). Recall is the one of the recorded
+  `Q8` and `BIN` vectors (0.964-0.972 and 0.103, within 0.002 of Redis's).
+- `VADD` links each element into the graph: 7,057-7,101 a second as f32 and
+  12,202-12,236 as `Q8` at 10,000 vectors, 8,636-9,032 as `Q8` and 10,763-10,914
+  as `BIN` at 50,000, against 62,000 and 52,800 for the same 10,000-vector
+  configurations recorded without a graph, v1.2.2's 66,000-66,450 at 10,000 (an
+  insert there only stores the vector) and Redis's 2,130-5,323. `VADD` of `Q8`
+  costs less than f32 here (the graph's distances are int8 ones).
 - The costs the PRs accepted show as they said: `XRANGE - + COUNT 10` over
   five-field entries 4-12 % slower than v1.2.2 (82,600-86,400 against
   89,900-96,500 a second; Redis 130,000-131,800); 122.3 B per pending entry
@@ -1372,7 +1391,14 @@ between runs than the 25 % gate, and the recorded values are the lower run's.
 | laion768_100k | `VSIM` a second at 1 / 16 / 100 connections | 25 / 63 / 64 | 54 / 132 / 133 | 1,631 / 4,284 / 4,036 |
 | laion768_100k | `VSIM` p99 ms at 1 / 16 / 100 | 42.8 / 297 / 3,002 | 19.7 / 162 / 1,793 | 0.94 / 7.3 / 42.3 |
 
-KiviDB's `VSIM` is an exact scan (#710), so it needs no EF to reach the target
+This table is the first recording of suite 26, made before the graph of #710 (a
+set of 4,096 or more elements has one since): master's `used_memory` a vector is
+546.7 B (glove100) and 1,251 B (laion768), `VADD` 6,608 and 4,892 a second,
+`VSIM` at 1 / 100 connections 1,325 / 3,873 and 2,881 / 8,918 a second, as
+recorded in `results/pr-991-26-d4s_v5`. The paragraph below is about the
+first recording.
+
+KiviDB's `VSIM` was an exact scan then, so it needed no EF to reach the target
 and Redis's HNSW search is 3.7-30x faster on it at 100,000 vectors: the rows
 record that, they do not gate it against Redis. What is gated against Redis
 is where KiviDB is ahead: `VADD` (0.01x and 0.02x of Redis's time per vector,
