@@ -2093,7 +2093,7 @@ built from source; its values spliced into `baseline.json`, the `*-conns` `rss_m
 | `full-200k-4k` | 807.0 / 1104.3 | 823.8 / 842.1 | 998.5 / 1022.4 | 1.368 / 1.022 / 1.024 |
 
 In the candidate's `lua,tls` build mimalloc asks for no transparent huge pages and the process
-has them off (`disable-thp`), and value blocks of 2 KiB to 26 KB are in KiviDB's slabs (a
+has them off but for vector index blocks (`disable-thp`), and value blocks of 2 KiB to 26 KB are in KiviDB's slabs (a
 4,104-byte block in one of 4,192 bytes, where mimalloc's next size class is 5,120). The idle
 and 10,000-key rows of the candidate are 3 to 6 MiB above Redis's, which is the binary's own
 pages (`used_memory` does not count them); with 1.5 to 12 KB values that is all that separates

@@ -308,7 +308,8 @@ pub struct Config {
     #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
     pub allocator_give_back: bool,
 
-    /// Turn transparent huge pages off for the process at startup (Redis
+    /// Turn transparent huge pages off at startup for all of the process's
+    /// memory but what asks for them, the blocks of vector indexes (Redis
     /// `disable-thp`; see `memory_use::disable_thp`). On unless switched
     /// off; startup only.
     #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
