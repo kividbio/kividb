@@ -410,6 +410,35 @@ the whole process has them off.
 `disable-thp no` leaves the host's setting in effect. It is read at startup only:
 `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as immutable.
 
+**The arrays of large collections** go back to the system as soon as they are freed. A large
+hash, set or sorted set (`OBJECT ENCODING` `hashtable` or `skiplist`) keeps its elements in a
+table: an array of slots, and overflow groups in chunks of up to 64 KiB. An array or chunk of
+64 KiB or more is a memory mapping of its own, with no transparent huge pages, unmapped when
+it is freed, on whichever thread frees it, on both builds and whatever the allocator's
+settings. The array reaches 64 KiB at the collection's 3,137th element and keeps that size
+until the collection is under an eighth full, below 896 elements; a resize then frees it.
+Deleting the key frees all of them. `used_memory` counts each at its size.
+
+Smaller arrays and chunks come from the allocator, and so do new ones while 16,384 are mapped
+(a quarter of the kernel's default `vm.max_map_count`), until mapped ones are freed. glibc
+maps a block of 128 KiB or more itself, and freeing one raises that size (up to 32 MiB); a
+smaller block comes from the heap of the thread that allocates it, and once freed stays there
+as free memory, which `malloc_trim` does not hand back from a thread's heap. mimalloc keeps a
+block freed on another thread (a deleted key is freed on `lazyfree`'s) with the heap of the
+thread that allocated it.
+
+If the kernel refuses to unmap a block (taking out part of a merged mapping needs one more
+mapping, which `vm.max_map_count` can refuse), its pages are released with `MADV_DONTNEED` and
+the empty mapping is kept: it leaves `used_memory` and keeps its place among the 16,384. A
+warning is logged the first time. `INFO memory` reports `mem_tables_mapped_blocks` (mappings
+held, kept ones included), `mem_tables_mapped_bytes` (bytes of the mapped arrays and chunks in
+use) and `mem_tables_mapped_kept` (mappings kept after a refused unmap).
+
+Anonymous memory (`RssAnon`) above an idle server's, 1.5 s and 15 s after the command, measured
+on a `Standard_D4s_v5` with `--threads 2`, default build (build with Lua): `HDEL` of every
+field of a 1,000,000-field hash 0.4 MiB (0.5), of a 10,000,000-field hash 0.6 MiB (0.6), `DEL`
+of a 3,000,000-field hash 0.4 MiB (0.6).
+
 **The slabs' free room** goes back to the system through active defrag (see above): an empty
 slab's pages at once, and the free blocks inside slabs that still hold values once a pass has
 moved those values out. After a delete on a quiet server that is within about a second of the
