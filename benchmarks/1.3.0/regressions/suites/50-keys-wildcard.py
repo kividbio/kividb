@@ -28,7 +28,7 @@ the gain of reading the entries ahead); `get_p999_scan_ms` and
 `get_max_scan_ms` at most 0.25x v1.2.2's and 0.25x Redis's (on both, about
 one `KEYS` long or more: on Redis every GET that arrives during a scan
 waits for it, on v1.2.2 those of the connections on the worker that runs
-it); `get_ops_scan` within 10 % of recorded. A run on a Standard_D8s_v5
+it); `get_ops_scan` within 10 % of recorded, scaled by v1.2.2's own `get_ops_scan` of the same session (`anchor`). A run on a Standard_D8s_v5
 measured, for the candidate, v1.2.2 and Redis 8.10.2, `keys_ms` 17.6, 202
 and 184, `get_p999_scan_ms` 3.6, 311 and 191, and `get_max_scan_ms` 6.1,
 1,000 (the suite's ceiling) and 192 (see README, "Recorded run, suite 50").
@@ -46,7 +46,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
-from suite import Suite, Config, THROUGHPUT, vs_redis, vs_v1_2_2, info, median, scaled  # noqa: E402
+from suite import Suite, Config, rel, vs_redis, vs_v1_2_2, info, median, scaled  # noqa: E402
 from nodes import Nodes  # noqa: E402
 
 S = Suite("50-keys-wildcard", [
@@ -233,7 +233,7 @@ def run(ctx):
             raise RuntimeError("only %d KEYS during the window" % len(scan["scans"]))
         ctx.emit("get_ops_noscan", alone["ops"], "ops/s", "higher", gate=info())
         ctx.emit("get_p999_noscan_ms", alone["p999_ms"], "ms", "lower", gate=info())
-        ctx.emit("get_ops_scan", scan["ops"], "ops/s", "higher", gate=THROUGHPUT)
+        ctx.emit("get_ops_scan", scan["ops"], "ops/s", "higher", gate=rel(10, anchor=True))
         ctx.emit("get_p99_scan_ms", scan["p99_ms"], "ms", "lower", gate=info())
         ctx.emit("get_p999_scan_ms", scan["p999_ms"], "ms", "lower", gate=[vs_v1_2_2(0.25), vs_redis(0.25)])
         ctx.emit("get_max_scan_ms", scan["max_ms"], "ms", "lower", gate=[vs_v1_2_2(0.25), vs_redis(0.25)])
