@@ -4716,12 +4716,16 @@
       "better": "lower",
       "recorded": {
         "v1_2_2": 3167.7,
-        "candidate": 191.7,
-        "redis": 853.2,
+        "candidate": 551.9,
+        "redis": 854.2,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4743,11 +4747,15 @@
       "recorded": {
         "v1_2_2": 1.0,
         "candidate": 0.103,
-        "redis": 0.1067,
+        "redis": 0.1047,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4763,13 +4771,17 @@
       "unit": "VADD/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 95745.6,
-        "candidate": 61976.5,
-        "redis": 5827.4,
+        "v1_2_2": 77443.8,
+        "candidate": 10762.7,
+        "redis": 5263.5,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4784,13 +4796,17 @@
       "unit": "q/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 116.1,
-        "candidate": 750.2,
-        "redis": 7918.6,
+        "v1_2_2": 103.0,
+        "candidate": 12563.4,
+        "redis": 7377.9,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4809,9 +4825,13 @@
         "candidate": 1.0,
         "redis": 1.0,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4827,13 +4847,17 @@
       "unit": "VADD/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 66395.4,
-        "candidate": 62037.9,
-        "redis": 2350.5,
+        "v1_2_2": 66103.6,
+        "candidate": 7101.0,
+        "redis": 2129.7,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4849,13 +4873,17 @@
       "unit": "ms",
       "better": "lower",
       "recorded": {
-        "v1_2_2": 1.853,
-        "candidate": 1.908,
-        "redis": 0.357,
+        "v1_2_2": 2.365,
+        "candidate": 0.401,
+        "redis": 0.448,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4870,13 +4898,17 @@
       "unit": "q/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 1123.9,
-        "candidate": 1115.5,
-        "redis": 6628.9,
+        "v1_2_2": 913.5,
+        "candidate": 6953.5,
+        "redis": 5948.8,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4896,9 +4928,13 @@
         "candidate": 0.972,
         "redis": 0.972,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4914,13 +4950,17 @@
       "unit": "VADD/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 66887.1,
-        "candidate": 52817.4,
-        "redis": 3990.6,
+        "v1_2_2": 66449.9,
+        "candidate": 12201.9,
+        "redis": 3697.0,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4936,13 +4976,17 @@
       "unit": "ms",
       "better": "lower",
       "recorded": {
-        "v1_2_2": 1.998,
-        "candidate": 2.072,
-        "redis": 0.283,
+        "v1_2_2": 2.323,
+        "candidate": 0.261,
+        "redis": 0.305,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4957,13 +5001,17 @@
       "unit": "q/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 678.6,
-        "candidate": 2493.0,
-        "redis": 6731.8,
+        "v1_2_2": 921.0,
+        "candidate": 11875.5,
+        "redis": 7461.4,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "9501caa6",
-        "label": "simd-9501caa6-d4s_v5-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -4984,12 +5032,16 @@
       "better": "lower",
       "recorded": {
         "v1_2_2": 3167.7,
-        "candidate": 863.7,
-        "redis": 1525.8,
+        "candidate": 1255.2,
+        "redis": 1525.6,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -5010,12 +5062,16 @@
       "better": "higher",
       "recorded": {
         "v1_2_2": 1.0,
-        "candidate": 0.965,
+        "candidate": 0.9643,
         "redis": 0.9627,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -5031,13 +5087,17 @@
       "unit": "VADD/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 75277.7,
-        "candidate": 64379.4,
-        "redis": 3632.0,
+        "v1_2_2": 75637.2,
+        "candidate": 8635.7,
+        "redis": 3142.1,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
@@ -5052,13 +5112,17 @@
       "unit": "q/s",
       "better": "higher",
       "recorded": {
-        "v1_2_2": 115.5,
-        "candidate": 118.1,
-        "redis": 6568.9,
+        "v1_2_2": 104.9,
+        "candidate": 8030.6,
+        "redis": 5781.6,
         "vm": "Standard_D4s_v5",
-        "date": "2026-11-14",
-        "commit": "d66f0f93",
-        "label": "master-d66f0f93-d4s_v5-part2-09"
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-06",
+        "commit": "5da74c98",
+        "label": "master-5da74c98-09-record-d4s_v5",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 4
       },
       "gate": [
         {
