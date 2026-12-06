@@ -184,6 +184,7 @@ pub async fn handle_replica_connection_uring(
     // Blocks on `recv()` (event-driven) — no polling, no re-issued ops.
     let (rdb_enqueued_tx, rdb_enqueued_rx) = tokio::sync::oneshot::channel::<()>();
     let stream_fwd = Rc::clone(&stream);
+    let repl_state_fwd = Arc::clone(&repl_state);
     let mut forward_task = tokio_uring::spawn(async move {
         if rdb_enqueued_rx.await.is_err() {
             return;
@@ -209,45 +210,32 @@ pub async fn handle_replica_connection_uring(
                 // `ReplicaQueue::abandon`).
                 return;
             }
-            // Room for what is queued now: see the tokio forwarder
-            // (`replica_client`).
-            let queued = (pending_bytes.bytes() as usize).max(first.len());
-            let mut batch = Vec::with_capacity(queued.min(BATCH_MAX_BYTES));
-            batch.extend_from_slice(first.as_ref());
-            // The memory the payloads took while queued (see `ReplicaQueue`).
-            let mut held = crate::replication::ReplicaQueue::held_for(first.len());
-            drop(first);
-            loop {
-                if batch.len() >= BATCH_MAX_BYTES {
-                    break;
-                }
-                match replica_rx.try_recv() {
-                    Ok(p) => {
-                        batch.extend_from_slice(p.as_ref());
-                        held += crate::replication::ReplicaQueue::held_for(p.len());
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        let len = batch.len();
-                        if !pending_bytes.abandoned() {
-                            let (written, batch) = stream_fwd.write_all(batch).await;
-                            drop(batch);
-                            if written.is_ok() {
-                                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
-                                    .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        pending_bytes.taken(len, held);
-                        return;
-                    }
-                }
-            }
-            // Part of the replica's queue until it is written: see the tokio
-            // forwarder (`replica_client`).
+            // What is queued now, in one buffer of its size, part of the
+            // replica's queue until it is written: see the tokio forwarder
+            // (`replica_client`) and `QueueRx::batch`.
+            let crate::replication::StreamBatch {
+                buf: batch,
+                held,
+                closed,
+            } = replica_rx.batch(first, BATCH_MAX_BYTES);
             let len = batch.len() as u64;
+            if closed {
+                if pending_bytes.abandoned() {
+                    drop(batch);
+                } else {
+                    let (written, batch) = stream_fwd.write_all(batch).await;
+                    drop(batch);
+                    if written.is_ok() {
+                        crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                replica_rx.written(len as usize, held, &repl_state_fwd);
+                return;
+            }
             let (written, batch) = stream_fwd.write_all(batch).await;
             drop(batch);
-            pending_bytes.taken(len as usize, held);
+            replica_rx.written(len as usize, held, &repl_state_fwd);
             if written.is_err() {
                 break;
             }
