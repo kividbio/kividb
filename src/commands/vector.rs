@@ -1315,11 +1315,13 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                         pairs.push(pair);
                     }
                 }
-                if addscores
-                    && !grouped
-                    && let Some(score) = row.remove("__score")
-                {
-                    pairs.push(("__score".to_string(), score));
+                if addscores && !grouped {
+                    if let Some(score) = row.remove("__score") {
+                        pairs.push(("__score".to_string(), score));
+                    } else if let Some(pair) = pairs.iter().find(|p| p.0 == "__score").cloned() {
+                        // A distance yielded under this name is shown here too.
+                        pairs.push(pair);
+                    }
                 }
                 let mut fields: Vec<(String, String)> = row
                     .into_iter()
