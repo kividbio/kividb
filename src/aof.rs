@@ -1634,10 +1634,15 @@ pub fn written_blocking(deadline: std::time::Instant) -> bool {
 /// For a replica's acknowledgement to its master: a barrier behind every
 /// record queued on the AOF so far, answered once they are in the file, and
 /// under `appendfsync always` synced to disk, as a reply's is ([`written`]).
-/// The writer thread writes them, woken here; the replica does not wait on
-/// its own thread, and goes on applying its master's stream meanwhile.
-/// Unlike a reply's wait, never given up after [`ACK_WAIT_LIMIT`]: an
-/// acknowledgement is sent later, never ahead of its records.
+/// What is queued is written here, as a reply's waiting connection writes
+/// it, unless someone else is writing: then the writer thread is woken to.
+/// Left to the writer thread alone, the barrier waited behind its sync of
+/// the second, which takes the thread for as long as the disk takes. The
+/// sync `appendfsync always` asks for is the writer thread's, and the
+/// replica does not wait for it here: it goes on applying its master's
+/// stream meanwhile. Unlike a reply's wait, never given up after
+/// [`ACK_WAIT_LIMIT`]: an acknowledgement is sent later, never ahead of its
+/// records.
 ///
 /// `None` when there is nothing to wait for: acknowledgements do not wait
 /// for the AOF ([`acks_wait`]), there is no writer, or the barrier could
@@ -1656,7 +1661,9 @@ pub fn barrier_behind_queued() -> Option<tokio::sync::oneshot::Receiver<()>> {
         BARRIERS.lock().remove(&id);
         return None;
     }
-    QUEUED.notify_one();
+    if write_what_is_queued(false).is_none() {
+        QUEUED.notify_one();
+    }
     Some(wait)
 }
 
