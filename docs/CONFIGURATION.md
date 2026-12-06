@@ -305,8 +305,8 @@ of the other slabs of its size first, and only then into new slabs. It runs on a
 own and lets go of a shard between batches, so a command waits for at most one batch of moves.
 Every pass uses at most `active-defrag-cycle-max` per cent of one core, resting after every
 100 us of work, except that the pass started right after a delete on a quiet server runs without
-rests until a command arrives (it rests again 20 ms after the last command, and while a snapshot,
-an AOF rewrite, a backup or a client pause is in progress).
+rests until a command arrives (from then on it rests until 20 ms pass with no command, and
+throughout a snapshot, an AOF rewrite, a backup or a client pause).
 
 A pass starts when either of two triggers is met, and stops when the waste is under half of
 both:
