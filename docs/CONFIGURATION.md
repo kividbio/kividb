@@ -410,6 +410,26 @@ the whole process has them off.
 `disable-thp no` leaves the host's setting in effect. It is read at startup only:
 `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as immutable.
 
+**The arrays of large collections** go back to the system as soon as they are freed. A large
+hash, set or sorted set (`OBJECT ENCODING` `hashtable` or `skiplist`) keeps its elements in a
+table: an array of slots, and overflow groups in chunks of up to 64 KiB. An array or chunk of
+64 KiB or more (an array once the collection has about 6,000 elements) is a memory mapping of
+its own, with no transparent huge pages, unmapped when the table shrinks past it (a table
+shrinks once it is under an eighth full) or the key is deleted, on whichever thread frees it,
+on both builds and whatever the allocator's settings. Smaller ones come from the allocator. At
+most 16,384 are mapped at once (a quarter of the kernel's default `vm.max_map_count`); past
+that, they come from the allocator too. Through the allocator they did not reliably go back:
+on glibc, freeing a block glibc had mapped itself raises the size it maps from (up to 32 MiB),
+and the next, smaller arrays came from a worker thread's heap, whose free top `malloc_trim`
+does not hand back; on mimalloc, the blocks of a deleted key (freed on `lazyfree`'s thread)
+stayed with the worker's heap until a `MEMORY PURGE`. Anonymous memory (`RssAnon`) above an
+idle server's, 1.5 s after the command, measured on a `Standard_D4s_v5` with `--threads 2`
+(default build; build with Lua): `HDEL` of every field of a 1,000,000-field hash 0.4 MiB (0.5),
+of a 10,000,000-field hash 0.6 MiB (0.6), `DEL` of a 3,000,000-field hash 0.4 MiB (0.6); with
+the arrays and chunks from the allocator 6.0 to 6.9 MiB (23.1 to 23.3, 1.1 at 15 s), 15.2 MiB
+(49.4, 1.6 at 15 s) and 2.3 to 2.6 MiB (40.0 to 40.2, the same at 15 s). Nothing changes in
+`used_memory`, which counts an array or chunk at its size either way.
+
 **The slabs' free room** goes back to the system through active defrag (see above): an empty
 slab's pages at once, and the free blocks inside slabs that still hold values once a pass has
 moved those values out. After a delete on a quiet server that is within about a second of the

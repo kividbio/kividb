@@ -62,9 +62,12 @@
 //! ([`WRITE_STEP`]) or in [`CollectionTable::step_resize`], which the
 //! background task will call. Until the old array is empty, lookups that miss
 //! in the new one look in the old one; an element is in exactly one of them.
-//! The worst write pays for a zeroed array (fresh pages from `calloc`) and
-//! one step; freeing the old array when a resize ends can be handed to
-//! another thread ([`CollectionTable::defer_free`]).
+//! The worst write pays for a zeroed array (fresh pages) and one step;
+//! freeing the old array when a resize ends can be handed to another thread
+//! ([`CollectionTable::defer_free`]). A group array or arena chunk of
+//! [`MAPPED_MIN`] or more is a mapping of its own, unmapped when it is freed
+//! ([`Memory::map`]), so a table that shrinks or is dropped gives their
+//! pages back to the system at once.
 //!
 //! **Unsafe.** The raw parts are few: `Group` (control-byte arithmetic,
 //! no `unsafe`), the slot encodings (`inline_member`, the entry readers and
@@ -146,6 +149,23 @@ pub unsafe trait Memory {
     /// What an array allocation counts for in `used_memory`.
     fn array_charged(layout: Layout) -> usize {
         Self::charged(layout)
+    }
+    /// A main group array or an arena chunk of `layout` as a mapping of its
+    /// own, zeroed and charged at `array_charged(layout)` (an array) or
+    /// `charged(layout)` (a chunk), or `None` for one from `alloc_array` or
+    /// `alloc`. By default `None`; [`EntryPool`] maps blocks of
+    /// [`MAPPED_MIN`] or more.
+    fn map(layout: Layout) -> Option<NonNull<u8>> {
+        let _ = layout;
+        None
+    }
+    /// Give back a block returned by `map`.
+    ///
+    /// # Safety
+    /// `block` came from `map(layout)` and is not used again.
+    unsafe fn unmap(block: NonNull<u8>, layout: Layout) {
+        let _ = (block, layout);
+        unreachable!("this memory maps nothing");
     }
 }
 
@@ -233,9 +253,11 @@ unsafe impl Memory for SlabMemory {
 /// owns, when the thread lets go of it: INFO `value_slab_pool_bytes` counts
 /// them). Entries over `value_slab::POOL_MAX_BLOCK` and arena chunks use
 /// the system allocator. Main group arrays up to
-/// `value_slab::CHUNK_MAX_BLOCK` use the chunk classes; larger arrays use
-/// the system allocator with eight-byte alignment and room to align the
-/// groups within the block, preserving its zeroed-allocation (`calloc`) path.
+/// `value_slab::CHUNK_MAX_BLOCK` use the chunk classes; arrays and arena
+/// chunks of [`MAPPED_MIN`] or more are mappings of their own
+/// ([`Memory::map`]); the arrays between use the system allocator with
+/// eight-byte alignment and room to align the groups within the block,
+/// preserving its zeroed-allocation (`calloc`) path.
 pub struct EntryPool;
 
 impl EntryPool {
@@ -324,6 +346,212 @@ unsafe impl Memory for EntryPool {
     #[inline]
     fn array_charged(layout: Layout) -> usize {
         Self::array_class(layout).map_or(layout.size(), crate::value_slab::block_size)
+    }
+
+    // A mapping starts on a page, more than any layout here asks; it is
+    // zero when made, and unmapped on any thread. Charged at the layout's
+    // size, which is `charged`, and `array_charged` for a layout of no
+    // chunk class (any of `MAPPED_MIN` or more).
+    fn map(layout: Layout) -> Option<NonNull<u8>> {
+        mapped::map(layout)
+    }
+
+    unsafe fn unmap(block: NonNull<u8>, layout: Layout) {
+        debug_assert!(Self::array_class(layout).is_none());
+        // SAFETY: the caller's promise: `map` made it for this layout.
+        unsafe { mapped::unmap(block, layout) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mapped arrays
+// ---------------------------------------------------------------------------
+
+/// The smallest group array or arena chunk [`EntryPool`] maps on its own:
+/// 64 KiB, the array of a table of about 6,000 elements, and an arena's
+/// largest chunk (a table of about 200,000 elements or more has only those).
+///
+/// Such a block is an anonymous mapping (`mmap`), with no transparent
+/// huge pages (as the value slabs), unmapped when it is freed: its pages go
+/// back to the system at once, on whichever thread frees it (a resize's old
+/// array, and a deleted key's whole table, are freed by `lazyfree`'s),
+/// whatever the allocator and its settings. It is counted in `used_memory`
+/// at its layout's size, as from the system allocator, and fresh pages are
+/// zero, so a zeroed array costs no `memset`.
+///
+/// From the system allocator such arrays do not reliably go back. glibc
+/// maps a block of 128 KiB or more itself, but freeing such a block raises
+/// that threshold to the block's size (up to 32 MiB), and the free memory a
+/// heap keeps at its top before trimming to twice that. A table's next,
+/// smaller arrays are then cut from the heap of the thread that allocated
+/// them (a worker's, not the main heap), and once freed stay there as free
+/// memory, which `malloc_trim` does not give back from a thread's heap.
+/// Measured (glibc 2.39, a probe allocating on one thread and freeing on
+/// another): after a 16 MiB array is freed, a 4 MiB one comes from the
+/// thread's heap, and freeing it leaves 4 MiB resident, after `malloc_trim`
+/// too. Smaller blocks, below glibc's default threshold (128 KiB), stay
+/// with the system allocator: freeing them raises nothing. On mimalloc (the
+/// allocator of the builds with Lua) the blocks of a deleted table, freed
+/// on `lazyfree`'s thread, stayed with the worker's heap until a `MEMORY
+/// PURGE`: 40 MiB 15 s after `DEL` of a 3,000,000-field hash.
+///
+/// At most [`MAPPED_MAX`] blocks are mapped at once; past that, they come
+/// from the system allocator.
+pub const MAPPED_MIN: usize = 64 * 1024;
+
+/// The most blocks mapped at once: a quarter of the kernel's default
+/// `vm.max_map_count` (65,530), which the slabs, the threads' stacks and
+/// the system allocator's own mappings share: 1 GiB of 64 KiB blocks.
+pub const MAPPED_MAX: usize = 16_384;
+
+/// Bytes of the blocks mapped now ([`MAPPED_MIN`]), in whole pages: 0
+/// where tables map nothing (not Unix, or Miri).
+pub fn mapped_bytes() -> usize {
+    mapped::bytes()
+}
+
+/// How many blocks are mapped now ([`mapped_bytes`]).
+pub fn mapped_arrays() -> usize {
+    mapped::arrays()
+}
+
+#[cfg(all(unix, not(miri)))]
+mod mapped {
+    use std::alloc::Layout;
+    use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static BYTES: AtomicUsize = AtomicUsize::new(0);
+    static ARRAYS: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(test)]
+    thread_local! {
+        /// Bytes mapped by this thread less those it unmapped, and what it
+        /// counted for them in `used_memory`: the tests' counts, which other
+        /// tests' tables do not move.
+        static MINE: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// [`MINE`]'s mapped bytes.
+    #[cfg(test)]
+    pub(super) fn mine() -> isize {
+        MINE.with(std::cell::Cell::get).0
+    }
+
+    /// [`MINE`]'s bytes counted in `used_memory`.
+    #[cfg(test)]
+    pub(super) fn mine_counted() -> isize {
+        MINE.with(std::cell::Cell::get).1
+    }
+
+    #[inline]
+    fn note_mine(mapped: isize, counted: isize) {
+        #[cfg(test)]
+        MINE.with(|mine| {
+            let (m, c) = mine.get();
+            mine.set((m + mapped, c + counted));
+        });
+        let _ = (mapped, counted);
+    }
+
+    pub(super) fn bytes() -> usize {
+        BYTES.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn arrays() -> usize {
+        ARRAYS.load(Ordering::Relaxed)
+    }
+
+    /// `size` rounded up to whole pages: what the kernel maps.
+    pub(super) fn span(size: usize) -> usize {
+        // SAFETY: no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page)
+            .ok()
+            .filter(|p| p.is_power_of_two())
+            .unwrap_or(4096);
+        size.next_multiple_of(page)
+    }
+
+    /// A zeroed mapping for a block of `layout`, when it is large enough
+    /// and there is room under [`super::MAPPED_MAX`]; `None` otherwise.
+    pub(super) fn map(layout: Layout) -> Option<NonNull<u8>> {
+        if layout.size() < super::MAPPED_MIN {
+            return None;
+        }
+        // Count it first, so that racing threads stay under the cap.
+        if ARRAYS.fetch_add(1, Ordering::Relaxed) >= super::MAPPED_MAX {
+            ARRAYS.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let len = span(layout.size());
+        // SAFETY: an anonymous private mapping of no file.
+        let at = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            // Out of memory, or of mappings: the system allocator's turn,
+            // which fails as it fails.
+            ARRAYS.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        // No transparent huge pages, as for the value slabs: a huge page is
+        // resident whole. A kernel without them refuses the advice, and
+        // there is nothing to keep off.
+        // SAFETY: the mapping just made.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _ = unsafe { libc::madvise(at, len, libc::MADV_NOHUGEPAGE) };
+        BYTES.fetch_add(len, Ordering::Relaxed);
+        note_mine(len as isize, layout.size() as isize);
+        crate::memory_use::note(layout.size() as isize);
+        let block = NonNull::new(at.cast::<u8>())?;
+        debug_assert_eq!(block.as_ptr().addr() % layout.align(), 0);
+        Some(block)
+    }
+
+    /// # Safety
+    /// `block` came from `map(layout)` and is not used again.
+    pub(super) unsafe fn unmap(block: NonNull<u8>, layout: Layout) {
+        let len = span(layout.size());
+        // SAFETY: the caller's promise: the whole mapping `map` made.
+        let undone = unsafe { libc::munmap(block.as_ptr().cast(), len) };
+        debug_assert_eq!(undone, 0, "munmap of a table's block");
+        BYTES.fetch_sub(len, Ordering::Relaxed);
+        ARRAYS.fetch_sub(1, Ordering::Relaxed);
+        note_mine(-(len as isize), -(layout.size() as isize));
+        crate::memory_use::note(-(layout.size() as isize));
+    }
+}
+
+/// Where tables map nothing.
+#[cfg(not(all(unix, not(miri))))]
+mod mapped {
+    use std::alloc::Layout;
+    use std::ptr::NonNull;
+
+    pub(super) fn bytes() -> usize {
+        0
+    }
+
+    pub(super) fn arrays() -> usize {
+        0
+    }
+
+    pub(super) fn map(_layout: Layout) -> Option<NonNull<u8>> {
+        None
+    }
+
+    /// # Safety
+    /// Never called: `map` maps nothing.
+    pub(super) unsafe fn unmap(_block: NonNull<u8>, _layout: Layout) {
+        unreachable!("tables map nothing here");
     }
 }
 
@@ -497,8 +725,22 @@ struct Arena {
 /// `start..start + n`.
 struct Chunk {
     at: NonNull<Group>,
-    n: usize,
+    /// `n`, at most [`Arena::MAX_CHUNK`]: a `u32` beside `mapped`, so that
+    /// a chunk's entry stays 24 bytes.
+    groups: u32,
+    /// Made by [`Memory::map`], so freed by [`Memory::unmap`].
+    mapped: bool,
     start: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Chunk>() == 24);
+
+impl Chunk {
+    #[inline]
+    fn n(&self) -> usize {
+        self.groups as usize
+    }
 }
 
 impl Arena {
@@ -528,15 +770,20 @@ impl Arena {
             self.free = unsafe { (*free.as_ptr()).slots[0].cast() };
             free
         } else {
-            let room = self.chunks.last().is_some_and(|c| self.used < c.n);
+            let room = self.chunks.last().is_some_and(|c| self.used < c.n());
             if !room {
                 let n = self.groups.max(main_groups / 64).clamp(1, Self::MAX_CHUNK);
-                let at = A::alloc(Self::chunk_layout(n), false).cast::<Group>();
+                let layout = Self::chunk_layout(n);
+                let (at, mapped) = match A::map(layout) {
+                    Some(at) => (at, true),
+                    None => (A::alloc(layout, false), false),
+                };
                 // Every earlier chunk is wholly handed out: `groups` is
                 // their sum.
                 self.chunks.push(Chunk {
-                    at,
-                    n,
+                    at: at.cast::<Group>(),
+                    groups: u32::try_from(n).expect("a chunk of at most MAX_CHUNK groups"),
+                    mapped,
                     start: self.groups,
                 });
                 self.used = 0;
@@ -577,7 +824,7 @@ impl Arena {
     fn runs(&self, mut f: impl FnMut(*mut Group, usize) -> bool) -> bool {
         let last = self.chunks.len().wrapping_sub(1);
         for (i, c) in self.chunks.iter().enumerate() {
-            let n = if i == last { self.used } else { c.n };
+            let n = if i == last { self.used } else { c.n() };
             if n > 0 && f(c.at.as_ptr(), n) {
                 return true;
             }
@@ -590,7 +837,7 @@ impl Arena {
     /// then that size, where `c` (a power of two) is the first chunk's.
     #[inline]
     fn chunk_of(&self, i: usize) -> usize {
-        let c = self.chunks[0].n;
+        let c = self.chunks[0].n();
         let max = Self::MAX_CHUNK;
         if i < c {
             0
@@ -609,13 +856,13 @@ impl Arena {
         debug_assert!(i < self.groups);
         let at = self.chunk_of(i);
         let c = match self.chunks.get(at) {
-            Some(c) if c.start <= i && i < c.start + c.n => c,
+            Some(c) if c.start <= i && i < c.start + c.n() => c,
             _ => {
                 debug_assert!(false, "group {i} is not in chunk {at}");
                 &self.chunks[self.chunks.partition_point(|c| c.start <= i) - 1]
             }
         };
-        debug_assert!(i - c.start < c.n);
+        debug_assert!(i - c.start < c.n());
         // SAFETY: `start <= i < start + n` (every chunk but the last is
         // wholly handed out, and the last up to `used`): in the chunk.
         unsafe { c.at.as_ptr().add(i - c.start) }
@@ -626,7 +873,7 @@ impl Arena {
         let chunks: usize = self
             .chunks
             .iter()
-            .map(|c| A::charged(Self::chunk_layout(c.n)))
+            .map(|c| A::charged(Self::chunk_layout(c.n())))
             .sum();
         chunks + self.chunks.capacity() * std::mem::size_of::<Chunk>()
     }
@@ -634,8 +881,15 @@ impl Arena {
     /// Give every chunk back. The groups in them must not be used again.
     fn release<A: Memory>(&mut self) {
         for c in self.chunks.drain(..) {
-            // SAFETY: taken with this layout in `take`.
-            unsafe { A::free(c.at.cast(), Self::chunk_layout(c.n)) };
+            // SAFETY: taken with this layout in `take`, mapped or not as
+            // recorded.
+            unsafe {
+                if c.mapped {
+                    A::unmap(c.at.cast(), Self::chunk_layout(c.n()));
+                } else {
+                    A::free(c.at.cast(), Self::chunk_layout(c.n()));
+                }
+            }
         }
         self.chunks = Vec::new();
         self.used = 0;
@@ -656,13 +910,17 @@ impl Arena {
 /// 64 makes the system allocator use `posix_memalign` and `memset` instead
 /// of `calloc`. Zeroing a 64 MiB array that way took 13 ms on the write
 /// starting a growth; `calloc` leaves fresh zero pages untouched until
-/// later writes need them.
+/// later writes need them. A mapped array ([`Memory::map`]) starts on a
+/// page: its offset is 0, and the spare bytes go unused.
 #[derive(Clone, Copy)]
 struct Array {
     groups: NonNull<Group>,
     bits: u8,
-    /// Bytes from the block's start to `groups`: 0 to 56; zero for slabs.
+    /// Bytes from the block's start to `groups`: 0 to 56; zero for slabs
+    /// and mappings.
     offset: u8,
+    /// Made by [`Memory::map`], so freed by [`Memory::unmap`].
+    mapped: bool,
 }
 
 /// Room to align the fallback's groups while keeping its calloc route.
@@ -688,15 +946,22 @@ impl Array {
 
     fn alloc<A: Memory>(bits: u8) -> Self {
         debug_assert!(bits <= MAX_BITS);
-        let block = A::alloc_array(Self::layout(bits), true);
+        let layout = Self::layout(bits);
+        let (block, mapped) = match A::map(layout) {
+            Some(block) => (block, true),
+            None => (A::alloc_array(layout, true), false),
+        };
         let offset = (64 - block.as_ptr().addr() % 64) % 64;
         debug_assert!(offset <= ARRAY_SLACK && offset % 8 == 0);
+        debug_assert!(!mapped || offset == 0);
         Array {
-            // SAFETY: slab blocks are already aligned; the fallback has
-            // ARRAY_SLACK bytes beyond the groups to cover this offset.
+            // SAFETY: slab blocks and mappings are already aligned; the
+            // fallback has ARRAY_SLACK bytes beyond the groups to cover this
+            // offset.
             groups: unsafe { block.add(offset) }.cast(),
             bits,
             offset: offset as u8,
+            mapped,
         }
     }
 
@@ -707,7 +972,11 @@ impl Array {
         // before the groups, as recorded when it was allocated.
         unsafe {
             let block = self.groups.cast::<u8>().sub(usize::from(self.offset));
-            A::free_array(block, Self::layout(self.bits))
+            if self.mapped {
+                A::unmap(block, Self::layout(self.bits));
+            } else {
+                A::free_array(block, Self::layout(self.bits));
+            }
         };
     }
 
@@ -1314,6 +1583,8 @@ pub struct CollectionTable<K: Kind, A: Memory = EntryPool> {
     bits: u8,
     /// The main array's alignment offset, as in [`Array::offset`].
     offset: u8,
+    /// Whether the main array is mapped, as in [`Array::mapped`].
+    mapped: bool,
     /// [`RESEED_DUE`] and [`DEFER_FREE`].
     flags: u8,
     len: usize,
@@ -1578,6 +1849,7 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
             groups: main.groups,
             bits,
             offset: main.offset,
+            mapped: main.mapped,
             flags: 0,
             len: 0,
             grow_at: grow_at(bits, max_fill),
@@ -1605,6 +1877,7 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
             groups: self.groups,
             bits: self.bits,
             offset: self.offset,
+            mapped: self.mapped,
         }
     }
 
@@ -1889,6 +2162,7 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
         self.groups = new.groups;
         self.bits = new.bits;
         self.offset = new.offset;
+        self.mapped = new.mapped;
         self.grow_at = grow_at(bits, self.max_fill);
     }
 
@@ -5482,7 +5756,8 @@ mod tests {
 
     #[test]
     fn group_array_charge_matches_the_allocation_counter() {
-        for bits in 0..=8 {
+        // 11 and 13: mapped arrays (128 KiB and 512 KiB of groups).
+        for bits in (0..=8).chain([11, 13]) {
             let layout = Array::layout(bits);
             let warm = Array::alloc::<EntryPool>(bits);
             // SAFETY: no group is used again; warms the class metadata.
@@ -5535,9 +5810,9 @@ mod tests {
     #[test]
     fn a_group_array_is_freed_on_another_thread() {
         for bits in [0, 1, 7, 8] {
-            let (address, offset) = std::thread::spawn(move || {
+            let (address, offset, mapped) = std::thread::spawn(move || {
                 let array = Array::alloc::<EntryPool>(bits);
-                (array.groups.as_ptr() as usize, array.offset)
+                (array.groups.as_ptr() as usize, array.offset, array.mapped)
             })
             .join()
             .unwrap();
@@ -5545,11 +5820,230 @@ mod tests {
                 groups: NonNull::new(address as *mut Group).unwrap(),
                 bits,
                 offset,
+                mapped,
             };
             // SAFETY: the allocation came from the thread above and is not
             // used again; the allocating thread has already ended.
             unsafe { array.free::<EntryPool>() };
         }
+    }
+
+    /// Arrays of [`MAPPED_MIN`] or more are mappings of their own, and
+    /// smaller ones are not.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn large_group_arrays_are_mapped() {
+        let below = Array::alloc::<EntryPool>(9);
+        assert!(Array::layout(9).size() < MAPPED_MIN);
+        assert!(!below.mapped);
+        let mine = mapped::mine();
+        let array = Array::alloc::<EntryPool>(11);
+        assert!(Array::layout(10).size() >= MAPPED_MIN);
+        if array.mapped {
+            assert_eq!(array.offset, 0);
+            assert_eq!(array.groups.as_ptr().addr() % 4096, 0);
+            assert_eq!(
+                mapped::mine() - mine,
+                mapped::span(Array::layout(11).size()) as isize
+            );
+        } else {
+            // Only when other tests hold `MAPPED_MAX` mappings.
+            assert!(mapped_arrays() >= MAPPED_MAX);
+        }
+        for index in 0..array.len() {
+            // SAFETY: a live group of a fresh array.
+            let group = unsafe { &*array.group(index) };
+            assert_eq!(group.ctrl, 0);
+            assert!(group.slots.iter().all(|slot| slot.is_null()));
+        }
+        // SAFETY: neither is used again.
+        unsafe {
+            array.free::<EntryPool>();
+            below.free::<EntryPool>();
+        }
+        assert_eq!(mapped::mine(), mine);
+    }
+
+    /// A table that grows past [`MAPPED_MIN`], shrinks back and is
+    /// dropped, with each finished resize's array and arena freed on
+    /// another thread as `lazyfree` frees them, unmaps every block it
+    /// mapped; what it counts in `used_memory` for its mappings, summed over
+    /// the threads, is their size at each point and nought at the end; and
+    /// its whole count, summed over the threads, is what it holds
+    /// (`allocation_size`) at each point and nought at the end, give or
+    /// take the slabs' own bookkeeping (a few hundred bytes, not the
+    /// table's).
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_table_gives_back_its_mapped_arrays() {
+        type Table = CollectionTable<Members, EntryPool>;
+        /// Counted on a thread: (`used_memory`, of which for mappings,
+        /// mapped bytes).
+        type Counts = (isize, isize, isize);
+        /// What the slabs' own bookkeeping may add to a thread's count.
+        const SLACK: isize = 4096;
+        fn here() -> Option<Counts> {
+            Some((
+                crate::memory_use::allocated_by_this_thread()?,
+                mapped::mine_counted(),
+                mapped::mine(),
+            ))
+        }
+        fn less(a: Counts, b: Counts) -> Counts {
+            (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+        }
+        /// What dropping `x` on another thread counts there (negative for a
+        /// free). Less, for `used_memory`, what starting and joining the
+        /// thread leaves counted on this one (its handle, and its closure,
+        /// which it frees itself): not the table's.
+        fn drop_elsewhere<T: Send + 'static>(x: T) -> Counts {
+            let before = here().expect("a counter of this thread's own");
+            let there = std::thread::spawn(move || {
+                let before = here()?;
+                drop(x);
+                Some(less(here()?, before))
+            })
+            .join()
+            .unwrap()
+            .expect("a counter of the freeing thread's own");
+            let spawning = less(here().unwrap(), before);
+            (there.0 - spawning.0, there.1, there.2)
+        }
+        /// The table's mapped arrays and arena chunks: (bytes counted,
+        /// bytes mapped).
+        fn mapped_in(table: &Table) -> (usize, usize) {
+            let mut arrays = vec![table.main()];
+            let mut arenas = Vec::new();
+            if let Some(rare) = table.rare.as_ref() {
+                arenas.push(&rare.arena);
+                if let Some(old) = rare.old.as_ref() {
+                    arrays.push(old.array);
+                    arenas.push(&old.arena);
+                }
+                if let Some((array, arena)) = rare.retired.as_ref() {
+                    arrays.push(*array);
+                    arenas.push(arena);
+                }
+            }
+            let sizes = arrays
+                .iter()
+                .filter(|array| array.mapped)
+                .map(|array| Array::layout(array.bits).size())
+                .chain(
+                    arenas
+                        .iter()
+                        .flat_map(|arena| arena.chunks.iter())
+                        .filter(|chunk| chunk.mapped)
+                        .map(|chunk| Arena::chunk_layout(chunk.n()).size()),
+                );
+            sizes.fold((0, 0), |(counted, spans), size| {
+                (counted + size, spans + mapped::span(size))
+            })
+        }
+        let Some(start) = here() else {
+            return;
+        };
+        // What the freeing threads counted.
+        let mut elsewhere: Counts = (0, 0, 0);
+        let total = |elsewhere: Counts| {
+            let mine = less(here().unwrap(), start);
+            (
+                mine.0 + elsewhere.0,
+                mine.1 + elsewhere.1,
+                mine.2 + elsewhere.2,
+            )
+        };
+        let hand_over = |table: &mut Table, elsewhere: &mut Counts| -> bool {
+            match table.take_retired() {
+                Some(retired) => {
+                    let there = drop_elsewhere(retired);
+                    *elsewhere = (
+                        elsewhere.0 + there.0,
+                        elsewhere.1 + there.1,
+                        elsewhere.2 + there.2,
+                    );
+                    true
+                }
+                None => false,
+            }
+        };
+        let check = |table: &Table, elsewhere: Counts| {
+            let (counted, counted_mapped, mapped) = total(elsewhere);
+            let (expect_counted, expect_mapped) = mapped_in(table);
+            assert_eq!(counted_mapped, expect_counted as isize);
+            assert_eq!(mapped, expect_mapped as isize);
+            let off = counted - table.allocation_size() as isize;
+            assert!(
+                off.abs() <= SLACK,
+                "used_memory counts {off} more than the table holds"
+            );
+        };
+        let member = |i: usize| format!("member-{i:08}");
+        let mut table = Table::with_capacity_and_seed(0, 61);
+        table.defer_free(true);
+        let n = 100_000;
+        let mut handed = 0;
+        for i in 0..n {
+            assert!(table.insert(member(i).as_bytes()).unwrap());
+            handed += usize::from(hand_over(&mut table, &mut elsewhere));
+            if i % 5_000 == 0 {
+                check(&table, elsewhere);
+            }
+        }
+        while !table.step_resize(usize::MAX) {
+            handed += usize::from(hand_over(&mut table, &mut elsewhere));
+        }
+        handed += usize::from(hand_over(&mut table, &mut elsewhere));
+        assert!(handed >= 10, "growth to {n} retires many arrays");
+        assert!(
+            table.main().mapped,
+            "a 100,000-member table's array is mapped"
+        );
+        check(&table, elsewhere);
+        table.check();
+
+        // Shrink: down to 100 members, a resize of at most two bits at a
+        // time, each one's old array freed elsewhere.
+        for i in 100..n {
+            assert!(table.remove(member(i).as_bytes()));
+            hand_over(&mut table, &mut elsewhere);
+            if i % 5_000 == 0 {
+                check(&table, elsewhere);
+            }
+        }
+        while !table.step_resize(usize::MAX) {
+            hand_over(&mut table, &mut elsewhere);
+        }
+        hand_over(&mut table, &mut elsewhere);
+        assert!(!table.main().mapped, "100 members fit a small array");
+        check(&table, elsewhere);
+        let (_, counted_mapped, mapped) = total(elsewhere);
+        assert_eq!(
+            (counted_mapped, mapped),
+            (0, 0),
+            "every block mapped is unmapped"
+        );
+        table.check();
+
+        // Grow again, then drop the whole table elsewhere, mid-resize.
+        for i in 100..n / 2 {
+            table.insert(member(i).as_bytes()).unwrap();
+            hand_over(&mut table, &mut elsewhere);
+        }
+        assert!(table.main().mapped);
+        check(&table, elsewhere);
+        let there = drop_elsewhere(table);
+        elsewhere = (
+            elsewhere.0 + there.0,
+            elsewhere.1 + there.1,
+            elsewhere.2 + there.2,
+        );
+        let (counted, counted_mapped, mapped) = total(elsewhere);
+        assert_eq!((counted_mapped, mapped), (0, 0), "nothing left mapped");
+        assert!(
+            counted.abs() <= SLACK,
+            "used_memory's count is balanced: {counted} left"
+        );
     }
 
     /// The model tests' operations on the memory tables use, the entry
