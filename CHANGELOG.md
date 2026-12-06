@@ -331,7 +331,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   does not hold (`<cluster-config-file>.not-held`) and read back at
   start-up. Each master keeps, per slot, the epoch of the claim that gave
   the slot to its owner (`<cluster-config-file>.came-at`, with each slot's
-  owner, written, synced, before the saves of `nodes.conf`; a slot it does
+  owner, written, synced, before the saves of `nodes.conf`, in two copies,
+  each save over the older one in place; a slot it does
   not have with that owner is taken to have come at the owner's config
   epoch). Asked for its vote, a master refuses it to a replica that claims
   a slot of its master at an older epoch than the slot came to the master
