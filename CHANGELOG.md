@@ -3014,6 +3014,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     group's columns come in the order its `GROUPBY` names them. A
     `GROUPBY` by a NUMERIC field still runs as the documents are read
     (#761).
+  - Each `FT.AGGREGATE` row holds the distance its document is from the
+    query's vector under the name `$YIELD_DISTANCE_AS` gives a
+    `VECTOR_RANGE` clause, as Redis does: a number the reducers, `APPLY`,
+    `FILTER`, `SORTBY` and `GROUPBY` work on. RedisVL's `SemanticRouter`
+    averages it by route. A document's row shows the distances its query
+    yields (that name, and a `KNN` clause's `AS` name or its default
+    `__<field>_score`) first, before `__score` and the fields `LOAD`
+    names, with or without `LOAD`, as Redis does.
   - `SCORER BM25` of a word multiplies the IDF in before it divides, as
     Redis does: the last digit of its scores was one off.
 

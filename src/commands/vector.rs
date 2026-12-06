@@ -877,6 +877,19 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // From postings, if they narrow the filter (see `search::plan`); else
     // every document is read.
     let plan = crate::commands::search::plan(ctx, &def, &filter, None, now);
+    // The query's `VECTOR_RANGE` clause, if it names its distance with
+    // `$YIELD_DISTANCE_AS`: each row holds the distance it measures, as a
+    // number, under that name, for the steps (`@dist` in a REDUCE, an APPLY,
+    // a FILTER or a SORTBY), as FT.SEARCH gives it with each document.
+    let range_yield = match filter.vector_range() {
+        Some(
+            clause @ crate::vector::filter::Filter::VectorRange {
+                yield_as: Some(name),
+                ..
+            },
+        ) => Some((clause, name.clone())),
+        _ => None,
+    };
     // A GROUPBY that takes the documents as they are read needs each one's
     // number (its groups come out in the order of their first documents
     // written): an index that numbers its documents. Reading every document
@@ -884,6 +897,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // GROUPBY whose groups add up the same in any order takes.
     let mut stream = if knn.is_none()
         && !addscores
+        && range_yield.is_none()
         && !json
         && def.gives_ids()
         && !crate::cluster::search::is_forwarded(ctx)
@@ -976,6 +990,14 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             row.insert(
                 shown,
                 crate::commands::aggregate_pipeline::escaped(s).into_owned(),
+            );
+        }
+        if let Some((clause, name)) = &range_yield
+            && let Some(distance) = crate::vector::filter::range_distance(clause, inner)
+        {
+            row.insert(
+                name.clone(),
+                crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
             );
         }
 
@@ -1207,6 +1229,17 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // it showed only when a `SORTBY` or `LOAD` named it, and a plain
     // `ADDSCORES` gave empty rows (#234).
     let mut shown: Vec<(String, String)> = Vec::new();
+    // The distances the query yields, a `KNN` clause's (`AS d`) and a
+    // `VECTOR_RANGE` clause's (`$YIELD_DISTANCE_AS`), come first in a
+    // document's row, before the score, as in Redis.
+    let yielded: Vec<String> = knn
+        .iter()
+        .map(|knn| knn.alias.clone())
+        .chain(range_yield.iter().map(|(_, name)| name.clone()))
+        .collect();
+    for name in &yielded {
+        shown.push((name.clone(), name.clone()));
+    }
     if addscores {
         shown.push(("__score".to_string(), "__score".to_string()));
     }
@@ -1270,12 +1303,21 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .map(|row| {
             let mut pairs: Vec<(String, String)> = Vec::new();
             if everything || grouped {
-                // A group is not a document, and has no score.
+                // A group is not a document: it has no score, and what it
+                // holds of a distance is what it groups or reduces.
+                let first: &[String] = if grouped { &[] } else { &yielded };
+                for name in first {
+                    if let Some(value) = row.get(name) {
+                        pairs.push((name.clone(), value.clone()));
+                    }
+                }
                 if let Some(score) = row.get("__score").filter(|_| addscores && !grouped) {
                     pairs.push(("__score".to_string(), score.clone()));
                 }
-                let mut fields: Vec<(&String, &String)> =
-                    row.iter().filter(|(k, _)| !k.starts_with("__")).collect();
+                let mut fields: Vec<(&String, &String)> = row
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("__") && !first.contains(k))
+                    .collect();
                 fields.sort_by_key(|(k, _)| {
                     let at = group_order.iter().position(|c| c == *k);
                     (at.unwrap_or(usize::MAX), (*k).clone())
