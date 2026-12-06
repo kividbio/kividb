@@ -531,11 +531,15 @@ async fn offloaded(
 /// (`tag_locks::exec_alone`), until none does, asleep: see
 /// `server::exec_waits_for_scripts`.
 #[cfg(feature = "lua")]
-async fn exec_waits_for_scripts(
-    waits: crate::tag_locks::ExecWaits,
-    at: Asleep<'_>,
-) -> Option<crate::tag_locks::ExecWaits> {
-    asleep_until(crate::tag_locks::scripts_beside_done(&waits), at).await?;
+async fn exec_waits_for_scripts<W>(waits: W, at: Asleep<'_>) -> Option<W>
+where
+    W: std::borrow::Borrow<crate::tag_locks::ExecWaits>,
+{
+    asleep_until(
+        crate::tag_locks::scripts_beside_done_then(waits.borrow()),
+        at,
+    )
+    .await?;
     Some(waits)
 }
 
@@ -1847,7 +1851,7 @@ pub async fn handle_client(
         // beside others: what it waits with, for its dispatch again
         // (`lua_vm_blocking::run_lua_vm_blocking`).
         #[cfg(feature = "lua")]
-        let mut script_waits: Option<crate::tag_locks::ExecWaits> = None;
+        let mut script_waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>> = None;
         // What is due before the next command (`output_limits::REDISPATCH`,
         // `WATCH`). REDISPATCH: the next turn dispatches the command of this
         // one again: a parked command resumed, or a write a pause sent back
@@ -2019,6 +2023,12 @@ pub async fn handle_client(
                 != 0
                 && !(blocking_slot.resuming() && (interrupted.gone || interrupted.role_changed))
             {
+                // Held by a pause now, not by the scripts running beside others: what
+                // a script sent back waited with holds back none of them meanwhile.
+                #[cfg(feature = "lua")]
+                if let Some(waits) = &script_waits {
+                    waits.release();
+                }
                 let gated: std::pin::Pin<
                     Box<dyn std::future::Future<Output = Option<Option<crate::pause::Ran>>> + '_>,
                 > = Box::pin(crate::pause::gate(

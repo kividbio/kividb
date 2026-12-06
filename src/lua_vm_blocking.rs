@@ -161,6 +161,9 @@ struct Job {
     aof_enabled: bool,
     client_resp: u8,
     key: u64,
+    /// What its connection waited with, if it was sent back before
+    /// (`tag_locks::carrying`).
+    waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>>,
 }
 
 /// The reply, the database selected afterwards, and how long it took (µs).
@@ -182,6 +185,7 @@ impl Job {
         aof_enabled: bool,
         client_resp: u8,
         key: u64,
+        waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>>,
     ) -> Self {
         let mut args = Vec::with_capacity(cmd.iter().map(|arg| arg.len() + 8).sum());
         for arg in cmd {
@@ -196,6 +200,7 @@ impl Job {
             aof_enabled,
             client_resp,
             key,
+            waits,
         }
     }
 
@@ -216,7 +221,7 @@ impl Job {
         let (key, db, aof_enabled, resp) = (self.key, self.db, self.aof_enabled, self.client_resp);
         let cmd = self.cmd();
         ran_quick(key, db, || {
-            run_alone(db, || {
+            run_alone(db, self.waits.clone(), || {
                 self.env.run_execute_borrowed(cmd, db, aof_enabled, resp)
             })
         })
@@ -246,10 +251,17 @@ pub(crate) fn waits_for_scripts_beside(reply: &[u8]) -> bool {
 /// Run a script command for a client's connection, by `run`, with a take of
 /// the gate alone that would wait for the scripts running beside others
 /// sent back instead: its reply is then [`WAITS_FOR_SCRIPTS_BESIDE`], with
-/// `db`, the database it was to run in.
+/// `db`, the database it was to run in. `waits`: what its connection waited
+/// with, let go of once the script has the gate (`tag_locks::carrying`).
 #[cfg(feature = "lua")]
-fn run_alone(db: usize, run: impl FnOnce() -> (Vec<u8>, usize)) -> (Vec<u8>, usize) {
-    let (out, sent_back) = crate::tag_locks::sending_back_for_scripts_beside(run);
+fn run_alone(
+    db: usize,
+    waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>>,
+    run: impl FnOnce() -> (Vec<u8>, usize),
+) -> (Vec<u8>, usize) {
+    let (out, sent_back) = crate::tag_locks::carrying(waits, || {
+        crate::tag_locks::sending_back_for_scripts_beside(run)
+    });
     if sent_back {
         return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), db);
     }
@@ -807,7 +819,7 @@ pub(crate) async fn run_lua_vm_blocking(
     env: &ClientExecEnv,
     aof_enabled: bool,
     client_resp: u8,
-    waited: &mut Option<crate::tag_locks::ExecWaits>,
+    waited: &mut Option<std::sync::Arc<crate::tag_locks::ExecWaits>>,
 ) -> (Vec<u8>, u64) {
     let key = script_key(cmd);
     let sel = *selected_db;
@@ -815,14 +827,24 @@ pub(crate) async fn run_lua_vm_blocking(
     // back is given it again, as a command sent back to wait out a handoff
     // is (`handler::checked_in_gate`).
     let asking = env.cluster_state.enabled && env.client_registry.get_asking(env.client_id);
-    let (resp, elapsed_us) =
-        run_script(cmd, selected_db, env, aof_enabled, client_resp, key, waited).await;
+    let (resp, elapsed_us, counted) = run_script(
+        cmd,
+        selected_db,
+        env,
+        aof_enabled,
+        client_resp,
+        key,
+        waited.clone(),
+    )
+    .await;
     if waits_for_scripts_beside(&resp) {
         if asking {
             env.client_registry
                 .update(env.client_id, |info| info.asking = true);
         }
-        waited.get_or_insert_with(crate::tag_locks::alone_waits);
+        let waits = waited.get_or_insert_with(crate::tag_locks::alone_waits);
+        waits.rearm();
+        waits.note_counted(counted);
         *selected_db = sel;
         return (resp, 0);
     }
@@ -832,7 +854,22 @@ pub(crate) async fn run_lua_vm_blocking(
     (resp, elapsed_us)
 }
 
-/// One dispatch of [`run_lua_vm_blocking`].
+/// `INFO` counts of a script made by [`run_script`], once for the script
+/// however often it is dispatched (`tag_locks::ExecWaits::counted_once`).
+#[cfg(feature = "lua")]
+const COUNTED_HANDED: u8 = 1;
+#[cfg(feature = "lua")]
+const COUNTED_OFFLOADED: u8 = 2;
+
+/// Whether `what` is counted for the script now: the first time it happens
+/// to it ([`COUNTED_HANDED`], [`COUNTED_OFFLOADED`]).
+#[cfg(feature = "lua")]
+fn first_count(waits: Option<&std::sync::Arc<crate::tag_locks::ExecWaits>>, what: u8) -> bool {
+    waits.is_none_or(|w| w.counted_once(what))
+}
+
+/// One dispatch of [`run_lua_vm_blocking`]: the reply, the time it took,
+/// and what it counted in `INFO` (bits).
 #[cfg(feature = "lua")]
 async fn run_script(
     cmd: &[&[u8]],
@@ -841,10 +878,9 @@ async fn run_script(
     aof_enabled: bool,
     client_resp: u8,
     key: Option<u64>,
-    waited: &mut Option<crate::tag_locks::ExecWaits>,
-) -> (Vec<u8>, u64) {
+    waited: Option<std::sync::Arc<crate::tag_locks::ExecWaits>>,
+) -> (Vec<u8>, u64, u8) {
     let sel = *selected_db;
-    let again = waited.is_some();
     // Copied only to be handed to another thread.
     let owned = || -> Vec<Vec<u8>> { cmd.iter().map(|c| c.to_vec()).collect() };
 
@@ -857,17 +893,19 @@ async fn run_script(
         if crate::tag_locks::parallel_scripts()
             && let Some(tags) = crate::tag_locks::script_tags(cmd)
         {
-            // What it held from a dispatch that ran alone and was sent back
-            // is let go of first: it would hold back this very script, and
-            // the scripts holding the turns it waits for below.
-            *waited = None;
+            // What it waited with, from a dispatch that ran alone and was
+            // sent back, is let go of first: it would hold back this very
+            // script, and the scripts holding the turns it waits for below.
+            if let Some(waits) = &waited {
+                waits.release();
+            }
             // Its turn among the scripts of its tags is waited for here, by
             // the connection, and not inside the command: while another
             // thread's script runs, this thread serves its other
             // connections — which may be on tags nobody holds. Not past
             // `lua-time-limit`: `BUSY` then, as for every other client.
             let Some(_turn) = crate::tag_locks::script_turn_unless_busy(&tags).await else {
-                return (crate::commands::script_busy_reply(), 0);
+                return (crate::commands::script_busy_reply(), 0, 0);
             };
             // And the end of a walk of the keyspace under way (`KEYS`,
             // `SCAN`), which keeps such scripts out while it runs: here too,
@@ -899,8 +937,9 @@ async fn run_script(
             // before it got as far as asking.
             crate::tag_locks::take_next_script_allowed();
             *selected_db = sel_out;
-            return (resp, elapsed_us);
+            return (resp, elapsed_us, 0);
         }
+        let mut counted = 0;
         let (resp, sel_out, elapsed_us) = match Turn::take() {
             // No other script is running: run this one here, on the command
             // where it lies, and then the ones that came meanwhile, in a run
@@ -913,7 +952,7 @@ async fn run_script(
                 let started = std::time::Instant::now();
                 let run = crate::command_gate::for_a_run();
                 let done = ran_quick(key, sel, || {
-                    run_alone(sel, || {
+                    run_alone(sel, waited.clone(), || {
                         env.run_execute_borrowed(cmd.to_vec(), sel, aof_enabled, client_resp)
                     })
                 });
@@ -932,11 +971,14 @@ async fn run_script(
             // the turn up, or the runner thread does, and this connection
             // waits without holding its worker (`queued_reply`).
             None => {
-                let job = Job::new(env.clone(), cmd, sel, aof_enabled, client_resp, key);
-                let (reply, done) = tokio::sync::oneshot::channel();
-                if !again {
+                // Counted where it is handed to the runner: once, however
+                // often it is dispatched.
+                if first_count(waited.as_ref(), COUNTED_HANDED) {
                     crate::stats::scripts::handed_to_runner();
+                    counted |= COUNTED_HANDED;
                 }
+                let job = Job::new(env.clone(), cmd, sel, aof_enabled, client_resp, key, waited);
+                let (reply, done) = tokio::sync::oneshot::channel();
                 runner().submit(job, reply);
                 queued_reply(done)
                     .await
@@ -944,20 +986,22 @@ async fn run_script(
             }
         };
         *selected_db = sel_out;
-        return (resp, elapsed_us);
+        return (resp, elapsed_us, counted);
     }
 
     let owned = owned();
     let env = env.clone();
     // Not `FUNCTION LOAD`, which always goes there and is not a script run.
-    if key.is_some() && !again {
+    let mut counted = 0;
+    if key.is_some() && first_count(waited.as_ref(), COUNTED_OFFLOADED) {
         crate::stats::scripts::offloaded_to_pool();
+        counted |= COUNTED_OFFLOADED;
     }
     // As on a worker: sent back while scripts running beside others hold
     // the gate.
     let (resp, sel_out, elapsed_us, ran_us) = crate::cpus::spawn_blocking(move || {
         let t0 = std::time::Instant::now();
-        let (r, db) = run_alone(sel, || {
+        let (r, db) = run_alone(sel, waited, || {
             env.run_execute(owned, sel, aof_enabled, client_resp)
         });
         let elapsed_us = t0.elapsed().as_micros() as u64;
@@ -976,7 +1020,7 @@ async fn run_script(
         fast.insert(key);
     }
     *selected_db = sel_out;
-    (resp, elapsed_us)
+    (resp, elapsed_us, counted)
 }
 
 #[cfg(all(test, feature = "lua"))]

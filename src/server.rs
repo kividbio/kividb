@@ -536,19 +536,20 @@ where
 /// the `EXEC` waits behind it (#882). The `EXEC` is then dispatched again,
 /// whole, holding `waits`. `None`: its client went, and it does not run.
 #[cfg(feature = "lua")]
-async fn exec_waits_for_scripts<S, R>(
-    waits: crate::tag_locks::ExecWaits,
+async fn exec_waits_for_scripts<W, S, R>(
+    waits: W,
     writer: &Arc<Mutex<tokio::io::WriteHalf<S>>>,
     combined: &mut Vec<u8>,
     subscriptions: Option<&crate::pubsub::Subscriptions>,
     waiter: &mut Waiter<'_, R>,
     limit: HardLimit,
-) -> Option<crate::tag_locks::ExecWaits>
+) -> Option<W>
 where
+    W: std::borrow::Borrow<crate::tag_locks::ExecWaits>,
     S: AsyncWrite + Unpin + Send,
     R: tokio::io::AsyncRead + Unpin + Send,
 {
-    let done = crate::tag_locks::scripts_beside_done(&waits);
+    let done = crate::tag_locks::scripts_beside_done_then(waits.borrow());
     asleep_until(done, writer, combined, subscriptions, waiter, limit).await?;
     Some(waits)
 }
@@ -1463,7 +1464,7 @@ where
         // beside others: what it waits with, for its dispatch again
         // (`lua_vm_blocking::run_lua_vm_blocking`).
         #[cfg(feature = "lua")]
-        let mut script_waits: Option<crate::tag_locks::ExecWaits> = None;
+        let mut script_waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>> = None;
         // What is due before the next command (`output_limits::REDISPATCH`,
         // `WATCH`). REDISPATCH: the next turn dispatches the command of this
         // one again: a parked command resumed, or a write a pause sent back
@@ -1636,6 +1637,12 @@ where
                 != 0
                 && !(blocking_slot.resuming() && (interrupted.gone || interrupted.role_changed))
             {
+                // Held by a pause now, not by the scripts running beside others: what
+                // a script sent back waited with holds back none of them meanwhile.
+                #[cfg(feature = "lua")]
+                if let Some(waits) = &script_waits {
+                    waits.release();
+                }
                 let gated: std::pin::Pin<
                     Box<
                         dyn std::future::Future<Output = Option<Option<crate::pause::Ran>>>

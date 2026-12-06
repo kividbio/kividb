@@ -1139,6 +1139,91 @@ fn an_alone_script_whose_client_goes_while_it_waits_uring() {
     an_alone_script_whose_client_goes_while_it_waits("uring");
 }
 
+/// Held where it calls `ECHO script-stall:...`, then reads `KEYS[1]`: a
+/// script that writes nothing.
+const STALLS_READING: &str = "redis.call('ECHO', ARGV[1]) return redis.call('GET', KEYS[1])";
+/// Reads `KEYS[1]`.
+const READS: &str = "return redis.call('GET', KEYS[1])";
+
+/// A script that runs alone waits for a script beside others for longer
+/// than 5 ms; the script beside others ends while `CLIENT PAUSE WRITE` is
+/// set, and the pause holds the one that runs alone. Meanwhile a script
+/// beside others (a read-only one) is answered at once. Once the pause
+/// ends, the script that runs alone runs, once.
+fn an_alone_script_held_by_a_pause(io: &str) {
+    let server = Server::start(io, 4);
+    let mut c = server.conn();
+    let V::Str(stall) = c.cmd(&["SCRIPT", "LOAD", STALLS_READING]) else {
+        panic!("no digest")
+    };
+    let warm = |c: &mut Conn| {
+        for _ in 0..3 {
+            assert_eq!(
+                c.cmd(&["EVALSHA", &stall, "1", "{a}:k", "no-stall"]),
+                V::Nil
+            );
+            assert_eq!(c.cmd(&["EVAL_RO", READS, "1", "{b}:k"]), V::Nil);
+        }
+    };
+    warm(&mut c);
+    let alone_before = scripts_run_alone(&mut c);
+    let script = held_beside_others(
+        &server,
+        || {
+            let mut runner = server.conn();
+            runner.send(&["EVALSHA", &stall, "1", "{a}:k", "script-stall:1"]);
+            let handle = std::thread::spawn(move || (runner.read(), Instant::now()));
+            server.wait_until_held();
+            handle
+        },
+        || warm(&mut server.conn()),
+    );
+
+    let mut waiting = free_conn(&server);
+    waiting.send(&["EVAL", SETS_ALONE, "0", "paused:k"]);
+    let waiting = std::thread::spawn(move || (waiting.read(), Instant::now()));
+    // It waits for the held script for longer than 5 ms.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        free_conn(&server).cmd(&["CLIENT", "PAUSE", "60000", "WRITE"]),
+        V::Str("OK".into())
+    );
+    let (reply, _) = script.join().unwrap();
+    assert_eq!(reply, V::Nil);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!waiting.is_finished(), "{io}: the paused script ran");
+    // A script beside others is answered at once.
+    let (reply, took) = {
+        let mut r = free_conn(&server);
+        let asked = Instant::now();
+        (r.cmd(&["EVAL_RO", READS, "1", "{b}:k"]), asked.elapsed())
+    };
+    assert_eq!(reply, V::Nil);
+    assert!(
+        took < Duration::from_millis(500),
+        "{io}: EVAL_RO waited {took:?}"
+    );
+    assert!(!waiting.is_finished(), "{io}: the paused script ran");
+
+    let unpaused = Instant::now();
+    assert_eq!(c.cmd(&["CLIENT", "UNPAUSE"]), V::Str("OK".into()));
+    let (reply, at) = waiting.join().unwrap();
+    assert_eq!(reply, V::Int(1), "{io}");
+    assert!(at >= unpaused, "{io}: it ran during the pause");
+    assert_eq!(c.cmd(&["GET", "paused:k"]), V::Str("ran".into()));
+    assert_eq!(scripts_run_alone(&mut c) - alone_before, 1, "{io}");
+}
+
+#[test]
+fn an_alone_script_held_by_a_pause_holds_back_no_script_tokio() {
+    an_alone_script_held_by_a_pause("tokio");
+}
+
+#[test]
+fn an_alone_script_held_by_a_pause_holds_back_no_script_uring() {
+    an_alone_script_held_by_a_pause("uring");
+}
+
 /// An `EXEC` that waited for a script and is then held by a `CLIENT PAUSE`
 /// set meanwhile runs once the pause ends, not before, and whole. As in
 /// `a_waiting_write_is_then_held_by_a_pause`, a round counts only if the
