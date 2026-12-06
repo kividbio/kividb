@@ -826,6 +826,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `appendfsync everysec` or `no`, or with the AOF off, a replica
   acknowledges what it has applied. See "A replica's acknowledgement" in
   docs/PERSISTENCE.md.
+- **Replication: `WAIT` and a shutdown's wait for replicas count a replica by
+  the offset it has acknowledged itself.** A replica that comes back by a
+  partial resync or a full sync counts for a write only once its own
+  `REPLCONF ACK` reaches the write's offset; the offset it continues from,
+  or the one its full sync announces, is not taken as acknowledged. A
+  replica with the AOF off acknowledges as soon as it is back; one whose
+  acknowledgements wait for its AOF, once its AOF holds the offset.
+  `min-replicas-to-write` counts a replica by the time of its last
+  acknowledgement.
 - **maxmemory: what is on its way to the AOF and the replication hub is not
   counted, as in Redis.** Records queued for the AOF writer, and the buffers
   writes are copied into for the replication hub, whether full or empty,

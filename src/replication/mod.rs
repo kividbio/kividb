@@ -509,7 +509,10 @@ pub struct ReplicaProgress {
     pub base: u64,
     /// Stream bytes queued for this replica since it registered.
     pub sent: AtomicU64,
-    /// Its latest `REPLCONF ACK` value (absolute: `base` + bytes it received).
+    /// Its latest `REPLCONF ACK` value (absolute: `base` + bytes it received);
+    /// 0 until the replica's first. Not `base`: a replica whose
+    /// acknowledgements wait for its AOF may not hold `base` there yet, and
+    /// only its own acknowledgement says so (see [`Self::reached`]).
     pub acked: AtomicU64,
     /// Unix ms of the latest ACK; registration time until the first arrives.
     pub last_ack_ms: AtomicU64,
@@ -527,7 +530,7 @@ impl ReplicaProgress {
         Self {
             base,
             sent: AtomicU64::new(0),
-            acked: AtomicU64::new(base),
+            acked: AtomicU64::new(0),
             last_ack_ms: AtomicU64::new(unix_ms()),
             state: AtomicU8::new(ReplicaState::WaitBgsave as u8),
             queue: std::sync::OnceLock::new(),
@@ -555,6 +558,18 @@ impl ReplicaProgress {
     /// Stream bytes this replica has acknowledged receiving.
     pub fn delivered(&self) -> u64 {
         self.acked.load(Ordering::Relaxed).saturating_sub(self.base)
+    }
+
+    /// Whether the replica has itself acknowledged the stream up to the end
+    /// of the first `sent` bytes queued for it: offset `base + sent`, in the
+    /// offsets its acknowledgements carry. A partial resync registers it at
+    /// the offset it continues from, a full sync at the offset the sync
+    /// announced; either way it counts only from an acknowledgement of its
+    /// own at or past that offset. A replica that acknowledges what it has
+    /// applied does so at once; one whose acknowledgements wait for its AOF
+    /// does so once its AOF holds it.
+    pub fn reached(&self, sent: u64) -> bool {
+        self.acked.load(Ordering::Relaxed) >= self.base.saturating_add(sent)
     }
 
     /// Bytes sent but not yet acknowledged.
@@ -907,7 +922,7 @@ impl ReplState {
             links.retain(|l| targets.contains_key(&l.id));
             let caught_up = |id: u64| {
                 targets.get(&id).is_some_and(|(p, target)| {
-                    p.state() == ReplicaState::Online && p.delivered() >= *target
+                    p.state() == ReplicaState::Online && p.reached(*target)
                 })
             };
             let of = links_of_replicas(&wanted, &links);
@@ -1364,7 +1379,8 @@ impl ReplState {
     /// `sent` bytes and is in `replica_state`: a partial resync, sent its
     /// backlog and online at once. Both are set before anything can see the
     /// replica, so that a `WAIT` never takes it for one that has been sent
-    /// nothing.
+    /// nothing. It has acknowledged nothing until it says so, not even
+    /// `base` ([`ReplicaProgress::acked`]).
     pub fn register_replica_at(
         &self,
         replica_id: u64,
@@ -1422,7 +1438,7 @@ impl ReplState {
     pub fn count_reached(targets: &[(Arc<ReplicaProgress>, u64)]) -> i64 {
         targets
             .iter()
-            .filter(|(p, target)| p.state() == ReplicaState::Online && p.delivered() >= *target)
+            .filter(|(p, target)| p.state() == ReplicaState::Online && p.reached(*target))
             .count() as i64
     }
 
@@ -4590,7 +4606,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         // Online, and sent the backlog, from the moment it is
                         // seen: a `WAIT` must not count it before it has
                         // acknowledged the backlog, which may hold the very
-                        // writes the `WAIT` is for.
+                        // writes the `WAIT` is for; nor before it has
+                        // acknowledged `offset` itself, which may follow
+                        // writes its AOF does not hold yet.
                         let progress = state.register_replica_at(
                             registration.replica_id,
                             registration.peer_ip.clone(),
@@ -5574,7 +5592,7 @@ pub fn report_replicas_at_shutdown(
                  will be sent it again after the restart",
                 p.state().as_str()
             );
-        } else if p.delivered() >= sent {
+        } else if p.reached(sent) {
             log_info!(
                 "Replication: Shutdown: replica {addr} has the whole stream, to offset {end} \
                  ({waited} ms); it can be continued after the restart"
@@ -5628,7 +5646,7 @@ fn wait_for_replicas_until(state: &ReplState, hub_tx: &HubTx, deadline: std::tim
     while std::time::Instant::now() < deadline
         && !crate::shutdown::abort_requested()
         && replicas_at_shutdown(state).iter().any(|(_, p)| {
-            p.state() == ReplicaState::Online && p.delivered() < p.sent.load(Ordering::Relaxed)
+            p.state() == ReplicaState::Online && !p.reached(p.sent.load(Ordering::Relaxed))
         })
     {
         std::thread::sleep(pause);
@@ -6777,6 +6795,13 @@ pub struct WaitEnd {
 /// written before the `WAIT`; for one that connected since, its full sync or
 /// its partial resync's backlog (registered with `sent` already counting
 /// it) covers those writes, and the rest is what was sent after.
+///
+/// Reached is judged in the replica's own acknowledged offset
+/// ([`ReplicaProgress::reached`]), never assumed from where it registered:
+/// a replica continued past a write it applied in its last session counts
+/// for that write only once it acknowledges the offset it continued from,
+/// which a replica whose acknowledgements wait for its AOF does once its
+/// AOF holds it.
 #[derive(Default)]
 pub struct WaitTargets(std::collections::HashMap<u64, (Arc<ReplicaProgress>, u64)>);
 
@@ -6793,7 +6818,7 @@ impl WaitTargets {
         }
         self.0
             .values()
-            .filter(|(p, target)| p.state() == ReplicaState::Online && p.delivered() >= *target)
+            .filter(|(p, target)| p.state() == ReplicaState::Online && p.reached(*target))
             .count() as i64
     }
 }
@@ -8617,6 +8642,34 @@ mod replication_invariants_tests {
         assert_eq!(targets.count(&state), 0);
         seen.acked.store(50 + 37, Ordering::Relaxed);
         assert_eq!(targets.count(&state), 1);
+    }
+
+    /// A replica continued with nothing to send it (it has every write) is
+    /// counted by `WAIT`, the shutdown's wait and the per-link wait only
+    /// once it has itself acknowledged the offset it continued from: not on
+    /// registering, not on an acknowledgement below it (what its AOF held),
+    /// and at once on one that reaches it.
+    #[test]
+    fn a_replica_continued_with_no_backlog_counts_from_its_own_acknowledgement() {
+        let state = ReplState::new_master();
+        let progress =
+            state.register_replica_at(7005, "127.0.0.1".into(), 7005, 500, 0, ReplicaState::Online);
+        let mut targets = super::WaitTargets::default();
+        assert_eq!(targets.count(&state), 0, "registered");
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 0);
+        assert!(!progress.reached(0));
+        for below in [0, 120, 499] {
+            progress.acked.store(below, Ordering::Relaxed);
+            assert_eq!(targets.count(&state), 0, "acknowledged {below}");
+        }
+        progress.acked.store(500, Ordering::Relaxed);
+        assert_eq!(targets.count(&state), 1);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
+        // What is sent after it is counted from there.
+        progress.sent.store(30, Ordering::Relaxed);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 0);
+        progress.acked.store(530, Ordering::Relaxed);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
     }
 
     /// A master that becomes a replica keeps where its own stream stands as

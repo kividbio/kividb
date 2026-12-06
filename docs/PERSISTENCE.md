@@ -811,7 +811,11 @@ A replica acknowledges how far it has taken its master's stream with
 `REPLCONF ACK <offset>`: after each batch it applies, in answer to a
 `REPLCONF GETACK` in the stream, and once a second besides. The master's
 `WAIT`, and a shutdown that waits for its replicas, compare the offset with
-the one they wait for; `min-replicas-to-write` counts a replica by the time
+the one they wait for. A replica that comes back, by a partial resync or a
+full sync, counts for them only once an acknowledgement of its own reaches
+that offset: the master takes neither the offset it continues from nor the
+one a full sync announces as acknowledged. `min-replicas-to-write` counts a
+replica by the time
 of its last acknowledgement (`min-replicas-max-lag`), whatever offset it
 carries. What the offset means follows the replica's own settings:
 

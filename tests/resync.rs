@@ -5714,6 +5714,126 @@ fn after_a_partial_resync_a_replica_acknowledges_what_its_aof_held() {
     }
 }
 
+/// A replica with `appendfsync always`, the sync of its AOF held, has
+/// applied a write; its link is killed and it continues past the write by
+/// partial resync. A `WAIT 1` begun before the link went, and any begun
+/// after, count the replica only once it acknowledges the write's offset:
+/// once its AOF has the write synced.
+#[test]
+fn wait_counts_a_continued_replica_once_it_acknowledges_the_write() {
+    for io in io_models() {
+        let (master, replica, holder) =
+            replica_with_aof_held_at(io, &["--appendfsync", "always"], "aof-fsync-before-reply");
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        holder.hold();
+        assert!(m.cmd(&["SET", "held", "v"]).ok());
+        wait_until("the replica to apply the write", || {
+            r.cmd(&["GET", "held"]) == V::Str("v".into())
+        });
+        let mut waiting = master.conn();
+        send_only(&mut waiting, &["WAIT", "1", "60000"]);
+        assert!(
+            !replied_within(&mut waiting, Duration::from_millis(1000)),
+            "{io}: WAIT answered while the replica's AOF did not have the write"
+        );
+        let partial = m.stat("sync_partial_ok");
+        assert_eq!(
+            r.cmd(&["CLIENT", "KILL", "TYPE", "master"]),
+            V::Int(1),
+            "{io}"
+        );
+        wait_until("the replica to resume by partial resync", || {
+            m.stat("sync_partial_ok") == partial + 1
+        });
+        wait_link_up(&mut r);
+        assert!(
+            !replied_within(&mut waiting, Duration::from_millis(2000)),
+            "{io}: WAIT counted the continued replica before it acknowledged the write"
+        );
+        assert_eq!(m.cmd(&["WAIT", "0", "0"]).i(), 0, "{io}");
+        assert_eq!(m.cmd(&["WAIT", "1", "1000"]).i(), 0, "{io}");
+        holder.release();
+        assert_eq!(waiting.read().i(), 1, "{io}");
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+    }
+}
+
+/// The shutdown's wait, as `WAIT`: a replica continued past a write its
+/// AOF has not synced has not acknowledged the end of the stream.
+#[test]
+fn a_shutdown_waits_for_a_continued_replica_to_acknowledge_the_write() {
+    for io in io_models() {
+        let (mut master, replica, holder) =
+            replica_with_aof_held_at(io, &["--appendfsync", "always"], "aof-fsync-before-reply");
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        assert!(m.cmd(&["CONFIG", "SET", "shutdown-timeout", "2"]).ok());
+        holder.hold();
+        assert!(m.cmd(&["SET", "held", "v"]).ok());
+        wait_until("the replica to apply the write", || {
+            r.cmd(&["GET", "held"]) == V::Str("v".into())
+        });
+        let partial = m.stat("sync_partial_ok");
+        assert_eq!(
+            r.cmd(&["CLIENT", "KILL", "TYPE", "master"]),
+            V::Int(1),
+            "{io}"
+        );
+        wait_until("the replica to resume by partial resync", || {
+            m.stat("sync_partial_ok") == partial + 1
+        });
+        wait_link_up(&mut r);
+        drop(m);
+        master.shutdown();
+        let log = master.log();
+        assert!(
+            log.contains("did not acknowledge the end of the stream"),
+            "{io}: {log}"
+        );
+        assert!(!log.contains("has the whole stream"), "{io}: {log}");
+        holder.release();
+    }
+}
+
+/// A replica without an AOF acknowledges what it has applied as soon as
+/// it continues: `WAIT` counts it again as soon as it is back.
+#[test]
+fn wait_counts_a_continued_replica_without_an_aof_at_once() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let port = master.port.to_string();
+        let replica = Server::start(&["--io-model", io, "--replicaof", "127.0.0.1", &port]);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "a", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let partial = m.stat("sync_partial_ok");
+        assert_eq!(
+            r.cmd(&["CLIENT", "KILL", "TYPE", "master"]),
+            V::Int(1),
+            "{io}"
+        );
+        wait_until("the replica to resume by partial resync", || {
+            m.stat("sync_partial_ok") == partial + 1
+        });
+        // Counted by its new link alone, once the old one is gone.
+        wait_until("the master to let the old link go", || {
+            m.info("replication", "connected_slaves") == "1"
+        });
+        let started = Instant::now();
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(2),
+            "{io}: the continued replica was counted after {took:?}"
+        );
+        assert!(m.cmd(&["SET", "b", "2"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+    }
+}
+
 /// `CONFIG SET appendonly yes` on a replica: from the moment the AOF is on
 /// until its checkpoint has written the dataset out, the replica repeats
 /// the offset it last acknowledged; then it acknowledges again.
