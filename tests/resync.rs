@@ -5321,3 +5321,311 @@ fn large_and_small_writes_to_one_key_reach_a_replica_in_order_on_tokio() {
 fn large_and_small_writes_to_one_key_reach_a_replica_in_order_on_io_uring() {
     large_and_small_writes_to_one_key_reach_a_replica_in_order("uring");
 }
+
+// ── A replica's acknowledgement and its AOF ─────────────────────────────────
+
+/// Removes every `failpoint.*` file a server in `dir` creates (see
+/// `KIVIDB_TEST_FAILPOINTS`), letting it past each step, until it is told
+/// to hold: from then on the next step reached stays held, until it is told
+/// to release again.
+struct Holder {
+    holding: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Holder {
+    fn releasing(dir: &Path) -> Self {
+        let holding = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s, dir) = (Arc::clone(&holding), Arc::clone(&stop), dir.to_path_buf());
+        // Answered once a sweep has begun after `hold` was asked: no file
+        // made after that is removed.
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                if !h.load(Ordering::SeqCst) {
+                    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                        if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("failpoint.")
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            holding,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// From now on, the next step reached is held.
+    fn hold(&self) {
+        self.holding.store(true, Ordering::SeqCst);
+        // A sweep under way when it was asked is over by then.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    fn release(&self) {
+        self.holding.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A master, and a replica of it with the AOF on and `replica_args` besides,
+/// on `io`, the replica stopping at `failpoint`; the link up and the first
+/// write acknowledged.
+fn replica_with_aof_held_at(
+    io: &str,
+    replica_args: &[&str],
+    failpoint: &str,
+) -> (Server, Server, Holder) {
+    let master = Server::start(&["--io-model", io]);
+    let master_port = master.port.to_string();
+    let mut args = vec![
+        "--io-model",
+        io,
+        "--appendonly",
+        "yes",
+        "--replicaof",
+        "127.0.0.1",
+        &master_port,
+    ];
+    args.extend_from_slice(replica_args);
+    let replica = Server::start_with_env(&args, &[("KIVIDB_TEST_FAILPOINTS", failpoint)]);
+    let holder = Holder::releasing(&replica.dir);
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    let mut m = master.conn();
+    assert!(m.cmd(&["SET", "first", "1"]).ok());
+    assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+    (master, replica, holder)
+}
+
+/// With `fsync` and `ack_after_write` on the replica, its AOF held at
+/// `failpoint`: a `WAIT 1` on the master answers 0 while the replica's AOF
+/// does not have the write, though the replica has applied it, and 1 once
+/// it does.
+fn wait_counts_the_replica_once_its_aof_has_the_write(
+    fsync: &str,
+    ack_after_write: &str,
+    failpoint: &str,
+) {
+    for io in io_models() {
+        let (master, replica, holder) =
+            replica_with_aof_held_at(io, &["--appendfsync", fsync], failpoint);
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["CONFIG", "SET", "aof-ack-after-write", ack_after_write])
+                .ok()
+        );
+        let mut m = master.conn();
+        holder.hold();
+        assert!(m.cmd(&["SET", "held", "v"]).ok());
+        wait_until("the replica to apply the write", || {
+            r.cmd(&["GET", "held"]) == V::Str("v".into())
+        });
+        assert_eq!(
+            m.cmd(&["WAIT", "1", "1500"]).i(),
+            0,
+            "{io}: WAIT counted a replica whose AOF does not have the write"
+        );
+        holder.release();
+        assert_eq!(
+            m.cmd(&["WAIT", "1", "10000"]).i(),
+            1,
+            "{io}: WAIT did not count the replica once its AOF had the write"
+        );
+    }
+}
+
+#[test]
+fn wait_counts_a_replica_with_appendfsync_always_once_its_aof_is_synced() {
+    wait_counts_the_replica_once_its_aof_has_the_write("always", "no", "aof-fsync-before-reply");
+}
+
+#[test]
+fn wait_counts_a_replica_with_appendfsync_always_once_its_aof_is_written() {
+    wait_counts_the_replica_once_its_aof_has_the_write("always", "yes", "aof-write");
+}
+
+#[test]
+fn wait_counts_a_replica_with_aof_ack_after_write_once_its_aof_is_written() {
+    wait_counts_the_replica_once_its_aof_has_the_write("everysec", "yes", "aof-write");
+}
+
+/// With `aof-ack-after-write no` and `appendfsync everysec`, a replica
+/// acknowledges what it has applied, its AOF written or not.
+#[test]
+fn wait_counts_a_replica_without_aof_ack_after_write_once_it_has_applied_the_write() {
+    for io in io_models() {
+        let (master, replica, holder) =
+            replica_with_aof_held_at(io, &["--appendfsync", "everysec"], "aof-write");
+        let mut r = replica.conn();
+        assert!(r.cmd(&["CONFIG", "SET", "aof-ack-after-write", "no"]).ok());
+        let mut m = master.conn();
+        holder.hold();
+        for i in 0..3 {
+            assert!(m.cmd(&["SET", &format!("k{i}"), "v"]).ok());
+            assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}: write {i}");
+        }
+        // The replica's AOF writer was held all the while.
+        let held = std::fs::read_dir(&replica.dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("failpoint.aof-write.")
+        });
+        assert!(held, "{io}: the replica's AOF writer was never held");
+        holder.release();
+    }
+}
+
+/// A Redis master's `REPLCONF GETACK *`, in the stream after a write: a
+/// replica with `appendfsync always` answers it with an offset its AOF
+/// holds, the write's only once its AOF has it. The master here is a
+/// stand-in that sends a full sync and then the two commands.
+#[test]
+fn getack_is_answered_with_an_offset_the_replicas_aof_holds() {
+    use std::sync::mpsc;
+    for io in io_models() {
+        let listener = TcpListener::bind(("127.0.0.1", free_port())).unwrap();
+        let master_port = listener.local_addr().unwrap().port();
+        let acks = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let (stream_tx, stream_rx) = mpsc::channel::<TcpStream>();
+        {
+            let acks = Arc::clone(&acks);
+            std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                stand_in_master(stream, &acks, &stream_tx);
+            });
+        }
+        let port = master_port.to_string();
+        let replica = Server::start_with_env(
+            &[
+                "--io-model",
+                io,
+                "--appendonly",
+                "yes",
+                "--appendfsync",
+                "always",
+                "--replicaof",
+                "127.0.0.1",
+                &port,
+            ],
+            &[("KIVIDB_TEST_FAILPOINTS", "aof-write")],
+        );
+        let holder = Holder::releasing(&replica.dir);
+        let mut to_replica = stream_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the replica never asked for a sync");
+        let mut r = replica.conn();
+        wait_until("the replica to load the sync", || {
+            r.cmd(&["GET", "a"]) == V::Str("b".into())
+        });
+        wait_until("the replica's first acknowledgement", || {
+            !acks.lock().unwrap().is_empty()
+        });
+
+        holder.hold();
+        let write = b"*3\r\n$3\r\nSET\r\n$4\r\nheld\r\n$1\r\nv\r\n";
+        let getack = b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n";
+        let end = (write.len() + getack.len()) as u64;
+        to_replica.write_all(write).unwrap();
+        to_replica.write_all(getack).unwrap();
+        wait_until("the replica to apply the write", || {
+            r.cmd(&["GET", "held"]) == V::Str("v".into())
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        let seen = acks.lock().unwrap().clone();
+        assert!(
+            seen.iter().all(|&at| at < write.len() as u64),
+            "{io}: acknowledged {seen:?} while its AOF did not have the write"
+        );
+        holder.release();
+        wait_until("the replica to acknowledge the GETACK", || {
+            acks.lock().unwrap().contains(&end)
+        });
+        let seen = acks.lock().unwrap().clone();
+        assert!(
+            seen.iter().all(|&at| at <= end),
+            "{io}: acknowledged past the stream: {seen:?}"
+        );
+    }
+}
+
+/// A master that answers a replica's handshake and `PSYNC` with a full
+/// sync of one key (`a` = `b`), hands the stream to the test through
+/// `stream_tx`, and records the offsets the replica acknowledges.
+fn stand_in_master(
+    stream: TcpStream,
+    acks: &Mutex<Vec<u64>>,
+    stream_tx: &std::sync::mpsc::Sender<TcpStream>,
+) {
+    // REDIS0011, SELECTDB 0, the string `a` = `b`, the end, no checksum.
+    let payload: &[u8] = b"REDIS0011\xFE\x00\x00\x01a\x01b\xFF\0\0\0\0\0\0\0\0";
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut stream = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let Some(count) = line.trim_end().strip_prefix('*') else {
+            continue;
+        };
+        let count: usize = count.parse().unwrap_or(0);
+        let mut args = Vec::new();
+        for _ in 0..count {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                return;
+            }
+            let len: usize = header.trim_end()[1..].parse().unwrap();
+            let mut data = vec![0u8; len + 2];
+            if reader.read_exact(&mut data).is_err() {
+                return;
+            }
+            args.push(String::from_utf8_lossy(&data[..len]).into_owned());
+        }
+        let name = args.first().map(|a| a.to_ascii_uppercase());
+        let sub = args.get(1).map(|a| a.to_ascii_uppercase());
+        let reply: Vec<u8> = match (name.as_deref(), sub.as_deref()) {
+            (Some("REPLCONF"), Some("ACK")) => {
+                if let Some(at) = args.get(2).and_then(|a| a.parse().ok()) {
+                    acks.lock().unwrap().push(at);
+                }
+                continue;
+            }
+            (Some("PING"), _) => b"+PONG\r\n".to_vec(),
+            (Some("PSYNC") | Some("SYNC"), _) => {
+                let mut out = format!("+FULLRESYNC {} 0\r\n${}\r\n", "1".repeat(40), payload.len())
+                    .into_bytes();
+                out.extend_from_slice(payload);
+                if stream.write_all(&out).is_err() {
+                    return;
+                }
+                let _ = stream_tx.send(stream.try_clone().unwrap());
+                continue;
+            }
+            _ => b"+OK\r\n".to_vec(),
+        };
+        if stream.write_all(&reply).is_err() {
+            return;
+        }
+    }
+}

@@ -779,8 +779,8 @@ sync. A reply waits for its sync however long the disk takes (the 5-second
 limit below does not apply), `aof-ack-after-write no` has no effect, and a
 write or sync that fails stops the server, as in Redis. Before 1.2.1
 `always` was accepted and had no effect. A replica takes no writes of its
-own: it syncs its master's stream once a second, whatever `appendfsync`
-says.
+own: it syncs its master's stream once a second, and with `always` also
+before each acknowledgement it sends its master (see below).
 
 A reply waits at most 5 seconds for its records. Only if the disk falls
 more than 5 seconds behind (a disk slower than the writes it is given, or
@@ -804,6 +804,37 @@ The wait costs writes: on a 16-core server, 20-28% of `SET`s a second with
 acknowledges a write once its record is queued, as before 1.2, at full
 speed, and a killed process can lose the last few acknowledged writes. The
 default is `yes`.
+
+### A replica's acknowledgement
+
+A replica acknowledges how far it has taken its master's stream with
+`REPLCONF ACK <offset>`: after each batch it applies, in answer to a
+`REPLCONF GETACK` in the stream, and once a second besides. The master's
+`WAIT` counts a replica by it, as do a shutdown that waits for its replicas
+and `min-replicas-to-write`. What the offset means follows the replica's
+own settings:
+
+| Replica's settings | A replica acknowledges an offset once |
+| --- | --- |
+| AOF off | it has applied the stream up to it |
+| `appendfsync always` (whatever `aof-ack-after-write` says) | its AOF holds the records up to it, synced to disk |
+| `appendfsync everysec` or `no`, `aof-ack-after-write yes` (the default) | its AOF holds the records up to it, written to the file |
+| `appendfsync everysec` or `no`, `aof-ack-after-write no` | it has applied the stream up to it |
+
+A replica with `appendfsync always` or `aof-ack-after-write yes`
+acknowledges an offset once its AOF holds the records up to it. It goes on
+applying the stream while its AOF writer writes them, so what it
+acknowledges can be a few milliseconds behind what it has applied (and
+what it serves to reads). Its AOF writer is asked for one write (and, with
+`always`, one sync) at a time, which covers everything applied up to then.
+An acknowledgement waits for its records however long the disk takes: the
+5-second limit on a reply's wait does not apply to it, and while the disk
+is behind, the replica's heartbeat acknowledgements carry the last offset
+its AOF holds. The first acknowledgement after a sync with the master is
+sent once the AOF the replica rebased onto the dataset is written. So with
+these settings, `WAIT 1` returning 1 means the replica's AOF has the write,
+and the replica keeps it if its process is killed (with `always`, if it
+loses power too).
 
 ## Verifying
 

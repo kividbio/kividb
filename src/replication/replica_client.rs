@@ -1492,8 +1492,17 @@ async fn run_replication_session(
     }
 
     let ack_interval = Duration::from_secs(1);
-    if !ack_held {
-        send_ack(&mut writer, applied, timeout).await?;
+    // What may be acknowledged: what has been applied, or, while
+    // acknowledgements wait for the AOF, what this node's AOF holds of it.
+    // The first acknowledgement of the session too: after a full sync, once
+    // the AOF rebased onto the dataset is written; after a partial one, once
+    // what was queued for it before is.
+    let mut on_disk = AckPoint::default();
+    // The offset last acknowledged in this session.
+    let mut last_sent: Option<u64> = None;
+    if !ack_held && let Some(at) = on_disk.point(applied) {
+        send_ack(&mut writer, at, timeout).await?;
+        last_sent = Some(at);
     }
     let mut last_ack = Instant::now();
     // An acknowledgement owed since the markers were read.
@@ -1557,12 +1566,15 @@ async fn run_replication_session(
             let inner = reader.get_mut();
             // `AsyncReadExt::read` is cancel-safe for a TcpStream — on the timeout
             // branch nothing has been consumed from the socket, so re-issuing the
-            // read on the next iteration loses no bytes. `None` = the epoch-check
+            // read on the next iteration loses no bytes. `Tick` = the epoch-check
             // tick fired with no data available; fall through to the ACK heartbeat
             // below rather than `continue`, or an idle replica would stop ACKing.
             let read_n = tokio::select! {
-                res = inner.read(&mut temp) => Some(res?),
-                _ = tokio::time::sleep(EPOCH_CHECK_INTERVAL) => None,
+                res = inner.read(&mut temp) => Woke::Read(res?),
+                _ = tokio::time::sleep(EPOCH_CHECK_INTERVAL) => Woke::Tick,
+                // This node's AOF holds the stream up to an offset to
+                // acknowledge: acknowledged below.
+                () = on_disk.settled(), if on_disk.waiting() => Woke::OnDisk,
                 // `CLIENT KILL` of the master link: dropped where it stands,
                 // between commands, and continued from there.
                 () = master_link.killed() => {
@@ -1571,10 +1583,10 @@ async fn run_replication_session(
                 }
             };
             match read_n {
-                Some(0) => {
+                Woke::Read(0) => {
                     return Ok(SessionEnd::MasterClosed);
                 }
-                Some(n) => {
+                Woke::Read(n) => {
                     repl_buf.extend_from_slice(&temp[..n]);
                     offset += n as u64;
                     crate::stats::TOTAL_NET_REPL_INPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
@@ -1584,7 +1596,8 @@ async fn run_replication_session(
                     pending_input = true;
                     drained = n < temp.len();
                 }
-                None => {
+                Woke::OnDisk => {}
+                Woke::Tick => {
                     drained = true;
                     let timeout = repl_state.repl_timeout();
                     if heartbeats_seen && last_io.elapsed() > timeout {
@@ -1829,7 +1842,7 @@ async fn run_replication_session(
             }
         }
 
-        // Its records to this node's AOF: no reply waits to write them.
+        // Its records to this node's AOF, written by the AOF's writer thread.
         if applied_commands {
             crate::aof::stream_applied();
         }
@@ -1838,15 +1851,20 @@ async fn run_replication_session(
             repl_state.note_in_step();
         }
 
-        // REPLCONF ACK — heartbeat ~1 Hz when idle; **immediate** after applying commands so the
-        // master can unblock WAIT without waiting for more replication traffic (otherwise we sit in
-        // `read()` forever after the last propagating write and never hit the timer).
+        // REPLCONF ACK: at once when the offset it carries moves (commands
+        // applied, or, while acknowledgements wait for the AOF, their records
+        // written to it), so that the master can answer a WAIT without waiting
+        // for more of its stream; once a second otherwise, the same offset
+        // again, as a heartbeat. A `REPLCONF GETACK` in the stream is a
+        // command applied like any other, and answered so.
         if !ack_held
-            && (applied_commands
+            && let Some(at) = on_disk.point(applied)
+            && (last_sent != Some(at)
                 || std::mem::take(&mut ack_owed)
                 || last_ack.elapsed() >= ack_interval)
         {
-            send_ack(&mut writer, applied, repl_state.repl_timeout()).await?;
+            send_ack(&mut writer, at, repl_state.repl_timeout()).await?;
+            last_sent = Some(at);
             last_ack = Instant::now();
         }
     }
@@ -2393,6 +2411,87 @@ async fn send_command(
 
 /// The most a replica may have sent that is not yet a whole `REPLCONF ACK`.
 pub(crate) const ACK_PENDING_MAX: usize = 64 * 1024;
+
+/// What woke the stream's loop while it waited for its master.
+enum Woke {
+    /// Bytes of the stream, this many; none if the master closed the link.
+    Read(usize),
+    /// The epoch-check tick, with nothing read.
+    Tick,
+    /// This node's AOF holds the stream up to the offset of a barrier.
+    OnDisk,
+}
+
+/// The offset a replica acknowledges to its master. With the AOF off, or
+/// acknowledgements not waiting for it (`aof-ack-after-write no` with
+/// `appendfsync everysec` or `no`), what it has applied. While they wait
+/// ([`crate::aof::acks_wait`]: `appendfsync always`, or
+/// `aof-ack-after-write yes`), what its AOF holds: an offset is
+/// acknowledged once the records of the stream up to it are in the file,
+/// and under `appendfsync always` synced, as a client's reply waits for its
+/// write. The replica goes on applying the stream meanwhile; one barrier is
+/// out at a time, behind everything applied when it was queued, and the
+/// next one, once it is answered, covers all that was applied since.
+#[derive(Default)]
+struct AckPoint {
+    /// How far the AOF is known to hold the stream; `None` before the first
+    /// barrier of the session is answered.
+    on_disk: Option<u64>,
+    /// A barrier queued behind the records up to the offset beside it.
+    barrier: Option<(tokio::sync::oneshot::Receiver<()>, u64)>,
+}
+
+impl AckPoint {
+    /// Whether a barrier is out.
+    fn waiting(&self) -> bool {
+        self.barrier.is_some()
+    }
+
+    /// Once the barrier out is answered. Never, if none is. Cancel-safe:
+    /// nothing changes until it is answered.
+    async fn settled(&mut self) {
+        let Some((written, at)) = self.barrier.as_mut() else {
+            return std::future::pending().await;
+        };
+        let at = *at;
+        let answered = written.await.is_ok();
+        self.barrier = None;
+        if answered {
+            self.on_disk = self.on_disk.max(Some(at));
+        }
+    }
+
+    /// The offset to acknowledge, `applied` being how far the stream has
+    /// been applied; `None` while nothing is to be. A barrier is queued
+    /// behind what has been applied and is not yet known to be on disk.
+    fn point(&mut self, applied: u64) -> Option<u64> {
+        if !crate::aof::acks_wait() {
+            self.barrier = None;
+            self.on_disk = Some(applied);
+            return self.on_disk;
+        }
+        if let Some((written, at)) = self.barrier.as_mut() {
+            let at = *at;
+            match written.try_recv() {
+                Ok(()) => {
+                    self.barrier = None;
+                    self.on_disk = self.on_disk.max(Some(at));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return self.on_disk,
+                // Not answered, and never will be: asked again below.
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => self.barrier = None,
+            }
+        }
+        if self.on_disk.is_none_or(|on_disk| on_disk < applied) {
+            match crate::aof::barrier_behind_queued() {
+                Some(written) => self.barrier = Some((written, applied)),
+                // No writer to wait for, as a reply finds it.
+                None => self.on_disk = Some(applied),
+            }
+        }
+        self.on_disk
+    }
+}
 
 /// `REPLCONF ACK <offset>`, bounded: a peer that has stopped reading must not
 /// be able to park this task in a write forever.

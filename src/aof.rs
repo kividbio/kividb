@@ -1350,7 +1350,10 @@ pub fn records_queued() {
 
 /// A replica has applied a batch of its master's stream. Its records have no
 /// reply waiting for them to write them, and a read-only replica takes no
-/// writes of its own whose replies would: the writer thread writes them. Left to the
+/// writes of its own whose replies would: the writer thread writes them.
+/// While acknowledgements wait for the AOF ([`acks_wait`]), the replica's
+/// acknowledgement to its master waits for them too, on a barrier of its
+/// own ([`barrier_behind_queued`]). Left to the
 /// writer's sync once a second, a replica under sustained writes fell behind
 /// its master, its queue (and with it its memory) grew by the second, and
 /// its checkpoints, queued behind the backlog, did not finish for minutes.
@@ -1626,6 +1629,35 @@ pub fn written_blocking(deadline: std::time::Instant) -> bool {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+/// For a replica's acknowledgement to its master: a barrier behind every
+/// record queued on the AOF so far, answered once they are in the file, and
+/// under `appendfsync always` synced to disk, as a reply's is ([`written`]).
+/// The writer thread writes them, woken here; the replica does not wait on
+/// its own thread, and goes on applying its master's stream meanwhile.
+/// Unlike a reply's wait, never given up after [`ACK_WAIT_LIMIT`]: an
+/// acknowledgement is sent later, never ahead of its records.
+///
+/// `None` when there is nothing to wait for: acknowledgements do not wait
+/// for the AOF ([`acks_wait`]), there is no writer, or the barrier could
+/// not be queued (the writer has gone, as [`written`] finds it).
+pub fn barrier_behind_queued() -> Option<tokio::sync::oneshot::Receiver<()>> {
+    if !acks_wait() || !WRITER_RUNNING.load(Ordering::Acquire) {
+        return None;
+    }
+    let tx = GLOBAL_AOF_TX.get()?;
+    let id = NEXT_BARRIER.fetch_add(1, Ordering::Relaxed);
+    let (done, wait) = tokio::sync::oneshot::channel();
+    BARRIERS.lock().insert(id, done);
+    let mut mark = BARRIER_MARK.to_vec();
+    mark.extend_from_slice(&id.to_le_bytes());
+    if !tx.try_send_aof(mark) {
+        BARRIERS.lock().remove(&id);
+        return None;
+    }
+    QUEUED.notify_one();
+    Some(wait)
 }
 
 /// Whether a reply to a write waits for its record to be synced to disk:
