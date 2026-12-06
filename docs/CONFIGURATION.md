@@ -303,9 +303,10 @@ the system: the slabs a quarter free and more, and the full ones with at least
 `active-defrag-full-slab-free-percent` of their blocks free. What it moves goes into the room
 of the other slabs of its size first, and only then into new slabs. It runs on a thread of its
 own and lets go of a shard between batches, so a command waits for at most one batch of moves.
-While the server serves commands it uses at most `active-defrag-cycle-max` per cent of one core,
-resting after every 100 us of work; once the server has served no command for 20 ms it does not
-rest (no client waits for a CPU or a shard then), until the next command.
+Every pass uses at most `active-defrag-cycle-max` per cent of one core, resting after every
+100 us of work, except that the pass started right after a delete on a quiet server runs without
+rests until a command arrives (it rests again 20 ms after the last command, and while a snapshot,
+an AOF rewrite, a backup or a client pause is in progress).
 
 A pass starts when either of two triggers is met, and stops when the waste is under half of
 both:
@@ -317,7 +318,7 @@ both:
 | `active-defrag-slab-waste-percent` | `10` | or the free room inside the slabs is more than this many per cent of them ... (`0` turns this trigger off) |
 | `active-defrag-slab-waste-bytes` | `16mb` | ... and more than this many bytes |
 | `active-defrag-full-slab-free-percent` | `12` | a full slab is emptied when at least this many per cent of its blocks are free (`0` or `100`: full slabs are left alone) |
-| `active-defrag-cycle-max` | `10` | the most of one core it uses while the server serves commands, a percentage |
+| `active-defrag-cycle-max` | `10` | the most of one core a pass uses, a percentage (all but the pass started right after a delete on a quiet server, which runs without rests until a command arrives) |
 
 The slab-waste trigger counts free blocks only: the end of a slab that no block fits in (1,120
 bytes of a slab of 1,952-byte blocks) is no room any pass gets back.
@@ -327,14 +328,16 @@ the slabs each second for 5 seconds in a row (a large delete, or its refill: the
 the free room themselves), and a round that sees such a change while it runs (it looks every
 10 ms, or every 20 times as long as its last look took, if longer) ends there, with its pass; the next pass then waits for 5 calm seconds again.
 After a delete that the writes have not filled again (what is in the slabs has not grown back by
-a 32nd of them), a pass does not wait for the 5 calm seconds: it starts as soon as the server is
-quiet, fewer than 10 commands in 100 ms and nothing waiting to be freed in the background (the
-thread looks every 100 ms while a delete waits for that). While commands keep coming, the 5 calm
-seconds apply. The defrag thread's own slabs count block by block in these bytes, so the values
-a pass moves look like neither a delete nor a refill. In the 1.3.0 benchmark suite `03-give-back`
-(300,000 strings of 32 to 4,096 bytes and 50 hashes, about half the strings deleted, a quarter
-rewritten and half the hashes deleted, on an Azure D4s_v5), RSS 1.5 s after the last command is
-380-381 MiB, from 686 MiB loaded, and the pass is over within 0.5 s. A round
+a 32nd of them), a pass does not wait for the 5 calm seconds: it starts at the second look in a
+row that finds the server quiet (the thread looks every 100 ms while a delete waits for that):
+fewer than 10 commands since the look before, nothing waiting to be freed in the background, no
+client pause in progress, and what is in the slabs fallen by less than a 320th of them since the
+look before. While commands keep coming, the 5 calm seconds apply. Once such a pass is cut short,
+the next one waits for the 5 calm seconds again. The defrag thread's own slabs count block by
+block in these bytes, so the values a pass moves look like neither a delete nor a refill. In the
+1.3.0 benchmark suite `03-give-back` (300,000 strings of 32 to 4,096 bytes and 50 hashes, about
+half the strings deleted, a quarter rewritten and half the hashes deleted, on an Azure D4s_v5),
+RSS 1.5 s after the last command is 379-382 MiB, from 686 MiB loaded. A round
 moves values out of a set of slabs in one look through the keys; what it puts in new slabs is
 held twice until the round ends, so a round takes at most a 128th of the slabs' size in new
 slabs (at least 1 MiB), or what is left below the most the slabs have taken before, up to an

@@ -201,22 +201,13 @@ fn after_a_delete_a_pass_waits_for_the_writes_to_stop_not_for_five_seconds() {
     // Calm before the delete: a pass on what the load left is not this test's.
     thread::sleep(Duration::from_secs(2));
     let passes_before = c.info("active_defrag_passes");
+    let hits_before = c.info("active_defrag_hits");
 
-    // The delete. A tick of the defrag thread sees what is in the slabs fall
-    // no earlier than this; with five calm ticks to wait, no pass would start
-    // before about five seconds from here.
-    let delete_began = Instant::now();
-    c.many("DEL", &gone, None);
-    let slabs = c.info("value_slab_bytes");
-    let live = c.info("value_slab_live_bytes");
-    assert!(
-        slabs > live * 3 / 2,
-        "the delete left {slabs} bytes of slabs for {live} in them"
-    );
-
-    // Writes keep coming for a while: the kept keys overwritten at their
-    // own length, one `SET` each, which moves nothing in the slabs' fill.
-    // No pass starts, no value is moved.
+    // A writer from before the delete to well after it: the kept keys
+    // overwritten at their own length, one `SET` each, which moves nothing
+    // in the slabs' fill. Thousands of commands between two of the defrag
+    // thread's looks however long each `DEL` takes: the server is busy
+    // throughout, and no pass starts for the delete.
     let stop = Arc::new(AtomicBool::new(false));
     let writes = Arc::new(AtomicU64::new(0));
     let writer = {
@@ -242,28 +233,48 @@ fn after_a_delete_a_pass_waits_for_the_writes_to_stop_not_for_five_seconds() {
             }
         })
     };
-    let busy_until = (delete_began + Duration::from_millis(2_500))
-        .max(Instant::now() + Duration::from_millis(500));
-    let hits_before = c.info("active_defrag_hits");
-    while Instant::now() < busy_until {
-        thread::sleep(Duration::from_millis(100));
+    while writes.load(Ordering::Relaxed) < 10_000 {
+        thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        c.info("active_defrag_passes"),
-        passes_before,
-        "a pass started while the writes kept coming"
+
+    // The delete. A tick of the defrag thread sees what is in the slabs fall
+    // no earlier than this; with five calm ticks to wait, no pass would start
+    // before about five seconds from here.
+    let delete_began = Instant::now();
+    c.many("DEL", &gone, None);
+    let delete_took = delete_began.elapsed();
+    let slabs = c.info("value_slab_bytes");
+    let live = c.info("value_slab_live_bytes");
+    assert!(
+        slabs > live * 3 / 2,
+        "the delete left {slabs} bytes of slabs for {live} in them"
     );
-    assert_eq!(
-        c.info("active_defrag_hits"),
-        hits_before,
-        "values moved while the writes kept coming"
-    );
+    thread::sleep(Duration::from_millis(1_500));
+    // The calm ticks come no sooner than five seconds after the first tick
+    // that saw the delete: before then any pass would be the delete's, which
+    // the writes keep from starting. A delete that took 3 s or more (a slow
+    // debug runner) may have let the calm ticks pass meanwhile, and then a
+    // pass under the writes is the ordinary one.
+    if delete_took < Duration::from_secs(3) {
+        assert_eq!(
+            c.info("active_defrag_passes"),
+            passes_before,
+            "a pass started while the writes kept coming"
+        );
+        assert_eq!(
+            c.info("active_defrag_hits"),
+            hits_before,
+            "values moved while the writes kept coming"
+        );
+    } else {
+        eprintln!("the delete took {delete_took:?}: passes under the writes not checked");
+    }
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
     assert!(writes.load(Ordering::Relaxed) > 0);
     let quiet_from = Instant::now();
 
-    // Quiet: a pass starts within a second or so, sooner than five calm
+    // Quiet: a pass starts at the second quiet look, sooner than five calm
     // ticks after the delete would allow (when the delete itself ran long,
     // as a debug build may, the two cannot be told apart, and only the
     // memory is checked).
