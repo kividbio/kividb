@@ -361,7 +361,12 @@ snapshot being written), `active_defrag_passes`, `active_defrag_slabs_emptied` a
 to 0.
 
 Persistence (snapshots and the AOF) is described in [PERSISTENCE.md](PERSISTENCE.md),
-including `rdbcompression` (default `no`; `yes` writes snapshots compressed, which 1.2 cannot read) and the
+including when a write is acknowledged under `appendfsync` and `aof-ack-after-write`, on a
+master and on a replica: a replica with `appendfsync always` or `aof-ack-after-write yes`
+acknowledges an offset to its master (what `WAIT` counts) once its AOF holds the records up to
+it, synced under `always`; with `aof-ack-after-write no` and `everysec` or `no`, once it has
+applied them ([A replica's acknowledgement](PERSISTENCE.md#a-replicas-acknowledgement)). Also
+`rdbcompression` (default `no`; `yes` writes snapshots compressed, which 1.2 cannot read) and the
 `kividb kdb-decompress <in> <out>` and `kividb kdb-compress <in> <out>` tools, which convert a
 snapshot between the compressed form and the plain one KiviDB 1.2 reads (refusing an input the
 server would not load, and an existing output unless `--force` is given).

@@ -814,6 +814,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Replication: a replica with `appendfsync always` or
+  `aof-ack-after-write yes` acknowledges an offset once its AOF holds the
+  records up to it.** Its `REPLCONF ACK` (after each batch it applies, in
+  answer to `REPLCONF GETACK`, once a second, and the first after a sync
+  with its master) carries the offset of the stream its AOF holds: written
+  to the file, and under `appendfsync always` synced to disk. `WAIT` on the
+  master counts the replica by it. The replica goes on applying the stream
+  while its AOF writer writes, one write (and under `always` one sync) at a
+  time for everything applied up to then. With `aof-ack-after-write no` and
+  `appendfsync everysec` or `no`, or with the AOF off, a replica
+  acknowledges what it has applied. See "A replica's acknowledgement" in
+  docs/PERSISTENCE.md.
 - **maxmemory: what is on its way to the AOF and the replication hub is not
   counted, as in Redis.** Records queued for the AOF writer, and the buffers
   writes are copied into for the replication hub, whether full or empty,

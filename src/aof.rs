@@ -1350,7 +1350,10 @@ pub fn records_queued() {
 
 /// A replica has applied a batch of its master's stream. Its records have no
 /// reply waiting for them to write them, and a read-only replica takes no
-/// writes of its own whose replies would: the writer thread writes them. Left to the
+/// writes of its own whose replies would: the writer thread writes them.
+/// While acknowledgements wait for the AOF ([`acks_wait`]), the replica's
+/// acknowledgement to its master waits for them too, on a barrier of its
+/// own ([`barrier_behind_queued`]). Left to the
 /// writer's sync once a second, a replica under sustained writes fell behind
 /// its master, its queue (and with it its memory) grew by the second, and
 /// its checkpoints, queued behind the backlog, did not finish for minutes.
@@ -1367,6 +1370,15 @@ fn write_what_is_queued(block: bool) -> Option<bool> {
     let mut log = if block { LOG.lock() } else { LOG.try_lock()? };
     let log = log.as_mut()?;
     Some(write_queued(&mut log.file, &mut log.rx, None, false).1)
+}
+
+/// [`write_what_is_queued`] without waiting for the log, and no more than
+/// one batch ([`MAX_AOF_BATCH_BYTES`]): the writer thread is woken for the
+/// rest. `None` if someone else is writing now.
+fn write_a_batch_of_what_is_queued() -> Option<bool> {
+    let mut log = LOG.try_lock()?;
+    let log = log.as_mut()?;
+    Some(write_queued_up_to(&mut log.file, &mut log.rx, None, false, MAX_AOF_BATCH_BYTES).1)
 }
 
 /// A barrier in the queue, followed by its number.
@@ -1625,6 +1637,80 @@ pub fn written_blocking(deadline: std::time::Instant) -> bool {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// For a replica's acknowledgement to its master: a barrier behind every
+/// record queued on the AOF so far, answered once they are in the file, and
+/// under `appendfsync always` synced to disk, as a reply's is ([`written`]).
+/// One batch of what is queued ([`MAX_AOF_BATCH_BYTES`]) is written here,
+/// as a reply's waiting connection writes it, unless someone else is
+/// writing; the writer thread is woken for the rest. The barrier does not
+/// wait for the writer thread's sync of the second, which holds that thread
+/// for as long as the disk takes, unless more than a batch is queued ahead
+/// of it. The sync `appendfsync always` asks for is the writer thread's,
+/// and the replica does not wait for it here: it goes on applying its
+/// master's stream meanwhile. Unlike a reply's wait, never given up after
+/// [`ACK_WAIT_LIMIT`]: an acknowledgement is sent later, never ahead of its
+/// records.
+///
+/// `None` when there is nothing to wait for: acknowledgements do not wait
+/// for the AOF ([`acks_wait`]), there is no writer, or the barrier could
+/// not be queued (the writer has gone, as [`written`] finds it).
+pub fn barrier_behind_queued() -> Option<tokio::sync::oneshot::Receiver<()>> {
+    if !acks_wait() || !WRITER_RUNNING.load(Ordering::Acquire) {
+        return None;
+    }
+    let tx = GLOBAL_AOF_TX.get()?;
+    let id = NEXT_BARRIER.fetch_add(1, Ordering::Relaxed);
+    let (done, wait) = tokio::sync::oneshot::channel();
+    BARRIERS.lock().insert(id, done);
+    let mut mark = BARRIER_MARK.to_vec();
+    mark.extend_from_slice(&id.to_le_bytes());
+    if !tx.try_send_aof(mark) {
+        BARRIERS.lock().remove(&id);
+        return None;
+    }
+    if write_a_batch_of_what_is_queued().is_none() {
+        QUEUED.notify_one();
+    }
+    Some(wait)
+}
+
+/// Even while the AOF describes the dataset in memory; odd from the moment
+/// it does not (`CONFIG SET appendonly yes`, from the flag up to the end of
+/// its checkpoint; a replica's rebase onto a full sync that failed) until a
+/// checkpoint with the AOF on completes. A replica acknowledges nothing new
+/// of its master's stream while it is odd, and counts a barrier only if
+/// the number has not moved between the barrier and its answer.
+static LOG_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// See [`LOG_EPOCH`].
+pub fn log_epoch() -> u64 {
+    LOG_EPOCH.load(Ordering::Acquire)
+}
+
+/// The AOF does not describe the dataset in memory from now on, until a
+/// checkpoint with the AOF on completes. See [`LOG_EPOCH`].
+pub fn log_set_apart() {
+    move_log_epoch_to(false);
+}
+
+/// A checkpoint with the AOF on has completed: the AOF describes the
+/// dataset in memory. See [`LOG_EPOCH`].
+fn log_describes_dataset() {
+    move_log_epoch_to(true);
+}
+
+/// [`LOG_EPOCH`] moved on to the next even number (`describes`) or odd one,
+/// unless it is one already.
+fn move_log_epoch_to(describes: bool) {
+    let mut epoch = LOG_EPOCH.load(Ordering::Acquire);
+    while epoch.is_multiple_of(2) != describes {
+        match LOG_EPOCH.compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(now) => epoch = now,
+        }
     }
 }
 
@@ -1988,8 +2074,20 @@ fn sync_old_log() -> std::io::Result<()> {
 fn write_queued(
     file: &mut std::fs::File,
     rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    first: Option<Vec<u8>>,
+    retry: bool,
+) -> (bool, bool) {
+    write_queued_up_to(file, rx, first, retry, MAX_AOF_PASS_BYTES)
+}
+
+/// [`write_queued`], taking no more than about `pass` bytes off the queue
+/// before the writer thread is woken for the rest.
+fn write_queued_up_to(
+    file: &mut std::fs::File,
+    rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     mut first: Option<Vec<u8>>,
     retry: bool,
+    pass: usize,
 ) -> (bool, bool) {
     let mut wrote = false;
     let mut released = false;
@@ -2042,7 +2140,7 @@ fn write_queued(
             if let Some(generation) = mark {
                 refuse_turn_over(generation);
             }
-            if more_queued && drained < MAX_AOF_PASS_BYTES {
+            if more_queued && drained < pass {
                 continue;
             }
             return (wrote, released);
@@ -2095,7 +2193,7 @@ fn write_queued(
         }
         let Some(generation) = mark else {
             if more_queued {
-                if drained < MAX_AOF_PASS_BYTES {
+                if drained < pass {
                     continue;
                 }
                 QUEUED.notify_one();
@@ -3255,6 +3353,9 @@ pub fn checkpoint_noting(
     }
     if result.is_ok() {
         crate::stats::record_save();
+        if aof_on && AOF_ENABLED.load(Ordering::Relaxed) {
+            log_describes_dataset();
+        }
     }
     result
 }
@@ -5311,7 +5412,7 @@ pub(crate) fn injected(name: &str) -> bool {
 
 /// As [`injected_failure`], but only while the test has `inject.<name>` in
 /// the data directory: the step fails for as long as the file is there.
-fn injected_failure_for_now(name: &str) -> bool {
+pub(crate) fn injected_failure_for_now(name: &str) -> bool {
     failpoint_named(name) && std::path::Path::new(&format!("inject.{name}")).exists()
 }
 

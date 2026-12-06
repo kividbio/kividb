@@ -288,6 +288,12 @@ pub struct ReplState {
     /// Mirror of `resync_point.is_some()`, for the write path: a write made
     /// here by a client takes the dataset off the stream it was following.
     pub has_resync_point: AtomicBool,
+    /// Replica side: how far this node's AOF is known to hold the stream it
+    /// follows, while its acknowledgements wait for the AOF; `None` when not
+    /// known. Kept by a session for the next, which carries it over if it
+    /// continues this one on the same stream (a partial resync), and taken
+    /// away by any session. In memory only: a process starts without it.
+    pub aof_holds: parking_lot::Mutex<Option<AofHolds>>,
     /// Replica side: held while a batch of the master's commands is applied
     /// and the resync point moved past them, and by a save that records the
     /// point beside the dataset. Holding it means: the dataset is exactly the
@@ -685,6 +691,7 @@ impl ReplState {
             sync_partial_err: AtomicU64::new(0),
             resync_point: parking_lot::Mutex::new(None),
             has_resync_point: AtomicBool::new(false),
+            aof_holds: parking_lot::Mutex::new(None),
             apply_lock: parking_lot::Mutex::new(()),
             flush_before_load: AtomicBool::new(true),
             repl_id2: RwLock::new(None),
@@ -2163,6 +2170,18 @@ fn save_dataset_with(
     crate::stats::RDB_SAVES.fetch_add(1, Ordering::Relaxed);
     crate::stats::record_save();
     Ok(())
+}
+
+/// How far a replica's AOF is known to hold a stream (`ReplState::aof_holds`).
+#[derive(Debug, Clone)]
+pub struct AofHolds {
+    /// The stream's replication id.
+    pub repl_id: String,
+    /// The offset up to which the AOF holds the stream's records.
+    pub offset: u64,
+    /// Whether they were synced to disk (`appendfsync always`), not only
+    /// written to the file.
+    pub synced: bool,
 }
 
 /// The resync point saved beside `dump.kdb`, if it was saved for the dump
