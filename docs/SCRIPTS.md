@@ -15,8 +15,13 @@ Lua: the `lua` and `full` variants.
   had sent it.
 - **A script that runs longer than `lua-time-limit`** (default 5000 ms; also
   `busy-reply-threshold`) is not stopped, but every other client is told
-  `BUSY` until it ends. `SCRIPT KILL` (or `FUNCTION KILL`) stops it if it
-  has not written anything; otherwise only `SHUTDOWN NOSAVE` does.
+  `BUSY` until it ends, whether it runs alone or beside others (below). A
+  command, script or `EXEC` waiting for it is then told `BUSY` too.
+  `SCRIPT KILL` (or `FUNCTION KILL`) stops it if it has not written
+  anything; if it has, `SCRIPT KILL` answers `UNKILLABLE`, other clients
+  are told `BUSY` until it ends, and `SHUTDOWN NOSAVE` stops it. With
+  `--io-model uring` a worker running a long script reads its connections
+  when the script ends.
 - **On a cluster, a script's commands use keys of its own slot**, the slot
   of its first key in `KEYS` (or of the first key it uses, with none),
   that this node serves, as in Redis: a command on keys of another slot
@@ -256,13 +261,24 @@ between the first `{` and the next `}`, as in `{orders}:waiting`.
   behind it, and the thread serves its other connections. Scripts that
   come while it waits wait for it, so a stream of them cannot keep it out
   (a script that sees more than three `EXEC`s start to wait goes ahead,
-  and the `EXEC`s wait for it too). The transaction then runs whole, alone,
+  and the `EXEC`s wait for it too; not while an `EXEC` or a script that
+  runs alone has waited 5 ms or longer). The transaction then runs whole, alone,
   as before: its `WATCH`es are checked inside the gate, a `CLIENT PAUSE`
   or slot handoff that came meanwhile holds or refuses it whole, and if
   its client goes while it waits, nothing of it runs. While an `EXEC`
   waits for a running script, tagged scripts on other tags that arrive are
   held too (released once more than three `EXEC`s have started waiting),
   so a very long script delays them for its duration.
+
+- **A script that runs alone waits asleep for the scripts running beside
+  others.** It takes the command gate alone, so it runs after every script
+  running beside others. When one of them still holds the gate after a
+  millisecond, it lets go of what it took of the gate, and its connection
+  waits asleep, as an `EXEC`'s does, until none runs; scripts that come
+  meanwhile wait for it as for an `EXEC`. It then runs whole, alone. A
+  function (`FCALL`) waits the same way. Commands that take the gate alone,
+  such as `FLUSHALL` and `DBSIZE`, wait on their thread for running scripts
+  for at most `lua-time-limit`, and are then answered `BUSY`.
 
 - **A script whose `KEYS` all lack a tag, and that keeps to them, runs
   beside others under its keys' locks**: see "Scripts that keep to their
@@ -511,6 +527,7 @@ four worker threads were 70 to 76 % busy; beside each other, they were at
   without a tag in `KEYS`, or `lua-parallel-scripts no`).
 - `SCRIPT KILL` stops every running script that has not yet written, not
   one of them: with several running there is no saying which was meant.
+  It answers `UNKILLABLE` when every script running has written.
 - Each thread that runs scripts this way keeps a Lua VM of its own. Scripts
   cannot leave anything behind in a VM, so this is not something a script
   can observe.

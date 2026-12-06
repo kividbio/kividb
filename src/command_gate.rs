@@ -593,6 +593,15 @@ pub fn taker_waiting() -> bool {
     TAKERS.load(Ordering::Relaxed) > 0
 }
 
+/// Whether a take of the gate alone on this thread would close it: not
+/// inside a command, nor in a run that holds it closed ([`for_a_run`]),
+/// where the take takes nothing.
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+#[inline]
+pub fn closes_here() -> bool {
+    DEPTH.with(|d| d.get() == 0)
+}
+
 /// Whether the calling thread holds the gate alone — whether what it is
 /// running is part of a transaction or a script.
 #[inline]

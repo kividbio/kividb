@@ -1384,7 +1384,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   eviction never leaves a key because a client's command is at it. See
   "Scripts that keep to their keys" in
   [docs/SCRIPTS.md](docs/SCRIPTS.md); regression suite 54 records
-  yii2-redis's `Mutex` cycle.
+  yii2-redis's `Mutex` cycle. A script that runs alone, and a function,
+  waits asleep on its connection for the scripts running beside others, as
+  an `EXEC` does. A script running beside others for longer than
+  `lua-time-limit` makes other clients' commands `BUSY`, as a script
+  running alone does, and so are the commands, scripts and `EXEC`s waiting
+  for it; `SCRIPT KILL` stops it if it has not written, and answers
+  `UNKILLABLE` when every running script has. With `--io-model uring` a
+  worker running a long script reads its connections when the script ends;
+  commands that take the gate alone, such as `FLUSHALL` and `DBSIZE`, wait
+  on their thread for running scripts for at most `lua-time-limit`, and are
+  then answered `BUSY`.
 - **`lua-parallel-scripts` takes `yes`, `tags` or `no` (#1049).** `tags`
   runs beside others only scripts whose `KEYS` all carry a hash tag, as
   1.2.2 does, and never locks keys without a tag; `yes` (the default) adds
