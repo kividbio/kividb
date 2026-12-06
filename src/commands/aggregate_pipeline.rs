@@ -36,14 +36,19 @@ pub(crate) fn number_value(x: f64) -> String {
 pub(crate) fn held_number(value: &str) -> Option<f64> {
     let digits = value.strip_prefix(NUMBER)?;
     // Exactly the 16 lower case hex digits of the bits: no sign, no space.
-    if digits.len() != 16
-        || !digits
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if digits.len() != 16 {
         return None;
     }
-    u64::from_str_radix(digits, 16).ok().map(f64::from_bits)
+    let mut bits = 0u64;
+    for b in digits.bytes() {
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => return None,
+        };
+        bits = bits << 4 | u64::from(nibble);
+    }
+    Some(f64::from_bits(bits))
 }
 
 /// What a stored text that starts with one of the row's markers is given in
@@ -80,33 +85,114 @@ pub(crate) fn text_of(value: &str) -> std::borrow::Cow<'_, str> {
 /// one that fits in 64 bits (`%lld`), else `%.12g`; `nan`, `-nan`, `inf` and
 /// `-inf` for the rest, the sign of a NaN as the C library prints it.
 pub(crate) fn redis_number_text(x: f64) -> String {
+    let mut out = String::new();
+    write_redis_number(x, &mut out);
+    out
+}
+
+/// A stack buffer for the 12 significant digits of a double in exponent
+/// form (`-1.23456789012e-308`, 19 bytes at most).
+struct Digits {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl std::fmt::Write for Digits {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// [`redis_number_text`], written at the end of `out`: the 12 digits are
+/// asked for once, in exponent form, and laid out as `%.12g` lays them out
+/// (fixed for an exponent of -4 to 11, else exponent form; trailing zeros
+/// off), with no second formatting, no split and no parse.
+pub(crate) fn write_redis_number(x: f64, out: &mut String) {
+    use std::fmt::Write;
     if x.is_nan() {
-        return if x.is_sign_negative() { "-nan" } else { "nan" }.to_string();
+        out.push_str(if x.is_sign_negative() { "-nan" } else { "nan" });
+        return;
     }
     if x.is_infinite() {
-        return if x > 0.0 { "inf" } else { "-inf" }.to_string();
+        out.push_str(if x > 0.0 { "inf" } else { "-inf" });
+        return;
     }
     if x == x.trunc() && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) {
-        return format!("{}", x as i64);
+        let _ = write!(out, "{}", x as i64);
+        return;
     }
-    // `%.12g`: 12 significant digits, in the style of exponent form when the
-    // exponent is below -4 or 12 or more, else fixed; trailing zeros off.
-    let scientific = format!("{x:.11e}");
-    let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let trim = |text: &str| -> String {
-        if text.contains('.') {
-            text.trim_end_matches('0').trim_end_matches('.').to_string()
-        } else {
-            text.to_string()
-        }
+    let mut buf = Digits {
+        bytes: [0; 32],
+        len: 0,
     };
+    let _ = write!(buf, "{x:.11e}");
+    let text = &buf.bytes[..buf.len];
+    let (negative, text) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
+    };
+    // `d.ddddddddddde[-]x`: the 12 digits, then the exponent.
+    let mut digits = [0u8; 12];
+    digits[0] = text[0];
+    digits[1..].copy_from_slice(&text[2..13]);
+    let (exp_negative, exp_digits) = match text[14..].split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, &text[14..]),
+    };
+    let mut exponent = 0i32;
+    for &b in exp_digits {
+        exponent = exponent * 10 + i32::from(b - b'0');
+    }
+    if exp_negative {
+        exponent = -exponent;
+    }
+    // Trailing zeros of the digits are not written (the first is not zero).
+    let mut used = digits.len();
+    while used > 1 && digits[used - 1] == b'0' {
+        used -= 1;
+    }
+    let digits = std::str::from_utf8(&digits[..used]).unwrap_or("0");
+    if negative {
+        out.push('-');
+    }
     if !(-4..12).contains(&exponent) {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{}e{sign}{:02}", trim(digits), exponent.abs())
+        out.push_str(&digits[..1]);
+        if used > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let _ = write!(
+            out,
+            "e{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        );
+    } else if exponent < 0 {
+        out.push_str("0.");
+        for _ in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        out.push_str(digits);
     } else {
-        let decimals = (11 - exponent) as usize;
-        trim(&format!("{x:.decimals$}"))
+        // The digits before the point, zeros where the digits ran out, then
+        // the rest of them after it.
+        let before = exponent as usize + 1;
+        if used <= before {
+            out.push_str(digits);
+            for _ in used..before {
+                out.push('0');
+            }
+        } else {
+            out.push_str(&digits[..before]);
+            out.push('.');
+            out.push_str(&digits[before..]);
+        }
     }
 }
 
@@ -152,6 +238,28 @@ pub fn value_reply(value: &str, resp: u8) -> Vec<u8> {
         Some(value) => write(&value, resp),
         None => resp_bulk_str(&text_of(value)),
     }
+}
+
+/// [`value_reply`] written at the end of `out`; `scratch` holds the text of a
+/// held number and is cleared on the way in.
+pub(crate) fn write_value_reply(out: &mut Vec<u8>, value: &str, resp: u8, scratch: &mut String) {
+    use crate::resp::write::push_header;
+    if value.starts_with(NESTED) {
+        out.extend_from_slice(&value_reply(value, resp));
+        return;
+    }
+    let text: &str = if let Some(text) = value.strip_prefix(ESCAPE) {
+        text
+    } else if let Some(x) = held_number(value) {
+        scratch.clear();
+        write_redis_number(x, scratch);
+        scratch.as_str()
+    } else {
+        value
+    };
+    push_header(out, b'$', text.len());
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\r\n");
 }
 
 /// Rows in the order `keys` gives: each a field and whether ascending.
@@ -1689,5 +1797,157 @@ mod tests {
             .map(|row| row["c"].parse::<usize>().unwrap())
             .sum();
         assert_eq!(counted, many);
+    }
+}
+
+/// The reference text of a double: `%.12g` by formatting twice, splitting and
+/// parsing. [`write_redis_number`] is held to byte for byte the same text.
+#[cfg(test)]
+mod number_text_equivalence {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    fn reference(x: f64) -> String {
+        if x.is_nan() {
+            return if x.is_sign_negative() { "-nan" } else { "nan" }.to_string();
+        }
+        if x.is_infinite() {
+            return if x > 0.0 { "inf" } else { "-inf" }.to_string();
+        }
+        if x == x.trunc()
+            && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x)
+        {
+            return format!("{}", x as i64);
+        }
+        let scientific = format!("{x:.11e}");
+        let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        let trim = |text: &str| -> String {
+            if text.contains('.') {
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        if !(-4..12).contains(&exponent) {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{}e{sign}{:02}", trim(digits), exponent.abs())
+        } else {
+            let decimals = (11 - exponent) as usize;
+            trim(&format!("{x:.decimals$}"))
+        }
+    }
+
+    fn same(x: f64) {
+        let want = reference(x);
+        assert_eq!(redis_number_text(x), want, "{:#018x}", x.to_bits());
+        let mut out = String::from("keep:");
+        write_redis_number(x, &mut out);
+        assert_eq!(out, format!("keep:{want}"), "{:#018x}", x.to_bits());
+        if !x.is_nan() {
+            assert_eq!(text_of(&number_value(x)), want);
+        }
+    }
+
+    #[test]
+    fn edge_values_are_written_as_the_twice_formatted_text() {
+        let mut table = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            0.1,
+            0.25,
+            1.5,
+            9.999_999_999_995,
+            9.999_999_999_994_9,
+            99_999_999_999.95,
+            99_999_999_999.949,
+            999_999_999_999.5,
+            999_999_999_999.4,
+            1e11,
+            1e12,
+            1e12 + 0.5,
+            123_456_789_012.5,
+            1e15,
+            1e16,
+            1e21,
+            1e22,
+            1.5e21,
+            9.2e18,
+            9_223_372_036_854_775_807.0,
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_777_856.0,
+            1e300,
+            1.797_693_134_862_315_7e308,
+            -1.797_693_134_862_315_7e308,
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE / 3.0,
+            5e-324,
+            -5e-324,
+            1e-4,
+            9.999_999_999_995e-5,
+            9.999_999_999_994e-5,
+            1e-5,
+            0.000_123_456_789_012_5,
+            0.099_999_999_999_95,
+            0.999_999_999_999_5,
+            0.999_999_999_999_4,
+            2.0 / 3.0,
+            1.0 / 3.0,
+            std::f64::consts::PI,
+            -std::f64::consts::E,
+            1.203_769_522_023_45,
+            f64::MAX,
+            f64::MIN,
+            f64::EPSILON,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0xfff8_0000_0000_0000),
+            f64::from(f32::MAX),
+            f64::from(f32::MIN_POSITIVE),
+            f64::from(f32::EPSILON),
+            f64::from(1.0f32 / 3.0),
+        ];
+        // Every power of ten and of two, and the doubles next to them.
+        for e in -330..=310 {
+            let x: f64 = format!("1e{e}").parse().unwrap();
+            for y in [x, -x, 9.5 * x, 9.999_999_999_995 * x] {
+                table.extend([
+                    y,
+                    f64::from_bits(y.to_bits().wrapping_add(1)),
+                    f64::from_bits(y.to_bits().wrapping_sub(1)),
+                ]);
+            }
+        }
+        for e in -1074..=1023 {
+            table.push(2f64.powi(e));
+        }
+        for x in table {
+            same(x);
+        }
+    }
+
+    #[test]
+    fn random_values_are_written_as_the_twice_formatted_text() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5eed_d157);
+        // Any bits at all, as an f64 and as an f32.
+        for _ in 0..150_000 {
+            same(f64::from_bits(rng.r#gen::<u64>()));
+            same(f64::from(f32::from_bits(rng.r#gen::<u32>())));
+        }
+        // Ordinary sizes: distances, scores, sums.
+        for _ in 0..150_000 {
+            let unit: f64 = rng.r#gen();
+            same(unit);
+            same(unit * 2.0 - 1.0);
+            same(unit * 10f64.powi(rng.gen_range(-8..16)));
+            same(f64::from(rng.r#gen::<f32>()));
+            same((unit * 1e6).round() / 1e3);
+        }
     }
 }

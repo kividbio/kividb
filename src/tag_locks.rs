@@ -1720,15 +1720,29 @@ fn script_has_the_turn(id: usize) -> bool {
 /// It takes its stripes with [`try_lock_found_keys`] then — what holds
 /// those by then is a client's command, for a moment — and lets the turns
 /// go ([`TagTurns`]).
+///
+/// Not past `lua-time-limit`: once a script has run longer than that, the
+/// wait ends holding no turn, and the command, dispatched again, is
+/// answered `BUSY`, as every other client's is then.
 #[cfg(feature = "lua")]
 pub async fn command_turns(busy: &TagsBusy) -> TagTurns {
-    let mut turns = Vec::with_capacity(busy.0.len());
-    for &stripe in &busy.0 {
-        turns.push(TURN[stripe].lock().await);
-    }
-    TagTurns {
-        stripes: busy.0.clone(),
-        _turns: turns,
+    let turns = async {
+        let mut turns = Vec::with_capacity(busy.0.len());
+        for &stripe in &busy.0 {
+            turns.push(TURN[stripe].lock().await);
+        }
+        turns
+    };
+    tokio::pin!(turns);
+    match unless_busy(turns).await {
+        Some(turns) => TagTurns {
+            stripes: busy.0.clone(),
+            _turns: turns,
+        },
+        None => TagTurns {
+            stripes: Vec::new(),
+            _turns: Vec::new(),
+        },
     }
 }
 
@@ -2219,6 +2233,24 @@ async fn wait_for_walks() {
 #[cold]
 #[inline(never)]
 pub fn walk() -> Walk {
+    walk_unless(Duration::from_millis(10), || false).expect("a walk that never gives up")
+}
+
+/// [`walk`], for a walk from a client: each `slice` that a slot is still
+/// held, `overrun` is asked whether a script has run longer than
+/// `lua-time-limit`, and if one has, the walk gives up, lets go of what it
+/// took, and is answered `BUSY`, as every other client's command is then.
+#[cfg(feature = "lua")]
+#[cold]
+#[inline(never)]
+pub fn walk_unless(slice: Duration, overrun: fn() -> bool) -> Option<Walk> {
+    // On a thread that holds the gate already (a turn of the master's stream
+    // on a replica), it waits, and is never refused.
+    let overrun: fn() -> bool = if crate::command_gate::closes_here() {
+        overrun
+    } else {
+        || false
+    };
     WALKS.fetch_add(1, Ordering::SeqCst);
     WALKS_STARTED.fetch_add(1, Ordering::SeqCst);
     // Each let go of in `Drop`, or in `end_walk_here`. Those free now are
@@ -2235,16 +2267,36 @@ pub fn walk() -> Walk {
         .take_while(|slot| slot.0.try_read().map(std::mem::forget).is_some())
         .count();
     if free < WALK_SLOTS {
-        crate::cluster::migration::off_the_runtime(|| {
-            for slot in &WALK_SLOT[free..] {
-                std::mem::forget(slot.0.read());
+        // How many it holds if it gave up.
+        let gave_up = crate::cluster::migration::off_the_runtime(|| {
+            for (at, slot) in WALK_SLOT.iter().enumerate().skip(free) {
+                loop {
+                    if let Some(held) = slot.0.try_read_for(slice) {
+                        std::mem::forget(held);
+                        break;
+                    }
+                    if overrun() {
+                        return Some(at);
+                    }
+                }
             }
+            None
         });
+        if let Some(held) = gave_up {
+            for slot in &WALK_SLOT[..held] {
+                // SAFETY: taken shared above, once each, and not let go of.
+                unsafe { slot.0.force_unlock_read() };
+            }
+            if WALKS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                WALKS_ENDED.notify_waiters();
+            }
+            return None;
+        }
     }
     WALKING.with(|walking| walking.set(true));
-    Walk {
+    Some(Walk {
         _not_send: PhantomData,
-    }
+    })
 }
 
 #[cfg(feature = "lua")]
@@ -2268,6 +2320,18 @@ impl Drop for Walk {
 // too ([`run_beside_others`]), so that a stream of scripts does not keep
 // it out. What the scripts and the `EXEC` wait for here is only where they
 // wait: what keeps them apart is the gate.
+//
+// A script that runs alone, and any other command that takes the gate
+// alone, waits for them the same way ([`alone_after_scripts_beside`]): it
+// tries for the gate, and if a slot of it is still held after a moment
+// while such scripts run, it lets go of every slot it has taken, and waits
+// holding none. A script run for a client's connection (`lua_vm_blocking`)
+// is sent back to wait asleep there, as an `EXEC` does
+// ([`sending_back_for_scripts_beside`]); any other waits on its thread.
+// Either way it waits as an `EXEC` does, holding an [`ExecWaits`], and not
+// past `lua-time-limit`: once a script has run longer than that, every
+// other client's command is answered `BUSY` (`lua::lua_server_busy_for_command`),
+// and so is what waited.
 
 /// How many scripts are running beside others: counted before a script
 /// takes the command gate, and until it has let go of it.
@@ -2315,6 +2379,60 @@ impl RunningBeside {
         BESIDE.fetch_add(1, Ordering::SeqCst);
         RunningBeside(())
     }
+
+    /// Run the script this counts, on this thread: should it take the gate
+    /// alone after all (its keys stopped being locked as it came, say), it
+    /// does not wait for itself ([`others_beside`]).
+    #[inline]
+    pub fn here<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Done;
+        impl Drop for Done {
+            #[inline]
+            fn drop(&mut self) {
+                COUNTED_HERE.with(|here| here.set(false));
+            }
+        }
+        COUNTED_HERE.with(|here| here.set(true));
+        let _done = Done;
+        run()
+    }
+}
+
+#[cfg(feature = "lua")]
+thread_local! {
+    /// This thread runs a script counted in [`BESIDE`] ([`RunningBeside::here`]).
+    static COUNTED_HERE: Cell<bool> = const { Cell::new(false) };
+    /// What a command that takes the gate alone on this thread does when
+    /// scripts beside others hold it ([`alone_after_scripts_beside`]): 0, it
+    /// waits here; 1, it is sent back instead, not run, to wait asleep (a
+    /// script run for a client's connection, `lua_vm_blocking`); 2, one was.
+    static SENDS_BACK: Cell<u8> = const { Cell::new(0) };
+    /// Why the script on this thread runs alone, counted once it has run
+    /// ([`counts_alone`]).
+    static ALONE_WHY: Cell<Option<crate::stats::scripts::Alone>> = const { Cell::new(None) };
+    /// What the script on this thread waited with ([`carrying`]).
+    static CARRIED: RefCell<Option<std::sync::Arc<ExecWaits>>> = const { RefCell::new(None) };
+}
+
+/// A script that runs alone, for `INFO`: counted at once; or, for one that
+/// may be sent back to wait for the scripts running beside others
+/// ([`sending_back_for_scripts_beside`]), once it has gone past the gate,
+/// so that a script is counted once, by the dispatch that runs it, and one
+/// whose client goes while it waits not at all.
+#[cfg(feature = "lua")]
+pub fn counts_alone(why: crate::stats::scripts::Alone) {
+    if SENDS_BACK.with(Cell::get) == 0 {
+        crate::stats::scripts::ran_alone(why);
+    } else {
+        ALONE_WHY.with(|w| w.set(Some(why)));
+    }
+}
+
+/// Whether scripts run beside others on other threads than this one.
+#[cfg(feature = "lua")]
+#[inline]
+fn others_beside() -> bool {
+    BESIDE.load(Ordering::SeqCst) > usize::from(COUNTED_HERE.with(Cell::get))
 }
 
 #[cfg(feature = "lua")]
@@ -2337,7 +2455,8 @@ impl Drop for RunningBeside {
 ///
 /// Not for ever: a script that has seen more than [`EXEC_STREAM`] `EXEC`s
 /// start to wait while it waited goes on regardless, and an `EXEC` that
-/// comes then waits for it as it waits for the others.
+/// comes then waits for it as it waits for the others; unless one of those
+/// waiting has waited [`HOLD_AFTER`] ([`LONG_WAITERS`]).
 #[cfg(feature = "lua")]
 #[inline]
 pub async fn run_beside_others() -> RunningBeside {
@@ -2352,7 +2471,10 @@ pub async fn run_beside_others() -> RunningBeside {
 #[cold]
 async fn wait_for_execs(running: RunningBeside) -> RunningBeside {
     let first = EXECS_STARTED.load(Ordering::SeqCst);
-    let stream = || EXECS_STARTED.load(Ordering::SeqCst).wrapping_sub(first) > EXEC_STREAM;
+    let stream = || {
+        EXECS_STARTED.load(Ordering::SeqCst).wrapping_sub(first) > EXEC_STREAM
+            && LONG_WAITERS.load(Ordering::SeqCst) == 0
+    };
     // Not counted while it waits: the `EXEC`s wait for the count.
     drop(running);
     loop {
@@ -2387,27 +2509,113 @@ async fn wait_for_execs(running: RunningBeside) -> RunningBeside {
 
 /// Held by an `EXEC` that waits for the scripts running beside others, from
 /// its first look until it has run: counted in [`EXECS_WAITING`], which
-/// holds back the scripts that come meanwhile ([`run_beside_others`]).
+/// holds back the scripts that come meanwhile ([`run_beside_others`]). A
+/// script that runs alone, or another command that takes the gate alone,
+/// holds one while it waits for them too ([`alone_after_scripts_beside`]).
 #[cfg(feature = "lua")]
-pub struct ExecWaits(());
+pub struct ExecWaits {
+    since: std::time::Instant,
+    /// Counted in [`LONG_WAITERS`]: while it waits in
+    /// [`scripts_beside_done`] (or on its thread), once it has waited
+    /// [`HOLD_AFTER`].
+    long: AtomicBool,
+    /// Not counted in [`EXECS_WAITING`] now ([`ExecWaits::release`]).
+    released: AtomicBool,
+    /// What `INFO` has counted of the script that waits with it
+    /// ([`ExecWaits::counted_once`]).
+    counted: std::sync::atomic::AtomicU8,
+}
 
 #[cfg(feature = "lua")]
 impl ExecWaits {
     fn begin() -> Self {
         EXECS_STARTED.fetch_add(1, Ordering::SeqCst);
         EXECS_WAITING.fetch_add(1, Ordering::SeqCst);
-        ExecWaits(())
+        ExecWaits {
+            since: std::time::Instant::now(),
+            long: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            counted: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    /// No longer counted among the waiters, which hold back the scripts
+    /// about to run beside others: the script that waited with it has taken
+    /// the command gate, or waits for something else now (a `CLIENT PAUSE`).
+    /// Once; [`ExecWaits::rearm`] counts it again.
+    pub fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.unlong();
+            if EXECS_WAITING.fetch_sub(1, Ordering::SeqCst) == 1 {
+                EXECS_ENDED.notify_waiters();
+            }
+        }
+    }
+
+    /// Counted among the waiters again, for a script sent back once more.
+    pub fn rearm(&self) {
+        if self.released.swap(false, Ordering::SeqCst) {
+            EXECS_STARTED.fetch_add(1, Ordering::SeqCst);
+            EXECS_WAITING.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Not counted in [`LONG_WAITERS`]: it has stopped waiting for the
+    /// scripts running beside others.
+    fn unlong(&self) {
+        if self.long.swap(false, Ordering::SeqCst) {
+            LONG_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether `what` (a bit) of the script that waits with it is counted
+    /// now, for the first time: a script dispatched again is counted once.
+    pub fn counted_once(&self, what: u8) -> bool {
+        self.counted.fetch_or(what, Ordering::Relaxed) & what == 0
+    }
+
+    /// `what` (bits) counted already, by its first dispatch.
+    pub fn note_counted(&self, what: u8) {
+        self.counted.fetch_or(what, Ordering::Relaxed);
+    }
+
+    /// How long until it has waited [`HOLD_AFTER`], and is counted in
+    /// [`LONG_WAITERS`] then: `None` once it is.
+    fn until_long(&self) -> Option<Duration> {
+        if self.long.load(Ordering::Relaxed) {
+            return None;
+        }
+        let waited = self.since.elapsed();
+        if waited < HOLD_AFTER {
+            return Some(HOLD_AFTER - waited);
+        }
+        if !self.long.swap(true, Ordering::SeqCst) {
+            LONG_WAITERS.fetch_add(1, Ordering::SeqCst);
+        }
+        None
     }
 }
 
 #[cfg(feature = "lua")]
 impl Drop for ExecWaits {
     fn drop(&mut self) {
-        if EXECS_WAITING.fetch_sub(1, Ordering::SeqCst) == 1 {
-            EXECS_ENDED.notify_waiters();
-        }
+        self.release();
     }
 }
+
+/// How many [`ExecWaits`] are waiting for the scripts running beside others
+/// and have waited [`HOLD_AFTER`] or longer. While any is, a script about to
+/// run beside others waits for every `EXEC` and script that runs alone
+/// waiting, however many have started meanwhile ([`wait_for_execs`]): those
+/// waiters then wait only for the scripts running beside others already,
+/// each of which ends, or runs past `lua-time-limit`. A waiter stops being
+/// counted as it stops waiting for them.
+#[cfg(feature = "lua")]
+static LONG_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// See [`LONG_WAITERS`].
+#[cfg(feature = "lua")]
+const HOLD_AFTER: Duration = Duration::from_millis(5);
 
 /// The command gate alone, for an `EXEC`: taken at once, waiting only for
 /// the commands in flight, when no script runs beside others. Otherwise
@@ -2437,25 +2645,255 @@ pub fn exec_alone(
 }
 
 /// For an `EXEC` that found scripts running beside others
-/// ([`exec_alone`]): wait, asleep, until none does. New ones wait for the
-/// `EXEC` meanwhile ([`run_beside_others`]), so the count comes to 0.
+/// ([`exec_alone`]), or a script that runs alone sent back for them
+/// ([`sending_back_for_scripts_beside`]): wait, asleep, until none does.
+/// New ones wait for it meanwhile ([`run_beside_others`]), so the count
+/// comes to 0. Or until a script has run longer than `lua-time-limit`:
+/// dispatched again, the command is then answered `BUSY`, as every other
+/// client's is.
 #[cfg(feature = "lua")]
-pub async fn scripts_beside_done(_waits: &ExecWaits) {
+pub async fn scripts_beside_done(waits: &ExecWaits) {
     loop {
         let ended = BESIDE_ENDED.notified();
         tokio::pin!(ended);
         // Enabled before the look: the last script that ends after it
         // wakes this.
         ended.as_mut().enable();
-        if BESIDE.load(Ordering::SeqCst) == 0 {
+        if BESIDE.load(Ordering::SeqCst) == 0
+            || crate::commands::running_script_is_over_its_time_limit()
+        {
             return;
         }
+        let look = waits
+            .until_long()
+            .unwrap_or(Duration::from_millis(20))
+            .max(Duration::from_millis(1));
         tokio::select! {
             () = &mut ended => {}
-            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            () = tokio::time::sleep(look) => {}
         }
     }
 }
+
+/// [`scripts_beside_done`], and then the waiter is no longer counted as one
+/// that has waited long ([`LONG_WAITERS`]): what it waits for next (its
+/// dispatch again, a `CLIENT PAUSE`) holds back no script.
+#[cfg(feature = "lua")]
+pub async fn scripts_beside_done_then(waits: &ExecWaits) {
+    scripts_beside_done(waits).await;
+    waits.unlong();
+}
+
+/// `KIVIDB_TEST_COUNTED_HOLD`, never set otherwise, read in debug builds
+/// only: a script with an argument that begins with `counted-hold:`, once it
+/// is counted among the scripts running beside others and before it runs,
+/// waits on its thread while the file this names exists. A test's window
+/// to change `lua-parallel-scripts` between the two.
+#[cfg(all(feature = "lua", debug_assertions))]
+pub fn test_hold_counted(cmd: &[&[u8]]) {
+    static HOLD: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(file) =
+        HOLD.get_or_init(|| std::env::var_os("KIVIDB_TEST_COUNTED_HOLD").map(Into::into))
+    else {
+        return;
+    };
+    if cmd
+        .iter()
+        .skip(1)
+        .any(|arg| arg.starts_with(b"counted-hold:"))
+    {
+        crate::cluster::migration::off_the_runtime(|| {
+            while file.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
+}
+
+/// An [`ExecWaits`], for a script sent back to wait for the scripts running
+/// beside others (`lua_vm_blocking`): held by its connection until it has
+/// run, and counted among the waiters until it takes the command gate
+/// ([`carrying`]).
+#[cfg(feature = "lua")]
+pub fn alone_waits() -> std::sync::Arc<ExecWaits> {
+    std::sync::Arc::new(ExecWaits::begin())
+}
+
+/// Run `run` (a script dispatched again after it waited) with `waits` let
+/// go of ([`ExecWaits::release`]) once it has the command gate alone
+/// ([`alone_after_scripts_beside`]): from then no script can run beside it
+/// anyway, and what the script waits for after that (a handoff, a `MIGRATE`
+/// of its key) holds back no script.
+#[cfg(feature = "lua")]
+pub fn carrying<T>(waits: Option<std::sync::Arc<ExecWaits>>, run: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            CARRIED.with(|c| c.borrow_mut().take());
+        }
+    }
+    CARRIED.with(|c| *c.borrow_mut() = waits);
+    let _clear = Clear;
+    run()
+}
+
+/// Run `run` (a script command run for a client's connection) with a take of
+/// the gate alone that would wait for scripts running beside others sent
+/// back instead, not run ([`alone_after_scripts_beside`]); and whether it
+/// was. Its reply is then `pause::HELD_IN_GATE`, which `execute_command`
+/// takes as a command that has not run.
+#[cfg(feature = "lua")]
+pub fn sending_back_for_scripts_beside<T>(run: impl FnOnce() -> T) -> (T, bool) {
+    // Put back however `run` ends: a panic caught above it must not leave
+    // this thread sending its commands back.
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SENDS_BACK.with(|s| s.set(self.0));
+            ALONE_WHY.with(Cell::take);
+        }
+    }
+    let restore = Restore(SENDS_BACK.with(|s| s.replace(1)));
+    let out = run();
+    let sent = SENDS_BACK.with(|s| s.get()) == 2;
+    if let Some(why) = ALONE_WHY.with(Cell::take)
+        && !sent
+    {
+        crate::stats::scripts::ran_alone(why);
+    }
+    drop(restore);
+    (out, sent)
+}
+
+/// Whether the command on this thread was sent back to wait for the scripts
+/// running beside others ([`sending_back_for_scripts_beside`]): its reply is
+/// to be `pause::HELD_IN_GATE`.
+#[cfg(feature = "lua")]
+#[cold]
+pub fn sent_back_for_scripts_beside() -> bool {
+    SENDS_BACK.with(|s| s.get() == 2)
+}
+
+/// The command gate alone, for a command that takes it alone (a script that
+/// runs alone among them), while scripts may run beside others: each holds
+/// the gate shared for as long as it runs, and a take of it waits for them.
+///
+/// It tries for the gate, waiting [`EXEC_SLICE`] at a time for a slot. If a
+/// slot is still held after that while scripts run beside others, it lets go
+/// of the slots it has taken, so that the commands of their threads go on,
+/// and waits for those scripts to end holding none, and an [`ExecWaits`]
+/// meanwhile, which holds back the scripts that come after it. Where it
+/// waits: sent back, under [`sending_back_for_scripts_beside`], for its
+/// connection to wait asleep (its reply is `pause::HELD_IN_GATE`, and it is
+/// dispatched again); here, on this thread, otherwise. One that finds
+/// another already waiting for them waits at once. `None` (`BUSY`) once
+/// `overrun` says a script has run longer than `lua-time-limit`, as a wait
+/// for any script ends.
+///
+/// Inside a command, or in a run that holds the gate closed already, it
+/// takes nothing and waits for nothing, as `command_gate::enter_alone`. A
+/// script counted among those running beside others takes it as any taker
+/// does, waiting in the gate for what holds it.
+///
+/// What each holds. A taker that waits here for the count is not counted
+/// itself, and holds no slot of the gate, no turn of a tag and no key's
+/// lock: only an [`ExecWaits`], which keeps scripts not yet counted from
+/// being counted. A script that is counted runs on its own thread from its
+/// count to its end, and takes the gate as any taker does, in index order;
+/// on its way it waits only for a walk, the shared VM's script, a handoff
+/// and the slots of the gate, each of which is let go of when what holds it
+/// ends or runs past `lua-time-limit`. The count comes to 0 when the scripts
+/// counted end, and once a waiter has waited [`HOLD_AFTER`] no new one is
+/// counted ([`LONG_WAITERS`]).
+#[cfg(feature = "lua")]
+pub fn alone_after_scripts_beside(
+    slice: Duration,
+    overrun: fn() -> bool,
+) -> Option<crate::command_gate::AloneGuard> {
+    // Inside a command, or a run with the gate closed: nothing to wait for.
+    // A script counted among those running beside others, which runs alone
+    // after all (`lua-parallel-scripts` changed since it was counted),
+    // takes the gate as any taker does.
+    if !crate::command_gate::closes_here() || COUNTED_HERE.with(Cell::get) {
+        return crate::command_gate::enter_alone_unless(slice, overrun);
+    }
+    let slice = slice.min(EXEC_SLICE);
+    let mut waits: Option<ExecWaits> = None;
+    loop {
+        if (waits.is_none() && EXECS_WAITING.load(Ordering::SeqCst) == 0) || !others_beside() {
+            let mut beside = false;
+            let alone = crate::command_gate::enter_alone_unless(slice, || {
+                if overrun() {
+                    return true;
+                }
+                beside = others_beside();
+                beside
+            });
+            if alone.is_some() {
+                CARRIED.with(|c| {
+                    if let Some(waits) = c.borrow().as_ref() {
+                        waits.release();
+                    }
+                });
+            }
+            if alone.is_some() || !beside {
+                return alone;
+            }
+        }
+        if overrun() {
+            return None;
+        }
+        if SENDS_BACK.with(|s| s.get()) != 0 {
+            SENDS_BACK.with(|s| s.set(2));
+            return None;
+        }
+        let waits = waits.get_or_insert_with(ExecWaits::begin);
+        while others_beside() && !overrun() {
+            let _ = waits.until_long();
+            std::thread::sleep(EXEC_SLICE);
+        }
+        waits.unlong();
+    }
+}
+
+/// [`script_turn`], unless a script has run longer than `lua-time-limit`
+/// while this waits: `None`, and the script is answered `BUSY`, as every
+/// other client's command is then. Taken at once, as nearly always, it
+/// costs what `script_turn` does.
+#[cfg(feature = "lua")]
+pub async fn script_turn_unless_busy(tags: &ScriptTags<'_>) -> Option<ScriptTurn> {
+    let turn = script_turn(tags);
+    tokio::pin!(turn);
+    tokio::select! {
+        biased;
+        turn = &mut turn => return Some(turn),
+        () = std::future::ready(()) => {}
+    }
+    unless_busy(turn).await
+}
+
+/// `turns`, unless a script runs past `lua-time-limit` meanwhile: looked at
+/// every [`BUSY_LOOK`].
+#[cfg(feature = "lua")]
+async fn unless_busy<T>(
+    mut turns: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+) -> Option<T> {
+    loop {
+        tokio::select! {
+            turn = &mut turns => return Some(turn),
+            () = tokio::time::sleep(BUSY_LOOK) => {
+                if crate::commands::running_script_is_over_its_time_limit() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// How often a wait for the turns of a script's tags looks whether a script
+/// has run past `lua-time-limit` ([`unless_busy`]).
+#[cfg(feature = "lua")]
+const BUSY_LOOK: Duration = Duration::from_millis(20);
 
 /// Whether `cmd` is the command that switches this on or off. It is run
 /// with the command gate held alone.

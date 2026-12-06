@@ -331,7 +331,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   does not hold (`<cluster-config-file>.not-held`) and read back at
   start-up. Each master keeps, per slot, the epoch of the claim that gave
   the slot to its owner (`<cluster-config-file>.came-at`, with each slot's
-  owner, written, synced, before the saves of `nodes.conf`; a slot it does
+  owner, written, synced, before each save puts `nodes.conf` in place, in two copies,
+  each save over the older one in place; a slot it does
   not have with that owner is taken to have come at the owner's config
   epoch). Asked for its vote, a master refuses it to a replica that claims
   a slot of its master at an older epoch than the slot came to the master
@@ -813,6 +814,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Replication: a replica with `appendfsync always` or
+  `aof-ack-after-write yes` acknowledges an offset once its AOF holds the
+  records up to it.** Its `REPLCONF ACK` (after each batch it applies, in
+  answer to `REPLCONF GETACK`, once a second, and the first after a sync
+  with its master) carries the offset of the stream its AOF holds: written
+  to the file, and under `appendfsync always` synced to disk. `WAIT` on the
+  master counts the replica by it. The replica goes on applying the stream
+  while its AOF writer writes, one write (and under `always` one sync) at a
+  time for everything applied up to then. With `aof-ack-after-write no` and
+  `appendfsync everysec` or `no`, or with the AOF off, a replica
+  acknowledges what it has applied. See "A replica's acknowledgement" in
+  docs/PERSISTENCE.md.
 - **maxmemory: what is on its way to the AOF and the replication hub is not
   counted, as in Redis.** Records queued for the AOF writer, and the buffers
   writes are copied into for the replication hub, whether full or empty,
@@ -883,14 +896,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them until the keys are deleted; a script that runs beside others under
   one of those tags is waited for first. `MIGRATE ... COPY` takes the tags'
   locks only.
-- **Transparent huge pages are off for the process by default, as in Redis
+- **Transparent huge pages are off by default for all of the process's
+  memory but the blocks of vector indexes, which ask for them
   (`disable-thp yes`, #1102).** A huge page is resident whole however little
   of it is in use, and a host whose `transparent_hugepage/enabled` is
-  `always` backs every mapping so. mimalloc, the allocator of the builds with
-  Lua, is built not to ask for huge pages for its memory. `disable-thp no`
-  leaves the host's setting in effect; it is read at startup, and `CONFIG GET
-  disable-thp` shows it. `benchmarks/1.3.0/regressions` suite 58 checks RSS
-  against `used_memory` for #1102's datasets on both builds.
+  `always` backs every mapping so. The value slabs ask for no huge pages, and
+  mimalloc, the allocator of the builds with Lua, is built not to ask for
+  them for its memory. On Linux 6.18 and later the server sets
+  `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED`; on an older
+  kernel it sets nothing where the host gives huge pages only to memory that
+  asks (`madvise` or `never`), and turns them off for the whole process,
+  vector index blocks included, where the host gives them unasked (`always`)
+  or its settings cannot be read. The server logs at startup which of these
+  it took, and why. `disable-thp no` leaves the host's setting in effect; it is read at
+  startup, and `CONFIG GET disable-thp` shows it.
+  `benchmarks/1.3.0/regressions` suite 58 checks RSS against `used_memory`
+  for #1102's datasets on both builds. Measured on a Standard_D8s_v5 (Xeon
+  8573C, Linux 7.0) against the same code with huge pages off for the whole
+  process: RSS over `used_memory` the same on hosts set to `madvise` and to
+  `always` (200,000 4 KB values: 1.022 on the default build, 1.023-1.031 on
+  the `lua,tls` build), and filtered FLAT KNN of 1536-dimension vectors
+  (suite 51, `big` rows) 1,012-1,075 queries a second against 851-890.
 
 - **On the builds with Lua, worker threads hand mimalloc's free pages back
   to the system after a busy period (`allocator-give-back`).** Once the rate
@@ -1370,7 +1396,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   eviction never leaves a key because a client's command is at it. See
   "Scripts that keep to their keys" in
   [docs/SCRIPTS.md](docs/SCRIPTS.md); regression suite 54 records
-  yii2-redis's `Mutex` cycle.
+  yii2-redis's `Mutex` cycle. A script that runs alone, and a function,
+  waits asleep on its connection for the scripts running beside others, as
+  an `EXEC` does. A script running beside others for longer than
+  `lua-time-limit` makes other clients' commands `BUSY`, as a script
+  running alone does, and so are the commands, scripts and `EXEC`s waiting
+  for it; `SCRIPT KILL` stops it if it has not written, and answers
+  `UNKILLABLE` when every running script has. With `--io-model uring` a
+  worker running a long script reads its connections when the script ends;
+  commands that take the gate alone, such as `FLUSHALL` and `DBSIZE`, wait
+  on their thread for running scripts for at most `lua-time-limit`, and are
+  then answered `BUSY`.
 - **`lua-parallel-scripts` takes `yes`, `tags` or `no` (#1049).** `tags`
   runs beside others only scripts whose `KEYS` all carry a hash tag, as
   1.2.2 does, and never locks keys without a tag; `yes` (the default) adds
@@ -2370,6 +2406,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (76 ms before; Redis 287 ms), the copy taking 65.5 bytes a field (121
     before). `DEL` of a 3,000,000-field hash takes 196 ms (147 ms before;
     Redis 373 ms); `UNLINK` is unchanged.
+  - A table's array, and each 64 KiB chunk of its overflow groups, is a
+    memory mapping of its own once it is 64 KiB or more, unmapped when it
+    is freed, so the memory goes back to the system at once on both
+    builds. The array reaches 64 KiB at a hash's, set's or sorted set's
+    3,137th element and keeps it until the collection is below 896
+    elements. Smaller blocks, and new ones while 16,384 are mapped, come
+    from the allocator. A block the kernel refuses to unmap has its pages
+    released with `MADV_DONTNEED` and is kept, empty (a warning the first
+    time). `INFO memory` reports `mem_tables_mapped_blocks`,
+    `mem_tables_mapped_bytes` and `mem_tables_mapped_kept`. Anonymous
+    memory above an idle server's 1.5 s and 15 s after `HDEL` of every
+    field of a 1,000,000-field hash, on a D4s_v5 (default build; build
+    with Lua): 0.4 MiB (0.5); 10,000,000 fields 0.6 (0.6); `DEL` of a
+    3,000,000-field hash 0.4 (0.6). Suite 03's `hdel` row (resident memory
+    1.5 s after the `HDEL`s; limit 18.6 MiB), four runs: 15.7 to 16.7 MiB;
+    `hashdel` (after the `DEL`) 16.7 to 16.8 MiB.
   - Field TTLs are kept beside the table as before, a second copy of each
     name with its deadline: a field with a TTL costs 83 bytes more, as
     before (Redis 25). Keeping the deadline in the field's entry is a later
@@ -2689,12 +2741,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   slabs are kept to a 128th of the slabs, or to what is left below the most
   the slabs have taken before (up to an eighth). No pass starts until the
   blocks in the slabs have changed by less than a 32nd of them each second
-  for 5 seconds, and a round that sees such a change ends there; the
+  for 5 seconds, and a round that sees such a change ends there; but after a
+  delete that the writes have not filled again, a pass starts at the second
+  look in a row (100 ms apart) that finds the server quiet (fewer than 10
+  commands since the look before, no client pause, what is in the slabs no
+  more than a 320th of them lower), once until the calm seconds are next
+  met if it is cut short; and the defrag thread's own slabs count block by
+  block, so that its moves look like neither a delete nor a refill. On a
+  D4s_v5 (suite 03, 300,000 strings of 32 to 4,096 bytes, about half
+  deleted), RSS 1.5 s after the last command is 379-382 MiB from 686 MiB
+  loaded. The
   slab-waste trigger waits while a snapshot, an AOF rewrite or a backup is
   written, and after a pass that got little back or was cut short it stays
   off for 10 s, doubling up to a minute. The defrag thread now rests after
   every 100 us of work instead of every millisecond: with a millisecond,
-  `GET`/`SET` p99.9 during a pass was 1.2-1.3 ms where 1.2.2 had 0.6. New
+  `GET`/`SET` p99.9 during a pass was 1.2-1.3 ms where 1.2.2 had 0.6.
+  `active-defrag-cycle-max` applies to every pass, except that the pass
+  started right after a delete on a quiet server runs without rests until a
+  command arrives. New
   `INFO memory` fields: `value_slab_full_free_bytes`,
   `active_defrag_passes`, `active_defrag_slabs_emptied`,
   `active_defrag_last_pass_ms`. Measured on an Azure D8s_v5

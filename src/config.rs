@@ -308,7 +308,8 @@ pub struct Config {
     #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
     pub allocator_give_back: bool,
 
-    /// Turn transparent huge pages off for the process at startup (Redis
+    /// Turn transparent huge pages off at startup for all of the process's
+    /// memory but what asks for them, the blocks of vector indexes (Redis
     /// `disable-thp`; see `memory_use::disable_thp`). On unless switched
     /// off; startup only.
     #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
@@ -324,8 +325,9 @@ pub struct Config {
     #[arg(long, default_value_t = 20)]
     pub active_defrag_threshold_lower: u32,
 
-    /// The most of one core active defrag uses, a percentage (Redis
-    /// `active-defrag-cycle-max`).
+    /// The most of one core an active defrag pass uses, a percentage (Redis
+    /// `active-defrag-cycle-max`); the pass started right after a delete on
+    /// a quiet server runs without rests until a command arrives.
     #[arg(long, default_value_t = 10)]
     pub active_defrag_cycle_max: u32,
 

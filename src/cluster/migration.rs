@@ -2649,11 +2649,7 @@ fn save_handovers(cluster: &ClusterState) -> std::io::Result<()> {
         (lines.join("\n") + "\n" + HANDOVERS_END + "\n").as_bytes(),
     )?;
     std::fs::rename(&tmp, &path)?;
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = std::fs::File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
+    crate::cluster::persist::sync_side_file_dir(&path);
     Ok(())
 }
 
@@ -3167,11 +3163,7 @@ pub(super) fn save_imports(cluster: &ClusterState) {
             .and_then(|()| std::fs::rename(&tmp, &path))
             .map(|()| {
                 // The rename too, where the system allows it.
-                if let Some(dir) = path.parent()
-                    && let Ok(dir) = std::fs::File::open(dir)
-                {
-                    let _ = dir.sync_all();
-                }
+                crate::cluster::persist::sync_side_file_dir(&path);
             })
     };
     if let Err(e) = written {

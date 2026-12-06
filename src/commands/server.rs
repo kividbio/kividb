@@ -431,6 +431,9 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
             "ERR CONFIG SET failed (possibly related to argument 'appendonly') - Unable to turn on AOF: {e}"
         ));
     }
+    // Until its checkpoint completes, the log does not describe the
+    // dataset: a replica acknowledges nothing new of its master's stream.
+    crate::aof::log_set_apart();
     crate::aof::set_aof_enabled(true);
     crate::aof::failpoint("aof-enabling");
     // Redis CONFIG SET appendonly yes rewrites before OK. Returning first
@@ -5429,6 +5432,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 // measured against — as distinct from what the operating
                 // system has given it, which is the RSS below.
                 let (used, peak) = crate::commands::memory::used_and_peak();
+                // Read next to `used_memory`: what `maxmemory` is measured
+                // against is the one less the other, and memory on its way
+                // to the AOF and the replicas moves between the two as it is
+                // queued, copied and written.
+                let not_counted = crate::memory_use::not_counted();
                 let (frag_ratio, frag_bytes) = crate::commands::memory::fragmentation(rss, used);
                 // What the server had allocated before any data; KiviDB
                 // counts no other overhead apart from the dataset.
@@ -5464,6 +5472,20 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!(
                     "value_slab_pool_bytes:{}\r\n",
                     crate::value_slab::pool_slab_bytes()
+                ));
+                // The large collections' arrays and arena chunks that are
+                // mappings of their own (`collection_table::MAPPED_MIN`).
+                out.push_str(&format!(
+                    "mem_tables_mapped_blocks:{}\r\n",
+                    crate::collection_table::mapped_arrays()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_bytes:{}\r\n",
+                    crate::collection_table::mapped_bytes()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_kept:{}\r\n",
+                    crate::collection_table::mapped_kept()
                 ));
                 // Times freed memory was given back to the system after a
                 // large fall in what is allocated (#753).
@@ -5550,10 +5572,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!("mem_fragmentation_bytes:{frag_bytes}\r\n"));
                 // What a snapshot being written keeps alive (#284): in
                 // Redis, the forked child's, outside `used_memory` altogether.
-                out.push_str(&format!(
-                    "mem_not_counted_for_evict:{}\r\n",
-                    crate::memory_use::not_counted()
-                ));
+                out.push_str(&format!("mem_not_counted_for_evict:{not_counted}\r\n"));
                 // What the backlog has allocated, as Redis reports it (it
                 // was 0, #152): not counted against `maxmemory`, and part
                 // of `mem_not_counted_for_evict`.

@@ -128,7 +128,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--maxmemory <bytes>` | `0` (unlimited) | Memory limit, on what the process has allocated (`used_memory`) less `mem_not_counted_for_evict`. As in Redis, the replicas' output queues are not counted (they are bounded by `repl-replica-max-backlog-bytes`). Unlike Redis, the replication backlog is not counted either (it is bounded by `repl-backlog-size`, 64 MB by default where Redis's is 1 MB, and deleting keys gives none of it back): both are in `mem_not_counted_for_evict`, and in `used_memory`. Nor are writes on their way to the AOF (`mem_aof_buffer`), nor the buffers writes are copied into for the replication hub, whether full or empty: up to a cap of an eighth of `maxmemory`, 64 MB at least (half of `maxmemory` when it is under 128 MB), and besides the cap, for the hub only, the 4 MB of buffer room it has while it keeps up (what it keeps empty for the writes to come is let go of after a second with no writes); past the cap the rest is counted, and writes that find memory over the limit are refused with OOM rather than keys evicted, until the AOF or replication catches up. Those refusals are logged as such, with what is in flight and the cap, and counted in `oom_refused_queues_behind` (`INFO stats`, reset by `CONFIG RESETSTAT`) as well as in `errorstat_OOM`; keys may be left to evict meanwhile. A disk that does not keep up with the AOF while there is no limit can leave far more than the cap queued when a limit is first set: writes are refused until it drains. Scripts and `MULTI`/`EXEC` look at memory once, when they start, as in Redis: one that starts under the limit is not refused for memory part-way, and nothing is evicted while it runs. In all, memory in use can reach `maxmemory` plus the replication backlog (`repl-backlog-size`), plus what is queued for the AOF and replication up to its cap and the hub's 4 MB of buffer room, plus the replicas' queues and what a snapshot being written holds: size a container for that. A replica leaves eviction to its master, as Redis's replicas do (`replica-ignore-maxmemory yes`) |
 | `--maxmemory-policy` | `noeviction` | What happens at the limit: `noeviction`, or the `allkeys-*` / `volatile-*` eviction policies (`kividb --help` lists them) |
 | `--key-access-tracking <yes\|no>` | `no` | `yes` keeps when each key was last used, and how often, under every `maxmemory-policy`, so that `OBJECT IDLETIME`, `OBJECT FREQ` and `RESTORE ... IDLETIME` work under `noeviction` as in Redis. It costs about 1.8 to 3.3% more instructions on a pipelined `GET` or `SET` (2.0% at the median), about 0.7% unpipelined, and no memory. `no` records only under an LRU, LFU or LRM policy. Changeable with `CONFIG SET` |
-| `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process, as in Redis; startup only (see [Resident memory](#resident-memory)) |
+| `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process but for the blocks of vector indexes, which ask for them; startup only (see [Resident memory](#resident-memory)) |
 | `--allocator-give-back <yes\|no>` | `yes` | Give free memory back to the system once the server is idle (see [Resident memory](#resident-memory)). Changeable with `CONFIG SET` |
 | `--loglevel` | `info` | `debug`, `verbose`, `notice` (or `info`), `warning`, `nothing` |
 | `--logfile <path>` | standard error | Write the log to a file |
@@ -302,9 +302,11 @@ default) moves values out of the sparsest slabs so that they empty and their pag
 the system: the slabs a quarter free and more, and the full ones with at least
 `active-defrag-full-slab-free-percent` of their blocks free. What it moves goes into the room
 of the other slabs of its size first, and only then into new slabs. It runs on a thread of its
-own, at most `active-defrag-cycle-max` per cent of one core, resting after every 100 us of
-work, and lets go of a shard between batches, so a command waits for at most one batch of
-moves.
+own and lets go of a shard between batches, so a command waits for at most one batch of moves.
+Every pass uses at most `active-defrag-cycle-max` per cent of one core, resting after every
+100 us of work, except that the pass started right after a delete on a quiet server runs without
+rests until a command arrives (from then on it rests until 20 ms pass with no command, and
+throughout a snapshot, an AOF rewrite, a backup or a client pause).
 
 A pass starts when either of two triggers is met, and stops when the waste is under half of
 both:
@@ -316,7 +318,7 @@ both:
 | `active-defrag-slab-waste-percent` | `10` | or the free room inside the slabs is more than this many per cent of them ... (`0` turns this trigger off) |
 | `active-defrag-slab-waste-bytes` | `16mb` | ... and more than this many bytes |
 | `active-defrag-full-slab-free-percent` | `12` | a full slab is emptied when at least this many per cent of its blocks are free (`0` or `100`: full slabs are left alone) |
-| `active-defrag-cycle-max` | `10` | the most of one core it uses, a percentage |
+| `active-defrag-cycle-max` | `10` | the most of one core a pass uses, a percentage (all but the pass started right after a delete on a quiet server, which runs without rests until a command arrives) |
 
 The slab-waste trigger counts free blocks only: the end of a slab that no block fits in (1,120
 bytes of a slab of 1,952-byte blocks) is no room any pass gets back.
@@ -324,7 +326,18 @@ bytes of a slab of 1,952-byte blocks) is no room any pass gets back.
 No pass starts until the bytes of the blocks in the slabs have changed by less than a 32nd of
 the slabs each second for 5 seconds in a row (a large delete, or its refill: the writes take
 the free room themselves), and a round that sees such a change while it runs (it looks every
-10 ms, or every 20 times as long as its last look took, if longer) ends there, with its pass; the next pass then waits for 5 calm seconds again. A round
+10 ms, or every 20 times as long as its last look took, if longer) ends there, with its pass; the next pass then waits for 5 calm seconds again.
+After a delete that the writes have not filled again (what is in the slabs has not grown back by
+a 32nd of them), a pass does not wait for the 5 calm seconds: it starts at the second look in a
+row that finds the server quiet (the thread looks every 100 ms while a delete waits for that):
+fewer than 10 commands since the look before, nothing waiting to be freed in the background, no
+client pause in progress, and what is in the slabs fallen by less than a 320th of them since the
+look before. While commands keep coming, the 5 calm seconds apply. Once such a pass is cut short,
+the next one waits for the 5 calm seconds again. The defrag thread's own slabs count block by
+block in these bytes, so the values a pass moves look like neither a delete nor a refill. In the
+1.3.0 benchmark suite `03-give-back` (300,000 strings of 32 to 4,096 bytes and 50 hashes, about
+half the strings deleted, a quarter rewritten and half the hashes deleted, on an Azure D4s_v5),
+RSS 1.5 s after the last command is 379-382 MiB, from 686 MiB loaded. A round
 moves values out of a set of slabs in one look through the keys; what it puts in new slabs is
 held twice until the round ends, so a round takes at most a 128th of the slabs' size in new
 slabs (at least 1 MiB), or what is left below the most the slabs have taken before, up to an
@@ -348,7 +361,12 @@ snapshot being written), `active_defrag_passes`, `active_defrag_slabs_emptied` a
 to 0.
 
 Persistence (snapshots and the AOF) is described in [PERSISTENCE.md](PERSISTENCE.md),
-including `rdbcompression` (default `no`; `yes` writes snapshots compressed, which 1.2 cannot read) and the
+including when a write is acknowledged under `appendfsync` and `aof-ack-after-write`, on a
+master and on a replica: a replica with `appendfsync always` or `aof-ack-after-write yes`
+acknowledges an offset to its master (what `WAIT` counts) once its AOF holds the records up to
+it, synced under `always`; with `aof-ack-after-write no` and `everysec` or `no`, once it has
+applied them ([A replica's acknowledgement](PERSISTENCE.md#a-replicas-acknowledgement)). Also
+`rdbcompression` (default `no`; `yes` writes snapshots compressed, which 1.2 cannot read) and the
 `kividb kdb-decompress <in> <out>` and `kividb kdb-compress <in> <out>` tools, which convert a
 snapshot between the compressed form and the plain one KiviDB 1.2 reads (refusing an input the
 server would not load, and an existing output unless `--force` is given).
@@ -360,14 +378,76 @@ server would not load, and an existing output unless `--force` is given).
 process holds. RSS holds besides the binary's own pages (about 15 MB), the threads' stacks,
 the free room of the slabs, and free memory the allocator keeps.
 
-**Transparent huge pages** are off for the process by default (`disable-thp yes`, as in
-Redis). A huge page is two MiB resident whole as soon as one byte of it is touched, however
-little of it is in use, and a host whose `/sys/kernel/mm/transparent_hugepage/enabled` is
-`always` backs every mapping so. mimalloc, the allocator of the builds with Lua, is built not to
-ask for huge pages for its memory (where the setting is `madvise`, none of the process's memory
-is in huge pages). `disable-thp no` leaves the host's setting in effect. It is read at startup
-only: `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as
-immutable.
+**Transparent huge pages** are off by default for all of the process's memory but the blocks
+of vector indexes, which ask for them (`disable-thp yes`). A huge page is two MiB resident
+whole as soon as one byte of it is touched, however little of it is in use, and a host whose
+`/sys/kernel/mm/transparent_hugepage/enabled` is `always` backs every mapping so. The value
+slabs ask for no huge pages, and mimalloc, the allocator of the builds with Lua, is built not to
+ask for them for its memory. The blocks of a FLAT or HNSW index do ask: a block of 2 MiB or
+more asks (`MADV_HUGEPAGE`) when it is allocated, and smaller blocks, past the first few of an
+index, are cut from chunks of whole huge pages, each of which is collapsed (`MADV_COLLAPSE`)
+once the blocks over it are all in use. A KNN reads vectors from all over these blocks, and in
+4 KiB pages nearly every vector costs a page-table walk: filtered FLAT KNN of 1536-dimension
+vectors (`benchmarks/1.3.0/regressions` suite 51, `big` rows) answers 17-21 % more queries a
+second with them than with huge pages off for the whole process. A block of 2 MiB or more that
+is only partly filled can be resident in full, so an index with few vectors of many dimensions
+can hold up to about 2 MiB more resident memory than in 4 KiB pages; the block is counted in
+`used_memory` at its size.
+
+How the server does this depends on the kernel:
+
+- Linux 6.18 and later: `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED`, whatever
+  the host's setting. Huge pages are then given only to the ranges that ask for them.
+- An older kernel, on a host that gives huge pages only to memory that asks (`madvise`, which
+  is Ubuntu's default, or `never`; and no page size under `hugepages-<size>kB/enabled` set to
+  `always`): nothing is set, which comes to the same.
+- An older kernel, on a host that gives huge pages to memory that does not ask (`always`, which
+  some distributions ship, or a page size set to `always`), or whose settings cannot be read:
+  huge pages are off for the whole process, the vector index blocks included.
+
+The server logs at startup which of these it took, and why. The host's setting is read at
+startup only: on a kernel before 6.18, a host switched to `always` after the server started
+gives its heap huge pages until the server is restarted. An operator who asks the allocator
+for huge pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` on the default build,
+`MIMALLOC_LARGE_OS_PAGES=1` on the builds with Lua) gets them for the heap too, except where
+the whole process has them off.
+
+`disable-thp no` leaves the host's setting in effect. It is read at startup only:
+`CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as immutable.
+
+**The arrays of large collections** go back to the system as soon as they are freed. A large
+hash, set or sorted set (`OBJECT ENCODING` `hashtable` or `skiplist`) keeps its elements in a
+table: an array of slots, and overflow groups in chunks of up to 64 KiB. An array or chunk of
+64 KiB or more is a memory mapping of its own, with no transparent huge pages, unmapped when
+it is freed, on whichever thread frees it, on both builds and whatever the allocator's
+settings. The array reaches 64 KiB at the collection's 3,137th element and keeps that size
+until the collection is under an eighth full, below 896 elements; a resize then frees it.
+Deleting the key frees all of them. `used_memory` counts each at its size.
+
+Smaller arrays and chunks come from the allocator, and so do new ones while 16,384 are mapped
+(a quarter of the kernel's default `vm.max_map_count`), until mapped ones are freed. glibc
+maps a block of 128 KiB or more itself, and freeing one raises that size (up to 32 MiB); a
+smaller block comes from the heap of the thread that allocates it, and once freed stays there
+as free memory, which `malloc_trim` does not hand back from a thread's heap. mimalloc keeps a
+block freed on another thread (a deleted key is freed on `lazyfree`'s) with the heap of the
+thread that allocated it.
+
+If the kernel refuses to unmap a block (taking out part of a merged mapping needs one more
+mapping, which `vm.max_map_count` can refuse), its pages are released with `MADV_DONTNEED` and
+the empty mapping is kept: it leaves `used_memory` and keeps its place among the 16,384. A
+warning is logged the first time. `INFO memory` reports `mem_tables_mapped_blocks` (mappings
+held, kept ones included), `mem_tables_mapped_bytes` (bytes of the mapped arrays and chunks in
+use) and `mem_tables_mapped_kept` (mappings kept after a refused unmap).
+
+Anonymous memory (`RssAnon`) above an idle server's, 1.5 s and 15 s after the command, measured
+on a `Standard_D4s_v5` with `--threads 2`, default build (build with Lua): `HDEL` of every
+field of a 1,000,000-field hash 0.4 MiB (0.5), of a 10,000,000-field hash 0.6 MiB (0.6), `DEL`
+of a 3,000,000-field hash 0.4 MiB (0.6).
+
+**The slabs' free room** goes back to the system through active defrag (see above): an empty
+slab's pages at once, and the free blocks inside slabs that still hold values once a pass has
+moved those values out. After a delete on a quiet server that is within about a second of the
+last command; under writes, after 5 seconds without a large delete or refill.
 
 **Free memory** goes back to the system with `allocator-give-back` (on by default). On the
 default build (glibc) a thread trims the allocator once the server is idle, after a large fall

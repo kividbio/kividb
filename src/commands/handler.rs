@@ -395,10 +395,16 @@ fn not_allowed_from_script(name: &str, sub: Option<&[u8]>) -> bool {
 }
 
 /// The `BUSY` reply to a command refused while a script runs: it names
-/// `FUNCTION KILL` while a function runs, as Redis's does (#562).
+/// `FUNCTION KILL` while a function runs, as Redis's does (#562). With Lua,
+/// a script sent back from the gate to wait asleep for the scripts running
+/// beside others (`tag_locks::alone_after_scripts_beside`) is not refused:
+/// it has not run (`pause::HELD_IN_GATE`), and is dispatched again.
 fn busy_reply() -> Vec<u8> {
     #[cfg(feature = "lua")]
     {
+        if crate::tag_locks::sent_back_for_scripts_beside() {
+            return crate::pause::HELD_IN_GATE.to_vec();
+        }
         crate::commands::lua::busy_reply()
     }
     #[cfg(not(feature = "lua"))]
@@ -817,7 +823,9 @@ fn count_script_alone(cmd: &[&[u8]], name: &str, tag_locks: bool, in_another: bo
             ScriptKeys::Tagged => Alone::NotQuick,
         }
     };
-    crate::stats::scripts::ran_alone(why);
+    // Counted once it has run: not for a dispatch sent back to wait for
+    // the scripts running beside others (`tag_locks::counts_alone`).
+    crate::tag_locks::counts_alone(why);
 }
 
 /// For a script held to a hash tag: the refusal of a `SORT` or `SORT_RO`
@@ -2592,11 +2600,15 @@ fn gate_alone_or_walk(
             .map(|gate| (Some(gate), None, None));
     }
     if walks {
-        let walk = crate::tag_locks::walk();
+        // Not past `lua-time-limit`: see `tag_locks::walk_unless`.
+        let walk = crate::tag_locks::walk_unless(slice, overrun)?;
         return crate::command_gate::enter_unless(slice, overrun)
             .map(|gate| (Some(gate), None, Some(walk)));
     }
-    crate::command_gate::enter_alone_unless(slice, overrun).map(|alone| (None, Some(alone), None))
+    // Not holding slots of the gate while scripts that run beside others
+    // hold theirs: see `tag_locks::alone_after_scripts_beside`.
+    crate::tag_locks::alone_after_scripts_beside(slice, overrun)
+        .map(|alone| (None, Some(alone), None))
 }
 
 /// The command to the clients in `MONITOR`, unless it is resuming or is an

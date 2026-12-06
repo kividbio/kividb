@@ -130,6 +130,10 @@ pub struct ReplState {
     /// What this node's hub last reported as held for its replicas and not
     /// counted against `maxmemory` (`memory_use::set_replica_queued`).
     pub replica_queued_memory: AtomicU64,
+    /// The queues of the replicas the hub has, and of those it has let go
+    /// of while they still hold anything: what
+    /// [`ReplState::publish_replica_queued`] reads. Kept by the hub.
+    replica_queues: parking_lot::Mutex<Vec<Arc<ReplicaQueue>>>,
     /// Monotonic replication epoch. Bumped every time this node's replication
     /// *intent* changes — a new `REPLICAOF <host> <port>` (via
     /// [`Self::begin_replication_epoch`], called by `start_replica` itself) or a
@@ -284,6 +288,12 @@ pub struct ReplState {
     /// Mirror of `resync_point.is_some()`, for the write path: a write made
     /// here by a client takes the dataset off the stream it was following.
     pub has_resync_point: AtomicBool,
+    /// Replica side: how far this node's AOF is known to hold the stream it
+    /// follows, while its acknowledgements wait for the AOF; `None` when not
+    /// known. Kept by a session for the next, which carries it over if it
+    /// continues this one on the same stream (a partial resync), and taken
+    /// away by any session. In memory only: a process starts without it.
+    pub aof_holds: parking_lot::Mutex<Option<AofHolds>>,
     /// Replica side: held while a batch of the master's commands is applied
     /// and the resync point moved past them, and by a save that records the
     /// point beside the dataset. Holding it means: the dataset is exactly the
@@ -569,6 +579,44 @@ pub fn unix_ms() -> u64 {
 }
 
 impl ReplState {
+    /// Say what is queued for the replicas and not yet written to their
+    /// sockets, which is not counted against `maxmemory`
+    /// (`memory_use::set_replica_queued`): the longest of their queues
+    /// ([`ReplicaQueue::memory`]), each replica being queued the same
+    /// payloads. Said by whatever changes a queue, as soon as it has: the
+    /// hub once it has queued a payload, a forwarder once it has written a
+    /// batch ([`QueueRx::written`]).
+    pub fn publish_replica_queued(&self) {
+        let queues = self.replica_queues.lock();
+        self.publish_queued(&queues);
+    }
+
+    /// [`Self::publish_replica_queued`], the hub's queues being `queues`:
+    /// kept as the list the forwarders read.
+    fn publish_hub_queues<'a>(&self, queues: impl Iterator<Item = &'a Arc<ReplicaQueue>> + Clone) {
+        let mut listed = self.replica_queues.lock();
+        let same = listed.len() == queues.clone().count()
+            && listed
+                .iter()
+                .zip(queues.clone())
+                .all(|(listed, queue)| Arc::ptr_eq(listed, queue));
+        if !same {
+            listed.clear();
+            listed.extend(queues.cloned());
+        }
+        self.publish_queued(&listed);
+    }
+
+    /// Under the lock of the list, so that the last figure said is the
+    /// last read.
+    fn publish_queued(&self, queues: &[Arc<ReplicaQueue>]) {
+        let queued = queues.iter().map(|queue| queue.memory()).max().unwrap_or(0);
+        crate::memory_use::set_replica_queued(queued as usize);
+        if self.replica_queued_memory.load(Ordering::Relaxed) != queued {
+            self.replica_queued_memory.store(queued, Ordering::Relaxed);
+        }
+    }
+
     pub fn new_master() -> Self {
         Self {
             role: RwLock::new("master".into()),
@@ -597,6 +645,7 @@ impl ReplState {
             stream_taps: std::sync::atomic::AtomicUsize::new(0),
             taps: RwLock::new(Vec::new()),
             replica_queued_memory: AtomicU64::new(0),
+            replica_queues: parking_lot::Mutex::new(Vec::new()),
             repl_generation: AtomicU64::new(0),
             dataset_commit: parking_lot::Mutex::new(()),
             master_addr: RwLock::new(None),
@@ -642,6 +691,7 @@ impl ReplState {
             sync_partial_err: AtomicU64::new(0),
             resync_point: parking_lot::Mutex::new(None),
             has_resync_point: AtomicBool::new(false),
+            aof_holds: parking_lot::Mutex::new(None),
             apply_lock: parking_lot::Mutex::new(()),
             flush_before_load: AtomicBool::new(true),
             repl_id2: RwLock::new(None),
@@ -2122,6 +2172,18 @@ fn save_dataset_with(
     Ok(())
 }
 
+/// How far a replica's AOF is known to hold a stream (`ReplState::aof_holds`).
+#[derive(Debug, Clone)]
+pub struct AofHolds {
+    /// The stream's replication id.
+    pub repl_id: String,
+    /// The offset up to which the AOF holds the stream's records.
+    pub offset: u64,
+    /// Whether they were synced to disk (`appendfsync always`), not only
+    /// written to the file.
+    pub synced: bool,
+}
+
 /// The resync point saved beside `dump.kdb`, if it was saved for the dump
 /// this process loaded, `loaded` being that dump's fingerprint
 /// ([`load_dump`]). The caller must also know that the dataset in memory is
@@ -2477,13 +2539,39 @@ impl ReplicaQueue {
 pub struct QueueRx {
     rx: Option<mpsc::UnboundedReceiver<ReplPayload>>,
     queue: Arc<ReplicaQueue>,
+    /// Where what the queues hold is said
+    /// ([`ReplState::publish_replica_queued`]): once a batch is written, and
+    /// once this is dropped ([`Self::publishing_to`]).
+    state: std::sync::Weak<ReplState>,
+    /// The payloads of the batch being copied ([`Self::batch`]), its room
+    /// kept from one batch to the next.
+    payloads: Vec<ReplPayload>,
 }
+
+/// The room [`QueueRx`] keeps for a batch's payloads, at most: a burst of
+/// small payloads does not leave a large list behind.
+const BATCH_PAYLOADS_KEPT: usize = 1024;
 
 impl QueueRx {
     pub fn new(rx: mpsc::UnboundedReceiver<ReplPayload>, queue: Arc<ReplicaQueue>) -> Self {
         Self {
             rx: Some(rx),
             queue,
+            state: std::sync::Weak::new(),
+            payloads: Vec::new(),
+        }
+    }
+
+    /// Say what the queues hold to `state` once a batch is written
+    /// ([`Self::written`]) and once this is dropped.
+    pub fn publishing_to(mut self, state: &Arc<ReplState>) -> Self {
+        self.state = Arc::downgrade(state);
+        self
+    }
+
+    fn publish(&self) {
+        if let Some(state) = self.state.upgrade() {
+            state.publish_replica_queued();
         }
     }
 
@@ -2497,13 +2585,98 @@ impl QueueRx {
             None => Err(mpsc::error::TryRecvError::Disconnected),
         }
     }
+
+    /// The forwarder's next batch for the replica's socket: `first`, and
+    /// the payloads queued behind it up to `max` bytes, copied into one
+    /// buffer of exactly their size. The buffer is part of the queue until
+    /// [`Self::written`], as the payloads were: left out of what
+    /// `maxmemory` is measured against, and held to the replica's limits.
+    /// While it is filled, the payloads and the buffer both exist, and both
+    /// are left out ([`InFlightCopy`]); the payloads are let go of before
+    /// the buffer is counted with the queue alone.
+    pub fn batch(&mut self, first: ReplPayload, max: usize) -> StreamBatch {
+        let mut len = first.len();
+        let mut payloads = std::mem::take(&mut self.payloads);
+        payloads.push(first);
+        let mut closed = false;
+        while len < max {
+            match self.try_recv() {
+                Ok(payload) => {
+                    len += payload.len();
+                    payloads.push(payload);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        let held: u64 = payloads
+            .iter()
+            .map(|payload| ReplicaQueue::held_for(payload.len()))
+            .sum();
+        let copying = InFlightCopy::new(len);
+        let mut buf = Vec::with_capacity(len);
+        for payload in &payloads {
+            buf.extend_from_slice(payload);
+        }
+        payloads.clear();
+        if payloads.capacity() <= BATCH_PAYLOADS_KEPT {
+            self.payloads = payloads;
+        }
+        drop(copying);
+        StreamBatch { buf, held, closed }
+    }
+
+    /// A batch of `len` bytes, whose payloads held `held`
+    /// ([`StreamBatch`]), has been written or given up, and freed: taken off
+    /// the queue, and said at once ([`ReplState::publish_replica_queued`]).
+    pub fn written(&self, len: usize, held: u64) {
+        self.queue.taken(len, held);
+        self.publish();
+    }
+}
+
+/// What [`QueueRx::batch`] copies out of a replica's queue.
+pub struct StreamBatch {
+    /// The payloads' bytes, in order: as much room as that.
+    pub buf: Vec<u8>,
+    /// The memory the payloads took while queued
+    /// ([`ReplicaQueue::held_for`] of each).
+    pub held: u64,
+    /// The hub's end of the queue is gone: nothing more will come.
+    pub closed: bool,
+}
+
+/// A copy of part of the stream on its way to the replicas, made while
+/// another copy of it is left out of what `maxmemory` is measured against:
+/// left out too, from just before it is allocated until it is the only
+/// copy, or is counted out with a replica's queue
+/// (`memory_use::in_flight`). Counted out on the thread that makes it, back
+/// in on the thread that drops it; the sum over the threads is exact.
+pub struct InFlightCopy(usize);
+
+impl InFlightCopy {
+    pub fn new(bytes: usize) -> Self {
+        crate::memory_use::in_flight(crate::memory_use::Queue::Hub, bytes as isize);
+        InFlightCopy(bytes)
+    }
+}
+
+impl Drop for InFlightCopy {
+    fn drop(&mut self) {
+        crate::memory_use::in_flight(crate::memory_use::Queue::Hub, -(self.0 as isize));
+    }
 }
 
 impl Drop for QueueRx {
     fn drop(&mut self) {
-        // The queue's contents first, then the word that they are gone.
+        // The queue's contents first, then the word that they are gone,
+        // said at once.
         drop(self.rx.take());
         self.queue.receiver_dropped();
+        self.publish();
     }
 }
 
@@ -4171,23 +4344,21 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
             // keys for it gives nothing back (#284). All of the memory it
             // takes, not only the stream's bytes (#542). Each replica is
             // queued the same writes, shared: the longest queue is what they
-            // hold. Taken again after every message and every second.
+            // hold. Said again after every message and every second, as soon
+            // as a payload is queued, and by each forwarder as soon as it has
+            // written a batch (`ReplState::publish_replica_queued`).
             if !leaving.is_empty() {
                 leaving.retain(|queue| queue.memory() > 0);
             }
-            let queued = channel_replicas
-                .iter()
-                .map(|r| r.pending_bytes.memory())
-                .chain(leaving.iter().map(|queue| queue.memory()))
-                .max()
-                .unwrap_or(0);
-            crate::memory_use::set_replica_queued(queued as usize);
+            state.publish_hub_queues(
+                channel_replicas
+                    .iter()
+                    .map(|r| &r.pending_bytes)
+                    .chain(leaving.iter()),
+            );
             // Nor is what the backlog has allocated, bounded by
             // `repl-backlog-size`.
             crate::memory_use::set_backlog_allocated(backlog.allocated());
-            if state.replica_queued_memory.load(Ordering::Relaxed) != queued {
-                state.replica_queued_memory.store(queued, Ordering::Relaxed);
-            }
             // With no replica attached, the writes sent here only go into the
             // backlog, and nothing waits for that. Waiting on the inbox
             // between them had every write wake this thread (an eventfd write
@@ -4341,6 +4512,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     }
                 }
             };
+            // The payload a run is copied into, left out of what `maxmemory`
+            // is measured against until its replicas' queues count it out.
+            let mut copy_in_flight: Option<InFlightCopy> = None;
             // A run of writes (see `HubTx`): into the backlog at once with no
             // replica attached, without the copy a payload to share is.
             let msg = match msg {
@@ -4350,6 +4524,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         writes.give_back(run);
                         continue;
                     }
+                    // Left out from before it is made, as the run is.
+                    copy_in_flight =
+                        Some(InFlightCopy::new(ReplicaQueue::held_for(run.len()) as usize));
                     let payload: ReplPayload = Arc::from(run.as_slice());
                     writes.give_back(run);
                     HubMsg::Propagate(payload)
@@ -4777,15 +4954,40 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         state.replica_sync_max_backlog_bytes.load(Ordering::Relaxed),
                     )
                     .max(streaming_limit);
-                    for mut replica in channel_replicas.drain(..) {
+                    // The last replica is handed the hub's own reference:
+                    // once the payload is queued the hub holds none, and it
+                    // is freed as soon as the last forwarder has copied it.
+                    let len = payload.len();
+                    let last = channel_replicas.len().saturating_sub(1);
+                    let mut payload = Some(payload);
+                    for (i, mut replica) in channel_replicas.drain(..).enumerate() {
                         // Account for the payload *before* handing it over. The
                         // forwarder subtracts as soon as it has the payload, and
                         // it runs on another thread: counting afterwards let it
                         // subtract first, wrapping the counter below zero. A
                         // debug build then panicked on the addition here, which
                         // killed the hub and with it all replication.
-                        let now_pending = replica.pending_bytes.add(payload.len());
-                        if let Err(_closed) = replica.tx.send(Arc::clone(&payload)) {
+                        let now_pending = replica.pending_bytes.add(len);
+                        let queued = if i == last {
+                            payload.take().expect("handed over once")
+                        } else {
+                            Arc::clone(payload.as_ref().expect("not handed over yet"))
+                        };
+                        let sent = replica.tx.send(queued);
+                        if i == last {
+                            // Every queue has it: counted out by the queues,
+                            // and the copy let go of, before anything else is
+                            // done for the replicas.
+                            state.publish_hub_queues(
+                                alive_channels
+                                    .iter()
+                                    .map(|r: &ChannelReplica| &r.pending_bytes)
+                                    .chain(std::iter::once(&replica.pending_bytes))
+                                    .chain(leaving.iter()),
+                            );
+                            drop(copy_in_flight.take());
+                        }
+                        if let Err(_closed) = sent {
                             forget_replica(&state, replica.id);
                             log_warn!(
                                 "Replication: Channel replica {} disconnected (hub send failed)",
@@ -4796,7 +4998,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         replica
                             .progress
                             .sent
-                            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            .fetch_add(len as u64, Ordering::Relaxed);
 
                         replica.peak = replica.peak.max(now_pending);
                         let limit = if replica.syncing {
@@ -4890,6 +5092,15 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         alive_channels.push(replica);
                     }
                     channel_replicas = alive_channels;
+                    // The list of queues the forwarders read: a replica let
+                    // go of above is in `leaving`, or gone.
+                    state.publish_hub_queues(
+                        channel_replicas
+                            .iter()
+                            .map(|r| &r.pending_bytes)
+                            .chain(leaving.iter()),
+                    );
+                    drop(copy_in_flight.take());
                 }
             }
         }
@@ -7544,6 +7755,69 @@ mod replication_invariants_tests {
         queue.add(50);
         assert!(tx.send(Arc::from(&[0u8; 50][..])).is_err());
         assert_eq!(queue.memory(), 0);
+    }
+
+    /// A forwarder copies what is queued into one buffer of exactly its
+    /// size, which stays part of the queue until it is written; once it
+    /// is, what is queued for the replicas is said at once, with no
+    /// message to the hub in between.
+    #[tokio::test]
+    async fn a_written_batch_is_taken_out_of_what_is_queued_at_once() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let pending = Arc::new(ReplicaQueue::default());
+        let mut rx = QueueRx::new(register_syncing(&hub, 9012, &pending), Arc::clone(&pending))
+            .publishing_to(&state);
+        await_connected(&state, 1).await;
+        for _ in 0..3 {
+            propagate(&hub, vec![7u8; 50]);
+            barrier(&hub).await;
+        }
+        write_alone(&hub, vec![8u8; 70_000]);
+        barrier(&hub).await;
+        let queued = pending.memory();
+        assert!(queued >= 3 * ReplicaQueue::held_for(50) + ReplicaQueue::held_for(70_000));
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+
+        let first = rx.recv().await.unwrap();
+        let batch = rx.batch(first, usize::MAX);
+        assert!(!batch.closed);
+        assert_eq!(batch.buf.len() as u64, pending.bytes());
+        assert_eq!(batch.buf.capacity(), batch.buf.len());
+        assert_eq!(batch.held, pending.held());
+        assert_eq!(&batch.buf[..50], &[7u8; 50][..]);
+        assert_eq!(&batch.buf[batch.buf.len() - 70_000..], &[8u8; 70_000][..]);
+        // Until it is written, it is part of the queue.
+        assert_eq!(pending.memory(), queued);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+
+        let (len, held) = (batch.buf.len(), batch.held);
+        drop(batch);
+        rx.written(len, held);
+        assert_eq!(pending.memory(), 0);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// Dropping a forwarder's end of its queue (the forwarder ends, or is
+    /// aborted at `repl-timeout`) says at once that the queue holds nothing.
+    #[tokio::test]
+    async fn a_dropped_queue_is_taken_out_of_what_is_queued_at_once() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let pending = Arc::new(ReplicaQueue::default());
+        let rx = QueueRx::new(register_syncing(&hub, 9013, &pending), Arc::clone(&pending))
+            .publishing_to(&state);
+        await_connected(&state, 1).await;
+        propagate(&hub, vec![7u8; 50]);
+        barrier(&hub).await;
+        assert_eq!(
+            state.replica_queued_memory.load(Ordering::Relaxed),
+            pending.memory()
+        );
+        assert!(pending.memory() > 0);
+        drop(rx);
+        assert_eq!(pending.memory(), 0);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
     }
 
     #[test]

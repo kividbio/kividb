@@ -280,6 +280,14 @@ other files:
   Before 1.2 a write was acknowledged once its record was queued,
   and a hard kill could lose the last few; `aof-ack-after-write no` still
   does that, for more writes a second.
+- A replica with the AOF on and `appendfsync always` or
+  `aof-ack-after-write yes` acknowledges an offset to its master (`REPLCONF
+  ACK`, which `WAIT` counts) once its AOF holds the records up to it, synced
+  to disk under `always`. A Redis replica acknowledges what it has applied,
+  and reports what its AOF holds separately, for `WAITAOF`. With
+  `aof-ack-after-write no` and `appendfsync everysec` or `no`, or the AOF
+  off, a KiviDB replica acknowledges what it has applied, as Redis's does.
+  See [PERSISTENCE.md](PERSISTENCE.md#a-replicas-acknowledgement).
 
 **Data**
 - Keys, values, hash fields, set and sorted-set members, list elements,

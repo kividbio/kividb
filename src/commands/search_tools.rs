@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::commands::aggregate_pipeline::value_reply;
 use crate::commands::ctx::Ctx;
 use crate::resp::write::*;
 use crate::vector::filter::{self, Filter, Knn, Params, TextMatch};
@@ -41,60 +40,78 @@ pub(crate) fn rows_reply(
     rows: &[ShownRow],
     timed_out: bool,
 ) -> Vec<u8> {
-    let fields = |row: &ShownRow| -> Vec<Vec<u8>> {
-        row.iter()
-            .flat_map(|(name, value)| {
-                // A document's key, loaded as `@__key`, is a name
-                // (`key_bytes::text_of`): its reply is the key's bytes.
-                let value = if name == "__key" {
-                    resp_bulk(&crate::key_bytes::bytes_of(value))
-                } else {
-                    value_reply(value, resp)
-                };
-                [crate::commands::search::reply_name(name, valkey), value]
-            })
-            .collect()
+    use crate::resp::write::push_header;
+    let mut out: Vec<u8> = Vec::with_capacity(64 + rows.len() * 96);
+    let mut scratch = String::new();
+    // A name: a simple string for valkey-search (`reply_name`), else a bulk
+    // string.
+    let name = |out: &mut Vec<u8>, name: &str| {
+        if valkey && !name.contains(['\r', '\n']) {
+            out.push(b'+');
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        } else {
+            push_header(out, b'$', name.len());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
     };
-    let warning = if timed_out {
-        vec![resp_simple("Timeout limit was reached")]
-    } else {
-        vec![]
+    // The names and values of a row, in order.
+    let mut fields = |out: &mut Vec<u8>, row: &ShownRow| {
+        for (field, value) in row {
+            name(out, field);
+            // A document's key, loaded as `@__key`, is a name
+            // (`key_bytes::text_of`): its reply is the key's bytes.
+            if field == "__key" {
+                let bytes = crate::key_bytes::bytes_of(value);
+                push_header(out, b'$', bytes.len());
+                out.extend_from_slice(&bytes);
+                out.extend_from_slice(b"\r\n");
+            } else {
+                crate::commands::aggregate_pipeline::write_value_reply(
+                    out,
+                    value,
+                    resp,
+                    &mut scratch,
+                );
+            }
+        }
+    };
+    let warning = |out: &mut Vec<u8>| {
+        if timed_out {
+            push_header(out, b'*', 1);
+            out.extend_from_slice(b"+Timeout limit was reached\r\n");
+        } else {
+            push_header(out, b'*', 0);
+        }
     };
     if resp == 3 {
-        return resp_map_for(
-            3,
-            vec![
-                resp_simple("attributes"),
-                resp_array(vec![]),
-                resp_simple("format"),
-                resp_simple("STRING"),
-                resp_simple("results"),
-                resp_array(
-                    rows.iter()
-                        .map(|row| {
-                            resp_map_for(
-                                3,
-                                vec![
-                                    resp_simple("extra_attributes"),
-                                    resp_map_for(3, fields(row)),
-                                    resp_simple("values"),
-                                    resp_array(vec![]),
-                                ],
-                            )
-                        })
-                        .collect(),
-                ),
-                resp_simple("total_results"),
-                resp_integer(total as i64),
-                resp_simple("warning"),
-                resp_array(warning),
-            ],
-        );
+        push_header(&mut out, b'%', 5);
+        out.extend_from_slice(b"+attributes\r\n*0\r\n+format\r\n+STRING\r\n+results\r\n");
+        push_header(&mut out, b'*', rows.len());
+        for row in rows {
+            push_header(&mut out, b'%', 2);
+            out.extend_from_slice(b"+extra_attributes\r\n");
+            push_header(&mut out, b'%', row.len());
+            fields(&mut out, row);
+            out.extend_from_slice(b"+values\r\n*0\r\n");
+        }
+        out.extend_from_slice(b"+total_results\r\n");
+        out.push(b':');
+        crate::resp::write::push_decimal(&mut out, total as u64);
+        out.extend_from_slice(b"\r\n+warning\r\n");
+        warning(&mut out);
+        return out;
     }
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(rows.len() + 1);
-    out.push(resp_integer(total as i64));
-    out.extend(rows.iter().map(|row| resp_array(fields(row))));
-    resp_array(out)
+    push_header(&mut out, b'*', rows.len() + 1);
+    out.push(b':');
+    crate::resp::write::push_decimal(&mut out, total as u64);
+    out.extend_from_slice(b"\r\n");
+    for row in rows {
+        push_header(&mut out, b'*', row.len() * 2);
+        fields(&mut out, row);
+    }
+    out
 }
 
 // ── Cursors ───────────────────────────────────────────────────────────────────
