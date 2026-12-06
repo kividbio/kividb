@@ -2310,8 +2310,10 @@ fn counted_scripts_that_run_alone(io: &str) {
     let alone_before = alone(&script_counts(&mut c));
 
     std::fs::write(&hold, b"").unwrap();
-    // Each counts about 20 ms, on a key of its own: no turn is shared.
-    let held: Vec<_> = (0..6)
+    // Each counts about 20 ms, on a key of its own: no turn is shared. Three,
+    // on four workers: under io_uring a held script holds its worker, and
+    // one is left to read the `CONFIG SET`.
+    let held: Vec<_> = (0..3)
         .map(|i| {
             let sha = sha.clone();
             std::thread::spawn(move || {
@@ -2359,7 +2361,7 @@ fn counted_scripts_that_run_alone(io: &str) {
     }
     let alone_after = alone(&script_counts(&mut c));
     eprintln!(
-        "{io}: {} of the six ran alone after they were counted",
+        "{io}: {} of the three ran alone after they were counted",
         alone_after - alone_before
     );
     assert!(

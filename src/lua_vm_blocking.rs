@@ -857,6 +857,10 @@ async fn run_script(
         if crate::tag_locks::parallel_scripts()
             && let Some(tags) = crate::tag_locks::script_tags(cmd)
         {
+            // What it held from a dispatch that ran alone and was sent back
+            // is let go of first: it would hold back this very script, and
+            // the scripts holding the turns it waits for below.
+            *waited = None;
             // Its turn among the scripts of its tags is waited for here, by
             // the connection, and not inside the command: while another
             // thread's script runs, this thread serves its other
@@ -873,9 +877,6 @@ async fn run_script(
             // reads again whether keys are locked (`tag_locks::whole_keys`):
             // keys stay locked while it runs.
             let _keys_only = crate::tag_locks::count_keys_only(&tags);
-            // What it held from a dispatch that ran alone and was sent back
-            // is let go of first: it would hold back this very script.
-            *waited = None;
             // Counted among the scripts running beside others, which an
             // `EXEC` waits for asleep; or, while one does, waiting for it
             // here, asleep (#882).

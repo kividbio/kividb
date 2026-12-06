@@ -862,10 +862,12 @@ enum Ends {
     OverItsTimeLimit,
 }
 
-/// An `EXEC` waiting for a script runs, whole, however the script ends:
-/// with an error, after a `SCRIPT KILL`, or past `lua-time-limit`. And the
-/// threads are served meanwhile.
-fn an_exec_runs_however_the_script_ends(io: &str, ends: Ends) {
+/// An `EXEC` waiting for a script runs, whole, once the script ends with an
+/// error or after a `SCRIPT KILL`. Past `lua-time-limit` it is refused
+/// whole (`BUSY`), unless the script has ended by the time it is
+/// dispatched again; it never runs in part. And the threads are served
+/// meanwhile.
+fn an_exec_waiting_for_a_script(io: &str, ends: Ends) {
     let server = Server::start(io, 4);
     let mut c = server.conn();
     let V::Str(sha) = c.cmd(&["SCRIPT", "LOAD", STALLS_FIRST]) else {
@@ -939,12 +941,17 @@ fn an_exec_runs_however_the_script_ends(io: &str, ends: Ends) {
         Ends::Killed => assert!(matches!(reply, V::Int(1) | V::Err(_)), "{reply:?}"),
         Ends::OverItsTimeLimit => assert_eq!(reply, V::Int(1)),
     }
-    assert_eq!(
-        tx.read(),
-        V::Arr(vec![V::Str("OK".into()), V::Int(1)]),
-        "{ends:?}"
-    );
-    assert_eq!(c.cmd(&["GET", "{a}:k"]), V::Str("exec".into()));
+    let exec = tx.read();
+    let ran = exec == V::Arr(vec![V::Str("OK".into()), V::Int(1)]);
+    if !ran {
+        assert!(
+            matches!(ends, Ends::OverItsTimeLimit)
+                && matches!(&exec, V::Err(e) if e.starts_with("EXECABORT") && e.contains("BUSY")),
+            "{ends:?}: {exec:?}"
+        );
+    }
+    let a = if ran { "exec" } else { "script" };
+    assert_eq!(c.cmd(&["GET", "{a}:k"]), V::Str(a.into()));
     // Nothing is left waiting: a script runs beside others at once again.
     let asked = Instant::now();
     assert_eq!(
@@ -953,21 +960,22 @@ fn an_exec_runs_however_the_script_ends(io: &str, ends: Ends) {
     );
     assert_eq!(c.cmd(&["MULTI"]), V::Str("OK".into()));
     assert_eq!(c.cmd(&["INCR", "{b}:n"]), V::Str("QUEUED".into()));
-    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Int(2)]));
+    let n = if ran { 2 } else { 1 };
+    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Int(n)]));
     assert!(asked.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
-fn an_exec_runs_however_the_script_ends_tokio() {
+fn an_exec_waiting_for_a_script_runs_whole_or_is_refused_tokio() {
     for ends in [Ends::InError, Ends::Killed, Ends::OverItsTimeLimit] {
-        an_exec_runs_however_the_script_ends("tokio", ends);
+        an_exec_waiting_for_a_script("tokio", ends);
     }
 }
 
 #[test]
-fn an_exec_runs_however_the_script_ends_uring() {
+fn an_exec_waiting_for_a_script_runs_whole_or_is_refused_uring() {
     for ends in [Ends::InError, Ends::Killed, Ends::OverItsTimeLimit] {
-        an_exec_runs_however_the_script_ends("uring", ends);
+        an_exec_waiting_for_a_script("uring", ends);
     }
 }
 
