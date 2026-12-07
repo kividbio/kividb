@@ -75,8 +75,18 @@ check_restarted "$before"
 check_data a k1 k2
 resp FCALL swapfn 0 | grep -q '^-ERR this build of KiviDB has no Lua' || fail "FCALL on the default build"
 ok "FCALL is refused on the default build, and the server runs"
-journalctl -u kividb --no-pager | grep -q "function libraries swaplib are not loaded" ||
-    fail "no warning about the libraries in the journal"
+# The whole journal is read before it is searched: with pipefail, a grep that
+# leaves at its first match makes the pipe's status journalctl's. journald
+# may take a moment to write what the server logged, so it is read again.
+warned=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    journal="$(journalctl -u kividb --no-pager 2>&1 || true)"
+    case "$journal" in
+    *"function libraries swaplib are not loaded"*) warned=1; break ;;
+    esac
+    sleep 0.5
+done
+[ -n "$warned" ] || fail "no warning about the libraries in the journal"
 ok "the journal says swaplib is kept but not loaded"
 # The default build's own snapshot, then a start from it and from the AOF.
 resp SAVE | grep -qx '+OK' || fail "SAVE"
