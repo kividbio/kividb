@@ -10,8 +10,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -173,6 +173,32 @@ fn start_server(port: u16) {
     });
 }
 
+/// The longest the writer may wait for the answers to a round of commands, in
+/// a run whose writes the defrag thread is to find busy. The defrag thread
+/// (`src/compaction.rs`) looks every 100 ms while a delete waits
+/// (`QUICK_LOOK`) and finds the server quiet at a look when fewer than ten
+/// commands, from all clients, were served since the previous one
+/// (`QUIET_COMMANDS`); a pass starts at the second quiet look in a row, with
+/// what is in the slabs all but still. The commands are counted as they are
+/// served, so a server that serves none for two looks (a loaded machine, a
+/// `DEL` of many keys holding the shards the writer waits for) is quiet
+/// however many commands the writer has sent, and a pass starts by design.
+/// A round of the writer's that took this long (three looks: two whole ones
+/// fall in that wherever they begin) was a time in which the server could
+/// have been quiet.
+const QUIET_FOR: Duration = Duration::from_millis(300);
+
+/// The longest time between two of `marks` (sorted), the first of them the
+/// start of the first round, and `end`.
+fn longest_round(marks: &[Instant], end: Instant) -> Duration {
+    let mut all = marks.to_vec();
+    all.push(end);
+    all.windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or(Duration::MAX)
+}
+
 fn value(i: usize) -> String {
     format!("{i:0>100}")
 }
@@ -210,10 +236,15 @@ fn after_a_delete_a_pass_waits_for_the_writes_to_stop_not_for_five_seconds() {
     // throughout, and no pass starts for the delete.
     let stop = Arc::new(AtomicBool::new(false));
     let writes = Arc::new(AtomicU64::new(0));
+    // When each round of the writer's commands was answered, from the first
+    // being sent.
+    let rounds = Arc::new(Mutex::new(Vec::<Instant>::new()));
     let writer = {
         let (stop, writes, kept) = (Arc::clone(&stop), Arc::clone(&writes), kept.clone());
+        let rounds = Arc::clone(&rounds);
         thread::spawn(move || {
             let mut w = Conn::connect(port);
+            rounds.lock().unwrap().push(Instant::now());
             while !stop.load(Ordering::Relaxed) {
                 // A command a key: thousands between two of the thread's
                 // looks, far past what counts as quiet.
@@ -226,6 +257,7 @@ fn after_a_delete_a_pass_waits_for_the_writes_to_stop_not_for_five_seconds() {
                         assert!(matches!(&reply, Reply::Simple(s) if s == "OK"), "{reply:?}");
                     }
                     writes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    rounds.lock().unwrap().push(Instant::now());
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -255,7 +287,17 @@ fn after_a_delete_a_pass_waits_for_the_writes_to_stop_not_for_five_seconds() {
     // the writes keep from starting. A delete that took 3 s or more (a slow
     // debug runner) may have let the calm ticks pass meanwhile, and then a
     // pass under the writes is the ordinary one.
-    if delete_took < Duration::from_secs(3) {
+    //
+    // Nor do the writes keep the server busy as the defrag thread counts it
+    // when the writer waited for the answers to a round for [`QUIET_FOR`] or
+    // more since it began: a pass may then start by design, and the check is
+    // for the runs in which none did.
+    let longest = longest_round(&rounds.lock().unwrap(), Instant::now());
+    if delete_took >= Duration::from_secs(3) {
+        eprintln!("the delete took {delete_took:?}: passes under the writes not checked");
+    } else if longest >= QUIET_FOR {
+        eprintln!("a round of writes took {longest:?}: passes under the writes not checked");
+    } else {
         assert_eq!(
             c.info("active_defrag_passes"),
             passes_before,
@@ -266,8 +308,6 @@ fn after_a_delete_a_pass_waits_for_the_writes_to_stop_not_for_five_seconds() {
             hits_before,
             "values moved while the writes kept coming"
         );
-    } else {
-        eprintln!("the delete took {delete_took:?}: passes under the writes not checked");
     }
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();

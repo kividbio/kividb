@@ -167,8 +167,8 @@ fn rss_falls_to(pid: u32, bound: u64, secs: u64) -> u64 {
     now
 }
 
-fn info_field(port: u16, field: &str) -> u64 {
-    let (mut s, mut r) = connect(port);
+/// `field` of `INFO memory`, asked on the connection `s`, `r`.
+fn info_on(s: &mut TcpStream, r: &mut BufReader<TcpStream>, field: &str) -> u64 {
     s.write_all(&command(&["INFO", "memory"])).unwrap();
     let mut line = String::new();
     r.read_line(&mut line).unwrap();
@@ -182,11 +182,43 @@ fn info_field(port: u16, field: &str) -> u64 {
         .unwrap_or_else(|| panic!("no {field} in INFO memory"))
 }
 
-/// Load, settle, and run the connections: RSS before them and after.
-fn burst(pid: u32, port: u16) -> (u64, u64) {
+fn info_field(port: u16, field: &str) -> u64 {
+    let (mut s, mut r) = connect(port);
+    info_on(&mut s, &mut r, field)
+}
+
+/// Wait until the server has freed what the connections held: the bytes it
+/// has allocated (`used_memory`, asked on the connection `s`, `r`) are back
+/// within `SLACK` of `used`, what they were before the connections. A
+/// worker closes a connection after the client has, and frees its buffers
+/// then; what a worker frees after it handed back stays in its heap until
+/// the next hand-back. So `MEMORY PURGE` comes after the last of them is
+/// freed, as the idle hand-back does (two seconds after the burst).
+fn wait_for_the_connections_to_be_freed(
+    s: &mut TcpStream,
+    r: &mut BufReader<TcpStream>,
+    used: u64,
+) {
+    /// What the server allocates beyond `used` for the one connection that
+    /// is open and the replies that were sent.
+    const SLACK: u64 = 4 << 20;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while info_on(s, r, "used_memory") > used + SLACK {
+        assert!(
+            Instant::now() < deadline,
+            "the server still holds the connections' memory 30 s after the test closed them"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Load, settle, and run the connections: RSS before them and after, and
+/// the bytes the server has allocated (`used_memory`) before them.
+fn burst(pid: u32, port: u16) -> (u64, u64, u64) {
     load(port);
     thread::sleep(Duration::from_secs(2));
     let before = rss(pid);
+    let used = info_field(port, "used_memory");
     connections(port);
     let after = rss(pid);
     let grew = after.saturating_sub(before);
@@ -195,7 +227,7 @@ fn burst(pid: u32, port: u16) -> (u64, u64) {
         grew >= 32 << 20,
         "RSS grew by only {grew} bytes for the connections"
     );
-    (before, after)
+    (before, after, used)
 }
 
 /// One test at a time when both run in one process (`cargo test`): each
@@ -209,7 +241,7 @@ fn idle_workers_hand_their_free_pages_back() {
     for model in io_models() {
         let (mut child, port) = start_verified(|port| spawn(port, model, "yes"));
         let pid = child.id();
-        let (before, after) = burst(pid, port);
+        let (before, after, _) = burst(pid, port);
         // Read at once: the workers hand back two seconds after the burst.
         let trims_before = info_field(port, "allocator_trims");
         let bound = before + (after - before) / 3;
@@ -234,10 +266,17 @@ fn memory_purge_hands_back_on_every_worker() {
     for model in io_models() {
         let (mut child, port) = start_verified(|port| spawn(port, model, "no"));
         let pid = child.id();
-        let (before, after) = burst(pid, port);
+        let (before, after, used) = burst(pid, port);
         let (mut s, mut r) = connect(port);
+        wait_for_the_connections_to_be_freed(&mut s, &mut r, used);
         s.write_all(&command(&["MEMORY", "PURGE"])).unwrap();
         assert_eq!(read_reply(&mut r), "+OK\r\n");
+        // The workers hand back at once, each on its own heap, and mimalloc
+        // returns the memory of its arenas to the system one thread at a
+        // time: a thread whose turn comes while another is at it leaves its
+        // memory to the next purge. So some of the growth can stay (up to
+        // 30% in runs on a loaded machine, little on an idle one); workers
+        // that hand back nothing leave most of it.
         let bound = before + (after - before) / 3;
         let now = rss_falls_to(pid, bound, 10);
         let _ = child.kill();
