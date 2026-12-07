@@ -2377,6 +2377,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     with a small set 136 ms (107 ms; Redis 235 ms), each copy taking 33.5
     bytes a member (35.7 before, when the members were shared and only the
     table copied).
+  - `SDIFFSTORE` starts its result with room for the first set's members
+    less those of the other sets, so a large result skips the growths to
+    its size, and `SDIFFSTORE`, `SINTERSTORE` and `SUNIONSTORE` free the
+    value they replace as `UNLINK` does: a large one in the background, as
+    Redis does with `lazyfree-lazy-server-del yes`. On an Azure D4s_v5 the
+    difference of a 20,000,000-member set and a 4,096-member one, stored
+    over the previous result, takes 4.8 s (1.2.2: 5.9 s; Redis 8.10.2:
+    about 8.1 s), and of a 5,000,000-member one 0.96 s (1.2.2: 1.26 s).
   - Instructions per command on a large set (callgrind, the shipped build):
     `SISMEMBER` 1-2 % more, `SADD` 3 %, `SREM` and `SPOP` 3-5 %, `SMEMBERS`
     of 100,000 members 31 % more (each member is read out of its slot or

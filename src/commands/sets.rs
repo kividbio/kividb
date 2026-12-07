@@ -57,11 +57,16 @@ fn set_reply(resp: u8, count: usize, body: &[u8]) -> Vec<u8> {
 /// The members in the first set that are absent from all subsequent sets.
 fn set_diff(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
     let sets = sets_at(ctx, key_args)?;
-    let bound = match sets.first() {
-        Some(Some(first)) => first.read().len(),
-        _ => 0,
+    let len = |set: &Option<crate::commands::set_card::Set>| {
+        set.as_ref().map_or(0, |set| set.read().len())
     };
-    Ok(collect_set(bound, |each| {
+    let bound = sets.first().map_or(0, len);
+    // The first set's members less as many as the others hold, at least:
+    // all of the first set's but a few when the others are small.
+    let at_least = sets[1..]
+        .iter()
+        .fold(bound, |left, set| left.saturating_sub(len(set)));
+    Ok(collect_set(bound, at_least, |each| {
         diff_each(&sets, 0, each);
     }))
 }
@@ -74,7 +79,7 @@ fn set_inter(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
         .map(|set| set.as_ref().map_or(0, |set| set.read().len()))
         .min()
         .unwrap_or(0);
-    Ok(collect_set(bound, |each| {
+    Ok(collect_set(bound, 0, |each| {
         inter_each(&sets, 0, each);
     }))
 }
@@ -91,6 +96,10 @@ fn set_union(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
 // SDIFFSTORE / SINTERSTORE / SUNIONSTORE which always replace the destination:
 // the value, and with it any TTL the old one had. (An empty result leaves no
 // key at all; the dispatcher removes it — see `settle_written_keys`.)
+//
+// The value replaced is freed as `UNLINK` frees one, as Redis does with
+// `lazyfree-lazy-server-del yes`: a big one in the background (a 20M-member
+// set takes half a second to free).
 fn store_set(ctx: &mut Ctx, dst_key: &[u8], set: MemberSet) {
     let db = *ctx.selected_db;
     let db_ref = &ctx.store[db];
@@ -100,7 +109,9 @@ fn store_set(ctx: &mut Ctx, dst_key: &[u8], set: MemberSet) {
         KiviDBValue::Set(crate::member_set::shared(set)),
         None,
     );
-    drop(replaced);
+    if let Some(replaced) = replaced {
+        crate::lazyfree::release(replaced.into_value_to_free());
+    }
 }
 
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {

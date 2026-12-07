@@ -258,7 +258,8 @@ pub(super) fn union_of(sets: &[Option<Set>]) -> MemberSet {
 }
 
 /// A set that is to be made of members `walk` hands over, no more than
-/// `bound` of them, all different: `SINTERSTORE` and `SDIFFSTORE`.
+/// `bound` of them and, as far as the caller can tell, no fewer than
+/// `at_least`, all different: `SINTERSTORE` and `SDIFFSTORE`.
 ///
 /// Built as members come when it may be an array or a block, so that it is
 /// what adding them one by one makes, as in Redis; as a table otherwise,
@@ -273,8 +274,17 @@ pub(super) fn union_of(sets: &[Option<Set>]) -> MemberSet {
 /// Started empty instead, a result of 1,000 members cost 29 % more
 /// instructions (`SINTERSTORE`, perf `SINTERSTORE-S100000`), in the moves of
 /// three growths.
+///
+/// When `at_least` is more than that start, the table starts with room for
+/// `at_least`: a table with room for fewer members than it ends with is no
+/// bigger than the one `SADD` grows, and the result skips the growths to
+/// it. Each growth moves every member there is, and moving a member of more
+/// than seven bytes reads its entry to hash it again: grown from 1,024 to
+/// 20M members (`SDIFFSTORE` of a 20M-member set and a small one) the
+/// moves took a quarter of the command.
 pub(super) fn collect_set(
     bound: usize,
+    at_least: usize,
     walk: impl FnOnce(&mut dyn FnMut(Member<'_>)),
 ) -> MemberSet {
     if bound <= crate::member_set::intset_max().max(crate::member_set::packed_entries()) {
@@ -284,7 +294,7 @@ pub(super) fn collect_set(
         });
         set
     } else {
-        let mut set = MemberSet::new_table(bound.min(TABLE_START));
+        let mut set = MemberSet::new_table(bound.min(TABLE_START.max(at_least)));
         walk(&mut |member| {
             set.insert_member(&member);
         });
@@ -483,6 +493,30 @@ mod tests {
             .collect();
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    /// A result started with room for what the caller says it has at
+    /// least is the size the same members added one by one make, whether
+    /// the walk hands over that many or more.
+    #[test]
+    fn a_result_sized_from_below_is_the_size_adds_make() {
+        let members: Vec<Vec<u8>> = (0..20_000)
+            .map(|i| format!("member:{i}").into_bytes())
+            .collect();
+        let mut added = MemberSet::new();
+        for m in &members {
+            added.insert_bytes(m);
+        }
+        for at_least in [0, 1_000, 10_000, 19_000, 20_000] {
+            let set = collect_set(25_000, at_least, |each| {
+                for m in &members {
+                    each(Member::Bytes(m));
+                }
+            });
+            assert_eq!(set.len(), members.len(), "at least {at_least}");
+            assert_eq!(set.capacity(), added.capacity(), "at least {at_least}");
+            assert!(members.iter().all(|m| set.contains(m)));
         }
     }
 

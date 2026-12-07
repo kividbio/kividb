@@ -221,6 +221,28 @@ fn unlink_frees_a_large_value_in_the_background_and_counts_it() {
     assert_eq!(c.info("lazyfreed_objects"), 0);
 }
 
+/// `SDIFFSTORE`, `SINTERSTORE` and `SUNIONSTORE` free the value they
+/// replace as `UNLINK` frees one: a large one in the background, counted; a
+/// small one in place.
+#[test]
+fn a_set_store_frees_the_value_it_replaces_as_unlink_does() {
+    let _turn = counters();
+    let mut c = start_server();
+    c.ok(&["CONFIG", "RESETSTAT"]);
+    c.big_set("big", 1000);
+    c.big_set("small", 10);
+    c.big_set("dst", 1000);
+    assert_eq!(c.cmd(&["SDIFFSTORE", "dst", "big", "small"]), V::Int(990));
+    assert_eq!(c.freed_when_done(), 1, "a set of 1000 members");
+    assert_eq!(c.cmd(&["SINTERSTORE", "dst", "big", "small"]), V::Int(10));
+    assert_eq!(c.freed_when_done(), 2, "a set of 990 members");
+    assert_eq!(c.cmd(&["SUNIONSTORE", "dst", "small", "big"]), V::Int(1000));
+    assert_eq!(c.freed_when_done(), 2, "a set of 10: in place");
+    assert_eq!(c.cmd(&["SDIFFSTORE", "dst", "small", "big"]), V::Int(0));
+    assert_eq!(c.freed_when_done(), 3, "a set of 1000 members");
+    assert_eq!(c.cmd(&["EXISTS", "dst"]), V::Int(0));
+}
+
 /// `lazyfree-lazy-user-del yes` makes `DEL` free a large value as `UNLINK`
 /// does, in the background, and counts it; `no`, the default, frees it before
 /// the reply and counts nothing (#754). Either way the key is gone at once,
