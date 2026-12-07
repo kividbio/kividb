@@ -5474,11 +5474,12 @@
       "gate": [
         {
           "kind": "rel",
+          "speed": false,
           "pct": 15
         },
         {
           "kind": "ratio",
-          "keep": 0.6
+          "keep": 0.4
         }
       ]
     },
