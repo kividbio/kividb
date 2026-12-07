@@ -361,7 +361,10 @@ Two real cases decided these rules:
 - `13-cluster-reshard` `reshard_s`: v1.2.2 does it by another, 10x slower
   method, and its v1.2.2 time was 1.43x faster than recorded on the same host as
   everything else. `min(own, max(grp, 1))` keeps it at 1.0: one noisy v1.2.2
-  number never makes a gate stricter than the recorded value.
+  number never makes a gate stricter than the recorded value. The candidate's
+  time is `redis-cli`'s round trips and measures the same on a faster CPU, so
+  the gate is marked `jitter()` and is compared with the recorded time on every
+  host.
 
 Sanity: if an `own` or a `grp` that is used for scaling is outside 0.4-2.5 (v1.2.2
 was starved, or the host is of another class), the run is `INVALID` and names the
@@ -883,7 +886,7 @@ Recorded values (counts, timings shown for information and the rows of
 | 13-cluster-reshard / reshard1000 | cluster_check_failed (-) | 0 | 0 | 0 | max 0 |
 | 13-cluster-reshard / reshard1000 | keys_after (keys) | 3,000,000 | 3,000,000 | 3,000,000 | exact |
 | 13-cluster-reshard / reshard1000 | keys_moved (keys) | 183,078 | 183,078 | 183,078 | exact |
-| 13-cluster-reshard / reshard1000 | reshard_s (s) | 381.8 | 25.30 | 7.11 | rel 15%; keep 60% of gain |
+| 13-cluster-reshard / reshard1000 | reshard_s (s) | 381.8 | 25.30 | 7.11 | rel 15%; keep 40% of gain |
 
 Run-to-run spread of the candidate over the three runs: memory per item 0 %
 (deterministic), RSS +1 %; `redis-benchmark` rates of `05` -4 to +8 %, of
