@@ -221,9 +221,10 @@ fn unlink_frees_a_large_value_in_the_background_and_counts_it() {
     assert_eq!(c.info("lazyfreed_objects"), 0);
 }
 
-/// `SDIFFSTORE`, `SINTERSTORE` and `SUNIONSTORE` free the value they
-/// replace as `UNLINK` frees one: a large one in the background, counted; a
-/// small one in place.
+/// With no `maxmemory`, `SDIFFSTORE`, `SINTERSTORE` and `SUNIONSTORE` free
+/// the value they replace as `UNLINK` frees one: a large one in the
+/// background, counted; a small one in place. With a limit set, they free
+/// it in place whatever its size.
 #[test]
 fn a_set_store_frees_the_value_it_replaces_as_unlink_does() {
     let _turn = counters();
@@ -241,6 +242,21 @@ fn a_set_store_frees_the_value_it_replaces_as_unlink_does() {
     assert_eq!(c.cmd(&["SDIFFSTORE", "dst", "small", "big"]), V::Int(0));
     assert_eq!(c.freed_when_done(), 3, "a set of 1000 members");
     assert_eq!(c.cmd(&["EXISTS", "dst"]), V::Int(0));
+
+    // A limit far above what the test uses: nothing is evicted, and the
+    // value replaced is freed before the reply, uncounted.
+    c.ok(&["CONFIG", "SET", "maxmemory", "4gb"]);
+    c.big_set("dst", 1000);
+    assert_eq!(c.cmd(&["SUNIONSTORE", "dst", "big"]), V::Int(1000));
+    assert_eq!(c.freed_when_done(), 3, "maxmemory set: freed in place");
+    assert_eq!(c.cmd(&["SDIFFSTORE", "dst", "big", "small"]), V::Int(990));
+    assert_eq!(c.freed_when_done(), 3, "maxmemory set: freed in place");
+    assert_eq!(c.cmd(&["SCARD", "big"]), V::Int(1000), "nothing evicted");
+
+    // No limit again: in the background, counted.
+    c.ok(&["CONFIG", "SET", "maxmemory", "0"]);
+    assert_eq!(c.cmd(&["SUNIONSTORE", "dst", "big"]), V::Int(1000));
+    assert_eq!(c.freed_when_done(), 4, "a set of 990 members");
 }
 
 /// `lazyfree-lazy-user-del yes` makes `DEL` free a large value as `UNLINK`

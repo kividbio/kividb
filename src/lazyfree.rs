@@ -1,7 +1,8 @@
 //! Freeing in the background what takes long to free, as Redis's lazyfree
 //! does: a large value `UNLINK` removes, or `SDIFFSTORE`, `SINTERSTORE` and
-//! `SUNIONSTORE` replace, the keyspace `FLUSHALL ASYNC` and `FLUSHDB ASYNC`
-//! remove, the libraries `FUNCTION FLUSH ASYNC` removes.
+//! `SUNIONSTORE` replace when no `maxmemory` is set, the keyspace `FLUSHALL
+//! ASYNC` and `FLUSHDB ASYNC` remove, the libraries `FUNCTION FLUSH ASYNC`
+//! removes.
 //!
 //! `INFO` reports the count: `lazyfree_pending_objects`, handed over and
 //! not yet freed, and `lazyfreed_objects`, freed so far (reset by `CONFIG

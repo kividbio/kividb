@@ -97,9 +97,13 @@ fn set_union(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
 // the value, and with it any TTL the old one had. (An empty result leaves no
 // key at all; the dispatcher removes it — see `settle_written_keys`.)
 //
-// The value replaced is freed as `UNLINK` frees one, as Redis does with
-// `lazyfree-lazy-server-del yes`: a big one in the background (a 20M-member
-// set takes half a second to free).
+// With no `maxmemory`, the value replaced is freed as `UNLINK` frees one, as
+// Redis does with `lazyfree-lazy-server-del yes`: a big one in the
+// background (a 20M-member set takes half a second to free). With a limit,
+// it is freed here, before the reply: until the background frees it, it is
+// counted in `used_memory`, and eviction counts only the values it evicts
+// itself as on their way back, so other clients' writes would meet the old
+// value and the new one together.
 fn store_set(ctx: &mut Ctx, dst_key: &[u8], set: MemberSet) {
     let db = *ctx.selected_db;
     let db_ref = &ctx.store[db];
@@ -110,7 +114,10 @@ fn store_set(ctx: &mut Ctx, dst_key: &[u8], set: MemberSet) {
         None,
     );
     if let Some(replaced) = replaced {
-        crate::lazyfree::release(replaced.into_value_to_free());
+        let value = replaced.into_value_to_free();
+        if crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            crate::lazyfree::release(value);
+        }
     }
 }
 

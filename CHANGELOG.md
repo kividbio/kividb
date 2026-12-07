@@ -2379,9 +2379,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     table copied).
   - `SDIFFSTORE` starts its result with room for the first set's members
     less those of the other sets, so a large result skips the growths to
-    its size, and `SDIFFSTORE`, `SINTERSTORE` and `SUNIONSTORE` free the
-    value they replace as `UNLINK` does: a large one in the background, as
-    Redis does with `lazyfree-lazy-server-del yes`. On an Azure D4s_v5 the
+    its size, and with no `maxmemory` set, `SDIFFSTORE`, `SINTERSTORE` and
+    `SUNIONSTORE` free the value they replace as `UNLINK` does: a large one
+    in the background, as Redis does with `lazyfree-lazy-server-del yes`.
+    With a limit set they free it before the reply, so that it is never
+    counted beside the new value while other writes are checked against
+    the limit. On an Azure D4s_v5 the
     difference of a 20,000,000-member set and a 4,096-member one, stored
     over the previous result, takes 4.8 s (1.2.2: 5.9 s; Redis 8.10.2:
     about 8.1 s), and of a 5,000,000-member one 0.96 s (1.2.2: 1.26 s).
