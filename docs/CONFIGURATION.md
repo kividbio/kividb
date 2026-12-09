@@ -490,10 +490,9 @@ The server's other threads (the AOF writer, the replication hub, expiry, a backg
 the accept and timer threads) run beside the workers; none is given a CPU of its own, and the
 CPUs the workers leave are what they, the application and the load generator use.
 
-On a server that has its machine to itself the count matters a good deal. On a dedicated
-32-core server, 16 workers (half the CPUs) served pipelined `GET` at 13.16M operations a second
-against 21.45M with 30 workers, and pipelined `SET` at 10.91M against 18.34M (two
-`c7gn.metal`). A query that works a CPU for its whole run, a vector search above all, is
+On a server that has its machine to itself the count matters a good deal. On a bare-metal
+server of its own, 16 workers (half the CPUs) served pipelined `GET` at 13.16M operations a
+second against 21.45M with 30 to 32 workers, and pipelined `SET` at 10.91M against 18.34M. A query that works a CPU for its whole run, a vector search above all, is
 answered by the worker of its connection, so with more connections searching at once than
 workers the count of workers is the ceiling. Measured on a 32-vCPU `Standard_D32ps_v5` the
 server has to itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW index,
@@ -508,8 +507,8 @@ server has to itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW i
 
 With 16 connections the two counts answer the same number of queries (within 3%), and the
 time to load the vectors is the same with either. Across the vector workloads of the release
-checks, 100 connections on 16 workers got 0.71-0.80x of what 1.2.2 (30 workers on that machine)
-got, and 1.02-1.48x with `--threads 32`.
+checks, 100 connections on 16 workers got 0.71-0.80x of 1.2.2's queries a second (30 workers
+there), and 1.02-1.48x with `--threads 32`.
 
 A server that shares a small machine with its load generator or its application, at a
 moderate load, can do better with fewer workers. Measured on a `Standard_D8s_v5` with the
@@ -526,13 +525,13 @@ So the default serves a machine of its own best, and on a machine the server sha
 moderate and the p99 matters more than the last of the throughput. On 2 dedicated CPUs one
 worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on
 `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500
-connections), which is why auto starts all the CPUs below 4.
+connections), which is why auto starts 2 on 2 CPUs.
 [PERFORMANCE.md](PERFORMANCE.md#worker-threads) has the numbers.
 
 `--threads N` starts exactly `N`, whatever the CPUs: give it a count when the server shares
 its machine, or to use every CPU on a machine it has to itself.
 
- has no quota, so the server sees every CPU
+A Kubernetes pod with a CPU request but no CPU limit has no quota, so the server sees every CPU
 of the node: give it a limit, or `--threads`.
 
 ### Search reply shape over RESP3

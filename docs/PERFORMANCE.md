@@ -903,10 +903,9 @@ Unpipelined, 500 connections, ops/s and p99:
 (1 on 1, 2 on 2, 3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32). The count was measured
 on two kinds of machine.
 
-On a dedicated 32-core server the release checks measured 16 workers (half the CPUs) against
-30 or 32. Pipelined `GET` (16 deep) served 13.16M operations a second with 16 workers and 21.45M with
-30; pipelined `SET` 10.91M and 18.34M (two `c7gn.metal`, the server on one, the load on the
-other). 100 connections searching vectors got 0.71-0.80x of 1.2.2's queries a second with 16
+On a bare-metal server of its own the release checks measured 16 workers (half the CPUs)
+against 30 to 32. Pipelined `GET` (16 deep) served 13.16M operations a second with 16 workers and 21.45M with
+30 to 32; pipelined `SET` 10.91M and 18.34M. 100 connections searching vectors got 0.71-0.80x of 1.2.2's queries a second (30 workers there) with 16
 workers, and 1.02-1.48x of them with `--threads 32`. A query of that kind keeps its CPU for its
 whole run and is answered by the worker of its connection, so with more connections searching
 than workers the count of workers is the ceiling. On a `Standard_D32ps_v5` the server has to

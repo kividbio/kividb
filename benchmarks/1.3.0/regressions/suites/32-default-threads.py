@@ -3,8 +3,7 @@
 
 Every other configuration states its `--threads` (the count its values were
 recorded with), so none of them measures the default policy along with the
-code. The default is the available CPUs minus two, all of them below four (the rule of 1.2; #903 made the
-CPUs it counts the ones the process may use) and what is best
+code. The default is the available CPUs minus two, all of them below four (the rule of 1.2) and what is best
 depends on where the clients run: with the load generator on the same 4
 vCPUs, suite 05's `XADD` row served 594k/s with 2 workers and 426k with 4.
 This suite measures the default against the best explicit count of the same
@@ -51,11 +50,10 @@ import subprocess  # noqa: E402
 S = Suite("32-default-threads", [Config("shared", threads=0, engines=("v1_2_2", "candidate"), self_hosted=True)])
 ROUNDS = 3
 KEYS = 100_000
-# Informational: with the default of #903 (one worker per CPU) XADD's
-# default/best is about 0.71 on the Standard_D4s_v5, so a 0.90 gate would fail the
-# release gate on the day the suite lands. The rows are recorded and shown; they
-# become gates (bound(min=0.9)) once the default worker count is settled, a
-# decision that is with the owner. pubsub_lost stays an exact gate.
+# Informational: the default is the CPUs minus 2 (all of them below 4), so 2
+# workers on the Standard_D4s_v5, where XADD's default/best is about 0.9; the
+# rows are recorded and shown, and can become gates (bound(min=0.9)) once the
+# release gate wants them. pubsub_lost stays an exact gate.
 DEFAULT_VS_BEST = info()
 
 _spec = importlib.util.spec_from_file_location(
@@ -66,7 +64,7 @@ _spec.loader.exec_module(s23)
 
 def counts():
     n = os.cpu_count() or 1
-    return sorted({c for c in (1, 2, 3, 4, (n + 1) // 2, n - 1, n) if 1 <= c <= n})
+    return sorted({c for c in (1, 2, 3, 4, (n + 1) // 2, n - 2, n - 1, n) if 1 <= c <= n})
 
 
 class _Port:

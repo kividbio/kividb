@@ -104,14 +104,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   planned to become `yes` in a later release, once 1.3 is the oldest
   version one can roll back to.
 
-- **A server on `--threads 0` (auto, the default) counts the CPUs the process
-  may use.** The rule is the one of 1.2.2, the CPUs minus 2 (all of them below
-  4), but the CPUs counted are the ones the process may use: a container with
-  a CPU limit (`--cpus`, a Kubernetes limit) or a cpuset counts the CPUs of
-  that limit, not of the host, and a fraction of a CPU is rounded down. To
-  use every CPU of a machine the server has to itself, or to start another
-  count, pass `--threads`: `--threads N` starts exactly `N`.
-
 - **Upgrade replicas before their master for time series `IGNORE`.** A 1.2
   replica passes `IGNORE` over, and cannot read a snapshot or `DUMP` holding
   a series that has it (tag 17).
@@ -2118,8 +2110,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   halfway through what the script does. Regression suite
   `22-scan-large-count` measures it.
 
-- **Auto worker threads count the CPUs the process may use (#873).**
-  `--threads 0` starts the CPUs minus 2, and all of them below 4: 1 worker on
+- **The startup banner says what limits the CPUs and how the worker count was chosen (#873).**
+  `--threads 0` starts the CPUs minus 2, and all of them below 4, as 1.2.2
+  does: 1 worker on
   1 CPU, 2 on 2, 3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32. The CPUs
   counted are the ones the process may use: the CPUs online, cut down to the
   affinity mask (`taskset`, a cpuset, `docker --cpuset-cpus`) and the cgroup
@@ -2128,9 +2121,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   startup banner says what limited the CPUs (`CPUs : 8 online, 4 available (a
   cgroup CPU quota of 4 CPUs)`) and how the worker count was chosen (`Worker
   threads : 2 (auto: the available CPUs minus 2, all of them below 4)`).
-  On a dedicated 32-core server, 16 workers (half the CPUs) served pipelined
-  `GET` at 13.16M operations a second against 21.45M with 30, pipelined `SET`
-  at 10.91M against 18.34M (two `c7gn.metal`), and 100 connections searching
+  The measurements behind the count: on a bare-metal server of its own, 16
+  workers (half the CPUs) served pipelined
+  `GET` at 13.16M operations a second against 21.45M with 30 to 32, pipelined
+  `SET` at 10.91M against 18.34M, and 100 connections searching
   vectors got 0.71-0.80x of 1.2.2's queries a second (1.02-1.48x with
   `--threads 32`). On a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs,
   across 14 workloads that saturate it, the CPUs minus 2 is 26.2% below the
