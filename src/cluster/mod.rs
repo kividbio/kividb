@@ -2516,8 +2516,7 @@ impl ClusterState {
         let id = self.myself();
         {
             let slots = self.slots.read();
-            let mine = (0..CLUSTER_SLOTS as u16)
-                .filter(|&slot| slots[slot as usize] == Some(id));
+            let mine = (0..CLUSTER_SLOTS as u16).filter(|&slot| slots[slot as usize] == Some(id));
             self.came_at.set(mine, new_epoch);
         }
         self.send_own_claims_to_replicas();
