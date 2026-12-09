@@ -482,7 +482,7 @@ they ran.
 
 A look keeps its thread busy, so connections look only where the CPUs the process may use (its CPU
 mask and its CPU quota) leave one beyond the workers and the script-runner thread: with 4 workers
-that is 6 CPUs or more. The default worker count, half the CPUs, leaves them on 4 CPUs or more; `--threads 4` on
+that is 6 CPUs or more. The default worker count, the CPUs minus 2, leaves them on 4 CPUs or more; `--threads 4` on
 4 CPUs does not, and there a queued script's connection waits as before. A thread whose connections
 have looked 8 times in a row without their reply coming within 400 µs stops looking for 1 ms, then
 2, 4, ... up to 100 ms, until a look finds its reply.
@@ -866,7 +866,7 @@ cores with two hyper-threads each): the server confined with `taskset`, memtier_
 2.6.1 with 4 threads on the other CPUs, 1M keys of 100 B and 500k of 2 KB, `GET`:`SET`
 9:1, three runs of 8 s, the median. "4 vCPUs" is the server on the two hyper-threads of 2
 cores, "4 cores" on one hyper-thread of each of the 4 cores with memtier on the siblings.
-Up to 1.2, auto started 2 workers on 4 vCPUs and 2 on 2. The table and the first three bullets below are that study; the default is now half the CPUs ([below](#half-the-cpus-is-the-default)).
+Auto started 2 workers on 4 vCPUs and 2 on 2 at the time of this study, and does so now; the default for more CPUs is described [below](#the-cpus-minus-2-is-the-default).
 
 Unpipelined, 500 connections, ops/s and p99:
 
@@ -897,32 +897,60 @@ Unpipelined, 500 connections, ops/s and p99:
   two 273k at 2.1 ms; and with `--cpus 2`, three workers 223k at 35.6 ms, two 270k at
   2.0 ms. Auto rounds the quota down.
 
-### Half the CPUs is the default
+### The CPUs minus 2 is the default
 
-`--threads 0` starts half the available CPUs, rounded up, and at least 2 where there are 2 or more (1 on 1, 2 on 2, 3 or 4, 3 on 6,
-4 on 8, 8 on 16). It was chosen from a matrix of worker counts on one Azure `Standard_D8s_v5`
+`--threads 0` starts the available CPUs minus 2, and all of them where there are fewer than 4
+(1 on 1, 2 on 2, 3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32). The count was measured
+on two kinds of machine.
+
+On a dedicated 32-core server the release checks measured 16 workers (half the CPUs) against
+30 or 32. Pipelined `GET` (16 deep) served 13.16M operations a second with 16 workers and 21.45M with
+30; pipelined `SET` 10.91M and 18.34M (two `c7gn.metal`, the server on one, the load on the
+other). 100 connections searching vectors got 0.71-0.80x of 1.2.2's queries a second with 16
+workers, and 1.02-1.48x of them with `--threads 32`. A query of that kind keeps its CPU for its
+whole run and is answered by the worker of its connection, so with more connections searching
+than workers the count of workers is the ceiling. On a `Standard_D32ps_v5` the server has to
+itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW index, 100 connections,
+queries per second), what 16 workers cost against 32:
+
+| Dataset | 16 workers (half the CPUs) | 32 workers (`--threads 32`) |
+|---|---:|---:|
+| h-and-m, ef 128 | 3,097 | 4,553 |
+| dbpedia-100K, ef 128 | 7,529 | 10,239 |
+| glove-25, ef 64 | 28,702 | 51,579 |
+| glove-25, ef 128 | 27,007 | 49,579 |
+
+With 16 connections the two counts answer the same number of queries (within 3%), and the
+time to load the vectors is the same with either.
+
+On a machine the server shares with its load generator and its application the picture is
+different. A matrix of worker counts on one Azure `Standard_D8s_v5`
 (8 vCPUs, 4 cores with two hyper-threads each): master `006f8d10` built by rustc 1.100.0, the
 v1.2.2 release binary and Redis 8.10.2, three runs, the median. The server was either unpinned
 on all 8 vCPUs beside its load generator (alone, or with an application-like neighbour of 4
 threads busy 3 ms of every 6), or confined to CPUs 0-3 (4 vCPUs, on 2 cores) or 0-5 (6 vCPUs,
 on 3 cores) with the load generator on the others. Over the 14 cells that saturate the server
 (`GET`:`SET` at 100 B and 2 KB, `SET` pipelined 16 and 100, `XADD`, pub/sub), the throughput
-lost against the best count measured in the same cell:
+below the best count measured in the same cell:
 
 | policy | worst loss | average loss | cells within 3% of the best |
 |---|---:|---:|---:|
 | one per CPU | 37.9% | 8.2% | 9 of 14 |
-| CPUs minus 2 (all below 4), as 1.2.2 | 26.2% | 4.8% | 10 of 14 |
+| CPUs minus 2 (all below 4), the default | 26.2% | 4.8% | 10 of 14 |
 | half the CPUs, rounded up | 6.3% | 1.3% | 13 of 14 |
 
 One worker per CPU also raised the p99 of a server that shared its machine with other busy
 threads: by up to 1011% in the paced cells (`GET`, `SET` and `EXPIRE` over 200 connections at a fixed 100,000 requests a
 second and at 2,000) against up to 20% for half the CPUs, and by up to 229% in the saturating cells against up to 4%.
 The worst throughput cell of one per
-CPU was `XADD` on io_uring with the server on 4 vCPUs of 2 cores (37.9% lost).
+CPU was `XADD` on io_uring with the server on 4 vCPUs of 2 cores (37.9% below the best count).
 
-A server that has its CPUs to itself, with its clients elsewhere, can use more workers: set
-`--threads` to the CPUs, and `worker-cpu-affinity auto` then binds them. On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load; two workers were within a few percent of the best count except on `XADD` and pub`--threads` to the CPUs, and `worker-cpu-affinity auto` then binds them. The regression suitesub (91-94%), which is why auto starts at least 2. The regression suite
+So the default is the count that serves a machine of its own, and a server that shares a small machine
+with its load generator or its application at moderate load does better with `--threads` set
+to half its CPUs (`--threads 2` on 4 CPUs, `--threads 4` on 8): fewer workers leave CPUs to the
+others and a lower p99. On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load, which is why the count is 2 on 2 CPUs.
+`worker-cpu-affinity auto` binds the workers only when they are as many as the CPUs: with the
+default count on 1, 2 and 3 CPUs, otherwise with `--threads` set to the CPUs. The suite
 `32-default-threads` records the default against the best explicit count on a
 `Standard_D4s_v5`, with the load generators on the same CPUs.
 

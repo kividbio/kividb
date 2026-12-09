@@ -3,8 +3,8 @@
 
 Every other configuration states its `--threads` (the count its values were
 recorded with), so none of them measures the default policy along with the
-code. The default changed in 1.3.0 (#903: one worker per available CPU, then half the available CPUs, rounded up;
-1.2 started the CPUs minus two, all of them below four) and what is best
+code. The default is the available CPUs minus two, all of them below four (the rule of 1.2; #903 made the
+CPUs it counts the ones the process may use) and what is best
 depends on where the clients run: with the load generator on the same 4
 vCPUs, suite 05's `XADD` row served 594k/s with 2 workers and 426k with 4.
 This suite measures the default against the best explicit count of the same
@@ -31,11 +31,11 @@ that was) and `<row>_default_vs_best` (default / best).
 
 Gates: `pubsub_lost` 0, exactly. `<row>_default_vs_best` is recorded and
 shown but INFORMATIONAL: with the default of one per CPU XADD's
-ratio was about 0.71 on the Standard_D4s_v5 (half the CPUs, rounded up, replaced it), so a gate (at least
+ratio was about 0.71 on the Standard_D4s_v5 (2 workers there since, as with the rule now), so a gate (at least
 0.90: the default at most 10 % under the best explicit count of the same
 build) would have failed on master the day the suite landed. It can become that gate: the default
 worker count is settled now, and the recorded rows say where it stands. The rates are
-shown, not gated (the other suites gate the code at fixed counts). v1.2.2 runs too, as a reference of the old rule
+shown, not gated (the other suites gate the code at fixed counts). v1.2.2 runs too, as a reference
 (its ratio is shown, not gated).
 """
 import importlib.util
