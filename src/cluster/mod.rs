@@ -2421,6 +2421,22 @@ impl ClusterState {
         }
         drop(migrations);
         self.slot_deletions.came_here(list.iter().copied());
+        drop(slots);
+        // The config epoch can move between its read above and the slots'
+        // entry in the table (an epoch collision), and the move's own claim
+        // to the replicas (`resolve_epoch_collision`) then lists none of
+        // them: they are told the slots at the epoch this node's heartbeats
+        // claim them at. `nodes` is read once `slots` is let go, as `nodes`
+        // is taken first elsewhere.
+        let now = self
+            .nodes
+            .read()
+            .get(&me)
+            .map(|n| n.config_epoch)
+            .unwrap_or(0);
+        if now != my_epoch {
+            self.send_own_claims_to_replicas();
+        }
         Ok(list.len())
     }
 
@@ -2483,6 +2499,25 @@ impl ClusterState {
         if new_epoch > cur {
             self.current_epoch.store(new_epoch, Ordering::Relaxed);
         }
+        drop(nodes);
+        // Slots this node claimed at config epoch 0 (`redis-cli --cluster
+        // create` sends ADDSLOTS, then SET-CONFIG-EPOCH, then MEET) are
+        // claimed at the new epoch from here on, and the other nodes first
+        // hear them at it: they note that the slots came at it (`came_at`).
+        // This node notes the same, and, as `CLUSTER BUMPEPOCH`, tells its
+        // replicas its slots at it in the stream. The hub keeps that claim
+        // and sends it ahead of every full sync's dataset, so that a replica
+        // claims the slots, standing for election, at the epoch the voters
+        // have them at.
+        let id = self.myself();
+        let mine: Vec<u16> = {
+            let slots = self.slots.read();
+            (0..CLUSTER_SLOTS as u16)
+                .filter(|&slot| slots[slot as usize] == Some(id))
+                .collect()
+        };
+        self.came_at.set(mine, new_epoch);
+        self.send_own_claims_to_replicas();
         Ok(())
     }
 
@@ -4773,7 +4808,8 @@ impl ClusterState {
     /// Tell this node's replicas its own slots at its config epoch, now
     /// (`TAKEN`, [`Self::send_claims_to_replicas`]): after it took a new
     /// config epoch without taking slots (`CLUSTER BUMPEPOCH`, an epoch
-    /// collision), and once it starts as a master, so that its replicas hold
+    /// collision, `CLUSTER SET-CONFIG-EPOCH` after `CLUSTER ADDSLOTS`), and
+    /// once it starts as a master, so that its replicas hold
     /// every slot it lists at the epoch its heartbeats claim, and the hub
     /// keeps a claim to send ahead of every full sync's dataset.
     pub(crate) fn send_own_claims_to_replicas(&self) {
@@ -5972,6 +6008,22 @@ mod tests {
             lone.set_my_config_epoch(6).unwrap_err(),
             "Node config epoch is already non-zero"
         );
+    }
+
+    /// SET-CONFIG-EPOCH after ADDSLOTS, the order of `redis-cli --cluster
+    /// create`: the node's slots came to it at the new epoch, the one the
+    /// other nodes first hear them at; other slots are left as they are.
+    #[test]
+    fn set_config_epoch_after_addslots_notes_the_slots_at_the_new_epoch() {
+        let lone = ClusterState::new_enabled(None, 15000);
+        lone.claim_slots(&[0, 1, 7]).unwrap();
+        assert_eq!(lone.came_at.get(0), (0, came_at::Class::Heard));
+        lone.set_my_config_epoch(4).unwrap();
+        for slot in [0, 1, 7] {
+            assert_eq!(lone.came_at.get(slot), (4, came_at::Class::Heard));
+        }
+        assert_eq!(lone.came_at.get(2), (0, came_at::Class::Heard));
+        assert_eq!(lone.my_slot_claims()[0].epoch, 4);
     }
 
     /// A failover of this master and the handover of an atomic slot

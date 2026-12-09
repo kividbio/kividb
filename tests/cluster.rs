@@ -563,6 +563,45 @@ fn form_cluster_of(nodes: Vec<Node>) -> (Vec<Node>, Vec<(u16, u16)>) {
     (nodes, ranges)
 }
 
+/// [`form_cluster`], in the order `redis-cli --cluster create` forms one:
+/// each node takes its share of the slots while its config epoch is 0
+/// (`ADDSLOTSRANGE`), then an epoch of its own (`SET-CONFIG-EPOCH`: 1 for
+/// the first node, 2 for the second, and so on), and only then do the
+/// nodes meet. [`form_cluster_of`] gives no node an epoch: the nodes take
+/// theirs on the collisions.
+fn form_cluster_as_redis_cli_does(masters: usize) -> (Vec<Node>, Vec<(u16, u16)>) {
+    let nodes: Vec<Node> = (0..masters).map(|_| Node::start(&[])).collect();
+    let per = 16384 / masters;
+    let mut ranges = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let start = (i * per) as u16;
+        let end = if i == masters - 1 {
+            16383
+        } else {
+            ((i + 1) * per - 1) as u16
+        };
+        let mut c = node.conn();
+        let r = c.cmd(&[
+            "CLUSTER",
+            "ADDSLOTSRANGE",
+            &start.to_string(),
+            &end.to_string(),
+        ]);
+        assert!(r.is_ok(), "ADDSLOTSRANGE: {r:?}");
+        let r = c.cmd(&["CLUSTER", "SET-CONFIG-EPOCH", &(i + 1).to_string()]);
+        assert!(r.is_ok(), "SET-CONFIG-EPOCH: {r:?}");
+        ranges.push((start, end));
+    }
+    for node in &nodes[1..] {
+        let r = nodes[0]
+            .conn()
+            .cmd(&["CLUSTER", "MEET", "127.0.0.1", &node.port.to_string()]);
+        assert!(r.is_ok(), "MEET: {r:?}");
+    }
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), masters);
+    (nodes, ranges)
+}
+
 /// Wait until every node in `nodes` knows `known` nodes and reports the
 /// cluster as up. On a timeout, says what each node sees.
 fn wait_cluster_ok(nodes: &[&Node], known: usize) {
@@ -12315,6 +12354,90 @@ fn a_replica_in_step_is_elected_for_every_slot_after_a_collision_moved_its_maste
 fn a_replica_in_step_is_elected_for_every_slot_after_bumpepoch_moved_its_masters_epoch_past_the_voters_history()
  {
     replica_in_step_after_the_voters_started_without_their_came_at(Some(EpochMoves::BumpEpoch));
+}
+
+/// Three masters formed as `redis-cli --cluster create` forms them
+/// ([`form_cluster_as_redis_cli_does`]), a replica of the first attached
+/// after (`MEET`, `REPLICATE`), and a key of the first master's that the
+/// replica has. No slot moves after: the first master's slots came to it at
+/// the epoch `SET-CONFIG-EPOCH` gave it, as the other masters heard them,
+/// and its replica holds them at that epoch (the master's claim at it,
+/// sent ahead of the full sync's dataset).
+fn redis_cli_cluster_with_a_replica() -> (Vec<Node>, (u16, u16), Node, String) {
+    let (nodes, ranges) = form_cluster_as_redis_cli_does(3);
+    let replica = add_replica(&nodes, &nodes[0]);
+    let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
+    wait_cluster_ok(&all, all.len());
+    let key = key_in(ranges[0].0..=ranges[0].1, "formed");
+    assert!(nodes[0].conn().cmd(&["SET", &key, "v"]).is_ok());
+    assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    (nodes, ranges[0], replica, key)
+}
+
+/// In a cluster formed as `redis-cli --cluster create` forms one, a master
+/// that dies with no slot moved since is replaced by its replica: the other
+/// masters vote for it for every slot of its master (each slot came to the
+/// master at the epoch the replica claims it at), and the cluster serves
+/// them all again.
+#[test]
+fn a_replica_is_elected_when_its_master_dies_in_a_cluster_formed_as_redis_cli_does() {
+    let (mut nodes, (a, b), replica, key) = redis_cli_cluster_with_a_replica();
+    let replica_id = replica.id();
+    nodes[0].kill();
+    let live = [&nodes[1], &nodes[2], &replica];
+    assert!(
+        wait_until_or(Duration::from_secs(30), || {
+            replica.is_master()
+                && live.iter().all(|n| {
+                    owner_in_view_of(n, a).as_deref() == Some(replica_id.as_str())
+                        && owner_in_view_of(n, b).as_deref() == Some(replica_id.as_str())
+                        && n.cluster_info("cluster_state") == "ok"
+                })
+        }),
+        "the replica is to be elected for every slot of its master, and the cluster to be up\n{}",
+        all_logs(&live)
+    );
+    for n in &live[..2] {
+        assert!(
+            !n.log().contains("Not voting"),
+            "a master refused its vote\n{}",
+            all_logs(&live)
+        );
+    }
+    let got = cmd_when_serving(&mut replica.conn(), &["GET", &key]);
+    assert_eq!(got, Resp::Bulk(b"v".to_vec()));
+}
+
+/// In a cluster formed as `redis-cli --cluster create` forms one, with no
+/// slot moved since, `CLUSTER FAILOVER` on a replica completes: the replica
+/// takes every slot of its master, the master follows it, and the replica
+/// serves writes.
+#[test]
+fn a_manual_failover_completes_in_a_cluster_formed_as_redis_cli_does() {
+    let (nodes, (a, b), replica, key) = redis_cli_cluster_with_a_replica();
+    let replica_id = replica.id();
+    let r = replica.conn().cmd(&["CLUSTER", "FAILOVER"]);
+    assert!(r.is_ok(), "{r:?}");
+    let all = [&nodes[0], &nodes[1], &nodes[2], &replica];
+    assert!(
+        wait_until_or(Duration::from_secs(20), || {
+            replica.is_master()
+                && !nodes[0].is_master()
+                && nodes[0].my_row()[3] == replica_id
+                && all.iter().all(|n| {
+                    owner_in_view_of(n, a).as_deref() == Some(replica_id.as_str())
+                        && owner_in_view_of(n, b).as_deref() == Some(replica_id.as_str())
+                        && n.cluster_info("cluster_state") == "ok"
+                })
+        }),
+        "the manual failover is to complete\n{}",
+        all_logs(&all)
+    );
+    assert_eq!(
+        replica.conn().cmd(&["GET", &key]),
+        Resp::Bulk(b"v".to_vec())
+    );
+    assert!(replica.conn().cmd(&["SET", &key, "w"]).is_ok());
 }
 
 /// One master asked for its vote takes the master's slots to have come

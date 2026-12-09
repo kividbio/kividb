@@ -343,7 +343,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kind once they leave too few masters, of those not marked failing, for a
   quorum; it then holds the slot only through a `TAKEN` at that epoch or
   later that lists it, or an `ARRIVED` at that very epoch, and asks again
-  for the others.
+  for the others. A master tells its replicas its slots at each config epoch
+  it takes without taking slots: `CLUSTER BUMPEPOCH`, an epoch collision,
+  and `CLUSTER SET-CONFIG-EPOCH` after `CLUSTER ADDSLOTS` (the order of
+  `redis-cli --cluster create`: ADDSLOTS, SET-CONFIG-EPOCH, MEET), so that
+  a replica of a cluster formed that way is elected, and its `CLUSTER
+  FAILOVER` completes, with no slot moved before.
 
 - **`search-flat-int8`: an int8 first pass for FLAT KNN over many candidates (#1033).**
   Off by default; `CONFIG SET search-flat-int8 yes` turns it on. A FLAT field of 256
