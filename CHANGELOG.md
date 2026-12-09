@@ -2121,12 +2121,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   startup banner says what limited the CPUs (`CPUs : 8 online, 4 available (a
   cgroup CPU quota of 4 CPUs)`) and how the worker count was chosen (`Worker
   threads : 2 (auto: the available CPUs minus 2, all of them below 4)`).
-  The measurements behind the count: on a bare-metal server of its own, 16
-  workers (half the CPUs) served pipelined
-  `GET` at 13.16M operations a second against 21.45M with 30 to 32, pipelined
-  `SET` at 10.91M against 18.34M, and 100 connections searching
-  vectors got 0.71-0.80x of 1.2.2's queries a second (1.02-1.48x with
-  `--threads 32`). On a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs,
+  The measurements behind the count: on a `c7gn.metal` confined to 32 cores,
+  16 workers (half the CPUs) served pipelined `GET` at 13.16M operations a
+  second against 21.45M with `--threads 32`, and pipelined `SET` at 10.91M
+  against 18.34M; on a 32-vCPU `Standard_D32ps_v5`, 100 connections searching
+  vectors got 0.71-0.80x of 1.2.2's queries a second (30 workers there) with
+  16 workers (1.02-1.48x with `--threads 32`). On a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs,
   across 14 workloads that saturate it, the CPUs minus 2 is 26.2% below the
   best count at worst and 4.8% on average (10 of the 14 within 3%), half the
   CPUs 6.3% and 1.3%, one per CPU 37.9% and 8.2%. A server that shares a small

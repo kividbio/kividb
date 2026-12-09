@@ -7,11 +7,13 @@
 //! `--cpuset-cpus`, Kubernetes' static CPU manager) and to the cgroup CPU
 //! quota (Docker's `--cpus`, a Kubernetes CPU limit), at least one.
 //!
-//! On a bare-metal server of its own, 16 workers (half the CPUs) served
-//! pipelined `GET` at 13.16M operations a second against 21.45M with 30 to
-//! 32, and pipelined `SET` at 10.91M against 18.34M, and 100 connections
+//! On a `c7gn.metal` confined to 32 cores (memtier_benchmark from a second
+//! one, 300 connections at pipeline 16, 10 million keys of 100 bytes, io_uring,
+//! persistence off), 16 workers (half the CPUs) served `GET` at 13.16M
+//! operations a second against 21.45M with `--threads 32`, and `SET` at
+//! 10.91M against 18.34M. On a 32-vCPU Standard_D32ps_v5, 100 connections
 //! searching vectors got 0.71-0.80x of 1.2.2's queries a second (30 workers
-//! there), and 1.02-1.48x with `--threads 32`. On a Standard_D8s_v5 confined
+//! there) with 16 workers, and 1.02-1.48x with `--threads 32`. On a Standard_D8s_v5 confined
 //! to 4, 6 and 8 vCPUs, across 14 workloads, the CPUs minus two is 26.2%
 //! below the throughput of the best count at worst and 4.8% on average (10 of
 //! the 14 within 3%); half the CPUs is 6.3% and 1.3% below; one per CPU 37.9%
@@ -513,11 +515,12 @@ pub fn available(cpus: &Cpus) -> Auto {
 /// than four: 1 on 1 CPU, 2 on 2, 3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16,
 /// 30 on 32.
 ///
-/// On a bare-metal server of its own, 16 workers served pipelined `GET` at
-/// 13.16M operations a second against 21.45M with 30 to 32, and pipelined
-/// `SET` at 10.91M against 18.34M; 100 connections searching vectors got
-/// 0.71-0.80x of 1.2.2's queries a second (30 workers there), and 1.02-1.48x
-/// with `--threads 32`. Measured on a Standard_D8s_v5 confined to 4, 6 and 8
+/// On a `c7gn.metal` confined to 32 cores, 16 workers served pipelined `GET`
+/// at 13.16M operations a second against 21.45M with `--threads 32`, and
+/// pipelined `SET` at 10.91M against 18.34M. On a 32-vCPU Standard_D32ps_v5,
+/// 100 connections searching vectors got 0.71-0.80x of 1.2.2's queries a
+/// second (30 workers there) with 16 workers, and 1.02-1.48x with
+/// `--threads 32`. Measured on a Standard_D8s_v5 confined to 4, 6 and 8
 /// vCPUs, across 14 workloads, the CPUs minus two is up to 26.2% below the
 /// throughput of the best count (4.8% on average, 10 of the 14 within 3%),
 /// half the CPUs 6.3% below (1.3%), one per CPU 37.9% below (8.2%). The CPUs left are what the load

@@ -490,9 +490,12 @@ The server's other threads (the AOF writer, the replication hub, expiry, a backg
 the accept and timer threads) run beside the workers; none is given a CPU of its own, and the
 CPUs the workers leave are what they, the application and the load generator use.
 
-On a server that has its machine to itself the count matters a good deal. On a bare-metal
-server of its own, 16 workers (half the CPUs) served pipelined `GET` at 13.16M operations a
-second against 21.45M with 30 to 32 workers, and pipelined `SET` at 10.91M against 18.34M. A query that works a CPU for its whole run, a vector search above all, is
+On a server that has its machine to itself the count matters a good deal. On a `c7gn.metal`
+confined to 32 cores (memtier_benchmark from a second `c7gn.metal`, 300 connections at pipeline
+16, 10 million keys of 100 bytes), 16 workers (half the CPUs) served `GET` at 13.16M operations
+a second against 21.45M with `--threads 32` (p99 0.531 ms against 0.363 ms), and `SET` at
+10.91M against 18.34M (0.627 ms against 0.451 ms); with no pipelining (1,200 connections),
+`GET` 2.76M against 3.17M and `SET` 2.85M against 3.30M. A query that works a CPU for its whole run, a vector search above all, is
 answered by the worker of its connection, so with more connections searching at once than
 workers the count of workers is the ceiling. Measured on a 32-vCPU `Standard_D32ps_v5` the
 server has to itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW index,
@@ -506,8 +509,8 @@ server has to itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW i
 | glove-25, ef 128 | 27,007 | 49,579 |
 
 With 16 connections the two counts answer the same number of queries (within 3%), and the
-time to load the vectors is the same with either. Across the vector workloads of the release
-checks, 100 connections on 16 workers got 0.71-0.80x of 1.2.2's queries a second (30 workers
+time to load the vectors is the same with either. On the same `Standard_D32ps_v5`, 100
+connections on 16 workers got 0.71-0.80x of 1.2.2's queries a second (30 workers
 there), and 1.02-1.48x with `--threads 32`.
 
 A server that shares a small machine with its load generator or its application, at a
