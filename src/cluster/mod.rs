@@ -2158,10 +2158,12 @@ impl ClusterState {
         let epoch = self.current_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         node.config_epoch = epoch;
         drop(nodes);
-        // No slot changes hands. Its replicas are told its slots at the new
-        // epoch in the stream (only them: no other node hears of the epoch
-        // before its heartbeats carry it), so that they hold the slots the
-        // heartbeats claim at it.
+        // Its own `came_at` is left as it is: the voters heard its slots at
+        // an earlier epoch (SET-CONFIG-EPOCH sets it, as they first hear the
+        // slots at the new one). No slot changes hands. Its replicas are
+        // told its slots at the new epoch in the stream (only them: no other
+        // node hears of the epoch before its heartbeats carry it), so that
+        // they hold the slots the heartbeats claim at it.
         self.send_own_claims_to_replicas();
         (true, epoch)
     }
@@ -2509,14 +2511,15 @@ impl ClusterState {
         // and sends it ahead of every full sync's dataset, so that a replica
         // claims the slots, standing for election, at the epoch the voters
         // have them at.
+        // `slots` is held across the note, as in `claim_slots` and for a
+        // peer's claim: a slot a peer's claim moves meanwhile keeps its own.
         let id = self.myself();
-        let mine: Vec<u16> = {
+        {
             let slots = self.slots.read();
-            (0..CLUSTER_SLOTS as u16)
-                .filter(|&slot| slots[slot as usize] == Some(id))
-                .collect()
-        };
-        self.came_at.set(mine, new_epoch);
+            let mine = (0..CLUSTER_SLOTS as u16)
+                .filter(|&slot| slots[slot as usize] == Some(id));
+            self.came_at.set(mine, new_epoch);
+        }
         self.send_own_claims_to_replicas();
         Ok(())
     }
