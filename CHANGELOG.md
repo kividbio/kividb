@@ -122,6 +122,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the count of 1.2.2, or to use every CPU on a machine the server has to
   itself, pass `--threads`: `--threads 2` on 4 CPUs, `--threads 6` on 8, the
   CPUs minus 2 from 4 CPUs up. `--threads N` starts exactly `N`, as before.
+  A server that answers vector searches for more
+  connections at once than it has workers is the case to set it for: on a
+  32-vCPU machine of its own, 100 connections got 4,553 queries per second
+  with `--threads 32` and 3,097 with the 16 workers of auto on the h-and-m
+  set, 51,579 and 28,702 on glove-25
+  ([docs/CONFIGURATION.md](docs/CONFIGURATION.md#worker-threads)).
 
 - **Upgrade replicas before their master for time series `IGNORE`.** A 1.2
   replica passes `IGNORE` over, and cannot read a snapshot or `DUMP` holding

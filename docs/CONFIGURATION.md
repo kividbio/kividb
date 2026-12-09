@@ -494,6 +494,22 @@ server that shared its machine by up to 1011%; half the CPUs lost 6.3% at worst 
 average, with 13 of the 14 within 3% of the best count. On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load; two workers were within a few percent of the best count except on `XADD` and pubaverage, with 13 of the 14 within 3% of the best count. [PERFORMANCE.md](PERFORMANCE.md#worker-threads)sub (91-94%), which is why auto starts at least 2. [PERFORMANCE.md](PERFORMANCE.md#worker-threads)
 has the numbers.
 
+A query that works a CPU for its whole run, a vector search above all, is answered by the
+worker of its connection, so with more connections searching at once than workers the count
+of workers is the ceiling. Measured on a 32-vCPU `Standard_D32ps_v5` the server has to itself
+(client on a `Standard_D16ps_v5`, KNN search over an HNSW index, 100 connections, queries per second):
+
+| Dataset | auto (16 workers) | `--threads 32` |
+|---|---:|---:|
+| h-and-m, ef 128 | 3,097 | 4,553 |
+| dbpedia-100K, ef 128 | 7,529 | 10,239 |
+| glove-25, ef 64 | 28,702 | 51,579 |
+| glove-25, ef 128 | 27,007 | 49,579 |
+
+With 16 connections the two counts answer the same number of queries (within 3%), and the
+time to load the vectors is the same with either. A server that does vector search for many
+connections on a machine of its own takes `--threads` set to its CPUs.
+
 Set `--threads` yourself to use every CPU on a machine the server has to itself, or to keep
 the count of an earlier release. Up to 1.2.2 auto was the CPUs minus 2 (all of them below 4),
 which is:
