@@ -911,9 +911,9 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The worker threads to start: `--threads`, or with `0` (auto) half the
-    /// CPUs the process may run on, rounded up, its affinity mask and cgroup CPU quota
-    /// counted (src/cpus.rs).
+    /// The worker threads to start: `--threads`, or with `0` (auto) the
+    /// CPUs the process may run on minus two (all of them below four), its
+    /// affinity mask and cgroup CPU quota counted (src/cpus.rs).
     pub fn resolve_threads(&self) -> usize {
         if self.threads > 0 {
             return self.threads;
@@ -927,7 +927,7 @@ impl Config {
         if self.threads > 0 {
             "--threads"
         } else {
-            "auto: half the available CPUs, at least 2 unless 1 CPU"
+            "auto: the available CPUs minus 2, all of them below 4"
         }
     }
 
@@ -3305,7 +3305,7 @@ mod config_file_tests {
         assert!(auto.resolve_threads() >= 1);
         assert_eq!(
             auto.threads_reason(),
-            "auto: half the available CPUs, at least 2 unless 1 CPU"
+            "auto: the available CPUs minus 2, all of them below 4"
         );
     }
 

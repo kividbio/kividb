@@ -104,25 +104,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   planned to become `yes` in a later release, once 1.3 is the oldest
   version one can roll back to.
 
-- **A server on `--threads 0` (auto, the default) starts half the CPUs, rounded
-  up, at least 2.** Up to 1.2.2 auto was the CPUs minus 2 (all of them below 4), so a
-  server that relied on the default starts a different number of workers
-  now on most machines (not on 2 CPUs, where it is unchanged):
-
-  | CPUs | 1.2.2 | now |
-  |---:|---:|---:|
-  | 2 | 2 | 2 |
-  | 4 | 2 | 2 |
-  | 8 | 6 | 4 |
-  | 16 | 14 | 8 |
-
-  The CPUs counted are the ones the process may use: a container with a CPU
-  limit (`--cpus`, a Kubernetes limit) or a cpuset counts the CPUs of that
-  limit, not of the host, and a fraction of a CPU is rounded down. To keep
-  the count of 1.2.2, or to use every CPU on a machine the server has to
-  itself, pass `--threads`: `--threads 2` on 4 CPUs, `--threads 6` on 8, the
-  CPUs minus 2 from 4 CPUs up. `--threads N` starts exactly `N`, as before.
-
 - **Upgrade replicas before their master for time series `IGNORE`.** A 1.2
   replica passes `IGNORE` over, and cannot read a snapshot or `DUMP` holding
   a series that has it (tag 17).
@@ -1473,7 +1454,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   while a slot handoff or a `MIGRATE` is under way). Connections look only
   where the CPUs the process may use (its mask and its quota) leave one
   beyond the workers and the script-runner thread (the default worker
-  count, half the CPUs, does on 4 CPUs or more; `--threads 4` on 4 CPUs
+  count, the CPUs minus 2, does on 4 CPUs or more; `--threads 4` on 4 CPUs
   does not), and a thread whose looks keep missing (8 in a row) stops
   looking for 1 ms to 100 ms. A queued script's arguments are copied into
   one buffer. Each script still runs alone, in the queue's order, and
@@ -2129,32 +2110,36 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   halfway through what the script does. Regression suite
   `22-scan-large-count` measures it.
 
-- **Auto worker threads: half the available CPUs, rounded up, at least 2 (#873).**
-  `--threads 0` started the CPUs minus 2 (all of them below 4) up to 1.2.2;
-  it is now 1 worker on 1 CPU, 2 on 2, 3 or 4, 3 on 6, 4 on 8, 8 on 16.
-  Measured on a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs, across
-  14 workloads that saturate it, one worker per CPU lost up to 37.9% of the
-  throughput of the best count (8.2% on average) and raised the p99 of a
-  server that shared its machine by up to 1011%; half the CPUs lost 6.3% at
-  worst and 1.3% on average, with 13 of the 14 within 3% of the best count.
-  On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load; two workers were within a few percent of the best count except on `XADD` and pub  worst and 1.3% on average, with 13 of the 14 within 3% of the best count.sub (91-94%), which is why auto starts at least 2.
-  The CPUs left over are what the load generator, the application and the
-  server's own other threads (the AOF writer, the replication hub, a
-  background save) run on. The count is taken from the CPUs the process may
-  use: the CPUs online, cut down to the affinity mask (`taskset`, a cpuset,
-  `docker --cpuset-cpus`) and the cgroup CPU quota (`docker --cpus`, a
-  Kubernetes CPU limit, rounded down), at least one; `std`'s count is used
-  where the cgroup v1 files are the limit. The startup banner says what
-  limited the CPUs (`CPUs : 8 online, 2 available (a cgroup CPU quota of 2
-  CPUs)`) and how the worker count was chosen (`Worker threads : 1 (auto:
-  half the available CPUs, at least 2)`). `--threads N` starts exactly `N`, as before;
+- **The startup banner says what limits the CPUs and how the worker count was chosen (#873).**
+  `--threads 0` starts the CPUs minus 2, and all of them below 4, as 1.2.2
+  does: 1 worker on
+  1 CPU, 2 on 2, 3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32. The CPUs
+  counted are the ones the process may use: the CPUs online, cut down to the
+  affinity mask (`taskset`, a cpuset, `docker --cpuset-cpus`) and the cgroup
+  CPU quota (`docker --cpus`, a Kubernetes CPU limit, rounded down), at least
+  one; `std`'s count is used where the cgroup v1 files are the limit. The
+  startup banner says what limited the CPUs (`CPUs : 8 online, 4 available (a
+  cgroup CPU quota of 4 CPUs)`) and how the worker count was chosen (`Worker
+  threads : 2 (auto: the available CPUs minus 2, all of them below 4)`).
+  The measurements behind the count: on a `c7gn.metal` confined to 32 cores,
+  16 workers (half the CPUs) served pipelined `GET` at 13.16M operations a
+  second against 21.45M with `--threads 32`, and pipelined `SET` at 10.91M
+  against 18.34M; on a 32-vCPU `Standard_D32ps_v5`, 100 connections searching
+  vectors got 0.71-0.80x of 1.2.2's queries a second (30 workers there) with
+  16 workers (1.02-1.48x with `--threads 32`). On a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs,
+  across 14 workloads that saturate it, the CPUs minus 2 is 26.2% below the
+  best count at worst and 4.8% on average (10 of the 14 within 3%), half the
+  CPUs 6.3% and 1.3%, one per CPU 37.9% and 8.2%. A server that shares a small
+  machine with its load at moderate load does better with `--threads` set to
+  half its CPUs, as [CONFIGURATION.md](docs/CONFIGURATION.md#worker-threads)
+  says. The CPUs left over are what the load generator, the application and
+  the server's own other threads (the AOF writer, the replication hub, a
+  background save) run on. `--threads N` starts exactly `N`;
   `worker-cpu-affinity auto` binds the workers only when they are as many as
-  the CPUs, so with the default count it binds only on 1 or 2 CPUs; on more it takes `--threads` set to the CPUs.
-  The number of keyspace shards and the vector index helper threads
-  (`search-index-threads auto`) follow the CPUs, not the workers, and do not
-  change. A server that relied on the default starts fewer workers than the
-  CPUs and a different number than 1.2.2 on most machines (see Upgrading); set
-  `--threads` to keep the old count.
+  the CPUs, so with the default count it binds only on 1, 2 or 3 CPUs; on more
+  it takes `--threads` set to the CPUs. The number of keyspace shards and the
+  vector index helper threads (`search-index-threads auto`) follow the CPUs,
+  not the workers, and do not change.
   [PERFORMANCE.md](docs/PERFORMANCE.md#worker-threads) has the measurements.
 
 - **Every command costs a little less (#867).** The parts of the command
