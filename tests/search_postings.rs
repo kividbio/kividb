@@ -2104,8 +2104,9 @@ fn a_filtered_flat_knn_returns_only_documents_the_filter_matches() {
 // holds), with NOT, OR and optional clauses among them, in every order,
 // through writes that move documents in and out of the sets.
 
-/// A document of skewed fields: `c` red on most, `s` one of 150 rare tags
-/// (and `A` on some), `m` 0 on nearly all.
+/// A document of skewed fields: `c` red on most and `half` on two in five,
+/// `s` one of 150 rare tags (and `A` on some), `m` 0 on nearly all, `n`
+/// NaN on some.
 fn skewed_doc(rng: &mut Rng, i: usize) -> Doc {
     let mut doc = Doc::new();
     let c = match rng.below(20) {
@@ -2113,7 +2114,12 @@ fn skewed_doc(rng: &mut Rng, i: usize) -> Doc {
         2 => "teal,green",
         _ => "red",
     };
-    doc.insert("c".into(), c.into());
+    let c = if i % 5 < 2 {
+        format!("{c},half")
+    } else {
+        c.to_string()
+    };
+    doc.insert("c".into(), c);
     let s = if rng.chance(30) {
         format!("u{};A", i % 150)
     } else {
@@ -2134,7 +2140,7 @@ fn skewed_doc(rng: &mut Rng, i: usize) -> Doc {
 /// One clause of a chain: most match nearly every document or very few.
 fn skewed_clause(rng: &mut Rng) -> F {
     let rare = |rng: &mut Rng| format!("u{}", rng.below(170));
-    match rng.below(13) {
+    match rng.below(15) {
         0 | 1 => F::TagC(vec!["red".into()], vec![]),
         2..=4 => F::TagS(vec![rare(rng)]),
         5 => F::TagS(vec!["zz".into()]),
@@ -2158,7 +2164,11 @@ fn skewed_clause(rng: &mut Rng) -> F {
             _ => F::Word(rng.pick(&WORDS).to_string()),
         },
         11 => F::TagC(vec![], vec!["te".into()]),
-        _ => F::Range("m", 1.0, false, 15.0, false),
+        12 => F::Range("m", 1.0, false, 15.0, false),
+        // About 4,000 of 10,000 documents: a list or a bitmap as writes
+        // move it across `SPARSE_MOST`.
+        13 => F::TagC(vec!["half".into()], vec![]),
+        _ => F::TagC(vec!["half".into(), "blue".into()], vec![]),
     }
 }
 
@@ -2179,15 +2189,22 @@ fn skewed_chain(rng: &mut Rng) -> (String, F) {
     (query, filter)
 }
 
-fn search_in(c: &mut Conn, index: &str, query: &str, dialect: &str, sorted: bool) -> Vec<String> {
+/// `sort`: SORTBY that field, descending (`n` holds NaN on some documents).
+fn search_in(
+    c: &mut Conn,
+    index: &str,
+    query: &str,
+    dialect: &str,
+    sort: Option<&str>,
+) -> Vec<String> {
     let mut args = vec!["FT.SEARCH", index, query];
-    if sorted {
-        args.extend(["SORTBY", "m", "DESC"]);
+    if let Some(field) = sort {
+        args.extend(["SORTBY", field, "DESC"]);
     }
     args.extend(["NOCONTENT", "LIMIT", "0", "100000", "DIALECT", dialect]);
     let reply = c.cmd(&args);
     assert!(matches!(reply, V::Arr(_)), "{query}: {reply:?}");
-    if sorted {
+    if sort.is_some() {
         reply.ordered_keys()
     } else {
         reply.keys()
@@ -2238,41 +2255,51 @@ fn skewed_writes(
     }
 }
 
-#[test]
-fn and_chains_of_large_and_small_sets_answer_what_the_scan_answers() {
-    let mut c = conn();
-    let (index, prefix) = ("sk", "sk:");
-    create(&mut c, index, prefix, None);
-    let mut rng = Rng(0x1162_9e37_79b9_7f4a);
+/// Random AND chains, each compared with the scan in dialects 1 to 3, with
+/// the model and with FT.AGGREGATE's count; `docs` documents first, then
+/// `rounds` rounds of `queries` queries with writes after each.
+fn and_chain_rounds(
+    c: &mut Conn,
+    rng: &mut Rng,
+    (index, prefix): (&str, &str),
+    docs: usize,
+    rounds: usize,
+    queries: usize,
+) {
+    create(c, index, prefix, None);
     let mut model: BTreeMap<String, Doc> = BTreeMap::new();
-    for i in 0..3000 {
+    for i in 0..docs {
         let key = format!("{prefix}{i}");
-        let doc = skewed_doc(&mut rng, i);
-        hset(&mut c, &key, &doc);
+        let doc = skewed_doc(rng, i);
+        hset(c, &key, &doc);
         model.insert(key, doc);
     }
-    let mut next = 3000;
-    for round in 0..5 {
-        for _ in 0..80 {
-            let (query, filter) = skewed_chain(&mut rng);
+    let mut next = docs;
+    for round in 0..rounds {
+        for _ in 0..queries {
+            let (query, filter) = skewed_chain(rng);
             let expected: Vec<String> = model
                 .iter()
                 .filter(|(_, doc)| filter.eval(doc))
                 .map(|(key, _)| key.clone())
                 .collect();
-            let sorted = rng.chance(30);
+            let sort = match rng.below(10) {
+                0..=1 => Some("m"),
+                2 => Some("n"),
+                _ => None,
+            };
             let mut found = Vec::new();
             let mut scanned = Vec::new();
             for dialect in ["1", "2", "3"] {
-                found.push(search_in(&mut c, index, &query, dialect, sorted));
-                postings(&mut c, index, false);
-                scanned.push(search_in(&mut c, index, &query, dialect, sorted));
-                postings(&mut c, index, true);
+                found.push(search_in(c, index, &query, dialect, sort));
+                postings(c, index, false);
+                scanned.push(search_in(c, index, &query, dialect, sort));
+                postings(c, index, true);
             }
             for (i, dialect) in ["1", "2", "3"].iter().enumerate() {
                 assert_eq!(
                     found[i], scanned[i],
-                    "round {round}, dialect {dialect}: postings and scan differ for {query} (sorted: {sorted})"
+                    "round {round}, dialect {dialect}: postings and scan differ for {query} (sort: {sort:?})"
                 );
             }
             let mut model_order = found[1].clone();
@@ -2282,15 +2309,51 @@ fn and_chains_of_large_and_small_sets_answer_what_the_scan_answers() {
                 "round {round}: the postings differ from the model for {query}"
             );
             assert_eq!(
-                aggregate_count(&mut c, index, &query),
+                aggregate_count(c, index, &query),
                 expected.len() as i64,
                 "round {round}: FT.AGGREGATE counts otherwise for {query}"
             );
         }
-        if round % 2 == 0 {
-            skewed_writes(&mut c, &mut rng, prefix, &mut model, &mut next);
-        } else {
-            mutate(&mut c, &mut rng, prefix, &mut model, &mut next);
+        match round % 3 {
+            0 => skewed_writes(c, rng, prefix, &mut model, &mut next),
+            1 => mutate(c, rng, prefix, &mut model, &mut next),
+            _ => half_across(c, rng, &mut model),
         }
     }
+}
+
+/// Moves `half` across `SPARSE_MOST` (4,096 documents) one way or the
+/// other: put on, or taken off, 300 documents.
+fn half_across(c: &mut Conn, rng: &mut Rng, model: &mut BTreeMap<String, Doc>) {
+    let holds = |doc: &Doc| doc.get("c").is_some_and(|c| c.split(',').any(|t| t == "half"));
+    let held = model.values().filter(|doc| holds(doc)).count();
+    let put = held <= 4096;
+    let keys: Vec<String> = model
+        .iter()
+        .filter(|(_, doc)| holds(doc) != put)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for _ in 0..300.min(keys.len()) {
+        let key = &keys[rng.below(keys.len())];
+        let value = if put { "red,half" } else { "red" };
+        hset(c, key, &Doc::from([("c".to_string(), value.to_string())]));
+        model.get_mut(key).unwrap().insert("c".into(), value.into());
+    }
+}
+
+#[test]
+fn and_chains_of_large_and_small_sets_answer_what_the_scan_answers() {
+    let mut c = conn();
+    let mut rng = Rng(0x1162_9e37_79b9_7f4a);
+    and_chain_rounds(&mut c, &mut rng, ("sk", "sk:"), 3000, 5, 80);
+}
+
+/// 10,000 documents: `red` is a bitmap, `half` about 4,000 documents, put
+/// on and taken off across 4,096 between rounds, so a query reads a tag's
+/// set as a list in one round and as a bitmap in another.
+#[test]
+fn and_chains_over_sets_on_both_sides_of_the_list_size() {
+    let mut c = conn();
+    let mut rng = Rng(0x1162_0000_2710_5eed);
+    and_chain_rounds(&mut c, &mut rng, ("sk10k", "sk10k:"), 10_000, 4, 40);
 }

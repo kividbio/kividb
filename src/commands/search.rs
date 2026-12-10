@@ -1338,9 +1338,10 @@ fn most(clause: &Filter, p: &Postings) -> Option<usize> {
 }
 
 /// Keep the documents of `ids` that `clause` (one [`most`] answers for)
-/// matches, each tried on its own.
-fn keep(clause: &Filter, p: &Postings, ids: &mut Bits) {
-    let kept = match clause {
+/// matches, each tried on its own: true if it could. False, `ids` as they
+/// were, where postings cannot try the clause that way; its set is read.
+fn keep(clause: &Filter, p: &Postings, ids: &mut Bits) -> bool {
+    match clause {
         Filter::Tag {
             field,
             values,
@@ -1357,8 +1358,7 @@ fn keep(clause: &Filter, p: &Postings, ids: &mut Bits) {
         } => p.keep_range(field, *lo, *lo_exclusive, *hi, *hi_exclusive, ids),
         Filter::NumericNot { field, value } => p.keep_not_equal(field, *value, ids),
         _ => false,
-    };
-    debug_assert!(kept, "keep: a clause `most` does not answer for");
+    }
 }
 
 /// A set at most 1/`TRY_EACH` the size of the next clause's is narrowed by
@@ -1423,13 +1423,21 @@ fn resolve_and(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
             break;
         }
         let one_by_one = left.is_some_and(|n| n.saturating_mul(TRY_EACH) <= most);
-        if let (true, Some(ids)) = (one_by_one, &mut known) {
-            keep(clause, p, ids);
-        } else {
-            let Cand::Exact(set) = resolve(clause, def, p) else {
-                // `most` answers only where postings know the clause.
-                debug_assert!(false, "resolve_and: a tried clause without postings");
-                return Cand::Unknown;
+        let kept = match &mut known {
+            Some(ids) if one_by_one => keep(clause, p, ids),
+            _ => false,
+        };
+        if !kept {
+            let set = match resolve(clause, def, p) {
+                Cand::Exact(set) => set,
+                Cand::Superset(set) => {
+                    exact = false;
+                    set
+                }
+                Cand::Unknown => {
+                    exact = false;
+                    continue;
+                }
             };
             match &mut known {
                 Some(ids) => ids.and_with(&set),

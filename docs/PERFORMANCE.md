@@ -908,7 +908,7 @@ each with an 8 B value and a 16 B sorted entry a document). An indexed
 `HSET` (two TAG and two NUMERIC fields, pipelined) costs 16,328 and 16,330
 instructions in two runs against master's 16,333 and 16,322 (callgrind, the
 whole server); `GET` and `SET` of 100 B are within 2 of master's. Suite
-`63-ft-and-small-large` of
+`64-ft-and-small-large` of
 [`benchmarks/1.3.0/regressions`](../benchmarks/1.3.0/regressions/README.md)
 runs these queries over 1,000,000 documents against 1.2.2 and Redis in the
 same session and fails a build that loses the gain.

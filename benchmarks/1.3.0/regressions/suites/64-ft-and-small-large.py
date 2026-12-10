@@ -34,15 +34,23 @@ the client on the others. Redis 8.10.2 runs with its query engine module
 (`REGRESS_REDISEARCH_SO`, as for suite 28); without it the suite runs v1.2.2
 and the candidate only, and the gates against Redis are skipped.
 
-Gates: each row at most `VS_REDIS[row]` times Redis's p50 in the same session
-(what the candidate measured with room for noise); the rows with
-`@is_hidden:[0 0]` or a tag no document holds at most `WIDE[row]` times
-v1.2.2's (it read every document's `is_hidden`): a third for the rows that
-match nothing, 0.75-0.8 for the rest, whose p50 is mostly the client reading
-whole documents; each row within 30 % (+0.05 ms) of
-recorded; the hits of each row's first query as recorded (the data is the
-same every run). Index memory a document (`used_memory` before and after
-`FT.DROPINDEX`) is shown.
+Each shape gives two rows. `<shape>_server_us` is the server's own time a
+call: `CONFIG RESETSTAT` after the warm-up, then `usec / calls` of FT.SEARCH in
+`INFO commandstats` over the 300 calls. `<shape>_p50_ms` is the client's p50,
+which in the rows that return documents is mostly the client (redis-py) reading
+100 to 300 whole documents, about 2 ms whatever the server.
+
+Gates: `_server_us` at most `SERVER_VS_REDIS[row]` times Redis's and, for the
+rows with `@is_hidden:[0 0]` or a tag no document holds, at most
+`SERVER_VS_V1_2_2[row]` times v1.2.2's (which reads every document's
+`is_hidden`), both in the same session; within 30 % (+10 us) of recorded.
+The bounds fail a build that reads the large clause's whole set instead of
+trying the few documents left on it one by one (see the README).
+`_p50_ms` at most 1.5x Redis's p50 in the same session and within 30 %
+(+0.05 ms) of recorded; `_hits` (each row's first query) as recorded, the
+data being the same every run. Index memory a document (`used_memory` before
+and after `FT.DROPINDEX`) is shown. Recorded on a Standard_D8s_v5
+(`min_cpus=8`): the server keeps to CPUs 0-1 there as well.
 """
 import os
 import subprocess
@@ -55,24 +63,25 @@ from nodes import Nodes  # noqa: E402
 
 MODULE = os.environ.get("REGRESS_REDISEARCH_SO", "")
 ENGINES = ("v1_2_2", "candidate") + (("redis",) if MODULE else ())
-S = Suite("63-ft-and-small-large", [Config("gorse-1m", threads=2, engines=ENGINES, self_hosted=True)])
+S = Suite("64-ft-and-small-large", [Config("gorse-1m", threads=2, engines=ENGINES, self_hosted=True)],
+          min_cpus=8)
 DOCS, BATCH, CALLS, WARM, SETTLE_S = 1_000_000, 2000, 300, 20, 20
 SERVER_CPUS, CATS = "0,1", ["c%d" % i for i in range(20)]
-# At most this many times Redis's p50 in the same session.
-VS_REDIS = {
-    "rec_hidden_sort": 1.5, "rec_sort": 1.5, "rec_hidden_nosort": 1.5,
-    "hidden_subset_sort": 1.5, "subset_hidden_sort": 1.5,
-    "i2i_absent_subset": 1.5, "i2i_disjoint_subset": 1.5, "i2i_disjoint_category": 1.5,
-    "u2u_match": 1.5, "subset_sort": 1.5,
+# The client's p50: at most this many times Redis's in the same session.
+VS_REDIS = 1.5
+# The server's time a call: at most this many times Redis's in the same session.
+SERVER_VS_REDIS = {
+    "rec_hidden_sort": 2.0, "rec_sort": 2.0, "rec_hidden_nosort": 2.0,
+    "hidden_subset_sort": 2.0, "subset_hidden_sort": 2.0,
+    "i2i_absent_subset": 1.0, "i2i_disjoint_subset": 1.0, "i2i_disjoint_category": 1.0,
+    "u2u_match": 2.0, "subset_sort": 2.0,
 }
-# Rows v1.2.2 answered by reading every document's `is_hidden`: at most this
-# many times v1.2.2's p50. The rows that match nothing are all server time; in
-# the others the client reads 100 to 300 whole documents, about 2 ms of the p50
-# whatever the server, so they keep a looser bound.
-WIDE = {
-    "rec_hidden_sort": 0.75, "rec_hidden_nosort": 0.75, "hidden_subset_sort": 0.8,
-    "subset_hidden_sort": 0.8, "u2u_match": 0.75,
-    "i2i_absent_subset": 1 / 3, "i2i_disjoint_subset": 1 / 3, "i2i_disjoint_category": 1 / 3,
+# Rows v1.2.2 answers by reading every document's `is_hidden`: the server's
+# time a call at most this many times v1.2.2's in the same session.
+SERVER_VS_V1_2_2 = {
+    "rec_hidden_sort": 0.5, "rec_hidden_nosort": 0.5, "hidden_subset_sort": 0.5,
+    "subset_hidden_sort": 0.5, "u2u_match": 0.5,
+    "i2i_absent_subset": 0.1, "i2i_disjoint_subset": 0.1, "i2i_disjoint_category": 0.1,
 }
 
 
@@ -114,6 +123,14 @@ def load(c, n):
         subsets[coll] = k
     p.execute()
     return subsets
+
+
+def search_usec_per_call(c):
+    """FT.SEARCH's time a call since the last CONFIG RESETSTAT, in us."""
+    for name, row in c.info("commandstats").items():
+        if name.lower() == "cmdstat_ft.search" and int(row.get("calls", 0)):
+            return float(row["usec"]) / int(row["calls"])
+    return None
 
 
 def ftinfo(c):
@@ -185,17 +202,23 @@ def run(ctx):
             ks = [pick.randrange(users) for _ in range(CALLS + WARM)]
             first = c.execute_command("FT.SEARCH", "documents", query(ks[0]), *order, "NOCONTENT", *tail)
             answers[name] = [first[0]] + [x.decode() for x in first[1:]]
+            for k in ks[:WARM]:
+                c.execute_command("FT.SEARCH", "documents", query(k), *order, *tail)
+            c.execute_command("CONFIG", "RESETSTAT")
             lat = []
-            for i, k in enumerate(ks):
+            for k in ks[WARM:]:
                 t = time.perf_counter()
                 c.execute_command("FT.SEARCH", "documents", query(k), *order, *tail)
-                if i >= WARM:
-                    lat.append((time.perf_counter() - t) * 1000)
+                lat.append((time.perf_counter() - t) * 1000)
+            server = search_usec_per_call(c)
             lat.sort()
-            gates = [rel(30, abs=0.05), vs_redis(VS_REDIS[name])]
-            if name in WIDE:
-                gates.append(vs_v1_2_2(WIDE[name]))
-            ctx.emit("%s_p50_ms" % name, lat[len(lat) // 2], "ms", "lower", gate=gates)
+            ctx.emit("%s_p50_ms" % name, lat[len(lat) // 2], "ms", "lower",
+                     gate=[rel(30, abs=0.05), vs_redis(VS_REDIS)])
+            if server is not None:
+                gates = [rel(30, abs=10), vs_redis(SERVER_VS_REDIS[name])]
+                if name in SERVER_VS_V1_2_2:
+                    gates.append(vs_v1_2_2(SERVER_VS_V1_2_2[name]))
+                ctx.emit("%s_server_us" % name, server, "us", "lower", gate=gates)
             ctx.emit("%s_hits" % name, first[0], "docs", "higher", gate=bound(eq="recorded"))
         ctx.raw["answers"] = answers
         ctx.raw["subsets"] = subsets

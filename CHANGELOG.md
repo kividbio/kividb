@@ -1898,7 +1898,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (Redis: 32); two tags no document holds together 2,709 → 10 µs (Redis:
   33). The documents, their order and the counts are the same: a test runs
   random AND chains both ways in dialects 1 to 3 while documents change.
-  Suite `63-ft-and-small-large` of benchmarks/1.3.0/regressions gates them
+  Suite `64-ft-and-small-large` of benchmarks/1.3.0/regressions gates them
   against 1.2.2 and Redis in the same session; see docs/PERFORMANCE.md.
 
 - **`search-index-threads auto` links on more helpers while the server only
