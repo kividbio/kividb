@@ -3518,7 +3518,6 @@ fn io_models() -> &'static [&'static str] {
 }
 
 impl Conn {
-    /// Fields of one `INFO memory` reply.
     /// What is counted against `maxmemory` and what is not, read once the
     /// TAG and NUMERIC postings of `index` and the counted figure have not
     /// changed for a second: the merging those postings do after writes
@@ -3558,6 +3557,7 @@ impl Conn {
         }
     }
 
+    /// Fields of one `INFO memory` reply.
     fn memory_fields(&mut self, names: &[&str]) -> Vec<i64> {
         let reply = self.cmd(&["INFO", "memory"]);
         names
