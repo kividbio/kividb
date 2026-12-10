@@ -2962,6 +2962,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (it was ignored); a writer's worst `HSET` during the query 813 ms before,
   70 after. With no field TTL or nothing hidden, instructions a query do not
   move (callgrind, 0.1%).
+- **The Docker images are built on distroless Debian 13.** The runtime base is
+  `gcr.io/distroless/base-nossl-debian13` (glibc 2.41, CA certificates and time
+  zones; still no shell, no package manager and no OpenSSL), pinned by digest,
+  where it was the Debian 12 image (glibc 2.36). `libgcc_s` comes from
+  `debian:trixie-slim`, the binary is still linked on Debian 12 (it runs on any
+  newer glibc), and the image's entry point, user, health check
+  (`kividb --ping`) and variants are the same. Trivy at `--severity
+  CRITICAL,HIGH --ignore-unfixed` reports nothing on the four variants
+  (default, lua, tls, full), and 10 findings at all severities, all in glibc
+  with no fix released (7 low, 3 unrated).
 
 ### Fixed
 
