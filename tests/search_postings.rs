@@ -2325,7 +2325,10 @@ fn and_chain_rounds(
 /// Moves `half` across `SPARSE_MOST` (4,096 documents) one way or the
 /// other: put on, or taken off, 300 documents.
 fn half_across(c: &mut Conn, rng: &mut Rng, model: &mut BTreeMap<String, Doc>) {
-    let holds = |doc: &Doc| doc.get("c").is_some_and(|c| c.split(',').any(|t| t == "half"));
+    let holds = |doc: &Doc| {
+        doc.get("c")
+            .is_some_and(|c| c.split(',').any(|t| t == "half"))
+    };
     let held = model.values().filter(|doc| holds(doc)).count();
     let put = held <= 4096;
     let keys: Vec<String> = model

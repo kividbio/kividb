@@ -2388,6 +2388,15 @@ fn knn_among(
                 n
             };
             let prepared = crate::vector::PreparedQuery::new(metric, &knn.vector);
+            // The graph tests every node it reaches against the set: a
+            // list of ids is made a bitmap once, a bit test each.
+            let bitmap;
+            let ids = if ids.is_list() {
+                bitmap = ids.to_bitmap();
+                &bitmap
+            } else {
+                ids
+            };
             let mut admit = |node: &crate::vector::HnswNode| {
                 let mut doc = node.doc.load(Relaxed);
                 if doc == crate::vector::postings::NO_DOC {

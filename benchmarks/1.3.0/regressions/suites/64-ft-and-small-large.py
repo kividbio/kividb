@@ -70,18 +70,26 @@ SERVER_CPUS, CATS = "0,1", ["c%d" % i for i in range(20)]
 # The client's p50: at most this many times Redis's in the same session.
 VS_REDIS = 1.5
 # The server's time a call: at most this many times Redis's in the same session.
+# Recorded (D8s_v5): 0.97x-1.13x with `@is_hidden:[0 0]`, 0.16x-0.36x for the
+# rows that match nothing. With `is_hidden`'s whole set read instead of the few
+# documents left tried on it one by one: 1.72x, 1.87x, 1.30x, 1.25x and 1.86x
+# for the rows with `is_hidden` that return documents, so each of their bounds
+# fails that build (`rec_sort` and `subset_sort` do not use the path).
 SERVER_VS_REDIS = {
-    "rec_hidden_sort": 2.0, "rec_sort": 2.0, "rec_hidden_nosort": 2.0,
-    "hidden_subset_sort": 2.0, "subset_hidden_sort": 2.0,
-    "i2i_absent_subset": 1.0, "i2i_disjoint_subset": 1.0, "i2i_disjoint_category": 1.0,
-    "u2u_match": 2.0, "subset_sort": 2.0,
+    "rec_hidden_sort": 1.3, "rec_sort": 1.25, "rec_hidden_nosort": 1.3,
+    "hidden_subset_sort": 1.15, "subset_hidden_sort": 1.15,
+    "i2i_absent_subset": 0.6, "i2i_disjoint_subset": 0.6, "i2i_disjoint_category": 0.6,
+    "u2u_match": 1.3, "subset_sort": 1.25,
 }
 # Rows v1.2.2 answers by reading every document's `is_hidden`: the server's
-# time a call at most this many times v1.2.2's in the same session.
+# time a call at most this many times v1.2.2's in the same session. Recorded:
+# 0.19x-0.21x (0.29x-0.30x with `@subset` first or alone beside it) and under
+# 0.01x for the rows that match nothing; the whole set read: 0.33x-0.34x
+# (0.42x).
 SERVER_VS_V1_2_2 = {
-    "rec_hidden_sort": 0.5, "rec_hidden_nosort": 0.5, "hidden_subset_sort": 0.5,
-    "subset_hidden_sort": 0.5, "u2u_match": 0.5,
-    "i2i_absent_subset": 0.1, "i2i_disjoint_subset": 0.1, "i2i_disjoint_category": 0.1,
+    "rec_hidden_sort": 0.27, "rec_hidden_nosort": 0.27, "hidden_subset_sort": 0.36,
+    "subset_hidden_sort": 0.36, "u2u_match": 0.27,
+    "i2i_absent_subset": 0.02, "i2i_disjoint_subset": 0.02, "i2i_disjoint_category": 0.02,
 }
 
 

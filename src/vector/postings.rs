@@ -97,6 +97,19 @@ impl Bits {
         }
     }
 
+    /// Whether the set is a list of ids rather than a bitmap.
+    pub fn is_list(&self) -> bool {
+        matches!(self.repr, Repr::Sparse(_))
+    }
+
+    /// The same set as a bitmap: for a caller that tests many ids against
+    /// it, one bit each instead of a binary search each.
+    pub fn to_bitmap(&self) -> Bits {
+        let mut out = self.clone();
+        out.words_mut();
+        out
+    }
+
     /// The words of the bitmap, the list turned into one first.
     fn words_mut(&mut self) -> &mut Vec<u64> {
         if let Repr::Sparse(ids) = &self.repr {
