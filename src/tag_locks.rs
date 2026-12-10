@@ -1308,7 +1308,9 @@ fn hand_on(
 /// itself is woken for it in turn, on its connection's thread, and the turn
 /// is unused meanwhile: with many clients on one key that was most of the
 /// time (#1167). Queued, they are run one after another by the thread that
-/// has the turn, in the order they came.
+/// has the turn, in the order they were queued. A waiter on the turn itself
+/// ([`wait_turn`]) goes first; a script handed back ([`Handed::Again`])
+/// queues again.
 #[cfg(feature = "lua")]
 pub(crate) fn turn_or_queue(
     stripe: usize,
@@ -1396,22 +1398,54 @@ impl QueuedWait {
     /// Stop waiting, unless the script has been taken out of the queue:
     /// whether it stopped.
     fn cancel(&self) -> bool {
-        self.state
-            .compare_exchange(QUEUED, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        cancel(&self.state)
     }
 
     /// The answer: [`Handed::Busy`] once a script has run longer than
     /// `lua-time-limit` while this waited, before this one was taken out of
-    /// the queue ([`answer_turn_queues_busy`]): it does not run then, and is
-    /// answered `BUSY`, as every other client's command is.
+    /// the queue: it does not run then, and is answered `BUSY`, as every
+    /// other client's command is. Looked at every [`BUSY_LOOK`], as a wait
+    /// for a turn itself is ([`unless_busy`]), as well as by the hook of the
+    /// script past its limit ([`answer_turn_queues_busy`]), which runs no
+    /// hook while it is inside one long call.
     pub async fn answer(mut self) -> Handed {
+        let state = &self.state;
         let answer = self.answer.as_mut().expect("an answer is waited for once");
-        let handed = answer.await;
+        // Tried once first, with no timer.
+        let tried = tokio::select! {
+            biased;
+            handed = &mut *answer => Some(handed),
+            () = std::future::ready(()) => None,
+        };
+        let handed = match tried {
+            Some(handed) => handed,
+            None => loop {
+                tokio::select! {
+                    biased;
+                    handed = &mut *answer => break handed,
+                    () = tokio::time::sleep(BUSY_LOOK) => {
+                        if crate::commands::running_script_is_over_its_time_limit()
+                            && cancel(state)
+                        {
+                            return Handed::Busy;
+                        }
+                    }
+                }
+            },
+        };
         self.answer = None;
         // A sender dropped unanswered: dispatched again.
         handed.unwrap_or(Handed::Again)
     }
+}
+
+/// Stop a queued script's wait, unless it has been taken out of the queue:
+/// whether it stopped.
+#[cfg(feature = "lua")]
+fn cancel(state: &std::sync::atomic::AtomicU8) -> bool {
+    state
+        .compare_exchange(QUEUED, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
 }
 
 #[cfg(feature = "lua")]
@@ -2531,6 +2565,16 @@ static WALKS_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 #[cfg(feature = "lua")]
 static WALKS_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+/// Whether a walk of the keyspace is under way: the thread running the
+/// scripts queued for a key's turn stops for it (`run_queued_for_turn`),
+/// and the script it would run next waits for the walk on its connection
+/// ([`walks_done`]).
+#[cfg(feature = "lua")]
+#[inline]
+pub fn walks_under_way() -> bool {
+    WALKS.load(Ordering::SeqCst) != 0
+}
+
 /// For a script about to run beside others, before it runs: wait, asleep,
 /// while a walk of the keyspace is under way. A walk can last as long as a
 /// `KEYS` over millions of keys does, and a script that waited for it in
@@ -2547,13 +2591,6 @@ static WALKS_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// ever. (Walks do not wait for such scripts themselves: a walk waits on its
 /// thread, and the script it would wait for may be waiting on that very
 /// thread's loop.)
-/// Whether a walk of the keyspace is under way ([`walks_done`]).
-#[cfg(feature = "lua")]
-#[inline]
-pub fn walks_under_way() -> bool {
-    WALKS.load(Ordering::SeqCst) != 0
-}
-
 #[cfg(feature = "lua")]
 #[inline]
 pub async fn walks_done() {
@@ -2816,17 +2853,9 @@ impl Drop for RunningBeside {
     }
 }
 
-/// For a script about to run beside others, after its turns and the walks:
-/// count it among those running, unless an `EXEC` waits for them to end.
-/// Then it waits, asleep, until no `EXEC` waits, and is counted then. One
-/// count and one load when none waits.
-///
-/// Not for ever: a script that has seen more than [`EXEC_STREAM`] `EXEC`s
-/// start to wait while it waited goes on regardless, and an `EXEC` that
-/// comes then waits for it as it waits for the others; unless one of those
-/// waiting has waited [`HOLD_AFTER`] ([`LONG_WAITERS`]).
-/// [`run_beside_others`] for a script that cannot wait here: counted, or
-/// `None` if an `EXEC` waits for the scripts running beside others.
+/// [`run_beside_others`] for a script that cannot wait: one run by the
+/// thread holding its key's turn (`run_queued_for_turn`). Counted among the
+/// scripts running beside others, or `None` if an `EXEC` waits for them.
 #[cfg(feature = "lua")]
 #[inline]
 pub fn try_run_beside_others() -> Option<RunningBeside> {
@@ -2846,6 +2875,15 @@ pub fn execs_waiting() -> bool {
     EXECS_WAITING.load(Ordering::SeqCst) != 0
 }
 
+/// For a script about to run beside others, after its turns and the walks:
+/// count it among those running, unless an `EXEC` waits for them to end.
+/// Then it waits, asleep, until no `EXEC` waits, and is counted then. One
+/// count and one load when none waits.
+///
+/// Not for ever: a script that has seen more than [`EXEC_STREAM`] `EXEC`s
+/// start to wait while it waited goes on regardless, and an `EXEC` that
+/// comes then waits for it as it waits for the others; unless one of those
+/// waiting has waited [`HOLD_AFTER`] ([`LONG_WAITERS`]).
 #[cfg(feature = "lua")]
 #[inline]
 pub async fn run_beside_others() -> RunningBeside {

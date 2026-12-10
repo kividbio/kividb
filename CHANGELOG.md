@@ -1445,7 +1445,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   key's turn (#1167).** A script running beside others that finds another
   one running on its key (or its tag) is queued for the key; the thread
   running that script runs the queued ones after it, in the order they
-  came, for up to 200 µs, and sends each its reply. No thread is woken
+  were queued, for up to 200 µs, and sends each its reply. A command or a
+  script of several keys waiting for the key goes before the queued
+  scripts; a queued script handed back (a slot handoff, a key move, or
+  parallel scripts switched off since it was queued) is dispatched again
+  and queues again if it finds the turn held. No thread is woken
   between two scripts on the key. It hands the turn to the next queued
   script, which runs on its own connection's thread, when a command or a
   script of several keys waits for the key, a walk of the keyspace or an

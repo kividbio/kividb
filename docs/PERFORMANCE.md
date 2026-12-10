@@ -543,9 +543,9 @@ that send them. Regression suite 38 (`benchmarks/1.3.0/regressions`) runs centri
 
 ## Scripts on one key
 
-Scripts that run beside others on one key or one hash tag run one at a time, in the order they
-came. One that finds another running on its key is queued for the key, and the thread running
-that script runs the queued ones after it and sends each its reply, for up to 200 µs
+Scripts that run beside others on one key or one hash tag run one at a time. One that finds
+another running on its key is queued for the key, and the thread running that script runs the
+queued ones after it, in the order they were queued, and sends each its reply, for up to 200 µs
 ([#1167](https://github.com/kividbio/kividb/issues/1167); "Scripts on one key" in
 [SCRIPTS.md](SCRIPTS.md)): no thread is woken between two scripts on the key.
 

@@ -511,11 +511,16 @@ four worker threads were 70 to 76 % busy; beside each other, they were at
 ### Scripts on one key
 
 Scripts that run beside others on the same key, or the same hash tag, run
-one at a time, in the order they came, as on every engine. A script that
-finds another one running on its key (or tag) is queued for the key, and
-the thread running that script runs the queued ones after it, one after
-another, each as its own connection would have run it, and sends each its
-reply. The thread that sent a script does not wait for the key on its own;
+one at a time, as on every engine. A script that finds another one
+running on its key (or tag) is queued for the key, and the thread running
+that script runs the queued ones after it, one after another in the order
+they were queued, each as its own connection would have run it, and sends
+each its reply. A command, or a script of several keys or tags, that
+waits for the key goes before the scripts queued for it. A queued script
+handed back without running (a slot handoff or a move of its key under
+way, or `lua-parallel-scripts` switched since it was queued) is dispatched
+again by its connection, and queues again behind the scripts queued
+meanwhile if it finds the key's turn held. The thread that sent a script does not wait for the key on its own;
 nothing is woken between two scripts on the key. A lock-release script
 (`GET` then `DEL`) sent by many clients on one lock, or a queue's enqueue
 script on one `{queue}` tag, runs at the rate one thread runs scripts.

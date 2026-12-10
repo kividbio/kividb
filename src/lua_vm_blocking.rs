@@ -812,7 +812,7 @@ fn wake_the_runner_if_left() {
 
 /// Run the scripts queued for `turn` (`tag_locks::turn_or_queue`), on the
 /// thread whose script has just run holding it: one after another, in the
-/// order they came, each as it would have run on its own connection's
+/// order they were queued, each as it would have run on its own connection's
 /// thread, and its reply sent there. Scripts on one key or one tag run one
 /// at a time in any case; run here, no thread is woken between two of them
 /// to take the turn (#1167).
@@ -899,7 +899,11 @@ fn run_queued_for_turn(turn: crate::tag_locks::OneTurn) {
             let _ = reply.send(Handed::Again);
             continue;
         }
-        crate::stats::scripts::run_for_another();
+        // Counted once it has run: one held by `CLIENT PAUSE` has not, and
+        // its connection sends it again.
+        if !crate::pause::is_held(&done.0) {
+            crate::stats::scripts::run_for_another();
+        }
         // The client may have gone; its script has run all the same.
         let _ = reply.send(Handed::Ran(done));
     }
