@@ -29,7 +29,7 @@ and why.
 | `10-redisvl` | #767 / #779 | the RedisVL 0.32.0 harness of `benchmarks/redisvl-compat/` (67 checks), in its own venv |
 | `11-migrate-conns` | #726 / #733 | connections the target of 2,000 `MIGRATE`s receives (a second server of the engine) |
 | `12-search-fanout` | #723 / #725 | 3-master cluster on one VM: connections each other master receives for 2,000 `FT.SEARCH` calls |
-| `13-cluster-reshard` | #294 / #724 | 3-master cluster on one VM, 3M keys: `redis-cli` 7.0.15 `--cluster reshard` of 1,000 slots |
+| `13-cluster-reshard` | #294 / #724 | 3-master cluster on one VM, 3M keys: `redis-cli` 7.0.15 `--cluster reshard` of 1,000 slots. Gate: the time at most 0.10 of v1.2.2's in the same run (`reshard_gate_s`; the time in seconds, `reshard_s`, is shown, not gated: most of it is `CLUSTER SETSLOT NODE` waiting for a synced save of the cluster configuration, so it follows the host's disk) |
 | `14-sinter-big-small` | #759 | `SINTER`/`SINTERCARD`/`SINTERSTORE`/`SDIFF` of a 1M, 5M and (`FULL=1`) 20M-member integer set with a 4,096-member one; `SDIFFSTORE big small` as a cost guard; worst `SADD` to the small set during `SUNION big small` (Tokio, 1M) |
 | `15-brpop-many-keys` | #758 | jobs/s delivered to 1,000 and 4,000 workers each in `BRPOP` over 270 queues (and 1,000 over one queue, a guard) while 200 `LPUSH`es go out every 0.1 s; PING p99/max beside it; jobs lost (exactly 0) and clients left blocked after the workers go (0) |
 | `16-random-sample` | #839 | `ZRANDMEMBER` / `HRANDFIELD` of a sorted set / hash of 100, 10,000 and 1,000,000 members, with no count, 1, 10, -1, -10, `WITHSCORES` / `WITHVALUES`: microseconds a call (mean of 150-3,000 calls, median of 3 rounds) and the replies checked (length, distinct for a positive count) |
@@ -358,13 +358,15 @@ Two real cases decided these rules:
   66.4k/s). The config's `grp` is 0.57 (VSIM-bound), so `VSIM` is judged at 0.57
   and passes. A `VADD` that had collapsed to 27k/s is judged at its own 0.98
   (`own-capped`: it did not slow, so it gets no excuse) and fails.
-- `13-cluster-reshard` `reshard_s`: v1.2.2 does it by another, 10x slower
-  method, and its v1.2.2 time was 1.43x faster than recorded on the same host as
-  everything else. `min(own, max(grp, 1))` keeps it at 1.0: one noisy v1.2.2
-  number never makes a gate stricter than the recorded value. The candidate's
-  time is `redis-cli`'s round trips and measures the same on a faster CPU, so
-  the gate is marked `jitter()` and is compared with the recorded time on every
-  host.
+- `13-cluster-reshard` `reshard_gate_s`: v1.2.2 does it by another, 10x slower
+  method, and about 16 of the 20 ms a slot takes is `CLUSTER
+  SETSLOT NODE` waiting for a synced save of the cluster configuration on three
+  nodes, so the time follows the host's disk, not its CPU: the commit recorded
+  at 25.30 s measures 28.2-32.1 s on another `Standard_D4s_v5` on another day,
+  while v1.2.2 measures 380-420 s in the same sessions. Neither a host factor
+  nor the recorded time is a fair yardstick, so the gate is the candidate's
+  time over v1.2.2's from the same run (`vs_v1_2_2` 0.10; 0.066 recorded,
+  0.067-0.085 measured later), and the time in seconds (`reshard_s`) is shown.
 
 Sanity: if an `own` or a `grp` that is used for scaling is outside 0.4-2.5 (v1.2.2
 was starved, or the host is of another class), the run is `INVALID` and names the
@@ -886,7 +888,8 @@ Recorded values (counts, timings shown for information and the rows of
 | 13-cluster-reshard / reshard1000 | cluster_check_failed (-) | 0 | 0 | 0 | max 0 |
 | 13-cluster-reshard / reshard1000 | keys_after (keys) | 3,000,000 | 3,000,000 | 3,000,000 | exact |
 | 13-cluster-reshard / reshard1000 | keys_moved (keys) | 183,078 | 183,078 | 183,078 | exact |
-| 13-cluster-reshard / reshard1000 | reshard_s (s) | 381.8 | 25.30 | 7.11 | rel 15%; keep 40% of gain |
+| 13-cluster-reshard / reshard1000 | reshard_s (s) | 381.8 | 25.30 | 7.11 | info |
+| 13-cluster-reshard / reshard1000 | reshard_gate_s (s) | - | - | - | at most 0.10x v1.2.2 in the same run (0.066 on the recorded run); recorded by the next `--record` |
 
 Run-to-run spread of the candidate over the three runs: memory per item 0 %
 (deterministic), RSS +1 %; `redis-benchmark` rates of `05` -4 to +8 %, of
