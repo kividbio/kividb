@@ -506,6 +506,117 @@ fn a_replica_of_an_ipv6_master_is_listed_by_its_bare_address() {
     }
 }
 
+/// The master's `INFO replication` once `listed` is true of it.
+fn replication_info(m: &mut Client, io: &str, listed: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let info = m.cmd(&["INFO", "replication"]);
+        if listed(&info) {
+            return info;
+        }
+        assert!(Instant::now() < deadline, "{io}: not listed:\n{info}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A replica started with `replica-announce-ip` is listed by that address in
+/// its master's `INFO replication` and `ROLE`, as in Redis; one without it,
+/// by the address it connects from. So is one whose address the master
+/// refuses as too long: the replica syncs all the same. `CLIENT LIST` still
+/// shows each connection's own address.
+#[test]
+fn replica_announce_ip_is_reported_by_master() {
+    let too_long = "a".repeat(256);
+    for io in io_models() {
+        let master = start(io, &[], v4);
+        let announcing = start(io, &["--replica-announce-ip", "10.9.8.7"], v4);
+        let plain = start(io, &[], v4);
+        let refused = start(io, &["--replica-announce-ip", &too_long], v4);
+        for replica in [&announcing, &plain, &refused] {
+            let mut r = Client::connect(v4(replica.port)).unwrap();
+            assert_eq!(
+                r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()]),
+                "+OK"
+            );
+        }
+        let mut m = Client::connect(v4(master.port)).unwrap();
+        let info = replication_info(&mut m, io, |info| info.matches("state=online").count() == 3);
+        assert!(
+            info.contains(&format!("ip=10.9.8.7,port={},", announcing.port)),
+            "{io}: {info}"
+        );
+        for replica in [&plain, &refused] {
+            assert!(
+                info.contains(&format!("ip=127.0.0.1,port={},", replica.port)),
+                "{io}: {info}"
+            );
+        }
+        assert!(
+            refused
+                .log()
+                .contains("The master refused REPLCONF ip-address"),
+            "{io}: {}",
+            refused.log()
+        );
+        let role = m.cmd(&["ROLE"]);
+        assert!(
+            role.contains(&format!("\n10.9.8.7\n{}\n", announcing.port)),
+            "{io}: {role}"
+        );
+        assert!(
+            role.contains(&format!("\n127.0.0.1\n{}\n", plain.port)),
+            "{io}: {role}"
+        );
+        let clients = m.cmd(&["CLIENT", "LIST", "TYPE", "replica"]);
+        assert_eq!(
+            clients.matches(" addr=127.0.0.1:").count(),
+            3,
+            "{io}: {clients}"
+        );
+        assert!(!clients.contains("10.9.8.7"), "{io}: {clients}");
+    }
+}
+
+/// `CONFIG SET replica-announce-ip`, under either name, is sent when the
+/// replica next connects, as in Redis: the master then lists it, once, by
+/// the new address, and by the one it connects from once the setting is
+/// emptied.
+#[test]
+fn replica_announce_ip_set_at_run_time_is_sent_on_reconnect() {
+    for io in io_models() {
+        let master = start(io, &[], v4);
+        let replica = start(io, &[], v4);
+        let mut r = Client::connect(v4(replica.port)).unwrap();
+        assert_eq!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()]),
+            "+OK"
+        );
+        let mut m = Client::connect(v4(master.port)).unwrap();
+        let listed_as = |ip: &str| {
+            let line = format!("slave0:ip={ip},port={},state=online", replica.port);
+            move |info: &str| info.contains(&line) && !info.contains("slave1:")
+        };
+        replication_info(&mut m, io, listed_as("127.0.0.1"));
+        for (name, value, ip) in [
+            ("slave-announce-ip", "10.9.8.7", "10.9.8.7"),
+            ("replica-announce-ip", "", "127.0.0.1"),
+        ] {
+            assert_eq!(r.cmd(&["CONFIG", "SET", name, value]), "+OK");
+            assert_eq!(
+                r.cmd(&["CONFIG", "GET", "replica-announce-ip"]),
+                format!("replica-announce-ip\n{value}")
+            );
+            assert_eq!(r.cmd(&["CLIENT", "KILL", "TYPE", "master"]), ":1");
+            replication_info(&mut m, io, listed_as(ip));
+            let role = m.cmd(&["ROLE"]);
+            assert!(
+                role.contains(&format!("\n{ip}\n{}\n", replica.port)),
+                "{io}: {role}"
+            );
+        }
+    }
+}
+
 /// A node that still guesses its own address takes it only from a peer that
 /// has shown it is a node: a connection to its bus that sends nothing a
 /// node sends leaves it as it was.

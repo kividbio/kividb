@@ -138,6 +138,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--aclfile <path>` | none | ACL file to load users from. Not together with `user` lines in the config file |
 | `--replicaof <HOST> <PORT>` | none | Replicate from a primary |
 | `--replica-announced-port <port>` | server port (the TLS port with `--tls-replication yes` or `--port 0`) | Port announced to the primary via `REPLCONF listening-port` |
+| `--replica-announce-ip <addr>` | none | Address announced to the primary via `REPLCONF ip-address`: the primary lists the replica by it in `INFO replication` and `ROLE`. Unset, it lists the address the replica connects from. Changeable with `CONFIG SET` (empty unsets); the primary sees it when the replica next connects |
 | `--replica-priority <n>` | `100` | Sentinel promotes the replica of lowest priority first, and never one of `0`. New in 1.2.1: 1.2.0 has no such flag, and ignores the setting in the file |
 | `--replica-announced <yes\|no>` | `yes` | Whether Sentinel lists this replica. New in 1.2.1, as above |
 | `--slowlog-log-slower-than <us>` | off | Slowlog threshold in microseconds (`0` logs every command) |

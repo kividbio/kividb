@@ -69,6 +69,8 @@ pub async fn handle_replica_connection_uring(
     legacy_sync: bool,
     // The port the replica announced with `REPLCONF listening-port`, if any.
     listening_port: Option<u16>,
+    // The IP it announced with `REPLCONF ip-address`, if any.
+    ip_address: Option<String>,
     // The cluster node id it gave with `REPLCONF node-id`, if any.
     node_id: Option<String>,
     // The run id it gave with `REPLCONF run-id`, if any.
@@ -110,8 +112,11 @@ pub async fn handle_replica_connection_uring(
     // Failing that, take the cut: register with the hub and serialise the
     // dataset at one instant, so every write is in exactly one of {payload,
     // stream}. See `replication::begin_full_sync`.
-    let (peer_ip, peer_port) =
-        crate::replication::replica_client::replica_endpoint(&peer_addr, listening_port);
+    let (peer_ip, peer_port) = crate::replication::replica_client::replica_endpoint(
+        &peer_addr,
+        ip_address,
+        listening_port,
+    );
     let endpoint = format!("{peer_ip}:{peer_port}");
     let registration = crate::replication::ReplicaRegistration {
         replica_id,
@@ -4449,6 +4454,10 @@ pub async fn handle_client(
                     .get(client_id)
                     .map(|info| info.replica_listening_port)
                     .filter(|p| *p != 0);
+                let ip_address = client_registry
+                    .get(client_id)
+                    .map(|info| info.replica_ip_address)
+                    .filter(|ip| !ip.is_empty());
                 let node_id = client_registry
                     .get(client_id)
                     .and_then(|info| info.replica_node_id);
@@ -4479,6 +4488,7 @@ pub async fn handle_client(
                     peer_addr.clone(),
                     legacy_sync,
                     listening_port,
+                    ip_address,
                     node_id,
                     run_id,
                     psync,
