@@ -11158,6 +11158,12 @@ enum EpochMoves {
 /// ahead of the writes that follow it: the replica holds the slots as of
 /// that claim, and is elected with them in the normal time, with every
 /// acknowledged write and imported key.
+///
+/// When the destination's claim reaches the source ahead of the takeover's
+/// reply, the source follows the destination as a second replica (see
+/// `hand_over_slots`): the writes are acknowledged by both replicas, either
+/// may be elected, and the one elected owns both sets of slots with every
+/// acknowledged write and imported key.
 fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
     let env = [
         ("KIVIDB_TEST_FAILPOINTS", "takeover-acknowledged"),
@@ -11318,9 +11324,19 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
         seen.is_none() || seen.as_deref() == Some(src_id.as_str()),
         "{seen:?}"
     );
-    // Acknowledged by the destination, and on its replica.
+    // Acknowledged by the destination, and on each of its replicas: its own,
+    // and the source when it follows the destination.
+    let source_follows = !nodes[s].is_master();
+    let replicas: i64 = if source_follows { 2 } else { 1 };
     let after = Written::on(&nodes[d], a..=b, "after", 100);
-    assert_eq!(nodes[d].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    assert_eq!(
+        nodes[d]
+            .conn()
+            .cmd(&["WAIT", &replicas.to_string(), "10000"])
+            .int(),
+        replicas,
+        "source follows the destination: {source_follows}"
+    );
     nodes[d].kill();
 
     let live: Vec<&Node> = [y, s, x]
@@ -11328,6 +11344,13 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
         .map(|&i| &nodes[i])
         .chain(std::iter::once(&replica))
         .collect();
+    // Either replica of the destination may be elected: the one that is
+    // owns both sets of slots in every view, and holds every acknowledged
+    // write and imported key.
+    let mut candidates: Vec<(&Node, &str)> = vec![(&replica, replica_id.as_str())];
+    if source_follows {
+        candidates.push((&nodes[s], src_id.as_str()));
+    }
     let logs = || -> String {
         live.iter()
             .map(|n| format!("==== node {}\n{}", n.port, n.log()))
@@ -11335,28 +11358,40 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
             .join("\n")
     };
     assert!(
-        wait_until_or(Duration::from_secs(30), || replica.is_master()),
-        "the replica was not elected in 30 s ({moves:?}, epoch {reserved} moved to {moved})\n{}",
+        wait_until_or(Duration::from_secs(30), || candidates
+            .iter()
+            .any(|(n, _)| n.is_master())),
+        "no replica of the destination was elected in 30 s ({moves:?}, epoch {reserved} moved to \
+         {moved}, source follows the destination: {source_follows})\n{}",
         logs()
     );
+    let mut owner: Option<&Node> = None;
     assert!(
         wait_until_or(Duration::from_secs(30), || {
-            live.iter().all(|n| {
-                owner_in_view_of(n, a).as_deref() == Some(replica_id.as_str())
-                    && owner_in_view_of(n, ranges[d].0).as_deref() == Some(replica_id.as_str())
-                    && n.cluster_info("cluster_state") == "ok"
-            })
+            owner = candidates
+                .iter()
+                .find(|(_, id)| {
+                    live.iter().all(|n| {
+                        owner_in_view_of(n, a).as_deref() == Some(*id)
+                            && owner_in_view_of(n, ranges[d].0).as_deref() == Some(*id)
+                            && n.cluster_info("cluster_state") == "ok"
+                    })
+                })
+                .map(|&(n, _)| n);
+            owner.is_some()
         }),
-        "not every node has it as the owner of both sets of slots in 30 s\n{}",
+        "not every node has one replica of the destination as the owner of both sets of slots \
+         in 30 s\n{}",
         logs()
     );
-    let absent = after.missing_on(&replica);
+    let owner = owner.unwrap();
+    let absent = after.missing_on(owner);
     assert!(
         absent.is_empty(),
         "{} acknowledged writes not on the owner",
         absent.len()
     );
-    let absent = before.missing_on(&replica);
+    let absent = before.missing_on(owner);
     assert!(
         absent.is_empty(),
         "{} imported keys not on the owner",
