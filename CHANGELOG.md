@@ -1915,9 +1915,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bitmap of the whole index, and `FT.SEARCH` without `WITHSCORES` does not
   score the documents it returns. Gorse's queries (`@collection:{ X }
   @is_hidden:[0 0] @subset:{ Y }`, `SORTBY score DESC`) over 4,000,000
-  documents, server time a call on an Azure D4s_v5: 4,126 → 620 µs (Redis
-  8.10.2 with its query engine: 565); a subset no document holds 2,574 → 5 µs
-  (Redis: 32); two tags no document holds together 2,709 → 10 µs (Redis:
+  documents, server time a call on an Azure D8s_v5: 3,067 → 689 µs (Redis
+  8.10.2 with its query engine: 678); a subset no document holds 1,552 → 5 µs
+  (Redis: 31); two tags no document holds together 1,675 → 10 µs (Redis:
   33). The documents, their order and the counts are the same: a test runs
   random AND chains both ways in dialects 1 to 3 while documents change.
   Suite `64-ft-and-small-large` of benchmarks/1.3.0/regressions gates them

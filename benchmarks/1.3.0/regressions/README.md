@@ -80,7 +80,7 @@ and why.
 | `61-eviction-soak` | #520, #824 | `../eviction-soak/soak.sh`: a master with the AOF (`everysec`) and a replica, `maxmemory 512mb` set once the dataset is past it, ten minutes of memtier `SET`/`GET` pipelined and not, `HSET` + `HEXPIRE` traffic and `redis-benchmark` pushes and adds to lists, sets, hashes and sorted sets at once; `allkeys-lfu` and `allkeys-lru`, the candidate only, `--threads 2`. Gates: `oom_other` exactly 0 (`errorstat_OOM` from the moment the limit is set, less `oom_refused_queues_behind`: writes refused while more is on its way to the AOF and the replicas than its cap, which eviction cannot bring down), `evicted` at least 1, `writes` at least 1,000,000; `oom`, `oom_queues_behind`, the guard's log lines and the longest overshoot of the limit are shown. The counters are reset just before the limit is set. Needs memtier_benchmark; about 13 minutes a policy (see [the run](#recorded-run-suites-38-60-61-and-62)) |
 | `62-probabilistic-types` | docs/PERFORMANCE.md, "Probabilistic types on one key" | `CMS.INCRBY`/`CMS.QUERY`, `TOPK.ADD`/`TOPK.QUERY`, `CF.ADD` (random items: `redis-benchmark` stops at the first error reply and both engines' cuckoo filters refuse one item after 125 copies)/`CF.EXISTS` and `TDIGEST.ADD`/`TDIGEST.QUANTILE` on one key of each type, `redis-benchmark -P 16 -c 50`, 3 rounds of 8 s, the median; the candidate `--threads 2`, Redis 8.10.2 one thread with `redisbloom.so` (`REGRESS_REDISBLOOM_SO`, from the `redis:8.10.2` image; without it Redis's rows are left out). v1.2.2 has none of these commands. Gates: a rate within 10 % of recorded and, against Redis in the same session, at most the factor in the suite (the recorded one with 5 to 15 % to spare, 1.5 for `TOPK.ADD`) (see [the run](#recorded-run-suites-38-60-61-and-62)) |
 | `63-scripts-one-key` | #1167 | short scripts from 32 connections on ONE key, one call at a time each (`lib/script_load.c`, one thread a connection; needs a C compiler): the compare-and-delete release on `lock:hot` by `EVAL` with the script's text and by `EVALSHA`, and as guards an `INCRBY` + `EXPIRE` script on keys drawn from 100,000 without (`keys`) and with (`tags`) a hash tag; the calls checked under MONITOR first. `--threads 4` and `--threads 2` (Redis `--io-threads` the same) on the first half of the CPUs, the load on the other: calls a second, p50 and p99, median of 3 rounds of 5 s; the candidate must run 90 % of the hot calls beside others. Gates in the same session: the hot cases at least 0.8x Redis's calls a second with 4 threads and 1.3x with 2, and at least v1.2.2's; `keys` and `tags` at least 1.1x and 1.4x Redis's; every rate within 10 % of recorded. Needs the `lua,tls` builds (`--candidate-full`); `min_cpus=8`, recorded on a `Standard_D8s_v5` (see [the run](#recorded-run-suite-63)) |
-| `64-ft-and-small-large` | #1162 | Gorse 0.5.11's index (`FT.CREATE documents ... collection TAG subset TAG id TAG score NUMERIC is_hidden NUMERIC categories TAG SEPARATOR ";" timestamp NUMERIC`) and 1,000,000 documents written as Gorse writes them (`is_hidden` 0 on all, 99 to 198 a `subset`), then Gorse's queries (`SORTBY score DESC LIMIT 0 10000 DIALECT 2`, whole documents): a TAG few documents hold ANDed with `@collection:{ recommend }` and `@is_hidden:[0 0]`, which nearly all match, in both orders, with and without SORTBY; three that match nothing (a subset no document holds; two tags held by no common document; a category only other documents hold); `@subset` alone. p50 of 300 calls, one client; the server on CPUs 0-1 (`--threads 2`), Redis 8.10.2 with `redisearch.so` (`REGRESS_REDISEARCH_SO`, as `28`). Gates: each row within 30 % (+0.05 ms) of recorded and at most 1.5x Redis's p50 in the same session; the rows that match nothing at most a third of v1.2.2's, the other rows with `@is_hidden:[0 0]` at most 0.75x (0.8x with `@subset`; the client reads 100 to 300 whole documents, about 2 ms of each p50); each row's hits as recorded. Index memory a document shown (see [the run](#recorded-run-suite-64)) |
+| `64-ft-and-small-large` | #1162 | Gorse 0.5.11's index (`FT.CREATE documents ... collection TAG subset TAG id TAG score NUMERIC is_hidden NUMERIC categories TAG SEPARATOR ";" timestamp NUMERIC`) and 1,000,000 documents written as Gorse writes them (`is_hidden` 0 on all, 99 to 198 a `subset`), then Gorse's queries (`SORTBY score DESC LIMIT 0 10000 DIALECT 2`, whole documents): a TAG few documents hold ANDed with `@collection:{ recommend }` and `@is_hidden:[0 0]`, which nearly all match, in both orders, with and without SORTBY; three that match nothing (a subset no document holds; two tags held by no common document; a category only other documents hold); `@subset` alone. 300 calls a row, one client; the server on CPUs 0-1 (`--threads 2`), Redis 8.10.2 with `redisearch.so` (`REGRESS_REDISEARCH_SO`, as `28`). Each row gives the server's time a call (`CONFIG RESETSTAT` after the warm-up, then `INFO commandstats`) and the client's p50. Gates: the server's time at most 1.3x Redis's (1.15x for `hidden_subset_sort` and `subset_hidden_sort`, 0.6x for the rows that match nothing) and, for the rows with `@is_hidden:[0 0]`, at most 0.27x v1.2.2's (0.36x; 0.02x), both in the same session, bounds a build that reads `is_hidden`'s whole set fails; within 30 % (+10 µs) of recorded; the client's p50 at most 1.5x Redis's and within 30 % (+0.05 ms); each row's hits as recorded. Index memory a document shown. `min_cpus=8`, recorded on a `Standard_D8s_v5` (see [the run](#recorded-run-suite-64)) |
 
 ## Running it
 
@@ -2245,6 +2245,46 @@ cases and all 4 on `keys` and `tags`. With this load (a thread per connection) R
 hot cases at 180-191k a second; `redis-benchmark --threads 3` drives it to 212-223k against the
 candidate's 188-194k (docs/SCRIPTS.md, "Scripts on one key").
 
+## Recorded run, suite 64
+
+Run 2026-12-10 on an Azure `Standard_D8s_v5` (Xeon Platinum 8370C), the branch of
+#1162 built by rustc 1.100.0; the reference is the v1.2.2 release tarball, Redis 8.10.2
+the source build of the VM image with `redisearch.so` from the `redis:8.10.2` image
+(`REGRESS_REDISEARCH_SO`). `--only 64 --record` (`results/pr-1162-64-d8s_v5`: `env.json`,
+`summary.json`, `summary.md` and the run's raw data in `raw.tar.gz`); only the 32 rows of
+this suite were added to `baseline.json`, and the bounds of the `_server_us` gates were then
+set by hand (below). 1,000,000 documents, the server on CPUs 0-1 (`--threads 2`), one client;
+the server's µs a call (`INFO commandstats`) and the client's p50 in ms (redis-py reading
+whole documents):
+
+| row | hits | v1.2.2 µs | candidate µs | Redis µs | v1.2.2 ms | candidate ms | Redis ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `rec_hidden_sort` | 130 | 3,294 | 682 | 657 | 5.09 | 2.50 | 2.43 |
+| `rec_sort` | 155 | 1,159 | 680 | 669 | 2.93 | 2.50 | 2.43 |
+| `rec_hidden_nosort` | 155 | 3,224 | 625 | 606 | 4.93 | 2.34 | 2.29 |
+| `hidden_subset_sort` | 210 | 4,679 | 1,409 | 1,459 | 8.05 | 4.81 | 4.84 |
+| `subset_hidden_sort` | 212 | 4,827 | 1,413 | 1,442 | 8.32 | 4.91 | 4.90 |
+| `i2i_absent_subset` | 0 | 2,028 | 5.3 | 32.7 | 2.11 | 0.067 | 0.112 |
+| `i2i_disjoint_subset` | 0 | 2,079 | 10.4 | 35.0 | 2.16 | 0.071 | 0.114 |
+| `i2i_disjoint_category` | 0 | 2,082 | 12.6 | 36.6 | 2.18 | 0.075 | 0.120 |
+| `u2u_match` | 148 | 3,573 | 683 | 602 | 5.26 | 2.43 | 2.34 |
+| `subset_sort` | 320 | 2,249 | 1,390 | 1,391 | 5.68 | 4.83 | 4.75 |
+| index bytes a document | | 423 | 371 | 300 | | | |
+
+The client's p50 of the rows that return documents is mostly the client reading 100 to 300
+whole documents (2.3 to 4.8 ms on every server), so the server's own time is gated as well.
+To set its bounds, the same run was made with a build that reads `@is_hidden:[0 0]`'s whole
+set instead of trying the documents left on it one by one (`results/pr-1162-64-off-d8s_v5`,
+not committed): 1,109, 1,038, 1,854, 1,832 and 1,115 µs for the five rows with
+`is_hidden` that return documents, 1.25x to 1.87x Redis's and 0.33x to 0.42x v1.2.2's. The
+bounds sit between the two builds: at most 1.3x Redis (1.15x for `hidden_subset_sort` and
+`subset_hidden_sort`) and 0.27x v1.2.2 (0.36x for those two); the rows that match nothing at
+most 0.6x Redis and 0.02x v1.2.2; `rec_sort` and `subset_sort`, which do not take that
+path, 1.25x Redis. That build, judged against the recorded rows, fails all five rows on
+all three gates (`REGRESSED`, 5 failed); the branch after merging master
+(`results/pr-1162-64-verify-d8s_v5`) is `ok`, 32 rows, none failed, every server time
+within 4 % of the recorded one.
+
 ## Not covered
 
 Every row of the gains table in `docs/PERFORMANCE.md` has a suite here (01-13; 14 is #759 and 15 is #758, after that table).
@@ -2264,39 +2304,3 @@ From its costs table, these are not re-measured by this suite:
 - The RedisVL checks and the search rows against Redis: they need Redis with
   its Query Engine and JSON modules (`BUILD_WITH_MODULES=yes`, or the
   `redis:8.10` image), which the VM image does not have.
-
-## Recorded run, suite 64
-
-Run 2026-12-10 on a `Standard_D4s_v5` (Xeon Platinum 8370C), master `3fc89dac` with this
-suite's change, built by rustc 1.100.0; the reference is the v1.2.2 release tarball, Redis
-8.10.2 the source build of the VM image with `redisearch.so` (`REGRESS_REDISEARCH_SO`).
-`--only 63 --record` (`results/pr-1162-63-d4s_v5`: `env.json`, `summary.json`, `summary.md`
-and the run's raw data in `raw.tar.gz`); only the 22 rows of this suite were added to
-`baseline.json`. 1,000,000 documents, p50 of 300 calls in ms, one client (redis-py reading
-whole documents):
-
-| row | hits | v1.2.2 | candidate | Redis 8.10.2 |
-|---|---:|---:|---:|---:|
-| `rec_hidden_sort` | 130 | 4.69 | 2.42 | 2.46 |
-| `rec_sort` | 155 | 2.81 | 2.45 | 2.49 |
-| `rec_hidden_nosort` | 155 | 4.53 | 2.30 | 2.30 |
-| `hidden_subset_sort` | 210 | 7.57 | 4.68 | 4.81 |
-| `subset_hidden_sort` | 212 | 7.71 | 4.97 | 4.96 |
-| `i2i_absent_subset` | 0 | 1.97 | 0.063 | 0.103 |
-| `i2i_disjoint_subset` | 0 | 2.00 | 0.066 | 0.104 |
-| `i2i_disjoint_category` | 0 | 2.00 | 0.070 | 0.109 |
-| `u2u_match` | 148 | 4.80 | 2.42 | 2.83 |
-| `subset_sort` | 320 | 5.37 | 4.72 | 4.87 |
-| index bytes a document | | 423 | 371 | 300 |
-
-Every row's hits are the same on the three servers. The run judged the rows with documents
-against a third of v1.2.2 and failed them (0.50x to 0.64x): in those rows the client reads
-100 to 300 whole documents, about 2 ms whatever the server (Redis's p50 is the candidate's),
-so the server's own time shows only in the rows that match nothing (0.03x). Those rows keep
-the third; the others are now gated at 0.75x (0.8x with `@subset`), the suite and
-`baseline.json` alike. The server's own time, from `INFO commandstats` over 4,000,000
-documents, is in docs/PERFORMANCE.md, "AND of a large and a small set in FT.SEARCH".
-
-A second run with these gates (`results/pr-1162-63-verify-d4s_v5`, the build with the
-committed code) judged against the recorded rows: `ok`, 22 rows, none failed; every p50
-within 3 % of the recorded one.

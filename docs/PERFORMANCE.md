@@ -905,26 +905,27 @@ order and the counts are the same as reading every clause whole: a test runs
 random AND chains (TAG, NUMERIC, `-`, `|`, `~`, empty clauses) both ways in
 dialects 1 to 3 while documents are rewritten and deleted.
 
-An Azure `Standard_D4s_v5` (Xeon Platinum 8370C), the server on vCPUs 0-1
+An Azure `Standard_D8s_v5` (Xeon Platinum 8370C), the server on vCPUs 0-1
 (`--threads 2`; Redis 8.10.2 with `redisearch.so`), one client on 2-3 (hiredis);
 4,000,000 documents written as Gorse writes them, p50 ms of the client and, in
-brackets, the server's µs a call (`INFO commandstats`):
+brackets, the server's µs a call (`INFO commandstats`); `3fc89dac` is master
+before this change:
 
-| query | hits | master before | 1.3.0 | Redis 8.10.2 |
+| query | hits | `3fc89dac` | 1.3.0 | Redis 8.10.2 |
 |---|---:|---:|---:|---:|
-| collection + `is_hidden` + subset, SORTBY | 123 | 4.40 (4,126) | **0.90** (620) | 0.73 (565) |
-| collection + subset, SORTBY | 160 | 1.40 (1,178) | **0.94** (644) | 0.74 (557) |
-| collection + `is_hidden` + subset | 160 | 4.10 (3,838) | **0.91** (620) | 0.66 (484) |
-| `is_hidden` + subset + categories, SORTBY | 320 | 5.81 (5,288) | **1.74** (1,338) | 1.52 (1,173) |
-| subset + `is_hidden` + categories, SORTBY | 328 | 6.01 (5,482) | **1.65** (1,255) | 1.46 (1,146) |
-| subset no document holds | 0 | 2.61 (2,574) | **0.066** (5) | 0.102 (32) |
-| two tags no document holds together | 0 | 2.83 (2,709) | **0.070** (10) | 0.103 (33) |
-| category only other documents hold | 0 | 2.75 (2,674) | **0.074** (12) | 0.110 (35) |
-| user-to-user, `is_hidden`, SORTBY | 106 | 4.60 (4,283) | **0.94** (651) | 0.69 (516) |
-| subset alone, SORTBY | 308 | 2.43 (2,024) | **1.68** (1,292) | 1.46 (1,140) |
+| collection + `is_hidden` + subset, SORTBY | 123 | 3.20 (3,067) | **0.83** (689) | 0.83 (678) |
+| collection + subset, SORTBY | 160 | 1.38 (1,244) | **0.85** (670) | 0.84 (667) |
+| collection + `is_hidden` + subset | 160 | 3.03 (2,910) | **0.79** (625) | 0.76 (592) |
+| `is_hidden` + subset + categories, SORTBY | 320 | 4.93 (4,571) | **1.72** (1,399) | 1.71 (1,422) |
+| subset + `is_hidden` + categories, SORTBY | 328 | 5.02 (4,791) | **1.66** (1,383) | 1.68 (1,416) |
+| subset no document holds | 0 | 1.61 (1,552) | **0.063** (5) | 0.099 (31) |
+| two tags no document holds together | 0 | 1.74 (1,675) | **0.066** (10) | 0.110 (33) |
+| category only other documents hold | 0 | 1.83 (1,862) | **0.073** (14) | 0.113 (34) |
+| user-to-user, `is_hidden`, SORTBY | 106 | 3.64 (3,530) | **0.84** (682) | 0.72 (567) |
+| subset alone, SORTBY | 308 | 2.50 (2,232) | **1.71** (1,392) | 1.59 (1,336) |
 
-The queries that match nothing take a fifth to a third of Redis's server time;
-the others are 1.1x to 1.3x Redis's, the rest being each hit's document read
+The queries that match nothing take a sixth to two fifths of Redis's server
+time; the others 0.98x to 1.2x Redis's, most of it each hit's document read
 and written out. The index takes 1.30 GB of `used_memory` against Redis's
 0.97 GB (1.33x; the whole server 2.56 GB against 1.93): about 103 B a document
 of ids (each key, its id and the order the values are written in), 140 B of
@@ -932,8 +933,8 @@ TAG postings (each document's tags for four TAG fields, and about a million
 `id` values of one document each) and 74 B of NUMERIC postings (three fields,
 each with an 8 B value and a 16 B sorted entry a document). An indexed
 `HSET` (two TAG and two NUMERIC fields, pipelined) costs 16,328 and 16,330
-instructions in two runs against master's 16,333 and 16,322 (callgrind, the
-whole server); `GET` and `SET` of 100 B are within 2 of master's. Suite
+instructions in two runs against `3fc89dac`'s 16,333 and 16,322 (callgrind, the
+whole server); `GET` and `SET` of 100 B are within 2 of its counts. Suite
 `64-ft-and-small-large` of
 [`benchmarks/1.3.0/regressions`](../benchmarks/1.3.0/regressions/README.md)
 runs these queries over 1,000,000 documents against 1.2.2 and Redis in the
