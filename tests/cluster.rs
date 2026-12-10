@@ -11311,7 +11311,7 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
     // It takes in none of the destination's claims. The slots are the
     // source's in its view, or nobody's: when the destination's claim reaches
     // the source ahead of the takeover's reply, the source follows the
-    // destination as a replica, and  lists slots on master
+    // destination as a replica, and `CLUSTER NODES` lists slots on master
     // rows only.
     let seen = owner_in_view_of(&replica, a);
     assert!(
