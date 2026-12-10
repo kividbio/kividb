@@ -2219,6 +2219,31 @@ The candidate runs 0.83M to 1.21M a second on every row, `CMS.INCRBY` is level w
 `TOPK.ADD` is 23 % behind. The cuckoo filter row is of random items, because `CF.ADD` of one
 item fails after 125 copies (in both engines) and `redis-benchmark` stops at the first error.
 
+## Recorded run, suite 63
+
+Run 2026-12-10 on an Azure `Standard_D8s_v5` (Xeon Platinum 8370C), `run-all.sh --candidate
+<lua,tls build> --candidate-full <lua,tls build> --only 63 --record`
+(`results/pr-1167-63-r2`, verdict ok), the candidate the #1167 branch (bea59f73 on 3fc89dac)
+built by rustc 1.100.0, Redis 8.10.2 built from source; its values spliced into
+`baseline.json`. Calls a second, median of 3 rounds of 5 s:
+
+| configuration, case | v1.2.2 | candidate | Redis 8.10.2 |
+|---|---:|---:|---:|
+| `uring4`, `hot_eval` | 163,234 | 183,156 | 180,374 |
+| `uring4`, `hot_evalsha` | 168,002 | 190,872 | 191,171 |
+| `uring4`, `keys` | 148,953 | 227,772 | 181,132 |
+| `uring4`, `tags` | 210,806 | 229,591 | 181,632 |
+| `uring2`, `hot_eval` | 159,174 | 181,998 | 107,110 |
+| `uring2`, `hot_evalsha` | 164,406 | 185,143 | 109,558 |
+| `uring2`, `keys` | 136,503 | 173,283 | 108,858 |
+| `uring2`, `tags` | 161,170 | 174,864 | 109,048 |
+
+Every hot call ran beside others; the thread holding the key's turn ran 95 % of them with 4
+threads and 29 % with 2. With 4 threads the server used 3.4 to 3.5 of its 4 CPUs on the hot
+cases and all 4 on `keys` and `tags`. With this load (a thread per connection) Redis runs the
+hot cases at 180-191k a second; `redis-benchmark --threads 3` drives it to 212-223k against the
+candidate's 188-194k (docs/SCRIPTS.md, "Scripts on one key").
+
 ## Not covered
 
 Every row of the gains table in `docs/PERFORMANCE.md` has a suite here (01-13; 14 is #759 and 15 is #758, after that table).

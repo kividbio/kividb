@@ -45026,6 +45026,662 @@
           "min": 1000000
         }
       ]
+    },
+    "63-scripts-one-key/uring2/hot_eval_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "hot_eval_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 159174.2,
+        "candidate": 181998.3,
+        "redis": 107110.3,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 0.7692307692307692
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 1.0
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/hot_eval_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "hot_eval_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 199.0,
+        "candidate": 167.0,
+        "redis": 296.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/hot_eval_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "hot_eval_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 280.0,
+        "candidate": 276.0,
+        "redis": 414.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/hot_evalsha_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "hot_evalsha_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 164406.1,
+        "candidate": 185143.3,
+        "redis": 109558.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 0.7692307692307692
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 1.0
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/hot_evalsha_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "hot_evalsha_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 191.0,
+        "candidate": 165.0,
+        "redis": 289.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/hot_evalsha_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "hot_evalsha_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 277.0,
+        "candidate": 266.0,
+        "redis": 417.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/keys_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "keys_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 136502.8,
+        "candidate": 173282.8,
+        "redis": 108858.1,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 0.7142857142857143
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/keys_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "keys_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 230.0,
+        "candidate": 182.0,
+        "redis": 291.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/keys_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "keys_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 323.0,
+        "candidate": 235.0,
+        "redis": 423.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/tags_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "tags_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 161170.0,
+        "candidate": 174864.2,
+        "redis": 109048.2,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 0.7142857142857143
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/tags_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "tags_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 195.0,
+        "candidate": 180.0,
+        "redis": 291.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring2/tags_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring2",
+      "metric": "tags_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 249.0,
+        "candidate": 233.0,
+        "redis": 410.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/hot_eval_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "hot_eval_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 163234.3,
+        "candidate": 183155.9,
+        "redis": 180374.3,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.25
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 1.0
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/hot_eval_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "hot_eval_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 192.0,
+        "candidate": 136.0,
+        "redis": 173.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/hot_eval_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "hot_eval_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 316.0,
+        "candidate": 391.0,
+        "redis": 294.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/hot_evalsha_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "hot_evalsha_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 168002.4,
+        "candidate": 190872.2,
+        "redis": 191171.4,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 1.25
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 1.0
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/hot_evalsha_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "hot_evalsha_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 186.0,
+        "candidate": 131.0,
+        "redis": 162.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/hot_evalsha_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "hot_evalsha_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 329.0,
+        "candidate": 425.0,
+        "redis": 285.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/keys_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "keys_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 148953.0,
+        "candidate": 227771.7,
+        "redis": 181132.3,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 0.9090909090909091
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/keys_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "keys_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 211.0,
+        "candidate": 137.0,
+        "redis": 172.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/keys_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "keys_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 290.0,
+        "candidate": 190.0,
+        "redis": 293.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/tags_ops": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "tags_ops",
+      "unit": "calls/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 210806.4,
+        "candidate": 229591.0,
+        "redis": 181632.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "vs_redis",
+          "max_x": 0.9090909090909091
+        },
+        {
+          "kind": "rel",
+          "pct": 10
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/tags_p50_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "tags_p50_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 148.0,
+        "candidate": 136.0,
+        "redis": 172.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "63-scripts-one-key/uring4/tags_p99_us": {
+      "suite": "63-scripts-one-key",
+      "config": "uring4",
+      "metric": "tags_p99_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 202.0,
+        "candidate": 188.0,
+        "redis": 291.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-10",
+        "commit": "bea59f73",
+        "label": "pr-1167-63-r2",
+        "rustc": "1.100.0",
+        "rustc_full": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
     }
   }
 }

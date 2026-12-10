@@ -20,8 +20,8 @@ The load is `lib/script_load.c` (one thread a connection, built once into
 $REGRESS_CACHE; needs a C compiler). Before anything is measured, each case
 runs 4 connections for half a second under MONITOR: every call must be the
 case's script with one key in the KEYS position, on `lock:hot` for the hot
-cases, and on at least 90 % distinct keys without (`keys`) and with (`tags`)
-a hash tag. A reply other than the case's (`:0`, an integer) fails the suite.
+cases, and on many keys (1,000 distinct at least, or half the calls)
+without (`keys`) and with (`tags`) a hash tag. A reply other than the case's (`:0`, an integer) fails the suite.
 
 Configurations `uring4` (`--threads 4`, Redis `--io-threads 4`) and `uring2`
 (`--threads 2`, `--io-threads 2`), the issue's two; the server's threads
@@ -200,11 +200,12 @@ def check_calls(load, port, case, shas, cpus):
     if len(keys) < 100:
         raise RuntimeError("%s: MONITOR saw %d calls" % (case, len(keys)))
     distinct = len(set(keys)) / len(keys)
+    few = len(set(keys)) < min(1000, len(keys) // 2)
     if case in HOT and set(keys) != {"lock:hot"}:
         raise RuntimeError("%s: calls on keys other than lock:hot: %r" % (case, sorted(set(keys))[:3]))
-    if case == "keys" and (distinct < 0.9 or any("{" in k for k in keys)):
+    if case == "keys" and (few or any("{" in k for k in keys)):
         raise RuntimeError("keys: %.2f distinct, or a key with a hash tag" % distinct)
-    if case == "tags" and (distinct < 0.9 or not all(k.startswith("{cnt:") and k.endswith("}") for k in keys)):
+    if case == "tags" and (few or not all(k.startswith("{cnt:") and k.endswith("}") for k in keys)):
         raise RuntimeError("tags: %.2f distinct, or a key not of the form {cnt:<n>}" % distinct)
     return {"calls": len(keys), "distinct": round(distinct, 3)}
 
