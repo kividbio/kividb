@@ -541,6 +541,32 @@ Left: with as many workers as CPUs, or fewer CPUs, nothing changes here. Getting
 Redis there takes running the scripts that run alone on one thread together with the connections
 that send them. Regression suite 38 (`benchmarks/1.3.0/regressions`) runs centrifuge's scripts.
 
+## Scripts on one key
+
+Scripts that run beside others on one key or one hash tag run one at a time. One that finds
+another running on its key is queued for the key, and the thread running that script runs the
+queued ones after it, in the order they were queued, and sends each its reply, for up to 200 µs
+([#1167](https://github.com/kividbio/kividb/issues/1167); "Scripts on one key" in
+[SCRIPTS.md](SCRIPTS.md)): no thread is woken between two scripts on the key.
+
+Azure `Standard_D8s_v5`, the server on CPUs 0-3, Redis 8.10.2 with `--io-threads` of the same
+number, the load on CPUs 4-7; 32 connections on the key `lock:hot`, the compare-and-delete
+release, calls a second by the server's own count, `redis-benchmark --threads 3`; median of 3
+rounds, the servers in turn, 2026-12-10:
+
+| one key, calls a second | master before #1167 | with #1167 | Redis 8.10.2 |
+|---|---:|---:|---:|
+| `EVAL`, `--threads 4` | 162.6k | 187.9k | 212.3k |
+| `EVALSHA`, `--threads 4` | 166.7k | 193.6k | 222.6k |
+| `EVAL`, `--threads 2` | 188.2k | 204.9k | 129.4k |
+| `EVALSHA`, `--threads 2` | 192.1k | 212.5k | 137.1k |
+
+Scripts on a key each are where they were (230.5k against 231.3k a second with `--threads 4`;
+Redis 185.4k). With 4 threads on these 4 vCPUs the server uses all the CPU it has, and a call
+on one key costs it more CPU than one costs Redis, so Redis stays ahead there; with 2 threads
+KiviDB is ahead. Suite 63 of `benchmarks/1.3.0` keeps these rows; the
+full table, with an asynq-like enqueue on one tag, is in SCRIPTS.md.
+
 ## Vector index builds
 
 Since 1.3.0 helper threads link the vectors written to an HNSW index into

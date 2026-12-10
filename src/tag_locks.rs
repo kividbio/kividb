@@ -788,6 +788,17 @@ impl<'a> ScriptTags<'a> {
         }
     }
 
+    /// The one stripe whose turn these take, if they are one tag or one
+    /// key ([`turn_or_queue`]).
+    #[cfg(feature = "lua")]
+    pub fn stripe(&self) -> Option<usize> {
+        match self {
+            ScriptTags::One(tag) => Some(stripe_of(tag)),
+            ScriptTags::Key(key) => Some(STRIPES + stripe_of(key)),
+            ScriptTags::Several(_) | ScriptTags::Keys(_) => None,
+        }
+    }
+
     /// Whether these are whole keys rather than tags.
     pub fn whole_keys(&self) -> bool {
         #[cfg(feature = "lua")]
@@ -1056,14 +1067,400 @@ pub fn lock_for_script(tags: &ScriptTags) -> ScriptGuard {
 static TURN: [tokio::sync::Mutex<()>; 2 * STRIPES] =
     [const { tokio::sync::Mutex::const_new(()) }; 2 * STRIPES];
 
+/// One stripe's turn among scripts ([`script_turn`]), held. Let go of, it
+/// goes to the first script queued for it ([`turn_or_queue`]), unless
+/// something waits on the turn itself ([`wait_turn`]): that comes first, and
+/// passes the turn on in its own time. So a script queued for a turn always
+/// has somebody to run it or to hand it the turn.
+pub struct OneTurn {
+    stripe: usize,
+    guard: Option<tokio::sync::MutexGuard<'static, ()>>,
+}
+
+impl OneTurn {
+    fn new(stripe: usize, guard: tokio::sync::MutexGuard<'static, ()>) -> Self {
+        OneTurn {
+            stripe,
+            guard: Some(guard),
+        }
+    }
+
+    /// The stripe whose turn this is.
+    #[cfg(feature = "lua")]
+    pub fn stripe(&self) -> usize {
+        self.stripe
+    }
+}
+
+impl Drop for OneTurn {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            pass_turn(self.stripe, guard);
+        }
+    }
+}
+
+/// The turn of a stripe, if it is free.
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+#[inline]
+fn try_turn(stripe: usize) -> Option<OneTurn> {
+    TURN[stripe]
+        .try_lock()
+        .ok()
+        .map(|guard| OneTurn::new(stripe, guard))
+}
+
+/// The turn of a stripe, waited for asleep, in line; counted meanwhile among
+/// those that wait on the turn itself ([`turn_wanted`]).
+async fn wait_turn(stripe: usize) -> OneTurn {
+    // Counted before the wait, which is dropped first: a waiter that stops
+    // waiting has let go of a turn it may have been given before its count
+    // goes (`WaitsOnTurn`'s drop).
+    #[cfg(feature = "lua")]
+    let _counted = WaitsOnTurn::count(stripe);
+    let acquire = TURN[stripe].lock();
+    tokio::pin!(acquire);
+    OneTurn::new(stripe, acquire.as_mut().await)
+}
+
+#[cfg(not(feature = "lua"))]
+#[inline]
+fn pass_turn(_stripe: usize, guard: tokio::sync::MutexGuard<'static, ()>) {
+    drop(guard);
+}
+
+/// How many wait on each stripe's turn itself ([`wait_turn`]): a client's
+/// command that found a script on its tags ([`command_turns`]), a script of
+/// several tags. A turn let go of goes to them before the scripts queued for
+/// it ([`turn_or_queue`]), and a script running the queued ones stops for
+/// them ([`turn_wanted`]).
+#[cfg(feature = "lua")]
+static WAITING_ON_TURN: [std::sync::atomic::AtomicU32; 2 * STRIPES] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2 * STRIPES];
+
+/// Counts one waiter in [`WAITING_ON_TURN`] for as long as it lives.
+#[cfg(feature = "lua")]
+struct WaitsOnTurn(usize);
+
+#[cfg(feature = "lua")]
+impl WaitsOnTurn {
+    fn count(stripe: usize) -> Self {
+        WAITING_ON_TURN[stripe].fetch_add(1, Ordering::SeqCst);
+        WaitsOnTurn(stripe)
+    }
+}
+
+#[cfg(feature = "lua")]
+impl Drop for WaitsOnTurn {
+    fn drop(&mut self) {
+        WAITING_ON_TURN[self.0].fetch_sub(1, Ordering::SeqCst);
+        // A turn let go of for this waiter (`hand_on`), which stopped
+        // waiting, may be free with scripts queued for it.
+        if QUEUED_SCRIPTS.load(Ordering::SeqCst) != 0 {
+            kick(self.0);
+        }
+    }
+}
+
+/// Whether something waits on `stripe`'s turn itself ([`wait_turn`]): the
+/// script running the scripts queued for the turn stops, and lets go of it.
+#[cfg(feature = "lua")]
+#[inline]
+pub fn turn_wanted(stripe: usize) -> bool {
+    WAITING_ON_TURN[stripe].load(Ordering::SeqCst) != 0
+}
+
+/// A script queued for a stripe's turn ([`turn_or_queue`]).
+#[cfg(feature = "lua")]
+pub struct QueuedScript {
+    /// [`QUEUED`], [`TAKEN`] or [`CANCELLED`].
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    reply: tokio::sync::oneshot::Sender<Handed>,
+    job: crate::lua_vm_blocking::Job,
+}
+
+#[cfg(feature = "lua")]
+const QUEUED: u8 = 0;
+#[cfg(feature = "lua")]
+const TAKEN: u8 = 1;
+#[cfg(feature = "lua")]
+const CANCELLED: u8 = 2;
+
+#[cfg(feature = "lua")]
+impl QueuedScript {
+    /// Taken out of the queue to be run, or to be handed the turn: false if
+    /// its connection stopped waiting first ([`QueuedWait`]).
+    fn claim(&self) -> bool {
+        self.state
+            .compare_exchange(QUEUED, TAKEN, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// What it runs, and where its answer goes.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        crate::lua_vm_blocking::Job,
+        tokio::sync::oneshot::Sender<Handed>,
+    ) {
+        (self.job, self.reply)
+    }
+}
+
+/// What a script queued for a stripe's turn is given.
+#[cfg(feature = "lua")]
+pub enum Handed {
+    /// It was run by the script that held the turn: its reply, the database
+    /// selected afterwards, and how long it took (µs).
+    Ran((Vec<u8>, usize, u64)),
+    /// The turn: it runs itself, and then the scripts queued after it.
+    Turn(OneTurn),
+    /// It has not run: it is dispatched again, as if it had just come.
+    Again,
+    /// It has not run: a script has run longer than `lua-time-limit`
+    /// meanwhile ([`answer_turn_queues_busy`]), and it is answered `BUSY`.
+    Busy,
+}
+
+/// The scripts queued for each stripe's turn, oldest first.
+#[cfg(feature = "lua")]
+static QUEUE: [Mutex<std::collections::VecDeque<QueuedScript>>; 2 * STRIPES] =
+    [const { parking_lot::const_mutex(std::collections::VecDeque::new()) }; 2 * STRIPES];
+
+/// How many scripts all of [`QUEUE`] holds, changed under the queue's lock.
+#[cfg(feature = "lua")]
+static QUEUED_SCRIPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The first script of `queue`, which is counted out of [`QUEUED_SCRIPTS`].
+#[cfg(feature = "lua")]
+#[inline]
+fn pop_queued(queue: &mut std::collections::VecDeque<QueuedScript>) -> Option<QueuedScript> {
+    let next = queue.pop_front()?;
+    QUEUED_SCRIPTS.fetch_sub(1, Ordering::SeqCst);
+    Some(next)
+}
+
+/// Called from the hook of a script that has run longer than
+/// `lua-time-limit`: every script queued for a turn that has not been taken
+/// out to run is answered `BUSY`, as every other client's command is now.
+#[cfg(feature = "lua")]
+pub(crate) fn answer_turn_queues_busy() {
+    if QUEUED_SCRIPTS.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    for queue in &QUEUE {
+        let mut queue = queue.lock();
+        while let Some(next) = pop_queued(&mut queue) {
+            if next.claim() {
+                let _ = next.reply.send(Handed::Busy);
+            }
+        }
+    }
+}
+
+/// Let go of a stripe's turn: see [`OneTurn`].
+#[cfg(feature = "lua")]
+fn pass_turn(stripe: usize, guard: tokio::sync::MutexGuard<'static, ()>) {
+    let mut queue = QUEUE[stripe].lock();
+    hand_on(&mut queue, stripe, guard);
+}
+
+/// Give a turn held to the first script in `queue` that still waits. Under
+/// the queue's lock: a script that queues ([`turn_or_queue`]) finds the turn
+/// held, and is queued before this looks, or finds it free. Let go of
+/// instead when nothing is queued, and when something waits on the turn
+/// itself ([`turn_wanted`]): that gets it, and passes it on when done.
+#[cfg(feature = "lua")]
+fn hand_on(
+    queue: &mut std::collections::VecDeque<QueuedScript>,
+    stripe: usize,
+    mut guard: tokio::sync::MutexGuard<'static, ()>,
+) {
+    if queue.is_empty() || turn_wanted(stripe) {
+        drop(guard);
+        return;
+    }
+    while let Some(next) = pop_queued(queue) {
+        if !next.claim() {
+            continue;
+        }
+        match next.reply.send(Handed::Turn(OneTurn::new(stripe, guard))) {
+            Ok(()) => return,
+            // Its connection went as it was handed the turn: the next one.
+            Err(Handed::Turn(mut back)) => {
+                guard = back.guard.take().expect("a turn sent back holds its guard");
+            }
+            Err(_) => unreachable!("only a turn was sent"),
+        }
+    }
+    drop(guard);
+}
+
+/// For a script on one stripe ([`ScriptTags::stripe`]) about to run beside
+/// others: the stripe's turn if it is free. Otherwise its script, made by
+/// `job`, is queued for the turn, and the answer is waited for
+/// ([`QueuedWait::answer`]): the script run by whoever has the turn
+/// ([`next_queued`]), or the turn itself.
+///
+/// Scripts on one key, or one tag, run one at a time whatever is done; what
+/// this saves is the time between two of them. Each waiting on the turn
+/// itself is woken for it in turn, on its connection's thread, and the turn
+/// is unused meanwhile: with many clients on one key that was most of the
+/// time (#1167). Queued, they are run one after another by the thread that
+/// has the turn, in the order they were queued. A waiter on the turn itself
+/// ([`wait_turn`]) goes first; a script handed back ([`Handed::Again`])
+/// queues again.
+#[cfg(feature = "lua")]
+pub(crate) fn turn_or_queue(
+    stripe: usize,
+    job: impl FnOnce() -> crate::lua_vm_blocking::Job,
+) -> Result<OneTurn, QueuedWait> {
+    if let Some(turn) = try_turn(stripe) {
+        return Ok(turn);
+    }
+    let job = job();
+    let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(QUEUED));
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let mut queue = QUEUE[stripe].lock();
+    // Let go of since it was looked at: the queue's lock orders this look
+    // against whoever lets go of the turn next (`pass_turn`).
+    if let Ok(guard) = TURN[stripe].try_lock() {
+        drop(queue);
+        return Ok(OneTurn::new(stripe, guard));
+    }
+    queue.push_back(QueuedScript {
+        state: state.clone(),
+        reply,
+        job,
+    });
+    QUEUED_SCRIPTS.fetch_add(1, Ordering::SeqCst);
+    drop(queue);
+    Err(QueuedWait {
+        state,
+        answer: Some(answer),
+    })
+}
+
+/// For the script holding `turn`, which runs the scripts queued for it: the
+/// next of them, claimed, with the turn. `None` once none is left: the turn
+/// has then been let go of, under the queue's lock.
+#[cfg(feature = "lua")]
+pub fn next_queued(mut turn: OneTurn) -> Option<(OneTurn, QueuedScript)> {
+    let stripe = turn.stripe;
+    let mut queue = QUEUE[stripe].lock();
+    while let Some(next) = pop_queued(&mut queue) {
+        if next.claim() {
+            drop(queue);
+            return Some((turn, next));
+        }
+    }
+    let guard = turn.guard.take().expect("a turn held holds its guard");
+    hand_on(&mut queue, stripe, guard);
+    None
+}
+
+/// Hand `turn` to `script`, taken out of the queue ([`next_queued`]) but not
+/// run: it runs itself, on its connection, and then the ones queued after
+/// it. Should its connection have gone, the turn goes on to the next.
+#[cfg(feature = "lua")]
+pub fn hand_turn(turn: OneTurn, reply: tokio::sync::oneshot::Sender<Handed>) {
+    if let Err(Handed::Turn(back)) = reply.send(Handed::Turn(turn)) {
+        drop(back);
+    }
+}
+
+/// For a waiter on a stripe's turn itself that has stopped waiting: if the
+/// turn is free with scripts queued (whoever let go of it left it to that
+/// waiter), the first of them is given it.
+#[cfg(feature = "lua")]
+fn kick(stripe: usize) {
+    let mut queue = QUEUE[stripe].lock();
+    if queue.is_empty() {
+        return;
+    }
+    if let Ok(guard) = TURN[stripe].try_lock() {
+        hand_on(&mut queue, stripe, guard);
+    }
+}
+
+/// A connection's wait for the answer to its script queued for a turn
+/// ([`turn_or_queue`]). Dropped before the answer (its client went), the
+/// script is passed over in the queue, unless it is being run already.
+#[cfg(feature = "lua")]
+pub struct QueuedWait {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    answer: Option<tokio::sync::oneshot::Receiver<Handed>>,
+}
+
+#[cfg(feature = "lua")]
+impl QueuedWait {
+    /// Stop waiting, unless the script has been taken out of the queue:
+    /// whether it stopped.
+    fn cancel(&self) -> bool {
+        cancel(&self.state)
+    }
+
+    /// The answer: [`Handed::Busy`] once a script has run longer than
+    /// `lua-time-limit` while this waited, before this one was taken out of
+    /// the queue: it does not run then, and is answered `BUSY`, as every
+    /// other client's command is. Looked at every [`BUSY_LOOK`], as a wait
+    /// for a turn itself is ([`unless_busy`]), as well as by the hook of the
+    /// script past its limit ([`answer_turn_queues_busy`]), which runs no
+    /// hook while it is inside one long call.
+    pub async fn answer(mut self) -> Handed {
+        let state = &self.state;
+        let answer = self.answer.as_mut().expect("an answer is waited for once");
+        // Tried once first, with no timer.
+        let tried = tokio::select! {
+            biased;
+            handed = &mut *answer => Some(handed),
+            () = std::future::ready(()) => None,
+        };
+        let handed = match tried {
+            Some(handed) => handed,
+            None => loop {
+                tokio::select! {
+                    biased;
+                    handed = &mut *answer => break handed,
+                    () = tokio::time::sleep(BUSY_LOOK) => {
+                        if crate::commands::running_script_is_over_its_time_limit()
+                            && cancel(state)
+                        {
+                            return Handed::Busy;
+                        }
+                    }
+                }
+            },
+        };
+        self.answer = None;
+        // A sender dropped unanswered: dispatched again.
+        handed.unwrap_or(Handed::Again)
+    }
+}
+
+/// Stop a queued script's wait, unless it has been taken out of the queue:
+/// whether it stopped.
+#[cfg(feature = "lua")]
+fn cancel(state: &std::sync::atomic::AtomicU8) -> bool {
+    state
+        .compare_exchange(QUEUED, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+#[cfg(feature = "lua")]
+impl Drop for QueuedWait {
+    fn drop(&mut self) {
+        if self.answer.is_some() {
+            self.cancel();
+        }
+    }
+}
+
 /// A script's turns among the scripts of its tags: see [`script_turn`].
 pub enum ScriptTurn {
-    One {
-        _turn: tokio::sync::MutexGuard<'static, ()>,
-    },
-    Several {
-        _turns: Vec<tokio::sync::MutexGuard<'static, ()>>,
-    },
+    One { _turn: OneTurn },
+    Several { _turns: Vec<OneTurn> },
 }
 
 /// Wait for the turn of each of `tags` among scripts, and hold them while
@@ -1078,11 +1475,11 @@ pub enum ScriptTurn {
 pub async fn script_turn(tags: &ScriptTags<'_>) -> ScriptTurn {
     match tags {
         ScriptTags::One(tag) => ScriptTurn::One {
-            _turn: TURN[stripe_of(tag)].lock().await,
+            _turn: wait_turn(stripe_of(tag)).await,
         },
         #[cfg(feature = "lua")]
         ScriptTags::Key(key) => ScriptTurn::One {
-            _turn: TURN[STRIPES + stripe_of(key)].lock().await,
+            _turn: wait_turn(STRIPES + stripe_of(key)).await,
         },
         #[cfg(feature = "lua")]
         ScriptTags::Keys(_) => several_turns(tags).await,
@@ -1094,7 +1491,7 @@ pub async fn script_turn(tags: &ScriptTags<'_>) -> ScriptTurn {
 async fn several_turns(tags: &ScriptTags<'_>) -> ScriptTurn {
     let mut turns = Vec::new();
     for stripe in tags.stripes() {
-        turns.push(TURN[stripe].lock().await);
+        turns.push(wait_turn(stripe).await);
     }
     ScriptTurn::Several { _turns: turns }
 }
@@ -1708,7 +2105,8 @@ fn lock_unless_a_script_has_them(
 /// holds the turn.
 #[cfg(feature = "lua")]
 fn script_has_the_turn(id: usize) -> bool {
-    TURN[id].try_lock().is_err()
+    // Let go of at once if taken: passed on to a script queued meanwhile.
+    try_turn(id).is_none()
 }
 
 /// The turns of `busy`'s stripes, lowest first as a script takes them
@@ -1729,7 +2127,7 @@ pub async fn command_turns(busy: &TagsBusy) -> TagTurns {
     let turns = async {
         let mut turns = Vec::with_capacity(busy.0.len());
         for &stripe in &busy.0 {
-            turns.push(TURN[stripe].lock().await);
+            turns.push(wait_turn(stripe).await);
         }
         turns
     };
@@ -1751,7 +2149,7 @@ pub async fn command_turns(busy: &TagsBusy) -> TagTurns {
 #[cfg(feature = "lua")]
 pub struct TagTurns {
     stripes: Vec<usize>,
-    _turns: Vec<tokio::sync::MutexGuard<'static, ()>>,
+    _turns: Vec<OneTurn>,
 }
 
 #[cfg(feature = "lua")]
@@ -1885,7 +2283,7 @@ fn try_take_patiently(id: usize) -> bool {
 
 /// Held by eviction while it deletes a key: the turn of the key's lock among
 /// scripts ([`script_turn`]), if it was free (see [`try_hold_for_eviction`]).
-pub struct EvictionHold(#[allow(dead_code)] Option<tokio::sync::MutexGuard<'static, ()>>);
+pub struct EvictionHold(#[allow(dead_code)] Option<OneTurn>);
 
 /// For eviction, about to delete `key`: `None` if a script that runs beside
 /// others holds the key's lock (its tag's, or its own once keys without a
@@ -1911,10 +2309,7 @@ pub fn try_hold_for_eviction(key: &[u8]) -> Option<EvictionHold> {
         let Some(id) = lock_id(key, untagged_keys_locked()) else {
             return Some(EvictionHold(None));
         };
-        TURN[id]
-            .try_lock()
-            .ok()
-            .map(|turn| EvictionHold(Some(turn)))
+        try_turn(id).map(|turn| EvictionHold(Some(turn)))
     }
     #[cfg(not(feature = "lua"))]
     {
@@ -2169,6 +2564,16 @@ static WALKS_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// Woken when the last walk under way has ended.
 #[cfg(feature = "lua")]
 static WALKS_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Whether a walk of the keyspace is under way: the thread running the
+/// scripts queued for a key's turn stops for it (`run_queued_for_turn`),
+/// and the script it would run next waits for the walk on its connection
+/// ([`walks_done`]).
+#[cfg(feature = "lua")]
+#[inline]
+pub fn walks_under_way() -> bool {
+    WALKS.load(Ordering::SeqCst) != 0
+}
 
 /// For a script about to run beside others, before it runs: wait, asleep,
 /// while a walk of the keyspace is under way. A walk can last as long as a
@@ -2446,6 +2851,28 @@ impl Drop for RunningBeside {
             BESIDE_ENDED.notify_waiters();
         }
     }
+}
+
+/// [`run_beside_others`] for a script that cannot wait: one run by the
+/// thread holding its key's turn (`run_queued_for_turn`). Counted among the
+/// scripts running beside others, or `None` if an `EXEC` waits for them.
+#[cfg(feature = "lua")]
+#[inline]
+pub fn try_run_beside_others() -> Option<RunningBeside> {
+    let running = RunningBeside::count();
+    if EXECS_WAITING.load(Ordering::SeqCst) != 0 {
+        // Uncounted again as it is dropped.
+        return None;
+    }
+    Some(running)
+}
+
+/// Whether an `EXEC` (or a script that runs alone) waits for the scripts
+/// running beside others: none starts beside others meanwhile.
+#[cfg(feature = "lua")]
+#[inline]
+pub fn execs_waiting() -> bool {
+    EXECS_WAITING.load(Ordering::SeqCst) != 0
 }
 
 /// For a script about to run beside others, after its turns and the walks:

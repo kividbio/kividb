@@ -11308,11 +11308,15 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
             })
         },
     );
-    // It takes in none of the destination's claims: the slots are the
-    // source's in its view.
-    assert_eq!(
-        owner_in_view_of(&replica, a).as_deref(),
-        Some(src_id.as_str())
+    // It takes in none of the destination's claims. The slots are the
+    // source's in its view, or nobody's: when the destination's claim reaches
+    // the source ahead of the takeover's reply, the source follows the
+    // destination as a replica, and `CLUSTER NODES` lists slots on master
+    // rows only.
+    let seen = owner_in_view_of(&replica, a);
+    assert!(
+        seen.is_none() || seen.as_deref() == Some(src_id.as_str()),
+        "{seen:?}"
     );
     // Acknowledged by the destination, and on its replica.
     let after = Written::on(&nodes[d], a..=b, "after", 100);
