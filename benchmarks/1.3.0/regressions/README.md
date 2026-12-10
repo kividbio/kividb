@@ -79,6 +79,7 @@ and why.
 | `60-instruction-counts` | #21, #867, #889, #894, #764, #875, search clock | instructions per command, whole server, under callgrind (`scripts/perf/measure.sh`, Tokio loop, one worker, pipeline 16, `CMP=plain`): `core` (GET and SET of 100 B and 1 KB, INCR, DEL, LPUSH, RPUSH, LPOP: #867), `stream` (SET with no backlog, with a kept one, with a replica, with the AOF: #894), `access` (GET, SET, INCR, HGET, LPUSH, LPOP, a 16-key MGET with `key-access-tracking no` and `yes`, and the percentage `yes` adds: #21), `tags` (hash-tag look of a Lua build: #889), `sets`, `hashes`, `zsets` (commands by form and size: #764, #875), `search` (`../search-clock/run.sh`: FT.SEARCH and FT.AGGREGATE per query, with and without a field TTL). Counts do not move with the host: every count within 2 % of recorded (the search rows 1 %), `access_overhead_pct_*` (what `key-access-tracking yes` adds to a command) at most 3. v1.2.2 runs beside the candidate in `core`, `stream`, `tags`, `hashes` and `zsets`, so the gain each note names is in the recorded values. Needs valgrind, perl and `redis-tools` (7.0.x `redis-benchmark`); a D4s_v5, recorded with the candidate built by rustc 1.100.0 (see [the run](#recorded-run-suites-38-60-61-and-62)) |
 | `61-eviction-soak` | #520, #824 | `../eviction-soak/soak.sh`: a master with the AOF (`everysec`) and a replica, `maxmemory 512mb` set once the dataset is past it, ten minutes of memtier `SET`/`GET` pipelined and not, `HSET` + `HEXPIRE` traffic and `redis-benchmark` pushes and adds to lists, sets, hashes and sorted sets at once; `allkeys-lfu` and `allkeys-lru`, the candidate only, `--threads 2`. Gates: `oom_other` exactly 0 (`errorstat_OOM` from the moment the limit is set, less `oom_refused_queues_behind`: writes refused while more is on its way to the AOF and the replicas than its cap, which eviction cannot bring down), `evicted` at least 1, `writes` at least 1,000,000; `oom`, `oom_queues_behind`, the guard's log lines and the longest overshoot of the limit are shown. The counters are reset just before the limit is set. Needs memtier_benchmark; about 13 minutes a policy (see [the run](#recorded-run-suites-38-60-61-and-62)) |
 | `62-probabilistic-types` | docs/PERFORMANCE.md, "Probabilistic types on one key" | `CMS.INCRBY`/`CMS.QUERY`, `TOPK.ADD`/`TOPK.QUERY`, `CF.ADD` (random items: `redis-benchmark` stops at the first error reply and both engines' cuckoo filters refuse one item after 125 copies)/`CF.EXISTS` and `TDIGEST.ADD`/`TDIGEST.QUANTILE` on one key of each type, `redis-benchmark -P 16 -c 50`, 3 rounds of 8 s, the median; the candidate `--threads 2`, Redis 8.10.2 one thread with `redisbloom.so` (`REGRESS_REDISBLOOM_SO`, from the `redis:8.10.2` image; without it Redis's rows are left out). v1.2.2 has none of these commands. Gates: a rate within 10 % of recorded and, against Redis in the same session, at most the factor in the suite (the recorded one with 5 to 15 % to spare, 1.5 for `TOPK.ADD`) (see [the run](#recorded-run-suites-38-60-61-and-62)) |
+| `63-scripts-one-key` | #1167 | short scripts from 32 connections on ONE key, one call at a time each (`lib/script_load.c`, one thread a connection; needs a C compiler): the compare-and-delete release on `lock:hot` by `EVAL` with the script's text and by `EVALSHA`, and as guards an `INCRBY` + `EXPIRE` script on keys drawn from 100,000 without (`keys`) and with (`tags`) a hash tag; the calls checked under MONITOR first. `--threads 4` and `--threads 2` (Redis `--io-threads` the same) on the first half of the CPUs, the load on the other: calls a second, p50 and p99, median of 3 rounds of 5 s; the candidate must run 90 % of the hot calls beside others. Gates in the same session: the hot cases at least 0.8x Redis's calls a second with 4 threads and 1.3x with 2, and at least v1.2.2's; `keys` and `tags` at least 1.1x and 1.4x Redis's; every rate within 10 % of recorded. Needs the `lua,tls` builds (`--candidate-full`); `min_cpus=8`, recorded on a `Standard_D8s_v5` (see [the run](#recorded-run-suite-63)) |
 
 ## Running it
 
@@ -298,6 +299,7 @@ was re-recorded for it:
 | `52-small-lists-memory` | 4 | #1022's: `--threads 4` on a `Standard_D4s_v5`, Redis with its defaults; one connection loads, so the clients do not compete with the server |
 | `53-large-string-writes` | 2 | one connection, one call at a time, as suite `48` |
 | `54-yii2-mutex` | 4 | the issue's: the server pinned to half the CPUs of a `Standard_D8s_v5`, Redis with `--io-threads 4` |
+| `63-scripts-one-key` | 4 (`uring4`) and 2 (`uring2`) | #1167's two: the server pinned to half the CPUs of a `Standard_D8s_v5`, Redis with `--io-threads` of the same number |
 | `55-idle-connection-memory` | 2 | the default on a `Standard_D4s_v5`: what a connection holds does not depend on the count |
 | `56-burst-between-commands` | 2 | as suite `55`: one connection |
 | `57-xinfo-stream-nodes` | 4 | the issue's: four workers |
@@ -2216,6 +2218,31 @@ The table in [docs/PERFORMANCE.md](../../../docs/PERFORMANCE.md#probabilistic-ty
 The candidate runs 0.83M to 1.21M a second on every row, `CMS.INCRBY` is level with Redis, and
 `TOPK.ADD` is 23 % behind. The cuckoo filter row is of random items, because `CF.ADD` of one
 item fails after 125 copies (in both engines) and `redis-benchmark` stops at the first error.
+
+## Recorded run, suite 63
+
+Run 2026-12-10 on an Azure `Standard_D8s_v5` (Xeon Platinum 8370C), `run-all.sh --candidate
+<lua,tls build> --candidate-full <lua,tls build> --only 63 --record`
+(`results/pr-1167-63-r2`, verdict ok), the candidate the #1167 branch (bea59f73 on 3fc89dac)
+built by rustc 1.100.0, Redis 8.10.2 built from source; its values spliced into
+`baseline.json`. Calls a second, median of 3 rounds of 5 s:
+
+| configuration, case | v1.2.2 | candidate | Redis 8.10.2 |
+|---|---:|---:|---:|
+| `uring4`, `hot_eval` | 163,234 | 183,156 | 180,374 |
+| `uring4`, `hot_evalsha` | 168,002 | 190,872 | 191,171 |
+| `uring4`, `keys` | 148,953 | 227,772 | 181,132 |
+| `uring4`, `tags` | 210,806 | 229,591 | 181,632 |
+| `uring2`, `hot_eval` | 159,174 | 181,998 | 107,110 |
+| `uring2`, `hot_evalsha` | 164,406 | 185,143 | 109,558 |
+| `uring2`, `keys` | 136,503 | 173,283 | 108,858 |
+| `uring2`, `tags` | 161,170 | 174,864 | 109,048 |
+
+Every hot call ran beside others; the thread holding the key's turn ran 95 % of them with 4
+threads and 29 % with 2. With 4 threads the server used 3.4 to 3.5 of its 4 CPUs on the hot
+cases and all 4 on `keys` and `tags`. With this load (a thread per connection) Redis runs the
+hot cases at 180-191k a second; `redis-benchmark --threads 3` drives it to 212-223k against the
+candidate's 188-194k (docs/SCRIPTS.md, "Scripts on one key").
 
 ## Not covered
 
