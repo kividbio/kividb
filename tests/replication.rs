@@ -454,6 +454,26 @@ fn test_replconf_accepted() {
     assert!(c.cmds(&["REPLCONF", "ACK", "0"]).is_ok());
 }
 
+/// `REPLCONF ip-address` takes an address shorter than 256 bytes, as Redis
+/// does, and refuses a longer one with Redis's error.
+#[test]
+fn replconf_ip_address_is_refused_from_256_bytes() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    assert!(
+        c.cmds(&["REPLCONF", "ip-address", &"a".repeat(255)])
+            .is_ok()
+    );
+    assert_eq!(
+        c.cmds(&["REPLCONF", "ip-address", &"a".repeat(256)]),
+        RespValue::Error(
+            "ERR REPLCONF ip-address provided by replica instance is too long: 256 bytes".into()
+        )
+    );
+}
+
 // WAIT with a real replica — verifies ack offset tracking
 // This test spins up a master and a replica in-process, issues a write
 // on the master, then WAIT 1 <timeout> and confirms it returns 1

@@ -216,6 +216,8 @@ pub struct ReplState {
     /// promoted, and `replica_announced`).
     pub replica_priority: AtomicU32,
     pub replica_announced: AtomicBool,
+    /// `replica-announce-ip`, sent to the master with `REPLCONF ip-address`.
+    replica_announce_ip: RwLock<String>,
     /// Set by a shutdown once no command runs: nothing more goes into the
     /// write stream, not even the replica `PING` or a key that expires. See
     /// [`end_stream_for_shutdown`].
@@ -684,6 +686,7 @@ impl ReplState {
             shutdown_timeout_secs: AtomicU64::new(10),
             replica_priority: AtomicU32::new(100),
             replica_announced: AtomicBool::new(true),
+            replica_announce_ip: RwLock::new(String::new()),
             stream_closed: AtomicBool::new(false),
             hll_write_redis: AtomicBool::new(false),
             min_replicas_to_write: AtomicU32::new(0),
@@ -1167,6 +1170,15 @@ impl ReplState {
         *self.requirepass.write() = password.to_string();
     }
 
+    /// The current `replica-announce-ip` (empty: none).
+    pub fn replica_announce_ip(&self) -> String {
+        self.replica_announce_ip.read().clone()
+    }
+
+    pub fn set_replica_announce_ip(&self, ip: &str) {
+        *self.replica_announce_ip.write() = ip.to_string();
+    }
+
     /// A master-role state carrying the replication settings from `config`.
     pub fn from_config(config: &crate::config::Config) -> Self {
         let state = Self::new_master();
@@ -1201,6 +1213,7 @@ impl ReplState {
         state.set_master_user(&config.masteruser);
         state.set_master_auth(&config.masterauth);
         state.set_requirepass(&config.requirepass);
+        state.set_replica_announce_ip(&config.replica_announce_ip);
         state
             .backlog_size
             .store(config.repl_backlog_size, Ordering::Relaxed);

@@ -651,6 +651,24 @@ async fn run_replication_session(
     )
     .await?;
 
+    // ── Phase 2a: REPLCONF ip-address ───────────────────────────────────
+    // A refusal does not end the link, as in Redis.
+    let announce_ip = repl_state.replica_announce_ip();
+    if !announce_ip.is_empty() {
+        send_command(&mut writer, &["REPLCONF", "ip-address", &announce_ip]).await?;
+        let reply = guarded(
+            read_line(&mut reader),
+            timeout,
+            repl_state,
+            my_generation,
+            "REPLCONF ip-address",
+        )
+        .await?;
+        if let Some(why) = reply.strip_prefix('-') {
+            log_warn!("Replication: The master refused REPLCONF ip-address: {why}");
+        }
+    }
+
     // ── Phase 2b: REPLCONF node-id ──────────────────────────────────────
     // In cluster mode, this node's cluster id: the master tells its replicas'
     // links apart by it, whatever address and port they come from (NAT, an
@@ -2999,12 +3017,18 @@ pub(crate) fn run_as_client(
     })
 }
 
-/// The address to list a replica under: its connection's IP, with the port it
-/// announced via `REPLCONF listening-port` when it announced one. Falling back
-/// to the connection's source port (as this always used to) reports an
-/// ephemeral port nobody can connect to.
-pub(crate) fn replica_endpoint(peer_addr: &str, listening_port: Option<u16>) -> (String, u16) {
-    let (ip, source_port) = peer_ip_port(peer_addr);
+/// The address to list a replica under: the IP it announced via `REPLCONF
+/// ip-address`, else its connection's IP, with the port it announced via
+/// `REPLCONF listening-port` when it announced one. Falling back to the
+/// connection's source port (as this always used to) reports an ephemeral
+/// port nobody can connect to.
+pub(crate) fn replica_endpoint(
+    peer_addr: &str,
+    ip_address: Option<String>,
+    listening_port: Option<u16>,
+) -> (String, u16) {
+    let (peer_ip, source_port) = peer_ip_port(peer_addr);
+    let ip = ip_address.unwrap_or(peer_ip);
     match listening_port {
         Some(p) if p != 0 => (ip, p),
         _ => (ip, source_port),
@@ -3058,6 +3082,8 @@ pub async fn handle_replica_connection<R, W>(
     _leftover: Vec<u8>,
     // The port the replica announced with `REPLCONF listening-port`, if any.
     listening_port: Option<u16>,
+    // The IP it announced with `REPLCONF ip-address`, if any.
+    ip_address: Option<String>,
     // The cluster node id it gave with `REPLCONF node-id`, if any.
     node_id: Option<String>,
     // The run id it gave with `REPLCONF run-id`, if any.
@@ -3175,7 +3201,7 @@ where
     // Failing that, take the cut: register with the hub and serialise the
     // dataset at one instant, so every write is in exactly one of {payload,
     // stream}.
-    let (peer_ip, peer_port) = replica_endpoint(&peer_addr, listening_port);
+    let (peer_ip, peer_port) = replica_endpoint(&peer_addr, ip_address, listening_port);
     let endpoint = format!("{peer_ip}:{peer_port}");
     let registration = crate::replication::ReplicaRegistration {
         replica_id,

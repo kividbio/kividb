@@ -3952,6 +3952,10 @@ where
                     .get(client_id)
                     .map(|info| info.replica_listening_port)
                     .filter(|p| *p != 0);
+                let ip_address = client_registry
+                    .get(client_id)
+                    .map(|info| info.replica_ip_address)
+                    .filter(|ip| !ip.is_empty());
                 let node_id = client_registry
                     .get(client_id)
                     .and_then(|info| info.replica_node_id);
@@ -3996,6 +4000,7 @@ where
                     legacy_sync,
                     buffer,
                     listening_port,
+                    ip_address,
                     node_id,
                     run_id,
                     psync,
