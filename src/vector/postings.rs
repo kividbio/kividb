@@ -97,6 +97,17 @@ impl Bits {
         }
     }
 
+    /// Room for ids below `ids` without growing, if the set is a bitmap: a
+    /// set written in no order of id then sets every bit in place.
+    pub fn reserve_ids(&mut self, ids: usize) {
+        if let Repr::Dense(words) = &mut self.repr {
+            let want = ids.div_ceil(64);
+            if words.len() < want {
+                words.resize(want, 0);
+            }
+        }
+    }
+
     /// Whether the set is a list of ids rather than a bitmap.
     pub fn is_list(&self) -> bool {
         matches!(self.repr, Repr::Sparse(_))
@@ -1048,12 +1059,16 @@ impl NumericPostings {
         out: &mut Bits,
     ) {
         let most = settled.len() + self.frozen.len() + self.recent.len();
-        if most <= SPARSE_MOST {
-            // Few: as a list.
+        // The ids come in order of value, so a list is sorted once read: it
+        // is the cheaper form only where the bitmap's words are many more
+        // than the ids (more than 1,024 documents of the index for each).
+        let words = self.values.len().div_ceil(64);
+        if most <= SPARSE_MOST && words > most.saturating_mul(16) {
             let mut ids = Vec::with_capacity(most);
             self.each_in_order(start, end, settled, |doc| ids.push(doc));
             out.or_ids(ids);
         } else {
+            out.reserve_ids(self.values.len());
             self.each_in_order(start, end, settled, |doc| out.set(doc));
         }
     }
