@@ -15,15 +15,20 @@ path; redis-cli 8.x uses CLUSTER MIGRATION IMPORT against KiviDB and never
 calls these commands). About 183,000 keys move. The time of the reshard;
 afterwards every key is still there and `redis-cli --cluster check` passes.
 
-Gates: reshard time within 15 % of the recorded time and keeping 40 % of the
-gain over v1.2.2; keys after the reshard and keys moved exact. Redis 8.10.2 is
-shown beside.
+Gates: the reshard time at most 0.10 of v1.2.2's, measured in the same run
+(`reshard_gate_s`); keys after the reshard and keys moved exact. The time in
+seconds (`reshard_s`) and Redis 8.10.2's are shown beside, not gated.
 
 The candidate's time is `redis-cli`'s round trips, one MIGRATE per batch of 100
-keys, not the server's CPU: 25.3 to 27.9 s on a Xeon 8370C and 27.2 to 27.8 s on
-a Xeon 8473C, where v1.2.2 takes 270 to 400 s and 238 to 254 s. So the time is
-never scaled by the host factor (`jitter()`), and the gain is held to 40 % of
-the recorded 15.09x, which v1.2.2's own spread allows.
+keys, not the server's CPU. About 16 of the 20 ms a slot takes is `CLUSTER
+SETSLOT NODE` waiting for a synced save of the cluster configuration on three
+nodes, so the time follows the disk of the host: 25.3 to 27.9 s on a Xeon 8370C
+and 27.2 to 27.8 s on a Xeon 8473C when recorded, 28.2 to 32.1 s on another
+`Standard_D4s_v5` on another day. v1.2.2 takes 270 to 420 s in the same
+sessions (238 to 254 s on the 8473C). The ratio to v1.2.2's time of the same
+run is 0.066 on the recorded run and 0.067 to 0.085 on the others: the same disk
+slows both, so the gate is the ratio, and 0.10 leaves about 18 % over the
+highest ratio measured.
 """
 import os
 import subprocess
@@ -31,7 +36,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
-from suite import Suite, Config, EXACT, rel, ratio, bound, jitter, info, scaled  # noqa: E402
+from suite import Suite, Config, EXACT, bound, info, vs_v1_2_2, scaled  # noqa: E402
 from nodes import Nodes, slot, redis_cli_7  # noqa: E402
 
 S = Suite("13-cluster-reshard", [Config("reshard1000", threads=1, self_hosted=True)])
@@ -77,7 +82,8 @@ def run(ctx):
                              capture_output=True, text=True, timeout=300)
         ctx.raw["check_tail"] = chk.stdout[-3000:]
         ctx.raw["dbsize_before_after"] = (sizes, after)
-        ctx.emit("reshard_s", secs, "s", "lower", gate=jitter([rel(15)]) + [ratio(0.4)])
+        ctx.emit("reshard_s", secs, "s", "lower", gate=info())
+        ctx.emit("reshard_gate_s", secs, "s", "lower", gate=vs_v1_2_2(0.10))
         ctx.emit("keys_moved", after[1] - sizes[1], "keys", "higher", gate=EXACT)
         ctx.emit("keys_after", sum(after), "keys", "higher", gate=EXACT)
         ctx.emit("cluster_check_failed", int(chk.returncode != 0), "-", "lower", gate=bound(max=0))

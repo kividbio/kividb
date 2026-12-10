@@ -5473,13 +5473,7 @@
       },
       "gate": [
         {
-          "kind": "rel",
-          "speed": false,
-          "pct": 15
-        },
-        {
-          "kind": "ratio",
-          "keep": 0.4
+          "kind": "info"
         }
       ]
     },
