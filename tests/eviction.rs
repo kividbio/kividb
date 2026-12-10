@@ -1831,7 +1831,10 @@ fn the_document_order_a_save_lays_out_is_not_counted() {
         }
     }
     assert_eq!(c.not_counted(), 0);
-    let before = c.used_memory() - c.not_counted();
+    // The index merges its NUMERIC list in the background after writes, and
+    // a merge holds the list twice (some 3 MB here) until it ends: both
+    // figures are read with the index quiet.
+    let (before, _) = c.quiet_index_memory("ix");
 
     assert_eq!(c.cmd(&["BGSAVE"]).s(), "Background saving started");
     let held = server.dir.join("failpoint.snapshot-order-section.1");
@@ -1844,17 +1847,19 @@ fn the_document_order_a_save_lays_out_is_not_counted() {
     for i in 0..1000 {
         c.cmd(&["DEL", &format!("d:{i}")]);
     }
-    let used = c.used_memory();
-    let not_counted = c.not_counted();
+    let (counted, not_counted) = c.quiet_index_memory("ix");
     // At least the sorted list: a number and a key's pointer a document.
     assert!(
         not_counted >= DOCS * 24,
         "{not_counted} bytes not counted while the order section is written"
     );
+    // Counted besides: the save's file buffer and the buffer it reads its
+    // spilled pieces back into, a megabyte each, and a little room; well
+    // short of what one structure of 16 bytes a document would add.
+    const SAVE_BUFFERS: i64 = 2 * MB;
     assert!(
-        used - not_counted < before + 2 * MB,
-        "counted {} bytes while the order section is written, {before} before",
-        used - not_counted
+        counted < before + SAVE_BUFFERS + MB / 4,
+        "counted {counted} bytes while the order section is written, {before} before"
     );
     std::fs::remove_file(held).unwrap();
     c.wait_for("persistence", "rdb_bgsave_in_progress", "0");
@@ -3513,6 +3518,45 @@ fn io_models() -> &'static [&'static str] {
 }
 
 impl Conn {
+    /// What is counted against `maxmemory` and what is not, read once the
+    /// TAG and NUMERIC postings of `index` and the counted figure have not
+    /// changed for a second: the merging those postings do after writes
+    /// (each `QUIET` pause starts one) is over.
+    fn quiet_index_memory(&mut self, index: &str) -> (i64, i64) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last: Option<(Vec<i64>, i64)> = None;
+        let mut since = Instant::now();
+        loop {
+            let V::Arr(info) = self.cmd(&["FT.INFO", index]) else {
+                panic!("no FT.INFO {index}");
+            };
+            let postings: Vec<i64> = info
+                .chunks(2)
+                .filter_map(|pair| match pair {
+                    [V::Str(name), V::Int(bytes)] if name.starts_with("postings_") => Some(*bytes),
+                    _ => None,
+                })
+                .collect();
+            assert!(!postings.is_empty(), "no postings in FT.INFO {index}");
+            let fields = self.memory_fields(&["used_memory", "mem_not_counted_for_evict"]);
+            let (counted, not_counted) = (fields[0] - fields[1], fields[1]);
+            let same = last
+                .as_ref()
+                .is_some_and(|(p, c)| *p == postings && (counted - c).abs() < 64 * KB);
+            if !same {
+                last = Some((postings, counted));
+                since = Instant::now();
+            } else if since.elapsed() >= Duration::from_secs(1) {
+                return (counted, not_counted);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the postings of {index} did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Fields of one `INFO memory` reply.
     fn memory_fields(&mut self, names: &[&str]) -> Vec<i64> {
         let reply = self.cmd(&["INFO", "memory"]);
