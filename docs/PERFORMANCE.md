@@ -858,6 +858,61 @@ peak until then. Suite `51-filtered-flat-knn` of
 measures the two layouts against 1.2.2 and Redis (given its query engine module) and
 fails a build that loses the gain.
 
+## AND of a large and a small set in FT.SEARCH
+
+Gorse 0.5.11 asks for recommendations with `@collection:{ X } @is_hidden:[0 0]
+@subset:{ Y }`, `SORTBY score DESC LIMIT 0 10000`: `@is_hidden:[0 0]` takes in
+nearly every document, `@subset` a few hundred
+([#1162](https://github.com/kividbio/kividb/issues/1162)). Since 1.3.0 an AND
+of TAG and NUMERIC clauses asks each clause how many documents it may take in
+(two binary searches for a range, the sum of the tag lists for a TAG), reads
+the smallest one's set, and tries the documents left against each larger
+clause one at a time (the document's tags, its value of the field) while they
+are at most an eighth of what that clause may take in; a larger set is read
+whole and intersected. The AND stops at the first empty clause, so
+a tag no document holds answers at once. A set of at most 4,096 documents is
+a sorted list of ids rather than one bit for each document of the index
+(500 KB at 4,000,000), so the steps after it (dropping deleted documents, the
+SORTBY page, the NaN check) cost what the hits cost. `FT.SEARCH` without
+`WITHSCORES` does not score the documents it returns. The documents, their
+order and the counts are the same as reading every clause whole: a test runs
+random AND chains (TAG, NUMERIC, `-`, `|`, `~`, empty clauses) both ways in
+dialects 1 to 3 while documents are rewritten and deleted.
+
+An Azure `Standard_D4s_v5` (Xeon Platinum 8370C), the server on vCPUs 0-1
+(`--threads 2`; Redis 8.10.2 with `redisearch.so`), one client on 2-3 (hiredis);
+4,000,000 documents written as Gorse writes them, p50 ms of the client and, in
+brackets, the server's µs a call (`INFO commandstats`):
+
+| query | hits | master before | 1.3.0 | Redis 8.10.2 |
+|---|---:|---:|---:|---:|
+| collection + `is_hidden` + subset, SORTBY | 123 | 4.40 (4,126) | **0.90** (620) | 0.73 (565) |
+| collection + subset, SORTBY | 160 | 1.40 (1,178) | **0.94** (644) | 0.74 (557) |
+| collection + `is_hidden` + subset | 160 | 4.10 (3,838) | **0.91** (620) | 0.66 (484) |
+| `is_hidden` + subset + categories, SORTBY | 320 | 5.81 (5,288) | **1.74** (1,338) | 1.52 (1,173) |
+| subset + `is_hidden` + categories, SORTBY | 328 | 6.01 (5,482) | **1.65** (1,255) | 1.46 (1,146) |
+| subset no document holds | 0 | 2.61 (2,574) | **0.066** (5) | 0.102 (32) |
+| two tags no document holds together | 0 | 2.83 (2,709) | **0.070** (10) | 0.103 (33) |
+| category only other documents hold | 0 | 2.75 (2,674) | **0.074** (12) | 0.110 (35) |
+| user-to-user, `is_hidden`, SORTBY | 106 | 4.60 (4,283) | **0.94** (651) | 0.69 (516) |
+| subset alone, SORTBY | 308 | 2.43 (2,024) | **1.68** (1,292) | 1.46 (1,140) |
+
+The queries that match nothing take a fifth to a third of Redis's server time;
+the others are 1.1x to 1.3x Redis's, the rest being each hit's document read
+and written out. The index takes 1.30 GB of `used_memory` against Redis's
+0.97 GB (1.33x; the whole server 2.56 GB against 1.93): about 103 B a document
+of ids (each key, its id and the order the values are written in), 140 B of
+TAG postings (each document's tags for four TAG fields, and about a million
+`id` values of one document each) and 74 B of NUMERIC postings (three fields,
+each with an 8 B value and a 16 B sorted entry a document). An indexed
+`HSET` (two TAG and two NUMERIC fields, pipelined) costs 16,328 and 16,330
+instructions in two runs against master's 16,333 and 16,322 (callgrind, the
+whole server); `GET` and `SET` of 100 B are within 2 of master's. Suite
+`63-ft-and-small-large` of
+[`benchmarks/1.3.0/regressions`](../benchmarks/1.3.0/regressions/README.md)
+runs these queries over 1,000,000 documents against 1.2.2 and Redis in the
+same session and fails a build that loses the gain.
+
 ## Worker threads
 
 How many workers to start on a CPU allowance ([#873](https://github.com/kividbio/kividb/issues/873)),

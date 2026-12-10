@@ -1884,6 +1884,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   range both ways. Regression suite `41-ft-hnsw-vs-redis` gates #760's
   cases against Redis in the same session.
 
+- **An AND of TAG and NUMERIC clauses in `FT.SEARCH` starts from its
+  smallest clause (#1162).** Each clause says how many documents it may take
+  in; the smallest one's set is read, and the documents left are tried one at
+  a time against each larger clause (their tags, their value) instead of
+  reading that clause's whole set. The AND stops at the first empty clause.
+  A set of up to 4,096 documents is kept as a list of ids rather than a
+  bitmap of the whole index, and `FT.SEARCH` without `WITHSCORES` does not
+  score the documents it returns. Gorse's queries (`@collection:{ X }
+  @is_hidden:[0 0] @subset:{ Y }`, `SORTBY score DESC`) over 4,000,000
+  documents, server time a call on an Azure D4s_v5: 4,126 → 620 µs (Redis
+  8.10.2 with its query engine: 565); a subset no document holds 2,574 → 5 µs
+  (Redis: 32); two tags no document holds together 2,709 → 10 µs (Redis:
+  33). The documents, their order and the counts are the same: a test runs
+  random AND chains both ways in dialects 1 to 3 while documents change.
+  Suite `63-ft-and-small-large` of benchmarks/1.3.0/regressions gates them
+  against 1.2.2 and Redis in the same session; see docs/PERFORMANCE.md.
+
 - **`search-index-threads auto` links on more helpers while the server only
   loads (#760).** On 8 CPUs or more with no CPU quota, `auto` starts one
   helper fewer than the CPUs (seven on 8). While the server serves clients,

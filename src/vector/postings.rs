@@ -33,10 +33,40 @@ pub const NO_DOC: u32 = u32::MAX;
 
 // ── Bitmaps ──────────────────────────────────────────────────────────────────
 
-/// A set of document ids, one bit each.
-#[derive(Clone, Default, Debug, PartialEq)]
+/// A set of document ids: one bit each (`Dense`), or, for a set of few ids
+/// read off postings for a query, the ids in a sorted list (`Sparse`).
+///
+/// A query's sets are of ids up to the index's largest: as bits, a set of
+/// 150 documents among 4,000,000 is 500 KB that every intersection, count
+/// and walk goes through word by word, a dozen times a query (#1162). As a
+/// list it costs what it holds. A list grows into bits once it holds more
+/// than [`SPARSE_MOST`] ids; an intersection with a list is a list.
+#[derive(Clone, Debug)]
 pub struct Bits {
-    words: Vec<u64>,
+    repr: Repr,
+}
+
+#[derive(Clone, Debug)]
+enum Repr {
+    Dense(Vec<u64>),
+    Sparse(Vec<u32>),
+}
+
+impl Default for Bits {
+    fn default() -> Self {
+        Self {
+            repr: Repr::Dense(Vec::new()),
+        }
+    }
+}
+
+/// The most ids a set read off postings is kept as a list with.
+pub const SPARSE_MOST: usize = 4096;
+
+impl PartialEq for Bits {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
 }
 
 impl Bits {
@@ -44,78 +74,258 @@ impl Bits {
         Self::default()
     }
 
-    #[inline]
+    /// The set of `ids`, which are in increasing order, each once.
+    pub fn from_sorted(ids: Vec<u32>) -> Self {
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        Self {
+            repr: Repr::Sparse(ids),
+        }
+    }
+
+    /// `ids` (in any order, repeats allowed) put in: as a list if this set
+    /// holds nothing yet and they are few, one bit each otherwise.
+    pub fn or_ids(&mut self, mut ids: Vec<u32>) {
+        let unset = matches!(&self.repr, Repr::Dense(words) if words.is_empty());
+        if unset && ids.len() <= SPARSE_MOST {
+            ids.sort_unstable();
+            ids.dedup();
+            self.repr = Repr::Sparse(ids);
+        } else {
+            for id in ids {
+                self.set(id);
+            }
+        }
+    }
+
+    /// The words of the bitmap, the list turned into one first.
+    fn words_mut(&mut self) -> &mut Vec<u64> {
+        if let Repr::Sparse(ids) = &self.repr {
+            let mut words = vec![0u64; ids.last().map_or(0, |&id| id as usize / 64 + 1)];
+            for &id in ids {
+                words[id as usize / 64] |= 1 << (id % 64);
+            }
+            self.repr = Repr::Dense(words);
+        }
+        match &mut self.repr {
+            Repr::Dense(words) => words,
+            Repr::Sparse(_) => unreachable!("turned into words above"),
+        }
+    }
+
+    // `set`, `unset` and `get` run on every indexed write and merge step,
+    // where the set is a bitmap: that case is inlined, the rest is not.
+    #[inline(always)]
     pub fn set(&mut self, id: u32) {
-        let (w, b) = ((id / 64) as usize, id % 64);
-        if w >= self.words.len() {
-            self.words.resize(w + 1, 0);
+        if let Repr::Dense(words) = &mut self.repr {
+            let (w, b) = ((id / 64) as usize, id % 64);
+            if let Some(word) = words.get_mut(w) {
+                *word |= 1 << b;
+                return;
+            }
         }
-        self.words[w] |= 1 << b;
+        self.set_beyond(id);
     }
 
-    #[inline]
+    /// [`Self::set`] of an id past the bitmap's words, or into a list.
+    #[cold]
+    #[inline(never)]
+    fn set_beyond(&mut self, id: u32) {
+        let words = match &mut self.repr {
+            Repr::Dense(words) => words,
+            Repr::Sparse(ids) => {
+                if let Err(at) = ids.binary_search(&id) {
+                    ids.insert(at, id);
+                }
+                if ids.len() > SPARSE_MOST {
+                    self.words_mut();
+                }
+                return;
+            }
+        };
+        let (w, b) = ((id / 64) as usize, id % 64);
+        if w >= words.len() {
+            words.resize(w + 1, 0);
+        }
+        words[w] |= 1 << b;
+    }
+
+    #[inline(always)]
     pub fn unset(&mut self, id: u32) {
-        let (w, b) = ((id / 64) as usize, id % 64);
-        if let Some(word) = self.words.get_mut(w) {
-            *word &= !(1 << b);
+        match &mut self.repr {
+            Repr::Dense(words) => {
+                let (w, b) = ((id / 64) as usize, id % 64);
+                if let Some(word) = words.get_mut(w) {
+                    *word &= !(1 << b);
+                }
+            }
+            Repr::Sparse(ids) => Self::unset_listed(ids, id),
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn unset_listed(ids: &mut Vec<u32>, id: u32) {
+        if let Ok(at) = ids.binary_search(&id) {
+            ids.remove(at);
+        }
+    }
+
+    #[inline(always)]
     pub fn get(&self, id: u32) -> bool {
-        let (w, b) = ((id / 64) as usize, id % 64);
-        self.words.get(w).is_some_and(|word| word & (1 << b) != 0)
+        match &self.repr {
+            Repr::Dense(words) => {
+                let (w, b) = ((id / 64) as usize, id % 64);
+                words.get(w).is_some_and(|word| word & (1 << b) != 0)
+            }
+            Repr::Sparse(ids) => Self::get_listed(ids, id),
+        }
+    }
+
+    #[inline(never)]
+    fn get_listed(ids: &[u32], id: u32) -> bool {
+        ids.binary_search(&id).is_ok()
     }
 
     pub fn count(&self) -> usize {
-        self.words.iter().map(|w| w.count_ones() as usize).sum()
+        match &self.repr {
+            Repr::Dense(words) => words.iter().map(|w| w.count_ones() as usize).sum(),
+            Repr::Sparse(ids) => ids.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.iter().all(|w| *w == 0)
+        match &self.repr {
+            Repr::Dense(words) => words.iter().all(|w| *w == 0),
+            Repr::Sparse(ids) => ids.is_empty(),
+        }
     }
 
+    /// Keep the ids `other` holds too. With a list on either side, a list.
     pub fn and_with(&mut self, other: &Bits) {
-        self.words.truncate(other.words.len());
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            *a &= b;
+        if let (Repr::Dense(_), Repr::Sparse(theirs)) = (&self.repr, &other.repr) {
+            let mine: Vec<u32> = theirs.iter().copied().filter(|&id| self.get(id)).collect();
+            self.repr = Repr::Sparse(mine);
+            return;
+        }
+        match (&mut self.repr, &other.repr) {
+            (Repr::Sparse(ids), _) => ids.retain(|&id| other.get(id)),
+            (Repr::Dense(_), Repr::Sparse(_)) => unreachable!("a list, above"),
+            (Repr::Dense(words), Repr::Dense(theirs)) => {
+                words.truncate(theirs.len());
+                for (a, b) in words.iter_mut().zip(theirs) {
+                    *a &= b;
+                }
+            }
         }
     }
 
     pub fn or_with(&mut self, other: &Bits) {
-        if other.words.len() > self.words.len() {
-            self.words.resize(other.words.len(), 0);
-        }
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            *a |= b;
+        match &other.repr {
+            Repr::Sparse(theirs) => {
+                for &id in theirs {
+                    self.set(id);
+                }
+            }
+            Repr::Dense(theirs) => {
+                let words = self.words_mut();
+                if theirs.len() > words.len() {
+                    words.resize(theirs.len(), 0);
+                }
+                for (a, b) in words.iter_mut().zip(theirs) {
+                    *a |= b;
+                }
+            }
         }
     }
 
     /// Take out of this set every id that is in `other`.
     pub fn and_not(&mut self, other: &Bits) {
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            *a &= !b;
+        match (&mut self.repr, &other.repr) {
+            (Repr::Sparse(ids), _) => ids.retain(|&id| !other.get(id)),
+            (Repr::Dense(words), Repr::Sparse(theirs)) => {
+                for &id in theirs {
+                    if let Some(word) = words.get_mut(id as usize / 64) {
+                        *word &= !(1 << (id % 64));
+                    }
+                }
+            }
+            (Repr::Dense(words), Repr::Dense(theirs)) => {
+                for (a, b) in words.iter_mut().zip(theirs) {
+                    *a &= !b;
+                }
+            }
+        }
+    }
+
+    /// Keep only the ids `keep` says yes to: each asked once, in increasing
+    /// order.
+    pub fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        match &mut self.repr {
+            Repr::Sparse(ids) => ids.retain(|&id| keep(id)),
+            Repr::Dense(words) => {
+                for (w, word) in words.iter_mut().enumerate() {
+                    let mut rest = *word;
+                    while rest != 0 {
+                        let b = rest.trailing_zeros();
+                        rest &= rest - 1;
+                        if !keep(w as u32 * 64 + b) {
+                            *word &= !(1 << b);
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// The ids, in increasing order.
-    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.words.iter().enumerate().flat_map(|(w, &word)| {
-            let mut rest = word;
-            std::iter::from_fn(move || {
-                if rest == 0 {
-                    return None;
-                }
-                let b = rest.trailing_zeros();
-                rest &= rest - 1;
-                Some(w as u32 * 64 + b)
-            })
-        })
+    pub fn iter(&self) -> BitsIter<'_> {
+        match &self.repr {
+            Repr::Sparse(ids) => BitsIter::Sparse(ids.iter()),
+            Repr::Dense(words) => BitsIter::Dense {
+                words,
+                at: 0,
+                rest: words.first().copied().unwrap_or(0),
+            },
+        }
     }
 
     /// Bytes held.
     pub fn bytes(&self) -> usize {
-        self.words.capacity() * 8
+        match &self.repr {
+            Repr::Dense(words) => words.capacity() * 8,
+            Repr::Sparse(ids) => ids.capacity() * 4,
+        }
+    }
+}
+
+/// [`Bits::iter`].
+pub enum BitsIter<'a> {
+    Sparse(std::slice::Iter<'a, u32>),
+    Dense {
+        words: &'a [u64],
+        /// The word `rest` is what is left of.
+        at: usize,
+        rest: u64,
+    },
+}
+
+impl Iterator for BitsIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            BitsIter::Sparse(ids) => ids.next().copied(),
+            BitsIter::Dense { words, at, rest } => loop {
+                if *rest != 0 {
+                    let b = rest.trailing_zeros();
+                    *rest &= *rest - 1;
+                    return Some(*at as u32 * 64 + b);
+                }
+                *at += 1;
+                *rest = *words.get(*at)?;
+            },
+        }
     }
 }
 
@@ -387,6 +597,30 @@ impl TagPostings {
     /// The documents holding any of `values`, or a tag starting with any of
     /// `prefixes`.
     fn any_of(&self, values: &[String], prefixes: &[String], out: &mut Bits) {
+        // Few: as a list, read off the sets' own lists.
+        if self.most_of(values, prefixes) <= SPARSE_MOST {
+            let mut ids = Vec::new();
+            let mut take = |set: &IdSet| match set {
+                IdSet::One(id) => ids.push(*id),
+                IdSet::Sparse(list) => ids.extend_from_slice(list),
+                IdSet::Dense { bits, .. } => ids.extend(bits.iter()),
+            };
+            for value in values {
+                if let Some(n) = self.number(value) {
+                    take(&self.tags[n as usize].1);
+                }
+            }
+            if !prefixes.is_empty() {
+                for &n in self.numbers.iter() {
+                    let (tag, set) = &self.tags[n as usize];
+                    if prefixes.iter().any(|p| tag.starts_with(p.as_str())) {
+                        take(set);
+                    }
+                }
+            }
+            out.or_ids(ids);
+            return;
+        }
         for value in values {
             if let Some(n) = self.number(value) {
                 self.tags[n as usize].1.or_into(out);
@@ -400,6 +634,47 @@ impl TagPostings {
                 }
             }
         }
+    }
+
+    /// At most how many documents [`Self::any_of`] gives: the sizes of the
+    /// sets it joins (a document in two of them is counted twice).
+    fn most_of(&self, values: &[String], prefixes: &[String]) -> usize {
+        let mut most = 0usize;
+        for value in values {
+            if let Some(n) = self.number(value) {
+                most = most.saturating_add(self.tags[n as usize].1.len());
+            }
+        }
+        if !prefixes.is_empty() {
+            for &n in self.numbers.iter() {
+                let (tag, set) = &self.tags[n as usize];
+                if prefixes.iter().any(|p| tag.starts_with(p.as_str())) {
+                    most = most.saturating_add(set.len());
+                }
+            }
+        }
+        most
+    }
+
+    /// Keep the documents of `ids` that [`Self::any_of`] would give: those
+    /// holding one of `values`, or a tag starting with one of `prefixes`.
+    /// Each document's own tags are looked at, which it holds exactly when
+    /// it is in their sets.
+    fn keep_any_of(&self, values: &[String], prefixes: &[String], ids: &mut Bits) {
+        let numbers: Vec<u32> = values.iter().filter_map(|v| self.number(v)).collect();
+        if numbers.is_empty() && prefixes.is_empty() {
+            *ids = Bits::new();
+            return;
+        }
+        ids.retain(|id| {
+            let held = self.docs.get(id as usize).map_or(&[][..], Held::as_slice);
+            held.iter().any(|n| {
+                numbers.contains(n)
+                    || prefixes
+                        .iter()
+                        .any(|p| self.tags[*n as usize].0.starts_with(p.as_str()))
+            })
+        });
     }
 
     fn bytes(&self) -> usize {
@@ -493,6 +768,9 @@ struct NumericPostings {
     values: Vec<f64>,
     /// The documents whose field reads as a number, NaN included.
     has: Bits,
+    /// How many of them hold NaN: `has` less `ordered`, without counting
+    /// `has` (a pass over a bit per document, on every sorted query).
+    nans: usize,
 }
 
 /// A merge of `settled` and `frozen` into a new list, part way.
@@ -542,7 +820,9 @@ impl NumericPostings {
         }
         self.values[at] = v;
         self.has.set(doc);
-        if !v.is_nan() {
+        if v.is_nan() {
+            self.nans += 1;
+        } else {
             self.recent.insert((order_key(v), doc));
             self.ordered += 1;
         }
@@ -564,6 +844,8 @@ impl NumericPostings {
                 merge.out_live.unset(doc);
             }
             self.ordered -= 1;
+        } else {
+            self.nans -= 1;
         }
         self.has.unset(doc);
     }
@@ -706,6 +988,36 @@ impl NumericPostings {
         }
     }
 
+    /// At most how many documents [`Self::range`] gives: the entries of the
+    /// sorted list in the range, and every entry of the B-trees. Two binary
+    /// searches.
+    fn range_most(&self, lo: f64, lo_exclusive: bool, hi: f64, hi_exclusive: bool) -> usize {
+        let Some((start, end)) = order_bounds(lo, lo_exclusive, hi, hi_exclusive) else {
+            return 0;
+        };
+        self.settled_between(start, end).len() + self.frozen.len() + self.recent.len()
+    }
+
+    /// Keep the documents of `ids` that [`Self::range`] would give, each
+    /// tried by its own value as [`Self::range_by_value`] tries them: a
+    /// document with a value (`has`) in the range, its ends included or not.
+    fn keep_in_range(
+        &self,
+        lo: f64,
+        lo_exclusive: bool,
+        hi: f64,
+        hi_exclusive: bool,
+        ids: &mut Bits,
+    ) {
+        if (lo_exclusive && lo == f64::INFINITY) || (hi_exclusive && hi == f64::NEG_INFINITY) {
+            *ids = Bits::new();
+            return;
+        }
+        let lo = if lo_exclusive { lo.next_up() } else { lo };
+        let hi = if hi_exclusive { hi.next_down() } else { hi };
+        ids.retain(|id| self.has.get(id) && (lo..=hi).contains(&self.values[id as usize]));
+    }
+
     /// The entries of the sorted list between the order keys `start` and
     /// `end`, by their places in it.
     fn settled_between(&self, start: (u64, u32), end: (u64, u32)) -> std::ops::Range<usize> {
@@ -722,18 +1034,37 @@ impl NumericPostings {
         settled: std::ops::Range<usize>,
         out: &mut Bits,
     ) {
+        let most = settled.len() + self.frozen.len() + self.recent.len();
+        if most <= SPARSE_MOST {
+            // Few: as a list.
+            let mut ids = Vec::with_capacity(most);
+            self.each_in_order(start, end, settled, |doc| ids.push(doc));
+            out.or_ids(ids);
+        } else {
+            self.each_in_order(start, end, settled, |doc| out.set(doc));
+        }
+    }
+
+    /// Each document of [`Self::range_in_order`], once, in no order.
+    fn each_in_order(
+        &self,
+        start: (u64, u32),
+        end: (u64, u32),
+        settled: std::ops::Range<usize>,
+        mut each: impl FnMut(u32),
+    ) {
         for &(_, doc) in &self.settled[settled] {
             if self.in_settled.get(doc) {
-                out.set(doc);
+                each(doc);
             }
         }
         for &(_, doc) in self.frozen.range(start..=end) {
             if !self.frozen_gone.get(doc) {
-                out.set(doc);
+                each(doc);
             }
         }
         for &(_, doc) in self.recent.range(start..=end) {
-            out.set(doc);
+            each(doc);
         }
     }
 
@@ -759,12 +1090,21 @@ impl NumericPostings {
         }
         let lo = if lo_exclusive { lo.next_up() } else { lo };
         let hi = if hi_exclusive { hi.next_down() } else { hi };
-        let has = &self.has.words;
+        let has_words;
+        let has: &[u64] = match &self.has.repr {
+            Repr::Dense(words) => words,
+            Repr::Sparse(_) => {
+                let mut dense = self.has.clone();
+                has_words = std::mem::take(dense.words_mut());
+                &has_words
+            }
+        };
         let words = self.values.len().div_ceil(64).min(has.len());
-        if out.words.len() < words {
-            out.words.resize(words, 0);
+        let out = out.words_mut();
+        if out.len() < words {
+            out.resize(words, 0);
         }
-        super::simd::in_range_words(&self.values, &has[..words], lo, hi, &mut out.words[..words]);
+        super::simd::in_range_words(&self.values, &has[..words], lo, hi, &mut out[..words]);
     }
 
     fn bytes(&self) -> usize {
@@ -2817,7 +3157,21 @@ impl Postings {
         separator: char,
         case_sensitive: bool,
     ) -> Option<Bits> {
-        let tags = self.fields.iter().find_map(|f| match &f.kind {
+        let tags = self.tag_field(field, separator, case_sensitive)?;
+        let mut out = Bits::new();
+        tags.any_of(values, prefixes, &mut out);
+        Some(out)
+    }
+
+    /// The postings of TAG field `field`, if they are kept with this
+    /// separator and case.
+    fn tag_field(
+        &self,
+        field: &str,
+        separator: char,
+        case_sensitive: bool,
+    ) -> Option<&TagPostings> {
+        self.fields.iter().find_map(|f| match &f.kind {
             Kind::Tag(t)
                 if f.name == field
                     && t.separator == separator
@@ -2826,10 +3180,87 @@ impl Postings {
                 Some(t)
             }
             _ => None,
-        })?;
-        let mut out = Bits::new();
-        tags.any_of(values, prefixes, &mut out);
-        Some(out)
+        })
+    }
+
+    /// At most how many documents [`Self::tag`] gives, without reading its
+    /// sets: `None` where `tag` gives `None`.
+    pub fn tag_most(
+        &self,
+        field: &str,
+        values: &[String],
+        prefixes: &[String],
+        separator: char,
+        case_sensitive: bool,
+    ) -> Option<usize> {
+        let tags = self.tag_field(field, separator, case_sensitive)?;
+        Some(tags.most_of(values, prefixes))
+    }
+
+    /// Keep the documents of `ids` that [`Self::tag`] gives, each tried on
+    /// its own: what an AND of a small set with a large one costs, instead
+    /// of reading the large one. False (and `ids` as it was) where `tag`
+    /// gives `None`.
+    pub fn keep_tag(
+        &self,
+        field: &str,
+        values: &[String],
+        prefixes: &[String],
+        separator: char,
+        case_sensitive: bool,
+        ids: &mut Bits,
+    ) -> bool {
+        let Some(tags) = self.tag_field(field, separator, case_sensitive) else {
+            return false;
+        };
+        tags.keep_any_of(values, prefixes, ids);
+        true
+    }
+
+    /// At most how many documents [`Self::range`] gives, from two binary
+    /// searches: `None` where `range` gives `None`.
+    pub fn range_most(
+        &self,
+        field: &str,
+        lo: f64,
+        lo_exclusive: bool,
+        hi: f64,
+        hi_exclusive: bool,
+    ) -> Option<usize> {
+        let numbers = self.numeric_field(field)?;
+        Some(numbers.range_most(lo, lo_exclusive, hi, hi_exclusive))
+    }
+
+    /// Keep the documents of `ids` that [`Self::range`] gives, each tried
+    /// by its own value. False (and `ids` as it was) where `range` gives
+    /// `None`.
+    pub fn keep_range(
+        &self,
+        field: &str,
+        lo: f64,
+        lo_exclusive: bool,
+        hi: f64,
+        hi_exclusive: bool,
+        ids: &mut Bits,
+    ) -> bool {
+        let Some(numbers) = self.numeric_field(field) else {
+            return false;
+        };
+        numbers.keep_in_range(lo, lo_exclusive, hi, hi_exclusive, ids);
+        true
+    }
+
+    /// Keep the documents of `ids` that [`Self::not_equal`] gives: those
+    /// with a number (NaN too) other than `value`. False (and `ids` as it
+    /// was) where `not_equal` gives `None`.
+    pub fn keep_not_equal(&self, field: &str, value: f64, ids: &mut Bits) -> bool {
+        let Some(numbers) = self.numeric_field(field) else {
+            return false;
+        };
+        ids.retain(|id| {
+            numbers.has.get(id) && !(value..=value).contains(&numbers.values[id as usize])
+        });
+        true
     }
 
     /// How many documents hold tag `tag` in TAG field `field`: its document
@@ -3012,7 +3443,8 @@ impl<'a> Numbers<'a> {
 
     /// Whether some document's value is NaN: those are in no order here.
     pub fn any_nan(&self) -> bool {
-        self.0.has.count() != self.0.ordered
+        debug_assert_eq!(self.0.nans, self.0.has.count() - self.0.ordered);
+        self.0.nans != 0
     }
 
     /// How many documents have a value other than NaN: what [`Numbers::walk`]
@@ -3212,6 +3644,84 @@ mod tests {
         assert!(!a.get(1000));
     }
 
+    /// A list and a bitmap of the same ids answer alike to everything, and
+    /// combined either way round give the same set as a model of it.
+    #[test]
+    fn a_list_and_a_bitmap_of_the_same_ids_are_one_set() {
+        use std::collections::BTreeSet;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let both = |ids: &BTreeSet<u32>| {
+            let mut dense = Bits::new();
+            ids.iter().for_each(|&id| dense.set(id));
+            let sparse = Bits::from_sorted(ids.iter().copied().collect());
+            (dense, sparse)
+        };
+        let same = |bits: &Bits, model: &BTreeSet<u32>, what: &str| {
+            assert_eq!(
+                bits.iter().collect::<Vec<_>>(),
+                model.iter().copied().collect::<Vec<_>>(),
+                "{what}"
+            );
+            assert_eq!(bits.count(), model.len(), "{what}");
+            assert_eq!(bits.is_empty(), model.is_empty(), "{what}");
+        };
+        for round in 0..300 {
+            let span = [70, 1000, 200_000][round % 3];
+            let a: BTreeSet<u32> = (0..next(50)).map(|_| next(span) as u32).collect();
+            let b: BTreeSet<u32> = (0..next(5000)).map(|_| next(span) as u32).collect();
+            let (ad, as_) = both(&a);
+            let (bd, bs) = both(&b);
+            assert_eq!(ad, as_);
+            for id in 0..80 {
+                assert_eq!(ad.get(id), as_.get(id));
+            }
+            let and: BTreeSet<u32> = a.intersection(&b).copied().collect();
+            let or: BTreeSet<u32> = a.union(&b).copied().collect();
+            let not: BTreeSet<u32> = a.difference(&b).copied().collect();
+            for (x, y) in [(&ad, &bd), (&ad, &bs), (&as_, &bd), (&as_, &bs)] {
+                let mut r = x.clone();
+                r.and_with(y);
+                same(&r, &and, "and");
+                let mut r = x.clone();
+                r.or_with(y);
+                same(&r, &or, "or");
+                let mut r = x.clone();
+                r.and_not(y);
+                same(&r, &not, "and_not");
+                let mut r = x.clone();
+                r.retain(|id| id % 3 == 0);
+                same(
+                    &r,
+                    &a.iter().copied().filter(|id| id % 3 == 0).collect(),
+                    "retain",
+                );
+            }
+            // Written to, a list grows into a bitmap past its most.
+            let mut grow = as_.clone();
+            let mut model = a.clone();
+            for _ in 0..(SPARSE_MOST as u64 + next(100)) {
+                let id = next(span) as u32;
+                if next(4) == 0 {
+                    grow.unset(id);
+                    model.remove(&id);
+                } else {
+                    grow.set(id);
+                    model.insert(id);
+                }
+            }
+            same(&grow, &model, "set and unset");
+            let mut ids = Bits::new();
+            ids.or_ids(b.iter().rev().copied().chain(b.iter().copied()).collect());
+            same(&ids, &b, "or_ids");
+        }
+    }
+
     #[test]
     fn tags_are_read_as_the_filter_reads_them() {
         let mut p = Postings::new(&schema());
@@ -3270,7 +3780,62 @@ mod tests {
             keys(p, &bits)
         });
         assert_eq!(ways[0], ways[1], "in order, by value: {lo} {lx} {hi} {hx}");
+        // And each document tried on its own, from every document.
+        let mut each = p.live().clone();
+        assert!(p.keep_range("n", lo, lx, hi, hx, &mut each));
+        assert_eq!(keys(p, &each), ways[0], "one by one: {lo} {lx} {hi} {hx}");
+        let most = p.range_most("n", lo, lx, hi, hx).unwrap();
+        assert!(most >= ways[0].len(), "at most {most}: {lo} {lx} {hi} {hx}");
         std::mem::take(&mut ways[0])
+    }
+
+    #[test]
+    fn a_clause_tried_one_document_at_a_time_keeps_what_its_set_holds() {
+        let mut p = Postings::new(&schema());
+        for (key, t, n) in [
+            ("a", "red", "-0"),
+            ("b", "red,blue", "0"),
+            ("c", "Blue", "nan"),
+            ("d", "", "x"),
+            ("e", "green", "inf"),
+            ("f", "grey, teal", "1"),
+        ] {
+            put(&mut p, key, t, n);
+        }
+        // Written again and gone: out of their old sets.
+        put(&mut p, "a", "teal", "2");
+        p.remove("e");
+        let all = p.live().clone();
+        let tag_cases: [(&[&str], &[&str]); 6] = [
+            (&["red"], &[]),
+            (&["blue", "teal"], &[]),
+            (&["absent"], &[]),
+            (&[], &["gr"]),
+            (&["red"], &["te"]),
+            (&[], &[]),
+        ];
+        for (values, prefixes) in tag_cases {
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            let prefixes: Vec<String> = prefixes.iter().map(|v| v.to_string()).collect();
+            let set = p.tag("t", &values, &prefixes, ',', false).unwrap();
+            let mut each = all.clone();
+            assert!(p.keep_tag("t", &values, &prefixes, ',', false, &mut each));
+            assert_eq!(keys(&p, &each), keys(&p, &set), "{values:?} {prefixes:?}");
+            let most = p.tag_most("t", &values, &prefixes, ',', false).unwrap();
+            assert!(most >= set.count(), "{values:?} {prefixes:?}");
+            // Kept with another separator: no postings to try it on.
+            assert!(!p.keep_tag("t", &values, &prefixes, ';', false, &mut all.clone()));
+        }
+        for value in [0.0, -0.0, 1.0, 2.0, f64::NAN, f64::INFINITY] {
+            let mut each = all.clone();
+            assert!(p.keep_not_equal("n", value, &mut each));
+            assert_eq!(
+                keys(&p, &each),
+                keys(&p, &p.not_equal("n", value).unwrap()),
+                "!= {value}"
+            );
+        }
+        assert!(!p.keep_range("t", 0.0, false, 1.0, false, &mut all.clone()));
     }
 
     #[test]
