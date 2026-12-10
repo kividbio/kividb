@@ -45682,6 +45682,936 @@
           "kind": "info"
         }
       ]
+    },
+    "64-ft-and-small-large/gorse-1m/hidden_subset_sort_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "hidden_subset_sort_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 210.0,
+        "candidate": 210.0,
+        "redis": 210.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/hidden_subset_sort_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "hidden_subset_sort_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 8.0545,
+        "candidate": 4.8072,
+        "redis": 4.8431,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/hidden_subset_sort_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "hidden_subset_sort_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 4678.5733,
+        "candidate": 1409.0567,
+        "redis": 1459.0833,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.15
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.36
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_absent_subset_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_absent_subset_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 0.0,
+        "candidate": 0.0,
+        "redis": 0.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_absent_subset_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_absent_subset_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.112,
+        "candidate": 0.067,
+        "redis": 0.1124,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_absent_subset_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_absent_subset_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2028.2333,
+        "candidate": 5.2967,
+        "redis": 32.7333,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 0.6
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.02
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_disjoint_category_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_disjoint_category_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 0.0,
+        "candidate": 0.0,
+        "redis": 0.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_disjoint_category_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_disjoint_category_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.1778,
+        "candidate": 0.075,
+        "redis": 0.1196,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_disjoint_category_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_disjoint_category_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2081.5033,
+        "candidate": 12.63,
+        "redis": 36.6367,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 0.6
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.02
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_disjoint_subset_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_disjoint_subset_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 0.0,
+        "candidate": 0.0,
+        "redis": 0.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_disjoint_subset_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_disjoint_subset_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.1615,
+        "candidate": 0.0707,
+        "redis": 0.114,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/i2i_disjoint_subset_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "i2i_disjoint_subset_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2078.6933,
+        "candidate": 10.3533,
+        "redis": 34.9867,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 0.6
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.02
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/index_bytes_per_doc": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "index_bytes_per_doc",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 423.0025,
+        "candidate": 370.6228,
+        "redis": 299.5767,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/load_docs_per_s": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "load_docs_per_s",
+      "unit": "docs/s",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 41492.541,
+        "candidate": 42848.9323,
+        "redis": 37976.0116,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_hidden_nosort_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_hidden_nosort_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 155.0,
+        "candidate": 155.0,
+        "redis": 155.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_hidden_nosort_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_hidden_nosort_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 4.9319,
+        "candidate": 2.3448,
+        "redis": 2.2871,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_hidden_nosort_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_hidden_nosort_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 3223.5267,
+        "candidate": 625.02,
+        "redis": 606.4533,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.3
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.27
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_hidden_sort_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_hidden_sort_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 130.0,
+        "candidate": 130.0,
+        "redis": 130.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_hidden_sort_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_hidden_sort_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 5.0911,
+        "candidate": 2.4988,
+        "redis": 2.4261,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_hidden_sort_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_hidden_sort_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 3293.6067,
+        "candidate": 681.9767,
+        "redis": 657.06,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.3
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.27
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_sort_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_sort_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 155.0,
+        "candidate": 155.0,
+        "redis": 155.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_sort_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_sort_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.9315,
+        "candidate": 2.501,
+        "redis": 2.431,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/rec_sort_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "rec_sort_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1158.9633,
+        "candidate": 680.2133,
+        "redis": 668.93,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.25
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/subset_hidden_sort_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "subset_hidden_sort_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 212.0,
+        "candidate": 212.0,
+        "redis": 212.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/subset_hidden_sort_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "subset_hidden_sort_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 8.3181,
+        "candidate": 4.9146,
+        "redis": 4.8971,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/subset_hidden_sort_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "subset_hidden_sort_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 4826.8133,
+        "candidate": 1413.3767,
+        "redis": 1441.88,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.15
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.36
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/subset_sort_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "subset_sort_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 320.0,
+        "candidate": 320.0,
+        "redis": 320.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/subset_sort_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "subset_sort_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 5.6827,
+        "candidate": 4.8256,
+        "redis": 4.7516,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/subset_sort_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "subset_sort_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2248.7833,
+        "candidate": 1390.2633,
+        "redis": 1391.35,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.25
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/u2u_match_hits": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "u2u_match_hits",
+      "unit": "docs",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 148.0,
+        "candidate": 148.0,
+        "redis": 148.0,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/u2u_match_p50_ms": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "u2u_match_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 5.2592,
+        "candidate": 2.4339,
+        "redis": 2.3362,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 0.05
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.5
+        }
+      ]
+    },
+    "64-ft-and-small-large/gorse-1m/u2u_match_server_us": {
+      "suite": "64-ft-and-small-large",
+      "config": "gorse-1m",
+      "metric": "u2u_match_server_us",
+      "unit": "us",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 3572.56,
+        "candidate": 682.53,
+        "redis": 601.51,
+        "vm": "Standard_D8s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8473C",
+        "date": "2026-12-10",
+        "commit": "perf-1162-search-empty-and-selective",
+        "label": "pr-1162-64-d8s_v5",
+        "rustc": "1.100.0",
+        "nproc": 8
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 30,
+          "abs": 10
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1.3
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.27
+        }
+      ]
     }
   }
 }

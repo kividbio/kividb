@@ -1277,19 +1277,7 @@ fn resolve(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
             None => Cand::Unknown,
         },
         Filter::VectorRange { .. } => Cand::Unknown,
-        Filter::And(l, r) => match (resolve(l, def, p), resolve(r, def, p)) {
-            (Cand::Exact(mut a), Cand::Exact(b)) => {
-                a.and_with(&b);
-                Cand::Exact(a)
-            }
-            (Cand::Exact(mut a) | Cand::Superset(mut a), Cand::Exact(b) | Cand::Superset(b)) => {
-                a.and_with(&b);
-                Cand::Superset(a)
-            }
-            (Cand::Exact(a) | Cand::Superset(a), Cand::Unknown)
-            | (Cand::Unknown, Cand::Exact(a) | Cand::Superset(a)) => Cand::Superset(a),
-            (Cand::Unknown, Cand::Unknown) => Cand::Unknown,
-        },
+        Filter::And(..) => resolve_and(filter, def, p),
         Filter::Or(l, r) => match (resolve(l, def, p), resolve(r, def, p)) {
             (Cand::Exact(mut a), Cand::Exact(b)) => {
                 a.or_with(&b);
@@ -1309,6 +1297,165 @@ fn resolve(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
             }
             _ => Cand::Unknown,
         },
+    }
+}
+
+/// The clauses of a chain of `AND`s, `a b c` being `And(And(a, b), c)` or
+/// `And(a, And(b, c))`, in their order.
+fn and_clauses<'f>(filter: &'f Filter, out: &mut Vec<&'f Filter>) {
+    match filter {
+        Filter::And(l, r) => {
+            and_clauses(l, out);
+            and_clauses(r, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// At most how many documents `clause` matches, if postings can also try it
+/// on one document at a time ([`keep`]): a TAG clause, a NUMERIC range or
+/// `!=`, of a field with postings. Read without reading any set: the sizes
+/// of the tags' sets, two binary searches of the sorted values.
+fn most(clause: &Filter, p: &Postings) -> Option<usize> {
+    match clause {
+        Filter::Tag {
+            field,
+            values,
+            prefixes,
+            separator,
+            case_sensitive,
+        } => p.tag_most(field, values, prefixes, *separator, *case_sensitive),
+        Filter::Numeric {
+            field,
+            lo,
+            lo_exclusive,
+            hi,
+            hi_exclusive,
+        } => p.range_most(field, *lo, *lo_exclusive, *hi, *hi_exclusive),
+        Filter::NumericNot { field, .. } => p.numbers(field).map(|_| p.len()),
+        _ => None,
+    }
+}
+
+/// Keep the documents of `ids` that `clause` (one [`most`] answers for)
+/// matches, each tried on its own: true if it could. False, `ids` as they
+/// were, where postings cannot try the clause that way; its set is read.
+fn keep(clause: &Filter, p: &Postings, ids: &mut Bits) -> bool {
+    match clause {
+        Filter::Tag {
+            field,
+            values,
+            prefixes,
+            separator,
+            case_sensitive,
+        } => p.keep_tag(field, values, prefixes, *separator, *case_sensitive, ids),
+        Filter::Numeric {
+            field,
+            lo,
+            lo_exclusive,
+            hi,
+            hi_exclusive,
+        } => p.keep_range(field, *lo, *lo_exclusive, *hi, *hi_exclusive, ids),
+        Filter::NumericNot { field, value } => p.keep_not_equal(field, *value, ids),
+        _ => false,
+    }
+}
+
+/// A set at most 1/`TRY_EACH` the size of the next clause's is narrowed by
+/// trying its documents on that clause one at a time, instead of reading
+/// the clause's whole set to intersect with it.
+const TRY_EACH: usize = 8;
+
+/// What postings say of an `AND` of clauses: the documents every clause
+/// matches, exactly if postings know each clause exactly.
+///
+/// The clauses postings can try one document at a time (TAG, NUMERIC) are
+/// taken from the one matching the fewest documents up, which [`most`] says
+/// without reading a set. The first one's set is read; each next one either
+/// has its set read and intersected, or, when the documents left are far
+/// fewer than its set (`@is_hidden:[0 0]`, which every document matches,
+/// beside `@subset:{u123}`, which 150 do), tries those documents one by one.
+/// Once none is left, the rest are not looked at: an `AND` with a tag no
+/// document holds costs that tag's lookup. The other clauses are read as
+/// [`resolve`] reads them, first. The documents, and whether they are
+/// exactly the matches, are those of intersecting every clause's set in
+/// any order.
+fn resolve_and(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
+    let mut clauses = Vec::new();
+    and_clauses(filter, &mut clauses);
+    let mut tried: Vec<(usize, &Filter)> = Vec::new();
+    let mut known: Option<Bits> = None;
+    let mut exact = true;
+    let mut every_doc = false;
+    for clause in clauses {
+        if let Some(most) = most(clause, p) {
+            tried.push((most, clause));
+            continue;
+        }
+        let ids = match clause {
+            // Every document: the others' sets, or the whole of them.
+            Filter::MatchAll | Filter::Optional(_) => {
+                every_doc = true;
+                continue;
+            }
+            _ => match resolve(clause, def, p) {
+                Cand::Exact(ids) => ids,
+                Cand::Superset(ids) => {
+                    exact = false;
+                    ids
+                }
+                Cand::Unknown => {
+                    exact = false;
+                    continue;
+                }
+            },
+        };
+        match &mut known {
+            Some(all) => all.and_with(&ids),
+            None => known = Some(ids),
+        }
+    }
+    // Stable: clauses of equal size in the query's order.
+    tried.sort_by_key(|&(most, _)| most);
+    let mut left = known.as_ref().map(Bits::count);
+    for (most, clause) in tried {
+        if left == Some(0) {
+            break;
+        }
+        let one_by_one = left.is_some_and(|n| n.saturating_mul(TRY_EACH) <= most);
+        let kept = match &mut known {
+            Some(ids) if one_by_one => keep(clause, p, ids),
+            _ => false,
+        };
+        if !kept {
+            let set = match resolve(clause, def, p) {
+                Cand::Exact(set) => set,
+                Cand::Superset(set) => {
+                    exact = false;
+                    set
+                }
+                Cand::Unknown => {
+                    exact = false;
+                    continue;
+                }
+            };
+            match &mut known {
+                Some(ids) => ids.and_with(&set),
+                None => known = Some(set),
+            }
+        }
+        left = known.as_ref().map(Bits::count);
+    }
+    if every_doc {
+        match &mut known {
+            Some(ids) => ids.and_with(p.live()),
+            None => known = Some(p.live().clone()),
+        }
+    }
+    match known {
+        None => Cand::Unknown,
+        Some(ids) if exact => Cand::Exact(ids),
+        Some(ids) => Cand::Superset(ids),
     }
 }
 
@@ -2051,8 +2198,12 @@ fn page_from_postings(
     // holds another number than the postings had was written after they
     // were read: then the full path answers. Scored as the full path scores
     // (a TEXT query, its words read off the TEXT index, comes here too when
-    // sorted by a number).
-    let scoring = crate::vector::score::Scoring::new(def, filter, scorer);
+    // sorted by a number). Only where the reply shows the scores or a
+    // coordinator reads them: otherwise no part of the reply is the score,
+    // and working it out cost a postings lookup by key a hit.
+    let scored =
+        args.withscores || SHARD.with(|s| s.get()) || crate::cluster::search::is_forwarded(ctx);
+    let scoring = scored.then(|| crate::vector::score::Scoring::new(def, filter, scorer));
     let mut page = Vec::with_capacity(picked.len());
     for (key, number) in picked {
         let hit = with_doc(db, def, &key, now, |fields, json| {
@@ -2076,7 +2227,9 @@ fn page_from_postings(
             };
             Some(Hit {
                 key: key.to_string(),
-                score: relevance(def, &key, fields, &scoring, json),
+                score: scoring
+                    .as_ref()
+                    .map_or(0.0, |scoring| relevance(def, &key, fields, scoring, json)),
                 extras: Vec::new(),
                 sort_key,
             })
@@ -3217,7 +3370,6 @@ fn encode_page(
     nocontent: bool,
     timed_out: bool,
 ) -> Vec<u8> {
-    let fields_of = |hit: &PageHit| hit.fields.clone();
     let sort_key_reply = |hit: &PageHit| match &hit.sort_key {
         Some(SortKey::Number(n)) => resp_bulk_str(&format!("#{}", number_text(*n))),
         Some(SortKey::Text(t)) => resp_bulk_str(&format!("${t}")),
@@ -3249,9 +3401,9 @@ fn encode_page(
                     entry.push(resp_simple("extra_attributes"));
                     entry.push(resp_map_for(
                         3,
-                        fields_of(hit)
-                            .into_iter()
-                            .flat_map(|(name, value)| [resp_bulk(&name), resp_bulk(&value)])
+                        hit.fields
+                            .iter()
+                            .flat_map(|(name, value)| [resp_bulk(name), resp_bulk(value)])
                             .collect(),
                     ));
                 }
@@ -3281,29 +3433,54 @@ fn encode_page(
         );
     }
 
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(1 + page.len() * 2);
-    out.push(resp_integer(total as i64));
+    // Written into one buffer as it goes, its size guessed from the page,
+    // with no buffer for each field's name and value nor for each
+    // document's array.
+    let per_hit = 1
+        + usize::from(args.withscores)
+        + usize::from(args.withpayloads)
+        + usize::from(args.withsortkeys)
+        + usize::from(!nocontent);
+    let size: usize = page
+        .iter()
+        .map(|hit| {
+            hit.key.len()
+                + 48
+                + hit
+                    .fields
+                    .iter()
+                    .map(|(name, value)| name.len() + value.len() + 32)
+                    .sum::<usize>()
+        })
+        .sum();
+    let mut out = Vec::with_capacity(size + 32);
+    push_header(&mut out, b'*', 1 + page.len() * per_hit);
+    out.extend_from_slice(&resp_integer(total as i64));
+    let bulk = |out: &mut Vec<u8>, data: &[u8]| {
+        push_header(out, b'$', data.len());
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+    };
     for hit in page {
-        out.push(resp_bulk(&crate::key_bytes::bytes_of(&hit.key)));
+        bulk(&mut out, &crate::key_bytes::bytes_of(&hit.key));
         if args.withscores {
-            out.push(resp_bulk_str(&score_text(hit.score)));
+            out.extend_from_slice(&resp_bulk_str(&score_text(hit.score)));
         }
         if args.withpayloads {
-            out.push(resp_null_bulk());
+            out.extend_from_slice(&resp_null_bulk());
         }
         if args.withsortkeys {
-            out.push(sort_key_reply(hit));
+            out.extend_from_slice(&sort_key_reply(hit));
         }
         if !nocontent {
-            out.push(resp_array(
-                fields_of(hit)
-                    .into_iter()
-                    .flat_map(|(name, value)| [resp_bulk(&name), resp_bulk(&value)])
-                    .collect(),
-            ));
+            push_header(&mut out, b'*', hit.fields.len() * 2);
+            for (name, value) in &hit.fields {
+                bulk(&mut out, name);
+                bulk(&mut out, value);
+            }
         }
     }
-    resp_array(out)
+    out
 }
 
 thread_local! {
