@@ -1441,6 +1441,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `scripts_in_alone_runs`; a script sent back to wait and run again takes
   it twice). A script with no hash tag still runs one at a
   time; see [docs/SCRIPTS.md](docs/SCRIPTS.md) and docs/PERFORMANCE.md.
+- **Scripts on one key or one hash tag are run by the thread holding the
+  key's turn (#1167).** A script running beside others that finds another
+  one running on its key (or its tag) is queued for the key; the thread
+  running that script runs the queued ones after it, in the order they
+  came, for up to 200 µs, and sends each its reply. No thread is woken
+  between two scripts on the key. It hands the turn to the next queued
+  script, which runs on its own connection's thread, when a command or a
+  script of several keys waits for the key, a walk of the keyspace or an
+  `EXEC` waits for the scripts beside others, or a slot handoff or a key
+  move is under way. Queued scripts are answered `BUSY` once a script has
+  run longer than `lua-time-limit`. Each script is atomic, and replicas and
+  the AOF get the scripts in the order they ran. The compare-and-delete
+  release from 32 connections on one key goes from 162.6k to 187.9k calls a
+  second by `EVAL` with `--threads 4` (Redis 8.10.2: 212.3k), and from
+  188.2k to 204.9k with `--threads 2` (Redis: 129.4k), on 4 vCPUs of an
+  Azure `Standard_D8s_v5`. `INFO stats` counts the scripts run this way
+  (`scripts_run_by_turn_holder`). See "Scripts on one key" in
+  [docs/SCRIPTS.md](docs/SCRIPTS.md); suite 63 of `benchmarks/1.3.0` keeps the rows.
 
 - **A queued script's connection looks for its reply instead of sleeping
   until woken (#900).** A quick script that runs alone and was queued

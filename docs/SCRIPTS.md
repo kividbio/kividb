@@ -508,6 +508,59 @@ Run alone, each release held the other commands back around it, and the
 four worker threads were 70 to 76 % busy; beside each other, they were at
 99 %.
 
+### Scripts on one key
+
+Scripts that run beside others on the same key, or the same hash tag, run
+one at a time, in the order they came, as on every engine. A script that
+finds another one running on its key (or tag) is queued for the key, and
+the thread running that script runs the queued ones after it, one after
+another, each as its own connection would have run it, and sends each its
+reply. The thread that sent a script does not wait for the key on its own;
+nothing is woken between two scripts on the key. A lock-release script
+(`GET` then `DEL`) sent by many clients on one lock, or a queue's enqueue
+script on one `{queue}` tag, runs at the rate one thread runs scripts.
+
+The thread runs the queued scripts for 200 µs at most, as a run of scripts
+that run alone does, its own connections waiting meanwhile. It stops
+sooner, and hands the key's turn to the next queued script, which then
+runs on its own connection's thread, when a command or a script of several
+keys or tags waits for the key, when a walk of the keyspace (`KEYS`,
+`SCAN`) or an `EXEC` waits for the scripts running beside others, and while
+a slot handoff or a `MIGRATE` of keys is under way. A script of several
+keys or tags waits for each of them on its connection. Queued
+scripts are answered `BUSY` once a script has run longer than
+`lua-time-limit`, as every other client's command is. `INFO stats` counts
+the scripts run by the thread holding their key's turn
+(`scripts_run_by_turn_holder`): with many clients on one key, nearly all of
+them.
+
+Measured on 2026-12-10 on an Azure `Standard_D8s_v5` (the server pinned to
+CPUs 0-3 with `taskset`; Redis 8.10.2 with `--io-threads` of the same
+number; the load on CPUs 4-7): the compare-and-delete release by `EVAL` and
+by `EVALSHA` from 32 connections on one key (`redis-benchmark --threads 3`,
+calls a second by the server's own count over 3 s), and an asynq-like
+enqueue (`EXISTS`, `HSET`, `LPUSH` on keys of the tag `{default}`) and an
+`INCRBY` + `EXPIRE` script on 100,000 keys, without and with a hash tag,
+from 32 connections one call at a time (suite 63's
+`lib/script_load.c`). Median of 3 rounds, the servers in turn:
+
+| calls a second | master before #1167 | with #1167 | Redis 8.10.2 |
+|---|---:|---:|---:|
+| one key, `EVAL`, `--threads 4` | 162.6k | 187.9k | 212.3k |
+| one key, `EVALSHA`, `--threads 4` | 166.7k | 193.6k | 222.6k |
+| asynq enqueue, one tag, `--threads 4` | 99.8k | 107.7k | 132.9k |
+| a key each, no tag, `--threads 4` | 231.3k | 230.5k | 185.4k |
+| a key each, a tag each, `--threads 4` | 235.9k | 233.4k | 186.5k |
+| one key, `EVAL`, `--threads 2` | 188.2k | 204.9k | 129.4k |
+| one key, `EVALSHA`, `--threads 2` | 192.1k | 212.5k | 137.1k |
+| asynq enqueue, one tag, `--threads 2` | 131.4k | 135.5k | 89.1k |
+
+On one key with 4 threads on these 4 vCPUs the server is short of CPU:
+each call still costs more CPU than one of Redis's, which runs every script
+on its main thread and leaves the I/O to the others. With 2 threads it is
+ahead of Redis. Suite 63 of `benchmarks/1.3.0`
+keeps these rows.
+
 ### What to know
 
 - A script that declares tagged keys and also uses a key outside their
@@ -552,6 +605,7 @@ that a server running its scripts one at a time shows it without
 | `scripts_run_alone_not_quick` | ran alone because it has not (or not yet) been seen to be quick |
 | `scripts_handed_to_runner` | (alone, and quick) came while another script was running, and was run by the thread running that one, or by the script-runner thread |
 | `scripts_offloaded_to_pool` | (not yet seen to be quick, or seen to be slow) was run on a thread of the blocking pool |
+| `scripts_run_by_turn_holder` | (beside others, on one key or one tag) was queued for its key's turn and run by the thread holding it (see "Scripts on one key") |
 | `scripts_in_alone_runs` | (alone, and quick) took the gate in a run of such scripts, the other commands held back once for the run: counted per take, so a script sent back to wait (a slot handoff, a `MIGRATE` of its key) and run again counts twice |
 
 `scripts_alone_runs` counts the runs: the times the other commands were
@@ -560,7 +614,8 @@ many takes a run held, on average; a script alone in its run is a run of
 one.
 
 A script that runs alone is counted under the first reason in the table
-that applies. The `scripts_run_*` counts add up to the script calls that
+that applies. The `scripts_run_*` counts, `scripts_run_by_turn_holder`
+aside (a second view of `scripts_run_beside_others`), add up to the script calls that
 reached the point of running: a script refused there (`BUSY`, `NOSCRIPT`,
 `OOM`), or held back by a `CLIENT PAUSE` that started as it arrived and
 then run, is counted each time it got that far. `scripts_handed_to_runner`

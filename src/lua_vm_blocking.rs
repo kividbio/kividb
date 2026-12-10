@@ -31,6 +31,8 @@ use crate::commands::execute_command;
 use crate::cpus::BuilderExt as _;
 
 pub(crate) use crate::deferred::{AofBridge, ClientExecEnv};
+#[cfg(feature = "lua")]
+use crate::tag_locks::Handed;
 
 #[cfg(feature = "lua")]
 impl ClientExecEnv {
@@ -149,7 +151,7 @@ fn script_key(cmd: &[&[u8]]) -> Option<u64> {
 
 /// One quick script, ready to run on whichever thread gets to it.
 #[cfg(feature = "lua")]
-struct Job {
+pub(crate) struct Job {
     env: ClientExecEnv,
     /// The command's arguments, each its length (8 bytes, little-endian) and
     /// then its bytes: one allocation, made on the connection's thread and
@@ -164,6 +166,9 @@ struct Job {
     /// What its connection waited with, if it was sent back before
     /// (`tag_locks::carrying`).
     waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>>,
+    /// For one queued for a turn (`tag_locks::turn_or_queue`): whether it
+    /// was to run under its key's lock, rather than its tag's.
+    whole_keys: bool,
 }
 
 /// The reply, the database selected afterwards, and how long it took (µs).
@@ -201,6 +206,7 @@ impl Job {
             client_resp,
             key,
             waits,
+            whole_keys: false,
         }
     }
 
@@ -804,6 +810,101 @@ fn wake_the_runner_if_left() {
     }
 }
 
+/// Run the scripts queued for `turn` (`tag_locks::turn_or_queue`), on the
+/// thread whose script has just run holding it: one after another, in the
+/// order they came, each as it would have run on its own connection's
+/// thread, and its reply sent there. Scripts on one key or one tag run one
+/// at a time in any case; run here, no thread is woken between two of them
+/// to take the turn (#1167).
+///
+/// For `RUN_FOR` at most, as the quick scripts that run alone are run
+/// (`Runner::run_queued`): the thread's own connections wait meanwhile.
+/// It stops sooner for whatever a script waits for on its connection, and
+/// must not wait for here: a client's command or a script of several tags
+/// waiting on the turn (they come first), a walk of the keyspace, an `EXEC`
+/// waiting for the scripts beside others, a handoff or a move of keys. The
+/// turn is then let go of, and goes to the first script still queued
+/// (`tag_locks::OneTurn`), which runs on its own connection, waiting there
+/// for what it must.
+#[cfg(feature = "lua")]
+fn run_queued_for_turn(turn: crate::tag_locks::OneTurn) {
+    let stripe = turn.stripe();
+    let since = std::time::Instant::now();
+    let mut turn = turn;
+    loop {
+        if since.elapsed() >= run_for()
+            || crate::tag_locks::turn_wanted(stripe)
+            || crate::tag_locks::walks_under_way()
+            || crate::tag_locks::execs_waiting()
+            || crate::pause::handoff()
+            || crate::pause::keys_moving()
+        {
+            drop(turn);
+            return;
+        }
+        // None left: the turn has been let go of.
+        let Some((held, next)) = crate::tag_locks::next_queued(turn) else {
+            return;
+        };
+        turn = held;
+        let (job, reply) = next.into_parts();
+        let cmd = job.cmd();
+        // As its connection found it: on its one key, or its one tag, on
+        // this stripe; still run beside others. Otherwise (switched off
+        // since it was queued) it is dispatched again, as if it had just
+        // come. The command reads again whether keys are locked.
+        let first = cmd.get(3).copied();
+        let tags = if !crate::tag_locks::parallel_scripts() {
+            None
+        } else if job.whole_keys {
+            first.map(crate::tag_locks::ScriptTags::Key)
+        } else {
+            first
+                .and_then(crate::tag_locks::tag_of)
+                .map(crate::tag_locks::ScriptTags::One)
+        }
+        .filter(|tags| tags.stripe() == Some(stripe));
+        let Some(tags) = tags else {
+            let _ = reply.send(Handed::Again);
+            continue;
+        };
+        let keys_only = crate::tag_locks::count_keys_only(&tags);
+        let Some(running) = crate::tag_locks::try_run_beside_others() else {
+            // An `EXEC` has come to wait for the scripts beside others: this
+            // one is handed the turn, and waits for it on its connection.
+            drop(keys_only);
+            crate::tag_locks::hand_turn(turn, reply);
+            return;
+        };
+        #[cfg(debug_assertions)]
+        crate::tag_locks::test_hold_counted(&cmd);
+        crate::tag_locks::allow_next_script();
+        let (key, db, aof_enabled, client_resp) =
+            (job.key, job.db, job.aof_enabled, job.client_resp);
+        let (done, handed_back) = crate::pause::handing_back_waits(|| {
+            let _walks_out = crate::tag_locks::keep_walks_out();
+            running.here(|| {
+                ran_quick(key, db, || {
+                    job.env
+                        .run_execute_borrowed(cmd, db, aof_enabled, client_resp)
+                })
+            })
+        });
+        crate::tag_locks::take_next_script_allowed();
+        drop(running);
+        drop(keys_only);
+        if handed_back {
+            // Not run: it waits out the handoff or the move on its own
+            // connection, and this run ends at the next look.
+            let _ = reply.send(Handed::Again);
+            continue;
+        }
+        crate::stats::scripts::run_for_another();
+        // The client may have gone; its script has run all the same.
+        let _ = reply.send(Handed::Ran(done));
+    }
+}
+
 /// Run a script command (`EVAL`, `EVALSHA`, `FCALL`, ...) for a client's
 /// connection.
 ///
@@ -904,38 +1005,88 @@ async fn run_script(
             // thread's script runs, this thread serves its other
             // connections — which may be on tags nobody holds. Not past
             // `lua-time-limit`: `BUSY` then, as for every other client.
-            let Some(_turn) = crate::tag_locks::script_turn_unless_busy(&tags).await else {
-                return (crate::commands::script_busy_reply(), 0, 0);
-            };
-            // And the end of a walk of the keyspace under way (`KEYS`,
-            // `SCAN`), which keeps such scripts out while it runs: here too,
-            // and not inside the command (#772).
-            crate::tag_locks::walks_done().await;
-            // One under its keys' locks counted as such, before the command
-            // reads again whether keys are locked (`tag_locks::whole_keys`):
-            // keys stay locked while it runs.
-            let _keys_only = crate::tag_locks::count_keys_only(&tags);
-            // Counted among the scripts running beside others, which an
-            // `EXEC` waits for asleep; or, while one does, waiting for it
-            // here, asleep (#882).
-            let running = crate::tag_locks::run_beside_others().await;
-            #[cfg(debug_assertions)]
-            crate::tag_locks::test_hold_counted(cmd);
-            crate::tag_locks::allow_next_script();
+            //
+            // A script on one tag or one key that finds the turn held is
+            // queued for it instead, and run by whoever holds the turn
+            // (`run_queued_for_turn`), or handed the turn (#1167).
+            let mut one_turn = None;
+            let mut _turns = None;
+            match tags.stripe() {
+                Some(stripe) => {
+                    let queued = crate::tag_locks::turn_or_queue(stripe, || {
+                        let mut job =
+                            Job::new(env.clone(), cmd, sel, aof_enabled, client_resp, key, None);
+                        job.whole_keys = tags.whole_keys();
+                        job
+                    });
+                    match queued {
+                        Ok(turn) => one_turn = Some(turn),
+                        Err(wait) => match wait.answer().await {
+                            Handed::Busy => return (crate::commands::script_busy_reply(), 0, 0),
+                            Handed::Ran((resp, sel_out, elapsed_us)) => {
+                                *selected_db = sel_out;
+                                return (resp, elapsed_us, 0);
+                            }
+                            Handed::Turn(turn) => one_turn = Some(turn),
+                            // Not run: as if it had just come.
+                            Handed::Again => {
+                                return Box::pin(run_script(
+                                    cmd,
+                                    selected_db,
+                                    env,
+                                    aof_enabled,
+                                    client_resp,
+                                    Some(key),
+                                    None,
+                                ))
+                                .await;
+                            }
+                        },
+                    }
+                }
+                None => {
+                    let Some(turns) = crate::tag_locks::script_turn_unless_busy(&tags).await else {
+                        return (crate::commands::script_busy_reply(), 0, 0);
+                    };
+                    _turns = Some(turns);
+                }
+            }
             let (resp, sel_out, elapsed_us) = {
-                // A walk that started since is waited for here, on the
-                // thread: one at most. Before the command, as a walk takes
-                // its locks before the command gate.
-                let _walks_out = crate::tag_locks::keep_walks_out();
-                running.here(|| {
-                    ran_quick(key, sel, || {
-                        env.run_execute_borrowed(cmd.to_vec(), sel, aof_enabled, client_resp)
+                // And the end of a walk of the keyspace under way (`KEYS`,
+                // `SCAN`), which keeps such scripts out while it runs: here
+                // too, and not inside the command (#772).
+                crate::tag_locks::walks_done().await;
+                // One under its keys' locks counted as such, before the
+                // command reads again whether keys are locked
+                // (`tag_locks::whole_keys`): keys stay locked while it runs.
+                let _keys_only = crate::tag_locks::count_keys_only(&tags);
+                // Counted among the scripts running beside others, which an
+                // `EXEC` waits for asleep; or, while one does, waiting for it
+                // here, asleep (#882).
+                let running = crate::tag_locks::run_beside_others().await;
+                #[cfg(debug_assertions)]
+                crate::tag_locks::test_hold_counted(cmd);
+                crate::tag_locks::allow_next_script();
+                let done = {
+                    // A walk that started since is waited for here, on the
+                    // thread: one at most. Before the command, as a walk
+                    // takes its locks before the command gate.
+                    let _walks_out = crate::tag_locks::keep_walks_out();
+                    running.here(|| {
+                        ran_quick(key, sel, || {
+                            env.run_execute_borrowed(cmd.to_vec(), sel, aof_enabled, client_resp)
+                        })
                     })
-                })
+                };
+                // Not left for another script if this one was turned away
+                // before it got as far as asking.
+                crate::tag_locks::take_next_script_allowed();
+                done
             };
-            // Not left for another script if this one was turned away
-            // before it got as far as asking.
-            crate::tag_locks::take_next_script_allowed();
+            // The scripts that came for the turn meanwhile, run here.
+            if let Some(turn) = one_turn {
+                run_queued_for_turn(turn);
+            }
             *selected_db = sel_out;
             return (resp, elapsed_us, 0);
         }

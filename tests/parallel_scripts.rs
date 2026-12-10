@@ -932,6 +932,7 @@ fn info_counts_how_scripts_were_run() {
             "scripts_run_alone_not_quick",
             "scripts_run_alone_parallel_off",
             "scripts_run_beside_others",
+            "scripts_run_by_turn_holder",
         ]
     );
     assert!(counts.values().all(|n| *n == 0), "{counts:?}");
@@ -2271,6 +2272,151 @@ fn scripts_that_run_alone_wait_for_a_long_script_alone() {
 #[test]
 fn scripts_that_run_alone_wait_for_a_long_script_alone_uring() {
     long_script_and_scripts_that_run_alone("uring", true);
+}
+
+/// Adds one to its key, and keeps to it: runs beside others.
+const INCRS: &str = "return redis.call('INCR', KEYS[1])";
+
+/// Many connections at once on one key (#1167), a key without a tag and a
+/// tagged one: every script runs beside others, one at a time on the key
+/// (each reply is a different count, every count is there), whether its
+/// connection's thread runs it or the thread holding the key's turn does.
+fn scripts_on_one_key(io: &'static str) {
+    let server = Server::start(&["--io-model", io, "@env:KIVIDB_TEST_KEEP_FAST_SCRIPTS=1"]);
+    let port = server.port;
+    let mut c = server.conn();
+    let V::Str(incrs) = c.cmd(&["SCRIPT", "LOAD", INCRS]) else {
+        panic!("SCRIPT LOAD did not answer with a digest")
+    };
+    const CLIENTS: i64 = 16;
+    const CALLS: i64 = 300;
+    for key in ["hot", "{hot}:n"] {
+        made_quick(&mut c, &["EVALSHA", &incrs, "1", key]);
+        assert!(c.cmd(&["SET", key, "0"]).ok());
+        let before = script_counts(&mut c);
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let incrs = incrs.clone();
+                std::thread::spawn(move || {
+                    let mut q = Conn::connect(port);
+                    (0..CALLS)
+                        .map(|_| match q.cmd(&["EVALSHA", &incrs, "1", key]) {
+                            V::Int(n) => n,
+                            other => panic!("{io}, {key}: {other:?}"),
+                        })
+                        .collect::<Vec<i64>>()
+                })
+            })
+            .collect();
+        let mut counts: Vec<i64> = clients
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        counts.sort_unstable();
+        let expected: Vec<i64> = (1..=CLIENTS * CALLS).collect();
+        assert_eq!(counts, expected, "{io}, {key}");
+        assert_eq!(c.cmd(&["GET", key]), V::Str((CLIENTS * CALLS).to_string()));
+        let after = script_counts(&mut c);
+        let moved = |name: &str| after[name] - before[name];
+        assert_eq!(
+            moved("scripts_run_beside_others"),
+            (CLIENTS * CALLS) as u64,
+            "{io}, {key}: {after:?}"
+        );
+        eprintln!(
+            "{io}, {key}: {} of {} run by the thread holding the key's turn",
+            moved("scripts_run_by_turn_holder"),
+            CLIENTS * CALLS
+        );
+    }
+}
+
+#[test]
+fn scripts_on_one_key_run_one_at_a_time() {
+    scripts_on_one_key("tokio");
+}
+
+#[test]
+fn scripts_on_one_key_run_one_at_a_time_uring() {
+    scripts_on_one_key("uring");
+}
+
+/// A long script beside others on a key, past `lua-time-limit`, and six
+/// quick scripts on the same key that come while it runs, queued for the
+/// key's turn (#1167): they are answered `BUSY` before the long one is
+/// killed, and none runs. Then scripts on the key run at once.
+fn queued_for_a_key_past_the_limit(io: &str) {
+    let server = Server::start(&["--io-model", io, "@env:KIVIDB_TEST_KEEP_FAST_SCRIPTS=1"]);
+    let port = server.port;
+    let mut c = server.conn();
+    let V::Str(long) = c.cmd(&["SCRIPT", "LOAD", COUNTS_BESIDE]) else {
+        panic!("SCRIPT LOAD did not answer with a digest")
+    };
+    made_quick(&mut c, &["EVALSHA", &long, "1", "counted", "1"]);
+    assert!(c.cmd(&["CONFIG", "SET", "lua-time-limit", "300"]).ok());
+    let started = Instant::now();
+    let long_run = {
+        let long = long.clone();
+        std::thread::spawn(move || {
+            Conn::connect(port).cmd(&["EVALSHA", &long, "1", "counted", "100000000000"])
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    let waiting: Vec<_> = (0..6)
+        .map(|_| {
+            let long = long.clone();
+            std::thread::spawn(move || {
+                let reply = Conn::connect(port).cmd(&["EVALSHA", &long, "1", "counted", "7"]);
+                (reply, started.elapsed())
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(2000));
+    let killed_at = started.elapsed();
+    let kills = from_fresh_connections(port, 8, &["SCRIPT", "KILL"], started);
+    let kills: Vec<(V, Duration)> = kills.into_iter().map(|k| k.join().unwrap()).collect();
+    assert!(kills.iter().any(|(r, _)| r.ok()), "{io}: {kills:?}");
+    let reply = long_run.join().unwrap();
+    assert!(
+        matches!(&reply, V::Err(e) if e.contains("killed")),
+        "{io}: the long script: {reply:?}"
+    );
+    // A connection on the long script's own worker is read once the script
+    // has been killed: it is answered then, `BUSY` or run.
+    let mut busy_before_the_kill = 0;
+    let mut ran = 0;
+    for w in waiting {
+        let (reply, at) = w.join().unwrap();
+        if busy(&reply) {
+            if at < killed_at {
+                busy_before_the_kill += 1;
+            }
+        } else {
+            assert_eq!(reply, V::Int(7), "{io}: a queued script");
+            assert!(at >= killed_at, "{io}: ran at {at:?}, before the kill");
+            ran += 1;
+        }
+    }
+    eprintln!("{io}: {busy_before_the_kill} BUSY before the kill, {ran} ran after it");
+    assert!(
+        busy_before_the_kill > 0,
+        "{io}: no queued script was answered BUSY"
+    );
+    let left = if ran > 0 { "7" } else { "1" };
+    assert_eq!(c.cmd(&["GET", "counted"]), V::Str(left.into()));
+    let (reply, took) = timed(|| c.cmd(&["EVALSHA", &long, "1", "counted", "3"]));
+    assert_eq!(reply, V::Int(3));
+    assert!(took < Duration::from_secs(2), "{io}: {took:?}");
+}
+
+#[test]
+fn scripts_queued_for_a_key_are_busy_past_the_limit() {
+    queued_for_a_key_past_the_limit("tokio");
+}
+
+#[test]
+fn scripts_queued_for_a_key_are_busy_past_the_limit_uring() {
+    queued_for_a_key_past_the_limit("uring");
 }
 
 /// Scripts counted among those running beside others that then run alone
