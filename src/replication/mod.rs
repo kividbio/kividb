@@ -528,6 +528,10 @@ pub struct ReplicaProgress {
     /// with the hub (`HubMsg::RegisterChannel::pending_bytes`). Set once the
     /// hub feeds it.
     queue: std::sync::OnceLock<Arc<ReplicaQueue>>,
+    /// While its full-sync payload is ready and not yet all written: when
+    /// the replica last took part of it ([`mono_ms`]); 0 otherwise. See
+    /// [`ReplState::replica_timed_out`].
+    sync_progress_ms: AtomicU64,
 }
 
 impl ReplicaProgress {
@@ -539,6 +543,28 @@ impl ReplicaProgress {
             last_ack_ms: AtomicU64::new(unix_ms()),
             state: AtomicU8::new(ReplicaState::WaitBgsave as u8),
             queue: std::sync::OnceLock::new(),
+            sync_progress_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Its full-sync payload is ready to be written, or the replica has
+    /// just taken part of it: `repl-timeout` counts from now.
+    pub fn note_sync_progress(&self) {
+        self.sync_progress_ms.store(mono_ms(), Ordering::Relaxed);
+    }
+
+    /// Its full-sync payload is all written (or given up): `repl-timeout`
+    /// applies again only once it is online.
+    pub fn note_sync_written(&self) {
+        self.sync_progress_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether its full-sync payload is being written and the replica has
+    /// taken none of it for longer than `timeout_ms`.
+    fn sync_stalled(&self, timeout_ms: u64) -> bool {
+        match self.sync_progress_ms.load(Ordering::Relaxed) {
+            0 => false,
+            at => mono_ms().saturating_sub(at) > timeout_ms,
         }
     }
 
@@ -596,6 +622,23 @@ pub fn unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The most of a full sync's payload one write offers a replica's socket:
+/// the replica is timed out on its taking part of the payload, not all of it
+/// (`ReplState::replica_timed_out`).
+pub const SYNC_WRITE_MAX: usize = 4 * 1024 * 1024;
+
+/// Milliseconds on a clock that does not go backwards, from 1 at the first
+/// call: never 0, which [`ReplicaProgress::sync_progress_ms`] keeps for "no
+/// payload being written".
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
 }
 
 impl ReplState {
@@ -1261,16 +1304,19 @@ impl ReplState {
     }
 
     /// Whether replica `replica_id`'s connection is to be closed: it is
-    /// online and has sent no `REPLCONF ACK` for longer than `repl-timeout`
-    /// (`Some(true)`), or the hub has let go of it (`Some(false)`).
+    /// online and has sent no `REPLCONF ACK` for longer than `repl-timeout`,
+    /// or its full-sync payload is being written and it has taken none of it
+    /// for that long (`Some(true)`); or the hub has let go of it
+    /// (`Some(false)`).
     fn replica_is_done(&self, replica_id: u64) -> Option<bool> {
         let timeout_ms = self.repl_timeout().as_millis() as u64;
         match self.replica_progress.lock().get(&replica_id) {
             None => Some(false),
             Some(p)
-                if p.state() == ReplicaState::Online
+                if (p.state() == ReplicaState::Online
                     && unix_ms().saturating_sub(p.last_ack_ms.load(Ordering::Relaxed))
-                        > timeout_ms =>
+                        > timeout_ms)
+                    || p.sync_stalled(timeout_ms) =>
             {
                 Some(true)
             }
@@ -1297,6 +1343,11 @@ impl ReplState {
     /// `connected_slaves`, until the master restarted. Redis drops it after
     /// `repl-timeout`, as this does. Only once online: a replica sends no ACK
     /// while it loads the dataset.
+    ///
+    /// While its full-sync payload is written, the replica is timed out on
+    /// the payload instead: one that takes no part of it for `repl-timeout`
+    /// is let go of, and the payload and its queue with it. One that takes
+    /// it slowly, a little at a time, is not ([`ReplicaProgress::note_sync_progress`]).
     pub async fn replica_timed_out(&self, replica_id: u64) -> bool {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -8919,6 +8970,29 @@ mod replication_invariants_tests {
         progress.set_state(ReplicaState::Online);
         assert_eq!(targets.count(&state), 1);
         assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
+    }
+
+    /// A replica whose full-sync payload is being written is timed out on
+    /// its taking part of it: not before `repl-timeout` has passed since the
+    /// last part, and not once the payload is all written.
+    #[test]
+    fn a_replica_is_timed_out_on_its_full_sync_payload() {
+        let state = ReplState::new_master();
+        let progress = state.register_replica(7004, "127.0.0.1".into(), 7004, 0);
+        state.repl_timeout_secs.store(1, Ordering::Relaxed);
+        for sending in [ReplicaState::WaitBgsave, ReplicaState::SendBulk] {
+            progress.set_state(sending);
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            progress.note_sync_progress();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1_200));
+            assert_eq!(state.replica_is_done(7004), Some(true), "{sending:?}");
+            progress.note_sync_progress();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1_200));
+            progress.note_sync_written();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+        }
     }
 
     /// `register_replica_at` registers a replica with the `sent` and state

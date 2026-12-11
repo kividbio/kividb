@@ -2864,6 +2864,191 @@ fn a_replica_that_stops_reading_during_its_full_sync_is_let_go_of() {
     }
 }
 
+/// A replica made by hand that asks `port` for a full sync. Returns the
+/// connection and the offset its `+FULLRESYNC` announced; the rest of what
+/// the master sends is left unread.
+fn ask_for_a_full_sync(port: u16) -> (BufReader<TcpStream>, String) {
+    let mut replica = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    replica
+        .write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+        .unwrap();
+    let mut reader = BufReader::with_capacity(1024, replica);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let offset = line
+        .trim_end()
+        .strip_prefix("+FULLRESYNC ")
+        .and_then(|rest| rest.split(' ').nth(1))
+        .unwrap_or_else(|| panic!("not a FULLRESYNC: {line:?}"))
+        .to_string();
+    (reader, offset)
+}
+
+/// Fill `s0 ..` with `n` keys of 8 KB values.
+fn fill_with_big_values(m: &mut Conn, n: usize) {
+    let value = big_value('a');
+    for i in 0..n {
+        assert!(m.cmd(&["SET", &format!("s{i}"), &value]).ok());
+    }
+}
+
+/// A replica that takes no part of its full sync's payload (its network
+/// gone, or a process that reads nothing) is let go of after
+/// `repl-timeout`, and says so in the log: the payload and its queue are
+/// freed then, and a replica synced beside it stays in step. On both I/O
+/// models where there are two.
+#[test]
+fn a_replica_that_takes_no_part_of_its_full_sync_is_let_go_of_after_repl_timeout() {
+    for &model in io_models() {
+        let master = Server::start(&["--io-model", model, "--repl-backlog-size", "1048576"]);
+        let mut m = master.conn();
+        // 48 MB of values: a payload no pair of socket buffers holds.
+        fill_with_big_values(&mut m, 6000);
+        let replica = Server::start(&["--io-model", model]);
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        r.wait_for("replication", "master_link_status", "up");
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{model}");
+        let before = m.not_counted_besides_the_backlog();
+        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "2"]).ok());
+
+        // A replica that asks for a full sync and then reads nothing.
+        let (mut stuck, _) = ask_for_a_full_sync(master.port);
+        let asked = Instant::now();
+        m.wait_for("replication", "connected_slaves", "2");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while m.not_counted_besides_the_backlog() <= before + 16 * MB {
+            assert!(
+                Instant::now() < deadline,
+                "{model}: the payload is not held"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Writes meanwhile, queued for it and streamed to the other.
+        for i in 0..100 {
+            assert!(m.cmd(&["SET", &format!("w{i}"), "v"]).ok());
+        }
+
+        // Let go of within about `repl-timeout`, and what it held freed.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let held = m.not_counted_besides_the_backlog();
+            let replicas = m.info("replication", "connected_slaves");
+            if held <= before && replicas == "1" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{model}: {held} bytes still not counted (before: {before}), {replicas} replica(s) connected"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let took = asked.elapsed();
+        assert!(
+            took >= Duration::from_millis(1500) && took < Duration::from_secs(10),
+            "{model}: let go of after {took:?}, with repl-timeout 2 s"
+        );
+        let log = std::fs::read_to_string(master.dir.join("server.log")).unwrap();
+        assert!(
+            log.contains("it took no part of its full sync for 2 s (repl-timeout)"),
+            "{model}: not in the log:\n{log}"
+        );
+        // Its connection is closed.
+        stuck
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = vec![0u8; 1 << 20];
+        let closed = loop {
+            match stuck.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+                Err(_) => break false,
+            }
+        };
+        assert!(closed, "{model}: its connection is still open");
+
+        // The other replica is online and has every write.
+        assert!(m.cmd(&["SET", "last", "v"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{model}");
+        assert!(
+            m.info("replication", "slave0").contains("state=online"),
+            "{model}"
+        );
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 6101, "{model}");
+        assert_eq!(r.cmd(&["GET", "w99"]).s(), "v", "{model}");
+    }
+}
+
+/// A replica that takes its full sync's payload slowly, a little at a time,
+/// for longer than `repl-timeout` all told, is not let go of: it is timed
+/// out on taking none of it, not on taking all of it. On both I/O models
+/// where there are two.
+#[test]
+fn a_replica_that_takes_its_full_sync_slowly_is_not_let_go_of() {
+    for &model in io_models() {
+        let master = Server::start(&["--io-model", model, "--repl-backlog-size", "1048576"]);
+        let mut m = master.conn();
+        // 16 MB of values.
+        fill_with_big_values(&mut m, 2000);
+        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "2"]).ok());
+
+        let (mut slow, offset) = ask_for_a_full_sync(master.port);
+        let asked = Instant::now();
+        // The payload, after any newlines the master sends while it
+        // prepares it.
+        let mut line = String::new();
+        let len = loop {
+            line.clear();
+            slow.read_line(&mut line).unwrap();
+            if let Some(len) = line.trim_end().strip_prefix('$') {
+                break len.parse::<usize>().unwrap();
+            }
+        };
+        assert!(len > 12 * MB as usize, "{model}: a payload of {len} bytes");
+        // About 2.5 MB a second: some 6 s for all of it.
+        let mut taken = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+        while taken < len {
+            let want = buf.len().min(len - taken);
+            let n = slow.read(&mut buf[..want]).unwrap();
+            assert!(n > 0, "{model}: closed after {taken} of {len} bytes");
+            taken += n;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let took = asked.elapsed();
+        assert!(
+            took > Duration::from_secs(4),
+            "{model}: the payload took only {took:?}"
+        );
+        // Loaded: it says so, and is online.
+        let ack = format!(
+            "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{offset}\r\n",
+            offset.len()
+        );
+        slow.get_mut().write_all(ack.as_bytes()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !m.info("replication", "slave0").contains("state=online") {
+            assert!(
+                Instant::now() < deadline,
+                "{model}: it never came online: {}",
+                m.info("replication", "slave0")
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(m.info("replication", "connected_slaves"), "1", "{model}");
+        let log = std::fs::read_to_string(master.dir.join("server.log")).unwrap();
+        assert!(
+            !log.contains("no part of its full sync"),
+            "{model}: let go of:\n{log}"
+        );
+    }
+}
+
 /// A replica that stops reading once it streams (a stopped process, whose
 /// kernel still answers) is let go of once its queue passes its limit, the
 /// batch its connection is writing counted in that queue: what is left out

@@ -162,6 +162,15 @@ pub async fn handle_replica_connection_uring(
         }
     };
 
+    // A full sync's payload is ready: from here the replica is timed out on
+    // its taking it (`ReplState::replica_timed_out`).
+    let sync_progress = full_sync
+        .as_ref()
+        .and_then(|_| repl_state.replica(replica_id));
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_progress();
+    }
+
     // ── 3. `+CONTINUE`, or `+FULLRESYNC` (omitted for legacy `SYNC`) ──────
     let word = repl_state.psync_words(vset_quant_announced, slot_imports_announced);
     let greeting = match &full_sync {
@@ -247,45 +256,14 @@ pub async fn handle_replica_connection_uring(
         }
     });
 
-    // ── 5. Send the RDB dump, if there is one, then release the forwarder ─
-    if let Some(sync) = full_sync {
-        if let Some(replica) = repl_state.replica(replica_id) {
-            replica.set_state(crate::replication::ReplicaState::SendBulk);
-        }
-        let header = format!("${}\r\n", sync.payload.len()).into_bytes();
-        for part in [header, sync.payload] {
-            // A replica that stops reading during its full sync is let go of
-            // once its queue passes its limit: the write is given up then,
-            // rather than waited on for good with its queue held (#542).
-            match write_unless_let_go(&stream, part, &repl_state, replica_id).await {
-                Some(Ok(())) => {}
-                Some(Err(e)) => {
-                    let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
-                    drop(rdb_enqueued_tx);
-                    return Err(e.into());
-                }
-                None => {
-                    log_warn!(
-                        "Replication: uring: replica {endpoint} let go of during its full sync"
-                    );
-                    let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
-                    drop(rdb_enqueued_tx);
-                    forward_task.abort();
-                    return Ok(());
-                }
-            }
-        }
-        log_info!("Replication: uring: sent full RDB; streaming queued writes from hub");
-    }
-
-    let _ = rdb_enqueued_tx.send(());
-
-    // ── 6. Inbound ACK reader, racing the forwarder ───────────────────────
+    // ── 5. Inbound ACK reader, racing the payload's write, then the forwarder
     // Exactly one `read()` in flight at a time, re-issued only after it actually
     // completes. Whichever side ends first (peer gone, write failure, hub tx dropped)
     // wins the select and tears the whole connection down; the loser's in-flight op
     // (at most one, only at teardown) is cancelled once — not thousands of times a
-    // second the way the old timeout-poll loop cancelled its reads.
+    // second the way the old timeout-poll loop cancelled its reads. Started
+    // before the payload is written, so that a replica that closes its side
+    // during its full sync is let go of at once.
     let ack_reader = async {
         let mut ack_buf = Vec::with_capacity(128);
         let mut ack_parse_start = 0usize;
@@ -324,6 +302,57 @@ pub async fn handle_replica_connection_uring(
             }
         }
     };
+    let mut ack_reader = std::pin::pin!(ack_reader);
+
+    // ── 6. Send the RDB dump, if there is one, then release the forwarder ─
+    if let Some(sync) = full_sync {
+        if let Some(replica) = &sync_progress {
+            replica.set_state(crate::replication::ReplicaState::SendBulk);
+        }
+        let header = format!("${}\r\n", sync.payload.len()).into_bytes();
+        // Given up on a replica that takes no part of it for `repl-timeout`,
+        // or that the hub lets go of (its queue past its limit, #542), or
+        // that closes its side: the payload and its queue are freed then.
+        let ended = tokio::select! {
+            sent = write_sync_payload(&stream, header, sync.payload, sync_progress.as_deref()) => {
+                sent.err().map(SyncEnd::Failed)
+            }
+            silent = repl_state.replica_timed_out(replica_id) => Some(if silent {
+                SyncEnd::Stalled
+            } else {
+                SyncEnd::LetGo
+            }),
+            _ = &mut ack_reader => Some(SyncEnd::Closed),
+        };
+        if let Some(progress) = &sync_progress {
+            progress.note_sync_written();
+        }
+        if let Some(ended) = ended {
+            match &ended {
+                SyncEnd::Stalled => log_warn!(
+                    "Replication: uring: disconnecting replica {endpoint}: it took no part of its full sync for {} s (repl-timeout)",
+                    repl_state.repl_timeout().as_secs()
+                ),
+                SyncEnd::LetGo => log_warn!(
+                    "Replication: uring: replica {endpoint} let go of during its full sync"
+                ),
+                SyncEnd::Closed => log_warn!(
+                    "Replication: uring: replica {endpoint} closed its connection during its full sync"
+                ),
+                SyncEnd::Failed(_) => {}
+            }
+            let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
+            drop(rdb_enqueued_tx);
+            forward_task.abort();
+            return match ended {
+                SyncEnd::Failed(e) => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        log_info!("Replication: uring: sent full RDB; streaming queued writes from hub");
+    }
+
+    let _ = rdb_enqueued_tx.send(());
 
     tokio::select! {
         _ = ack_reader => {}
@@ -379,6 +408,53 @@ async fn write_unless_let_go(
         },
         _ = repl_state.replica_timed_out(replica_id) => None,
     }
+}
+
+/// Why a full sync's payload was not all written to its replica.
+enum SyncEnd {
+    /// The replica took no part of it for `repl-timeout`.
+    Stalled,
+    /// The hub let go of the replica (its queue past its limit).
+    LetGo,
+    /// The replica closed its side of the connection.
+    Closed,
+    /// A write failed.
+    Failed(std::io::Error),
+}
+
+/// Write a full sync's `header` and `payload` to its replica, in writes of
+/// at most `SYNC_WRITE_MAX` bytes, noting on `progress` each time the
+/// replica takes part of it: `repl-timeout` counts from the last
+/// (`ReplicaProgress::note_sync_progress`).
+async fn write_sync_payload(
+    stream: &TcpStream,
+    header: Vec<u8>,
+    payload: Vec<u8>,
+    progress: Option<&crate::replication::ReplicaProgress>,
+) -> std::io::Result<()> {
+    for mut buf in [header, payload] {
+        let len = buf.len();
+        let mut at = 0;
+        while at < len {
+            let end = len.min(at + crate::replication::SYNC_WRITE_MAX);
+            let (res, slice) = stream.write(buf.slice(at..end)).submit().await;
+            buf = slice.into_inner();
+            match res {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    at += n;
+                    crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                        .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(progress) = progress {
+                        progress.note_sync_progress();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[inline(always)]
