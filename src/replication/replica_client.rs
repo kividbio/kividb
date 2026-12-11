@@ -3250,55 +3250,20 @@ where
         }
     }
     let full = frames.len() > 1;
-    // Written here, as the io_uring loop writes them, not queued for the
-    // writer task: the forwarder starts once the payload is written, so the
-    // writes made meanwhile wait in the replica's own queue, which is not
-    // counted against `maxmemory`, rather than in the writer's behind the
-    // payload, which was; and the payload is let go of once it is written.
-    // Nothing is queued for the writer task before these.
-    //
-    // Raced against the replica going silent or being let go of: one that
-    // stops reading during its full sync is let go of once its queue passes
-    // its limit, and the write is given up then, rather than waited on for
-    // good with its queue and the payload held (#542).
-    let sent = {
-        use tokio::io::AsyncWriteExt;
-        let mut out = writer.lock().await;
-        let write_frames = async {
-            for frame in frames {
-                crate::stats::TOTAL_NET_OUTPUT_BYTES
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                if out.write_all(&frame).await.is_err() {
-                    return false;
-                }
-            }
-            true
-        };
-        tokio::select! {
-            sent = write_frames => sent,
-            _ = repl_state.replica_timed_out(replica_id) => {
-                log_warn!("Replication: replica {endpoint} let go of during its full sync");
-                false
-            }
-        }
+    // A full sync's payload is ready: from here the replica is timed out on
+    // its taking it (`ReplState::replica_timed_out`).
+    let sync_progress = if full {
+        repl_state.replica(replica_id)
+    } else {
+        None
     };
-    if !sent {
-        rollback_hub(&hub_tx, replica_id);
-        drop(rdb_enqueued_tx);
-        forward_task.abort();
-        return Ok(());
-    }
-    drop(payload_not_counted);
-
-    let _ = rdb_enqueued_tx.send(());
-    if full {
-        log_info!("Replication: Sent full RDB to replica; streaming queued writes from hub");
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_progress();
     }
 
-    // ── 4. NEW: spawn ACK reader ─────────────────────────────────────────
-    // The replica sends REPLCONF ACK <offset> every second.
+    // ── 4. The ACK reader, started before the payload is written, so that a
+    // replica that closes its side during its full sync is let go of at once.
+    // The replica sends REPLCONF ACK <offset> every second once it streams.
     // We must drain the socket or the kernel buffer fills and TCP stalls.
     let hub_tx_ack = hub_tx.clone();
     let mut ack_reader_task = tokio::spawn(async move {
@@ -3337,6 +3302,79 @@ where
             }
         }
     });
+
+    // Written here, as the io_uring loop writes them, not queued for the
+    // writer task: the forwarder starts once the payload is written, so the
+    // writes made meanwhile wait in the replica's own queue, which is not
+    // counted against `maxmemory`, rather than in the writer's behind the
+    // payload, which was; and the payload is let go of once it is written.
+    // Nothing is queued for the writer task before these.
+    //
+    // Raced against the replica going silent, being let go of, or closing its
+    // side. One that takes no part of the payload for `repl-timeout`, or
+    // that stops reading and whose queue passes its limit (#542), is let go
+    // of then, and the payload and its queue with it: the payload is written
+    // in parts of at most `SYNC_WRITE_MAX` bytes, each part the replica takes
+    // noted (`ReplicaProgress::note_sync_progress`).
+    let sent = {
+        use tokio::io::AsyncWriteExt;
+        let mut out = writer.lock().await;
+        let progress = sync_progress.as_deref();
+        let write_frames = async {
+            for frame in frames {
+                let mut at = 0;
+                while at < frame.len() {
+                    let end = frame.len().min(at + crate::replication::SYNC_WRITE_MAX);
+                    let n = match out.write(&frame[at..end]).await {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => n,
+                    };
+                    at += n;
+                    crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                    crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    if let Some(progress) = progress {
+                        progress.note_sync_progress();
+                    }
+                }
+            }
+            true
+        };
+        tokio::select! {
+            sent = write_frames => sent,
+            silent = repl_state.replica_timed_out(replica_id) => {
+                if silent {
+                    log_warn!(
+                        "Replication: disconnecting replica {endpoint}: it took no part of its full sync for {} s (repl-timeout)",
+                        repl_state.repl_timeout().as_secs()
+                    );
+                } else {
+                    log_warn!("Replication: replica {endpoint} let go of during its full sync");
+                }
+                false
+            }
+            _ = &mut ack_reader_task => {
+                log_warn!("Replication: replica {endpoint} closed its connection before its sync was sent");
+                false
+            }
+        }
+    };
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_written();
+    }
+    if !sent {
+        rollback_hub(&hub_tx, replica_id);
+        drop(rdb_enqueued_tx);
+        forward_task.abort();
+        ack_reader_task.abort();
+        return Ok(());
+    }
+    drop(payload_not_counted);
+
+    let _ = rdb_enqueued_tx.send(());
+    if full {
+        log_info!("Replication: Sent full RDB to replica; streaming queued writes from hub");
+    }
 
     // ── 5. Wait for write_task (replica disconnect closes resp_tx), or for
     // `forward_task` to end on its own — which also happens when the hub evicts us
