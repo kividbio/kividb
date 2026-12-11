@@ -7,6 +7,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Replication: `repl-timeout` also covers a replica receiving a full
+  sync.** The master writes the payload in writes of at most 4 MB and notes
+  each time the replica takes part of it; a replica that takes no part of it
+  for `repl-timeout` is disconnected, with a line in the log, and the
+  payload and the writes queued for it are freed then. A replica that takes
+  the payload slowly but steadily is kept, however long the whole transfer
+  lasts. A replica that closes its connection during the transfer is
+  disconnected at once. Both I/O models.
+
+## [1.3.0]
+
 ### Upgrading
 
 - **Update kividb-operator to 0.7.2 before upgrading masters to 1.3.0.** A
@@ -800,14 +813,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **Replication: `repl-timeout` also covers a replica receiving a full
-  sync.** The master writes the payload in parts of at most 4 MB and notes
-  each part the replica takes; a replica that takes no part of it for
-  `repl-timeout` is disconnected, with a line in the log, and the payload
-  and the writes queued for it are freed then. A replica that takes the
-  payload slowly but steadily is kept, however long the whole transfer
-  lasts. A replica that closes its connection during the transfer is
-  disconnected at once. Both I/O models.
 - **Replication: a replica with `appendfsync always` or
   `aof-ack-after-write yes` acknowledges an offset once its AOF holds the
   records up to it.** Its `REPLCONF ACK` (after each batch it applies, in
