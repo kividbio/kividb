@@ -1551,6 +1551,19 @@ fn plan_in(
     };
     let store = &store[db];
     let any_volatile = !volatile.is_empty();
+    // Each of them is set or unset in `ids`: a list is made a bitmap first
+    // where that costs less than a binary search (and a move) each.
+    if ids.is_list() {
+        let below = volatile
+            .iter()
+            .map(|&(_, id)| id)
+            .chain(ids.last())
+            .max()
+            .map_or(0, |id| id as usize + 1);
+        if ids.bitmap_pays(volatile.len(), below) {
+            ids.make_bitmap(below);
+        }
+    }
     for (key, id) in volatile {
         if exact {
             let matches = with_doc(store, def, &key, now, |fields, _| {
