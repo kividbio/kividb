@@ -1,0 +1,1941 @@
+{
+ "search": [
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 default",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    279.2,
+    280.7,
+    281.0
+   ],
+   "qps_median": 280.7,
+   "spread_pct": 0.641254007837553,
+   "recall_by_pass": [
+    0.9983,
+    0.9983,
+    0.9983
+   ],
+   "p99_ms_median": 28.44726203000003
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 --threads 32",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    270.9,
+    280.2,
+    278.3
+   ],
+   "qps_median": 278.3,
+   "spread_pct": 3.341717570966587,
+   "recall_by_pass": [
+    0.9981,
+    0.9983,
+    0.9983
+   ],
+   "p99_ms_median": 28.403061200000007
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.2.2 default",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    263.8,
+    271.5,
+    276.2
+   ],
+   "qps_median": 271.5,
+   "spread_pct": 4.567219152854504,
+   "recall_by_pass": [
+    0.9983,
+    0.9982,
+    0.9983
+   ],
+   "p99_ms_median": 28.95861223
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    244.6,
+    243.9,
+    241.3
+   ],
+   "qps_median": 243.9,
+   "spread_pct": 1.3530135301352944,
+   "recall_by_pass": [
+    0.9984,
+    0.9985,
+    0.9984
+   ],
+   "p99_ms_median": 17.2992268
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    240.5,
+    240.3,
+    238.1
+   ],
+   "qps_median": 240.3,
+   "spread_pct": 0.9987515605493157,
+   "recall_by_pass": [
+    0.9984,
+    0.9985,
+    0.9985
+   ],
+   "p99_ms_median": 17.289322000000002
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    233.7,
+    236.9,
+    232.4
+   ],
+   "qps_median": 233.7,
+   "spread_pct": 1.9255455712451863,
+   "recall_by_pass": [
+    0.9984,
+    0.9984,
+    0.9984
+   ],
+   "p99_ms_median": 18.04953138
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 default",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    208.4,
+    206.4,
+    212.6
+   ],
+   "qps_median": 208.4,
+   "spread_pct": 2.9750479846449083,
+   "recall_by_pass": [
+    0.9985,
+    0.9985,
+    0.9985
+   ],
+   "p99_ms_median": 21.312187400000013
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 --threads 32",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    204.4,
+    205.1,
+    207.8
+   ],
+   "qps_median": 205.1,
+   "spread_pct": 1.6577279375914216,
+   "recall_by_pass": [
+    0.9985,
+    0.9985,
+    0.9985
+   ],
+   "p99_ms_median": 21.476898200000033
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.2.2 default",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    203.3,
+    201.7,
+    201.9
+   ],
+   "qps_median": 201.9,
+   "spread_pct": 0.7924715205547413,
+   "recall_by_pass": [
+    0.9985,
+    0.9985,
+    0.9985
+   ],
+   "p99_ms_median": 21.83001000000001
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    3044.1,
+    3035.6,
+    3041.8
+   ],
+   "qps_median": 3041.8,
+   "spread_pct": 0.27943980537839436,
+   "recall_by_pass": [
+    0.9984,
+    0.9985,
+    0.9984
+   ],
+   "p99_ms_median": 22.52763321
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    3034.7,
+    3058.0,
+    3062.5
+   ],
+   "qps_median": 3058.0,
+   "spread_pct": 0.9090909090909151,
+   "recall_by_pass": [
+    0.9984,
+    0.9985,
+    0.9985
+   ],
+   "p99_ms_median": 22.315703400000004
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    2992.8,
+    2937.8,
+    2947.8
+   ],
+   "qps_median": 2947.8,
+   "spread_pct": 1.865798222403148,
+   "recall_by_pass": [
+    0.9984,
+    0.9984,
+    0.9984
+   ],
+   "p99_ms_median": 23.090835800000004
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    4516.2,
+    4498.9,
+    4473.3
+   ],
+   "qps_median": 4498.9,
+   "spread_pct": 0.9535664273488995,
+   "recall_by_pass": [
+    0.9984,
+    0.9985,
+    0.9984
+   ],
+   "p99_ms_median": 84.56590074000006
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    4585.9,
+    4594.7,
+    4606.8
+   ],
+   "qps_median": 4594.7,
+   "spread_pct": 0.45487191764425416,
+   "recall_by_pass": [
+    0.9984,
+    0.9985,
+    0.9985
+   ],
+   "p99_ms_median": 86.9877914
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    4391.6,
+    4369.8,
+    4388.2
+   ],
+   "qps_median": 4388.2,
+   "spread_pct": 0.49678683742765106,
+   "recall_by_pass": [
+    0.9984,
+    0.9984,
+    0.9984
+   ],
+   "p99_ms_median": 85.92068320000001
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 default",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    965.6,
+    920.7,
+    977.4
+   ],
+   "qps_median": 965.6,
+   "spread_pct": 5.871996685998336,
+   "recall_by_pass": [
+    0.9683,
+    0.9679,
+    0.9638
+   ],
+   "p99_ms_median": 1.4094475899999999
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 --threads 32",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    928.3,
+    940.0,
+    927.9
+   ],
+   "qps_median": 928.3,
+   "spread_pct": 1.3034579338575916,
+   "recall_by_pass": [
+    0.9652,
+    0.9668,
+    0.9672
+   ],
+   "p99_ms_median": 1.4653014000000004
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.2.2 default",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    871.2,
+    808.1,
+    838.4
+   ],
+   "qps_median": 838.4,
+   "spread_pct": 7.52624045801527,
+   "recall_by_pass": [
+    0.9654,
+    0.9667,
+    0.9691
+   ],
+   "p99_ms_median": 1.5682542100000012
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    618.5,
+    618.0,
+    607.2
+   ],
+   "qps_median": 618.0,
+   "spread_pct": 1.828478964401287,
+   "recall_by_pass": [
+    0.9856,
+    0.9857,
+    0.985
+   ],
+   "p99_ms_median": 2.2322458
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    623.3,
+    616.8,
+    580.5
+   ],
+   "qps_median": 616.8,
+   "spread_pct": 6.939040207522691,
+   "recall_by_pass": [
+    0.9849,
+    0.9847,
+    0.9857
+   ],
+   "p99_ms_median": 2.2219342
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    571.2,
+    554.2,
+    574.4
+   ],
+   "qps_median": 571.2,
+   "spread_pct": 3.5364145658263184,
+   "recall_by_pass": [
+    0.9856,
+    0.9852,
+    0.9863
+   ],
+   "p99_ms_median": 2.4342664000000003
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 default",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    374.9,
+    382.5,
+    377.4
+   ],
+   "qps_median": 377.4,
+   "spread_pct": 2.0137784843667257,
+   "recall_by_pass": [
+    0.9938,
+    0.9933,
+    0.9941
+   ],
+   "p99_ms_median": 3.7117202000000025
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 --threads 32",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    370.3,
+    382.5,
+    380.3
+   ],
+   "qps_median": 380.3,
+   "spread_pct": 3.2079936891927394,
+   "recall_by_pass": [
+    0.9936,
+    0.9937,
+    0.9936
+   ],
+   "p99_ms_median": 3.62106758
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.2.2 default",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    348.8,
+    359.4,
+    345.9
+   ],
+   "qps_median": 348.8,
+   "spread_pct": 3.870412844036697,
+   "recall_by_pass": [
+    0.9935,
+    0.9941,
+    0.9936
+   ],
+   "p99_ms_median": 4.010673200000002
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    7411.6,
+    7419.6,
+    7332.5
+   ],
+   "qps_median": 7411.6,
+   "spread_pct": 1.175184845377521,
+   "recall_by_pass": [
+    0.9856,
+    0.9857,
+    0.985
+   ],
+   "p99_ms_median": 2.9756181900000005
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    7363.2,
+    7359.7,
+    7372.4
+   ],
+   "qps_median": 7363.2,
+   "spread_pct": 0.17247935680138823,
+   "recall_by_pass": [
+    0.9849,
+    0.9847,
+    0.9857
+   ],
+   "p99_ms_median": 3.0270749900000005
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    6981.2,
+    6910.8,
+    6947.4
+   ],
+   "qps_median": 6947.4,
+   "spread_pct": 1.0133287272936586,
+   "recall_by_pass": [
+    0.9856,
+    0.9852,
+    0.9863
+   ],
+   "p99_ms_median": 3.2394658
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    10430.8,
+    10411.3,
+    10300.2
+   ],
+   "qps_median": 10411.3,
+   "spread_pct": 1.2544062701103469,
+   "recall_by_pass": [
+    0.9856,
+    0.9857,
+    0.985
+   ],
+   "p99_ms_median": 13.400115000000003
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    10588.3,
+    10613.1,
+    10642.9
+   ],
+   "qps_median": 10613.1,
+   "spread_pct": 0.5144585465132747,
+   "recall_by_pass": [
+    0.9849,
+    0.9847,
+    0.9857
+   ],
+   "p99_ms_median": 13.569475999999998
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    9963.8,
+    10063.1,
+    9979.9
+   ],
+   "qps_median": 9979.9,
+   "spread_pct": 0.9949999498993085,
+   "recall_by_pass": [
+    0.9856,
+    0.9852,
+    0.9863
+   ],
+   "p99_ms_median": 13.9202104
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 default",
+   "ef": 64,
+   "clients": 100,
+   "qps_pass_medians": [
+    53896.3,
+    53152.0,
+    53638.0
+   ],
+   "qps_median": 53638.0,
+   "spread_pct": 1.3876356314553169,
+   "recall_by_pass": [
+    0.9478,
+    0.9479,
+    0.9479
+   ],
+   "p99_ms_median": 2.9890552
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 --threads 32",
+   "ef": 64,
+   "clients": 100,
+   "qps_pass_medians": [
+    53693.1,
+    55193.3,
+    55224.9
+   ],
+   "qps_median": 55193.3,
+   "spread_pct": 2.7753368615393588,
+   "recall_by_pass": [
+    0.9479,
+    0.948,
+    0.9478
+   ],
+   "p99_ms_median": 3.16491560000001
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.2.2 default",
+   "ef": 64,
+   "clients": 100,
+   "qps_pass_medians": [
+    37617.0,
+    37888.4,
+    37683.5
+   ],
+   "qps_median": 37683.5,
+   "spread_pct": 0.7202091100879734,
+   "recall_by_pass": [
+    0.948,
+    0.9478,
+    0.9478
+   ],
+   "p99_ms_median": 3.64552701
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    50697.5,
+    49961.5,
+    50902.4
+   ],
+   "qps_median": 50697.5,
+   "spread_pct": 1.8559100547364298,
+   "recall_by_pass": [
+    0.9647,
+    0.9647,
+    0.9647
+   ],
+   "p99_ms_median": 2.8759392
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    52223.7,
+    53195.4,
+    52718.2
+   ],
+   "qps_median": 52718.2,
+   "spread_pct": 1.8431964672542014,
+   "recall_by_pass": [
+    0.9648,
+    0.9648,
+    0.9648
+   ],
+   "p99_ms_median": 2.9973420000000006
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    33824.9,
+    33955.8,
+    33468.5
+   ],
+   "qps_median": 33824.9,
+   "spread_pct": 1.440654665645731,
+   "recall_by_pass": [
+    0.9648,
+    0.9648,
+    0.9647
+   ],
+   "p99_ms_median": 3.899258390000001
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 default",
+   "ef": 256,
+   "clients": 100,
+   "qps_pass_medians": [
+    38888.2,
+    38332.0,
+    38171.9
+   ],
+   "qps_median": 38332.0,
+   "spread_pct": 1.868673692998006,
+   "recall_by_pass": [
+    0.9908,
+    0.9908,
+    0.9908
+   ],
+   "p99_ms_median": 3.46025559
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 --threads 32",
+   "ef": 256,
+   "clients": 100,
+   "qps_pass_medians": [
+    40241.0,
+    40931.7,
+    40878.0
+   ],
+   "qps_median": 40878.0,
+   "spread_pct": 1.6896619208376071,
+   "recall_by_pass": [
+    0.9908,
+    0.9908,
+    0.9908
+   ],
+   "p99_ms_median": 3.43439219
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.2.2 default",
+   "ef": 256,
+   "clients": 100,
+   "qps_pass_medians": [
+    23064.7,
+    23506.5,
+    23117.1
+   ],
+   "qps_median": 23117.1,
+   "spread_pct": 1.9111393730182389,
+   "recall_by_pass": [
+    0.9908,
+    0.9908,
+    0.9908
+   ],
+   "p99_ms_median": 5.891951410000002
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 default",
+   "ef": 512,
+   "clients": 100,
+   "qps_pass_medians": [
+    26490.2,
+    26289.9,
+    26371.9
+   ],
+   "qps_median": 26371.9,
+   "spread_pct": 0.7595205502826845,
+   "recall_by_pass": [
+    0.9983,
+    0.9983,
+    0.9983
+   ],
+   "p99_ms_median": 5.119897410000001
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 --threads 32",
+   "ef": 512,
+   "clients": 100,
+   "qps_pass_medians": [
+    27333.2,
+    27860.2,
+    27815.1
+   ],
+   "qps_median": 27815.1,
+   "spread_pct": 1.8946543424255171,
+   "recall_by_pass": [
+    0.9983,
+    0.9983,
+    0.9983
+   ],
+   "p99_ms_median": 4.994255010000001
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.2.2 default",
+   "ef": 512,
+   "clients": 100,
+   "qps_pass_medians": [
+    14769.4,
+    14820.5,
+    15031.6
+   ],
+   "qps_median": 14820.5,
+   "spread_pct": 1.7691710805978256,
+   "recall_by_pass": [
+    0.9983,
+    0.9983,
+    0.9983
+   ],
+   "p99_ms_median": 9.322441010000002
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 default",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    446.8,
+    444.5,
+    450.5
+   ],
+   "qps_median": 446.8,
+   "spread_pct": 1.342882721575649,
+   "recall_by_pass": [
+    0.9465,
+    0.9461,
+    0.944
+   ],
+   "p99_ms_median": 2.8604603999999996
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 --threads 32",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    454.1,
+    430.2,
+    442.2
+   ],
+   "qps_median": 442.2,
+   "spread_pct": 5.4047942107643685,
+   "recall_by_pass": [
+    0.9443,
+    0.9454,
+    0.9446
+   ],
+   "p99_ms_median": 2.9231871999999997
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.2.2 default",
+   "ef": 64,
+   "clients": 1,
+   "qps_pass_medians": [
+    382.1,
+    382.3,
+    387.7
+   ],
+   "qps_median": 382.3,
+   "spread_pct": 1.4648182055976893,
+   "recall_by_pass": [
+    0.946,
+    0.9449,
+    0.9466
+   ],
+   "p99_ms_median": 3.3630929999999997
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    380.3,
+    388.5,
+    391.4
+   ],
+   "qps_median": 388.5,
+   "spread_pct": 2.8571428571428483,
+   "recall_by_pass": [
+    0.9613,
+    0.9613,
+    0.96
+   ],
+   "p99_ms_median": 3.33588139
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    388.3,
+    380.2,
+    388.7
+   ],
+   "qps_median": 388.3,
+   "spread_pct": 2.189029101210404,
+   "recall_by_pass": [
+    0.9608,
+    0.9607,
+    0.9605
+   ],
+   "p99_ms_median": 3.3974657999999995
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 1,
+   "qps_pass_medians": [
+    332.9,
+    327.9,
+    332.0
+   ],
+   "qps_median": 332.0,
+   "spread_pct": 1.5060240963855422,
+   "recall_by_pass": [
+    0.9604,
+    0.9601,
+    0.9616
+   ],
+   "p99_ms_median": 3.972644
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 default",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    248.8,
+    244.2,
+    251.9
+   ],
+   "qps_median": 248.8,
+   "spread_pct": 3.0948553054662447,
+   "recall_by_pass": [
+    0.9828,
+    0.9828,
+    0.983
+   ],
+   "p99_ms_median": 5.4277574
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 --threads 32",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    247.5,
+    251.8,
+    247.2
+   ],
+   "qps_median": 247.5,
+   "spread_pct": 1.8585858585858677,
+   "recall_by_pass": [
+    0.9827,
+    0.9829,
+    0.9827
+   ],
+   "p99_ms_median": 5.414076199999999
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.2.2 default",
+   "ef": 256,
+   "clients": 1,
+   "qps_pass_medians": [
+    213.3,
+    211.1,
+    208.9
+   ],
+   "qps_median": 211.1,
+   "spread_pct": 2.0843202273803914,
+   "recall_by_pass": [
+    0.983,
+    0.9825,
+    0.9829
+   ],
+   "p99_ms_median": 6.480457209999999
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    4664.5,
+    4684.1,
+    4742.7
+   ],
+   "qps_median": 4684.1,
+   "spread_pct": 1.6694775944151452,
+   "recall_by_pass": [
+    0.9613,
+    0.9613,
+    0.96
+   ],
+   "p99_ms_median": 4.450291799999999
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    4731.4,
+    4659.7,
+    4715.3
+   ],
+   "qps_median": 4715.3,
+   "spread_pct": 1.5205819354017733,
+   "recall_by_pass": [
+    0.9608,
+    0.9607,
+    0.9605
+   ],
+   "p99_ms_median": 4.459344199999999
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 16,
+   "qps_pass_medians": [
+    4267.3,
+    4286.6,
+    4115.5
+   ],
+   "qps_median": 4267.3,
+   "spread_pct": 4.009561080777081,
+   "recall_by_pass": [
+    0.9604,
+    0.9601,
+    0.9616
+   ],
+   "p99_ms_median": 5.026285209999999
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    6530.4,
+    6608.3,
+    6581.7
+   ],
+   "qps_median": 6581.7,
+   "spread_pct": 1.183584788124657,
+   "recall_by_pass": [
+    0.9613,
+    0.9613,
+    0.96
+   ],
+   "p99_ms_median": 20.88293521
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 --threads 32",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    6812.8,
+    6712.2,
+    6732.1
+   ],
+   "qps_median": 6732.1,
+   "spread_pct": 1.4943331204230532,
+   "recall_by_pass": [
+    0.9608,
+    0.9607,
+    0.9605
+   ],
+   "p99_ms_median": 21.465738599999995
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.2.2 default",
+   "ef": 128,
+   "clients": 100,
+   "qps_pass_medians": [
+    6261.7,
+    6218.8,
+    6099.9
+   ],
+   "qps_median": 6218.8,
+   "spread_pct": 2.601788126326625,
+   "recall_by_pass": [
+    0.9604,
+    0.9601,
+    0.9616
+   ],
+   "p99_ms_median": 21.8236568
+  }
+ ],
+ "ingest_memory": [
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 default",
+   "ingest_s_by_pass": [
+    10.897,
+    11.465,
+    10.974
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    20264.053891531876,
+    20238.13724072312,
+    20243.554405328257
+   ],
+   "peak_rss_bytes_by_pass": [
+    2146050048,
+    2145488896,
+    2144956416
+   ],
+   "after_delete_rss_bytes_pass3": 110022656
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.3.0 --threads 32",
+   "ingest_s_by_pass": [
+    10.919,
+    10.993,
+    10.782
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    20266.89887725975,
+    20224.22409134158,
+    20252.98572787821
+   ],
+   "peak_rss_bytes_by_pass": [
+    2148007936,
+    2143608832,
+    2146410496
+   ],
+   "after_delete_rss_bytes_pass3": 117764096
+  },
+  {
+   "dataset": "h-and-m",
+   "config": "1.2.2 default",
+   "ingest_s_by_pass": [
+    15.443999999999999,
+    15.415000000000001,
+    15.538
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    22074.361179828735,
+    22099.65427212179,
+    22099.03071360609
+   ],
+   "peak_rss_bytes_by_pass": [
+    2349404160,
+    2352467968,
+    2351730688
+   ],
+   "after_delete_rss_bytes_pass3": 1379360768
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 default",
+   "ingest_s_by_pass": [
+    8.943,
+    8.729000000000001,
+    9.022
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    13398.26176,
+    13398.69184,
+    13395.43552
+   ],
+   "peak_rss_bytes_by_pass": [
+    1343221760,
+    1343217664,
+    1342943232
+   ],
+   "after_delete_rss_bytes_pass3": 71241728
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.3.0 --threads 32",
+   "ingest_s_by_pass": [
+    8.734,
+    9.066,
+    8.955
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    13398.1184,
+    13402.5216,
+    13395.02592
+   ],
+   "peak_rss_bytes_by_pass": [
+    1343578112,
+    1343672320,
+    1343516672
+   ],
+   "after_delete_rss_bytes_pass3": 71512064
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "config": "1.2.2 default",
+   "ingest_s_by_pass": [
+    12.202,
+    12.488,
+    12.146999999999998
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    13423.94368,
+    13425.78688,
+    13426.85184
+   ],
+   "peak_rss_bytes_by_pass": [
+    1347588096,
+    1347166208,
+    1347526656
+   ],
+   "after_delete_rss_bytes_pass3": 697352192
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 default",
+   "ingest_s_by_pass": [
+    23.477,
+    22.912,
+    22.913999999999998
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    994.6430849149228,
+    994.4752322321493,
+    994.8368941981253
+   ],
+   "peak_rss_bytes_by_pass": [
+    1178517504,
+    1178148864,
+    1178583040
+   ],
+   "after_delete_rss_bytes_pass3": 109039616
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.3.0 --threads 32",
+   "ingest_s_by_pass": [
+    23.41,
+    22.729,
+    23.293
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    995.6986533323644,
+    995.2175910044157,
+    995.466774368533
+   ],
+   "peak_rss_bytes_by_pass": [
+    1179668480,
+    1179262976,
+    1179353088
+   ],
+   "after_delete_rss_bytes_pass3": 111923200
+  },
+  {
+   "dataset": "glove-25",
+   "config": "1.2.2 default",
+   "ingest_s_by_pass": [
+    32.165000000000006,
+    32.385000000000005,
+    32.449999999999996
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    1139.2490363443103,
+    1139.6989507517444,
+    1140.3184482819806
+   ],
+   "peak_rss_bytes_by_pass": [
+    1350455296,
+    1350881280,
+    1351651328
+   ],
+   "after_delete_rss_bytes_pass3": 1112924160
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 default",
+   "ingest_s_by_pass": [
+    163.845,
+    163.112,
+    163.709
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    13100.197029029028,
+    13100.397933933935,
+    13100.67674074074
+   ],
+   "peak_rss_bytes_by_pass": [
+    13097148416,
+    13097283584,
+    13097103360
+   ],
+   "after_delete_rss_bytes_pass3": 192880640
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.3.0 --threads 32",
+   "ingest_s_by_pass": [
+    163.48700000000002,
+    164.378,
+    163.819
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    13100.947347347348,
+    13099.84032032032,
+    13100.459435435436
+   ],
+   "peak_rss_bytes_by_pass": [
+    13097713664,
+    13097496576,
+    13097152512
+   ],
+   "after_delete_rss_bytes_pass3": 147275776
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "config": "1.2.2 default",
+   "ingest_s_by_pass": [
+    231.794,
+    232.15599999999998,
+    232.667
+   ],
+   "rss_bytes_per_vector_by_pass": [
+    13219.317237237237,
+    13219.239335335335,
+    13217.574694694695
+   ],
+   "peak_rss_bytes_by_pass": [
+    13215838208,
+    13215432704,
+    13214121984
+   ],
+   "after_delete_rss_bytes_pass3": 11395272704
+  }
+ ],
+ "comparison_1.3.0_default_vs_1.2.2": [
+  {
+   "dataset": "h-and-m",
+   "ef": 64,
+   "clients": 1,
+   "qps_1.3.0_default": 280.7,
+   "qps_1.3.0_threads32": 278.3,
+   "qps_1.2.2": 271.5,
+   "ratio_default": 1.0338858195211786,
+   "ratio_threads32": 1.0250460405156538,
+   "spread_pct_1.3.0_default": 0.641254007837553,
+   "spread_pct_1.2.2": 4.567219152854504
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 1,
+   "qps_1.3.0_default": 243.9,
+   "qps_1.3.0_threads32": 240.3,
+   "qps_1.2.2": 233.7,
+   "ratio_default": 1.043645699614891,
+   "ratio_threads32": 1.0282413350449295,
+   "spread_pct_1.3.0_default": 1.3530135301352944,
+   "spread_pct_1.2.2": 1.9255455712451863
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 256,
+   "clients": 1,
+   "qps_1.3.0_default": 208.4,
+   "qps_1.3.0_threads32": 205.1,
+   "qps_1.2.2": 201.9,
+   "ratio_default": 1.032194155522536,
+   "ratio_threads32": 1.0158494304110945,
+   "spread_pct_1.3.0_default": 2.9750479846449083,
+   "spread_pct_1.2.2": 0.7924715205547413
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 16,
+   "qps_1.3.0_default": 3041.8,
+   "qps_1.3.0_threads32": 3058.0,
+   "qps_1.2.2": 2947.8,
+   "ratio_default": 1.031888187801072,
+   "ratio_threads32": 1.0373838116561502,
+   "spread_pct_1.3.0_default": 0.27943980537839436,
+   "spread_pct_1.2.2": 1.865798222403148
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 100,
+   "qps_1.3.0_default": 4498.9,
+   "qps_1.3.0_threads32": 4594.7,
+   "qps_1.2.2": 4388.2,
+   "ratio_default": 1.0252267444510277,
+   "ratio_threads32": 1.0470580192333987,
+   "spread_pct_1.3.0_default": 0.9535664273488995,
+   "spread_pct_1.2.2": 0.49678683742765106
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 64,
+   "clients": 1,
+   "qps_1.3.0_default": 965.6,
+   "qps_1.3.0_threads32": 928.3,
+   "qps_1.2.2": 838.4,
+   "ratio_default": 1.1517175572519085,
+   "ratio_threads32": 1.1072280534351144,
+   "spread_pct_1.3.0_default": 5.871996685998336,
+   "spread_pct_1.2.2": 7.52624045801527
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 1,
+   "qps_1.3.0_default": 618.0,
+   "qps_1.3.0_threads32": 616.8,
+   "qps_1.2.2": 571.2,
+   "ratio_default": 1.0819327731092436,
+   "ratio_threads32": 1.0798319327731092,
+   "spread_pct_1.3.0_default": 1.828478964401287,
+   "spread_pct_1.2.2": 3.5364145658263184
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 256,
+   "clients": 1,
+   "qps_1.3.0_default": 377.4,
+   "qps_1.3.0_threads32": 380.3,
+   "qps_1.2.2": 348.8,
+   "ratio_default": 1.0819954128440366,
+   "ratio_threads32": 1.090309633027523,
+   "spread_pct_1.3.0_default": 2.0137784843667257,
+   "spread_pct_1.2.2": 3.870412844036697
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 16,
+   "qps_1.3.0_default": 7411.6,
+   "qps_1.3.0_threads32": 7363.2,
+   "qps_1.2.2": 6947.4,
+   "ratio_default": 1.066816362955926,
+   "ratio_threads32": 1.0598497279557821,
+   "spread_pct_1.3.0_default": 1.175184845377521,
+   "spread_pct_1.2.2": 1.0133287272936586
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 100,
+   "qps_1.3.0_default": 10411.3,
+   "qps_1.3.0_threads32": 10613.1,
+   "qps_1.2.2": 9979.9,
+   "ratio_default": 1.0432268860409422,
+   "ratio_threads32": 1.0634475295343642,
+   "spread_pct_1.3.0_default": 1.2544062701103469,
+   "spread_pct_1.2.2": 0.9949999498993085
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 64,
+   "clients": 100,
+   "qps_1.3.0_default": 53638.0,
+   "qps_1.3.0_threads32": 55193.3,
+   "qps_1.2.2": 37683.5,
+   "ratio_default": 1.4233815861053245,
+   "ratio_threads32": 1.4646542916661138,
+   "spread_pct_1.3.0_default": 1.3876356314553169,
+   "spread_pct_1.2.2": 0.7202091100879734
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 128,
+   "clients": 100,
+   "qps_1.3.0_default": 50697.5,
+   "qps_1.3.0_threads32": 52718.2,
+   "qps_1.2.2": 33824.9,
+   "ratio_default": 1.4988218738266779,
+   "ratio_threads32": 1.558561887840023,
+   "spread_pct_1.3.0_default": 1.8559100547364298,
+   "spread_pct_1.2.2": 1.440654665645731
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 256,
+   "clients": 100,
+   "qps_1.3.0_default": 38332.0,
+   "qps_1.3.0_threads32": 40878.0,
+   "qps_1.2.2": 23117.1,
+   "ratio_default": 1.6581664655168686,
+   "ratio_threads32": 1.7683013872847373,
+   "spread_pct_1.3.0_default": 1.868673692998006,
+   "spread_pct_1.2.2": 1.9111393730182389
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 512,
+   "clients": 100,
+   "qps_1.3.0_default": 26371.9,
+   "qps_1.3.0_threads32": 27815.1,
+   "qps_1.2.2": 14820.5,
+   "ratio_default": 1.7794203974224891,
+   "ratio_threads32": 1.8767990283728617,
+   "spread_pct_1.3.0_default": 0.7595205502826845,
+   "spread_pct_1.2.2": 1.7691710805978256
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "ef": 64,
+   "clients": 1,
+   "qps_1.3.0_default": 446.8,
+   "qps_1.3.0_threads32": 442.2,
+   "qps_1.2.2": 382.3,
+   "ratio_default": 1.1687156683233062,
+   "ratio_threads32": 1.1566832330630394,
+   "spread_pct_1.3.0_default": 1.342882721575649,
+   "spread_pct_1.2.2": 1.4648182055976893
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "ef": 128,
+   "clients": 1,
+   "qps_1.3.0_default": 388.5,
+   "qps_1.3.0_threads32": 388.3,
+   "qps_1.2.2": 332.0,
+   "ratio_default": 1.1701807228915662,
+   "ratio_threads32": 1.169578313253012,
+   "spread_pct_1.3.0_default": 2.8571428571428483,
+   "spread_pct_1.2.2": 1.5060240963855422
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "ef": 256,
+   "clients": 1,
+   "qps_1.3.0_default": 248.8,
+   "qps_1.3.0_threads32": 247.5,
+   "qps_1.2.2": 211.1,
+   "ratio_default": 1.1785883467550924,
+   "ratio_threads32": 1.1724301279014686,
+   "spread_pct_1.3.0_default": 3.0948553054662447,
+   "spread_pct_1.2.2": 2.0843202273803914
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "ef": 128,
+   "clients": 16,
+   "qps_1.3.0_default": 4684.1,
+   "qps_1.3.0_threads32": 4715.3,
+   "qps_1.2.2": 4267.3,
+   "ratio_default": 1.0976730016638157,
+   "ratio_threads32": 1.1049844163756943,
+   "spread_pct_1.3.0_default": 1.6694775944151452,
+   "spread_pct_1.2.2": 4.009561080777081
+  },
+  {
+   "dataset": "dbpedia-1M",
+   "ef": 128,
+   "clients": 100,
+   "qps_1.3.0_default": 6581.7,
+   "qps_1.3.0_threads32": 6732.1,
+   "qps_1.2.2": 6218.8,
+   "ratio_default": 1.0583553097060525,
+   "ratio_threads32": 1.0825400398790763,
+   "spread_pct_1.3.0_default": 1.183584788124657,
+   "spread_pct_1.2.2": 2.601788126326625
+  }
+ ],
+ "memory_after_delete": {
+  "1.2.2": {
+   "peak_gib": 12.297496795654297,
+   "plus5s": 10.644298553466797,
+   "plus30s": 10.58529281616211,
+   "plus45s": 10.585296630859375,
+   "plus60s": 10.58530044555664,
+   "after_purge": 0.05812835693359375
+  },
+  "1.3.0": {
+   "peak_gib": 12.187705993652344,
+   "plus5s": 3.244121551513672,
+   "plus30s": 0.12816619873046875,
+   "plus45s": 0.1281890869140625,
+   "plus60s": 0.12820816040039062,
+   "after_purge": 0.12791824340820312
+  }
+ },
+ "worker_count_search": [
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 16,
+   "workers": 16,
+   "session": "earlier",
+   "qps_by_pass": [
+    3023.5,
+    2911.8
+   ],
+   "qps_1.2.2_same_session": [
+    2998.1,
+    3012.8
+   ]
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 16,
+   "workers": 30,
+   "config": "1.3.0 default",
+   "session": "main",
+   "qps_by_pass": [
+    3044.1,
+    3035.6,
+    3041.8
+   ]
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 16,
+   "workers": 32,
+   "config": "1.3.0 --threads 32",
+   "session": "main",
+   "qps_by_pass": [
+    3034.7,
+    3058.0,
+    3062.5
+   ]
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 16,
+   "workers": 30,
+   "config": "1.2.2 default",
+   "session": "main",
+   "qps_by_pass": [
+    2992.8,
+    2937.8,
+    2947.8
+   ]
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 100,
+   "workers": 16,
+   "session": "earlier",
+   "qps_by_pass": [
+    3086.9,
+    3105.5
+   ],
+   "qps_1.2.2_same_session": [
+    4413.4,
+    4459.4
+   ]
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.3.0 default",
+   "session": "main",
+   "qps_by_pass": [
+    4516.2,
+    4498.9,
+    4473.3
+   ]
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 100,
+   "workers": 32,
+   "config": "1.3.0 --threads 32",
+   "session": "main",
+   "qps_by_pass": [
+    4585.9,
+    4594.7,
+    4606.8
+   ]
+  },
+  {
+   "dataset": "h-and-m",
+   "ef": 128,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.2.2 default",
+   "session": "main",
+   "qps_by_pass": [
+    4391.6,
+    4369.8,
+    4388.2
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 16,
+   "workers": 16,
+   "session": "earlier",
+   "qps_by_pass": [
+    6997.9,
+    7233.6
+   ],
+   "qps_1.2.2_same_session": [
+    7002.3,
+    7082.5
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 16,
+   "workers": 30,
+   "config": "1.3.0 default",
+   "session": "main",
+   "qps_by_pass": [
+    7411.6,
+    7419.6,
+    7332.5
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 16,
+   "workers": 32,
+   "config": "1.3.0 --threads 32",
+   "session": "main",
+   "qps_by_pass": [
+    7363.2,
+    7359.7,
+    7372.4
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 16,
+   "workers": 30,
+   "config": "1.2.2 default",
+   "session": "main",
+   "qps_by_pass": [
+    6981.2,
+    6910.8,
+    6947.4
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 100,
+   "workers": 16,
+   "session": "earlier",
+   "qps_by_pass": [
+    7530.8,
+    7525.7
+   ],
+   "qps_1.2.2_same_session": [
+    10041.6,
+    10017.8
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.3.0 default",
+   "session": "main",
+   "qps_by_pass": [
+    10430.8,
+    10411.3,
+    10300.2
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 100,
+   "workers": 32,
+   "config": "1.3.0 --threads 32",
+   "session": "main",
+   "qps_by_pass": [
+    10588.3,
+    10613.1,
+    10642.9
+   ]
+  },
+  {
+   "dataset": "dbpedia-100K",
+   "ef": 128,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.2.2 default",
+   "session": "main",
+   "qps_by_pass": [
+    9963.8,
+    10063.1,
+    9979.9
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 64,
+   "clients": 100,
+   "workers": 16,
+   "session": "earlier",
+   "qps_by_pass": [
+    28683.9,
+    28720.0
+   ],
+   "qps_1.2.2_same_session": [
+    38198.2,
+    36792.4
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 64,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.3.0 default",
+   "session": "main",
+   "qps_by_pass": [
+    53896.3,
+    53152.0,
+    53638.0
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 64,
+   "clients": 100,
+   "workers": 32,
+   "config": "1.3.0 --threads 32",
+   "session": "main",
+   "qps_by_pass": [
+    53693.1,
+    55193.3,
+    55224.9
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 64,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.2.2 default",
+   "session": "main",
+   "qps_by_pass": [
+    37617.0,
+    37888.4,
+    37683.5
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 128,
+   "clients": 100,
+   "workers": 16,
+   "session": "earlier",
+   "qps_by_pass": [
+    26792.1,
+    27221.1
+   ],
+   "qps_1.2.2_same_session": [
+    34050.6,
+    33096.0
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 128,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.3.0 default",
+   "session": "main",
+   "qps_by_pass": [
+    50697.5,
+    49961.5,
+    50902.4
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 128,
+   "clients": 100,
+   "workers": 32,
+   "config": "1.3.0 --threads 32",
+   "session": "main",
+   "qps_by_pass": [
+    52223.7,
+    53195.4,
+    52718.2
+   ]
+  },
+  {
+   "dataset": "glove-25",
+   "ef": 128,
+   "clients": 100,
+   "workers": 30,
+   "config": "1.2.2 default",
+   "session": "main",
+   "qps_by_pass": [
+    33824.9,
+    33955.8,
+    33468.5
+   ]
+  }
+ ],
+ "starts": {
+  "1.3.0 default": {
+   "starts": 13,
+   "banner_workers": [
+    30
+   ],
+   "threads_named_kividb": [
+    44
+   ],
+   "all_threads": [
+    49
+   ]
+  },
+  "1.3.0 --threads 32": {
+   "starts": 12,
+   "banner_workers": [
+    32
+   ],
+   "threads_named_kividb": [
+    46
+   ],
+   "all_threads": [
+    51
+   ]
+  },
+  "1.2.2 default": {
+   "starts": 13,
+   "banner_workers": [
+    30
+   ],
+   "threads_named_kividb": [
+    44
+   ],
+   "all_threads": [
+    47
+   ]
+  }
+ }
+}
