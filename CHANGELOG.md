@@ -2642,11 +2642,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   member, up to 64 members, and the counted tree past that (a tree brought
   down to 32 members is an array again). The tree's smallest form is 1,824
   bytes whatever the set holds. Measured on an Azure D4s_v5, 100,000 keys,
-  RSS after the load, v1.2.2 / master before this change / now: 10 members
-  of 100 bytes 218 / 347 / 194 MiB, one member of 100 bytes 70 / 217 / 51,
-  32 members 722 / 624 / 514, 10 members of 2,048 bytes 2,071 / 2,258 /
-  2,105. `ZADD`, `ZINCRBY`, `ZRANGE`, `ZRANK` and `ZSCORE` at 100 bytes and
-  2 KB, pipeline 1 and 16, 0.98-1.04x of master before this change.
+  RSS after the load, 1.2.2 / now: 10 members of 100 bytes 218 / 194 MiB,
+  one member of 100 bytes 70 / 51, 32 members 722 / 514, 10 members of
+  2,048 bytes 2,071 / 2,105. `ZADD`, `ZINCRBY`, `ZRANGE`, `ZRANK` and
+  `ZSCORE` at 100 bytes and 2 KB, pipeline 1 and 16, run at 0.98-1.04x of
+  their rate with the tree alone.
   Replies, snapshots, the AOF and replication are unchanged. Method and
   numbers: `benchmarks/1.3.0/zset-memory/`.
 
