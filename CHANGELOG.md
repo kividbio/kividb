@@ -7,6 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-14
+
+See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before upgrading.
+
 ### Upgrading
 
 - **Update kividb-operator to 0.7.2 before upgrading masters to 1.3.0.** A
