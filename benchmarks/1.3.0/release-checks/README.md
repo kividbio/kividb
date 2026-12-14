@@ -31,6 +31,10 @@ The published 1.3.0 engine images, upgraded from 1.2.2 under load, then switchov
 
 No row of 1.3.0 is below 1.2.2 by more than the pass spread. At 100 clients, ef 128: h-and-m 4,499 q/s against 4,388, dbpedia-100K 10,411 against 9,980, glove-25 50,698 against 33,825, dbpedia-1M 6,582 against 6,219. dbpedia-1M ingest takes 163.7 s against 232.2 s; RSS 45 s after deleting every vector is 0.18 GiB against 10.61 GiB. Recall differs by at most 0.0012 between the builds. Redis and Dragonfly were not run. Machines: `Standard_D32ps_v5` (32 vCPU arm64) server, `Standard_D16ps_v5` client, swedencentral. Directory: [vector](vector/README.md).
 
+## AWS bare metal
+
+[baremetal](baremetal/README.md): two `c7gn.metal`, the server confined to 32 cores, 10M keys of 100 B, 4 rounds, commit `957b0f11` against 1.2.2. With `--threads 32`: `GET` at pipeline 16 21.88M ops/s against 21.46M (+2.0%), `SET` at pipeline 16 18.71M against 19.01M (-1.6%), p99 0.359 ms and 0.439 ms. With the default 30 workers: 21.25M and 17.79M.
+
 ## Azure D32s_v5 throughput
 
 A cloud VM run: one `Standard_D32s_v5` server and one `Standard_D32s_v5` load generator in westus2, 10M keys of 100 B, memtier_benchmark 60 threads, 3 rounds. The network path of the VM caps the result, so it does not rank the engines on cores and is not a bare-metal or headline number. `GET` at pipeline 16: 5.70M ops/s on 1.3.0 (`--threads 32`), 5.66M on 1.2.2, 6.01M on Redis Cluster, 5.85M on Garnet, 4.80M on Dragonfly, 1.47M on Redis. `SET` at pipeline 16: 5.46M, 5.49M, 5.94M, 5.61M, 4.55M, 1.14M. Directory: [azure-d32](azure-d32/README.md).

@@ -5,7 +5,7 @@ Every number from the 1.3.0 benchmarks and release checks in one file, against 1
 Each check's README has the harness, the exact flags, the raw data and how to run it again; this report links to them. The index of the checks is [release-checks/README.md](release-checks/README.md). Sections for which 1.3.0 has no measurement yet say so in one line.
 
 **What was measured.**
-- **The build.** 1.3.0 is commit `957b0f11`. The vector check (section 5) and 13 search and vector suites of the release gate (section 7) ran on the published binaries of that commit.
+- **The build.** 1.3.0 is commit `957b0f11`. The bare-metal run (section 1), the vector check (section 5) and 13 search and vector suites of the release gate (section 7) ran on the published binaries of that commit.
 - **The earlier commit.** The other checks (the Azure D32s_v5 throughput run, memory and snapshots, the other 51 gate suites, the functional checks and the operator run on AKS) ran on commit `d013eed5`. The only source change between `d013eed5` and `957b0f11` is one search filter-set commit (`3e3a0c40`: `src/vector/postings.rs` and `src/commands/search.rs`) plus the version line.
 - **The baseline.** 1.2.2, the published release, on the same machines in the same session.
 
@@ -31,6 +31,8 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 
 | | KiviDB 1.3.0 | KiviDB 1.2.2 | Best other | Redis |
 |---|---|---|---|---|
+| `GET` 100 B, pipeline 16, AWS c7gn.metal, 32 cores | 21.88M ops/s | 21.46M | Garnet 20.51M | 2.39M |
+| `SET` 100 B, pipeline 16, AWS c7gn.metal, 32 cores | 18.71M ops/s | 19.01M | Garnet 20.05M | 1.97M |
 | `GET` 100 B, pipeline 16, Azure D32s_v5 (network-capped) | 5.70M ops/s | 5.66M | Redis Cluster 6.01M | 1.47M |
 | `SET` 100 B, pipeline 16, Azure D32s_v5 (network-capped) | 5.46M ops/s | 5.49M | Redis Cluster 5.94M | 1.14M |
 | `GET` 100 B, no pipelining, Azure D32s_v5 | 1.37M ops/s | 1.33M | Garnet 1.37M | 0.89M |
@@ -46,7 +48,7 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 | Redis Tcl suite, per unit (`io_uring` / `tokio`) | 2694/8, 2696/6 | 2698/5, 2700/3 | | |
 | Operator on AKS, 28 scenarios | 0 acknowledged writes not found in 4,439,229 read back | | | |
 
-The D32s_v5 rows are a cloud VM whose network path caps the result. They are not the bare-metal headline numbers; those are not measured yet for 1.3.0 (section 1).
+The D32s_v5 rows are a cloud VM whose network path caps the result. The c7gn.metal rows are the bare-metal headline numbers (section 1); their Garnet and Redis columns are the 2026-11-10 session.
 
 ## Hardware
 
@@ -67,7 +69,19 @@ From [azure-d32](release-checks/azure-d32/README.md), commit `d013eed5`, with 1.
 
 ### Bare-metal headline throughput against Dragonfly, Redis and Garnet
 
-Not measured yet for 1.3.0.
+From [baremetal](release-checks/baremetal/README.md), commit `957b0f11`: two AWS `c7gn.metal` (64 vCPU Graviton3) in one cluster placement group, the server confined to 32 cores, memtier_benchmark 2.5.2 with 60 threads, 10M keys of 100 B, 30 s a scenario, median of 4 rounds. KiviDB 1.2.2 ran in the same session. Garnet, Dragonfly and Redis were not run again: their columns are the 2026-11-10 session on the same instance type, placement, memtier build and launch commands ([benchmarks/1.2.1](../1.2.1/release-checks/baremetal/README.md)).
+
+| | KiviDB 1.3.0, `--threads 32` | KiviDB 1.3.0, default (30 workers) | KiviDB 1.2.2, `--threads 32` | Garnet 2.2.5 | Dragonfly 2.0.2 | Redis 8.10.3 |
+|---|---:|---:|---:|---:|---:|---:|
+| `GET`, pipeline 16 | **21.88M** | 21.25M | 21.46M | 20.51M | 9.01M | 2.39M |
+| `SET`, pipeline 16 | 18.71M | 17.79M | 19.01M | **20.05M** | 8.28M | 1.97M |
+| `GET`, no pipelining | 3.06M | **3.28M** | 3.26M | 2.78M | 3.16M | 1.27M |
+| `SET`, no pipelining | **3.36M** | 3.21M | 3.24M | 2.89M | 3.20M | 1.24M |
+| p99 `GET` / `SET`, pipeline 16 | **0.36 / 0.44 ms** | 0.36 / 0.46 | 0.36 / 0.43 | 0.91 / 1.02 | 0.90 / 1.10 | 2.25 / 2.69 |
+
+- `GET` at pipeline 16 is 2.0% above 1.2.2 and `SET` at pipeline 16 is 1.6% below it; the four `SET` rounds of 1.3.0 (18.55-18.83M) are all under the lowest round of 1.2.2 (18.87M).
+- The rows without pipelining vary by 8 to 13% from round to round in each build, so their differences are inside the spread.
+- With no `--threads`, 1.3.0 starts 30 workers on the 32 cores (the available CPUs minus 2): 97.1% of the 32-worker `GET` throughput at pipeline 16 and 95.1% of the `SET` throughput.
 
 ### Azure D32s_v5 (cloud VM, network-capped; not a bare-metal or headline number)
 
@@ -404,7 +418,8 @@ Each check's README says why.
 
 ## 10. What is not covered
 
-- **Bare-metal throughput** against Dragonfly, Redis and Garnet, 1 KB and 2 KB values, `MGET` and `MSET`, data type throughput and CPU split: not measured yet for 1.3.0 (sections 1 to 3).
+- **Garnet, Dragonfly and Redis on bare metal** were not run again for 1.3.0 (section 1 uses their 2026-11-10 numbers).
+- **1 KB and 2 KB values, `MGET` and `MSET`, data type throughput and CPU split: not measured yet for 1.3.0 (sections 1 to 3).
 - **The cache test (#202)**, **smoke** and **soak**: not measured yet for 1.3.0.
 - **Redis, Dragonfly and Valkey** did not run in the memory and vector checks; Valkey and Garnet appear only in the D32s_v5 throughput run.
 - **The D32s_v5 throughput run** is a cloud VM whose network path caps the result; it does not rank the engines on cores.
