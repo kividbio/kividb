@@ -77,7 +77,7 @@ nodes than an unfiltered one: it walks through max(ef, 64), not charged.
 
 ## Results (2026-12-14, run.sh, one repetition)
 
-Read-only KNN, 100,000 x 32-d, mean of 4 queries (`results/knn.log`):
+Read-only KNN, 100,000 x 32-d, mean of 4 queries (`results/knn.txt`):
 
 | deleted | binary | unfiltered rps | p99 ms | recall | filtered rps | p99 ms | recall |
 |---|---|---|---|---|---|---|---|
@@ -100,7 +100,7 @@ Earlier runs of the same shape on the same VM type, for reference: no
 deleted nodes 18.8-19.6k rps master against 19.6-20.0k pr0; 15% deleted
 18.0-18.8k against 17.8k.
 
-BGSAVE, 200,000 x 128-d, 19% deleted, 3 rounds (`results/bgsave-*.log`):
+BGSAVE, 200,000 x 128-d, 19% deleted, 3 rounds (`results/bgsave-*.txt`):
 
 | binary | wall time s | longest DEL during it, ms | longest DEL with no save, ms |
 |---|---|---|---|
@@ -111,7 +111,7 @@ BGSAVE, 200,000 x 128-d, 19% deleted, 3 rounds (`results/bgsave-*.log`):
 A DEL of an indexed document waits while its graph is written; pr0 walked
 from each deleted node again for every link to it.
 
-The group of 150 (`reach.py`, `results/reach.log`), own document among
+The group of 150 (`reach.py`, `results/reach.txt`), own document among
 the ten nearest, of 30:
 
 | leave by | EF | master | pr0 | knnfix |
@@ -142,8 +142,9 @@ On one machine, against a build of master of the same toolchain:
 - `bgsave.py`: wall time within 25% of master's, and the longest DEL during
   a save under a second.
 
-Raw rows (`RESULT` JSON lines) are in `results/`: `knn.log`, `reach.log`,
-`bgsave-master.log`, `bgsave-pr0-knnfix.log` (its master rows stop at an
+Raw rows (`RESULT` JSON lines) are in `results/`: `knn.txt`, `reach.txt`,
+`bgsave-master.txt`, `bgsave-pr0-knnfix.txt` (its master rows stop at an
 error of the first `bgsave.py`, which read a save as done before it began;
-master was run again with the fixed script), `tune-1.log` and `tune-2.log`
+master was run again with the fixed script), `tune-1.txt` and `tune-2.txt`
 (the tuning runs, `kividb-exp` being the patched build).
+The scripts write `.log` files; the copies kept here are renamed `.txt`.
