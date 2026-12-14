@@ -178,7 +178,76 @@ The ten search rows of the suite, on `957b0f11` (four filter rows read above the
 
 ### Server CPU per request, split by where it goes
 
-Not measured yet for 1.3.0.
+From [profiling](release-checks/profiling/README.md), commit `957b0f11` (the release binary, profiled as it is) against the 1.2.2 release binary and Redis 8.10.3. Median of 3 rounds, `Standard_D16ps_v5` server (16 vCPU arm64) and a `Standard_D16ps_v5` load generator, 1M keys of 100 B, `perf record -F 499`. KiviDB rows with `--threads 16` use every core; Redis runs with io-threads 8. At pipeline 1 the load generator is 98-99% busy, so read CPU per request there, not ops/s. The machines differ from the 1.2.0 run (x64), so the microseconds are not comparable with the 1.2.0 report.
+
+µs of server CPU per request, all threads, user / kernel in brackets:
+
+| Engine | GET p1 | GET p16 | SET p1 | SET p16 |
+|---|---:|---:|---:|---:|
+| KiviDB 1.3.0, `--threads 16` | 18.57 (3.92 / 14.67) | 2.89 (1.30 / 1.56) | 18.99 (4.40 / 14.70) | 3.32 (1.55 / 1.77) |
+| KiviDB 1.3.0, default workers (14) | 16.76 (3.43 / 13.33) | 2.71 (1.26 / 1.47) | 17.53 (3.86 / 13.65) | 3.13 (1.50 / 1.63) |
+| KiviDB 1.2.2, `--threads 16` | 19.87 (3.65 / 16.22) | 3.00 (1.30 / 1.69) | 19.92 (3.84 / 16.03) | 3.52 (1.55 / 1.95) |
+| KiviDB 1.2.2, default workers (14) | 17.53 (3.15 / 14.38) | 2.87 (1.25 / 1.62) | 17.97 (3.43 / 14.53) | 3.29 (1.50 / 1.76) |
+| Redis 8.10.3, io-threads 8 | 15.13 (3.49 / 11.64) | 3.10 (1.48 / 1.62) | 14.44 (3.31 / 11.08) | 2.73 (1.55 / 1.17) |
+
+1.3.0 uses 2-7% less server CPU per request than 1.2.2 at pipeline 1 and 4-6% less at pipeline 16; the ranges of the three rounds do not overlap on any of the 8 workloads.
+
+**KiviDB 1.3.0, `--threads 16`**
+
+| Where | GET p1 | GET p16 | SET p1 | SET p16 |
+|---|---:|---:|---:|---:|
+| kernel: network I/O (syscalls, io_uring, TCP, softirq) | 14.08 | 1.50 | 14.17 | 1.61 |
+| kernel: thread sleep/wake (futex, scheduler) | 0.55 | 0.08 | 0.56 | 0.15 |
+| memory allocation | 0.06 | 0.03 | 0.06 | 0.03 |
+| locks and atomics | 0.16 | 0.13 | 0.02 | 0.02 |
+| parsing requests | 0.08 | 0.06 | 0.10 | 0.08 |
+| building replies | 0.05 | 0.03 | 0.01 | 0.01 |
+| command execution (lookup, read/write the value) | 1.27 | 0.74 | 1.86 | 1.13 |
+| event loop and connection handling (user space) | 2.28 | 0.32 | 2.25 | 0.29 |
+| **total** | 18.57 | 2.89 | 18.99 | 3.32 |
+
+**KiviDB 1.2.2, `--threads 16`**
+
+| Where | GET p1 | GET p16 | SET p1 | SET p16 |
+|---|---:|---:|---:|---:|
+| kernel: network I/O (syscalls, io_uring, TCP, softirq) | 15.43 | 1.58 | 15.37 | 1.71 |
+| kernel: thread sleep/wake (futex, scheduler) | 0.55 | 0.09 | 0.52 | 0.18 |
+| memory allocation | 0.05 | 0.03 | 0.05 | 0.03 |
+| locks and atomics | 0.17 | 0.13 | 0.04 | 0.03 |
+| parsing requests | 0.12 | 0.06 | 0.12 | 0.08 |
+| building replies | 0.04 | 0.02 | 0.01 | 0.01 |
+| command execution (lookup, read/write the value) | 1.34 | 0.79 | 1.88 | 1.20 |
+| event loop and connection handling (user space) | 2.17 | 0.30 | 1.95 | 0.28 |
+| **total** | 19.87 | 3.00 | 19.92 | 3.52 |
+
+**Redis 8.10.3, io-threads 8**
+
+| Where | GET p1 | GET p16 | SET p1 | SET p16 |
+|---|---:|---:|---:|---:|
+| kernel: network I/O (syscalls, epoll, TCP, softirq) | 10.43 | 1.31 | 9.84 | 1.02 |
+| kernel: thread sleep/wake (futex, scheduler) | 1.08 | 0.23 | 1.12 | 0.09 |
+| memory allocation | 0.11 | 0.09 | 0.16 | 0.14 |
+| locks and atomics | 0.04 | 0.02 | 0.03 | 0.01 |
+| parsing requests | 0.16 | 0.11 | 0.20 | 0.15 |
+| building replies | 0.09 | 0.06 | 0.01 | 0.01 |
+| command execution (lookup, read/write the value) | 0.70 | 0.47 | 1.14 | 0.87 |
+| event loop and connection handling (user space) | 2.47 | 0.78 | 1.91 | 0.41 |
+| **total** | 15.13 | 3.10 | 14.44 | 2.73 |
+
+At pipeline 1 about three quarters of KiviDB's CPU is kernel network I/O; at pipeline 16 it is half, with command execution a quarter to a third. Flamegraphs of each workload are in [profiling/flamegraphs](release-checks/profiling/flamegraphs).
+
+Instructions per command on the same machine type (callgrind, one worker thread, whole server path, aarch64, release binaries, mean of two passes):
+
+| Workload | KiviDB 1.2.2 | KiviDB 1.3.0 | 1.3.0 vs 1.2.2 | Redis 8.10.3 | 1.3.0 vs Redis |
+|---|---:|---:|---:|---:|---:|
+| GET-100 | 3,180 | 3,156 | -0.8% | 4,150 | -24% |
+| SET-100 | 3,852 | 3,812 | -1.0% | 5,510 | -31% |
+| GET-1K | 3,768 | 3,658 | -2.9% | 4,279 | -15% |
+| SET-1K | 3,994 | 3,960 | -0.8% | 5,666 | -30% |
+| MIX-100 | 7,050 | 6,982 | -1.0% | 9,717 | -28% |
+| INCR | 4,409 | 4,380 | -0.6% | 4,550 | -4% |
+| DEL | 4,296 | 4,241 | -1.3% | 4,546 | -7% |
+| GET-100-TTL | 3,236 | 3,225 | -0.3% | 4,184 | -23% |
 
 ## 4. Memory
 
@@ -418,6 +487,7 @@ Each check's README says why.
 - **Bare metal.** `SET` at pipeline 16 is 18.71M against 19.01M for 1.2.2 (-1.6%, every round of 1.3.0 under the lowest of 1.2.2) and against Garnet's 20.05M; with the default 30 workers it is 17.79M.
 - **Azure D32s_v5 throughput.** Redis Cluster (32 primaries) is ahead at pipeline 16 (`GET` 6.01M, `SET` 5.94M against 5.70M and 5.46M) and on `SET` without pipelining (1.86M against 1.36M); Garnet is ahead on `GET` and `SET` at pipeline 16 (5.85M and 5.61M). Dragonfly stores 10M keys of 100 B in 133.8 bytes per key against 143.5.
 - **Memory, 1.3.0 against 1.2.2.** RSS per key at 1M keys of 100 B is 4.6% higher (160.6 against 153.5) and 5.8% higher in the first million of the warefeats cell (157.6 against 149.0); from 5M keys on it is lower. The worst write during `BGSAVE` is 335 ms against 308 ms (+8.7%). The peak RSS while loading a 30M x 1 KB snapshot is 37.98 GiB against 37.05 GiB (+2.5%).
+- **CPU per request.** Redis with io-threads 8 uses less server CPU per request than KiviDB at pipeline 1 (15.13 against 18.57 µs for `GET`, 14.44 against 18.99 for `SET`) and for `SET` at pipeline 16 (2.73 against 3.32). Against 1.2.2, 1.3.0's user-space CPU at pipeline 1 is higher (`SET` 4.40 against 3.84 µs) and its kernel CPU lower; the total is lower.
 - **Idle CPU.** With 11M keys with TTLs 1.3.0 uses 8-10% more idle CPU than 1.2.2 (about 0.13 percentage points of one core).
 - **Vector.** No row of 1.3.0 is below 1.2.2 by more than the pass spread. Redis and Dragonfly were not run.
 - **Redis Tcl suite.** 8 failing tests on `io_uring` and 6 on `tokio`, all entries of the known-failures list; 1.2.2 has 5 and 3.
@@ -426,7 +496,7 @@ Each check's README says why.
 ## 10. What is not covered
 
 - **Garnet, Dragonfly and Redis on bare metal** were not run again for 1.3.0 (section 1 uses their 2026-11-10 numbers).
-- **1 KB and 2 KB values, `MGET` and `MSET`, data type throughput and CPU split: not measured yet for 1.3.0 (sections 1 to 3).
+- **1 KB and 2 KB values, `MGET` and `MSET`, and data type throughput**: not measured yet for 1.3.0 (sections 1 and 2).
 - **The cache test (#202)** and **soak**: not measured yet for 1.3.0.
 - **Redis, Dragonfly and Valkey** did not run in the memory and vector checks; Valkey and Garnet appear only in the D32s_v5 throughput run.
 - **The D32s_v5 throughput run** is a cloud VM whose network path caps the result; it does not rank the engines on cores.
