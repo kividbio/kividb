@@ -5,12 +5,12 @@
 //!   [`packed_list::CHUNK_ENTRIES`] ([`PackedList`]): two bytes an element
 //!   besides its own (four for one of 128 bytes or more), and one
 //!   allocation a chunk. Every new list is packed.
-//! - **Plain.** Each element a block of its own (`Arc<[u8]>`) in a
-//!   `VecDeque`, as every list was before. A list becomes plain the first
-//!   time an element longer than [`packed_list::MAX_LEN`] is pushed, set or
-//!   inserted: its elements are moved over once, in order, and the write is
-//!   done there. It never goes back; an emptied list is deleted, and the
-//!   next is packed again.
+//! - **Plain.** Each element a block of its own ([`Block`], one of the
+//!   slabs' while it takes up to 8 KiB) in a `VecDeque`. A list becomes
+//!   plain the first time an element longer than [`packed_list::MAX_LEN`]
+//!   is pushed, set or inserted: its elements are moved over once, in
+//!   order, and the write is done there. It never goes back; an emptied
+//!   list is deleted, and the next is packed again.
 //!
 //! Callers see elements as [`Value`]s (bytes, whatever the form) and change
 //! the list only through what is here: pushes and pops at either end, an
@@ -23,7 +23,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-pub use crate::element::{Popped, Value};
+pub use crate::element::{Block, Popped, Value};
 use crate::packed_list::{self, PackedList};
 
 /// A list's elements.
@@ -36,7 +36,7 @@ pub struct ListValues {
 enum Repr {
     Packed(PackedList),
     /// Each element a block of its own.
-    Plain(VecDeque<Arc<[u8]>>),
+    Plain(VecDeque<Block>),
 }
 
 impl Default for Repr {
@@ -122,10 +122,10 @@ impl ListValues {
     /// for one more.
     #[cold]
     #[inline(never)]
-    fn make_plain(&mut self) -> &mut VecDeque<Arc<[u8]>> {
+    fn make_plain(&mut self) -> &mut VecDeque<Block> {
         if let Repr::Packed(p) = &self.repr {
             let mut plain = VecDeque::with_capacity(p.len() + 1);
-            plain.extend(p.iter().map(Arc::<[u8]>::from));
+            plain.extend(p.iter().map(Block::new));
             self.repr = Repr::Plain(plain);
         }
         match &mut self.repr {
@@ -147,10 +147,10 @@ impl ListValues {
         match &mut self.repr {
             Repr::Packed(p) => {
                 if !p.push_back(element) {
-                    self.make_plain().push_back(Arc::from(element));
+                    self.make_plain().push_back(Block::new(element));
                 }
             }
-            Repr::Plain(d) => d.push_back(Arc::from(element)),
+            Repr::Plain(d) => d.push_back(Block::new(element)),
         }
     }
 
@@ -159,10 +159,10 @@ impl ListValues {
         match &mut self.repr {
             Repr::Packed(p) => {
                 if !p.push_front(element) {
-                    self.make_plain().push_front(Arc::from(element));
+                    self.make_plain().push_front(Block::new(element));
                 }
             }
-            Repr::Plain(d) => d.push_front(Arc::from(element)),
+            Repr::Plain(d) => d.push_front(Block::new(element)),
         }
     }
 
@@ -178,7 +178,7 @@ impl ListValues {
         if done < elements.len() {
             let d = self.make_plain();
             d.reserve(elements.len() - done);
-            d.extend(elements[done..].iter().map(|e| Arc::<[u8]>::from(*e)));
+            d.extend(elements[done..].iter().map(|e| Block::new(e)));
         }
     }
 
@@ -195,15 +195,16 @@ impl ListValues {
         if done < elements.len() {
             let d = self.make_plain();
             for element in &elements[done..] {
-                d.push_front(Arc::from(*element));
+                d.push_front(Block::new(element));
             }
         }
     }
 
-    /// Add an element the caller holds as shared bytes: kept as they are
-    /// where elements are kept apart, else its bytes.
+    /// Add an element taken whole out of a list that keeps its elements
+    /// apart ([`Popped::Block`]): its block kept as it is where elements are
+    /// kept apart, else its bytes copied into a chunk.
     #[inline]
-    pub fn push_back_shared(&mut self, element: Arc<[u8]>) {
+    pub fn push_back_block(&mut self, element: Block) {
         match &mut self.repr {
             Repr::Packed(p) => {
                 if !p.push_back(&element) {
@@ -215,7 +216,7 @@ impl ListValues {
     }
 
     #[inline]
-    pub fn push_front_shared(&mut self, element: Arc<[u8]>) {
+    pub fn push_front_block(&mut self, element: Block) {
         match &mut self.repr {
             Repr::Packed(p) => {
                 if !p.push_front(&element) {
@@ -230,7 +231,7 @@ impl ListValues {
     pub fn front(&self) -> Option<Value<'_>> {
         match &self.repr {
             Repr::Packed(p) => p.front().map(Value::Bytes),
-            Repr::Plain(d) => d.front().map(Value::Shared),
+            Repr::Plain(d) => d.front().map(|e| Value::Bytes(e)),
         }
     }
 
@@ -238,7 +239,7 @@ impl ListValues {
     pub fn back(&self) -> Option<Value<'_>> {
         match &self.repr {
             Repr::Packed(p) => p.back().map(Value::Bytes),
-            Repr::Plain(d) => d.back().map(Value::Shared),
+            Repr::Plain(d) => d.back().map(|e| Value::Bytes(e)),
         }
     }
 
@@ -252,7 +253,7 @@ impl ListValues {
                 p.drop_front();
                 Some(taken)
             }
-            Repr::Plain(d) => d.pop_front().map(|e| take(Popped::Shared(e))),
+            Repr::Plain(d) => d.pop_front().map(|e| take(Popped::Block(e))),
         }
     }
 
@@ -265,7 +266,7 @@ impl ListValues {
                 p.drop_back();
                 Some(taken)
             }
-            Repr::Plain(d) => d.pop_back().map(|e| take(Popped::Shared(e))),
+            Repr::Plain(d) => d.pop_back().map(|e| take(Popped::Block(e))),
         }
     }
 
@@ -291,14 +292,14 @@ impl ListValues {
             Repr::Plain(d) => {
                 if from_left == to_left {
                     let element = if from_left { d.front() } else { d.back() };
-                    return element.map(|e| take(Value::Shared(e)));
+                    return element.map(|e| take(Value::Bytes(e)));
                 }
                 let element = if from_left {
                     d.pop_front()?
                 } else {
                     d.pop_back()?
                 };
-                let taken = take(Value::Shared(&element));
+                let taken = take(Value::Bytes(&element));
                 if to_left {
                     d.push_front(element);
                 } else {
@@ -322,7 +323,7 @@ impl ListValues {
     pub fn get(&self, i: usize) -> Option<Value<'_>> {
         match &self.repr {
             Repr::Packed(p) => p.get(i).map(Value::Bytes),
-            Repr::Plain(d) => d.get(i).map(Value::Shared),
+            Repr::Plain(d) => d.get(i).map(|e| Value::Bytes(e)),
         }
     }
 
@@ -335,7 +336,7 @@ impl ListValues {
         match &mut self.repr {
             Repr::Packed(p) if PackedList::takes(element) => p.set(i, element),
             _ => {
-                self.make_plain()[i] = Arc::from(element);
+                self.make_plain()[i] = Block::new(element);
                 true
             }
         }
@@ -350,7 +351,7 @@ impl ListValues {
         match &mut self.repr {
             Repr::Packed(p) if PackedList::takes(element) => p.insert(i, element),
             _ => {
-                self.make_plain().insert(i, Arc::from(element));
+                self.make_plain().insert(i, Block::new(element));
                 true
             }
         }
@@ -360,7 +361,7 @@ impl ListValues {
     pub fn position(&self, element: &[u8]) -> Option<usize> {
         match &self.repr {
             Repr::Packed(p) => p.position(element),
-            Repr::Plain(d) => d.iter().position(|v| v.as_ref() == element),
+            Repr::Plain(d) => d.iter().position(|v| v.as_slice() == element),
         }
     }
 
@@ -375,7 +376,7 @@ impl ListValues {
                 let mut removed = 0usize;
                 if count == 0 {
                     d.retain(|v| {
-                        if v.as_ref() == element {
+                        if v.as_slice() == element {
                             removed += 1;
                             false
                         } else {
@@ -385,7 +386,7 @@ impl ListValues {
                 } else if count > 0 {
                     let mut i = 0;
                     while i < d.len() && removed < limit {
-                        if d[i].as_ref() == element {
+                        if d[i].as_slice() == element {
                             d.remove(i);
                             removed += 1;
                         } else {
@@ -396,7 +397,7 @@ impl ListValues {
                     let mut i = d.len();
                     while i > 0 && removed < limit {
                         i -= 1;
-                        if d[i].as_ref() == element {
+                        if d[i].as_slice() == element {
                             d.remove(i);
                             removed += 1;
                         }
@@ -493,7 +494,7 @@ pub struct Builder {
 
 enum Form {
     Packed(packed_list::Builder),
-    Plain(VecDeque<Arc<[u8]>>),
+    Plain(VecDeque<Block>),
 }
 
 impl ListValues {
@@ -509,11 +510,11 @@ impl ListValues {
 impl Builder {
     #[cold]
     #[inline(never)]
-    fn make_plain(&mut self) -> &mut VecDeque<Arc<[u8]>> {
+    fn make_plain(&mut self) -> &mut VecDeque<Block> {
         if let Form::Packed(b) = &mut self.form {
             let packed = std::mem::take(b).finish();
             let mut plain = VecDeque::with_capacity(self.hint.max(packed.len() + 1));
-            plain.extend(packed.iter().map(Arc::<[u8]>::from));
+            plain.extend(packed.iter().map(Block::new));
             self.form = Form::Plain(plain);
         }
         match &mut self.form {
@@ -527,22 +528,10 @@ impl Builder {
         match &mut self.form {
             Form::Packed(b) => {
                 if !b.push(element) {
-                    self.make_plain().push_back(Arc::from(element));
+                    self.make_plain().push_back(Block::new(element));
                 }
             }
-            Form::Plain(d) => d.push_back(Arc::from(element)),
-        }
-    }
-
-    #[inline]
-    pub fn push_shared(&mut self, element: Arc<[u8]>) {
-        match &mut self.form {
-            Form::Packed(b) => {
-                if !b.push(&element) {
-                    self.make_plain().push_back(element);
-                }
-            }
-            Form::Plain(d) => d.push_back(element),
+            Form::Plain(d) => d.push_back(Block::new(element)),
         }
     }
 
@@ -561,7 +550,7 @@ impl FromIterator<Arc<[u8]>> for ListValues {
         let iter = iter.into_iter();
         let mut builder = ListValues::builder(iter.size_hint().0);
         for element in iter {
-            builder.push_shared(element);
+            builder.push(&element);
         }
         builder.finish()
     }
@@ -587,7 +576,7 @@ impl std::fmt::Debug for ListValues {
 /// Elements first to last.
 pub enum Iter<'a> {
     Packed(packed_list::Iter<'a>),
-    Plain(std::collections::vec_deque::Iter<'a, Arc<[u8]>>),
+    Plain(std::collections::vec_deque::Iter<'a, Block>),
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -597,7 +586,7 @@ impl<'a> Iterator for Iter<'a> {
     fn next(&mut self) -> Option<Value<'a>> {
         match self {
             Iter::Packed(it) => it.next().map(Value::Bytes),
-            Iter::Plain(it) => it.next().map(Value::Shared),
+            Iter::Plain(it) => it.next().map(|e| Value::Bytes(e)),
         }
     }
 
@@ -615,7 +604,7 @@ impl ExactSizeIterator for Iter<'_> {}
 /// Elements last to first.
 pub enum RevIter<'a> {
     Packed(packed_list::RevIter<'a>),
-    Plain(std::iter::Rev<std::collections::vec_deque::Iter<'a, Arc<[u8]>>>),
+    Plain(std::iter::Rev<std::collections::vec_deque::Iter<'a, Block>>),
 }
 
 impl<'a> Iterator for RevIter<'a> {
@@ -625,7 +614,7 @@ impl<'a> Iterator for RevIter<'a> {
     fn next(&mut self) -> Option<Value<'a>> {
         match self {
             RevIter::Packed(it) => it.next().map(Value::Bytes),
-            RevIter::Plain(it) => it.next().map(Value::Shared),
+            RevIter::Plain(it) => it.next().map(|e| Value::Bytes(e)),
         }
     }
 
@@ -767,6 +756,58 @@ mod tests {
             assert!(!list.is_packed(), "{how}");
             assert_same(&list, &model, how);
         }
+    }
+
+    #[test]
+    fn a_list_that_keeps_elements_apart_keeps_them_in_slab_blocks() {
+        use crate::value_slab::{self, REGION};
+        // Elements of 2 KB, pushed at both ends, set and inserted: each a
+        // slab block. One over the largest slab block is the system
+        // allocator's.
+        let two_kb = |i: usize| vec![(i % 251) as u8; 2_048];
+        let mut list = ListValues::new();
+        let mut model = VecDeque::new();
+        for i in 0..200 {
+            if i % 2 == 0 {
+                list.push_front(&two_kb(i));
+                model.push_front(two_kb(i));
+            } else {
+                list.push_back(&two_kb(i));
+                model.push_back(two_kb(i));
+            }
+        }
+        assert!(list.set(10, &two_kb(1_000)));
+        model[10] = two_kb(1_000);
+        assert!(list.insert(20, &two_kb(1_001)));
+        model.insert(20, two_kb(1_001));
+        let huge = vec![b'h'; value_slab::CHUNK_MAX_BLOCK + 1];
+        list.push_back(&huge);
+        model.push_back(huge.clone());
+        assert!(!list.is_packed());
+        assert_same(&list, &model, "2 KB");
+        let regions = value_slab::regions_snapshot();
+        let in_a_slab = |e: &[u8]| {
+            let region = e.as_ptr() as usize & !(REGION - 1);
+            regions.binary_search(&region).is_ok()
+        };
+        let last = list.len() - 1;
+        for (i, e) in list.iter().enumerate() {
+            assert_eq!(in_a_slab(&e), i != last, "element {i} of {} bytes", e.len());
+        }
+        // Taken whole off either end, and given to another list as it is.
+        let mut other = ListValues::new();
+        other.push_back(&vec![b'x'; MAX_LEN + 1]);
+        while let Some(block) = list.pop_front_with(|p| match p {
+            Popped::Block(block) => Some(block),
+            Popped::Bytes(_) => None,
+        }) {
+            let block = block.expect("a list that keeps elements apart hands out blocks");
+            let at = block.as_ptr();
+            other.push_back_block(block);
+            assert_eq!(other.back().unwrap().as_ptr(), at);
+        }
+        assert!(list.is_empty());
+        assert_eq!(other.len(), model.len() + 1);
     }
 
     #[test]

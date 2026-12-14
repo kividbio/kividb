@@ -127,22 +127,32 @@ fn reversed(spec: &MoveSpec) -> bool {
     }
 }
 
-/// Add `element` at one end of `list`: shared bytes as they are where the
-/// list keeps elements apart, else its bytes.
-fn push(list: &mut ListValues, element: &Element, to_left: bool) {
-    match (element, to_left) {
-        (Taken::Shared(bytes), true) => list.push_front_shared(Arc::clone(bytes)),
-        (Taken::Shared(bytes), false) => list.push_back_shared(Arc::clone(bytes)),
-        (bulk, true) => list.push_front(bulk.bytes()),
-        (bulk, false) => list.push_back(bulk.bytes()),
+/// Add `element` at one end of `list`: a block of its own is given over
+/// as it is (into a list that keeps elements apart; else its bytes are
+/// copied into a chunk), and `element` becomes its reply; else its bytes.
+fn push(list: &mut ListValues, element: &mut Element, to_left: bool) {
+    if let Taken::Block(block) = element {
+        let reply = Taken::Bulk(resp_bulk(block));
+        let Taken::Block(block) = std::mem::replace(element, reply) else {
+            unreachable!("matched above")
+        };
+        if to_left {
+            list.push_front_block(block);
+        } else {
+            list.push_back_block(block);
+        }
+    } else if to_left {
+        list.push_front(element.bytes());
+    } else {
+        list.push_back(element.bytes());
     }
 }
 
 /// Lay `ordered` down at the chosen end of `list` so it reads, left to right,
 /// exactly as given.
-fn place(list: &mut ListValues, ordered: &[Element], to_left: bool) {
+fn place(list: &mut ListValues, ordered: &mut [Element], to_left: bool) {
     if to_left {
-        for el in ordered.iter().rev() {
+        for el in ordered.iter_mut().rev() {
             push(list, el, true);
         }
     } else {
@@ -225,8 +235,8 @@ pub(super) fn move_elements(
             return Ok(None);
         };
         let popped = pop_n(&mut inner, n, spec.from_left);
-        let ordered = destination_order(popped, spec);
-        place(&mut inner, &ordered, spec.to_left);
+        let mut ordered = destination_order(popped, spec);
+        place(&mut inner, &mut ordered, spec.to_left);
         drop(inner);
         ctx.wait_table.notify_signal(dst);
         return Ok(Some(Moved {
@@ -242,7 +252,7 @@ pub(super) fn move_elements(
         };
         pop_n(&mut inner, n, spec.from_left)
     };
-    let ordered = destination_order(popped, spec);
+    let mut ordered = destination_order(popped, spec);
 
     {
         // Held across the push, like LPUSH, so the list cannot be removed
@@ -262,16 +272,16 @@ pub(super) fn move_elements(
                 // last popped first.
                 drop(map);
                 let mut inner = src_list.write();
-                let mut put_back = |el: &Element| push(&mut inner, el, spec.from_left);
+                let mut put_back = |el: &mut Element| push(&mut inner, el, spec.from_left);
                 if reversed(spec) {
-                    ordered.iter().for_each(&mut put_back);
+                    ordered.iter_mut().for_each(&mut put_back);
                 } else {
-                    ordered.iter().rev().for_each(&mut put_back);
+                    ordered.iter_mut().rev().for_each(&mut put_back);
                 }
                 return Err(resp_error(WRONGTYPE));
             }
         };
-        place(&mut dst_list.write(), &ordered, spec.to_left);
+        place(&mut dst_list.write(), &mut ordered, spec.to_left);
     }
     ctx.wait_table.notify_signal(dst);
 
@@ -359,7 +369,7 @@ pub(super) fn move_one(
                 inner.pop_back_with(Taken::of)
             }
         };
-        let Some(element) = popped else {
+        let Some(mut element) = popped else {
             return Ok(None);
         };
         {
@@ -376,11 +386,11 @@ pub(super) fn move_one(
                 Some(_) => {
                     // The destination changed type: the element goes back.
                     drop(map);
-                    push(&mut src_list.write(), &element, from_left);
+                    push(&mut src_list.write(), &mut element, from_left);
                     return Err(resp_error(WRONGTYPE));
                 }
             };
-            push(&mut dst_list.write(), &element, to_left);
+            push(&mut dst_list.write(), &mut element, to_left);
         }
         ctx.wait_table.notify_signal(dst);
         source_deleted = delete_if_emptied(ctx, src, &src_list);
