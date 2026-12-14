@@ -37,4 +37,6 @@ No row of 1.3.0 is below 1.2.2 by more than the pass spread. At 100 clients, ef 
 
 ## Azure D32s_v5 throughput
 
+[core](core/README.md): arm64 cloud VMs (one `Standard_D32ps_v5` server, two `Standard_D16ps_v5` load generators, public addresses), 100 B, 1 KB and 2 KB values, `MGET` and `MSET` of 10 keys, pipeline depth 1 to 64 and server CPU per request, 3 rounds, against 1.2.2, Garnet, Dragonfly, Redis, Redis Cluster and Valkey. 1.3.0 against 1.2.2: `GET` +2.9% and `SET` +4.0% at pipeline 1 (100 B), `MGET` +12.4%, `MSET` +3.9%, 2 KB `SET` at pipeline 1 +12.6%; no row below 1.2.2 beyond the spread.
+
 A cloud VM run: one `Standard_D32s_v5` server and one `Standard_D32s_v5` load generator in westus2, 10M keys of 100 B, memtier_benchmark 60 threads, 3 rounds. The network path of the VM caps the result, so it does not rank the engines on cores and is not a bare-metal or headline number. `GET` at pipeline 16: 5.70M ops/s on 1.3.0 (`--threads 32`), 5.66M on 1.2.2, 6.01M on Redis Cluster, 5.85M on Garnet, 4.80M on Dragonfly, 1.47M on Redis. `SET` at pipeline 16: 5.46M, 5.49M, 5.94M, 5.61M, 4.55M, 1.14M. Directory: [azure-d32](azure-d32/README.md).
