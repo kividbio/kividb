@@ -3649,8 +3649,7 @@ fn write_hnsw_graph(
         w.write_all(&(layers as u32).to_le_bytes())?;
         for layer in 0..layers {
             links.clear();
-            hnsw.links(&nodes, id, layer, &mut links);
-            links.retain(|&nb| (nb as usize) < count);
+            hnsw.saved_links(&nodes, id, layer, count, &mut links);
             w.write_all(&(links.len() as u32).to_le_bytes())?;
             for &nb_id in &links {
                 w.write_all(&nb_id.to_le_bytes())?;

@@ -3041,6 +3041,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **An HNSW KNN walks through the nodes of documents that left the index.**
+  A document that is deleted, unlinked, expired or written with another
+  vector leaves its node in the graph with its links, until the slot is
+  filled again or a compaction rebuilds the graph: a search goes on through
+  it and never returns it. When a slot is filled again, the nodes that
+  linked to it link to its nearest neighbour instead; a snapshot keeps each
+  link to such a node as a link to the live node nearest it found through
+  it, so that a graph read back (at startup, or by a replica in a full
+  sync) is walked the same way. Documents written
+  beside a group that later leaves, and linked mostly through it, are found
+  by an unfiltered KNN.
+
 - **`FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports the rows that
   reached the sort as `total_results` (#1130).** `LIMIT` and `SORTBY ...
   MAX` choose the page and leave the total alone, as in Redis 8.10, so a

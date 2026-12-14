@@ -2398,6 +2398,82 @@ impl HnswIndex {
         }
     }
 
+    /// The links of node `id` at `layer` as a snapshot keeps them, appended
+    /// to `out`: only to nodes below `count`, and to live ones. A snapshot
+    /// keeps no deleted node, so each link to one is kept as a link to the
+    /// live node nearest it (by L2 over the vectors as the graph holds them,
+    /// of unit length for a cosine) among the first reached through deleted
+    /// nodes from it, and not linked yet: a graph read back walks where this
+    /// one walks through deleted nodes (see [`HnswIndex::delete`]). The
+    /// caller holds the graph for reading.
+    pub fn saved_links(
+        &self,
+        nodes: &HnswNodes,
+        id: usize,
+        layer: usize,
+        count: usize,
+        out: &mut Vec<u32>,
+    ) {
+        /// Deleted nodes looked through for each link to one.
+        const LOOKED_THROUGH: usize = 256;
+        let start = out.len();
+        let mut raw = Vec::new();
+        self.links(nodes, id, layer, &mut raw);
+        let usable = |x: u32| (x as usize) < count && x as usize != id;
+        let Some(slots) = self.slots() else { return };
+        if raw.iter().all(|&x| !usable(x) || slots.is_live(x as usize)) {
+            out.extend(raw.into_iter().filter(|&x| usable(x)));
+            return;
+        }
+        out.extend(
+            raw.iter()
+                .copied()
+                .filter(|&x| usable(x) && slots.is_live(x as usize)),
+        );
+        let mut seen: ahash::AHashSet<u32> = ahash::AHashSet::new();
+        let mut queue: Vec<u32> = Vec::new();
+        let mut next: Vec<u32> = Vec::new();
+        for &dead in raw
+            .iter()
+            .filter(|&&x| usable(x) && !slots.is_live(x as usize))
+        {
+            let of = slots.vector(dead as usize);
+            seen.clear();
+            seen.insert(dead);
+            queue.clear();
+            queue.push(dead);
+            let mut best: Option<(f32, u32)> = None;
+            let mut looked = 0;
+            while let Some(d) = queue.pop() {
+                looked += 1;
+                if looked > LOOKED_THROUGH {
+                    break;
+                }
+                next.clear();
+                self.links(nodes, d as usize, layer, &mut next);
+                for &x in &next {
+                    if !usable(x) || !seen.insert(x) {
+                        continue;
+                    }
+                    if !slots.is_live(x as usize) {
+                        queue.push(x);
+                    } else if !out[start..].contains(&x) {
+                        let dist = slots.dist(&DistanceMetric::L2, of, slots.vector(x as usize));
+                        if best.is_none_or(|(b, _)| dist < b) {
+                            best = Some((dist, x));
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+            if let Some((_, x)) = best {
+                out.push(x);
+            }
+        }
+    }
+
     /// The compaction's new graph this graph's writes are made to as well,
     /// if one is being built.
     fn shadow(&self) -> Option<Arc<HnswIndex>> {
@@ -2451,17 +2527,23 @@ impl HnswIndex {
         self.slots.get().map_or(0, |s| s.bytes())
     }
 
-    /// Delete node `id`: its slot is emptied and kept for the next insert.
-    /// Under the graph's write lock.
+    /// Delete node `id`: it leaves the results, and its slot is kept for the
+    /// next insert. Under the graph's write lock.
+    ///
+    /// Its vector, level and links stay until the slot is filled again (or
+    /// a compaction rebuilds the graph): a search walks through it as
+    /// through any node and never returns it. Nodes whose links lead
+    /// through deleted ones, as those inserted beside a group of documents
+    /// that later leave, are reached that way.
     fn delete(&self, nodes: &mut HnswNodes, id: usize) {
         if !self.is_live(id) {
             return;
         }
         let Some(s) = self.slots.get() else { return };
         s.flag(id).store(0, Release);
-        s.write_links(id, std::iter::empty());
         if let Some(node) = nodes.get_mut(id) {
-            *node = HnswNode::empty();
+            node.key = String::new();
+            *node.doc.get_mut() = postings::NO_DOC;
         }
         self.free.lock().push(id as u32);
         self.tombstone_count.fetch_add(1, Relaxed);
@@ -4414,6 +4496,7 @@ fn insert_unit(
         level,
         doc,
         &mut neighbors_per_layer,
+        metric,
     );
     index.key_to_id.write().insert(key, new_id);
     index.live_count.fetch_add(1, Relaxed);
@@ -4535,6 +4618,7 @@ fn enter_empty(
         level,
         doc,
         &mut links,
+        metric,
     );
     index.key_to_id.write().insert(key, new_id);
     index.live_count.fetch_add(1, Relaxed);
@@ -4577,6 +4661,7 @@ fn publish(
     level: usize,
     doc: u32,
     links: &mut [Vec<u32>],
+    metric: &DistanceMetric,
 ) -> usize {
     let reuse = index.free.lock().pop();
     if let Some(id) = reuse {
@@ -4588,6 +4673,7 @@ fn publish(
         let layer0 = &links[0];
         parking_lot::RwLockReadGuard::unlocked(nodes, || {
             let mut graph = index.nodes.write();
+            hand_over(slots, metric, id);
             // SAFETY: the graph is held for writing, so no one reads the
             // slot; it was deleted, so no one writes it.
             unsafe { slots.write_vector(id, vector) };
@@ -4611,6 +4697,43 @@ fn publish(
             slots.flag(id).store(1, Release);
             HnswNode::new(key, level, upper, doc)
         })
+    }
+}
+
+/// Before the slot `id` of a deleted node is filled again, under the
+/// graph's write lock: each node it links to at layer 0 that links back to
+/// it links instead to the deleted node's nearest neighbour that it does
+/// not link to yet. A walk that went on from the deleted node (see
+/// [`HnswIndex::delete`]) goes on from that neighbour, rather than from the
+/// new node, which may be anywhere.
+fn hand_over(slots: &slots::Slots, metric: &DistanceMetric, id: usize) {
+    let mut old: Vec<u32> = Vec::new();
+    slots.read_links(id, &mut old);
+    if old.is_empty() {
+        return;
+    }
+    let measure = slots.measure(metric);
+    let of = slots.vector(id);
+    let mut near: Vec<(f32, u32)> = old
+        .iter()
+        .filter(|&&x| x as usize != id && slots.has(x as usize))
+        .map(|&x| (measure.dist(of, slots.vector(x as usize)), x))
+        .collect();
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut list: Vec<u32> = Vec::new();
+    for &(_, n) in &near {
+        list.clear();
+        slots.read_links(n as usize, &mut list);
+        let Some(at) = list.iter().position(|&x| x as usize == id) else {
+            continue;
+        };
+        match near.iter().find(|&&(_, c)| c != n && !list.contains(&c)) {
+            Some(&(_, c)) => list[at] = c,
+            None => {
+                list.remove(at);
+            }
+        }
+        slots.write_links(n as usize, list.iter().copied());
     }
 }
 
@@ -4776,7 +4899,7 @@ fn search_layer(
 ) -> Vec<(f32, u32)> {
     use std::cmp::Reverse;
     let ep_id = ep as usize;
-    if !slots.has(ep_id) || !slots.is_live(ep_id) {
+    if !slots.has(ep_id) {
         return vec![];
     }
     let measure = slots.measure(metric);
@@ -4788,10 +4911,14 @@ fn search_layer(
         let bufs = &mut *guard;
         bufs.clear(nodes.count());
 
+        // A deleted node is walked through (its links are kept until its
+        // slot is filled again) and never kept: see `HnswIndex::delete`.
         let of_ep = DistKey::of(ep_dist);
         bufs.visited.insert(ep);
         bufs.candidates.push(Reverse((of_ep, ep)));
-        bufs.dynamic.push((of_ep, ep));
+        if slots.is_live(ep_id) {
+            bufs.dynamic.push((of_ep, ep));
+        }
 
         let mut expanded = 0usize;
         while let Some(Reverse((c_dist, c_id))) = bufs.candidates.pop() {
@@ -4865,11 +4992,13 @@ fn search_layer(
                     .map(|(d, _)| d.get())
                     .unwrap_or(f32::MAX);
                 if nb_dist < worst || bufs.dynamic.len() < ef {
+                    // Expanded either way, kept only if live: the nodes
+                    // past a deleted one are reached through it.
+                    let of = DistKey::of(nb_dist);
+                    bufs.candidates.push(Reverse((of, nb_id)));
                     if !slots.is_live(nb_id as usize) {
                         continue;
                     }
-                    let of = DistKey::of(nb_dist);
-                    bufs.candidates.push(Reverse((of, nb_id)));
                     bufs.dynamic.push((of, nb_id));
                     if bufs.dynamic.len() > ef {
                         bufs.dynamic.pop();
@@ -5208,17 +5337,17 @@ fn admitting_graph(
                 slots.prefetch(neighbors[i + 1] as usize, next);
             }
             let nb = neighbors[i];
-            if !slots.is_live(nb as usize) {
-                continue;
-            }
             spent += 1;
             if spent > budget {
                 return None;
             }
             let dist = slots.dist(metric, query, slots.vector(nb as usize));
             if results.len() < ef || dist < bound {
+                // A deleted node is walked through, never let in (see
+                // `HnswIndex::delete`).
                 candidates.push(Reverse((OrderedFloat(dist), nb)));
-                if let Some(n) = nodes.get(nb as usize)
+                if slots.is_live(nb as usize)
+                    && let Some(n) = nodes.get(nb as usize)
                     && admit(n)
                 {
                     results.push((OrderedFloat(dist), nb));
@@ -6200,5 +6329,152 @@ mod compaction_catch_up_tests {
             "a deleted key stayed"
         );
         assert_eq!(g.live_count.load(Relaxed), 599);
+    }
+}
+
+#[cfg(test)]
+mod removal_reach_tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    /// 1,200 random 4-d vectors, then 150 within 0.001 of one point, then
+    /// six more at that point: the six are linked mostly through the 150.
+    fn group(round: u64) -> (Arc<HnswIndex>, Vec<Vec<f32>>, rand::rngs::StdRng) {
+        let metric = DistanceMetric::L2;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(round);
+        let index = Arc::new(HnswIndex::new(16, 200));
+        for i in 0..1200 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&index, format!("r{i}"), v, &metric);
+        }
+        let p: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+        for i in 0..150 {
+            let v: Vec<f32> = p
+                .iter()
+                .map(|c| c + rng.gen_range(-0.001f32..0.001))
+                .collect();
+            hnsw_insert(&index, format!("c{i}"), v, &metric);
+        }
+        let six: Vec<Vec<f32>> = (0..6)
+            .map(|i| p.iter().map(|c| c + 0.0001 * (i + 1) as f32).collect())
+            .collect();
+        for (i, v) in six.iter().enumerate() {
+            hnsw_insert(&index, format!("s{i}"), v.clone(), &metric);
+        }
+        (index, six, rng)
+    }
+
+    /// Each of the six finds itself and the other five, and none of the 150.
+    fn six_found(index: &HnswIndex, six: &[Vec<f32>], round: u64) {
+        let metric = DistanceMetric::L2;
+        for (i, v) in six.iter().enumerate() {
+            let hits = knn_hnsw(index, v, 10, 4000, &metric);
+            let own = format!("s{i}");
+            assert!(
+                hits.iter().any(|h| h.key == own),
+                "round {round}: {own} not among {:?}",
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>()
+            );
+            let found = hits.iter().filter(|h| h.key.starts_with('s')).count();
+            assert_eq!(found, 6, "round {round}: {found} of the six");
+            // None of the 150 where they were (an overwritten one may be
+            // among the ten, from where it is now).
+            assert!(
+                hits.iter()
+                    .all(|h| !h.key.starts_with('c') || h.score > 1e-4),
+                "round {round}: one of the 150 at its old place"
+            );
+        }
+    }
+
+    /// The group of 150 leaves the graph; an unfiltered KNN for each of the
+    /// six finds it, walking through the deleted nodes.
+    #[test]
+    fn knn_finds_nodes_linked_through_a_deleted_group() {
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            assert_eq!(index.tombstone_count.load(Relaxed), 150);
+            six_found(&index, &six, round);
+        }
+    }
+
+    /// The 150 are written again with vectors elsewhere: each overwrite
+    /// fills the slot it empties, and the nodes that linked to it link to
+    /// its nearest neighbour instead.
+    #[test]
+    fn knn_finds_nodes_linked_through_an_overwritten_group() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, mut rng) = group(round);
+            let slots_before = index.nodes.read().count();
+            for i in 0..150 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("c{i}"), v, &metric);
+            }
+            assert_eq!(index.nodes.read().count(), slots_before);
+            assert_eq!(index.tombstone_count.load(Relaxed), 0);
+            six_found(&index, &six, round);
+        }
+    }
+
+    /// A graph read back from what a snapshot keeps of it (no deleted node)
+    /// finds the six as well.
+    #[test]
+    fn a_graph_read_back_finds_nodes_linked_through_a_deleted_group() {
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            let nodes = index.nodes.read();
+            let count = nodes.count();
+            let saved: Vec<Option<RestoredNode>> = (0..count)
+                .map(|id| {
+                    let (node, vector) = (nodes.get(id)?, index.vector(id)?);
+                    let neighbors = (0..node.layer_count())
+                        .map(|layer| {
+                            let mut out = Vec::new();
+                            index.saved_links(&nodes, id, layer, count, &mut out);
+                            out.into_iter().map(|x| x as usize).collect()
+                        })
+                        .collect();
+                    Some(RestoredNode {
+                        key: node.key.clone(),
+                        vector: vector.to_vec(),
+                        neighbors,
+                    })
+                })
+                .collect();
+            let entry_point = *index.entry_point.read();
+            drop(nodes);
+            let back = HnswIndex::restore(16, 200, saved, entry_point);
+            assert_eq!(back.tombstone_count.load(Relaxed), 150);
+            six_found(&back, &six, round);
+        }
+    }
+
+    /// The 150 leave the graph, and 150 new documents elsewhere fill their
+    /// slots.
+    #[test]
+    fn knn_finds_nodes_after_the_group_is_deleted_and_its_slots_filled() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, mut rng) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            for i in 0..150 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("n{i}"), v, &metric);
+            }
+            assert_eq!(index.tombstone_count.load(Relaxed), 0);
+            six_found(&index, &six, round);
+        }
     }
 }
