@@ -409,6 +409,7 @@ Scenarios with errors (SETs that failed or timed out without an acknowledgement)
 ## 9. Where KiviDB is behind
 
 Each check's README says why.
+- **Bare metal.** `SET` at pipeline 16 is 18.71M against 19.01M for 1.2.2 (-1.6%, every round of 1.3.0 under the lowest of 1.2.2) and against Garnet's 20.05M; with the default 30 workers it is 17.79M.
 - **Azure D32s_v5 throughput.** Redis Cluster (32 primaries) is ahead at pipeline 16 (`GET` 6.01M, `SET` 5.94M against 5.70M and 5.46M) and on `SET` without pipelining (1.86M against 1.36M); Garnet is ahead on `GET` and `SET` at pipeline 16 (5.85M and 5.61M). Dragonfly stores 10M keys of 100 B in 133.8 bytes per key against 143.5.
 - **Memory, 1.3.0 against 1.2.2.** RSS per key at 1M keys of 100 B is 4.6% higher (160.6 against 153.5) and 5.8% higher in the first million of the warefeats cell (157.6 against 149.0); from 5M keys on it is lower. The worst write during `BGSAVE` is 335 ms against 308 ms (+8.7%). The peak RSS while loading a 30M x 1 KB snapshot is 37.98 GiB against 37.05 GiB (+2.5%).
 - **Idle CPU.** With 11M keys with TTLs 1.3.0 uses 8-10% more idle CPU than 1.2.2 (about 0.13 percentage points of one core).
