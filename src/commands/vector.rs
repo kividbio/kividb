@@ -2112,8 +2112,10 @@ impl<'a> FilteredKnn<'a> {
         self.best.offer(distance, key);
     }
 
-    /// Measure every vector the index holds, until `deadline` has passed
-    /// (the clock read every [`DEADLINE_EVERY`] vectors): then true.
+    /// Measure every vector the index holds, each key's latest (on HNSW, a
+    /// vector waiting to be linked in place of the graph's), until
+    /// `deadline` has passed (the clock read every [`DEADLINE_EVERY`]
+    /// vectors): then true.
     ///
     /// The index's locks are held for the whole walk, so the caller must not
     /// hold a shard's lock (see [`FilteredKnn`]).
@@ -2130,6 +2132,23 @@ impl<'a> FilteredKnn<'a> {
                 return cut;
             }
             LiveIndex::Hnsw(idx) => {
+                // A vector waiting to be linked is the key's latest: it is
+                // measured as it waits, and what the graph holds for its key
+                // is left out. Taken before the graph's locks, and the
+                // backlog not held while the graph is walked (see
+                // `Backlog::snapshot`).
+                let waiting = idx.backlog.snapshot();
+                let mut measured: ahash::AHashSet<&str> =
+                    ahash::AHashSet::with_capacity(waiting.len());
+                for (key, vector, _) in &waiting {
+                    if crate::commands::search::deadline_due(deadline, &mut seen) {
+                        return true;
+                    }
+                    measured.insert(&**key);
+                    if vector.len() == dim {
+                        self.best.offer(self.query.to_unit(vector), key);
+                    }
+                }
                 // `nodes` before `key_to_id`, as the graph search and
                 // `hnsw_insert` take them: the other way round, a query and
                 // an insert can each hold one and wait for the other.
@@ -2138,6 +2157,9 @@ impl<'a> FilteredKnn<'a> {
                 for (key, &id) in ids.iter() {
                     if crate::commands::search::deadline_due(deadline, &mut seen) {
                         return true;
+                    }
+                    if measured.contains(&**key) {
+                        continue;
                     }
                     if let Some(v) = idx.vector_of(&nodes, id, key)
                         && v.len() == dim
