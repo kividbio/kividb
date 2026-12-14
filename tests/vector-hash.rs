@@ -6943,3 +6943,129 @@ fn num_docs_follows_the_documents_of_each_index() {
     assert!(c.cmds(&alter).is_ok(), "{alter:?}");
     assert_eq!(late(&mut c), [2, 1]);
 }
+
+/// Most of an HNSW index expires by active expiry, with no `DEL`: the graph
+/// is compacted all the same (the compaction worker finds it past the
+/// threshold), and a KNN finds the documents left before and after.
+#[test]
+fn expiry_of_most_of_an_index_compacts_its_graph() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    assert!(
+        c.cmds(&[
+            "FT.CREATE",
+            "exp",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "e:",
+            "SCHEMA",
+            "v",
+            "VECTOR",
+            "HNSW",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "4",
+            "DISTANCE_METRIC",
+            "L2",
+        ])
+        .is_ok()
+    );
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut kept: Vec<Vec<f32>> = Vec::new();
+    for i in 0..3000 {
+        let v: Vec<f32> = (0..4).map(|_| next()).collect();
+        if i % 5 == 0 {
+            let key = format!("e:keep:{i}");
+            c.cmd(&[b"HSET", key.as_bytes(), b"v", &pack_f32(&v)]);
+            kept.push(v);
+        } else {
+            let key = format!("e:tmp:{i}");
+            c.cmd(&[b"HSET", key.as_bytes(), b"v", &pack_f32(&v)]);
+            assert_eq!(c.cmds(&["PEXPIRE", &key, "1500"]).as_int(), 1);
+        }
+    }
+    // Each kept document is its own nearest.
+    let own_found = |c: &mut Conn, kept: &[Vec<f32>]| {
+        for (n, v) in kept.iter().enumerate().step_by(30) {
+            let q = pack_f32(v);
+            let r = c.cmd(&[
+                b"FT.SEARCH",
+                b"exp",
+                b"*=>[KNN 10 @v $q EF_RUNTIME 2000]",
+                b"PARAMS",
+                b"2",
+                b"q",
+                &q,
+                b"NOCONTENT",
+                b"DIALECT",
+                b"2",
+            ]);
+            let arr = r.as_array();
+            assert_eq!(arr[0].as_int(), 10, "{arr:?}");
+            let own = format!("e:keep:{}", n * 5);
+            assert!(
+                arr[1..].iter().any(|k| k.as_str() == own),
+                "{own} not among {arr:?}"
+            );
+        }
+    };
+    own_found(&mut c, &kept);
+
+    let info = |c: &mut Conn| -> (i64, i64) {
+        let r = c.cmds(&["FT.INFO", "exp"]);
+        let arr = r.as_array();
+        let field = |name: &str| -> i64 {
+            let at = arr
+                .iter()
+                .position(|x| matches!(x, RespValue::Bulk(b) if b == name.as_bytes()))
+                .unwrap_or_else(|| panic!("{name} not in FT.INFO"));
+            arr[at + 1].as_str().parse().unwrap()
+        };
+        (field("hnsw_live_count"), field("hnsw_tombstone_count"))
+    };
+    // The 2,400 expire, and the graph is compacted: at most a fifth of its
+    // slots are deleted ones (a compaction may begin before the last of
+    // them expire, and leave those for the next).
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let (live, tombstones) = loop {
+        let left = c.cmds(&["DBSIZE"]).as_int();
+        let (live, tombstones) = info(&mut c);
+        if left == 600 && live == 600 && tombstones * 5 < live + tombstones {
+            break (live, tombstones);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keys {left}, live {live}, deleted {tombstones}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(live, 600);
+    assert!(tombstones < 2400);
+    own_found(&mut c, &kept);
+    let r = c.cmd(&[
+        b"FT.SEARCH",
+        b"exp",
+        b"*=>[KNN 10 @v $q]",
+        b"PARAMS",
+        b"2",
+        b"q",
+        &pack_f32(&kept[0]),
+        b"NOCONTENT",
+        b"DIALECT",
+        b"2",
+    ]);
+    let arr = r.as_array();
+    assert_eq!(arr[0].as_int(), 10);
+    assert!(arr[1..].iter().all(|k| k.as_str().starts_with("e:keep:")));
+}

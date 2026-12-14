@@ -3051,7 +3051,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it, so that a graph read back (at startup, or by a replica in a full
   sync) is walked the same way. Documents written
   beside a group that later leaves, and linked mostly through it, are found
-  by an unfiltered KNN.
+  by a KNN, filtered or not. An unfiltered search walks through at most
+  four times its `EF_RUNTIME` (and at least 256) of these nodes, a filtered
+  one at most its `EF_RUNTIME` (and at least 64), outside its budget
+  against a scan. A search whose entry point left starts from it. A
+  snapshot looks through each such node once, however many links lead to
+  it.
+
+- **An HNSW graph is compacted whatever way its documents leave it.** The
+  compaction worker looks at the graphs every 500 ms and compacts one past
+  the thresholds a `DEL` asks for a compaction at (64 deleted nodes and a
+  fifth of the graph): documents that expire, leave the index's filter or
+  lose their vector field are counted as `DEL`ed ones are.
 
 - **`FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports the rows that
   reached the sort as `total_results` (#1130).** `LIMIT` and `SORTBY ...

@@ -3603,7 +3603,7 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
 // Old readers stop after the KIVIDX1 schema section; encountering EOF instead
 // of the KIVIHN1 magic is handled by returning an empty map.
 
-fn write_hnsw_graph(
+pub(crate) fn write_hnsw_graph(
     w: &mut impl Write,
     index_name: &str,
     field_name: &str,
@@ -3631,6 +3631,7 @@ fn write_hnsw_graph(
     w.write_all(&(count as u32).to_le_bytes())?;
 
     let mut links: Vec<u32> = Vec::new();
+    let mut saved = crate::vector::SavedLinks::default();
     for id in 0..count {
         let (node, vector) = match (nodes.get(id), hnsw.vector(id)) {
             (Some(node), Some(vector)) => (node, vector),
@@ -3649,7 +3650,7 @@ fn write_hnsw_graph(
         w.write_all(&(layers as u32).to_le_bytes())?;
         for layer in 0..layers {
             links.clear();
-            hnsw.saved_links(&nodes, id, layer, count, &mut links);
+            hnsw.saved_links(&nodes, id, layer, count, &mut saved, &mut links);
             w.write_all(&(links.len() as u32).to_le_bytes())?;
             for &nb_id in &links {
                 w.write_all(&nb_id.to_le_bytes())?;
@@ -3665,7 +3666,7 @@ fn write_hnsw_graph(
     Ok(())
 }
 
-fn read_hnsw_graphs(
+pub(crate) fn read_hnsw_graphs(
     r: &mut impl Read,
 ) -> io::Result<
     std::collections::HashMap<
