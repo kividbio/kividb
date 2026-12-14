@@ -808,12 +808,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   index whose documents are set to live an hour counts `LIMIT 0 0` from the
   postings rather than reading, scoring and sorting every match. And with
   no helper thread (`search-index-threads 0`, or `auto` below 8 CPUs), a
-  vector written inside a transaction (an `HSET` in `MULTI`/`EXEC`) waits in
-  its graph's backlog, where every search measures it, and the `EXEC`'s
-  thread links it into the graph once the transaction has let the other
-  threads in again, before it replies, so other threads serve commands
-  while it links. The transaction, its
-  replies, the AOF and the replication stream are as before. octelium's
+  vector written by a command that holds the command gate alone (an `HSET`
+  in `MULTI`/`EXEC`, in a script that runs alone, or a single command that
+  takes the gate alone, as a replica applies some) waits in its graph's
+  backlog, where every search measures it, and that command's thread links
+  it into the graph once it has opened the gate again, before the command
+  replies, so other threads serve commands while it links. In a run of
+  scripts, where the gate stays closed between them, a vector is linked
+  where it is written. The commands, their replies, the AOF and the
+  replication stream are unchanged. octelium's
   vector backend (`UpsertVectors`: `FT._LIST`, `MULTI` `HSET` `SET`
   `PEXPIRE` `EXEC`, then a `LIMIT 0 0` count) on an Azure
   `Standard_D8s_v5`, the server on vCPUs 0-1 (`--threads 2`, persistence
