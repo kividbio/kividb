@@ -350,7 +350,13 @@ Every row returns the same number of hits on the three engines. Rows within 2% o
 
 ### Smoke: every published artifact
 
-Not measured yet for 1.3.0.
+| Build | Result |
+|---|---|
+| [1.3.0](release-checks/smoke/README.md) | every artifact passes every check, on amd64 and arm64: 28 of 28 artifact runs (1,738 checks, 0 failed) across the 4 image variants (multi-arch and per-arch tags), 4 tarballs, `.deb` and `.rpm`. Per-artifact check counts equal the 1.2.0 run (59 / 63 / 62 / 66, `.deb` 59, `.rpm` 60). The `.rpm` installs on a clean `amazonlinux:2023` and on 5 other clean images. Extra checks 107 of 107 and lock/defaults checks 93 of 93 per architecture |
+| 1.3.0 repo checks | `verify-published.sh` 16 of 16 and `replication_blackbox.sh` 19 of 19 on both architectures; `tests/e2e` against the published default image, RESP2 and RESP3: 1,175 passed, 65 skipped, 0 failed, on both architectures |
+| 1.3.0 provenance | `SHA256SUMS.txt` matches all 16 files; signed build provenance verified for all 16 files and the 4 multi-arch images (20 of 20), commit `957b0f11` |
+
+Hardware: `Standard_D4s_v5` (x64) and `Standard_D4ps_v5` (arm64), Central India, Ubuntu 24.04, Docker 29.1.3. Not covered by this run (the release's publish step adds them): Docker Hub images and digests, the apt and dnf repositories, GitHub Release assets and floating tags, crates.io, the Homebrew tap, the `1.3.0-src` tag, macOS. The e2e step starts the image with `enable-debug-command yes`, as the release workflow does.
 
 ### Soak: hours of load with AOF, replicas, failovers and reshards
 
@@ -421,7 +427,7 @@ Each check's README says why.
 
 - **Garnet, Dragonfly and Redis on bare metal** were not run again for 1.3.0 (section 1 uses their 2026-11-10 numbers).
 - **1 KB and 2 KB values, `MGET` and `MSET`, data type throughput and CPU split: not measured yet for 1.3.0 (sections 1 to 3).
-- **The cache test (#202)**, **smoke** and **soak**: not measured yet for 1.3.0.
+- **The cache test (#202)** and **soak**: not measured yet for 1.3.0.
 - **Redis, Dragonfly and Valkey** did not run in the memory and vector checks; Valkey and Garnet appear only in the D32s_v5 throughput run.
 - **The D32s_v5 throughput run** is a cloud VM whose network path caps the result; it does not rank the engines on cores.
 - **Memory** is measured for string keys only; the memory check has no per-key figure for hashes, sets or sorted sets (the release gate has per-type rows, section 2).
