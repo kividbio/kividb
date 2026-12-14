@@ -9,8 +9,9 @@
 //! place (eight bytes, no reallocation). The index keeps `(score, entry)`
 //! in the set's order, by score and then by the member's bytes (byte by
 //! byte, then the shorter first, as Redis compares them), read through the
-//! entry. The index is [`CountedOrder`], a B+tree counted for rank
-//! (`counted_btree`): a rank, and a range by rank, are one walk down.
+//! entry. The index is [`CountedOrder`]: up to [`FLAT_MAX`] members one
+//! array in order (a rank is a position), past that a B+tree counted for
+//! rank (`counted_btree`): a rank, and a range by rank, are one walk down.
 //! [`BTreeOrder`], a `BTreeMap` of `(score, entry)`, is the reference the
 //! tests compare it with (test builds only).
 //!
@@ -598,114 +599,445 @@ impl counted_btree::Member for EntryRef {
     }
 }
 
-/// [`ScoreOrder`] as a counted B+tree of `(score, entry)`: a rank, and a
-/// range by rank, are one walk down.
-#[derive(Default)]
-pub struct CountedOrder(CountedTree<EntryRef>);
+/// The most members [`CountedOrder`] keeps as one array in order. Past it,
+/// a counted tree; a tree that removals bring down to [`FLAT_AGAIN`] goes
+/// back to an array. A tree's smallest form is an internal node and a
+/// leaf (1,824 bytes on 64-bit targets); an array of 64 members is 1,024.
+pub const FLAT_MAX: usize = 64;
+/// Members at which a tree turns back into an array: half of [`FLAT_MAX`],
+/// so a set that grows and shrinks by a member at the edge does not turn
+/// back and forth.
+pub const FLAT_AGAIN: usize = FLAT_MAX / 2;
 
-// SAFETY: what `ScoreOrder` asks, and how the tree keeps to it.
-//
-// - Held from the `insert` that takes it, or `from_sorted`, to the removal,
-//   pop or refused insert that hands it back, or to the tree's drop. The
-//   tree is safe Rust, generic over a reference it can neither clone nor
-//   make: `EntryRef` is not `Clone`, and only this module makes one. So it
-//   moves, hands back or drops each reference, and never copies one.
-// - It does not hold what it hands back: a refused insert returns the
-//   reference untouched; a removal or pop takes it out of its leaf, and a
-//   removal's is the very reference asked for (compared by address).
-// - A build refuses only a member given twice, then dropped: never held.
-// - Members' bytes are read only through references in its leaves and the
-//   one a call names; a bound's are bytes the call lends.
-// - Scores are its own: `counted_btree::Member` reads no score.
-// - `Send`, `Sync`: no interior mutability; read under `&self`, written under
-//   `&mut self`, as `Large` is.
-unsafe impl ScoreOrder for CountedOrder {
-    type Iter<'a> = counted_btree::Iter<'a, EntryRef>;
-    type Range<'a> = counted_btree::Iter<'a, EntryRef>;
+/// A member's place in [`CountedOrder`]'s array: its score, and its entry.
+type Held = (f64, EntryRef);
 
-    fn len(&self) -> usize {
-        self.0.len()
+/// [`ScoreOrder`] in one of two forms: a small set's members as one array
+/// of `(score, entry)` in order, sized to them (a rank is a position, a
+/// lookup a binary search, an insert a move of the entries after it); a
+/// larger set's as a counted B+tree of `(score, entry)`, where a rank, and
+/// a range by rank, are one walk down. An array that would pass
+/// [`FLAT_MAX`] is built into a tree in one go; a tree brought down to
+/// [`FLAT_AGAIN`] is laid out as an array again.
+pub struct CountedOrder(Order);
+
+enum Order {
+    Flat(Vec<Held>),
+    Tree(CountedTree<EntryRef>),
+}
+
+impl Default for CountedOrder {
+    fn default() -> Self {
+        CountedOrder(Order::Flat(Vec::new()))
     }
+}
 
-    fn insert(&mut self, score: f64, entry: EntryRef) -> Result<(), EntryRef> {
-        self.0.insert(score, entry)
+/// `(score, entry)` against `(score, member)`: the entry's member is read
+/// only where the scores are equal.
+#[inline]
+fn flat_cmp(held: &Held, score: f64, member: &[u8]) -> Ordering {
+    OrderedFloat(held.0)
+        .cmp(&OrderedFloat(score))
+        .then_with(|| held.1.member().cmp(member))
+}
+
+/// The position of `(score, member)` in the array, or where it would go.
+#[inline]
+fn flat_search(flat: &[Held], score: f64, member: &[u8]) -> Result<usize, usize> {
+    flat.binary_search_by(|held| flat_cmp(held, score, member))
+}
+
+/// The members before the bound `probe` (and the one at it, `inclusive`).
+#[inline]
+fn flat_before(flat: &[Held], probe: Probe<'_>, inclusive: bool) -> usize {
+    flat.partition_point(|held| {
+        let cmp = flat_cmp(held, probe.score, probe.member);
+        cmp.is_lt() || (inclusive && cmp.is_eq())
+    })
+}
+
+/// Room for one more member in a full array: half again its length, at
+/// least four, at most [`FLAT_MAX`] in all.
+#[inline]
+fn flat_grow(flat: &mut Vec<Held>) {
+    if flat.len() == flat.capacity() {
+        let more = (flat.len() / 2).max(4).min(FLAT_MAX - flat.len()).max(1);
+        flat.reserve_exact(more);
     }
+}
 
-    fn remove(&mut self, score: f64, entry: &EntryRef) -> Option<EntryRef> {
-        self.0.remove(score, entry)
+/// An array left with a quarter of its room in use, or none, gives the rest
+/// back.
+#[inline]
+fn flat_trim(flat: &mut Vec<Held>) {
+    if flat.len() * 4 <= flat.capacity() {
+        flat.shrink_to_fit();
     }
+}
 
-    fn rescore(&mut self, old: f64, new: f64, entry: &EntryRef) -> bool {
-        self.0.rescore(old, new, entry).is_some()
+/// Every member of an array in a tree, in one go.
+fn tree_of(flat: Vec<Held>) -> CountedTree<EntryRef> {
+    match CountedTree::from_sorted(flat) {
+        Ok(tree) => tree,
+        // An array is always in order; one at a time takes any order.
+        Err(flat) => {
+            disagree("an array of members was out of order: it is built one at a time");
+            let mut tree = CountedTree::default();
+            for (score, entry) in flat {
+                if tree.insert(score, entry).is_err() {
+                    disagree("an array held a member twice: one is out of the index");
+                }
+            }
+            tree
+        }
     }
+}
 
-    fn rank(&self, score: f64, entry: &EntryRef) -> usize {
-        // Not held: where it would go, as `BTreeOrder` counts it.
-        let (Ok(rank) | Err(rank)) = self.0.rank(score, entry.member());
-        rank
-    }
+/// Members in order over a range of ranks, both ways: [`CountedOrder`]'s
+/// iterator, of either form.
+pub enum OrderIter<'a> {
+    Flat(std::slice::Iter<'a, Held>),
+    Tree(counted_btree::Iter<'a, EntryRef>),
+}
 
-    fn nth(&self, rank: usize) -> Option<(f64, &EntryRef)> {
-        self.0.nth(rank)
-    }
+impl<'a> Iterator for OrderIter<'a> {
+    type Item = (f64, &'a EntryRef);
 
-    fn first(&self) -> Option<(f64, &EntryRef)> {
-        self.0.nth(0)
-    }
-
-    fn last(&self) -> Option<(f64, &EntryRef)> {
-        self.0.nth(self.0.len().checked_sub(1)?)
-    }
-
-    fn pop_first(&mut self) -> Option<(f64, EntryRef)> {
-        self.0.remove_at(0)
-    }
-
-    fn pop_last(&mut self) -> Option<(f64, EntryRef)> {
-        self.0.remove_at(self.0.len().checked_sub(1)?)
-    }
-
-    fn iter(&self) -> Self::Iter<'_> {
-        self.0.iter()
-    }
-
-    fn range_by_rank(&self, start: usize, end: usize) -> Self::Iter<'_> {
-        self.0.range_by_rank(start, end)
-    }
-
-    fn range(&self, from: Bound<Probe<'_>>, to: Bound<Probe<'_>>) -> Self::Range<'_> {
-        let (start, end) = self.rank_range(from, to);
-        self.0.range_by_rank(start, end)
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            OrderIter::Flat(it) => it.next().map(|(score, entry)| (*score, entry)),
+            OrderIter::Tree(it) => it.next(),
+        }
     }
 
     #[inline]
-    fn rank_range(&self, from: Bound<Probe<'_>>, to: Bound<Probe<'_>>) -> (usize, usize) {
-        let from = from.map(|probe| (probe.score, probe.member));
-        let to = to.map(|probe| (probe.score, probe.member));
-        self.0.rank_range(from, to)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            OrderIter::Flat(it) => it.size_hint(),
+            OrderIter::Tree(it) => it.size_hint(),
+        }
     }
 
-    fn from_sorted(sorted: Vec<(f64, EntryRef)>) -> Self {
-        match CountedTree::from_sorted(sorted) {
-            Ok(tree) => CountedOrder(tree),
-            // Out of order: one at a time, which takes any order.
-            Err(sorted) => {
-                let mut index = CountedOrder::default();
-                for (score, entry) in sorted {
-                    if index.insert(score, entry).is_err() {
-                        disagree("a build was given a member twice: one is out of the index");
-                    }
+    #[inline]
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        match self {
+            OrderIter::Flat(it) => it.nth(n).map(|(score, entry)| (*score, entry)),
+            OrderIter::Tree(it) => it.nth(n),
+        }
+    }
+}
+
+impl DoubleEndedIterator for OrderIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            OrderIter::Flat(it) => it.next_back().map(|(score, entry)| (*score, entry)),
+            OrderIter::Tree(it) => it.next_back(),
+        }
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        match self {
+            OrderIter::Flat(it) => it.nth_back(n).map(|(score, entry)| (*score, entry)),
+            OrderIter::Tree(it) => it.nth_back(n),
+        }
+    }
+}
+
+impl ExactSizeIterator for OrderIter<'_> {}
+
+impl CountedOrder {
+    /// A tree brought down to [`FLAT_AGAIN`] members is laid out as an
+    /// array: each reference moves from the tree's leaves to the array, and
+    /// the tree's nodes are freed.
+    #[inline]
+    fn settle(&mut self) {
+        let Order::Tree(tree) = &self.0 else {
+            return;
+        };
+        if tree.len() > FLAT_AGAIN {
+            return;
+        }
+        let mut flat = Vec::with_capacity(tree.len());
+        flat.extend(tree.iter().map(|(score, entry)| (score, entry.alias())));
+        // The tree's references go with its nodes (an `EntryRef` frees
+        // nothing): the array holds the only one of each.
+        self.0 = Order::Flat(flat);
+    }
+
+    /// Checks the order, and a tree's counts and nodes (tests).
+    #[cfg(test)]
+    pub(crate) fn check(&self) {
+        match &self.0 {
+            Order::Flat(flat) => {
+                assert!(flat.len() <= FLAT_MAX, "an array past its limit");
+                for pair in flat.windows(2) {
+                    let cmp = flat_cmp(&pair[0], pair[1].0, pair[1].1.member());
+                    assert_eq!(cmp, Ordering::Less, "an array out of order");
                 }
-                index
+            }
+            Order::Tree(tree) => {
+                assert!(tree.len() > FLAT_AGAIN, "a tree an array would hold");
+                tree.check();
             }
         }
     }
 
-    fn heap_bytes(&self) -> usize {
-        self.0.heap_bytes()
+    /// Levels of a tree's nodes; 0 for an array (tests).
+    #[cfg(test)]
+    pub(crate) fn height(&self) -> usize {
+        match &self.0 {
+            Order::Flat(_) => 0,
+            Order::Tree(tree) => tree.height(),
+        }
+    }
+
+    /// Whether the members are one array (tests).
+    #[cfg(test)]
+    pub(crate) fn is_flat(&self) -> bool {
+        matches!(self.0, Order::Flat(_))
     }
 }
 
+// SAFETY: what `ScoreOrder` asks, and how both forms keep to it.
+//
+// - Held from the `insert` that takes it, or `from_sorted`, to the removal,
+//   pop or refused insert that hands it back, or to the index's drop. The
+//   tree is safe Rust, generic over a reference it can neither clone nor
+//   make: `EntryRef` is not `Clone`, and only this module makes one. So it
+//   moves, hands back or drops each reference, and never copies one. The
+//   array moves each reference too; the one copy made here (`alias`, in
+//   `settle`) is of a tree's references into the array that replaces it,
+//   the tree dropped at once, so each is still held once.
+// - It does not hold what it hands back: a refused insert returns the
+//   reference untouched; a removal or pop takes it out of its leaf or the
+//   array, and a removal's is the very reference asked for (compared by
+//   address).
+// - A build refuses only a member given twice, then dropped: never held.
+// - Members' bytes are read only through references it holds and the one a
+//   call names; a bound's are bytes the call lends.
+// - Scores are its own: `counted_btree::Member` reads no score, nor does
+//   the array's search.
+// - `Send`, `Sync`: no interior mutability; read under `&self`, written under
+//   `&mut self`, as `Large` is.
+unsafe impl ScoreOrder for CountedOrder {
+    type Iter<'a> = OrderIter<'a>;
+    type Range<'a> = OrderIter<'a>;
+
+    fn len(&self) -> usize {
+        match &self.0 {
+            Order::Flat(flat) => flat.len(),
+            Order::Tree(tree) => tree.len(),
+        }
+    }
+
+    fn insert(&mut self, score: f64, entry: EntryRef) -> Result<(), EntryRef> {
+        let flat = match &mut self.0 {
+            Order::Tree(tree) => return tree.insert(score, entry),
+            Order::Flat(flat) => flat,
+        };
+        let at = match flat_search(flat, score, entry.member()) {
+            Ok(_) => return Err(entry),
+            Err(at) => at,
+        };
+        if flat.len() < FLAT_MAX {
+            flat_grow(flat);
+            flat.insert(at, (score, entry));
+        } else {
+            let mut all = std::mem::take(flat);
+            all.insert(at, (score, entry));
+            self.0 = Order::Tree(tree_of(all));
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, score: f64, entry: &EntryRef) -> Option<EntryRef> {
+        let held = match &mut self.0 {
+            Order::Tree(tree) => tree.remove(score, entry),
+            Order::Flat(flat) => {
+                let at = flat_search(flat, score, entry.member()).ok()?;
+                if flat[at].1 != *entry {
+                    return None;
+                }
+                let (_, held) = flat.remove(at);
+                flat_trim(flat);
+                Some(held)
+            }
+        };
+        if held.is_some() {
+            self.settle();
+        }
+        held
+    }
+
+    fn rescore(&mut self, old: f64, new: f64, entry: &EntryRef) -> bool {
+        let flat = match &mut self.0 {
+            Order::Tree(tree) => return tree.rescore(old, new, entry).is_some(),
+            Order::Flat(flat) => flat,
+        };
+        let member = entry.member();
+        let Ok(from) = flat_search(flat, old, member) else {
+            return false;
+        };
+        if flat[from].1 != *entry {
+            return false;
+        }
+        // Where `(new, member)` goes among all of them, this one at `old`
+        // included: held by another, it stays where it is.
+        let to = match flat_search(flat, new, member) {
+            Ok(at) if at != from => return false,
+            Ok(at) | Err(at) => at,
+        };
+        let to = if to > from {
+            flat[from..to].rotate_left(1);
+            to - 1
+        } else {
+            flat[to..=from].rotate_right(1);
+            to
+        };
+        flat[to].0 = new;
+        true
+    }
+
+    fn rank(&self, score: f64, entry: &EntryRef) -> usize {
+        // Not held: where it would go, as `BTreeOrder` counts it.
+        let (Ok(rank) | Err(rank)) = match &self.0 {
+            Order::Flat(flat) => flat_search(flat, score, entry.member()),
+            Order::Tree(tree) => tree.rank(score, entry.member()),
+        };
+        rank
+    }
+
+    fn nth(&self, rank: usize) -> Option<(f64, &EntryRef)> {
+        match &self.0 {
+            Order::Flat(flat) => flat.get(rank).map(|(score, entry)| (*score, entry)),
+            Order::Tree(tree) => tree.nth(rank),
+        }
+    }
+
+    fn first(&self) -> Option<(f64, &EntryRef)> {
+        self.nth(0)
+    }
+
+    fn last(&self) -> Option<(f64, &EntryRef)> {
+        self.nth(self.len().checked_sub(1)?)
+    }
+
+    fn pop_first(&mut self) -> Option<(f64, EntryRef)> {
+        let held = match &mut self.0 {
+            Order::Tree(tree) => tree.remove_at(0),
+            Order::Flat(flat) if flat.is_empty() => None,
+            Order::Flat(flat) => {
+                let held = flat.remove(0);
+                flat_trim(flat);
+                Some(held)
+            }
+        };
+        if held.is_some() {
+            self.settle();
+        }
+        held
+    }
+
+    fn pop_last(&mut self) -> Option<(f64, EntryRef)> {
+        let held = match &mut self.0 {
+            Order::Tree(tree) => tree.remove_at(tree.len().checked_sub(1)?),
+            Order::Flat(flat) => {
+                let held = flat.pop();
+                flat_trim(flat);
+                held
+            }
+        };
+        if held.is_some() {
+            self.settle();
+        }
+        held
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+        match &self.0 {
+            Order::Flat(flat) => OrderIter::Flat(flat.iter()),
+            Order::Tree(tree) => OrderIter::Tree(tree.iter()),
+        }
+    }
+
+    fn range_by_rank(&self, start: usize, end: usize) -> Self::Iter<'_> {
+        match &self.0 {
+            Order::Flat(flat) => {
+                let end = end.min(flat.len());
+                OrderIter::Flat(flat[start.min(end)..end].iter())
+            }
+            Order::Tree(tree) => OrderIter::Tree(tree.range_by_rank(start, end)),
+        }
+    }
+
+    fn range(&self, from: Bound<Probe<'_>>, to: Bound<Probe<'_>>) -> Self::Range<'_> {
+        let (start, end) = self.rank_range(from, to);
+        self.range_by_rank(start, end)
+    }
+
+    #[inline]
+    fn rank_range(&self, from: Bound<Probe<'_>>, to: Bound<Probe<'_>>) -> (usize, usize) {
+        let flat = match &self.0 {
+            Order::Flat(flat) => flat,
+            Order::Tree(tree) => {
+                let from = from.map(|probe| (probe.score, probe.member));
+                let to = to.map(|probe| (probe.score, probe.member));
+                return tree.rank_range(from, to);
+            }
+        };
+        let start = match from {
+            Bound::Included(probe) => flat_before(flat, probe, false),
+            Bound::Excluded(probe) => flat_before(flat, probe, true),
+            Bound::Unbounded => 0,
+        };
+        let end = match to {
+            Bound::Included(probe) => flat_before(flat, probe, true),
+            Bound::Excluded(probe) => flat_before(flat, probe, false),
+            Bound::Unbounded => flat.len(),
+        };
+        // Bounds that cross hold nothing.
+        (start, end.max(start))
+    }
+
+    fn from_sorted(mut sorted: Vec<(f64, EntryRef)>) -> Self {
+        if sorted.len() > FLAT_MAX {
+            match CountedTree::from_sorted(sorted) {
+                Ok(tree) => return CountedOrder(Order::Tree(tree)),
+                Err(back) => sorted = back,
+            }
+        } else if sorted
+            .windows(2)
+            // Members are read only where scores tie.
+            .all(|pair| flat_cmp(&pair[0], pair[1].0, pair[1].1.member()).is_lt())
+        {
+            sorted.shrink_to_fit();
+            return CountedOrder(Order::Flat(sorted));
+        }
+        // Out of order: one at a time, which takes any order.
+        let mut index = CountedOrder::default();
+        for (score, entry) in sorted {
+            if index.insert(score, entry).is_err() {
+                disagree("a build was given a member twice: one is out of the index");
+            }
+        }
+        index
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            Order::Flat(flat) => flat.capacity() * size_of::<Held>(),
+            Order::Tree(tree) => tree.heap_bytes(),
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 // The large form
 // ---------------------------------------------------------------------------
@@ -1652,7 +1984,7 @@ mod tests {
             assert!(!std::mem::replace(&mut back[i], true), "handed back twice");
             assert_eq!(index.len(), model.len());
             if model.len().is_multiple_of(97) {
-                index.0.check();
+                index.check();
             }
         }
         assert!(back.iter().all(|&back| back));
@@ -1678,7 +2010,7 @@ mod tests {
         let back = index.remove(1.0, &entry_of(&x)).map(|e| e.addr());
         assert_eq!(back, Some(x.as_ptr().addr()));
         assert_eq!(index.len(), 1);
-        index.0.check();
+        index.check();
     }
 
     /// A refused insert hands back the reference given; a refused rescore
@@ -1722,6 +2054,87 @@ mod tests {
         refusals_change_nothing::<CountedOrder>();
     }
 
+    /// A small index is one array sized to its members; past `FLAT_MAX` it
+    /// is a tree, and back at `FLAT_AGAIN` an array again, in the same
+    /// order, holding the same references.
+    #[test]
+    fn a_small_counted_order_is_one_array() {
+        let entries = detached(FLAT_MAX + 1);
+        let held =
+            |index: &CountedOrder| -> Vec<usize> { index.iter().map(|(_, e)| e.addr()).collect() };
+        let score = |i: usize| (i % 3) as f64;
+        let mut index = CountedOrder::default();
+        for (i, (_, entry)) in entries.iter().enumerate().take(10) {
+            index.insert(score(i), entry_of(entry)).unwrap();
+        }
+        assert!(index.is_flat());
+        assert_eq!(index.heap_bytes(), 12 * size_of::<Held>(), "room for 12");
+        index.check();
+        for (i, (_, entry)) in entries.iter().enumerate().skip(10) {
+            index.insert(score(i), entry_of(entry)).unwrap();
+            assert_eq!(index.is_flat(), i < FLAT_MAX, "{i} members");
+        }
+        index.check();
+        let before = held(&index);
+        while index.len() > FLAT_AGAIN {
+            assert!(!index.is_flat(), "a tree down to {FLAT_AGAIN}");
+            index.pop_last().unwrap();
+        }
+        assert!(index.is_flat());
+        index.check();
+        assert_eq!(held(&index), before[..FLAT_AGAIN]);
+        assert_eq!(index.heap_bytes(), FLAT_AGAIN * size_of::<Held>());
+        // A build of a few is an array of just them; of more, a tree.
+        let mut small: Vec<(f64, EntryRef)> = (0..5)
+            .map(|i| (score(i), entry_of(&entries[i].1)))
+            .collect();
+        small.sort_by(|a, b| order(a.0, a.1.member(), b.0, b.1.member()));
+        let built = CountedOrder::from_sorted(small);
+        assert!(built.is_flat());
+        assert_eq!(built.heap_bytes(), 5 * size_of::<Held>());
+        built.check();
+        while index.pop_first().is_some() {}
+        assert_eq!(index.heap_bytes(), 0, "an empty array holds nothing");
+    }
+
+    /// A score change in an array moves the member to its new place, either
+    /// way, and refuses a place another holds.
+    #[test]
+    fn an_array_moves_a_rescored_member_either_way() {
+        let entries = detached(8);
+        let mut index = CountedOrder::default();
+        for (i, (_, entry)) in entries.iter().enumerate() {
+            index.insert(i as f64, entry_of(entry)).unwrap();
+        }
+        let order_of = |index: &CountedOrder| -> Vec<usize> {
+            index
+                .iter()
+                .map(|(_, e)| {
+                    entries
+                        .iter()
+                        .position(|(_, x)| x.as_ptr().addr() == e.addr())
+                        .unwrap()
+                })
+                .collect()
+        };
+        assert!(index.rescore(1.0, 5.5, &entry_of(&entries[1].1)));
+        assert_eq!(order_of(&index), [0, 2, 3, 4, 5, 1, 6, 7]);
+        assert!(index.rescore(6.0, -1.0, &entry_of(&entries[6].1)));
+        assert_eq!(order_of(&index), [6, 0, 2, 3, 4, 5, 1, 7]);
+        assert!(
+            index.rescore(7.0, 7.5, &entry_of(&entries[7].1)),
+            "in place"
+        );
+        assert_eq!(order_of(&index), [6, 0, 2, 3, 4, 5, 1, 7]);
+        assert!(
+            !index.rescore(2.0, 9.0, &entry_of(&entries[3].1)),
+            "not at 2"
+        );
+        assert_eq!(index.rank(5.5, &entry_of(&entries[1].1)), 6);
+        index.check();
+        assert!(index.is_flat());
+    }
+
     /// Runs `f`, which breaks the index's contract once: reported once. A
     /// debug build stops there; a release build goes on.
     fn reported_once<R>(f: impl FnOnce() -> R) -> Option<R> {
@@ -1740,7 +2153,7 @@ mod tests {
         if let Some(built) = reported_once(|| CountedOrder::from_sorted(given)) {
             let holds: Vec<usize> = built.iter().map(|(_, e)| e.addr()).collect();
             assert_eq!(holds, [x.as_ptr().addr()]);
-            built.0.check();
+            built.check();
         }
     }
 
@@ -1970,14 +2383,14 @@ mod tests {
         }
         if fill >= 40_000 {
             assert!(
-                b.index.index.0.height() >= 4,
+                b.index.index.height() >= 4,
                 "three levels of internal nodes"
             );
         }
         let whole = |a: &Large<Faulty<BTreeOrder>>, b: &Large<Faulty<CountedOrder>>| {
             a.check();
             b.check();
-            b.index.index.0.check();
+            b.index.index.check();
             assert!(a.iter().eq(b.iter()));
         };
         let mut faults = 0;
@@ -2046,7 +2459,7 @@ mod tests {
         for given in [sorted, reversed, shuffled] {
             let given = given.iter().map(|&i| (score(i), entry_of(&entries[i].1)));
             let index = CountedOrder::from_sorted(given.collect());
-            index.0.check();
+            index.check();
             let held: Vec<(f64, usize)> = index.iter().map(|(s, e)| (s, e.addr())).collect();
             assert_eq!(held, want);
         }
@@ -2077,7 +2490,7 @@ mod tests {
     fn same(a: &Large<BTreeOrder>, b: &Large<CountedOrder>) {
         a.check();
         b.check();
-        b.index.0.check();
+        b.index.check();
         assert!(a.iter().eq(b.iter()), "in order");
         assert!(a.iter().rev().eq(b.iter().rev()), "in reverse");
         let n = b.len();
@@ -2108,7 +2521,7 @@ mod tests {
         }
         same(&a, &b);
         if fill >= 40_000 {
-            assert!(b.index.0.height() >= 4, "three levels of internal nodes");
+            assert!(b.index.height() >= 4, "three levels of internal nodes");
         }
         for step in 0..steps {
             let member = name(rng.below(space));
@@ -2274,7 +2687,7 @@ mod tests {
         }
         same(&a, &b);
         if !cfg!(miri) {
-            assert!(b.index.0.height() >= 3, "height {}", b.index.0.height());
+            assert!(b.index.height() >= 3, "height {}", b.index.height());
         }
         // Each score and some between, at their first key; a member held
         // within the run of 1, and a key past that run's members.
@@ -2396,11 +2809,11 @@ mod tests {
             assert_eq!(by_index, Some((&names[i][..], new)), "the index's score");
             if step % 5_000 == 0 {
                 large.check();
-                large.index.0.check();
+                large.index.check();
             }
         }
         large.check();
-        large.index.0.check();
+        large.index.check();
         assert_eq!(addrs(&large), before, "a rescore moves no entry");
         let mut want: Vec<(Vec<u8>, f64)> = names.iter().cloned().zip(scores).collect();
         want.sort_by(|x, y| order(x.1, &x.0, y.1, &y.0));
@@ -2422,8 +2835,8 @@ mod tests {
                 assert!(large.insert(&member(i), (i % 50) as f64));
             }
             large.check();
-            large.index.0.check();
-            let nodes = large.index.0.heap_bytes();
+            large.index.check();
+            let nodes = large.index.heap_bytes();
             assert!(nodes > 0);
             assert_eq!(large.allocation_size(), large.table_bytes() + nodes);
             match cycle % 4 {
@@ -2450,7 +2863,7 @@ mod tests {
         }
         let mut copy = original.clone();
         copy.check();
-        copy.index.0.check();
+        copy.index.check();
         let addrs = |large: &Large<CountedOrder>| -> std::collections::HashSet<usize> {
             large.index.iter().map(|(_, entry)| entry.addr()).collect()
         };
@@ -2470,7 +2883,7 @@ mod tests {
         original.check();
         drop(original);
         copy.check();
-        copy.index.0.check();
+        copy.index.check();
         assert_eq!(copy.len(), n - n.div_ceil(3));
     }
 }
