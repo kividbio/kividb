@@ -3,13 +3,19 @@
 usage: python3 reach.py PORT MODE TRIALS [EF]
 MODE: expire | expiretouch | expireactive | del | unlink | overwrite | delreuse | compact
 EF: the EF_RUNTIME of the six queries (4000)
+Env: RESTART_CMD, a shell command that restarts the server on its data
+directory: when set, each trial SAVEs once the group has left, runs it and
+waits for the server, so the six are looked for in the graph a snapshot
+kept.
 
 1,200 random 4-d documents, 150 within 0.001 of one point, six more at that
 point (linked mostly through the 150); the 150 leave as MODE says; each of
 the six is looked for by an unfiltered KNN 10, and six[0] by a filtered one.
 """
+import os
 import random
 import struct
+import subprocess
 import sys
 import time
 
@@ -19,6 +25,7 @@ PORT = int(sys.argv[1])
 MODE = sys.argv[2]
 TRIALS = int(sys.argv[3]) if len(sys.argv) > 3 else 5
 EF = int(sys.argv[4]) if len(sys.argv) > 4 else 4000
+RESTART_CMD = os.environ.get("RESTART_CMD")
 
 r = redis.Redis(port=PORT)
 
@@ -127,6 +134,16 @@ def trial(seed):
         for i in range(0, 300):
             r.delete("d:r%d" % i)
         time.sleep(3)
+    if RESTART_CMD:
+        r.execute_command("SAVE")
+        subprocess.run(RESTART_CMD, shell=True, check=True)
+        for _ in range(300):
+            try:
+                if r.ping():
+                    break
+            except redis.exceptions.RedisError:
+                pass
+            time.sleep(0.1)
     final = info(idx)
     found = 0
     own = 0
@@ -139,13 +156,15 @@ def trial(seed):
     found = found + 0 * c_left
     fkeys = knn(idx, six[0], 10, EF, "@t:{s}")
     ffound = sum(1 for k in fkeys if k.startswith("d:s"))
-    print("seed=%d mode=%s before=%s after=%s final=%s unfiltered_own=%d/6 "
+    print("seed=%d mode=%s restart=%s before=%s after=%s final=%s unfiltered_own=%d/6 "
           "unfiltered_six_in_top10(avg)=%.1f filtered=%d/6 cluster_in_top10=%d"
-          % (seed, MODE, before, after, final, own, found / 6.0, ffound, c_left), flush=True)
+          % (seed, MODE, "yes" if RESTART_CMD else "no", before, after, final, own,
+             found / 6.0, ffound, c_left), flush=True)
     return own
 
 
 tot = 0
 for s in range(TRIALS):
     tot += trial(s + 1)
-print("SUMMARY mode=%s ef=%d trials=%d own_found=%d/%d" % (MODE, EF, TRIALS, tot, 6 * TRIALS), flush=True)
+print("SUMMARY mode=%s ef=%d restart=%s trials=%d own_found=%d/%d"
+      % (MODE, EF, "yes" if RESTART_CMD else "no", TRIALS, tot, 6 * TRIALS), flush=True)

@@ -2,15 +2,11 @@
 # KNN after removal: each binary in turn, server on cpus 0-1 (--threads 2),
 # load on cpus 2-3.
 #   run.sh <out-dir> <reps> <kividb binaries...>
-# Env: SUITES="knn bgsave reach" PY=python3
+# Env: SUITES="knn bgsave reach reachsave" PY=python3
+# (reachsave: reach.py with a SAVE and a restart once the group has left)
 set -u
-OUT=$1; REPS=$2; shift 2
-BINS=("$@")
-SUITES=${SUITES:-"knn bgsave reach"}
-PY=${PY:-python3}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=6391
-mkdir -p "$OUT"
 
 start() {
   local bin=$1 dir=$2
@@ -30,6 +26,20 @@ stop() {
   redis-cli -p $PORT shutdown nosave > /dev/null 2>&1
   for _ in $(seq 1 50); do redis-cli -p $PORT ping > /dev/null 2>&1 || break; sleep 0.2; done
 }
+
+# run.sh __restart <binary> <dir>: what reach.py runs as RESTART_CMD.
+if [ "${1:-}" = __restart ]; then
+  stop
+  start "$2" "$3" || exit 1
+  redis-cli -p $PORT DEBUG SET-ACTIVE-EXPIRE 0 > /dev/null
+  exit 0
+fi
+
+OUT=$1; REPS=$2; shift 2
+BINS=("$@")
+SUITES=${SUITES:-"knn bgsave reach reachsave"}
+PY=${PY:-python3}
+mkdir -p "$OUT"
 
 for rep in $(seq 1 "$REPS"); do
   for bin in "${BINS[@]}"; do
@@ -51,13 +61,16 @@ for rep in $(seq 1 "$REPS"); do
           taskset -c 2,3 $PY "$HERE/bgsave.py" $PORT 2>&1 | tee -a "$OUT/bgsave.log"
           stop
           ;;
-        reach)
+        reach|reachsave)
           start "$bin" "$OUT/data-$name" || continue
           redis-cli -p $PORT DEBUG SET-ACTIVE-EXPIRE 0 > /dev/null
+          restart=
+          [ $suite = reachsave ] && restart="bash $HERE/run.sh __restart $bin $OUT/data-$name"
           for ef in 4000 10; do
             for mode in del expireactive overwrite delreuse compact; do
-              echo "== $name rep $rep reach $mode ef $ef" >> "$OUT/reach.log"
-              taskset -c 2,3 $PY "$HERE/reach.py" $PORT $mode 5 $ef 2>&1 | tee -a "$OUT/reach.log" | grep SUMMARY
+              echo "== $name rep $rep $suite $mode ef $ef" >> "$OUT/$suite.log"
+              RESTART_CMD=$restart taskset -c 2,3 $PY "$HERE/reach.py" $PORT $mode 5 $ef 2>&1 \
+                | tee -a "$OUT/$suite.log" | grep SUMMARY
             done
           done
           stop
