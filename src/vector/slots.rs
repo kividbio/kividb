@@ -862,7 +862,7 @@ fn advise_huge(p: *mut u8, len: usize) {
 
 /// A hint that the cache line at `p` will be read soon.
 #[inline(always)]
-fn prefetch(p: *const u8) {
+pub(crate) fn prefetch(p: *const u8) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: a prefetch has no effect on memory and never faults.
     unsafe {
