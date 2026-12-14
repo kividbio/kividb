@@ -1380,6 +1380,35 @@ mod tests {
         assert_eq!(got.len(), 1);
     }
 
+    /// Measuring every vector (`nearest_shown`'s fallback, for a KNN whose
+    /// graph hits are left out) measures each key's waiting vector in place
+    /// of the graph's, and a key that only waits.
+    #[test]
+    fn every_vector_measured_takes_the_waiting_ones() {
+        use crate::commands::vector::FilteredKnn;
+        let g = graph(600, 8);
+        let metric = DistanceMetric::L2;
+        let far = vec![100.0; 8];
+        let q = vector(8, 777_777);
+        g.backlog.put("k5", far.clone().into(), 0);
+        g.backlog.put("new", q.clone().into(), 0);
+        let live = crate::vector::LiveIndex::Hnsw(Arc::clone(&g));
+
+        let mut scorer = FilteredKnn::new(&live, &q, usize::MAX, &metric);
+        assert!(!scorer.offer_every(None));
+        let got = scorer.nearest();
+        assert_eq!(got.len(), 601, "each key once");
+        assert_eq!(got[0].key, "new");
+        assert_eq!(got[0].score, 0.0);
+        assert_eq!(got.last().unwrap().key, "k5", "k5 measured as it waits");
+
+        let mut scorer = FilteredKnn::new(&live, &far, 1, &metric);
+        assert!(!scorer.offer_every(None));
+        let got = scorer.nearest();
+        assert_eq!(got[0].key, "k5");
+        assert_eq!(got[0].score, 0.0);
+    }
+
     #[test]
     fn a_stale_ticket_is_not_linked_and_the_latest_is() {
         let g = graph(50, 4);
