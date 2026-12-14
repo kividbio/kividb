@@ -2401,7 +2401,7 @@ impl HnswIndex {
     /// The links of node `id` at `layer` as a snapshot keeps them, appended
     /// to `out`: only to nodes below `count`, and to live ones. A snapshot
     /// keeps no deleted node, so each link to one is kept as a link to one
-    /// of its stand-ins (see [`SavedLinks`]): the nearest that is not `id`
+    /// of its stand-ins (see [`SavedLinks`]): the first that is not `id`
     /// and not linked yet, or none. A graph read back walks where this one
     /// walks through deleted nodes (see [`HnswIndex::delete`]), with no
     /// more links than this one has. `saved` is kept across the nodes of
@@ -2424,17 +2424,33 @@ impl HnswIndex {
             saved.raw = raw;
             return;
         };
-        out.extend(
-            raw.iter()
-                .copied()
-                .filter(|&x| usable(x) && slots.is_live(x as usize)),
-        );
-        for &dead in raw
-            .iter()
-            .filter(|&&x| usable(x) && !slots.is_live(x as usize))
-        {
-            let stand_ins = saved.stand_ins(self, slots, nodes, dead, layer, count);
-            if let Some(&x) = stand_ins
+        saved.read_live(slots, count);
+        if layer == 0 && saved.at_zero.len() < count {
+            saved.at_zero.resize(count, UNSEEN);
+        }
+        let mut dead = std::mem::take(&mut saved.dead);
+        dead.clear();
+        for &x in raw.iter().filter(|&&x| usable(x)) {
+            if saved.is_live(x) {
+                out.push(x);
+            } else {
+                // Asked for ahead: the entries of the deleted nodes a node
+                // links to lie anywhere, and are read one after the other.
+                if layer == 0 {
+                    slots::prefetch(saved.at_zero[x as usize..].as_ptr().cast());
+                }
+                dead.push(x);
+            }
+        }
+        let mut ats = std::mem::take(&mut saved.ats);
+        ats.clear();
+        for &d in &dead {
+            let (from, len) = saved.stand_ins(self, nodes, d, layer, count);
+            slots::prefetch(saved.all[from as usize..].as_ptr().cast());
+            ats.push((from, len));
+        }
+        for &(from, len) in &ats {
+            if let Some(&x) = saved.all[from as usize..(from + len) as usize]
                 .iter()
                 .find(|&&x| x as usize != id && !out[start..].contains(&x))
             {
@@ -2442,6 +2458,8 @@ impl HnswIndex {
             }
         }
         saved.raw = raw;
+        saved.dead = dead;
+        saved.ats = ats;
     }
 
     /// The compaction's new graph this graph's writes are made to as well,
@@ -2551,70 +2569,136 @@ const LOOKED_THROUGH: usize = 256;
 const STAND_INS: usize = 8;
 
 /// What [`HnswIndex::saved_links`] finds for the deleted nodes of one graph
-/// written, by layer: each one's stand-ins, the live nodes nearest it (by
-/// L2 over the vectors as the graph holds them, of unit length for a
-/// cosine) among the first reached through deleted nodes from it, nearest
-/// first, at most [`STAND_INS`]. Each deleted node is looked through once,
-/// however many links lead to it, so a snapshot's cost grows with the
-/// deleted nodes, not with the links to them.
+/// written, by layer: each one's stand-ins, the first live nodes met from
+/// it at that layer, at most [`STAND_INS`] (see `look_through`). Each
+/// deleted node is looked through once a layer, however many links lead to
+/// it, so a snapshot's cost grows with the deleted nodes, not with the
+/// links to them.
 #[derive(Default)]
 pub struct SavedLinks {
-    /// Where in `all` the stand-ins of each deleted node are, by layer and
-    /// id: the first and how many.
-    found: AHashMap<(u32, u32), (u32, u32)>,
+    /// Where in `all` the stand-ins of each deleted node at layer 0 are, by
+    /// id: the first and how many, or `UNSEEN`. A slot each, made once a
+    /// graph written meets a link to a deleted node: an array index where
+    /// each live node's links are written.
+    at_zero: Vec<(u32, u32)>,
+    /// The same above layer 0, by layer and id: few nodes have those layers.
+    above: AHashMap<(u32, u32), (u32, u32)>,
+    /// Which of the nodes below the count written are live, a bit each,
+    /// read from the slots once a graph: a node is deleted only under the
+    /// graph's write lock, which the writer of a snapshot holds off, so a
+    /// node live here stays so. A bit is in the cache where the slots'
+    /// flags, read a link at a time, are not.
+    live: Vec<u64>,
     all: Vec<u32>,
     raw: Vec<u32>,
+    dead: Vec<u32>,
+    ats: Vec<(u32, u32)>,
     seen: ahash::AHashSet<u32>,
     queue: std::collections::VecDeque<u32>,
     next: Vec<u32>,
-    near: Vec<(f32, u32)>,
 }
 
+/// A deleted node at layer 0 not looked through yet ([`SavedLinks`]).
+const UNSEEN: (u32, u32) = (u32::MAX, 0);
+
 impl SavedLinks {
-    /// The stand-ins of deleted node `dead` at `layer`, among the nodes
-    /// below `count`.
+    /// Whether node `x` (below the count written) is live: see `live`.
+    #[inline]
+    fn is_live(&self, x: u32) -> bool {
+        self.live
+            .get(x as usize / 64)
+            .is_some_and(|w| (w >> (x % 64)) & 1 == 1)
+    }
+
+    /// `live` for the nodes below `count`, made the first time.
+    fn read_live(&mut self, slots: &slots::Slots, count: usize) {
+        if !self.live.is_empty() || count == 0 {
+            return;
+        }
+        self.live = vec![0; count.div_ceil(64)];
+        for id in (0..count).filter(|&id| slots.has(id) && slots.is_live(id)) {
+            self.live[id / 64] |= 1 << (id % 64);
+        }
+    }
+
+    /// Where in `all` the stand-ins of deleted node `dead` at `layer` are,
+    /// among the nodes below `count` (`dead` is one of them): the first and
+    /// how many.
     fn stand_ins(
         &mut self,
         index: &HnswIndex,
-        slots: &slots::Slots,
-        nodes: &HnswNodes,
-        dead: u32,
-        layer: usize,
-        count: usize,
-    ) -> &[u32] {
-        let key = (layer as u32, dead);
-        let (from, len) = match self.found.get(&key) {
-            Some(&at) => at,
-            None => {
-                let at = self.look_through(index, slots, nodes, dead, layer, count);
-                self.found.insert(key, at);
-                at
-            }
-        };
-        &self.all[from as usize..(from + len) as usize]
-    }
-
-    /// From `dead` through deleted nodes, the nearest first, until
-    /// [`STAND_INS`] live nodes are met or [`LOOKED_THROUGH`] deleted nodes
-    /// are looked through: the live nodes met, nearest `dead` first, put in
-    /// `all`.
-    fn look_through(
-        &mut self,
-        index: &HnswIndex,
-        slots: &slots::Slots,
         nodes: &HnswNodes,
         dead: u32,
         layer: usize,
         count: usize,
     ) -> (u32, u32) {
-        let of = slots.vector(dead as usize);
+        if layer == 0 {
+            if self.at_zero.len() < count {
+                self.at_zero.resize(count, UNSEEN);
+            }
+            match self.at_zero[dead as usize] {
+                UNSEEN => {
+                    let at = self.look_through(index, nodes, dead, layer, count);
+                    self.at_zero[dead as usize] = at;
+                    at
+                }
+                at => at,
+            }
+        } else {
+            let key = (layer as u32, dead);
+            match self.above.get(&key) {
+                Some(&at) => at,
+                None => {
+                    let at = self.look_through(index, nodes, dead, layer, count);
+                    self.above.insert(key, at);
+                    at
+                }
+            }
+        }
+    }
+
+    /// The first [`STAND_INS`] live nodes met from `dead`, put in `all`:
+    /// its own live links in the order it keeps them (nearest first, as an
+    /// insert writes them), then, breadth first, those of the deleted nodes
+    /// it links to, until [`LOOKED_THROUGH`] deleted nodes are looked
+    /// through. No vector is read: under the graph's read lock, which a
+    /// write waits on, a snapshot reads only the links. Most deleted nodes
+    /// have enough live links of their own, and are done with no walk.
+    fn look_through(
+        &mut self,
+        index: &HnswIndex,
+        nodes: &HnswNodes,
+        dead: u32,
+        layer: usize,
+        count: usize,
+    ) -> (u32, u32) {
+        let from = self.all.len();
+        let enough = |all: &Vec<u32>| all.len() - from >= STAND_INS;
+        self.next.clear();
+        index.links(nodes, dead as usize, layer, &mut self.next);
+        self.queue.clear();
+        for &x in &self.next {
+            if x as usize >= count || x == dead || self.all[from..].contains(&x) {
+                continue;
+            }
+            if self.is_live(x) {
+                self.all.push(x);
+                if enough(&self.all) {
+                    return (from as u32, STAND_INS as u32);
+                }
+            } else if !self.queue.contains(&x) {
+                self.queue.push_back(x);
+            }
+        }
+        if self.queue.is_empty() {
+            return (from as u32, (self.all.len() - from) as u32);
+        }
+        // Too few: on through the deleted nodes it links to.
         self.seen.clear();
         self.seen.insert(dead);
-        self.queue.clear();
-        self.queue.push_back(dead);
-        self.near.clear();
-        let mut looked = 0;
-        while let Some(d) = self.queue.pop_front() {
+        self.seen.extend(self.next.iter().copied());
+        let mut looked = 1;
+        'walk: while let Some(d) = self.queue.pop_front() {
             looked += 1;
             if looked > LOOKED_THROUGH {
                 break;
@@ -2625,22 +2709,22 @@ impl SavedLinks {
                 if x as usize >= count || !self.seen.insert(x) {
                     continue;
                 }
-                if slots.is_live(x as usize) {
-                    let dist = slots.dist(&DistanceMetric::L2, of, slots.vector(x as usize));
-                    self.near.push((dist, x));
+                if self.is_live(x) {
+                    self.all.push(x);
+                    if enough(&self.all) {
+                        break 'walk;
+                    }
                 } else {
                     self.queue.push_back(x);
                 }
             }
-            if self.near.len() >= STAND_INS {
-                break;
-            }
         }
-        self.near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let from = self.all.len() as u32;
-        self.all
-            .extend(self.near.iter().take(STAND_INS).map(|&(_, x)| x));
-        (from, self.all.len() as u32 - from)
+        // A walk that went far leaves a large table, which each `clear`
+        // would sweep whole.
+        if self.seen.capacity() > 4 * LOOKED_THROUGH {
+            self.seen = ahash::AHashSet::new();
+        }
+        (from as u32, (self.all.len() - from) as u32)
     }
 }
 
@@ -4973,6 +5057,19 @@ fn filtered_deleted_hops(ef: usize) -> usize {
     ef.max(FILTERED_DELETED_HOPS_MIN)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Deleted nodes this thread's walks of one layer (`search_layer`)
+    /// queued to walk through, for the tests of [`deleted_hops`].
+    static DELETED_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Deleted nodes this thread's filtered walks of layer 0 queued to walk
+    /// through, for the tests of [`filtered_deleted_hops`].
+    static FILTERED_DELETED_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The node and level this thread's last graph search descended from.
+    static DESCENT_FROM: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Search one layer of the graph from `ep`, the graph held for reading.
 /// Returns up to `ef` candidates as (distance, node_id), sorted ascending.
 ///
@@ -5101,6 +5198,8 @@ fn search_layer(
                     if !slots.is_live(nb_id as usize) {
                         if deleted_left > 0 {
                             deleted_left -= 1;
+                            #[cfg(test)]
+                            DELETED_QUEUED.set(DELETED_QUEUED.get() + 1);
                             bufs.candidates.push(Reverse((of, nb_id)));
                         }
                         continue;
@@ -5254,6 +5353,8 @@ fn knn_graph(
 
     // Large graph: HNSW traversal
     let ep_level = nodes.get(ep_id).map_or(0, |n| n.level);
+    #[cfg(test)]
+    DESCENT_FROM.set(Some((ep_id, ep_level)));
     let mut curr_ep = ep_id as u32;
 
     for lc in (1..=ep_level).rev() {
@@ -5294,7 +5395,11 @@ fn knn_graph(
 /// `query` is as the graph holds vectors: of unit length for a cosine (see
 /// [`PreparedQuery::vector`]). After `budget` distances the search gives up
 /// and returns `None`: a filter that lets few nodes in makes the walk long,
-/// and measuring the few it lets in is then the cheaper way.
+/// and measuring the few it lets in is then the cheaper way. It returns
+/// `None` as well when it holds fewer than `k` of the nodes let in and
+/// passed by deleted nodes past its allowance of them
+/// ([`filtered_deleted_hops`]): the nodes let in that it did not reach may
+/// lie beyond them.
 ///
 /// When `deadline` has passed, the search stops with the nearest of the
 /// nodes let in so far, and the second value is true: a query's `TIMEOUT`
@@ -5377,6 +5482,8 @@ fn admitting_graph(
 
     // Down to layer 1, nearest first, as an unfiltered search goes.
     let ep_level = nodes.get(ep_id).map_or(0, |n| n.level);
+    #[cfg(test)]
+    DESCENT_FROM.set(Some((ep_id, ep_level)));
     let mut curr = ep_id as u32;
     for lc in (1..=ep_level).rev() {
         let found = search_layer(index, slots, &mut nodes, query, curr, 1, lc, metric);
@@ -5420,6 +5527,8 @@ fn admitting_graph(
 
     let mut expanded = 0usize;
     let mut cut = false;
+    // Whether a deleted node was passed by for want of `deleted_left`.
+    let mut passed_by = false;
     while let Some(Reverse((d, id))) = candidates.pop() {
         if d.0 > bound && results.len() >= ef {
             break;
@@ -5463,12 +5572,15 @@ fn admitting_graph(
                     return None;
                 }
             } else if deleted_left == 0 {
+                passed_by = true;
                 continue;
             }
             let dist = slots.dist(metric, query, slots.vector(nb as usize));
             if results.len() < ef || dist < bound {
                 if !live {
                     deleted_left -= 1;
+                    #[cfg(test)]
+                    FILTERED_DELETED_QUEUED.set(FILTERED_DELETED_QUEUED.get() + 1);
                     candidates.push(Reverse((OrderedFloat(dist), nb)));
                     continue;
                 }
@@ -5488,6 +5600,12 @@ fn admitting_graph(
         }
     }
 
+    // The walk passed by deleted nodes it had no allowance left for, and
+    // holds fewer than `k` of the nodes let in: those may lie past them.
+    // The caller measures the documents let in instead.
+    if passed_by && !cut && results.len() < k {
+        return None;
+    }
     let mut found: Vec<(f32, u32)> = results.into_iter().map(|(d, id)| (d.0, id)).collect();
     found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     if index.reused.load(Acquire) != reused {
@@ -5757,7 +5875,15 @@ fn compact_logged(
 /// The graphs of `index_store` past the thresholds a `DEL` asks for a
 /// compaction at ([`wants_compaction`]). None while a load defers indexing.
 fn past_threshold(index_store: &IndexStore) -> Vec<CompactionRequest> {
-    if indexing_deferred() || index_store.none() {
+    if indexing_deferred() {
+        return Vec::new();
+    }
+    graphs_past_threshold(index_store)
+}
+
+/// [`past_threshold`] whatever a load defers.
+fn graphs_past_threshold(index_store: &IndexStore) -> Vec<CompactionRequest> {
+    if index_store.none() {
         return Vec::new();
     }
     let store = index_store.read();
@@ -6728,8 +6854,9 @@ mod removal_reach_tests {
     }
 
     /// The entry point and every other node above layer 0 are deleted: a
-    /// search starts from the deleted entry point, at its level, and finds
-    /// the nearest live nodes, filtered or not.
+    /// search starts from the deleted entry point, at its level (not from
+    /// another node at layer 0), at an `ef` of 4000 or of 10, and finds the
+    /// nearest live nodes, filtered or not.
     #[test]
     fn a_search_starts_from_a_deleted_entry_point() {
         let metric = DistanceMetric::L2;
@@ -6760,16 +6887,36 @@ mod removal_reach_tests {
                 index.live_count.load(Relaxed) >= 500,
                 "a graph walk, not a scan"
             );
+            let ep_level = index.nodes.read().get(ep).map_or(0, |n| n.level);
+            let descent = || DESCENT_FROM.take();
             for _ in 0..20 {
                 let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
                 let want = nearest_measured(&index, &q, 10);
                 let got = keys_of(knn_hnsw(&index, &q, 10, 4000, &metric));
                 assert_eq!(got, want, "round {round}");
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}");
                 let mut every = |_: &HnswNode| true;
                 let (hits, _) =
                     knn_hnsw_admitting(&index, &q, 10, 4000, &metric, &mut every, usize::MAX, None)
                         .expect("a walk with no budget");
                 assert_eq!(keys_of(hits), want, "round {round}, filtered");
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}, filtered");
+                // A small `ef` starts from the same place, and keeps live
+                // nodes only.
+                let hits = knn_hnsw(&index, &q, 10, 10, &metric);
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}, ef 10");
+                assert_eq!(hits.len(), 10, "round {round}, ef 10");
+                assert!(hits.iter().all(|h| !upper.contains(&h.key)));
+                if let Some((hits, _)) =
+                    knn_hnsw_admitting(&index, &q, 10, 10, &metric, &mut every, usize::MAX, None)
+                {
+                    assert!(hits.iter().all(|h| !upper.contains(&h.key)));
+                }
+                assert_eq!(
+                    descent(),
+                    Some((ep, ep_level)),
+                    "round {round}, filtered ef 10"
+                );
             }
         }
     }
@@ -6829,16 +6976,98 @@ mod removal_reach_tests {
         }
     }
 
-    /// Most of an index expires. The documents leave the graph by the
-    /// expiry's path, which sends no compaction request; the compaction
-    /// worker's look ([`past_threshold`]) finds the graph. A KNN finds the
-    /// nearest live documents before the compaction and after it.
+    /// Half the nodes above layer 0 are deleted, and a third of the others:
+    /// what a snapshot keeps of each layer links only to live nodes that
+    /// have that layer. A deleted node's stand-ins are its own at each
+    /// layer: those found at layer 0 (most of them at layer 0 only) are not
+    /// taken for a link at layer 1.
+    #[test]
+    fn a_snapshot_links_each_layer_to_nodes_of_that_layer() {
+        let metric = DistanceMetric::L2;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(200 + round);
+            let index = Arc::new(HnswIndex::new(16, 200));
+            for i in 0..1500 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let doomed: Vec<String> = {
+                let nodes = index.nodes.read();
+                nodes
+                    .iter()
+                    .filter(|(id, n)| {
+                        if n.level > 0 {
+                            id % 2 == 0
+                        } else {
+                            id % 3 == 0
+                        }
+                    })
+                    .map(|(_, n)| n.key.clone())
+                    .collect()
+            };
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for key in &doomed {
+                unindex_vector(&live, key);
+            }
+            // The case looked for: live nodes link above layer 0 to deleted
+            // nodes that live nodes link to at layer 0 as well.
+            let mut above = 0;
+            {
+                let nodes = index.nodes.read();
+                let mut at_zero = ahash::AHashSet::new();
+                let mut list = Vec::new();
+                for (id, _) in nodes.iter().filter(|(id, _)| index.is_live(*id)) {
+                    list.clear();
+                    index.links(&nodes, id, 0, &mut list);
+                    at_zero.extend(list.iter().copied().filter(|&x| !index.is_live(x as usize)));
+                }
+                for (id, n) in nodes.iter().filter(|(id, _)| index.is_live(*id)) {
+                    for layer in 1..n.layer_count() {
+                        list.clear();
+                        index.links(&nodes, id, layer, &mut list);
+                        above += list.iter().filter(|x| at_zero.contains(*x)).count();
+                    }
+                }
+            }
+            assert!(above > 0, "round {round}");
+            let mut buf: Vec<u8> = 1u32.to_le_bytes().to_vec();
+            crate::snapshot::write_hnsw_graph(&mut buf, "i", "v", &index).unwrap();
+            let graphs = crate::snapshot::read_hnsw_graphs(&mut std::io::Cursor::new(buf)).unwrap();
+            let back = Arc::clone(&graphs["i"]["v"]);
+            let now = back.nodes.read();
+            let mut after = Vec::new();
+            let mut checked = 0;
+            for id in (0..now.count()).filter(|&id| back.is_live(id)) {
+                let layers = now.get(id).map_or(0, |n| n.layer_count());
+                for layer in 0..layers {
+                    after.clear();
+                    back.links(&now, id, layer, &mut after);
+                    for &x in &after {
+                        let level = now.get(x as usize).map_or(0, |n| n.level);
+                        assert!(back.is_live(x as usize), "round {round}: {id} at {layer}");
+                        assert!(
+                            level >= layer,
+                            "round {round}: {id} links at layer {layer} to {x}, of level {level}"
+                        );
+                        checked += usize::from(layer > 0);
+                    }
+                }
+            }
+            assert!(checked > 0, "round {round}");
+        }
+    }
+
+    /// Most of an index leaves it, with no `DEL` and so no compaction
+    /// request; the compaction worker's look ([`graphs_past_threshold`])
+    /// finds the graph. A KNN finds the nearest live documents before the
+    /// compaction and after it. The documents leave by [`unindex_vector`],
+    /// which does not read the process-wide [`DEFER_INDEXING`] another
+    /// test may hold.
     #[test]
     fn expiry_of_most_of_an_index_brings_a_compaction() {
         let metric = DistanceMetric::L2;
         let store = crate::store::new_store(1);
         let indexes = new_index_store();
-        register_index_store(&store, &indexes);
         let def = IndexSchema {
             name: "exp".into(),
             db_index: 0,
@@ -6879,14 +7108,14 @@ mod removal_reach_tests {
             let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
             hnsw_insert(&g, format!("exp:{i}"), v, &metric);
         }
-        assert!(past_threshold(&indexes).is_empty());
-        let id = store_id(&store);
+        assert!(graphs_past_threshold(&indexes).is_empty());
+        let live = LiveIndex::Hnsw(Arc::clone(&g));
         for i in (0..3000).filter(|i| i % 5 != 0) {
-            unindex_expired_in(id, 0, format!("exp:{i}").as_bytes());
+            unindex_vector(&live, &format!("exp:{i}"));
         }
         assert_eq!(g.live_count.load(Relaxed), 600);
         assert_eq!(g.tombstone_count.load(Relaxed), 2400);
-        let wanted = past_threshold(&indexes);
+        let wanted = graphs_past_threshold(&indexes);
         assert_eq!(wanted.len(), 1);
         assert_eq!(
             (wanted[0].index_name.as_str(), wanted[0].field_name.as_str()),
@@ -6904,10 +7133,115 @@ mod removal_reach_tests {
         assert!(!Arc::ptr_eq(&g, &compacted));
         assert_eq!(compacted.live_count.load(Relaxed), 600);
         assert_eq!(compacted.tombstone_count.load(Relaxed), 0);
-        assert!(past_threshold(&indexes).is_empty());
+        assert!(graphs_past_threshold(&indexes).is_empty());
         for q in &queries {
             let want = nearest_measured(&compacted, q, 10);
             assert_eq!(keys_of(knn_hnsw(&compacted, q, 10, 4000, &metric)), want);
         }
+    }
+
+    /// 99% of a graph's nodes are deleted. A walk of layer 0 queues at most
+    /// `deleted_hops(ef)` of them to walk through, a filtered one at most
+    /// `filtered_deleted_hops(ef)`; with fewer live nodes than `ef` to hold,
+    /// each walk goes on to its bound.
+    #[test]
+    fn a_walk_through_a_mostly_deleted_graph_queues_at_most_its_bound() {
+        let metric = DistanceMetric::L2;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+        let index = Arc::new(HnswIndex::new(16, 64));
+        for i in 0..4000 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&index, format!("r{i}"), v, &metric);
+        }
+        let live = LiveIndex::Hnsw(Arc::clone(&index));
+        for i in (0..4000).filter(|i| i % 100 != 0) {
+            unindex_vector(&live, &format!("r{i}"));
+        }
+        assert_eq!(index.live_count.load(Relaxed), 40);
+        let slots = index.slots().expect("slots");
+        let ep = index.entry_point.read().expect("an entry point") as u32;
+        let queued = || DELETED_QUEUED.replace(0);
+        let filtered_queued = || FILTERED_DELETED_QUEUED.replace(0);
+        for ef in [1usize, 10, 64, 100, 400] {
+            for _ in 0..5 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                queued();
+                let found = {
+                    let mut nodes = index.nodes.read();
+                    search_layer(&index, slots, &mut nodes, &q, ep, ef, 0, &metric)
+                };
+                let n = queued();
+                assert!(n <= deleted_hops(ef), "ef {ef}: {n} queued");
+                if ef > 40 {
+                    assert_eq!(n, deleted_hops(ef), "ef {ef}");
+                }
+                assert!(found.iter().all(|&(_, id)| index.is_live(id as usize)));
+
+                let mut every = |_: &HnswNode| true;
+                let k = ef.min(10);
+                filtered_queued();
+                let _ =
+                    knn_hnsw_admitting(&index, &q, k, ef, &metric, &mut every, usize::MAX, None);
+                let n = filtered_queued();
+                assert!(
+                    n <= filtered_deleted_hops(ef),
+                    "filtered ef {ef}: {n} queued"
+                );
+                if ef > 40 {
+                    assert_eq!(n, filtered_deleted_hops(ef), "filtered ef {ef}");
+                }
+            }
+        }
+    }
+
+    /// A filtered walk over a graph most of whose nodes are deleted runs out
+    /// of its allowance of deleted nodes before it holds `k` of the nodes
+    /// let in, the others lying past deleted ones: it leaves the query to
+    /// the caller, which measures each document let in. Whichever answers,
+    /// the result is the exact nearest `k`.
+    #[test]
+    fn a_filtered_walk_short_of_k_past_its_deleted_allowance_leaves_the_query_to_a_scan() {
+        let metric = DistanceMetric::L2;
+        let mut scanned = 0;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(300 + round);
+            let index = Arc::new(HnswIndex::new(16, 64));
+            for i in 0..3000 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in (0..3000).filter(|i| i % 250 != 0) {
+                unindex_vector(&live, &format!("r{i}"));
+            }
+            assert_eq!(index.live_count.load(Relaxed), 12);
+            for _ in 0..10 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                let want = nearest_measured(&index, &q, 10);
+                let mut every = |_: &HnswNode| true;
+                let got = match knn_hnsw_admitting(
+                    &index,
+                    &q,
+                    10,
+                    10,
+                    &metric,
+                    &mut every,
+                    usize::MAX,
+                    None,
+                ) {
+                    Some((hits, cut)) => {
+                        assert!(!cut);
+                        keys_of(hits)
+                    }
+                    // What the caller's scan finds: each live node measured.
+                    None => {
+                        scanned += 1;
+                        nearest_measured(&index, &q, 10)
+                    }
+                };
+                assert_eq!(got, want, "round {round}");
+            }
+        }
+        assert!(scanned > 0, "no walk left a query to the scan");
     }
 }

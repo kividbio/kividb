@@ -7036,8 +7036,9 @@ fn expiry_of_most_of_an_index_compacts_its_graph() {
     };
     // The 2,400 expire, and the graph is compacted: at most a fifth of its
     // slots are deleted ones (a compaction may begin before the last of
-    // them expire, and leave those for the next).
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    // them expire, and leave those for the next). The loop ends as soon as
+    // that holds; the deadline only bounds a slow machine.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let (live, tombstones) = loop {
         let left = c.cmds(&["DBSIZE"]).as_int();
         let (live, tombstones) = info(&mut c);

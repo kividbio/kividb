@@ -380,6 +380,42 @@ fn write_f32s(w: &mut impl Write, v: &[f32], buf: &mut Vec<u8>) -> io::Result<()
     w.write_all(buf)
 }
 
+/// Floats or ids written as a snapshot holds them, little-endian, in one
+/// write: on a little-endian machine straight from where they are, else
+/// through `buf`.
+fn write_le<T: LeWord>(w: &mut impl Write, v: &[T], buf: &mut Vec<u8>) -> io::Result<()> {
+    if cfg!(target_endian = "little") {
+        // SAFETY: `T` is `f32` or `u32` (see `LeWord`): four bytes, no
+        // padding, each a valid `u8`; on a little-endian machine they are
+        // its `to_le_bytes`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v))
+        };
+        w.write_all(bytes)
+    } else {
+        buf.clear();
+        buf.extend(v.iter().flat_map(|x| x.le()));
+        w.write_all(buf)
+    }
+}
+
+/// The words [`write_le`] writes.
+trait LeWord: Copy {
+    fn le(self) -> [u8; 4];
+}
+
+impl LeWord for f32 {
+    fn le(self) -> [u8; 4] {
+        self.to_le_bytes()
+    }
+}
+
+impl LeWord for u32 {
+    fn le(self) -> [u8; 4] {
+        self.to_le_bytes()
+    }
+}
+
 /// Checked multiply so a corrupt length errors instead of overflowing.
 fn read_items(r: &mut impl Read, count: usize, size: usize) -> io::Result<Vec<u8>> {
     let len = count.checked_mul(size).ok_or_else(|| {
@@ -3631,6 +3667,7 @@ pub(crate) fn write_hnsw_graph(
     w.write_all(&(count as u32).to_le_bytes())?;
 
     let mut links: Vec<u32> = Vec::new();
+    let mut bytes: Vec<u8> = Vec::new();
     let mut saved = crate::vector::SavedLinks::default();
     for id in 0..count {
         let (node, vector) = match (nodes.get(id), hnsw.vector(id)) {
@@ -3642,19 +3679,17 @@ pub(crate) fn write_hnsw_graph(
         };
         w.write_all(&[1u8])?; // live node
         write_bytes(w, &crate::key_bytes::bytes_of(&node.key))?;
+        // Each vector and each list of links in one write: the graph is
+        // held for reading meanwhile, and a write to it waits.
         w.write_all(&(vector.len() as u32).to_le_bytes())?;
-        for f in vector {
-            w.write_all(&f.to_le_bytes())?;
-        }
+        write_le(w, vector, &mut bytes)?;
         let layers = node.layer_count();
         w.write_all(&(layers as u32).to_le_bytes())?;
         for layer in 0..layers {
             links.clear();
             hnsw.saved_links(&nodes, id, layer, count, &mut saved, &mut links);
             w.write_all(&(links.len() as u32).to_le_bytes())?;
-            for &nb_id in &links {
-                w.write_all(&nb_id.to_le_bytes())?;
-            }
+            write_le(w, &links, &mut bytes)?;
         }
     }
 
