@@ -2171,8 +2171,9 @@ impl Server {
 
 impl Conn {
     /// A list `key` of 100,000 elements of 100 bytes, each kept apart: about
-    /// 14 MB, freed element by element once it is evicted, and at least 3.2
-    /// MB as eviction reckons it before it frees it. (Its first element,
+    /// 14 MB, freed element by element once it is evicted, and reckoned by
+    /// eviction before it frees it at what its deque and blocks take, about
+    /// 12 MB, from the elements' lengths. (Its first element,
     /// longer than a chunk of packed elements holds, keeps them apart; a
     /// packed list is reckoned at what its chunks take, exactly.)
     fn big_list(&mut self, key: &str) {
@@ -2270,10 +2271,9 @@ fn lower_limit(server: &Server, c: &mut Conn, limit: i64) -> std::thread::JoinHa
 
 /// A packed list of more than 64 KB goes through the freeing path too, and
 /// is reckoned at what its chunks take: with a limit 8 MB under what is used
-/// (more than the 3.2 MB a plain list of as many elements is reckoned at, less
-/// than the 10.4 MB these chunks take), what is being freed makes the room,
-/// so a write meanwhile is let through, and memory is under the limit once
-/// the list is freed.
+/// (less than the 10.4 MB these chunks take), what is being freed makes the
+/// room, so a write meanwhile is let through, and memory is under the limit
+/// once the list is freed.
 #[test]
 fn a_packed_list_being_freed_is_reckoned_at_its_chunks() {
     let server = Server::start_freeing_slowly("allkeys-lru");
@@ -2305,7 +2305,7 @@ fn a_write_while_the_last_key_evicted_is_being_freed_is_let_through() {
     let mut c = server.conn();
     c.big_list("big");
     let conns = ready_conns(&server, 6);
-    // 2 MB under what is used: the list's 3.2 MB at least make the room.
+    // 2 MB under what is used: the list's 12 MB or so make the room.
     let limit = c.used_memory() - 2 * MB;
     let lowered = lower_limit(&server, &mut c, limit);
     // From several clients, so that some are served by another thread than
@@ -2519,15 +2519,17 @@ fn a_backup_frees_its_base_image_before_counting_it_again() {
 }
 
 /// What is being freed is not enough to bring memory under the limit: the
-/// writes meanwhile are refused, as before.
+/// writes meanwhile are refused.
 #[test]
 fn a_write_while_too_little_is_being_freed_is_refused() {
     let server = Server::start_freeing_slowly("allkeys-lru");
     let mut c = server.conn();
-    c.big_list("big");
     let mut conn = ready_conns(&server, 1).pop().unwrap();
-    // 8 MB under what is used: more than the 3.2 MB reckoned to be freed.
-    let limit = c.used_memory() - 8 * MB;
+    let before = c.used_memory();
+    c.big_list("big");
+    // Half of what was used before the list under that: more than the list
+    // takes, and so more than it is reckoned at.
+    let limit = before / 2;
     let lowered = lower_limit(&server, &mut c, limit);
     let reply = conn.cmd(&["SET", "w", &big_value('v')]);
     assert!(

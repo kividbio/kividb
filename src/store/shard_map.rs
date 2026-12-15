@@ -1304,6 +1304,14 @@ impl ShardMap {
         self.ttl.due(now, limit)
     }
 
+    /// How many keys [`ShardMap::due`] looks at, at `now`, to find every
+    /// one that is due: those that may come due before the next horizon, not
+    /// every key with a time to live.
+    #[inline]
+    pub fn due_looks(&self, now: u64) -> usize {
+        self.ttl.due_looks(now)
+    }
+
     /// Whether the keys with a time to live should be sorted again at `now`
     /// by when they may come due ([`ShardMap::sweep_ttl`]).
     #[inline]

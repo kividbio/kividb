@@ -191,6 +191,38 @@ thread_local! {
     static IN_A_RUN: Cell<bool> = const { Cell::new(false) };
     /// What holds the gate closed for a run, and since when.
     static RUN_CLOSE: RefCell<Option<RunClose>> = const { RefCell::new(None) };
+    /// This thread holds the gate alone through a guard that runs [`AFTER`]
+    /// once it has opened the gate again ([`after_alone`]).
+    static OPENS_THEN_RUNS: Cell<bool> = const { Cell::new(false) };
+    /// Work left by the commands run while this thread holds the gate
+    /// alone, for when it is open again ([`after_alone`]).
+    static AFTER: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether work handed to [`after_alone`] now runs once this thread opens
+/// the gate it holds alone: a transaction's `EXEC`, a script that runs
+/// alone, each closing the gate for itself (not in a run, [`for_a_run`],
+/// where the gate stays closed between scripts).
+#[inline]
+pub fn opens_then_runs() -> bool {
+    OPENS_THEN_RUNS.with(Cell::get)
+}
+
+/// Run `work` on this thread as soon as the guard that holds the gate alone
+/// has opened it again, before the guard's drop returns, so before the
+/// command that holds it replies. `work` is given back where
+/// [`opens_then_runs`] is false.
+///
+/// For work a write leaves that needs no other command kept out while it
+/// runs, and that keeps every other thread waiting at the gate if it runs
+/// inside it: an HNSW link, which other threads do beside searches anyway
+/// (`vector::backlog`).
+pub fn after_alone<F: FnOnce() + 'static>(work: F) -> Option<F> {
+    if !opens_then_runs() {
+        return Some(work);
+    }
+    AFTER.with(|after| after.borrow_mut().push(Box::new(work)));
+    None
 }
 
 /// The gate closed for a run of scripts ([`for_a_run`]).
@@ -320,7 +352,25 @@ pub struct AloneGuard {
     _taking: Option<Taking>,
     /// Whether this guard is the one that closed the gate.
     outermost: bool,
+    /// Whether it runs the work left for after it ([`after_alone`]) once
+    /// it has opened the gate.
+    runs_after: bool,
     _not_send: PhantomData<*const ()>,
+}
+
+impl AloneGuard {
+    /// A guard that closed the gate for itself: it opens it when dropped,
+    /// and then runs the work left for after it.
+    fn closed(slots: Vec<RwLockWriteGuard<'static, ()>>, taking: Taking) -> Self {
+        OPENS_THEN_RUNS.with(|o| o.set(true));
+        AloneGuard {
+            _slots: slots,
+            _taking: Some(taking),
+            outermost: true,
+            runs_after: true,
+            _not_send: PhantomData,
+        }
+    }
 }
 
 impl Drop for AloneGuard {
@@ -329,6 +379,21 @@ impl Drop for AloneGuard {
             ALONE.with(|a| a.set(false));
         }
         DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if self.runs_after {
+            // The slots, and then the count of takers, as the fields would
+            // be let go of: the gate is open from here on.
+            self._slots.clear();
+            self._taking = None;
+            OPENS_THEN_RUNS.with(|o| o.set(false));
+            let after = AFTER.with(|after| std::mem::take(&mut *after.borrow_mut()));
+            // Not while a panic unwinds: what is left waits where it is (a
+            // vector in its graph's backlog, which searches measure).
+            if !std::thread::panicking() {
+                for work in after {
+                    work();
+                }
+            }
+        }
     }
 }
 
@@ -365,6 +430,7 @@ pub fn enter_alone() -> AloneGuard {
             _slots: Vec::new(),
             _taking: None,
             outermost: in_a_run,
+            runs_after: false,
             _not_send: PhantomData,
         };
     }
@@ -372,12 +438,7 @@ pub fn enter_alone() -> AloneGuard {
     let taking = Taking::begin();
     let slots = close(None).expect("a taker without a way to give up gets the gate");
     ALONE.with(|a| a.set(true));
-    AloneGuard {
-        _slots: slots,
-        _taking: Some(taking),
-        outermost: true,
-        _not_send: PhantomData,
-    }
+    AloneGuard::closed(slots, taking)
 }
 
 /// [`enter_alone`], for a caller that will not wait for ever — a second
@@ -399,12 +460,7 @@ pub fn enter_alone_unless(
     let slots = close(Some((slice, &mut give_up)))?;
     DEPTH.with(|d| d.set(d.get() + 1));
     ALONE.with(|a| a.set(true));
-    Some(AloneGuard {
-        _slots: slots,
-        _taking: Some(taking),
-        outermost: true,
-        _not_send: PhantomData,
-    })
+    Some(AloneGuard::closed(slots, taking))
 }
 
 /// A run of commands that each take the gate alone, run by this thread one
@@ -718,6 +774,36 @@ mod tests {
         });
         t.join().unwrap();
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    /// Work left for after the gate held alone runs once the guard has
+    /// opened it, on the guard's thread, before its drop returns: another
+    /// thread enters the gate meanwhile. Outside such a hold, and inside a
+    /// command nested in one, the work is given back or left to the
+    /// outermost guard.
+    #[test]
+    fn work_left_for_after_runs_with_the_gate_open() {
+        assert!(!opens_then_runs());
+        assert!(after_alone(|| ()).is_some(), "no hold: given back");
+        let ran = Arc::new(AtomicBool::new(false));
+        let alone = enter_alone();
+        assert!(opens_then_runs());
+        {
+            let nested = enter_alone();
+            let ran = Arc::clone(&ran);
+            let left = after_alone(move || {
+                assert!(!alone_on_this_thread());
+                let other = crate::cpus::spawn(|| drop(enter())).join();
+                assert!(other.is_ok(), "another thread entered the gate");
+                ran.store(true, Ordering::SeqCst);
+            });
+            assert!(left.is_none());
+            drop(nested);
+        }
+        assert!(!ran.load(Ordering::SeqCst), "not while the gate is closed");
+        drop(alone);
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(!opens_then_runs());
     }
 
     /// The gate is the process's: a test beside this one may be taking it

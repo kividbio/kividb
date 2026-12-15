@@ -629,6 +629,50 @@ fn wait_cluster_ok(nodes: &[&Node], known: usize) {
     panic!("timed out after 30s waiting for: cluster to converge\n{seen}");
 }
 
+/// Wait until the config epochs of a cluster formed by [`form_cluster_of`]
+/// (every node at 0, each epoch taken on a collision) are settled: every
+/// node in `nodes` lists the same nodes, each as a master or a replica
+/// alike, and the same config epoch for each master, and no two masters
+/// share one. A collision can come no more then: a fresh node that joins as
+/// a master at epoch 0 and then becomes a replica (`add_replica`) can still
+/// move a master at 0 to a new epoch, unannounced until its next heartbeat.
+fn wait_epochs_settled(nodes: &[&Node]) {
+    let view = |n: &Node| -> Vec<(String, bool, String)> {
+        let mut rows: Vec<(String, bool, String)> = n
+            .conn()
+            .cmd(&["CLUSTER", "NODES"])
+            .text()
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(' ').collect();
+                let master = f.get(2)?.split(',').any(|x| x == "master");
+                let epoch = if master {
+                    f.get(6)?.to_string()
+                } else {
+                    String::new()
+                };
+                Some((f[0].to_string(), master, epoch))
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    wait_until(
+        "every node to list the same distinct config epochs",
+        Duration::from_secs(30),
+        || {
+            let first = view(nodes[0]);
+            let mut epochs: Vec<&String> = first.iter().filter(|r| r.1).map(|r| &r.2).collect();
+            let masters = epochs.len();
+            epochs.sort();
+            epochs.dedup();
+            epochs.len() == masters
+                && first.len() == nodes.len()
+                && nodes[1..].iter().all(|n| view(n) == first)
+        },
+    );
+}
+
 /// Attach a fresh node as a replica of `master` and wait for it to sync.
 fn add_replica(cluster: &[Node], master: &Node) -> Node {
     add_replica_with_env(cluster, master, &[])
@@ -8125,6 +8169,459 @@ fn atomic_slot_migration_moves_a_range_under_load() {
     assert_eq!(r.cmd(&["LLEN", &list_key]).int(), 3);
 }
 
+/// What a key holds, as the writer of the test below knows it.
+#[derive(Clone, Debug, PartialEq)]
+enum Held {
+    Str(String),
+    Hash(std::collections::BTreeMap<String, String>),
+    List(std::collections::VecDeque<String>),
+}
+
+/// A slot of hashes, lists and strings, more keys than one round of the
+/// capture takes, and a pair of time series linked by a compaction rule,
+/// moves while a client keeps writing to it: `HSET`, `LPUSH` and `LPOP` on
+/// keys taken already or not yet, `SET`, `DEL`, `EXPIRE`, and `RENAME`s
+/// from one to the other. The destination ends with every key as the
+/// client's acknowledged writes left it, and the rule between the series.
+#[test]
+fn atomic_slot_migration_keeps_every_write_made_during_its_capture() {
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = (0..)
+        .map(|i| format!("m{i}"))
+        .find(|t| slot_of(t) < 8000)
+        .unwrap();
+    let slot = slot_of(&tag);
+    let key = |name: &str| format!("{{{tag}}}:{name}");
+    let value = |i: usize, n: usize| format!("{i}-{n}-{}", "v".repeat(60 + (i * 7 + n) % 90));
+
+    let mut model: HashMap<String, Held> = HashMap::new();
+    let mut s = src.conn();
+    for i in 0..3000 {
+        let k = key(&format!("k{i}"));
+        match i % 3 {
+            0 => {
+                assert!(s.cmd(&["SET", &k, &value(i, 0)]).is_ok());
+                model.insert(k, Held::Str(value(i, 0)));
+            }
+            1 => {
+                let mut fields = BTreeMap::new();
+                let mut cmd = vec!["HSET".to_string(), k.clone()];
+                for f in 0..30 {
+                    fields.insert(format!("f{f}"), value(i, f));
+                    cmd.push(format!("f{f}"));
+                    cmd.push(value(i, f));
+                }
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                assert_eq!(s.cmd(&args).int(), 30);
+                model.insert(k, Held::Hash(fields));
+            }
+            _ => {
+                let items: VecDeque<String> = (0..30).map(|n| value(i, n)).collect();
+                let mut cmd = vec!["RPUSH".to_string(), k.clone()];
+                cmd.extend(items.iter().cloned());
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                assert_eq!(s.cmd(&args).int(), 30);
+                model.insert(k, Held::List(items));
+            }
+        }
+    }
+    let (ts1, ts2) = (key("ts1"), key("ts2"));
+    assert!(s.cmd(&["TS.CREATE", &ts1]).is_ok());
+    assert!(s.cmd(&["TS.CREATE", &ts2]).is_ok());
+    let rule = s.cmd(&["TS.CREATERULE", &ts1, &ts2, "AGGREGATION", "count", "10"]);
+    assert!(rule.is_ok(), "{rule:?}");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        let ports = [src.port, dst.port];
+        let names: Vec<String> = (0..3000)
+            .map(|i| key(&format!("k{i}")))
+            .chain((0..300).map(|i| key(&format!("new{i}"))))
+            .collect();
+        let ts1 = ts1.clone();
+        std::thread::spawn(move || {
+            let mut target = 0usize;
+            let mut conn = Conn::connect(ports[target]);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = move |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % n as u64) as usize
+            };
+            let (mut writes, mut samples) = (0u64, 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                let k = names[next(names.len())].clone();
+                let held = model.get(&k).cloned();
+                let v = format!("w{writes}");
+                let op = next(100);
+                let cmd: Vec<String> = match (&held, op) {
+                    (_, 0..=2) => vec![
+                        "TS.ADD".into(),
+                        ts1.clone(),
+                        (samples + 1).to_string(),
+                        "1".into(),
+                    ],
+                    (Some(_), 3..=6) => vec!["DEL".into(), k.clone()],
+                    (Some(_), 7..=12) => {
+                        let to = names[next(names.len())].clone();
+                        vec!["RENAME".into(), k.clone(), to]
+                    }
+                    (Some(_), 13..=16) => vec!["EXPIRE".into(), k.clone(), "100000".into()],
+                    (_, 17..=20) => {
+                        let other = names[next(names.len())].clone();
+                        vec!["MSET".into(), k.clone(), v.clone(), other, v.clone()]
+                    }
+                    (Some(Held::List(items)), 21..=24) if !items.is_empty() => {
+                        let to = names[next(names.len())].clone();
+                        match model.get(&to) {
+                            None | Some(Held::List(_)) => {
+                                vec!["LMOVE".into(), k.clone(), to, "LEFT".into(), "LEFT".into()]
+                            }
+                            Some(_) => vec!["LPUSH".into(), k.clone(), v.clone()],
+                        }
+                    }
+                    (None, _) | (Some(Held::Str(_)), _) => vec!["SET".into(), k.clone(), v.clone()],
+                    (Some(Held::Hash(_)), _) => {
+                        vec![
+                            "HSET".into(),
+                            k.clone(),
+                            format!("f{}", next(40)),
+                            v.clone(),
+                        ]
+                    }
+                    (Some(Held::List(items)), op) if op < 60 || items.is_empty() => {
+                        vec!["LPUSH".into(), k.clone(), v.clone()]
+                    }
+                    (Some(Held::List(_)), _) => vec!["LPOP".into(), k.clone()],
+                };
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                let reply = loop {
+                    match conn.cmd(&args) {
+                        Resp::Error(e) if e.starts_with("MOVED") => {
+                            target = 1;
+                            conn = Conn::connect(ports[target]);
+                        }
+                        Resp::Error(e) => panic!("{cmd:?}: {e}"),
+                        reply => break reply,
+                    }
+                };
+                writes += 1;
+                match cmd[0].as_str() {
+                    "TS.ADD" => samples += 1,
+                    "DEL" => {
+                        model.remove(&k);
+                    }
+                    "RENAME" => {
+                        let moved = model.remove(&k).unwrap();
+                        model.insert(cmd[2].clone(), moved);
+                    }
+                    "SET" => {
+                        model.insert(k, Held::Str(v));
+                    }
+                    "MSET" => {
+                        model.insert(k, Held::Str(v.clone()));
+                        model.insert(cmd[3].clone(), Held::Str(v));
+                    }
+                    "LMOVE" => {
+                        let Some(Held::List(items)) = model.get_mut(&k) else {
+                            unreachable!()
+                        };
+                        let moved = items.pop_front().unwrap();
+                        assert_eq!(reply.text(), moved, "LMOVE {k}");
+                        if items.is_empty() {
+                            model.remove(&k);
+                        }
+                        match model
+                            .entry(cmd[2].clone())
+                            .or_insert_with(|| Held::List(VecDeque::new()))
+                        {
+                            Held::List(items) => items.push_front(moved),
+                            _ => unreachable!(),
+                        }
+                    }
+                    "HSET" => match model.get_mut(&k) {
+                        Some(Held::Hash(fields)) => {
+                            fields.insert(cmd[2].clone(), v);
+                        }
+                        _ => unreachable!(),
+                    },
+                    "LPUSH" => match model.get_mut(&k) {
+                        Some(Held::List(items)) => items.push_front(v),
+                        _ => unreachable!(),
+                    },
+                    "LPOP" => {
+                        let Some(Held::List(items)) = model.get_mut(&k) else {
+                            unreachable!()
+                        };
+                        let expected = items.pop_front().unwrap();
+                        assert_eq!(reply.text(), expected, "LPOP {k}");
+                        if items.is_empty() {
+                            model.remove(&k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (model, writes, samples, target)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+
+    let task_id = dst
+        .conn()
+        .cmd(&[
+            "CLUSTER",
+            "MIGRATION",
+            "IMPORT",
+            &slot.to_string(),
+            &slot.to_string(),
+        ])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_until("the import to complete", Duration::from_secs(60), || {
+        let status = dst
+            .conn()
+            .cmd(&["CLUSTER", "MIGRATION", "STATUS", "ID", &task_id]);
+        let state = task_field(&status.array()[0], "state").text();
+        assert!(state == "in_progress" || state == "completed", "{status:?}");
+        state == "completed"
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    let (model, writes, samples, target) = writer.join().unwrap();
+    assert!(writes > 0);
+    assert_eq!(target, 1, "the writer was sent to the destination");
+
+    let mut d = dst.conn();
+    for (k, held) in &model {
+        let on_dst = match held {
+            Held::Str(_) => Held::Str(d.cmd(&["GET", k]).text()),
+            Held::Hash(_) => {
+                let reply = d.cmd(&["HGETALL", k]);
+                let fields = match &reply {
+                    Resp::Map(pairs) => pairs.iter().map(|(f, v)| (f.text(), v.text())).collect(),
+                    Resp::Array(flat) => flat
+                        .chunks(2)
+                        .map(|pair| (pair[0].text(), pair[1].text()))
+                        .collect(),
+                    other => panic!("HGETALL {k}: {other:?}"),
+                };
+                Held::Hash(fields)
+            }
+            Held::List(_) => Held::List(
+                d.cmd(&["LRANGE", k, "0", "-1"])
+                    .array()
+                    .iter()
+                    .map(Resp::text)
+                    .collect(),
+            ),
+        };
+        assert_eq!(&on_dst, held, "{k}");
+    }
+    // The two series, and nothing else, besides the keys the writer knows.
+    let count = d
+        .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot.to_string()])
+        .int();
+    assert_eq!(count as usize, model.len() + 2);
+    let info = d.cmd(&["TS.INFO", &ts1]);
+    let items = info.array();
+    let at = items
+        .iter()
+        .position(|i| matches!(i, Resp::Bulk(b) if b == b"rules"))
+        .unwrap();
+    assert!(
+        items[at + 1]
+            .array()
+            .iter()
+            .any(|r| r.array()[0].text() == ts2),
+        "the rule moved with the series: {info:?}"
+    );
+    let range = d.cmd(&["TS.RANGE", &ts1, "-", "+"]);
+    assert_eq!(range.array().len() as u64, samples);
+    // Samples at 1..=samples, counted per 10 ms: every bucket before the
+    // last sample's is closed, the first one starting at 1.
+    let expected: Vec<(u64, f64)> = (0..samples / 10)
+        .map(|b| (b * 10, if b == 0 { 9.0 } else { 10.0 }))
+        .collect();
+    let compacted: Vec<(u64, f64)> = d
+        .cmd(&["TS.RANGE", &ts2, "-", "+"])
+        .array()
+        .iter()
+        .map(|sample| {
+            let sample = sample.array();
+            (
+                sample[0].text().parse().unwrap(),
+                sample[1].text().parse().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(compacted, expected, "{samples} sample(s)");
+    let rounds = capture_rounds(&src.log());
+    assert!(rounds > 1, "{rounds} round(s)");
+}
+
+/// The rounds the source's last capture took, from its log.
+fn capture_rounds(log: &str) -> u64 {
+    let at = log
+        .rfind("captured in ")
+        .unwrap_or_else(|| panic!("no capture in the log:\n{log}"));
+    log[at + "captured in ".len()..]
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap()
+}
+
+/// A slot of large lists moves while four clients keep moving elements
+/// between them with `LMOVE`, 1,000 a second each, each on lists of its
+/// own: nearly every write names a list taken already and one not taken
+/// yet, so the capture sets lists to be taken again faster than its rounds
+/// take them. The capture ends while the clients keep writing, and the
+/// destination ends with every list as the clients' writes left it.
+#[test]
+fn atomic_slot_migration_ends_under_multi_key_writes_on_large_values() {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CLIENTS: usize = 4;
+    const LISTS: usize = 40;
+    const RATE: u64 = 1000;
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = (0..)
+        .map(|i| format!("g{i}"))
+        .find(|t| slot_of(t) < 8000)
+        .unwrap();
+    let slot = slot_of(&tag);
+    let list = |c: usize, i: usize| format!("{{{tag}}}:c{c}:l{i}");
+    let mut s = src.conn();
+    let mut models: Vec<HashMap<String, VecDeque<String>>> = Vec::new();
+    for c in 0..CLIENTS {
+        let mut model = HashMap::new();
+        for i in 0..LISTS {
+            let items: VecDeque<String> = (0..1000)
+                .map(|n| format!("c{c}-l{i}-{n}-{}", "e".repeat(40)))
+                .collect();
+            let mut cmd = vec!["RPUSH".to_string(), list(c, i)];
+            cmd.extend(items.iter().cloned());
+            let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            assert_eq!(s.cmd(&args).int(), 1000);
+            model.insert(list(c, i), items);
+        }
+        models.push(model);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ports = [src.port, dst.port];
+    let writers: Vec<_> = models
+        .into_iter()
+        .enumerate()
+        .map(|(c, mut model)| {
+            let stop = Arc::clone(&stop);
+            let names: Vec<String> = (0..LISTS).map(|i| list(c, i)).collect();
+            std::thread::spawn(move || {
+                let mut conn = Conn::connect(ports[0]);
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64 + c as u64;
+                let mut next = move |n: usize| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed % n as u64) as usize
+                };
+                let mut writes = 0u64;
+                let began = std::time::Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    // At most `RATE` moves a second each: more than the
+                    // destination of a debug build applies leaves the
+                    // stream behind for the whole test.
+                    if writes > began.elapsed().as_millis() as u64 * RATE / 1000 {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    let from = names[next(LISTS)].clone();
+                    let to = names[next(LISTS)].clone();
+                    if model.get(&from).is_none_or(VecDeque::is_empty) {
+                        continue;
+                    }
+                    let args = ["LMOVE", from.as_str(), to.as_str(), "LEFT", "RIGHT"];
+                    let reply = loop {
+                        match conn.cmd(&args) {
+                            Resp::Error(e) if e.starts_with("MOVED") => {
+                                conn = Conn::connect(ports[1]);
+                            }
+                            Resp::Error(e) => panic!("{args:?}: {e}"),
+                            reply => break reply,
+                        }
+                    };
+                    let moved = model.get_mut(&from).unwrap().pop_front().unwrap();
+                    assert_eq!(reply.text(), moved, "LMOVE {from}");
+                    model.entry(to).or_default().push_back(moved);
+                    writes += 1;
+                }
+                (model, writes)
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let began = std::time::Instant::now();
+    let task_id = dst
+        .conn()
+        .cmd(&[
+            "CLUSTER",
+            "MIGRATION",
+            "IMPORT",
+            &slot.to_string(),
+            &slot.to_string(),
+        ])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_until("the import to complete", Duration::from_secs(90), || {
+        let status = dst
+            .conn()
+            .cmd(&["CLUSTER", "MIGRATION", "STATUS", "ID", &task_id]);
+        let state = task_field(&status.array()[0], "state").text();
+        assert!(state == "in_progress" || state == "completed", "{status:?}");
+        state == "completed"
+    });
+    let took = began.elapsed();
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    let mut d = dst.conn();
+    let mut total = 0;
+    for writer in writers {
+        let (model, writes) = writer.join().unwrap();
+        assert!(writes > 0);
+        total += writes;
+        for (k, items) in &model {
+            let on_dst: VecDeque<String> = d
+                .cmd(&["LRANGE", k, "0", "-1"])
+                .array()
+                .iter()
+                .map(Resp::text)
+                .collect();
+            assert_eq!(&on_dst, items, "{k}");
+        }
+    }
+    let log = src.log();
+    let rounds = capture_rounds(&log);
+    assert!(rounds >= 1, "{rounds} round(s)");
+    eprintln!(
+        "{total} LMOVE(s); import {took:?}; {}",
+        log.lines()
+            .rfind(|l| l.contains("captured in "))
+            .unwrap_or_default()
+    );
+}
+
 /// A slot range moves while clients keep `INCR`ing a key in it, and the
 /// destination's answer to `TAKEOVER` does not reach the source within its
 /// `cluster-slot-migration-write-pause-timeout` (300 ms here): `failpoint`,
@@ -10530,6 +11027,11 @@ fn a_replica_holds_the_slots_of_two_takeovers_that_end_in_the_other_order() {
     {
         let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
         wait_cluster_ok(&all, all.len());
+        // The first takeover is to take the slots at the epoch it reserves:
+        // a master still to move on a collision could reach that epoch
+        // meanwhile, and the takeover would be refused and tried again, its
+        // next marker held back with the stream below.
+        wait_epochs_settled(&all);
     }
     set_pause_timeout(&[&nodes[0], &nodes[1], &nodes[2]], "30000");
     let dst_id = nodes[1].id();

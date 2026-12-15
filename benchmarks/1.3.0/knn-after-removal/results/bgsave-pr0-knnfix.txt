@@ -1,0 +1,35 @@
+== kividb-master rep 1 bgsave
+Traceback (most recent call last):
+  File "/home/azureuser/kividb/benchmarks/1.3.0/knn-after-removal/bgsave.py", line 95, in <module>
+    r.execute_command("BGSAVE")
+  File "/home/azureuser/venv/lib/python3.12/site-packages/redis/client.py", line 867, in execute_command
+    return self._execute_command(*args, **options)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/azureuser/venv/lib/python3.12/site-packages/redis/client.py", line 889, in _execute_command
+    result = conn.retry.call_with_retry(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/azureuser/venv/lib/python3.12/site-packages/redis/retry.py", line 120, in call_with_retry
+    return do()
+           ^^^^
+  File "/home/azureuser/venv/lib/python3.12/site-packages/redis/client.py", line 890, in <lambda>
+    lambda: self._send_command_parse_response(
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/azureuser/venv/lib/python3.12/site-packages/redis/client.py", line 819, in _send_command_parse_response
+    return self.parse_response(conn, command_name, **options)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/azureuser/venv/lib/python3.12/site-packages/redis/client.py", line 935, in parse_response
+    response = connection.read_response()
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/azureuser/venv/lib/python3.12/site-packages/redis/connection.py", line 1437, in read_response
+    raise response
+redis.exceptions.ResponseError: Background save already in progress
+== kividb-pr0 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 0.98, "rounds": [{"wall_s": 4.693, "dels": 249, "max_del_ms": 3394.24, "p99_del_ms": 0.27}, {"wall_s": 4.685, "dels": 251, "max_del_ms": 3376.98, "p99_del_ms": 0.29}, {"wall_s": 4.498, "dels": 192, "max_del_ms": 3340.52, "p99_del_ms": 0.44}]}
+bgsave 4.693 s, 249 DELs during it, longest 3394.24 ms (idle longest 0.98 ms)
+bgsave 4.685 s, 251 DELs during it, longest 3376.98 ms (idle longest 0.98 ms)
+bgsave 4.498 s, 192 DELs during it, longest 3340.52 ms (idle longest 0.98 ms)
+== kividb-knnfix rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 0.96, "rounds": [{"wall_s": 1.606, "dels": 216, "max_del_ms": 482.13, "p99_del_ms": 0.47}, {"wall_s": 1.74, "dels": 244, "max_del_ms": 471.0, "p99_del_ms": 0.25}, {"wall_s": 1.704, "dels": 192, "max_del_ms": 473.16, "p99_del_ms": 0.52}]}
+bgsave 1.606 s, 216 DELs during it, longest 482.13 ms (idle longest 0.96 ms)
+bgsave 1.740 s, 244 DELs during it, longest 471.00 ms (idle longest 0.96 ms)
+bgsave 1.704 s, 192 DELs during it, longest 473.16 ms (idle longest 0.96 ms)

@@ -1,0 +1,5 @@
+== kividb-master rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 1.12, "rounds": [{"wall_s": 1.363, "dels": 227, "max_del_ms": 175.68, "p99_del_ms": 0.27}, {"wall_s": 1.469, "dels": 248, "max_del_ms": 171.54, "p99_del_ms": 0.41}, {"wall_s": 1.664, "dels": 192, "max_del_ms": 171.83, "p99_del_ms": 0.4}]}
+bgsave 1.363 s, 227 DELs during it, longest 175.68 ms (idle longest 1.12 ms)
+bgsave 1.469 s, 248 DELs during it, longest 171.54 ms (idle longest 1.12 ms)
+bgsave 1.664 s, 192 DELs during it, longest 171.83 ms (idle longest 1.12 ms)

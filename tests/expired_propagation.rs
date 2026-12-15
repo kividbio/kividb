@@ -1489,3 +1489,198 @@ fn strings_written_in_place_converge_on_the_replica_and_the_aof() {
     let mut m = master.conn();
     assert_eq!(dataset(&mut m), want, "the AOF replayed");
 }
+
+// ── FT.SEARCH counts beside keys with a time to live ─────────────────────────
+//
+// `FT.SEARCH` without a KNN clause counts and pages its matches from the
+// postings (`page_from_postings`). The keys past their time that nothing
+// has deleted yet are found in the expiry lists, gone through only as far
+// as a key may be due (`ShardMap::due_looks`): after a sweep, the near list
+// alone, until its horizon; before the first one, all of them. Where that is
+// more keys than there are matches, the documents are read instead. Either
+// way the count is exact. No counter says which way a search went: these
+// tests check what it answers.
+
+/// An index `idx` of the hashes `doc:*`, with a TAG field `t`.
+fn tag_index(c: &mut Conn) {
+    c.ok(&[
+        "FT.CREATE",
+        "idx",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "doc:",
+        "SCHEMA",
+        "t",
+        "TAG",
+    ]);
+}
+
+/// `@t:{a}`: the count of `LIMIT 0 0`, and the keys of a page that holds
+/// every match, sorted.
+fn tagged(c: &mut Conn) -> (i64, Vec<String>) {
+    let count = match c.cmd(&["FT.SEARCH", "idx", "@t:{a}", "LIMIT", "0", "0"]) {
+        V::Array(parts) => parts[0].int(),
+        other => panic!("FT.SEARCH: {other:?}"),
+    };
+    let page = c.cmd(&[
+        "FT.SEARCH",
+        "idx",
+        "@t:{a}",
+        "NOCONTENT",
+        "LIMIT",
+        "0",
+        "100000",
+    ]);
+    let parts = match page {
+        V::Array(parts) => parts,
+        other => panic!("FT.SEARCH: {other:?}"),
+    };
+    assert_eq!(parts[0].int(), count, "the count of the page");
+    let mut keys: Vec<String> = parts[1..].iter().map(|k| k.text().unwrap()).collect();
+    keys.sort();
+    (count, keys)
+}
+
+/// `doc:{i}` for each `i`, sorted as [`tagged`] sorts them.
+fn doc_keys(ids: impl Iterator<Item = usize>) -> Vec<String> {
+    let mut keys: Vec<String> = ids.map(|i| format!("doc:{i}")).collect();
+    keys.sort();
+    keys
+}
+
+/// Every command of `commands`, in pipelines, none of them refused.
+fn write_all(c: &mut Conn, commands: &[Vec<String>]) {
+    for chunk in commands.chunks(500) {
+        let args: Vec<Vec<&str>> = chunk
+            .iter()
+            .map(|command| command.iter().map(String::as_str).collect())
+            .collect();
+        for (reply, args) in c.pipeline(&args).iter().zip(&args) {
+            assert!(!matches!(reply, V::Error(_)), "{args:?}: {reply:?}");
+        }
+    }
+}
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+/// `count` keys `pad:*` (not documents) set to live an hour.
+fn hour_pads(count: usize) -> Vec<Vec<String>> {
+    (0..count)
+        .map(|i| owned(&["SET", &format!("pad:{i}"), "x", "EX", "3600"]))
+        .collect()
+}
+
+/// More keys set to live an hour than the search has matches, every
+/// document among them. Past the first sweep none of them may come due
+/// before the horizon, so the lists are not gone through and the count and
+/// the page come from the postings; they are exact. A matching document
+/// past its time (active expiry off, so nothing deletes it) is neither
+/// counted nor shown.
+#[test]
+fn a_search_counts_its_matches_among_keys_set_to_live_an_hour() {
+    let s = Server::start(&["--enable-debug-command", "yes"]);
+    let mut c = s.conn();
+    tag_index(&mut c);
+    let mut writes = Vec::new();
+    for i in 0..150 {
+        let key = format!("doc:{i}");
+        let tag = if i % 3 == 2 { "b" } else { "a" };
+        writes.push(owned(&["HSET", &key, "t", tag]));
+        writes.push(owned(&["EXPIRE", &key, "3600"]));
+    }
+    writes.extend(hour_pads(3_000));
+    write_all(&mut c, &writes);
+    let want = doc_keys((0..150).filter(|i| i % 3 != 2));
+    assert_eq!(want.len(), 100);
+    // The expiry cycle runs ten times a second, and sweeps each shard's
+    // lists on its first pass over keys with a time to live.
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(tagged(&mut c), (100, want.clone()));
+
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    assert_eq!(c.cmd(&["HSET", "doc:gone", "t", "a"]).int(), 1);
+    assert_eq!(c.cmd(&["PEXPIRE", "doc:gone", "50"]).int(), 1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(tagged(&mut c), (100, want.clone()));
+    // A document set to live an hour that matches comes in.
+    assert_eq!(c.cmd(&["HSET", "doc:new", "t", "a"]).int(), 1);
+    assert_eq!(c.cmd(&["EXPIRE", "doc:new", "3600"]).int(), 1);
+    let mut with_new = want;
+    with_new.push("doc:new".into());
+    with_new.sort();
+    assert_eq!(tagged(&mut c), (101, with_new));
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]);
+}
+
+/// On a replica, which deletes nothing for its time and sweeps no lists: a
+/// matching document past its time is neither counted nor shown, with fewer
+/// keys with a time to live than there are matches (the lists gone through)
+/// and with more (the documents read). Then on the master, whose sweep is
+/// off: the replica is asked first, as a read of the document on the master
+/// would delete it and send the deletion on.
+#[test]
+fn a_replica_counts_no_match_past_its_time() {
+    let master = Server::start(&["--enable-debug-command", "yes"]);
+    let replica = Server::replica_of(&master);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    m.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    tag_index(&mut m);
+    let mut writes: Vec<Vec<String>> = (0..60)
+        .map(|i| owned(&["HSET", &format!("doc:{i}"), "t", "a"]))
+        .collect();
+    writes.push(owned(&["HSET", "doc:gone", "t", "a"]));
+    writes.push(owned(&["PEXPIRE", "doc:gone", "200"]));
+    write_all(&mut m, &writes);
+    caught_up(&mut m, &mut r);
+    thread::sleep(Duration::from_millis(400));
+    let want = doc_keys(0..60);
+    assert_eq!(tagged(&mut r), (60, want.clone()), "the replica");
+
+    write_all(&mut m, &hour_pads(2_000));
+    caught_up(&mut m, &mut r);
+    assert_eq!(tagged(&mut r), (60, want.clone()), "the replica, many keys");
+    assert_eq!(tagged(&mut m), (60, want), "the master");
+}
+
+/// Right after a start, before any sweep has sorted the keys with a time to
+/// live (active expiry off from the first command, before any key has one),
+/// and right after a restart that loads them: the count is exact, with
+/// fewer keys with a time to live than there are matches and with more.
+#[test]
+fn a_search_right_after_start_counts_exactly() {
+    let mut s = Server::start(&["--aof", "--enable-debug-command", "yes"]);
+    let mut c = s.conn();
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    tag_index(&mut c);
+    let mut writes: Vec<Vec<String>> = (0..60)
+        .map(|i| owned(&["HSET", &format!("doc:{i}"), "t", "a"]))
+        .collect();
+    writes.push(owned(&["HSET", "doc:gone", "t", "a"]));
+    writes.push(owned(&["PEXPIRE", "doc:gone", "100"]));
+    write_all(&mut c, &writes);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        tagged(&mut c),
+        (60, doc_keys(0..60)),
+        "few keys with a time"
+    );
+
+    let mut writes = Vec::new();
+    for i in 60..120 {
+        let key = format!("doc:{i}");
+        writes.push(owned(&["HSET", &key, "t", "a"]));
+        writes.push(owned(&["EXPIRE", &key, "3600"]));
+    }
+    writes.extend(hour_pads(2_000));
+    write_all(&mut c, &writes);
+    let want = doc_keys(0..120);
+    assert_eq!(tagged(&mut c), (120, want.clone()), "many keys with a time");
+
+    s.restart();
+    let mut c = s.conn();
+    assert_eq!(tagged(&mut c), (120, want), "after a restart");
+}
