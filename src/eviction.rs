@@ -976,11 +976,8 @@ fn freeing_at_least(value: crate::store::ValueRef<'_>) -> usize {
     match value {
         V::String(_) => 0,
         // Chunks of packed elements are a few allocations, of sizes known
-        // exactly.
-        V::List(list) => {
-            let list = list.read();
-            list.packed_bytes().unwrap_or(list.len() * ELEMENT)
-        }
+        // exactly, and so are a plain list's deque and blocks.
+        V::List(list) => list.read().freeing_at_least(),
         // An array or a block of members (#297), or of a hash's fields, is
         // one allocation, of a size known exactly.
         V::Hash(hash) => hash.read().freeing_at_least(ELEMENT),
@@ -1569,6 +1566,36 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// What freeing a list gives back, at least, is no more than freeing it
+    /// gives back: a plain list's elements of every small size, empty ones
+    /// included, and one of empty elements only.
+    #[test]
+    fn a_plain_list_frees_at_least_what_it_is_reckoned_at() {
+        use crate::list_values::{Block, ListValues};
+        let mut elements: Vec<Vec<u8>> = vec![vec![b'x'; 2_048]];
+        for len in [0, 0, 1, 7, 8, 9, 16, 64, 1_025, 9_000] {
+            elements.push(vec![b'e'; len]);
+        }
+        let list: ListValues = elements.iter().map(Vec::as_slice).collect();
+        let mut empties: ListValues = [&[b'x'; 2_048][..]].into_iter().collect();
+        for _ in 0..100 {
+            empties.push_back(b"");
+        }
+        let _ = empties.pop_front_with(|_| ());
+        for list in [list, empties] {
+            assert!(!list.is_packed());
+            let value = crate::types::KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)));
+            let floor = freeing_at_least(crate::store::ValueRef::from(&value));
+            assert!(floor >= 100 * std::mem::size_of::<Block>());
+            let Some(before) = crate::memory_use::allocated_by_this_thread() else {
+                return;
+            };
+            drop(value);
+            let freed = before - crate::memory_use::allocated_by_this_thread().unwrap();
+            assert!(floor as isize <= freed, "{floor} reckoned, {freed} freed");
+        }
+    }
 
     /// Eviction stops only once keys well past what memory use was over by
     /// have gone with memory use no lower and their memory not given back:
