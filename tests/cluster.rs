@@ -8352,10 +8352,18 @@ fn atomic_slot_migration_keeps_every_write_made_during_its_capture() {
         .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot.to_string()])
         .int();
     assert_eq!(count as usize, model.len() + 2);
-    let info = format!("{:?}", d.cmd(&["TS.INFO", &ts1]));
+    let info = d.cmd(&["TS.INFO", &ts1]);
+    let items = info.array();
+    let at = items
+        .iter()
+        .position(|i| matches!(i, Resp::Bulk(b) if b == b"rules"))
+        .unwrap();
     assert!(
-        info.contains(&ts2),
-        "the rule moved with the series: {info}"
+        items[at + 1]
+            .array()
+            .iter()
+            .any(|r| r.array()[0].text() == ts2),
+        "the rule moved with the series: {info:?}"
     );
     let range = d.cmd(&["TS.RANGE", &ts1, "-", "+"]);
     assert_eq!(range.array().len() as u64, samples);
