@@ -111,6 +111,13 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
 - **Upgrade replicas before their master for time series `IGNORE`.** A 1.2
   replica passes `IGNORE` over, and cannot read a snapshot or `DUMP` holding
   a series that has it (tag 17).
+- **Time series that came from 1.1: run `TS.CREATERULE` again for each
+  compaction rule.** 1.1 keeps a rule on its source alone, and since
+  1.2.1 a rule counts where its destination names its source (#593). A
+  series written by 1.1 shows `rules []` in `TS.INFO`, and its destination
+  gets new buckets once `TS.CREATERULE src dst AGGREGATION ...` is run
+  again on the master; the command replicates. Buckets that close before
+  that are not computed afterwards.
 - **A script whose `KEYS` carry several hash tags is held to them (#871).**
   With `lua-parallel-scripts yes` (the default), such a script now runs
   beside other commands, and a key it touches that carries none of its
