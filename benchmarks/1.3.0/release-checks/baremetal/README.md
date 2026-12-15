@@ -2,6 +2,76 @@
 
 The method is the 1.2.1 bare-metal check (`benchmarks/1.2.1/release-checks/baremetal/`) with the two builds being the 1.3.0 `linux-aarch64` binary (commit `957b0f11`) and the published 1.2.2 `linux-aarch64` release binary. Same instance type, region, placement, memtier build, scenario matrix and launch command (`taskset -c 0-31 kividb --port 6379 --bind 0.0.0.0 --threads 32`). Four rounds per build, order reversed on the middle rounds.
 
+## Run again on `cb78c223`
+
+The same method on the final 1.3.0 build, commit `cb78c223`: the published `linux-aarch64` release binary (tarball SHA-256 `e5347e6165919b09dc9ac8fecc59de7760b5d6650677ed8135682e8245f7d88a`; `kividb --version` prints `kividb 1.3.0 (default build: no Lua, no TLS)`), next to the published 1.2.2 binary (tarball SHA-256 `03ad857dae7ea37fc220f699be862b4a292ad31b5b6391ee29df538fdf023fdd`, as in the recorded run). Same instance type (AWS c7gn.metal, us-east-1f, cluster placement group), memtier build, scenario matrix and launch command (`taskset -c 0-31 kividb --port 6379 --bind 0.0.0.0 --threads 32`) as the recorded run below, on 2026-12-15 in two sessions:
+
+- **Session 1** (12:20-12:47 UTC): 4 rounds, three variants per round (1.2.2 with 32 workers, 1.3.0 with 32 workers, 1.3.0 with its default of 30 workers), order as in the recorded run.
+- **Session 2** (13:00-13:38 UTC): 8 rounds, 1.2.2 and 1.3.0 with 32 workers, the order alternating each round (1.2.2 first on odd rounds, 1.3.0 first on even rounds). A sampler read the server's `total_commands_processed` once a second; in the `GET` pipeline 16 window it equals memtier's ops/s to 0.1% in all 16 runs.
+
+The recorded run below (commit `957b0f11`, 2026-12-14) is unchanged. Garnet, Dragonfly and Redis were not run again.
+
+### 1.3.0 against 1.2.2, 12 rounds
+
+Median of 12 rounds (session 1: 4 rounds, session 2: 8 alternating rounds), both builds with 32 workers, 10 million keys of 100 bytes.
+
+| metric | 1.3.0 (32 workers) | 1.2.2 (32 workers) | difference | 1.3.0 range (spread) | 1.2.2 range (spread) |
+|---|---:|---:|---:|---|---|
+| `GET`, pipeline 16, ops/s | 21.51M | 21.72M | -1.0% | 20.88M-22.09M (5.6%) | 20.88M-22.36M (6.8%) |
+| `SET`, pipeline 16, ops/s | 18.69M | 19.01M | -1.7% | 17.90M-18.88M (5.3%) | 18.78M-19.14M (1.9%) |
+| `GET`, no pipelining, ops/s | 3.23M | 3.23M | -0.0% | 2.94M-3.47M (16.4%) | 2.95M-3.42M (14.8%) |
+| `SET`, no pipelining, ops/s | 3.37M | 3.33M | +1.0% | 3.09M-3.59M (15.0%) | 3.10M-3.64M (16.3%) |
+| `GET`, pipeline 16, p99 | 0.363 ms | 0.355 ms | +2.3% | 0.351-0.375 ms | 0.343-0.367 ms |
+| `SET`, pipeline 16, p99 | 0.447 ms | 0.423 ms | +5.7% | 0.439-0.471 ms | 0.423-0.439 ms |
+
+### Each session
+
+Median (range, spread) of the rounds of each session, ops/s:
+
+| scenario | 1.3.0 session 1 (4 rounds) | 1.2.2 session 1 | 1.3.0 session 2 (8 rounds) | 1.2.2 session 2 | 1.3.0 ahead in (session 2 rounds) |
+|---|---:|---:|---:|---:|---:|
+| `GET`, pipeline 16 | 20.95M (20.88M-21.82M, 4.5%) | 21.76M (20.93M-22.36M, 6.6%) | 21.73M (20.89M-22.09M, 5.5%) | 21.72M (20.88M-22.35M, 6.8%) | 4 of 8 |
+| `SET`, pipeline 16 | 18.75M (18.63M-18.80M, 0.9%) | 18.99M (18.78M-19.12M, 1.8%) | 18.64M (17.90M-18.88M, 5.3%) | 19.01M (18.84M-19.14M, 1.5%) | 1 of 8 |
+| `GET`, no pipelining | 3.22M (3.13M-3.40M, 8.3%) | 3.14M (3.00M-3.42M, 13.4%) | 3.30M (2.94M-3.47M, 16.1%) | 3.25M (2.95M-3.41M, 14.1%) | 5 of 8 |
+| `SET`, no pipelining | 3.43M (3.17M-3.58M, 12.2%) | 3.28M (3.10M-3.47M, 11.4%) | 3.37M (3.09M-3.59M, 15.0%) | 3.38M (3.17M-3.64M, 13.8%) | 3 of 8 |
+
+The default worker count, session 1 only (4 rounds, medians; the 32-worker columns are the same session's):
+
+| scenario | 1.3.0, default (30 workers) | 1.3.0, 32 workers | 1.2.2, 32 workers |
+|---|---:|---:|---:|
+| `GET`, pipeline 16, ops/s | 21.04M (20.36M-21.46M) | 20.95M | 21.76M |
+| `SET`, pipeline 16, ops/s | 17.75M (17.46M-18.07M) | 18.75M | 18.99M |
+| `GET`, no pipelining, ops/s | 3.13M (2.90M-3.22M) | 3.22M | 3.14M |
+| `SET`, no pipelining, ops/s | 3.41M (3.12M-3.43M) | 3.43M | 3.28M |
+| `GET`, pipeline 16, p99 | 0.363 ms | 0.375 ms | 0.355 ms |
+| `SET`, pipeline 16, p99 | 0.459 ms | 0.451 ms | 0.427 ms |
+
+Latency, medians of the rounds of each session, ms:
+
+| scenario | | 1.3.0, 32 workers | 1.2.2, 32 workers |
+|---|---|---:|---:|
+| `GET`, pipeline 16 | session 1 p50 / p99 / p99.9 | 0.199 / 0.375 / 0.459 | 0.199 / 0.355 / 0.435 |
+| `GET`, pipeline 16 | session 2 p50 / p99 / p99.9 | 0.199 / 0.359 / 0.443 | 0.199 / 0.355 / 0.431 |
+| `SET`, pipeline 16 | session 1 p50 / p99 / p99.9 | 0.247 / 0.451 / 0.543 | 0.247 / 0.427 / 0.511 |
+| `SET`, pipeline 16 | session 2 p50 / p99 / p99.9 | 0.251 / 0.447 / 0.543 | 0.247 / 0.423 / 0.507 |
+| `GET`, no pipelining | session 1 p50 / p99 / p99.9 | 0.347 / 0.619 / 0.707 | 0.359 / 0.639 / 0.723 |
+| `GET`, no pipelining | session 2 p50 / p99 / p99.9 | 0.339 / 0.611 / 0.699 | 0.343 / 0.619 / 0.707 |
+| `SET`, no pipelining | session 1 p50 / p99 / p99.9 | 0.323 / 0.603 / 0.687 | 0.343 / 0.619 / 0.711 |
+| `SET`, no pipelining | session 2 p50 / p99 / p99.9 | 0.335 / 0.611 / 0.695 | 0.331 / 0.603 / 0.683 |
+
+### What the re-run shows
+
+- **`GET`, pipeline 16**: 21.51M for 1.3.0 against 21.72M for 1.2.2 over the 12 rounds (-1.0%). Session 1 reads 20.95M against 21.76M, session 2 reads 21.73M against 21.72M. The rounds of both builds lie between 20.9M and 22.4M (spread 5.6% for 1.3.0, 6.8% for 1.2.2), so a 1% difference is inside the round-to-round spread; 1.3.0 is ahead of 1.2.2 in 4 of the 8 alternating rounds. The recorded run read +2.0% over 4 rounds.
+- **`SET`, pipeline 16**: 18.69M against 19.01M over the 12 rounds (-1.7%); session 2 alone 18.64M against 19.01M (-1.9%). 1.3.0 is ahead of 1.2.2 in 1 of the 8 alternating rounds (by 0.1%) and in none of the 4 rounds of session 1. Two rounds of session 2 read 18.19M and 17.90M for 1.3.0; the 1.2.2 rounds lie between 18.78M and 19.14M. The recorded run read -1.6%.
+- **No pipelining**: `GET` 3.23M against 3.23M and `SET` 3.37M against 3.33M (+1.0%), with a round-to-round spread of 15-16% in both builds; the two builds are level.
+- **p99 at pipeline 16**: session 1 reads 0.375 ms for 1.3.0 against 0.355 ms for 1.2.2 on `GET` and 0.451 against 0.427 on `SET`; session 2 reads 0.359 against 0.355 and 0.447 against 0.423. The recorded run read 0.359 against 0.359 and 0.439 against 0.427.
+- **Default worker count** (30 on these 32 cores, session 1): `GET` at pipeline 16 21.04M (the recorded run: 21.25M), `SET` 17.75M (17.79M). 1.2.2 with 32 workers reads 21.76M and 18.99M in the same session.
+- **Memory**: 143.5 bytes per key after the load for both builds (143.6 in round 3 of session 1, for all three variants).
+- **CPU**: the server mean of the 32-worker variants is 47.6-48.6% busy over the measurement windows of the 64-vCPU machine (50% is every pinned core busy) and the load generator's mean is 74-79% with a peak of 95%, as in the recorded run: at pipeline 16 both machines are near their own limit, and 1-3% differences are near what this setup resolves.
+- Absolute numbers move from session to session: 1.2.2 reads 21.46M (recorded run), 21.76M (session 1) and 21.72M (session 2) on `GET` at pipeline 16. Compare the two builds inside one session.
+
+Files: [results-cb78c223/](results-cb78c223/): `session1-*` and `session2-*` hold `all.csv` (one row per scenario per round), `cpu.csv`, `summary.json`, `tables.md` (every table as the scripts printed it) and `env.txt` of each session; `raw.tar.gz` holds both sessions (memtier text and JSON per round, `vmstat` of both machines, the server's before/after snapshots, the one-second command counters of session 2, `launch.log`). Session 2 is driven by `harness/run-session2.sh`; `harness/alternating-rounds.py` makes its tables.
+
 ## Headlines
 
 Median of 4 rounds, 10 million keys of 100 bytes, both builds with 32 workers on 32 cores.
