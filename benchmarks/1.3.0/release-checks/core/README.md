@@ -15,6 +15,66 @@ stop at what 300 connections can keep in flight, not at what the server can do. 
 `net`. Do not compare this run's absolute numbers with the 1.2.0 README's; compare engines with each
 other and KiviDB 1.3.0 with 1.2.2, which ran in the same session.
 
+## Run again on `cb78c223`
+
+1.3.0 against 1.2.2 on the final build, commit `cb78c223` (the published arm64 binary, SHA-256 `e5347e6165919b09dc9ac8fecc59de7760b5d6650677ed8135682e8245f7d88a`), with the v1.2.2 release binary, on 2026-12-15. The harness is the one of the recorded run, unchanged: three rounds, one KiviDB variant after the other, `--threads 32` for both builds and the default worker count (30) for 1.3.0. Server `Standard_D32ps_v5`, two `Standard_D16ps_v5` load generators, Ubuntu 24.04.5 (kernel 7.0.0-1017-azure), memtier_benchmark 2.5.2, as in the recorded run. Only the three KiviDB variants ran: Redis, Redis Cluster, Valkey, Dragonfly and Garnet were not run again, so **no number of this section is to be put next to their columns of the recorded run below.**
+
+**This session ran in swedencentral, the recorded run in centralindia** (centralindia had 94 of its 100 regional vCPUs in use by other groups at the start). The absolute numbers are higher here because the network path between the VMs is faster: the 1.2.2 binary itself reads 10.71M `GET` per second at pipeline 16 (100 B) against 6.05M in the recorded run, and 8.57M `SET` against 5.71M. The rows that the recorded run marks `net` are therefore not at the same limit. The recorded tables below stay as they are (commit `957b0f11`, with the other engines in the same session); compare 1.3.0 with 1.2.2 inside each session.
+
+### 1.3.0 against 1.2.2 on `cb78c223`, `--threads 32`
+
+Median of three rounds with [min - max]; both builds in the same session. *Beyond spread* = every round of 1.3.0 is above every round of 1.2.2 (`faster`) or below it (`below 1.2.2`); rows at the server's network interface are marked (NIC).
+
+| Row | 1.2.2 | 1.3.0 | Change | Beyond spread? | spread 1.3.0 / 1.2.2 | p99 ms, 1.2.2 -> 1.3.0 | server us/req, 1.2.2 -> 1.3.0 | limit (1.3.0) |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| 100 B GET p1 | 1.60M [1.58M - 1.67M] | 1.60M [1.58M - 1.72M] | -0.2% | no | 8.5% / 6.0% | 1.16 -> 1.20 | 19.66 -> 19.25 | client |
+| 100 B GET p16 | 10.71M [10.70M - 10.80M] | 11.21M [11.17M - 11.25M] | +4.7% | faster | 0.7% / 0.9% | 0.86 -> 0.81 | 2.87 -> 2.71 | client |
+| 100 B SET p1 | 1.64M [1.59M - 1.65M] | 1.61M [1.60M - 1.62M] | -2.0% | no | 1.3% / 3.5% | 1.13 -> 1.19 | 19.29 -> 19.17 | client |
+| 100 B SET p16 | 8.57M [8.55M - 8.63M] | 8.78M [8.74M - 8.86M] | +2.5% | faster | 1.4% / 1.0% | 1.14 -> 1.16 | 3.43 -> 3.32 | - |
+| 1 KB GET p1 | 1.57M [1.55M - 1.61M] | 1.53M [1.53M - 1.62M] | -2.1% | no | 5.9% / 4.0% | 1.14 -> 1.27 | 20.32 -> 20.21 | client |
+| 1 KB GET p16 | 1.88M [1.87M - 1.88M] | 1.88M [1.87M - 1.88M] | -0.2% | no (NIC) | 0.3% / 0.5% | 7.36 -> 7.39 | 8.00 -> 7.93 | nic |
+| 1 KB SET p1 | 1.55M [1.48M - 1.55M] | 1.56M [1.55M - 1.57M] | +0.6% | no (NIC) | 1.6% / 4.5% | 1.18 -> 1.22 | 20.45 -> 19.98 | client+nic |
+| 1 KB SET p16 | 2.80M [2.79M - 2.80M] | 2.80M [2.80M - 2.81M] | +0.0% | no (NIC) | 0.5% / 0.2% | 7.07 -> 7.01 | 6.06 -> 5.66 | nic |
+| 2 KB GET p1 | 922K [920K - 924K] | 922K [920K - 923K] | -0.0% | no (NIC) | 0.3% / 0.5% | 2.78 -> 2.81 | 28.11 -> 27.59 | nic |
+| 2 KB GET p16 | 949K [944K - 956K] | 942K [941K - 950K] | -0.8% | no (NIC) | 1.0% / 1.3% | 9.21 -> 9.21 | 14.16 -> 14.17 | nic |
+| 2 KB SET p1 | 1.26M [1.23M - 1.27M] | 1.28M [1.28M - 1.30M] | +2.2% | faster | 1.6% / 3.0% | 1.55 -> 1.53 | 25.14 -> 24.53 | client+nic |
+| 2 KB SET p16 | 1.43M [1.43M - 1.43M] | 1.43M [1.43M - 1.46M] | +0.1% | no (NIC) | 2.1% / 0.0% | 9.15 -> 9.15 | 9.06 -> 7.85 | nic |
+| 100 B MGET10 p1 | 1.20M [1.16M - 1.20M] | 1.21M [1.18M - 1.21M] | +1.4% | no | 2.4% / 3.7% | 1.42 -> 1.39 | 26.67 -> 26.31 | client |
+| 100 B MSET10 p1 | 591K [584K - 597K] | 615K [613K - 617K] | +4.1% | faster | 0.6% / 2.2% | 2.99 -> 2.86 | 53.57 -> 51.46 | - |
+| GET p1 (300 conn) 100 B | 1.18M [1.17M - 1.19M] | 1.21M [1.20M - 1.23M] | +2.3% | faster | 2.0% / 1.4% | 0.51 -> 0.50 | 24.00 -> 23.31 | - |
+| GET p4 (300 conn) 100 B | 4.17M [4.13M - 4.23M] | 4.33M [4.31M - 4.37M] | +3.9% | faster | 1.4% / 2.4% | 0.60 -> 0.57 | 7.13 -> 6.74 | - |
+| GET p64 (300 conn) 100 B | 17.45M [17.38M - 17.46M] | 17.46M [17.33M - 17.53M] | +0.1% | no (NIC) | 1.1% / 0.5% | 1.61 -> 1.66 | 1.83 -> 1.83 | client+nic |
+
+### The same, 1.3.0 with its default worker count (30)
+
+| Row | 1.2.2 | 1.3.0 | Change | Beyond spread? | spread 1.3.0 / 1.2.2 | p99 ms, 1.2.2 -> 1.3.0 | server us/req, 1.2.2 -> 1.3.0 | limit (1.3.0) |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| 100 B GET p1 | 1.60M [1.58M - 1.67M] | 1.68M [1.67M - 1.70M] | +4.6% | no | 2.0% / 6.0% | 1.16 -> 1.08 | 19.66 -> 17.85 | client |
+| 100 B GET p16 | 10.71M [10.70M - 10.80M] | 11.20M [11.10M - 11.27M] | +4.6% | faster | 1.5% / 0.9% | 0.86 -> 0.69 | 2.87 -> 2.64 | client |
+| 100 B SET p1 | 1.64M [1.59M - 1.65M] | 1.67M [1.57M - 1.67M] | +1.3% | no | 6.0% / 3.5% | 1.13 -> 1.08 | 19.29 -> 18.06 | client |
+| 100 B SET p16 | 8.57M [8.55M - 8.63M] | 8.73M [8.72M - 8.82M] | +1.9% | faster | 1.2% / 1.0% | 1.14 -> 0.97 | 3.43 -> 3.24 | - |
+| 1 KB GET p1 | 1.57M [1.55M - 1.61M] | 1.61M [1.54M - 1.64M] | +2.8% | no (NIC) | 5.9% / 4.0% | 1.14 -> 1.11 | 20.32 -> 18.63 | client+nic |
+| 1 KB GET p16 | 1.88M [1.87M - 1.88M] | 1.87M [1.87M - 1.87M] | -0.4% | below 1.2.2 | 0.1% / 0.5% | 7.36 -> 7.36 | 8.00 -> 7.73 | nic |
+| 1 KB SET p1 | 1.55M [1.48M - 1.55M] | 1.56M [1.56M - 1.58M] | +0.8% | faster | 1.4% / 4.5% | 1.18 -> 1.14 | 20.45 -> 19.25 | client+nic |
+| 1 KB SET p16 | 2.80M [2.79M - 2.80M] | 2.80M [2.79M - 2.82M] | -0.0% | no (NIC) | 0.9% / 0.2% | 7.07 -> 7.13 | 6.06 -> 6.19 | nic |
+| 2 KB GET p1 | 922K [920K - 924K] | 922K [919K - 923K] | -0.1% | no (NIC) | 0.4% / 0.5% | 2.78 -> 2.73 | 28.11 -> 27.21 | nic |
+| 2 KB GET p16 | 949K [944K - 956K] | 951K [941K - 980K] | +0.2% | no (NIC) | 4.1% / 1.3% | 9.21 -> 9.15 | 14.16 -> 13.83 | nic |
+| 2 KB SET p1 | 1.26M [1.23M - 1.27M] | 1.27M [1.26M - 1.31M] | +1.6% | no (NIC) | 3.8% / 3.0% | 1.55 -> 1.50 | 25.14 -> 23.74 | client+nic |
+| 2 KB SET p16 | 1.43M [1.43M - 1.43M] | 1.43M [1.43M - 1.43M] | +0.0% | no (NIC) | 0.0% / 0.0% | 9.15 -> 9.15 | 9.06 -> 9.13 | nic |
+| 100 B MGET10 p1 | 1.20M [1.16M - 1.20M] | 1.19M [1.17M - 1.19M] | -0.6% | no | 1.9% / 3.7% | 1.42 -> 1.45 | 26.67 -> 25.43 | client |
+| 100 B MSET10 p1 | 591K [584K - 597K] | 600K [594K - 604K] | +1.6% | no | 1.6% / 2.2% | 2.99 -> 2.73 | 53.57 -> 49.97 | - |
+| GET p1 (300 conn) 100 B | 1.18M [1.17M - 1.19M] | 1.21M [1.21M - 1.22M] | +2.5% | faster | 1.0% / 1.4% | 0.51 -> 0.46 | 24.00 -> 22.79 | - |
+| GET p4 (300 conn) 100 B | 4.17M [4.13M - 4.23M] | 4.34M [4.33M - 4.35M] | +4.3% | faster | 0.6% / 2.4% | 0.60 -> 0.51 | 7.13 -> 6.58 | - |
+| GET p64 (300 conn) 100 B | 17.45M [17.38M - 17.46M] | 17.16M [16.91M - 17.32M] | -1.6% | below 1.2.2 | 2.4% / 0.5% | 1.61 -> 1.61 | 1.83 -> 1.76 | client+nic |
+
+### What the re-run shows
+
+- **`--threads 32`**: no row is below 1.2.2 beyond the round-to-round spread. Six rows are faster beyond it: 100 B `GET` at pipeline 16 (+4.7%, 11.21M against 10.71M), 100 B `SET` at pipeline 16 (+2.5%), 2 KB `SET` at pipeline 1 (+2.2%), `MSET` of 10 keys (+4.1%), and `GET` at depth 1 and 4 with 300 connections (+2.3%, +3.9%). `GET` at depth 64 reads 17.46M against 17.45M. Server CPU per request is lower or equal on every row.
+- **Default worker count**: two rows are below 1.2.2 beyond the spread: 1 KB `GET` at pipeline 16 (1.87M against 1.88M, -0.4%, at the network interface) and `GET` at depth 64 (17.16M against 17.45M, -1.6%; the three rounds read 16.91M to 17.32M; the limit is the load generators and the NIC). The other rows are level or ahead (100 B `GET` at pipeline 16 +4.6%).
+- **Against the recorded 1.3.0 values** (`compare.md`): the rows that sit at the network interface in both sessions (1 KB and 2 KB pipelined, 2 KB `GET` at pipeline 1) read 0.3-1.8% below the recorded numbers; the other rows read higher in this session for 1.2.2 as well (1.2.2 itself reads 15-21% above its recorded values on the pipeline-1 rows: 100 B and 1 KB values, 2 KB `SET`, `MGET`).
+
+Files: [results-cb78c223/](results-cb78c223/): `tables.md` (the layout of the recorded tables; the rows of the engines that did not run are empty), `compare.md` and `compare.csv` (each row against the recorded 1.3.0 and 1.2.2 values), `summary.csv`, `runs.csv`, `env.txt`, `launch.log`, `charts/`, and `raw.tar.gz` (every raw file of the three rounds).
+
 ## Summary
 
 - **1.3.0 against 1.2.2** (three alternating rounds each, same machines, same session, both with
