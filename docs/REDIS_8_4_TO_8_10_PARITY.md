@@ -65,9 +65,13 @@ TIMESTAMP *` replicating the timestamp the master used.
 
 ## Atomic slot migration
 
-`CLUSTER MIGRATION IMPORT start end […]` on the destination. The source takes
-a consistent cut of the slots' keys together with a tap on its write stream,
-sends the keys as `RESTORE`s and then the writes that followed, pauses writes
+`CLUSTER MIGRATION IMPORT start end […]` on the destination. The source
+attaches a tap on its write stream and lists the slots' key names in one hold
+of client writes (it grows with the number of keys), then copies the values in
+rounds of at most 1,024 keys or 4 ms, each in a short hold of its own that
+waits for the writes in flight (a long script lengthens it); one large key, or
+a time series with the series its compaction rules link it to, is copied in one
+hold. It sends the keys as `RESTORE`s and the writes that followed, pauses writes
 when the destination is within `cluster-slot-migration-handoff-max-lag-bytes`,
 sends the remainder, and hands the slots over; the destination takes them with
 one epoch bump and the source deletes its copy. The destination applies what

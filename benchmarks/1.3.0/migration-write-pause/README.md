@@ -59,6 +59,26 @@ series its compaction rules link it to. See `Capture` in
 client waits at most); `write_pause_ms` adds up every hold, the handoff's
 included.
 
+What the holds are made of:
+
+- The first hold lists the slots' key names, so it grows with the number of
+  keys: 115-119 ms for 524,288 keys here.
+- One large key is copied in one hold, and so is a time series with the
+  series its compaction rules link it to: such a hold grows with that key or
+  chain.
+- Each round's cut waits for the writes in flight, as any cut does: a long
+  script or `MULTI`/`EXEC` running at the time lengthens that hold.
+
+Every round copies keys not copied yet first, then keys not copied yet and
+keys to be copied again in turn, so the keys not copied yet run out however
+many keys writes set to be copied again. Once the count of keys left has not
+reached a new low for 32 rounds, or the keys copied again outlast the others
+by 64 rounds, one last hold copies every key left (as master does in its one
+cut), and `capture_pause_ms` reports it. Under the loads below the capture
+needs 10 to 12 rounds and reaches a new low every round, so neither limit
+comes near; they bound the capture when writes name keys copied already and
+keys not copied yet faster than rounds take them.
+
 ## Results (2026-12-15, Azure Standard_D4s_v5, rustc 1.99.1, release builds)
 
 Both nodes on one VM (4 vCPUs). v1.2.2 is the tag; master is `3718facc`
@@ -103,3 +123,36 @@ every key on the destination equal to the model in all 20, 13,000 to
 14,000 acknowledged writes a run. The capture took 10 to 12 rounds, and
 77 to 119 keys were copied again in each (`results/check-branch-capture-log.txt`,
 the source's log line for each run).
+
+## Writes naming keys copied and keys not copied yet (`storm`)
+
+    TYPES="" STORM="76af1fc2 final" bash run.sh 76af1fc2=/path/76af1fc2/kividb final=target/release/kividb
+
+`storm` loads 256 lists of 1,000 elements of 1 KB (1 MB each, a few per
+round) and has four client processes `LMOVE` elements between random lists
+of the slot, in pipelines of 50, at `RATE` moves a second for `STORM_S`
+seconds, from a second before the import on. Nearly every move names a
+list copied already and one not copied yet, so it sets a list to be copied
+again. Elements are unique: afterwards the destination must hold every one
+of them exactly once (`mismatches` counts the absent and the doubled).
+
+`76af1fc2` is this change before the rounds took listed keys in turn and
+had a last hold (keys to be copied again were always taken first); `final`
+is with both. Three runs each at 10,000 moves a second for 60 s
+(`results/storm-76af1fc2.txt`, `results/storm-final.txt`):
+
+| build | rounds | keys copied again | migration | ends while clients write | longest hold | all holds | mismatches |
+|---|---:|---:|---:|---|---:|---:|---:|
+| 76af1fc2 | 449-493 | 9,153-9,371 | 60.8-60.9 s | no: when they stop | 4 ms | 1,928-2,117 ms | 0 |
+| final | 37-55 | 830-1,214 | 7.2-9.5 s | yes | 119-121 ms (the last 256 keys in one hold) | 275-351 ms | 0 |
+
+At 1,000 and 3,000 moves a second the final build also ends with a last
+hold (50 and 85 rounds, 117-118 ms, 8.7 and 14.1 s); at 100 moves a second
+the rounds take every list without it (16 rounds, 4 ms at most, 2.4 s). The
+last hold copies what master copies in its one cut, here 256 MB.
+
+The final build, measured again for the rows above (`results/pause-final.txt`,
+`results/check-final.txt`, `results/check-final-capture-log.txt`): longest hold
+4 ms for hashes, sets, sorted sets and both kinds of lists (slowest `SET`
+5.8-9 ms), 105-115 ms for strings; 20 of 20 check seeds with every key equal
+to the model, 9 to 11 rounds a run, with no last hold.

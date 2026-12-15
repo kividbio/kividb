@@ -10,10 +10,13 @@ line of key=value pairs.
 
 plist: packed lists (elements of 1000 bytes); list: plain lists (2 KB elements).
   harness.py check --bin PATH --seed N [--keys 3000]
+  harness.py storm --bin PATH [--lists 256 --elements 1000 --element 1024 --rate 10000]
 
 `pause` measures. `check` writes to keys inside the migrating slot from several
 clients during the move (SET, HSET, DEL, EXPIRE, LPUSH, LPOP), keeps a model of
 every acknowledged write, and compares every key on the destination with it.
+`storm` moves a slot of large lists while clients LMOVE elements between them
+at --rate a second, and checks that the destination holds every element once.
 """
 import argparse
 import os
@@ -377,9 +380,96 @@ def check(args):
         dst.stop()
 
 
+def storm_client(port_a, port_b, lists, rate, seconds, seed, out):
+    """LMOVEs between random lists, `rate` a second, in pipelines of 50."""
+    rng = random.Random(seed)
+    conns = {port_a: redis.Redis(port=port_a, socket_timeout=120),
+             port_b: redis.Redis(port=port_b, socket_timeout=120)}
+    port = port_a
+    done = 0
+    start = time.time()
+    while time.time() - start < seconds:
+        pipe = conns[port].pipeline(transaction=False)
+        for _ in range(50):
+            pipe.lmove(f"{TAG}:big:{rng.randrange(lists)}",
+                       f"{TAG}:big:{rng.randrange(lists)}", "LEFT", "RIGHT")
+        for reply in pipe.execute(raise_on_error=False):
+            if isinstance(reply, Exception):
+                if type(reply).__name__ == "MovedError" or str(reply).startswith("MOVED"):
+                    port = port_b
+                    continue
+                raise reply
+            done += 1
+        ahead = done / rate - (time.time() - start)
+        if ahead > 0:
+            time.sleep(ahead)
+    out.put(done)
+
+
+def storm(args):
+    """Large lists in the slot, and clients moving elements between them
+    with LMOVE during the move: most writes name a list taken already and
+    one not taken yet. Elements are unique, so the destination must hold
+    each of them exactly once."""
+    import multiprocessing
+    base = args.dir
+    src, dst = form(args.bin, base, ["--threads", "2"])
+    try:
+        r = src.conn()
+        lists = args.lists
+        pipe = r.pipeline(transaction=False)
+        pad = "e" * (args.element - 16)
+        for i in range(lists):
+            pipe.rpush(f"{TAG}:big:{i}", *[f"{i}:{j}:{pad}" for j in range(args.elements)])
+            if i % 10 == 9:
+                pipe.execute()
+        pipe.execute()
+        out = multiprocessing.Queue()
+        procs = [multiprocessing.Process(
+            target=storm_client,
+            args=(src.port, dst.port, lists, args.rate / args.clients, args.storm_s,
+                  args.seed * 100 + c, out)) for c in range(args.clients)]
+        for p in procs:
+            p.start()
+        time.sleep(1.0)
+        t1 = time.time()
+        task = migrate(src, dst, SLOT)
+        total_s = time.time() - t1
+        clients_s = time.time() - (t1 - 1.0)
+        under_load = clients_s < args.storm_s
+        moves = sum(out.get() for _ in procs)
+        for p in procs:
+            p.join()
+        d = dst.conn()
+        seen = {}
+        for i in range(lists):
+            for x in d.lrange(f"{TAG}:big:{i}", 0, -1):
+                seen[x] = seen.get(x, 0) + 1
+        expected = lists * args.elements
+        twice = sum(1 for v in seen.values() if v > 1)
+        mismatches = (expected - len(seen)) + twice
+        with open(os.path.join(src.dir, "node.log"), errors="replace") as f:
+            line = [l for l in f if "captured in" in l]
+        captured = line[-1].split("Cluster: ", 1)[-1].strip() if line else "-"
+        print(" ".join([
+            f"lists={lists}", f"list_kb={lists and args.elements * args.element // 1024}",
+            f"rate={args.rate}", f"moves={moves}",
+            f"capture_pause_ms={int(task['capture_pause_ms'])}",
+            f"write_pause_ms={int(task['write_pause_ms'])}",
+            f"migration_s={total_s:.2f}",
+            f"ended_under_load={'yes' if under_load else 'no'}",
+            f"mismatches={mismatches}",
+        ]), flush=True)
+        print("  " + captured, flush=True)
+        return 1 if mismatches else 0
+    finally:
+        src.stop()
+        dst.stop()
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["pause", "check"])
+    p.add_argument("mode", choices=["pause", "check", "storm"])
     p.add_argument("--bin", required=True)
     p.add_argument("--type", default="hash", choices=["hash", "set", "zset", "plist", "list", "string"])
     p.add_argument("--mb", type=int, default=1024)
@@ -388,10 +478,17 @@ def main():
     p.add_argument("--keys", type=int, default=3000)
     p.add_argument("--clients", type=int, default=4)
     p.add_argument("--dir", default="/tmp/migpause")
+    p.add_argument("--lists", type=int, default=256)
+    p.add_argument("--elements", type=int, default=1000)
+    p.add_argument("--element", type=int, default=1024)
+    p.add_argument("--rate", type=int, default=10000)
+    p.add_argument("--storm-s", type=int, default=60)
     args = p.parse_args()
     if args.mode == "pause":
         pause(args)
         return 0
+    if args.mode == "storm":
+        return storm(args)
     return check(args)
 
 
