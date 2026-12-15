@@ -4,15 +4,18 @@ Index of the release checks of KiviDB 1.3.0. The release build is commit `957b0f
 
 | check | verdict | commit | machines | directory |
 |---|---|---|---|---|
-| Release gate (64 suites) | pass | `d013eed5` (51 suites), `957b0f11` (13 search and vector suites) | D4s_v5, D8s_v5 | [regressions](regressions/README.md), results in [../regressions/results](../regressions/results) |
+| Release gate (64 suites) | pass, all 64 | `cb78c223` (earlier runs: `d013eed5`, `957b0f11`) | D4s_v5, D8s_v5 | [regressions](regressions/README.md), results in [../regressions/results](../regressions/results) (`release-1.3.0-cb78c223-*`) |
+| Recorded gains and binary smoke | every recorded gain reads the same | `cb78c223` | D8s_v5, D4s_v5, D4ps_v5 | [gains](gains/README.md) |
 | Functional | pass | `d013eed5` | D4s_v5, D16s_v5 | [functional](functional/README.md) |
 | Operator on AKS | pass | `d013eed5` (engine), operator master `5f6ab4f` | AKS, 4 x D4s_v5 | [operator-aks](operator-aks/README.md) |
 | Memory and snapshots | pass | `d013eed5` | E32ds_v5 + D32ls_v5 | [memory](memory/README.md) |
-| Vector search | pass | `957b0f11` | D32ps_v5 + D16ps_v5 (arm64) | [vector](vector/README.md) |
+| Vector search | pass | `957b0f11`; run again on `cb78c223` (default rows -0.8 % to +5.5 %, recall equal) | D32ps_v5 + D16ps_v5 (arm64) | [vector](vector/README.md), [results-cb78c223/tables.md](vector/results-cb78c223/tables.md) |
 | Data types (lists, hashes, sets, sorted sets, counters) | measured; none behind 1.2.2 beyond the spread | `957b0f11`, lists and sorted sets `cb78c223` | D32ps_v5 + 2 x D16ps_v5 (arm64) | [datatypes](datatypes/README.md) |
 | Azure D32s_v5 throughput | cloud VM, network-capped; not a headline number | `d013eed5` | D32s_v5 + D32s_v5 | [azure-d32](azure-d32/README.md) |
 
 ## Release gate
+
+On `cb78c223` (2026-12-15) all 64 suites pass in three runs, with no suite run twice: `Standard_D4s_v5` (42 suites, 1,013 metrics), `Standard_D8s_v5` (18 suites, 580 metrics) and `Standard_D8s_v5` (suites 34, 42, 43, 46; 305 metrics). The paragraphs below describe the earlier runs.
 
 64 suites, run on the published 1.3.0 binaries against 1.2.2's release tarball and Redis 8.10.2 in the same session. 63 of 64 suites pass on `d013eed5`; suite 60 (instruction counts) reads four search rows 3.5 to 4.3% above its recorded value. On `957b0f11` the 13 suites whose workload uses `FT.*`, `VADD` or `VSIM` (08, 09, 10, 12, 26, 28, 33, 41, 44, 45, 51, 60, 64) all pass, including those four rows. Machines: `Standard_D4s_v5` (1,013 metrics) and `Standard_D8s_v5` (991 metrics) for the first run; 110, 124 and 187 metrics on three VMs for the second. Suites 22, 30 and 43 pass on their re-run. Directory: [regressions](regressions/README.md).
 

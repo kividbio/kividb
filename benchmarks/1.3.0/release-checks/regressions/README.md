@@ -18,6 +18,14 @@ No gate and no baseline value was edited.
 
 ## Verdict
 
+**On `cb78c223` (2026-12-15) all 64 suites pass.** Three runs on the published binaries of that commit, set up as described above (`FULL=1`, `GARNET_SERVER=none`, the modules of the `redis:8.10.2` image, v1.2.2's release tarball fetched and checksum-checked in the session), each reading `ok` with 0 rows outside their gate and no suite run twice:
+
+- `Standard_D4s_v5`, every suite whose `min_cpus` is at most 4 (42 suites, 1,013 metrics): `results/release-1.3.0-cb78c223-d4s_v5`.
+- `Standard_D8s_v5`, suites 04, 18, 19, 20, 31, 36, 38, 39, 40, 41, 44, 49, 50, 51, 54, 56, 63, 64 (580 metrics): `results/release-1.3.0-cb78c223-d8s_v5`.
+- `Standard_D8s_v5`, suites 34, 42, 43, 46 (305 metrics): `results/release-1.3.0-cb78c223-d8s_v5-b`.
+
+Suites 29, 35 and 47 declare `min_cpus=4` and ran on the D4s_v5. The headline rows of this run are in [REPORT.md](../../REPORT.md) section 7. The rest of this file describes the runs on the earlier commits `d013eed5` and `957b0f11`; the table below shows their rows.
+
 Two runs are recorded here. The first, on commit d013eed5, ran all 64 suites: 63 passed and suite 60 (instruction
 counts) failed four search rows, in all three of its runs on two VMs. After it, one source commit changed
 anything, `3e3a0c40` (search filter sets: only `src/vector/postings.rs` and `src/commands/search.rs`), then the version

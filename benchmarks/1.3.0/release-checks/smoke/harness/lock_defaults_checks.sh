@@ -27,6 +27,20 @@ WANT_BACKLOG=67108864 WANT_ST=10
 ok()  { echo "PASS: $1"; }
 bad() { echo "FAIL: $1 -- ${2:-}"; }
 inf() { echo "INFO: $1"; }
+# dpkgq ARGS...: sudo dpkg ARGS, waiting while another process holds the dpkg lock (unattended-upgrades,
+# apt-daily, the cloud agent on a new VM): retried on a lock error for up to 10 minutes. The output and
+# the exit code are in $DPKG_OUT and the return value, and appended to $OUT/dpkg-commands.log.
+dpkgq() {
+  local i rc
+  for i in $(seq 1 120); do
+    DPKG_OUT=$(sudo dpkg "$@" 2>&1); rc=$?
+    [ "$rc" = 0 ] && break
+    printf '%s' "$DPKG_OUT" | grep -qiE 'lock|another process' || break
+    sleep 5
+  done
+  printf '$ dpkg %s  (exit %s, attempts %s)\n%s\n' "$*" "$rc" "$i" "$DPKG_OUT" >> "$OUT/dpkg-commands.log"
+  return "$rc"
+}
 pong() { [ "$(redis-cli -h 127.0.0.1 -p "$1" PING 2>/dev/null)" = PONG ]; }
 up()  { local i; for i in $(seq 1 "${2:-120}"); do pong "$1" && return 0; sleep 0.25; done; return 1; }
 down(){ local i; for i in $(seq 1 "${2:-120}"); do pong "$1" || return 0; sleep 0.25; done; return 1; }
@@ -177,10 +191,14 @@ unit_checks() {
 {
 deb=$B/kividb_$ARCH.deb
 EX=(sudo); ex() { sudo "$@"; }; exd() { sudo setsid sh -c "$1" </dev/null >/dev/null 2>&1 & }
-sudo dpkg --purge kividb >/dev/null 2>&1; sudo rm -rf /var/lib/kividb /etc/kividb
-if sudo dpkg -i "$deb" > "$OUT/deb-install.log" 2>&1; then ok "deb: dpkg -i"; else bad "deb: dpkg -i" "$(tail -3 "$OUT/deb-install.log")"; fi
-up 6380 && unit_checks deb
-sudo dpkg --purge kividb >/dev/null 2>&1; sleep 1; pong 6380 && bad "deb: still serving after purge" || ok "deb: purge stops it"
+# a purge of a package that is not installed exits 0, so any other exit is a failure
+dpkgq --purge kividb || bad "deb: dpkg --purge before the test" "$DPKG_OUT"
+sudo rm -rf /var/lib/kividb /etc/kividb
+if dpkgq -i "$deb"; then ok "deb: dpkg -i (exit 0)"; else bad "deb: dpkg -i" "$(printf '%s' "$DPKG_OUT" | tail -3)"; fi
+printf '%s\n' "$DPKG_OUT" > "$OUT/deb-install.log"
+if up 6380; then unit_checks deb; else bad "deb: the server does not answer after install, unit checks not run" "$(systemctl is-active kividb 2>&1)"; fi
+if dpkgq --purge kividb; then ok "deb: dpkg --purge (exit 0)"; else bad "deb: dpkg --purge" "$DPKG_OUT"; fi
+sleep 1; pong 6380 && bad "deb: still serving after purge" || ok "deb: purge stops it"
 sudo rm -rf /var/lib/kividb /etc/kividb
 } 2>&1 | tee "$OUT/deb.log"
 
@@ -192,8 +210,9 @@ docker run -d --name "$cn" --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/f
 for _ in $(seq 1 40); do docker exec "$cn" systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break; sleep 0.5; done
 EX=(docker exec "$cn"); ex() { docker exec "$cn" "$@"; }; exd() { docker exec -d "$cn" sh -c "$1"; }
 docker exec "$cn" dnf install -y /opt/kividb.rpm procps-ng util-linux > "$OUT/rpm-systemd-install.log" 2>&1 && ok "rpm: dnf install under systemd (ubi9-init)" || bad "rpm: dnf install" "$(tail -3 "$OUT/rpm-systemd-install.log")"
-up 6380 && unit_checks rpm
-docker exec "$cn" dnf remove -y kividb >/dev/null 2>&1; sleep 1; pong 6380 && bad "rpm: still serving after dnf remove" || ok "rpm: dnf remove stops it"
+if up 6380; then unit_checks rpm; else bad "rpm: the server does not answer after install, unit checks not run" "$(docker exec "$cn" systemctl is-active kividb 2>&1)"; fi
+if docker exec "$cn" dnf remove -y kividb > "$OUT/rpm-systemd-remove.log" 2>&1; then ok "rpm: dnf remove (exit 0)"; else bad "rpm: dnf remove" "exit $?: $(tail -3 "$OUT/rpm-systemd-remove.log")"; fi
+sleep 1; pong 6380 && bad "rpm: still serving after dnf remove" || ok "rpm: dnf remove stops it"
 docker rm -f "$cn" >/dev/null 2>&1
 } 2>&1 | tee "$OUT/rpm-systemd.log"
 

@@ -47,7 +47,7 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 | Filtered vector search (h-and-m), 100 clients, ef 128 | 4,499 q/s | 4,388 q/s | | |
 | glove-25, 100 clients, ef 128 | 50,698 q/s | 33,825 q/s | | |
 | dbpedia-1M ingest (upload + index), median of 3 loads | 163.7 s | 232.2 s | | |
-| Release gate, 64 suites | 63 pass on `d013eed5`; the 4 rows of suite 60 pass on `957b0f11`; all 13 search and vector suites pass on `957b0f11` | | | |
+| Release gate, 64 suites | 64 pass on `cb78c223` (1,898 metrics, 0 outside their gate, no row run twice) | | | |
 | Redis Tcl suite, per unit (`io_uring` / `tokio`) | 2694/8, 2696/6 | 2698/5, 2700/3 | | |
 | Operator on AKS, 28 scenarios | 0 acknowledged writes not found in 4,439,229 read back | | | |
 
@@ -637,6 +637,8 @@ Memory after deleting everything (dbpedia-1M, `MEMORY PURGE` sent 60 s after the
 
 Recall: the largest gap between 3-pass medians of 1.3.0 (default) and 1.2.2 is 0.0012 (dbpedia-100K ef 64, 1 client).
 
+Run again on `cb78c223` (2026-12-15, same VM sizes and region, the published arm64 binary; 3 passes of the default configuration, 1 pass of `--threads 32`; 1.2.2 not run again): the 19 rows of the default configuration read -0.8 % to +5.5 % of the q/s above, recall is within 0.0006 on every row and p99 is -5.8 % to +2.9 %. `--threads 32` reads -5.9 % (dbpedia-1M, ef 128, 16 clients) and -5.2 % (dbpedia-1M, ef 128, 100 clients) at the low end and +8.3 % at the high end, in its single pass; the three default passes on dbpedia-1M spread by 1.2 to 4 %. Ingest reads -2.5 % to +5.1 % (h-and-m 11.5 s against 11.0 s), RSS per vector and peak RSS are equal (glove-25 995 B per vector, dbpedia-1M 13,101 B per vector, peak 12.20 GiB), RSS 45 s after the delete is 0.07 to 0.16 GiB. Every row: [results-cb78c223/tables.md](release-checks/vector/results-cb78c223/tables.md).
+
 ## 6. KiviDB as a cache (issue #202)
 
 Not measured yet for 1.3.0.
@@ -645,53 +647,68 @@ Not measured yet for 1.3.0.
 
 From [regressions](release-checks/regressions/README.md) (suites 01-64 of `benchmarks/1.3.0/regressions/`, results in [regressions/results](regressions/results)). The published 1.3.0 release binaries (default build, and the `lua,tls` build for the suites that need scripts), 1.2.2's release tarball and Redis 8.10.2 with the modules of the `redis:8.10.2` image, in the same session. No gate and no baseline value was edited.
 
-| run | machine | commit | suites | result directory |
-|---|---|---|---|---|
-| first | `Standard_D4s_v5` (1,013 metrics) | `d013eed5` | every suite whose `min_cpus` is at most 4 | `release-1.3.0-d4s_v5` |
-| first | `Standard_D8s_v5` (991 metrics) | `d013eed5` | the same with `--min-cpus-only` | `release-1.3.0-d8s_v5` |
-| second | `Standard_D4s_v5` (110 metrics) | `957b0f11` | 08, 09, 10, 12, 26, 28, 33, 45 | `release-1.3.0-957b0f11-d4s_v5` |
-| second | `Standard_D4s_v5` (124 metrics) | `957b0f11` | 60 | `release-1.3.0-957b0f11-d4s_v5-60` |
-| second | `Standard_D8s_v5` (187 metrics) | `957b0f11` | 41, 44, 51, 64 | `release-1.3.0-957b0f11-d8s_v5` |
+| machine | commit | suites | metrics | result directory |
+|---|---|---|---:|---|
+| `Standard_D4s_v5` | `cb78c223` | every suite whose `min_cpus` is at most 4 (42 suites) | 1,013 | `release-1.3.0-cb78c223-d4s_v5` |
+| `Standard_D8s_v5` | `cb78c223` | 04, 18, 19, 20, 31, 36, 38, 39, 40, 41, 44, 49, 50, 51, 54, 56, 63, 64 | 580 | `release-1.3.0-cb78c223-d8s_v5` |
+| `Standard_D8s_v5` | `cb78c223` | 34, 42, 43, 46 | 305 | `release-1.3.0-cb78c223-d8s_v5-b` |
 
-On `d013eed5` 63 of 64 suites pass; suite 60 (instruction counts) reads four search rows 3.5 to 4.3% above the value recorded on 2026-12-02. Suites 22, 30 and 43 read one row over their gate in the first run and pass on its re-run. On `957b0f11` the 13 suites whose workload uses `FT.*`, `VADD` or `VSIM` all pass with no re-run, including the four suite 60 rows; the other 51 suites do not reach the filter-set commit and keep their `d013eed5` rows. The D8s_v5 run's own verdict reads `INVALID` only because suites 35 and 47 declare `min_cpus=4`, were recorded on a D4s_v5, and `--min-cpus-only` runs them on the D8s_v5 as well; every row is judged and 35 and 47 pass in the D4s_v5 run.
+All 64 suites pass on `cb78c223` (2026-12-15): the three runs read `ok`, 0 of 1,898 metrics is outside its gate and no suite was run twice. The suites that declare `min_cpus=8` ran on the D8s_v5; 29, 35 and 47 declare 4 and ran on the D4s_v5. The four search rows of suite 60 (instruction counts) are inside their 1 % limit. The runs on the earlier commits `d013eed5` and `957b0f11` are in the README.
 
-Headline rows (the gated row of each suite with the largest gain over 1.2.2; machine and commit as in the README's table):
+Headline rows (the gated row of each suite with the largest gain over 1.2.2), `cb78c223`:
 
 | suite | machine | verdict | headline row | 1.2.2 | 1.3.0 | Redis 8.10.2 |
 |---|---|---|---|---:|---:|---:|
-| 01-scan-match | D4s_v5 | pass | default/zscan_match_c1000_ms (ms) | 636 | 13.9 | 31.2 |
-| 03-give-back | D4s_v5 | pass | hashdel/rss_after_15s_mib (MiB) | 196 | 15.5 | 28.2 |
-| 04-long-commands | D8s_v5 | pass | tokio/scan_worst_ping_ms (ms) | 269 | 0.117 | 468 |
-| 07-save-ping | D4s_v5 | pass | tokio1/ping_during_save_ms (ms) | 343 | 2.51 | 550 |
-| 09-vector-sets | D4s_v5 | pass (957b0f11) | q8_768_10k/vsim_qps (q/s) | 773 | 11,961 | 7,431 |
-| 13-cluster-reshard | D4s_v5 | pass | reshard1000/reshard_gate_s (s) | 369 | 29.6 | 9.35 |
-| 20-envoy-ratelimit | D8s_v5 | pass | default/ops_c500 (ops/s) | 536,943 | 590,841 | 262,696 |
+| 01-scan-match | D4s_v5 | pass | default/zscan_match_c1000_ms (ms) | 667 | 14.2 | 46.1 |
+| 03-give-back | D4s_v5 | pass | hashdel/rss_after_15s_mib (MiB) | 196 | 15.6 | 25.0 |
+| 04-long-commands | D8s_v5 | pass | tokio/scan_worst_ping_ms (ms) | 262 | 0.096 | 448 |
+| 07-save-ping | D4s_v5 | pass | tokio1/ping_during_save_ms (ms) | 355 | 1.14 | 539 |
+| 09-vector-sets | D4s_v5 | pass | q8_768_10k/vsim_qps (q/s) | 682 | 11,390 | 7,142 |
+| 13-cluster-reshard | D4s_v5 | pass | reshard1000/reshard_gate_s (s) | 412 | 31.6 | 7.69 |
+| 20-envoy-ratelimit | D8s_v5 | pass | default/ops_c500 (ops/s) | 552,100 | 590,600 | 297,600 |
 | 24-snapshot-size | D4s_v5 | pass | issue-yes/snapshot_mb (MB) | 1,007 | 49.5 | 214 |
-| 26-vector-sets-ann | D4s_v5 | pass (957b0f11) | laion768_100k/vsim_qps_c100 (q/s) | 68.3 | 9,747 | 4,873 |
-| 34-kong-ratelimit | D8s_v5 | pass | serial/evalsha_tag_ops_c500 (ops/s) | 151,307 | 221,169 | 113,971 |
-| 36-litellm-ratelimit | D8s_v5 | pass | default/parallel_key_team_ops_c500 (ops/s) | 31,796 | 114,749 | 49,008 |
-| 41-ft-hnsw-vs-redis | D8s_v5 | pass (957b0f11) | d64/build_docs_per_s (docs/s) | 2,494 | 15,721 | 15,236 |
-| 44-vector-sets-hnsw | D8s_v5 | pass (957b0f11) | sift128_1m/vsim_qps_c50 (q/s) | 26.2 | 14,641 | 7,349 |
-| 49-request-response | D8s_v5 | pass | uring4/c500_ops_per_s (ops/s) | 132,188 | 135,781 | 139,375 |
-| 63-scripts-one-key | D8s_v5 | pass | uring4/keys_ops (calls/s) | 151,097 | 227,357 | 182,855 |
-| 64-ft-and-small-large | D8s_v5 | pass (957b0f11) | gorse-1m/i2i_absent_subset_server_us (us) | 2,012 | 5.23 | 32.8 |
+| 26-vector-sets-ann | D4s_v5 | pass | laion768_100k/vsim_qps_c100 (q/s) | 65.6 | 9,761 | 4,810 |
+| 34-kong-ratelimit | D8s_v5 | pass | serial/evalsha_tag_ops_c500 (ops/s) | 150,900 | 214,600 | 107,400 |
+| 36-litellm-ratelimit | D8s_v5 | pass | default/parallel_key_team_ops_c500 (ops/s) | 33,630 | 117,700 | 50,470 |
+| 41-ft-hnsw-vs-redis | D8s_v5 | pass | d64/build_docs_per_s (docs/s) | 2,538 | 16,080 | 15,880 |
+| 44-vector-sets-hnsw | D8s_v5 | pass | sift128_1m/vsim_qps_c50 (q/s) | 25.9 | 15,070 | 7,499 |
+| 49-request-response | D8s_v5 | pass | uring4/c500_ops_per_s (ops/s) | 130,600 | 133,700 | 136,500 |
+| 63-scripts-one-key | D8s_v5 | pass | uring4/keys_ops (calls/s) | 151,700 | 233,000 | 185,900 |
+| 64-ft-and-small-large | D8s_v5 | pass | gorse-1m/i2i_absent_subset_server_us (us) | 1,869 | 5.35 | 32.3 |
 
-Suite 64 against 1.2.2 and Redis 8.10.2 (`957b0f11`, `Standard_D8s_v5`, server time per call, us):
+Suite 64 against 1.2.2 and Redis 8.10.2 (`cb78c223`, `Standard_D8s_v5`, server time per call, us):
 
 | row | v1.2.2 | 1.3.0 | Redis 8.10.2 |
 |---|---:|---:|---:|
-| `gorse-1m/i2i_absent_subset_server_us` | 2,012 | 5.23 | 32.8 |
-| `gorse-1m/i2i_disjoint_category_server_us` | 1,994 | 11.2 | 34.7 |
-| `gorse-1m/i2i_disjoint_subset_server_us` | 1,955 | 13.1 | 34.7 |
-| `gorse-1m/rec_sort_server_us` | 952 | 512 | 597 |
-| `gorse-1m/rec_hidden_sort_server_us` | 3,139 | 511 | 595 |
-| `gorse-1m/rec_hidden_nosort_server_us` | 3,138 | 466 | 539 |
-| `gorse-1m/u2u_match_server_us` | 3,250 | 551 | 575 |
-| `gorse-1m/subset_sort_server_us` | 1,750 | 1,132 | 1,225 |
-| `gorse-1m/subset_hidden_sort_server_us` | 4,190 | 1,130 | 1,236 |
-| `gorse-1m/hidden_subset_sort_server_us` | 4,101 | 1,090 | 1,234 |
+| `gorse-1m/i2i_absent_subset_server_us` | 1,869 | 5.35 | 32.3 |
+| `gorse-1m/i2i_disjoint_category_server_us` | 1,919 | 10.9 | 34.8 |
+| `gorse-1m/i2i_disjoint_subset_server_us` | 1,916 | 10.4 | 34.1 |
+| `gorse-1m/rec_sort_server_us` | 880 | 497 | 635 |
+| `gorse-1m/rec_hidden_sort_server_us` | 2,835 | 499 | 583 |
+| `gorse-1m/rec_hidden_nosort_server_us` | 2,725 | 472 | 523 |
+| `gorse-1m/u2u_match_server_us` | 3,009 | 523 | 543 |
+| `gorse-1m/subset_sort_server_us` | 1,694 | 1,057 | 1,204 |
+| `gorse-1m/subset_hidden_sort_server_us` | 3,750 | 1,076 | 1,248 |
+| `gorse-1m/hidden_subset_sort_server_us` | 3,805 | 1,050 | 1,251 |
 
-Every row returns the same number of hits on the three engines. Rows within 2% of their gate (pass) are listed in the README; they include `51-filtered-flat-knn/flat1536/big_c64_lookups_per_s` 792.3 against a floor of 788.6 and the `38-centrifuge-history/default` rows, which read 9 to 10% under their recorded values with the default worker count on 8 CPUs.
+Every row returns the same number of hits on the three engines. Rows close to their gate (pass): `46-values-near-slab-limits` `near-2k/worst_overhead_pct` 2.83 and `near-4k/worst_overhead_pct` 2.76 against a limit of 3, and `near-4k/step_4064_4072` 0.975 against a floor of 0.97; the `34-kong-ratelimit/default` `eval_tag` and `evalsha_tag` rows about 3 % above their floors (269.8k against 261.4k, 280.6k against 272.3k); the `38-centrifuge-history/default` rows 6 to 9 % under their recorded values with the default worker count on 8 CPUs (`list_add_many_per_s` 58,460 against a floor of 57,770).
+
+### Recorded gains on the release binaries
+
+From [gains](release-checks/gains/README.md): the `run.sh` of the four benchmark folders that record a gain, on the `cb78c223` release binaries next to the 1.2.2 release tarball (`Standard_D8s_v5`, 2026-12-15).
+
+| gain | 1.2.2 | 1.3.0 | recorded in the folder |
+|---|---:|---:|---:|
+| Slot migration, longest hold of client writes, 1 GB of hashes (ms) | 67-69 | 4 | 4 |
+| the same, sets / sorted sets / packed lists / plain lists (ms) | 26 / 53-57 / 48-51 / 29-30 | 4 / 4 / 4 / 4 | 4 / 4 / 4 / 4 |
+| the same, 524,288 strings (ms) | 586-600 | 105-109 | 115-119 |
+| Source RSS peak during the migration of hashes (MB) | 2,220 | 1,112 | |
+| Sorted sets, `used_memory` per key, 10 x 100 B (bytes) | 2,068 | 1,957 | 1,957 |
+| Sorted sets, `used_memory` per key, 32 x 100 B (bytes) | 7,124 | 5,285 | 5,285 |
+| `LPUSH` 2 KB, pipeline 16 (ops/s, one round) | 711k | 1,017k | +36.6 % |
+| KNN recall, 90 % of 100,000 documents expired | not run | 0.979 | 0.979 |
+
+Rows of those folders that read under 1.2.2, as recorded: `ZADD` at pipeline 16 is 0.83x (100 B members) and 0.945x (2 KB) of 1.2.2 on 8 vCPUs (recorded 0.867x and 0.952x), `LRANGE` 2 KB at pipeline 16 is -15 % in its one round (recorded -20.7 % and -9 %), `RPUSH` 100 B at pipeline 16 is -6.8 % (recorded -15.8 % and -5.9 %).
 
 ## 8. Release tests: smoke, soak, failover, operator
 
@@ -699,11 +716,12 @@ Every row returns the same number of hits on the three engines. Rows within 2% o
 
 | Build | Result |
 |---|---|
-| [1.3.0](release-checks/smoke/README.md) | every artifact passes every check, on amd64 and arm64: 28 of 28 artifact runs (1,738 checks, 0 failed) across the 4 image variants (multi-arch and per-arch tags), 4 tarballs, `.deb` and `.rpm`. Per-artifact check counts equal the 1.2.0 run (59 / 63 / 62 / 66, `.deb` 59, `.rpm` 60). The `.rpm` installs on a clean `amazonlinux:2023` and on 5 other clean images. Extra checks 107 of 107 and lock/defaults checks 93 of 93 per architecture |
+| 1.3.0 images, tarballs and packages (`cb78c223`) | every artifact passes every check, on amd64 and arm64: 28 of 28 artifact runs (1,738 checks, 0 failed) across the 4 image variants (multi-arch and per-arch tags), 4 tarballs, `.deb` and `.rpm`. Per-artifact check counts equal the 1.2.0 run (59 / 63 / 62 / 66, `.deb` 59, `.rpm` 60). The `.rpm` installs on a clean `amazonlinux:2023` and on `ubi9-minimal`. Extra checks 107 of 107 and lock/defaults checks 93 of 93 per architecture |
 | 1.3.0 repo checks | `verify-published.sh` 16 of 16 and `replication_blackbox.sh` 19 of 19 on both architectures; `tests/e2e` against the published default image, RESP2 and RESP3: 1,175 passed, 65 skipped, 0 failed, on both architectures |
-| 1.3.0 provenance | `SHA256SUMS.txt` matches all 16 files; signed build provenance verified for all 16 files and the 4 multi-arch images (20 of 20), commit `957b0f11` |
+| 1.3.0 tarballs alone ([gains](release-checks/gains/README.md)) | 59 / 63 / 62 / 66 on both architectures, plus a replica attach, a 3-master cluster and a move of 100 slots: 11 of 11 per variant and architecture |
+| 1.3.0 checksums | `SHA256SUMS.txt` matches all 16 files on both VMs; signed build provenance was not verified in this run |
 
-Hardware: `Standard_D4s_v5` (x64) and `Standard_D4ps_v5` (arm64), Central India, Ubuntu 24.04, Docker 29.1.3. Not covered by this run (the release's publish step adds them): Docker Hub images and digests, the apt and dnf repositories, GitHub Release assets and floating tags, crates.io, the Homebrew tap, the `1.3.0-src` tag, macOS. The e2e step starts the image with `enable-debug-command yes`, as the release workflow does.
+Hardware: `Standard_D4s_v5` (x64) and `Standard_D4ps_v5` (arm64), Ubuntu 24.04, 2026-12-15. On arm64 the lock/defaults check ran three times: its first run reads 3 of 93 checks failed (a server answers on the package's port after `dpkg --purge`, and the `.rpm` unit that follows does not come up), the next two runs, after a reboot, read 93 of 93, and ten further install and purge rounds on a fresh arm64 VM end with no server each time. The other checks of that first arm64 pass ran against that leftover server and were run again. Not covered by this run (the release's publish step adds them): Docker Hub images and digests, the apt and dnf repositories, GitHub Release assets and floating tags, crates.io, the Homebrew tap, the `1.3.0-src` tag, macOS. The e2e step starts the image with `enable-debug-command yes`, as the release workflow does.
 
 ### Soak: hours of load with AOF, replicas, failovers and reshards
 
