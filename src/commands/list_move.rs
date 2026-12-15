@@ -13,13 +13,13 @@ use crate::commands::ctx::Ctx;
 use crate::commands::helpers::lazy_expire_key;
 use crate::commands::lists::Taken;
 use crate::keyspace_events::{KS_GENERIC, KS_LIST, notify};
-use crate::list_values::ListValues;
+use crate::list_values::{Block, ListValues};
 use crate::resp::write::*;
 use crate::store;
 use crate::store::ValueRef;
 use crate::types::KiviDBValue;
 use crate::{read_lock, write_lock};
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use std::sync::Arc;
 
 type Element = Taken;
@@ -127,30 +127,60 @@ fn reversed(spec: &MoveSpec) -> bool {
     }
 }
 
-/// Add `element` at one end of `list`: a block of its own is given over
-/// as it is (into a list that keeps elements apart; else its bytes are
-/// copied into a chunk), and `element` becomes its reply; else its bytes.
-fn push(list: &mut ListValues, element: &mut Element, to_left: bool) {
-    if let Taken::Block(block) = element {
-        let reply = Taken::Bulk(resp_bulk(block));
-        let Taken::Block(block) = std::mem::replace(element, reply) else {
-            unreachable!("matched above")
-        };
-        if to_left {
-            list.push_front_block(block);
-        } else {
-            list.push_back_block(block);
+/// An element on its way to a list: its reply, written before the lock of
+/// the list it goes to is taken, and the block it was kept in, if it had
+/// one of its own, given over as it is when it is pushed.
+struct Moving {
+    reply: Taken,
+    block: Option<Block>,
+}
+
+impl Moving {
+    /// `taken` on its way, its reply written now: call it with no lock
+    /// held.
+    fn of(taken: Taken) -> Moving {
+        match taken {
+            Taken::Block(block) => Moving {
+                reply: Taken::Bulk(resp_bulk(&block)),
+                block: Some(block),
+            },
+            bulk => Moving {
+                reply: bulk,
+                block: None,
+            },
         }
-    } else if to_left {
-        list.push_front(element.bytes());
-    } else {
-        list.push_back(element.bytes());
+    }
+
+    /// `taken`, with its reply `reply` written already.
+    fn with_reply(taken: Taken, reply: Vec<u8>) -> Moving {
+        match taken {
+            Taken::Block(block) => Moving {
+                reply: Taken::Bulk(reply),
+                block: Some(block),
+            },
+            bulk => Moving {
+                reply: bulk,
+                block: None,
+            },
+        }
+    }
+}
+
+/// Add `element` at one end of `list`: its block as it is (into a list
+/// that keeps elements apart; else its bytes are copied into a chunk), or
+/// the bytes of its reply.
+fn push(list: &mut ListValues, element: &mut Moving, to_left: bool) {
+    match element.block.take() {
+        Some(block) if to_left => list.push_front_block(block),
+        Some(block) => list.push_back_block(block),
+        None if to_left => list.push_front(element.reply.bytes()),
+        None => list.push_back(element.reply.bytes()),
     }
 }
 
 /// Lay `ordered` down at the chosen end of `list` so it reads, left to right,
 /// exactly as given.
-fn place(list: &mut ListValues, ordered: &mut [Element], to_left: bool) {
+fn place(list: &mut ListValues, ordered: &mut [Moving], to_left: bool) {
     if to_left {
         for el in ordered.iter_mut().rev() {
             push(list, el, true);
@@ -160,6 +190,18 @@ fn place(list: &mut ListValues, ordered: &mut [Element], to_left: bool) {
         for el in ordered {
             push(list, el, false);
         }
+    }
+}
+
+/// Put `ordered` (in destination order) back at the end of `list` they
+/// were popped from, last popped first: the list holds what it held
+/// before the pop, in that order.
+fn put_back(list: &mut ListValues, ordered: &mut [Moving], spec: &MoveSpec) {
+    let mut one = |el: &mut Moving| push(list, el, spec.from_left);
+    if reversed(spec) {
+        ordered.iter_mut().for_each(&mut one);
+    } else {
+        ordered.iter_mut().rev().for_each(&mut one);
     }
 }
 
@@ -229,18 +271,39 @@ pub(super) fn move_elements(
     }
 
     if src == dst {
-        // One list, one lock: the elements never leave it.
-        let mut inner = src_list.write();
+        // One list: the elements never leave it. Blocks of their own have
+        // their replies written first, under a lock that readers share and
+        // that no writer can take meanwhile; the write lock then moves
+        // the blocks as they are.
+        let inner = src_list.upgradable_read();
         let Some(n) = take_count(inner.len(), spec) else {
             return Ok(None);
         };
+        let replies = (!inner.is_packed()).then(|| {
+            let len = inner.len();
+            let reply = |v: crate::list_values::Value<'_>| resp_bulk(&v);
+            if spec.from_left {
+                inner.range(0, n).map(reply).collect::<Vec<_>>()
+            } else {
+                inner.range_rev(len - n, len).map(reply).collect()
+            }
+        });
+        let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
         let popped = pop_n(&mut inner, n, spec.from_left);
+        let popped: Vec<Moving> = match replies {
+            Some(replies) => popped
+                .into_iter()
+                .zip(replies)
+                .map(|(taken, reply)| Moving::with_reply(taken, reply))
+                .collect(),
+            None => popped.into_iter().map(Moving::of).collect(),
+        };
         let mut ordered = destination_order(popped, spec);
         place(&mut inner, &mut ordered, spec.to_left);
         drop(inner);
         ctx.wait_table.notify_signal(dst);
         return Ok(Some(Moved {
-            elements: ordered,
+            elements: ordered.into_iter().map(|m| m.reply).collect(),
             source_deleted: false,
         }));
     }
@@ -252,7 +315,11 @@ pub(super) fn move_elements(
         };
         pop_n(&mut inner, n, spec.from_left)
     };
-    let mut ordered = destination_order(popped, spec);
+    // The replies, written with no lock held.
+    let mut ordered: Vec<Moving> = destination_order(popped, spec)
+        .into_iter()
+        .map(Moving::of)
+        .collect();
 
     {
         // Held across the push, like LPUSH, so the list cannot be removed
@@ -271,13 +338,7 @@ pub(super) fn move_elements(
                 // elements back where they came from rather than lose them,
                 // last popped first.
                 drop(map);
-                let mut inner = src_list.write();
-                let mut put_back = |el: &mut Element| push(&mut inner, el, spec.from_left);
-                if reversed(spec) {
-                    ordered.iter_mut().for_each(&mut put_back);
-                } else {
-                    ordered.iter_mut().rev().for_each(&mut put_back);
-                }
+                put_back(&mut src_list.write(), &mut ordered, spec);
                 return Err(resp_error(WRONGTYPE));
             }
         };
@@ -287,7 +348,7 @@ pub(super) fn move_elements(
 
     let source_deleted = delete_if_emptied(ctx, src, &src_list);
     Ok(Some(Moved {
-        elements: ordered,
+        elements: ordered.into_iter().map(|m| m.reply).collect(),
         source_deleted,
     }))
 }
@@ -350,11 +411,19 @@ pub(super) fn move_one(
     };
     let mut source_deleted = false;
     let element = if src == dst {
-        // The rotation: within the list, under its one lock.
-        let rotated = src_list.write().rotate(from_left, to_left, Taken::of_value);
-        let Some(element) = rotated else {
+        // The rotation, within the list: the reply is written first, under
+        // a lock that readers share and that no writer can take meanwhile;
+        // the write lock then moves the element (its block as it is).
+        let inner = src_list.upgradable_read();
+        let end = if from_left {
+            inner.front()
+        } else {
+            inner.back()
+        };
+        let Some(element) = end.map(Taken::of_value) else {
             return Ok(None);
         };
+        RwLockUpgradableReadGuard::upgrade(inner).rotate(from_left, to_left, |_| ());
         ctx.wait_table.notify_signal(dst);
         element
     } else {
@@ -369,9 +438,11 @@ pub(super) fn move_one(
                 inner.pop_back_with(Taken::of)
             }
         };
-        let Some(mut element) = popped else {
+        let Some(popped) = popped else {
             return Ok(None);
         };
+        // The reply, written with no lock held.
+        let mut element = Moving::of(popped);
         {
             // Held across the push, as in `move_elements`.
             let shard = store::get_shard(&ctx.store[db], dst);
@@ -394,7 +465,7 @@ pub(super) fn move_one(
         }
         ctx.wait_table.notify_signal(dst);
         source_deleted = delete_if_emptied(ctx, src, &src_list);
-        element
+        element.reply
     };
     {
         // As Redis (`lmoveGenericCommand`): the push to the destination, the
@@ -570,6 +641,59 @@ mod tests {
                 strs(&destination_order(right(), &spec(false, to_left, false))),
                 ["3", "4"]
             );
+        }
+    }
+
+    /// Elements of a list that keeps them apart, popped and then put back
+    /// (a destination that turned into another type): the list holds what
+    /// it held, in order, the blocks themselves back in it, for every end
+    /// and ordering; and their replies are the elements.
+    #[test]
+    fn elements_put_back_leave_a_plain_list_as_it_was() {
+        let element = |i: usize| vec![b'a' + i as u8; 1_100 + i];
+        for from_left in [true, false] {
+            for to_left in [true, false] {
+                for one_by_one in [true, false] {
+                    let s = MoveSpec {
+                        from_left,
+                        to_left,
+                        count: 3,
+                        exactly: false,
+                        one_by_one,
+                    };
+                    let mut list = ListValues::new();
+                    for i in 0..6 {
+                        list.push_back(&element(i));
+                    }
+                    assert!(!list.is_packed());
+                    let held: Vec<Vec<u8>> = list.iter().map(|v| v.to_vec()).collect();
+                    let popped = pop_n(&mut list, 3, from_left);
+                    let blocks: Vec<usize> = popped
+                        .iter()
+                        .map(|t| match t {
+                            Taken::Block(b) => b.as_ptr() as usize,
+                            Taken::Bulk(_) => panic!("a plain list's element as bytes"),
+                        })
+                        .collect();
+                    let mut ordered: Vec<Moving> = destination_order(popped, &s)
+                        .into_iter()
+                        .map(Moving::of)
+                        .collect();
+                    put_back(&mut list, &mut ordered, &s);
+                    let now: Vec<Vec<u8>> = list.iter().map(|v| v.to_vec()).collect();
+                    assert_eq!(now, held, "{from_left} {to_left} {one_by_one}");
+                    let end: Vec<usize> = if from_left {
+                        list.range(0, 3).map(|v| v.as_ptr() as usize).collect()
+                    } else {
+                        list.range_rev(3, 6).map(|v| v.as_ptr() as usize).collect()
+                    };
+                    assert_eq!(end, blocks);
+                    for m in &ordered {
+                        assert!(m.block.is_none());
+                        assert!(m.reply.bytes().len() > 1_024);
+                    }
+                }
+            }
         }
     }
 

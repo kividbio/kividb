@@ -812,7 +812,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   at pipeline 16 run 30-37 % faster than in 1.2.2 (8 vCPUs, 4 server
   threads, fresh server; 13 % after 2 KB set members were written and
   flushed, which 1.2.2's heaps reuse), and a list of ten 2 KB elements
-  takes 160 bytes less. `benchmarks/1.3.0/list-large-values`
+  takes 160 bytes less. These blocks are counted in INFO
+  `value_slab_pool_bytes`, with the lists' chunks. Loading a snapshot, a
+  `RESTORE` payload or a full sync refuses a list element over 512 MB, the
+  longest a command can push. `benchmarks/1.3.0/list-large-values`
   has the method, the script and the numbers against 1.2.2.
 
 - **Writes to a vector index keep pace with KNN searches beside them

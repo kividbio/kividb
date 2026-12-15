@@ -108,6 +108,21 @@ impl ListValues {
         }
     }
 
+    /// Bytes freeing the list gives back, at least: a packed list's
+    /// allocations exactly ([`packed_bytes`](Self::packed_bytes)), or a
+    /// plain one's deque and its elements' blocks (none for an empty
+    /// element), counted from the lengths in the deque: the blocks
+    /// themselves are not read.
+    pub fn freeing_at_least(&self) -> usize {
+        match &self.repr {
+            Repr::Packed(p) => p.allocation_size(),
+            Repr::Plain(d) => {
+                d.capacity() * std::mem::size_of::<Block>()
+                    + d.iter().map(Block::block_bytes).sum::<usize>()
+            }
+        }
+    }
+
     /// How much work freeing the list is, as Redis's
     /// `lazyfreeGetFreeEffort` counts it: a quicklist's nodes, a plain
     /// list's elements.
@@ -535,6 +550,18 @@ impl Builder {
         }
     }
 
+    /// [`push`](Self::push) of an element read from a snapshot, the AOF's
+    /// base, a replication stream or a `RESTORE` payload: one longer than
+    /// [`MAX_ELEMENT`] is refused, with nothing added, and the load fails.
+    #[inline]
+    pub fn push_loaded(&mut self, element: &[u8]) -> Result<(), ElementTooLong> {
+        if element.len() > max_element() {
+            return Err(ElementTooLong { len: element.len() });
+        }
+        self.push(element);
+        Ok(())
+    }
+
     pub fn finish(self) -> ListValues {
         ListValues {
             repr: match self.form {
@@ -543,6 +570,76 @@ impl Builder {
             },
         }
     }
+}
+
+/// The longest element a list holds, in bytes: the longest argument a
+/// command takes (`proto-max-bulk-len`, 512 MiB). Loads check it
+/// ([`Builder::push_loaded`]); commands never offer more.
+pub const MAX_ELEMENT: usize = 512 << 20;
+
+/// A loaded list element longer than [`MAX_ELEMENT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElementTooLong {
+    /// The element's length.
+    pub len: usize,
+}
+
+impl std::fmt::Display for ElementTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a list element of {} bytes: longer than the {} a list holds",
+            self.len,
+            max_element()
+        )
+    }
+}
+
+impl std::error::Error for ElementTooLong {}
+
+impl From<ElementTooLong> for std::io::Error {
+    fn from(e: ElementTooLong) -> Self {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+    }
+}
+
+impl ListValues {
+    /// A list of loaded elements, in order ([`Builder::push_loaded`]).
+    pub fn from_loaded<E: AsRef<[u8]>>(
+        elements: impl IntoIterator<Item = E>,
+    ) -> Result<ListValues, ElementTooLong> {
+        let elements = elements.into_iter();
+        let mut builder = ListValues::builder(elements.size_hint().0);
+        for element in elements {
+            builder.push_loaded(element.as_ref())?;
+        }
+        Ok(builder.finish())
+    }
+}
+
+/// The limit loads apply: [`MAX_ELEMENT`], lowered in tests so it can be
+/// tried without 512 MiB of bytes.
+#[cfg(not(test))]
+#[inline(always)]
+fn max_element() -> usize {
+    MAX_ELEMENT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_ELEMENT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_ELEMENT) };
+}
+
+#[cfg(test)]
+fn max_element() -> usize {
+    TEST_MAX_ELEMENT.with(std::cell::Cell::get)
+}
+
+/// Lower the limit loads apply on this thread (`None`: back to
+/// [`MAX_ELEMENT`]), for a test of a loader's refusal.
+#[cfg(test)]
+pub fn set_test_max_element(limit: Option<usize>) {
+    TEST_MAX_ELEMENT.with(|l| l.set(limit.unwrap_or(MAX_ELEMENT)));
 }
 
 impl FromIterator<Arc<[u8]>> for ListValues {
@@ -633,6 +730,65 @@ impl ExactSizeIterator for RevIter<'_> {}
 mod tests {
     use super::*;
     use crate::packed_list::{CHUNK_ENTRIES, MAX_LEN, PackedList};
+
+    /// A loaded element over the limit (lowered here to 2,000 bytes) is
+    /// refused with an error, packed list or plain; one at the limit loads.
+    #[test]
+    fn a_loaded_element_over_the_limit_is_refused() {
+        set_test_max_element(Some(2_000));
+        let mut packed = ListValues::builder(2);
+        packed.push_loaded(b"a").unwrap();
+        assert_eq!(
+            packed.push_loaded(&[b'e'; 2_001]),
+            Err(ElementTooLong { len: 2_001 })
+        );
+        let mut plain = ListValues::builder(2);
+        plain.push_loaded(&[b'e'; 2_000]).unwrap();
+        assert!(plain.push_loaded(&[b'e'; 5_000]).is_err());
+        assert_eq!(plain.finish().len(), 1);
+        let refused = ListValues::from_loaded([&b"a"[..], &[b'e'; 2_001]]).unwrap_err();
+        let io: std::io::Error = refused.into();
+        assert_eq!(io.kind(), std::io::ErrorKind::InvalidData);
+        assert!(io.to_string().contains("2001 bytes"), "{io}");
+        assert_eq!(
+            ListValues::from_loaded([&b"a"[..], &[b'e'; 2_000]])
+                .unwrap()
+                .len(),
+            2
+        );
+        set_test_max_element(None);
+    }
+
+    /// What freeing a list gives back, at least, is what it takes: a packed
+    /// list's chunks, a plain one's deque and blocks (none for an empty
+    /// element), as the memory count has them.
+    #[test]
+    fn freeing_at_least_is_what_the_list_takes() {
+        let mut list = ListValues::new();
+        list.push_back(b"x");
+        assert_eq!(list.freeing_at_least(), list.packed_bytes().unwrap());
+        list.push_back(&[b'l'; 2_048]);
+        for len in [0, 0, 1, 8, 9, 100, 5_000, 9_000] {
+            list.push_back(&vec![b'e'; len]);
+        }
+        let Repr::Plain(d) = &list.repr else {
+            panic!("packed");
+        };
+        let blocks: usize = d.iter().map(Block::block_bytes).sum();
+        // The two empty elements take none.
+        let lengths: usize = d.iter().map(Block::len).sum();
+        assert_eq!(lengths, 2_048 + 5_000 + 9_000 + 100 + 9 + 8 + 1 + 1);
+        assert!(blocks >= lengths);
+        let takes = d.capacity() * std::mem::size_of::<Block>() + blocks;
+        assert_eq!(list.freeing_at_least(), takes);
+        // As much as freeing it gives back, here, by the memory count.
+        let Some(before) = crate::memory_use::allocated_by_this_thread() else {
+            return;
+        };
+        drop(list);
+        let freed = before - crate::memory_use::allocated_by_this_thread().unwrap();
+        assert!(freed >= takes as isize, "{freed} freed, {takes} reckoned");
+    }
 
     /// The list holds exactly `model`, read every way it can be read.
     fn assert_same(list: &ListValues, model: &VecDeque<Vec<u8>>, what: &str) {

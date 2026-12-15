@@ -2794,7 +2794,7 @@ fn read_image_body(
                     let mut list = ListValues::builder(hint(count));
                     for _ in 0..count {
                         let item = read_bytes(&mut r)?;
-                        list.push(&item);
+                        list.push_loaded(&item)?;
                     }
                     KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list.finish())))
                 }
@@ -4415,7 +4415,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
             let mut list = ListValues::builder(hint(count as usize));
             for _ in 0..count {
                 let item = rdb_read_string(r)?;
-                list.push(&item);
+                list.push_loaded(&item)?;
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
                 list.finish(),
@@ -4480,7 +4480,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
             let mut deque = VecDeque::new();
             rdb_decode_ziplist_into_list(&blob, &mut deque);
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque.into_iter().collect(),
+                ListValues::from_loaded(deque)?,
             )))))
         }
         11 => {
@@ -4563,7 +4563,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                 rdb_decode_ziplist_into_list(&blob, &mut deque);
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque.into_iter().collect(),
+                ListValues::from_loaded(deque)?,
             )))))
         }
         16 => {
@@ -4599,7 +4599,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                 }
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque.into_iter().collect(),
+                ListValues::from_loaded(deque)?,
             )))))
         }
         20 => {
@@ -7274,7 +7274,7 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             let mut list = ListValues::builder(hint(count));
             for _ in 0..count {
                 let (bytes, next) = read_bytes_slice(payload, pos)?;
-                list.push(bytes);
+                list.push_loaded(bytes).ok()?;
                 pos = next;
             }
             Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
@@ -7593,6 +7593,58 @@ mod stream_idmp_persistence_tests {
 #[cfg(test)]
 mod dump_payload_tests {
     use super::*;
+
+    /// Every list loader refuses an element longer than a list holds
+    /// (`list_values::MAX_ELEMENT`, lowered here to 100 bytes) with an
+    /// error, and loads one at the limit.
+    #[test]
+    fn list_loaders_refuse_an_element_over_the_limit() {
+        crate::list_values::set_test_max_element(Some(100));
+        // An RDB string of `len` bytes (`len` below 16,384).
+        let rdb_string = |len: usize| {
+            let mut out = vec![0x40 | (len >> 8) as u8, len as u8];
+            out.resize(2 + len, b'e');
+            out
+        };
+        for len in [100, 101, 2_000] {
+            let fits = len <= 100;
+            // RDB_TYPE_LIST: a count, then each element.
+            let mut list = vec![2];
+            list.extend(rdb_string(10));
+            list.extend(rdb_string(len));
+            // RDB_TYPE_LIST_QUICKLIST_2: a count of nodes, each a container
+            // (1, a plain element) and its bytes.
+            let mut quicklist = vec![2, 1];
+            quicklist.extend(rdb_string(10));
+            quicklist.push(1);
+            quicklist.extend(rdb_string(len));
+            for (type_id, payload) in [(1u8, &list), (18, &quicklist)] {
+                let read = rdb_read_value(&mut &payload[..], type_id);
+                match read {
+                    Ok(Some(KiviDBValue::List(l))) if fits => {
+                        assert_eq!(l.read().len(), 2, "{type_id} {len}");
+                    }
+                    Err(e) if !fits => {
+                        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{type_id} {len}");
+                        assert!(e.to_string().contains("list element"), "{e}");
+                    }
+                    other => panic!("{type_id} {len}: {:?}", other.map(|v| v.is_some())),
+                }
+            }
+            // The native encoding (snapshots, `DUMP`).
+            let mut native = Vec::new();
+            crate::list_values::set_test_max_element(None);
+            let value: ListValues = [&b"a"[..], &vec![b'e'; len]].into_iter().collect();
+            serialize_value(
+                &KiviDBValue::List(Arc::new(parking_lot::RwLock::new(value))),
+                &mut native,
+            )
+            .unwrap();
+            crate::list_values::set_test_max_element(Some(100));
+            assert_eq!(deserialize_value(&native).is_some(), fits, "{len}");
+        }
+        crate::list_values::set_test_max_element(None);
+    }
 
     #[test]
     fn every_type_round_trips_including_the_ones_dump_used_to_refuse() {

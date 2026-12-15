@@ -128,7 +128,9 @@ impl Block {
         Layout::from_size_align(len, 1).expect("layout of an element")
     }
 
-    /// A block holding a copy of `bytes`. An empty element takes none.
+    /// A block holding a copy of `bytes`. An empty element takes none. An
+    /// element is at most 512 MB: a command's argument, or an element a
+    /// load checked (`list_values::MAX_ELEMENT`).
     #[inline]
     pub fn new(bytes: &[u8]) -> Block {
         let len = u32::try_from(bytes.len()).expect("an element is at most 512 MB");
@@ -284,14 +286,30 @@ mod tests {
 
     #[test]
     fn a_block_freed_on_another_thread_goes_back() {
-        let blocks: Vec<Block> = (0..1_000)
-            .map(|i| Block::new(&vec![i as u8; 2_048]))
-            .collect();
+        // Allocated on a thread that then ends (letting go of its slabs),
+        // freed on another: every block's bytes are counted out where it
+        // is freed.
+        let blocks: Vec<Block> = std::thread::spawn(|| {
+            (0..1_000)
+                .map(|i| Block::new(&vec![i as u8; 2_048]))
+                .collect()
+        })
+        .join()
+        .unwrap();
         std::thread::spawn(move || {
+            let mut blocks = blocks;
             for (i, block) in blocks.iter().enumerate() {
                 assert_eq!(block.as_slice(), &vec![i as u8; 2_048][..]);
             }
-            drop(blocks);
+            // No counter of its own (many threads): nothing to measure.
+            let Some(before) = crate::memory_use::allocated_by_this_thread() else {
+                return;
+            };
+            while let Some(block) = blocks.pop() {
+                drop(block);
+            }
+            let after = crate::memory_use::allocated_by_this_thread().unwrap();
+            assert_eq!(before - after, 1_000 * 2_048);
         })
         .join()
         .unwrap();
