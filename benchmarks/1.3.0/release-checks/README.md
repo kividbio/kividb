@@ -9,6 +9,7 @@ Index of the release checks of KiviDB 1.3.0. The release build is commit `957b0f
 | Operator on AKS | pass | `d013eed5` (engine), operator master `5f6ab4f` | AKS, 4 x D4s_v5 | [operator-aks](operator-aks/README.md) |
 | Memory and snapshots | pass | `d013eed5` | E32ds_v5 + D32ls_v5 | [memory](memory/README.md) |
 | Vector search | pass | `957b0f11` | D32ps_v5 + D16ps_v5 (arm64) | [vector](vector/README.md) |
+| Data types (lists, hashes, sets, sorted sets, counters) | measured; none behind 1.2.2 beyond the spread | `957b0f11`, lists and sorted sets `cb78c223` | D32ps_v5 + 2 x D16ps_v5 (arm64) | [datatypes](datatypes/README.md) |
 | Azure D32s_v5 throughput | cloud VM, network-capped; not a headline number | `d013eed5` | D32s_v5 + D32s_v5 | [azure-d32](azure-d32/README.md) |
 
 ## Release gate
@@ -30,6 +31,10 @@ The published 1.3.0 engine images, upgraded from 1.2.2 under load, then switchov
 ## Vector search
 
 No row of 1.3.0 is below 1.2.2 by more than the pass spread. At 100 clients, ef 128: h-and-m 4,499 q/s against 4,388, dbpedia-100K 10,411 against 9,980, glove-25 50,698 against 33,825, dbpedia-1M 6,582 against 6,219. dbpedia-1M ingest takes 163.7 s against 232.2 s; RSS 45 s after deleting every vector is 0.18 GiB against 10.61 GiB. Recall differs by at most 0.0012 between the builds. Redis and Dragonfly were not run. Machines: `Standard_D32ps_v5` (32 vCPU arm64) server, `Standard_D16ps_v5` client, swedencentral. Directory: [vector](vector/README.md).
+
+## Data types
+
+[datatypes](datatypes/README.md): eleven commands on lists, hashes, sets, sorted sets and counters, 100 B and 2 KB values, pipeline 1 and 16, against 1.2.2, Redis 8.10.3, Valkey 9.1.3, Dragonfly 2.0.2, Redis Cluster and kvrocks, on arm64 VMs of the same sizes as the core run. 39 of 42 rows against 1.2.2 are within the spread and 3 are ahead; none is behind. LPUSH with 2 KB values is 1.78M ops/s at pipeline 16 against 1.81M for 1.2.2; ZADD at 100 B and pipeline 16 is 4.09M against 3.75M. Memory of 100k keys of 10 members: sorted sets of 100 B members take 193 MiB against 217 for 1.2.2 (Redis 250), lists 110 against 151, and sorted sets of 2 KB members take 2105 MiB against 2069. The lists and sorted sets are measured on the final 1.3.0 build, the other rows on `957b0f11`, with eight control rows measured on both within the spreads.
 
 ## AWS bare metal
 

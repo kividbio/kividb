@@ -17,7 +17,7 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 ## Contents
 
 1. [Core strings](#1-core-strings-get-set-mget-mset): `GET`, `SET` on an Azure D32s_v5 VM; bare-metal headline throughput
-2. [Data types](#2-data-types-lists-hashes-sets-sorted-sets-counters): memory by type from the release gate
+2. [Data types](#2-data-types-lists-hashes-sets-sorted-sets-counters): throughput and memory of lists, hashes, sets, sorted sets and counters on Azure arm64; memory by type from the release gate
 3. [Profiling](#3-profiling-where-the-cpu-goes): instructions per command
 4. [Memory](#4-memory): bytes per key, growth, snapshots, eviction, active defrag, snapshot load
 5. [Vector search](#5-vector-search)
@@ -37,6 +37,9 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 | `SET` 100 B, pipeline 16, Azure D32s_v5 (network-capped) | 5.46M ops/s | 5.49M | Redis Cluster 5.94M | 1.14M |
 | `GET` 100 B, no pipelining, Azure D32s_v5 | 1.37M ops/s | 1.33M | Garnet 1.37M | 0.89M |
 | `SET` 100 B, no pipelining, Azure D32s_v5 | 1.36M ops/s | 1.32M | Redis Cluster 1.86M | 0.78M |
+| `LPUSH` 2 KB, pipeline 16, Azure D32ps_v5 (network-capped) | 1.78M ops/s | 1.81M | Dragonfly 1.74M | 355k |
+| `ZADD` 100 B, pipeline 16, Azure D32ps_v5 | 4.09M ops/s | 3.75M | Dragonfly 3.08M | 185k |
+| Memory, 100k sorted sets of 10 members of 100 B | 193 MiB | 217 MiB | Dragonfly 160 MiB | 250 MiB |
 | Bytes per key, 10M keys of 100 B, Azure D32s_v5 | 143.5 | 143.5 | Dragonfly 133.8 | 178.0 |
 | RSS bytes per key at 50M keys of 100 B | 140.4 | 140.7 | | |
 | Memory added by `BGSAVE`, 30M keys of 1 KB under 100k SET/s | 1.51 GiB | 1.53 GiB | | |
@@ -329,7 +332,89 @@ How to read it:
 
 ## 2. Data types: lists, hashes, sets, sorted sets, counters
 
-Throughput by type: Not measured yet for 1.3.0.
+Eleven commands on five data types, 100 B and 2 KB values, pipeline 1 and 16, on Azure arm64: one Standard_D32ps_v5 server (32 vCPU, `--threads 32`) and two Standard_D16ps_v5 load generators (memtier_benchmark 2.5.2, 512 connections at pipeline 1, 2,048 requests in flight at pipeline 16), swedencentral. Median of 9 runs (3 alternating rounds of 3) for KiviDB 1.3.0 and 1.2.2, of 3 for the others; the spread is (max-min)/median. The lists and sorted sets were measured again on the final 1.3.0 build (`cb78c223`) with 1.2.2 on the same machines (2026-12-15); the other rows are from the first session on build `957b0f11` (2026-12-14), which does not differ in the code those rows use, and eight control rows measured in both sessions agree within the spreads (-4.7% to +5.2%). Redis 8.10.3 (io-threads 8), Valkey 9.1.3 (io-threads 6) and Dragonfly 2.0.2 are the first session's. Full tables with p50, p99 and p99.9, Redis Cluster, kvrocks, charts and raw data: [datatypes](release-checks/datatypes/README.md).
+
+- **100 B, pipeline 16:** KiviDB 1.3.0 runs LPUSH 5.75M, LPOP 6.57M, HSET 6.63M, HGET 6.96M, SADD 6.18M, SISMEMBER 7.01M, ZADD 4.09M and INCR 8.42M ops/s with p99 of 0.48-0.86 ms: 2.0-22x Redis and 1.8-20x Valkey on every command, and ahead of Dragonfly by 1.3-1.7x on eight commands; level on HGETALL, LRANGE_100 and ZRANGE, which the network caps at 1.8M and 205k.
+- **2 KB, pipeline 16:** the network decides; KiviDB is within 5% of Dragonfly on every command and 1.0-14x Redis and Valkey. LPUSH 1.78M (Dragonfly 1.74M, 1.2.2 1.81M); ZADD 1.71M.
+- **Pipeline 1:** p50 0.32-0.38 ms and 1.30-1.64M ops/s on every 100 B command except LRANGE_100 (273k); the load generators are 80-92% busy, so these rows are lower bounds.
+- **1.3.0 against 1.2.2:** 39 of 42 rows are within the spread, 3 are ahead (INCR pipeline 1 +13%, SADD 100 B pipeline 16 +18%, HSET 2 KB pipeline 1 +21%), none is behind. ZADD at 2 KB, pipeline 16 is level: 1.3.0 is 1.71M, level with the first session's 1.79M, and 1.2.2's runs in this session range 0.72-1.39M (SADD at 2 KB, pipeline 16 has the same wide range for 1.2.2, 782k with a spread of 195%). The lowest row against 1.2.2 is 100 B pipeline-16 LPUSH: 5.75M against 6.18M (-7%, in each round, inside the 7% and 16% spreads).
+
+### Throughput, 1.3.0 against 1.2.2, Redis, Valkey and Dragonfly
+
+#### 100 B values, pipeline 16 (ops/s, spread)
+
+| command | KiviDB 1.3.0 | KiviDB 1.2.2 | Redis 8.10.3 | Valkey 9.1.3 | Dragonfly 2.0.2 |
+|---|---:|---:|---:|---:|---:|
+| LPUSH | 5.75M (7.1%) | 6.18M (15.7%) | 623k (5.4%) | 613k (3.9%) | 3.88M (2.6%) |
+| LPOP | 6.57M (9.1%) | 5.85M (22.8%) | 552k (5.2%) | 588k (2.1%) | 3.95M (5.6%) |
+| LRANGE_100 | 205k (16.8%) | 210k (9.9%) | 101k (3.0%) | 114k (1.4%) | 205k (3.6%) |
+| HSET | 6.63M (9.3%) | 6.34M (7.0%) | 876k (3.3%) | 829k (1.2%) | 4.26M (7.6%) |
+| HGET | 6.96M (6.1%) | 7.07M (8.9%) | 967k (2.6%) | 1.00M (4.5%) | 4.18M (3.2%) |
+| HGETALL | 1.78M (8.0%) | 1.78M (13.8%) | 482k (4.3%) | 331k (2.2%) | 1.81M (3.0%) |
+| SADD | 6.18M (11.2%) | 5.25M (15.3%) | 538k (23.9%) | 734k (49.9%) | 3.87M (24.5%) |
+| SISMEMBER | 7.01M (7.3%) | 6.90M (8.6%) | 928k (8.3%) | 1.00M (0.7%) | 4.44M (3.4%) |
+| ZADD | 4.09M (13.4%) | 3.75M (26.1%) | 185k (11.6%) | 207k (17.2%) | 3.08M (7.8%) |
+| ZRANGE | 1.76M (13.5%) | 1.73M (9.4%) | 428k (11.5%) | 500k (6.8%) | 1.76M (1.9%) |
+| INCR | 8.42M (6.0%) | 8.04M (6.6%) | 1.70M (5.5%) | 1.62M (4.9%) | 5.14M (8.9%) |
+
+#### 100 B values, pipeline 1 (ops/s, spread)
+
+| command | KiviDB 1.3.0 | KiviDB 1.2.2 | Redis 8.10.3 | Valkey 9.1.3 | Dragonfly 2.0.2 |
+|---|---:|---:|---:|---:|---:|
+| LPUSH | 1.50M (4.4%) | 1.44M (10.5%) | 378k (4.4%) | 382k (6.2%) | 1.08M (1.5%) |
+| LPOP | 1.54M (8.8%) | 1.43M (8.8%) | 354k (5.0%) | 384k (9.8%) | 1.08M (6.3%) |
+| LRANGE_100 | 273k (45.2%) | 259k (39.9%) | 120k (5.4%) | 155k (10.1%) | 246k (8.5%) |
+| HSET | 1.53M (8.0%) | 1.42M (7.8%) | 538k (1.1%) | 365k (0.6%) | 1.11M (4.9%) |
+| HGET | 1.54M (9.1%) | 1.46M (6.1%) | 565k (7.5%) | 370k (3.3%) | 1.14M (5.6%) |
+| HGETALL | 1.38M (25.9%) | 1.37M (17.4%) | 372k (2.6%) | 238k (5.1%) | 946k (14.2%) |
+| SADD | 1.45M (7.1%) | 1.35M (7.6%) | 395k (14.4%) | 366k (6.2%) | 1.14M (3.4%) |
+| SISMEMBER | 1.55M (9.7%) | 1.46M (3.5%) | 591k (2.6%) | 367k (2.5%) | 1.19M (3.8%) |
+| ZADD | 1.30M (10.2%) | 1.25M (11.6%) | 180k (17.7%) | 217k (14.3%) | 1.04M (3.5%) |
+| ZRANGE | 1.36M (14.2%) | 1.33M (10.1%) | 306k (6.5%) | 338k (7.7%) | 884k (9.3%) |
+| INCR | 1.64M (6.8%) | 1.45M (9.0%) | 615k (4.8%) | 404k (2.3%) | 1.15M (4.7%) |
+
+#### 2 KB values, pipeline 16 (ops/s, spread)
+
+| command | KiviDB 1.3.0 | KiviDB 1.2.2 | Redis 8.10.3 | Valkey 9.1.3 | Dragonfly 2.0.2 |
+|---|---:|---:|---:|---:|---:|
+| LPUSH | 1.78M (5.2%) | 1.81M (9.4%) | 355k (6.1%) | 351k (10.6%) | 1.74M (10.8%) |
+| LPOP | 1.10M (50.3%) | 1.09M (32.8%) | 371k (6.6%) | 371k (3.1%) | 1.11M (9.2%) |
+| LRANGE_100 | 12k (50.7%) | 13k (33.5%) | 11k (11.9%) | 10k (2.9%) | 12k (14.2%) |
+| HSET | 1.60M (13.6%) | 1.61M (16.9%) | 534k (10.0%) | 489k (3.9%) | 1.64M (2.5%) |
+| HGET | 999k (14.9%) | 995k (23.1%) | 482k (13.9%) | 572k (2.2%) | 996k (11.4%) |
+| HGETALL | 109k (26.6%) | 110k (19.8%) | 105k (2.1%) | 99k (3.0%) | 112k (7.6%) |
+| SADD | 1.74M (15.9%) | 782k (194.6%) | 216k (11.7%) | 240k (51.3%) | 1.78M (1.5%) |
+| SISMEMBER | 1.58M (6.5%) | 1.59M (4.9%) | 447k (2.6%) | 451k (7.3%) | 1.59M (3.8%) |
+| ZADD | 1.71M (11.6%) | 804k (83.9%) | 129k (3.6%) | 126k (19.0%) | 1.71M (18.9%) |
+| ZRANGE | 110k (20.5%) | 109k (12.7%) | 103k (2.8%) | 103k (4.5%) | 105k (4.2%) |
+
+#### 2 KB values, pipeline 1 (ops/s, spread)
+
+| command | KiviDB 1.3.0 | KiviDB 1.2.2 | Redis 8.10.3 | Valkey 9.1.3 | Dragonfly 2.0.2 |
+|---|---:|---:|---:|---:|---:|
+| LPUSH | 1.17M (24.4%) | 1.19M (20.3%) | 234k (29.8%) | 269k (11.7%) | 853k (4.8%) |
+| LPOP | 1.32M (26.1%) | 1.28M (31.9%) | 273k (13.1%) | 289k (3.9%) | 787k (1.0%) |
+| LRANGE_100 | 11k (14.3%) | 11k (21.1%) | 11k (2.3%) | 11k (1.3%) | 11k (3.8%) |
+| HSET | 1.26M (7.3%) | 1.04M (10.7%) | 361k (3.9%) | 298k (6.4%) | 888k (2.2%) |
+| HGET | 1.05M (16.4%) | 1.05M (14.9%) | 361k (3.6%) | 361k (5.8%) | 941k (11.4%) |
+| HGETALL | 126k (22.7%) | 105k (13.9%) | 110k (1.4%) | 101k (27.9%) | 115k (11.3%) |
+| SADD | 1.12M (81.4%) | 1.05M (24.3%) | 177k (9.1%) | 170k (7.3%) | 870k (11.0%) |
+| SISMEMBER | 1.29M (14.0%) | 1.16M (6.0%) | 311k (7.8%) | 290k (1.8%) | 935k (3.4%) |
+| ZADD | 934k (69.4%) | 962k (15.6%) | 107k (14.2%) | 116k (13.5%) | 816k (12.9%) |
+| ZRANGE | 119k (16.8%) | 114k (20.6%) | 104k (9.2%) | 112k (24.5%) | 118k (4.6%) |
+
+### Memory after loading 100k keys of 10 members (MiB, RSS minus the empty server)
+
+| | hashes 100 B | sets 100 B | zsets 100 B | lists 100 B | hashes 2 KB | sets 2 KB | zsets 2 KB | lists 2 KB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| raw values | 95 | 95 | 95 | 95 | 1953 | 1953 | 1953 | 1953 |
+| KiviDB 1.3.0 | 169 | 171 | 193 | 110 | 2080 | 2082 | 2105 | 1984 |
+| KiviDB 1.2.2 | 252 | 174 | 217 | 151 | 2113 | 2035 | 2069 | 2012 |
+| Redis 8.10.3 | 142 | 146 | 250 | 128 | 2514 | 2500 | 2555 | 2335 |
+| Valkey 9.1.3 | 140 | 138 | 243 | 127 | 2492 | 2481 | 2539 | 2325 |
+| Dragonfly 2.0.2 | 142 | 129 | 160 | 126 | 2593 | 2582 | 2615 | 2531 |
+
+Hashes take 33% less than 1.2.2 at 100 B, sorted sets 11% less (193 against 217; Redis 250, Dragonfly 160) and lists 27% less (110 against 151). With 2 KB values the sorted set takes 2105 MiB against 2069 in 1.2.2, which is 2% more, and 2555 in Redis; hashes, sets and lists take 15-22% less than Redis, Valkey and Dragonfly.
 
 ### Memory by type (release gate)
 
@@ -683,6 +768,7 @@ Each check's README says why.
 - **Memory, 1.3.0 against 1.2.2.** RSS per key at 1M keys of 100 B is 4.6% higher (160.6 against 153.5) and 5.8% higher in the first million of the warefeats cell (157.6 against 149.0); from 5M keys on it is lower. The worst write during `BGSAVE` is 335 ms against 308 ms (+8.7%). The peak RSS while loading a 30M x 1 KB snapshot is 37.98 GiB against 37.05 GiB (+2.5%).
 - **CPU per request.** Redis with io-threads 8 uses less server CPU per request than KiviDB at pipeline 1 (15.13 against 18.57 µs for `GET`, 14.44 against 18.99 for `SET`) and for `SET` at pipeline 16 (2.73 against 3.32). Against 1.2.2, 1.3.0's user-space CPU at pipeline 1 is higher (`SET` 4.40 against 3.84 µs) and its kernel CPU lower; the total is lower.
 - **Idle CPU.** With 11M keys with TTLs 1.3.0 uses 8-10% more idle CPU than 1.2.2 (about 0.13 percentage points of one core).
+- **Data types (section 2).** `LPUSH` at 100 B and pipeline 16 is 5.75M against 6.18M for 1.2.2 (-7%, below it in each of the three rounds, inside the 7% and 16% spreads). A sorted set of 10 members of 2 KB takes 2105 MiB against 2069 for 1.2.2 (+2%). Dragonfly stores 100 B sorted-set members in 160 MiB per 100k sets against 193; Redis and Valkey are ahead of KiviDB on 100 B hashes (142 and 140 MiB against 169).
 - **Vector.** No row of 1.3.0 is below 1.2.2 by more than the pass spread. Redis and Dragonfly were not run.
 - **Redis Tcl suite.** 8 failing tests on `io_uring` and 6 on `tokio`, all entries of the known-failures list; 1.2.2 has 5 and 3.
 - **Release gate.** `38-centrifuge-history/default` reads 9 to 10% under its recorded values; the rows pass.
@@ -690,12 +776,12 @@ Each check's README says why.
 ## 10. What is not covered
 
 - **Garnet, Dragonfly and Redis on bare metal** were not run again for 1.3.0 (section 1 uses their 2026-11-10 numbers).
-- **Data type throughput**: not measured yet for 1.3.0 (section 2).
+- **Data type throughput** (section 2) is measured for the eleven commands of the suite on Azure arm64 only; the bare-metal machines did not run it, Redis Cluster has no pipeline 1 rows for the write commands (LPUSH, LPOP, HSET, SADD, ZADD, INCR), Garnet was not run, and Redis, Valkey and Dragonfly rows are the first session's. ZINCRBY, ZRANK and ZSCORE are not rows of the suite.
 - **The arm64 core run** (section 1) has no private network or placement group, no pipeline 1 rows for Redis Cluster, and no 1.1.3 column.
 - **The cache test (#202)** and **soak**: not measured yet for 1.3.0.
 - **Redis, Dragonfly and Valkey** did not run in the memory and vector checks; Valkey and Garnet appear only in the D32s_v5 throughput run.
 - **The D32s_v5 throughput run** is a cloud VM whose network path caps the result; it does not rank the engines on cores.
-- **Memory** is measured for string keys only; the memory check has no per-key figure for hashes, sets or sorted sets (the release gate has per-type rows, section 2).
+- **Memory** is measured for string keys only; the memory check has no per-key figure for hashes, sets or sorted sets (the release gate and the data-type run have per-type rows, section 2).
 - **Functional checks:** cargo test suites, container images, the `.deb`/`.rpm` packages and AArch64 builds were not run (the functional check ran on the release tarballs). The vector check ran on AArch64.
 - **Operator:** the `-tls` image, TLS-enabled clusters, the AOF-off sharded cluster, an operator 0.6.1 upgrade and SIGSTOP of a replica were not run; data-dir check 2 with a leftover `/data/sub` and check 7 with a real kubelet Secret delay were not run.
 - **Garnet** is not gated in the release gate (`GARNET_SERVER=none`).
