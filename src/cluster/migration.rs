@@ -1877,7 +1877,7 @@ const ROUND_TIME: Duration = Duration::from_millis(4);
 /// keys again than it takes, and reaches a new low every round; one whose
 /// writes reach every key between two rounds copies the slots again each
 /// round, and each such round costs as much copying as the last hold does.
-const STALL_ROUNDS: u32 = 8;
+const LEVEL_ROUNDS: u32 = 8;
 /// Rounds after the last listed key is taken, after which the next round
 /// takes every key left. Under ordinary writes the keys taken again go in
 /// one or two rounds after the listed ones.
@@ -1905,7 +1905,7 @@ const LATE_ROUNDS: u32 = 64;
 ///
 /// Every round takes a listed key first, and listed keys and keys to be
 /// taken again in turn after it, so the listed keys run out. Once the
-/// count of pending keys stops going down ([`STALL_ROUNDS`]), or the keys
+/// count of pending keys stops going down ([`LEVEL_ROUNDS`]), or the keys
 /// taken again outlast the listed ones by [`LATE_ROUNDS`], one last round
 /// takes every key left in one hold, with the writes the tap holds routed
 /// inside it: what they set to be taken again goes in that round too.
@@ -1996,7 +1996,7 @@ impl Capture {
 
     /// Whether the next round takes every key left, in one hold.
     fn must_finish(&self) -> bool {
-        self.since_fewer >= STALL_ROUNDS || self.late_rounds >= LATE_ROUNDS
+        self.since_fewer >= LEVEL_ROUNDS || self.late_rounds >= LATE_ROUNDS
     }
 
     fn pending(&self, key: &[u8]) -> bool {
