@@ -110,6 +110,26 @@ What is still Lua 5.4, with the way to write it so that it works on both:
 Moving scripts to Lua 5.1 entirely, so that these go too, is tracked
 separately.
 
+## Errors a script raises
+
+A script's error reply reads as Redis's does (since 1.3.0):
+
+- What a script raises with `error` is replied with the code `ERR`, the place
+  the error was raised and the script's name: `error('MYERR bad')` on line 1
+  replies `-ERR user_script:1: MYERR bad script: <sha>, on @user_script:1.`
+  and `error('MYERR bad', 0)` replies `-ERR MYERR bad script: <sha>, on
+  @user_script:1.`. A client that reads the code of such a reply reads `ERR`.
+  `redis.error_reply` and `error({err = ...})` keep the code they give.
+- `error` of a value that is not a string (`nil`, a boolean, none) replies
+  `ERR nil`, `ERR true`, `ERR false` with no place of its own, then the
+  script's name and the line it was raised on. A number is written as Lua
+  5.1 writes it (`%.14g`): `error(10/2)` is `user_script:2: 5`.
+- A function library's lines are counted from its `#!lua` line, under the
+  name `user_function`: a `FUNCTION LOAD` error says `user_function:4:`.
+- A script's error is counted once in `errorstat_ERR` and
+  `total_error_replies`, a runtime error such as arithmetic on a nil value
+  included.
+
 ## What a script is to everybody else
 
 One step. No client sees a script half done: not a key it has written and
