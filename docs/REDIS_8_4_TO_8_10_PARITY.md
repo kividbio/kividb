@@ -71,7 +71,8 @@ of client writes (it grows with the number of keys), then copies the values in
 rounds of at most 1,024 keys or 4 ms, each in a short hold of its own that
 waits for the writes in flight (a long script lengthens it); one large key, or
 a time series with the series its compaction rules link it to, is copied in one
-hold. It sends the keys as `RESTORE`s and the writes that followed, pauses writes
+hold. When writes keep naming keys copied and keys not copied yet, one last
+hold copies every key left. It sends the keys as `RESTORE`s and the writes that followed, pauses writes
 when the destination is within `cluster-slot-migration-handoff-max-lag-bytes`,
 sends the remainder, and hands the slots over; the destination takes them with
 one epoch bump and the source deletes its copy. The destination applies what

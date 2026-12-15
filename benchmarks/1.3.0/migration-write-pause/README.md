@@ -73,7 +73,7 @@ Every round copies keys not copied yet first, then keys not copied yet and
 keys to be copied again in turn, so the keys not copied yet run out however
 many keys writes set to be copied again. Once the count of keys left has not
 reached a new low for 8 rounds, or the keys copied again outlast the others
-by 64 rounds, one last hold copies every key left (as master does in its one
+by 64 rounds, one last hold copies every key left (as 1.2.2 does in its one
 cut), and `capture_pause_ms` reports it. Under the loads below the capture
 needs 10 to 12 rounds and reaches a new low every round, so neither limit
 comes near; they bound the capture when writes name keys copied already and
@@ -150,7 +150,7 @@ at 10,000 moves a second for 60 s
 At 1,000 and 3,000 moves a second the final build also ends with a last
 hold (20 and 15 rounds, 116 and 121 ms, 4.2 and 3.8 s); at 100 moves a
 second the rounds take every list without it (16 rounds, 4 ms at most,
-2.3 s). The last hold copies what master copies in its one cut, here 256 MB:
+2.3 s). The last hold copies what 1.2.2 copies in its one cut, here 256 MB:
 with lists of 1 MB, a round lasts long enough for these writes to reach most
 lists before the next one.
 
