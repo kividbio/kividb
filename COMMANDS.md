@@ -1576,7 +1576,7 @@ run on the node that is to receive them:
 | Command | Syntax | Notes |
 |---|---|---|
 | `CLUSTER MIGRATION IMPORT` | `CLUSTER MIGRATION IMPORT start-slot end-slot [start-slot end-slot ...]` | Import the ranges from the node that owns them (one source per command). Returns a task ID at once; the migration runs in the background. |
-| `CLUSTER MIGRATION STATUS` | `CLUSTER MIGRATION STATUS [ID task-id \| ALL]` | The tasks this node knows of, as source or destination: `id`, `slots`, `source`, `dest`, `operation` (`import` / `migrate`), `state` (`in_progress`, `completed`, `failed`, `canceled`), `last_error`, `retries`, the three timestamps and `write_pause_ms`. |
+| `CLUSTER MIGRATION STATUS` | `CLUSTER MIGRATION STATUS [ID task-id \| ALL]` | The tasks this node knows of, as source or destination: `id`, `slots`, `source`, `dest`, `operation` (`import` / `migrate`), `state` (`in_progress`, `completed`, `failed`, `canceled`), `last_error`, `retries`, the three timestamps, `write_pause_ms` (how long client writes were held on the source, all told) and `capture_pause_ms` (the longest single hold while the source captured the slots). |
 | `CLUSTER MIGRATION CANCEL` | `CLUSTER MIGRATION CANCEL <ID task-id \| ALL>` | Cancel; returns the number of tasks cancelled. The source keeps the slots and the destination drops what it had received. |
 
 The source sends a snapshot of the slots' keys and then the writes that arrive

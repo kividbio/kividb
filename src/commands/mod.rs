@@ -17,6 +17,7 @@ mod debug_cmd;
 pub mod expr;
 mod generics;
 pub(crate) use generics::restore_wanted;
+pub(crate) use generics::sort_pattern_outside;
 mod geo;
 mod glob_redis;
 pub mod handler;

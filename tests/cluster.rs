@@ -8125,6 +8125,242 @@ fn atomic_slot_migration_moves_a_range_under_load() {
     assert_eq!(r.cmd(&["LLEN", &list_key]).int(), 3);
 }
 
+/// What a key holds, as the writer of the test below knows it.
+#[derive(Clone, Debug, PartialEq)]
+enum Held {
+    Str(String),
+    Hash(std::collections::BTreeMap<String, String>),
+    List(std::collections::VecDeque<String>),
+}
+
+/// A slot of hashes, lists and strings, more keys than one round of the
+/// capture takes, and a pair of time series linked by a compaction rule,
+/// moves while a client keeps writing to it: `HSET`, `LPUSH` and `LPOP` on
+/// keys taken already or not yet, `SET`, `DEL`, `EXPIRE`, and `RENAME`s
+/// from one to the other. The destination ends with every key as the
+/// client's acknowledged writes left it, and the rule between the series.
+#[test]
+fn atomic_slot_migration_keeps_every_write_made_during_its_capture() {
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = (0..)
+        .map(|i| format!("m{i}"))
+        .find(|t| slot_of(t) < 8000)
+        .unwrap();
+    let slot = slot_of(&tag);
+    let key = |name: &str| format!("{{{tag}}}:{name}");
+    let value = |i: usize, n: usize| format!("{i}-{n}-{}", "v".repeat(60 + (i * 7 + n) % 90));
+
+    let mut model: HashMap<String, Held> = HashMap::new();
+    let mut s = src.conn();
+    for i in 0..3000 {
+        let k = key(&format!("k{i}"));
+        match i % 3 {
+            0 => {
+                assert!(s.cmd(&["SET", &k, &value(i, 0)]).is_ok());
+                model.insert(k, Held::Str(value(i, 0)));
+            }
+            1 => {
+                let mut fields = BTreeMap::new();
+                let mut cmd = vec!["HSET".to_string(), k.clone()];
+                for f in 0..30 {
+                    fields.insert(format!("f{f}"), value(i, f));
+                    cmd.push(format!("f{f}"));
+                    cmd.push(value(i, f));
+                }
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                assert_eq!(s.cmd(&args).int(), 30);
+                model.insert(k, Held::Hash(fields));
+            }
+            _ => {
+                let items: VecDeque<String> = (0..30).map(|n| value(i, n)).collect();
+                let mut cmd = vec!["RPUSH".to_string(), k.clone()];
+                cmd.extend(items.iter().cloned());
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                assert_eq!(s.cmd(&args).int(), 30);
+                model.insert(k, Held::List(items));
+            }
+        }
+    }
+    let (ts1, ts2) = (key("ts1"), key("ts2"));
+    assert!(s.cmd(&["TS.CREATE", &ts1]).is_ok());
+    assert!(s.cmd(&["TS.CREATE", &ts2]).is_ok());
+    let rule = s.cmd(&["TS.CREATERULE", &ts1, &ts2, "AGGREGATION", "count", "1000"]);
+    assert!(rule.is_ok(), "{rule:?}");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        let ports = [src.port, dst.port];
+        let names: Vec<String> = (0..3000)
+            .map(|i| key(&format!("k{i}")))
+            .chain((0..300).map(|i| key(&format!("new{i}"))))
+            .collect();
+        let ts1 = ts1.clone();
+        std::thread::spawn(move || {
+            let mut target = 0usize;
+            let mut conn = Conn::connect(ports[target]);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = move |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % n as u64) as usize
+            };
+            let (mut writes, mut samples) = (0u64, 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                let k = names[next(names.len())].clone();
+                let held = model.get(&k).cloned();
+                let v = format!("w{writes}");
+                let op = next(100);
+                let cmd: Vec<String> = match (&held, op) {
+                    (_, 0..=2) => vec![
+                        "TS.ADD".into(),
+                        ts1.clone(),
+                        (samples + 1).to_string(),
+                        "1".into(),
+                    ],
+                    (Some(_), 3..=6) => vec!["DEL".into(), k.clone()],
+                    (Some(_), 7..=12) => {
+                        let to = names[next(names.len())].clone();
+                        vec!["RENAME".into(), k.clone(), to]
+                    }
+                    (Some(_), 13..=16) => vec!["EXPIRE".into(), k.clone(), "100000".into()],
+                    (None, _) | (Some(Held::Str(_)), _) => vec!["SET".into(), k.clone(), v.clone()],
+                    (Some(Held::Hash(_)), _) => {
+                        vec![
+                            "HSET".into(),
+                            k.clone(),
+                            format!("f{}", next(40)),
+                            v.clone(),
+                        ]
+                    }
+                    (Some(Held::List(items)), op) if op < 60 || items.is_empty() => {
+                        vec!["LPUSH".into(), k.clone(), v.clone()]
+                    }
+                    (Some(Held::List(_)), _) => vec!["LPOP".into(), k.clone()],
+                };
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                let reply = loop {
+                    match conn.cmd(&args) {
+                        Resp::Error(e) if e.starts_with("MOVED") => {
+                            target = 1;
+                            conn = Conn::connect(ports[target]);
+                        }
+                        Resp::Error(e) => panic!("{cmd:?}: {e}"),
+                        reply => break reply,
+                    }
+                };
+                writes += 1;
+                match cmd[0].as_str() {
+                    "TS.ADD" => samples += 1,
+                    "DEL" => {
+                        model.remove(&k);
+                    }
+                    "RENAME" => {
+                        let moved = model.remove(&k).unwrap();
+                        model.insert(cmd[2].clone(), moved);
+                    }
+                    "SET" => {
+                        model.insert(k, Held::Str(v));
+                    }
+                    "HSET" => match model.get_mut(&k) {
+                        Some(Held::Hash(fields)) => {
+                            fields.insert(cmd[2].clone(), v);
+                        }
+                        _ => unreachable!(),
+                    },
+                    "LPUSH" => match model.get_mut(&k) {
+                        Some(Held::List(items)) => items.push_front(v),
+                        _ => unreachable!(),
+                    },
+                    "LPOP" => {
+                        let Some(Held::List(items)) = model.get_mut(&k) else {
+                            unreachable!()
+                        };
+                        let expected = items.pop_front().unwrap();
+                        assert_eq!(reply.text(), expected, "LPOP {k}");
+                        if items.is_empty() {
+                            model.remove(&k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (model, writes, samples, target)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+
+    let task_id = dst
+        .conn()
+        .cmd(&[
+            "CLUSTER",
+            "MIGRATION",
+            "IMPORT",
+            &slot.to_string(),
+            &slot.to_string(),
+        ])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_until("the import to complete", Duration::from_secs(60), || {
+        let status = dst
+            .conn()
+            .cmd(&["CLUSTER", "MIGRATION", "STATUS", "ID", &task_id]);
+        let state = task_field(&status.array()[0], "state").text();
+        assert!(state == "in_progress" || state == "completed", "{status:?}");
+        state == "completed"
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    let (model, writes, samples, target) = writer.join().unwrap();
+    assert!(writes > 0);
+    assert_eq!(target, 1, "the writer was sent to the destination");
+
+    let mut d = dst.conn();
+    for (k, held) in &model {
+        let on_dst = match held {
+            Held::Str(_) => Held::Str(d.cmd(&["GET", k]).text()),
+            Held::Hash(_) => {
+                let reply = d.cmd(&["HGETALL", k]);
+                let fields = match &reply {
+                    Resp::Map(pairs) => pairs.iter().map(|(f, v)| (f.text(), v.text())).collect(),
+                    Resp::Array(flat) => flat
+                        .chunks(2)
+                        .map(|pair| (pair[0].text(), pair[1].text()))
+                        .collect(),
+                    other => panic!("HGETALL {k}: {other:?}"),
+                };
+                Held::Hash(fields)
+            }
+            Held::List(_) => Held::List(
+                d.cmd(&["LRANGE", k, "0", "-1"])
+                    .array()
+                    .iter()
+                    .map(Resp::text)
+                    .collect(),
+            ),
+        };
+        assert_eq!(&on_dst, held, "{k}");
+    }
+    // The two series, and nothing else, besides the keys the writer knows.
+    let count = d
+        .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot.to_string()])
+        .int();
+    assert_eq!(count as usize, model.len() + 2);
+    let info = format!("{:?}", d.cmd(&["TS.INFO", &ts1]));
+    assert!(
+        info.contains(&ts2),
+        "the rule moved with the series: {info}"
+    );
+    let range = d.cmd(&["TS.RANGE", &ts1, "-", "+"]);
+    assert_eq!(range.array().len() as u64, samples);
+}
+
 /// A slot range moves while clients keep `INCR`ing a key in it, and the
 /// destination's answer to `TAKEOVER` does not reach the source within its
 /// `cluster-slot-migration-write-pause-timeout` (300 ms here): `failpoint`,

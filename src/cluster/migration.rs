@@ -12,12 +12,14 @@
 //
 //   1. D asks S to start (`CLUSTER SYNCSLOTS START`).
 //   2. S closes the write gate for an instant. In that instant it attaches a
-//      tap to its write stream and captures every key in the slots — so the
-//      capture and the stream meet exactly, as they do for a full resync or a
-//      backup.
-//   3. S sends the captured keys to D, then the writes that have touched
-//      those slots since, as they happen. D applies them but does not own the
-//      slots yet, so clients are still sent to S.
+//      tap to its write stream and lists the keys in the slots. It then
+//      captures them a few at a time, each round in an instant of its own
+//      with the gate closed, so the copies and the stream meet exactly, as
+//      they do for a full resync or a backup (see `Capture`).
+//   3. S sends each round's keys to D, and the writes that have touched
+//      those slots since, as they happen: a write of a key not sent yet is
+//      in that key's copy. D applies them but does not own the slots yet,
+//      so clients are still sent to S.
 //   4. When the stream has caught up, S pauses client writes, sends the last
 //      of the stream, and asks D to take over. D claims the slots with a new
 //      epoch; S records D as their owner, resumes writes — which for those
@@ -35,7 +37,7 @@ use super::{ClusterState, MigrationState, NodeId, key_hash_slot};
 use crate::cpus::BuilderExt as _;
 use crate::replication::{HubTx, ReplPayload, ReplState};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -158,9 +160,10 @@ pub struct Task {
     pub start_time_ms: u64,
     pub end_time_ms: u64,
     /// How long client writes were held on this node for the migration, all
-    /// told: at its start while the slots were captured, and at the handoff.
+    /// told: while the slots were captured, and at the handoff.
     pub write_pause_ms: u64,
-    /// Of which, at the start.
+    /// The longest single hold while the slots were captured: the most a
+    /// write waited for the capture (see `Capture`).
     pub capture_pause_ms: u64,
     /// Asks the task's thread to stop.
     pub cancel: Arc<AtomicBool>,
@@ -1774,20 +1777,32 @@ pub(crate) fn drop_confirmed_as(
 const CAME_BACK: &str = "a slot came to this node while it ran (assigned, imported or taken \
                          over): none of its keys not deleted by then were deleted";
 
-/// A key captured at the cut, with a copy of its value of its own: a list,
-/// hash or set can be changed in place once writes go on, and the copy is
-/// as it was at the cut. Copying shares the elements (and a string's bytes,
-/// which never change in place), so it is far quicker than laying the value
-/// out as its `RESTORE`, which is done afterwards.
+/// A key taken in a round of the capture ([`Capture`]), as it was at the
+/// round's cut, with a copy of its value of its own: a list, hash or set
+/// can be changed in place once writes go on, and the copy is as it was at
+/// the cut. The value is laid out as its `RESTORE` afterwards, with writes
+/// going on.
 struct Captured {
     key: crate::store::Key,
-    value: crate::types::KiviDBValue,
+    /// `None` for a key that is not there at the cut, or is past its time.
+    value: Option<crate::types::KiviDBValue>,
     expires_at: u64,
+    /// The destination may hold a copy of the key from before this round.
+    sent_before: bool,
 }
 
 impl Captured {
-    fn into_restore(self) -> std::io::Result<Vec<Vec<u8>>> {
-        restore_command(self.key.as_bytes(), &self.value, self.expires_at)
+    /// What makes the key on the destination as it was at the cut: its
+    /// `RESTORE`; a `DEL` for one that is not there, if the destination
+    /// may hold a copy of it; nothing for a key the destination never had.
+    fn into_restore(self) -> std::io::Result<Option<Vec<Vec<u8>>>> {
+        match &self.value {
+            Some(value) => restore_command(self.key.as_bytes(), value, self.expires_at).map(Some),
+            None if self.sent_before => {
+                Ok(Some(vec![b"DEL".to_vec(), self.key.as_bytes().to_vec()]))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -1812,14 +1827,14 @@ fn restore_command(
 /// The time series compaction rules among `keys`, as the `TS.CREATERULE`s
 /// that make them again, to be sent after the keys' `RESTORE`s, which carry
 /// no links (`snapshot::dump_payload`). A rule's two series are in one slot
-/// and move together. Only a rule whose destination moves and names its
-/// source back; any other is dead (#593).
+/// and move together, in one round ([`Capture::take`]). Only a rule whose
+/// destination moves and names its source back; any other is dead (#593).
 fn compaction_rules(keys: &[Captured]) -> Vec<Vec<Vec<u8>>> {
     use crate::types::KiviDBValue;
     let sources: HashMap<&[u8], Option<String>> = keys
         .iter()
         .filter_map(|c| match &c.value {
-            KiviDBValue::TimeSeries(series) => {
+            Some(KiviDBValue::TimeSeries(series)) => {
                 Some((c.key.as_bytes(), series.read().source.clone()))
             }
             _ => None,
@@ -1827,7 +1842,7 @@ fn compaction_rules(keys: &[Captured]) -> Vec<Vec<Vec<u8>>> {
         .collect();
     let mut out = Vec::new();
     for c in keys {
-        let KiviDBValue::TimeSeries(series) = &c.value else {
+        let Some(KiviDBValue::TimeSeries(series)) = &c.value else {
             continue;
         };
         let name = crate::key_bytes::text_of(c.key.as_bytes());
@@ -1852,38 +1867,246 @@ fn compaction_rules(keys: &[Captured]) -> Vec<Vec<Vec<u8>>> {
     out
 }
 
-/// Every key in `ranges`, as what recreates it. Call with the write gate
-/// closed: it does no more than must be done while writes wait. The values
-/// are serialised afterwards (see [`Captured::into_restore`]); they used to
-/// be serialised here, every one — a list of a million elements among them —
-/// with every write on the node waiting.
-fn capture(env: &Env, ranges: &[(u16, u16)]) -> std::io::Result<Vec<Captured>> {
-    let now = now_ms();
-    let mut out = Vec::new();
-    let Some(db) = env.store.first() else {
-        return Ok(out);
-    };
-    let holds = crate::store::shards_of_slots(db.len(), |slot| in_ranges(ranges, slot));
-    for (shard, _) in db.iter().zip(holds).filter(|(_, holds)| *holds) {
-        let map = crate::read_lock!(shard);
-        for entry in map.entries() {
-            let key = entry.key();
-            if !in_ranges(ranges, key_hash_slot(key)) {
-                continue;
+/// Most keys one round of the capture takes ([`Capture::take`]).
+const ROUND_KEYS: usize = 1024;
+/// How long one round copies keys for, past its first key.
+const ROUND_TIME: Duration = Duration::from_millis(4);
+
+/// The capture of the migrating slots, a round at a time.
+///
+/// The first cut attaches the tap and lists the keys in the slots: only
+/// their names are read while writes wait for it. Each round after it
+/// closes the write gate again, takes what the tap holds, and copies the
+/// values of the next few keys ([`ROUND_KEYS`], [`ROUND_TIME`]). With the
+/// gate open again, the commands taken from the tap are sent on or left out
+/// ([`Capture::route`]), then the round's keys as they were at its cut.
+///
+/// A key is pending until the destination has it as this node has it: a
+/// key listed at the first cut until its round, or a key to be taken again.
+/// A write of a pending key is left out: the copy its round takes has it.
+/// Any other write is sent on, after the copies of its keys, so it finds
+/// there what it found here. A write that names several keys, some of them
+/// pending, would find something else there: it is left out, and the keys
+/// it names that are not pending are taken again in a later round. So is a
+/// `SORT` that reads keys it does not name while any key is pending. A time
+/// series is taken in one round with the series its compaction rules link
+/// it to, and the rules are sent after them.
+struct Capture {
+    ranges: Ranges,
+    /// The keys in the slots at the first cut, in the order they are taken.
+    listed: Vec<Box<[u8]>>,
+    next: usize,
+    /// Of `listed`, the keys not taken yet: the destination has none of them.
+    fresh: HashSet<Box<[u8]>>,
+    /// Keys to be taken again, in order; `again_set`, those still to be.
+    again: VecDeque<Box<[u8]>>,
+    again_set: HashSet<Box<[u8]>>,
+    /// How many times a key was set to be taken again.
+    retaken: u64,
+}
+
+impl Capture {
+    /// The names of the keys in `ranges`, leaving out any past its time.
+    /// Called with the write gate closed: no value is read.
+    fn list(env: &Env, ranges: &[(u16, u16)]) -> Vec<Box<[u8]>> {
+        let now = now_ms();
+        let mut out = Vec::new();
+        let Some(db) = env.store.first() else {
+            return out;
+        };
+        let holds = crate::store::shards_of_slots(db.len(), |slot| in_ranges(ranges, slot));
+        for (shard, _) in db.iter().zip(holds).filter(|(_, holds)| *holds) {
+            let map = crate::read_lock!(shard);
+            for entry in map.entries() {
+                let key = entry.key();
+                if !in_ranges(ranges, key_hash_slot(key)) {
+                    continue;
+                }
+                // In the entry beside the value.
+                let expires_at = entry.expires().unwrap_or(0);
+                if expires_at != 0 && expires_at <= now {
+                    continue;
+                }
+                out.push(Box::from(key));
             }
-            // In the entry beside the value.
-            let expires_at = entry.expires().unwrap_or(0);
-            if expires_at != 0 && expires_at <= now {
-                continue;
-            }
-            out.push(Captured {
-                key: crate::store::Key::new(key),
-                value: entry.value().deep_clone(),
-                expires_at,
-            });
+        }
+        out
+    }
+
+    fn new(ranges: Ranges, listed: Vec<Box<[u8]>>) -> Self {
+        let fresh = listed.iter().cloned().collect();
+        Capture {
+            ranges,
+            listed,
+            next: 0,
+            fresh,
+            again: VecDeque::new(),
+            again_set: HashSet::new(),
+            retaken: 0,
         }
     }
-    Ok(out)
+
+    fn pending(&self, key: &[u8]) -> bool {
+        self.fresh.contains(key) || self.again_set.contains(key)
+    }
+
+    /// Whether every key is on its way: what the tap holds from here on
+    /// is sent on as it comes.
+    fn done(&self) -> bool {
+        self.fresh.is_empty() && self.again_set.is_empty()
+    }
+
+    fn take_again(&mut self, key: &[u8]) {
+        if !self.pending(key) {
+            self.again_set.insert(Box::from(key));
+            self.again.push_back(Box::from(key));
+            self.retaken += 1;
+        }
+    }
+
+    /// Whether `parts`, a command from the tap written before the cut of
+    /// the round under way, is sent on to the destination. `Err` for one
+    /// that makes the migration impossible to continue.
+    fn route(&mut self, parts: &[Vec<u8>]) -> Result<bool, String> {
+        if !concerns(parts, &self.ranges)? {
+            return Ok(false);
+        }
+        if self.done() {
+            return Ok(true);
+        }
+        let name = String::from_utf8_lossy(&parts[0]).to_ascii_uppercase();
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let keys: Vec<&[u8]> = crate::keyspec::key_positions(&name, &refs)
+            .iter()
+            .filter_map(|pos| refs.get(pos).copied())
+            .collect();
+        let unnamed =
+            name == "SORT" && crate::commands::sort_pattern_outside(&refs, |_| false).is_some();
+        if !unnamed && !keys.iter().any(|key| self.pending(key)) {
+            return Ok(true);
+        }
+        if unnamed || keys.len() > 1 {
+            for key in keys {
+                self.take_again(key);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The next round's keys, copied: the keys to be taken again first,
+    /// then listed ones, up to [`ROUND_KEYS`] or for [`ROUND_TIME`], with
+    /// the series a time series is linked to. Called with the write gate
+    /// closed. The keys stay pending until [`Capture::taken`].
+    fn take(&mut self, env: &Env) -> Vec<Captured> {
+        let mut out = Vec::new();
+        let Some(db) = env.store.first() else {
+            return out;
+        };
+        let now = now_ms();
+        let started = Instant::now();
+        let mut in_round: HashSet<Box<[u8]>> = HashSet::new();
+        while out.len() < ROUND_KEYS && (out.is_empty() || started.elapsed() < ROUND_TIME) {
+            let Some(key) = self.next_key() else {
+                break;
+            };
+            let mut linked = vec![key];
+            while let Some(key) = linked.pop() {
+                if !in_round.insert(key.clone()) {
+                    continue;
+                }
+                let captured = self.copy(db, &key, now);
+                if let Some(crate::types::KiviDBValue::TimeSeries(series)) = &captured.value {
+                    let series = series.read();
+                    let names = series.source.iter();
+                    for name in names.chain(series.rules.iter().map(|rule| &rule.dest_key)) {
+                        let other = crate::key_bytes::bytes_of(name);
+                        if in_ranges(&self.ranges, key_hash_slot(&other)) {
+                            linked.push(Box::from(&*other));
+                        }
+                    }
+                }
+                out.push(captured);
+            }
+        }
+        out
+    }
+
+    /// The next key to take: one to be taken again, else the next listed
+    /// key not taken yet.
+    fn next_key(&mut self) -> Option<Box<[u8]>> {
+        while let Some(key) = self.again.pop_front() {
+            if self.again_set.contains(&key) {
+                return Some(key);
+            }
+        }
+        while let Some(key) = self.listed.get(self.next) {
+            self.next += 1;
+            if self.fresh.contains(key) {
+                return Some(key.clone());
+            }
+        }
+        None
+    }
+
+    /// `key` as it is now.
+    fn copy(&self, db: &crate::store::Db, key: &[u8], now: u64) -> Captured {
+        let map = crate::read_lock!(crate::store::get_shard_of_bytes(db, key));
+        let found = map.peek_expiring(key).and_then(|(value, expires)| {
+            let expires_at = expires.unwrap_or(0);
+            (expires_at == 0 || expires_at > now).then(|| (value.deep_clone(), expires_at))
+        });
+        let (value, expires_at) = match found {
+            Some((value, expires_at)) => (Some(value), expires_at),
+            None => (None, 0),
+        };
+        Captured {
+            key: crate::store::Key::new(key),
+            value,
+            expires_at,
+            sent_before: !self.fresh.contains(key),
+        }
+    }
+
+    /// The keys of `round` are on their way: none of them is pending.
+    fn taken(&mut self, round: &[Captured]) {
+        for c in round {
+            self.fresh.remove(c.key.as_bytes());
+            self.again_set.remove(c.key.as_bytes());
+        }
+    }
+}
+
+/// How long the capture held client writes: the longest hold, which is the
+/// most a client waited, and all of them told.
+#[derive(Default)]
+struct Holds {
+    longest: Duration,
+    total: Duration,
+}
+
+impl Holds {
+    fn add(&mut self, from: Instant) {
+        let held = from.elapsed();
+        self.longest = self.longest.max(held);
+        self.total += held;
+    }
+
+    fn total_ms(&self) -> u64 {
+        self.total.as_millis() as u64
+    }
+
+    fn longest_ms(&self) -> u64 {
+        self.longest.as_millis() as u64
+    }
+
+    /// Counted whatever becomes of the migration: clients waited for it.
+    fn record(&self, env: &Env, task_id: &str) {
+        let (longest, total) = (self.longest_ms(), self.total_ms());
+        env.registry().update(task_id, |t| {
+            t.capture_pause_ms = longest;
+            t.write_pause_ms = total;
+        });
+    }
 }
 
 /// Whether a command from the write stream belongs to the migrating slots.
@@ -2111,41 +2334,69 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
     let mut peer = Peer::connect(env, &task.dest)?;
     give_definitions(env, &mut peer);
 
-    // ── The cut: capture the slots and start listening, at one instant ───
+    // ── The capture: the tap and the slots' keys, a round at a time ──────
+    // See `Capture`.
     let (tx, rx) = std::sync::mpsc::channel::<ReplPayload>();
     let tap_id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
-    let held_from = Instant::now();
-    let (captured, mut tap) = {
-        let _cut = crate::write_gate::cut();
+    let mut holds = Holds::default();
+    let (listed, mut tap) = {
+        let held_from = Instant::now();
+        let cut = crate::write_gate::cut();
         env.repl_state.attach_tap(tap_id, tx);
         let tap = TapGuard {
             repl_state: &env.repl_state,
             id: tap_id,
             attached: true,
         };
-        (capture(env, &task.ranges), tap)
+        let listed = Capture::list(env, &task.ranges);
+        drop(cut);
+        holds.add(held_from);
+        (listed, tap)
     };
-    // Counted whatever becomes of the migration: clients waited for it.
-    let capture_ms = held_from.elapsed().as_millis() as u64;
-    env.registry().update(&task.id, |t| {
-        t.capture_pause_ms = capture_ms;
-        t.write_pause_ms = capture_ms;
-    });
-    let captured = captured
-        .and_then(|keys| {
-            let rules = compaction_rules(&keys);
-            let mut commands = keys
-                .into_iter()
-                .map(Captured::into_restore)
-                .collect::<std::io::Result<Vec<_>>>()?;
-            commands.extend(rules);
-            Ok(commands)
-        })
-        .map_err(|e| format!("could not serialise the slots' keys: {e}"))?;
-    let captured: Vec<Vec<Vec<u8>>> = captured;
-
-    forward(&mut peer, &task.id, &captured)?;
-    drop(captured);
+    holds.record(env, &task.id);
+    let mut capture = Capture::new(task.ranges.clone(), listed);
+    let mut rounds = 0u64;
+    let mut backlog: Vec<ReplPayload> = Vec::new();
+    while !capture.done() {
+        canceled()?;
+        let held_from = Instant::now();
+        let round = {
+            let _cut = crate::write_gate::cut();
+            backlog.extend(rx.try_iter());
+            capture.take(env)
+        };
+        holds.add(held_from);
+        holds.record(env, &task.id);
+        rounds += 1;
+        let mut commands = Vec::new();
+        for payload in backlog.drain(..) {
+            if let Some((parts, _)) = crate::aof::parse_one_command(&payload)
+                && capture.route(&parts)?
+            {
+                commands.push(parts);
+            }
+        }
+        capture.taken(&round);
+        let rules = compaction_rules(&round);
+        for key in round {
+            if let Some(restore) = key
+                .into_restore()
+                .map_err(|e| format!("could not serialise the slots' keys: {e}"))?
+            {
+                commands.push(restore);
+            }
+        }
+        commands.extend(rules);
+        forward(&mut peer, &task.id, &commands)?;
+    }
+    let capture_ms = holds.total_ms();
+    log_info!(
+        "Cluster: Slots {} captured in {rounds} round(s), {} key(s) taken again; writes held {} \
+         ms at most, {capture_ms} ms in all",
+        ranges_text(&task.ranges),
+        capture.retaken,
+        holds.longest_ms()
+    );
     canceled()?;
 
     // ── Follow the stream until it is nearly caught up ───────────────────
@@ -5391,5 +5642,245 @@ mod tests {
         );
         assert_eq!(lost.old_keys_left(), 0);
         drop(under_way);
+    }
+
+    fn parts(args: &[&str]) -> Vec<Vec<u8>> {
+        args.iter().map(|a| a.as_bytes().to_vec()).collect()
+    }
+
+    fn tagged(name: &str) -> String {
+        format!("{{{}}}:{name}", tag())
+    }
+
+    /// Which commands from the tap a capture sends on: a write of a key
+    /// not taken yet is left out; a write of one taken, or one the first
+    /// cut did not list, is sent on; a write naming both kinds, or a `SORT`
+    /// reading keys it does not name, is left out and the keys it names are
+    /// taken again. Once every key is taken, every write of the slots goes.
+    #[test]
+    fn a_capture_sends_on_the_writes_the_destination_can_apply() {
+        let (a, b, c, d) = (tagged("a"), tagged("b"), tagged("c"), tagged("d"));
+        let listed: Vec<Box<[u8]>> = [&a, &b].iter().map(|k| Box::from(k.as_bytes())).collect();
+        let mut capture = Capture::new(vec![(LOST, LOST)], listed);
+        let route = |capture: &mut Capture, args: &[&str]| capture.route(&parts(args));
+        assert_eq!(route(&mut capture, &["SET", &a, "1"]), Ok(false));
+        assert_eq!(route(&mut capture, &["SET", &c, "1"]), Ok(true));
+        assert_eq!(route(&mut capture, &["SET", "elsewhere", "1"]), Ok(false));
+        assert!(route(&mut capture, &["FLUSHALL"]).is_err());
+        // `c` names a key not taken yet: `c` is taken again.
+        assert_eq!(route(&mut capture, &["RENAME", &a, &c]), Ok(false));
+        assert!(capture.pending(c.as_bytes()));
+        assert_eq!(route(&mut capture, &["SET", &c, "2"]), Ok(false));
+        // A pattern reads keys the command does not name.
+        assert_eq!(
+            route(
+                &mut capture,
+                &["SORT", &d, "BY", &format!("{}*", tagged("w_")), "STORE", &d]
+            ),
+            Ok(false)
+        );
+        assert!(capture.pending(d.as_bytes()));
+        let taken = |keys: &[&String]| -> Vec<Captured> {
+            keys.iter()
+                .map(|k| Captured {
+                    key: crate::store::Key::new(k.as_bytes()),
+                    value: None,
+                    expires_at: 0,
+                    sent_before: false,
+                })
+                .collect()
+        };
+        capture.taken(&taken(&[&a, &c]));
+        assert_eq!(route(&mut capture, &["SET", &a, "3"]), Ok(true));
+        assert_eq!(route(&mut capture, &["RENAME", &a, &c]), Ok(true));
+        assert_eq!(route(&mut capture, &["RENAME", &a, &b]), Ok(false));
+        assert!(capture.pending(a.as_bytes()) && !capture.pending(c.as_bytes()));
+        assert!(!capture.done());
+        capture.taken(&taken(&[&a, &b, &c, &d]));
+        assert!(capture.done());
+        assert_eq!(route(&mut capture, &["RENAME", &a, &b]), Ok(true));
+        assert_eq!(
+            route(
+                &mut capture,
+                &["SORT", &d, "BY", &format!("{}*", tagged("w_")), "STORE", &d]
+            ),
+            Ok(true)
+        );
+    }
+
+    /// The destination, as far as the strings of the test below go: what
+    /// the capture sends it, applied.
+    fn apply(dest: &mut HashMap<Vec<u8>, Vec<u8>>, cmd: &[Vec<u8>]) {
+        match cmd[0].as_slice() {
+            b"SET" => {
+                dest.insert(cmd[1].clone(), cmd[2].clone());
+            }
+            b"DEL" => {
+                for key in &cmd[1..] {
+                    dest.remove(key);
+                }
+            }
+            b"APPEND" => dest
+                .entry(cmd[1].clone())
+                .or_default()
+                .extend_from_slice(&cmd[2]),
+            b"RENAME" => {
+                let value = dest
+                    .remove(&cmd[1])
+                    .expect("RENAME of a key the destination has");
+                dest.insert(cmd[2].clone(), value);
+            }
+            other => panic!("unexpected {}", String::from_utf8_lossy(other)),
+        }
+    }
+
+    /// One round of a capture, as `migrate_out` makes it, with `written`
+    /// the writes made since the last cut: the keys it takes go to `dest`
+    /// as strings.
+    fn capture_round(
+        env: &Env,
+        capture: &mut Capture,
+        written: &mut Vec<Vec<Vec<u8>>>,
+        dest: &mut HashMap<Vec<u8>, Vec<u8>>,
+    ) -> usize {
+        let round = capture.take(env);
+        for cmd in written.drain(..) {
+            if capture.route(&cmd).unwrap() {
+                apply(dest, &cmd);
+            }
+        }
+        capture.taken(&round);
+        let n = round.len();
+        for key in round {
+            let name = key.key.as_bytes().to_vec();
+            match &key.value {
+                Some(crate::types::KiviDBValue::String(bytes)) => {
+                    dest.insert(name, bytes.as_slice().to_vec());
+                }
+                Some(_) => panic!("a string was expected"),
+                None if key.sent_before => {
+                    dest.remove(&name);
+                }
+                None => assert!(!dest.contains_key(&name), "the destination never had it"),
+            }
+        }
+        n
+    }
+
+    /// Keys written, deleted, created, renamed and run past their time
+    /// between the first cut and the round that takes them, and after it,
+    /// over several rounds: the destination ends with every key of the
+    /// slot as the source has it, each with the last value written.
+    #[test]
+    fn keys_written_between_the_cut_and_their_copy_arrive_as_last_written() {
+        let node = Lost::new();
+        let env = node.env();
+        let store = &node.store;
+        let now = now_ms();
+        let shard = |key: &str| crate::store::get_shard(&store[0], key);
+        let (a, b, gone, soon) = (tagged("a"), tagged("b"), tagged("gone"), tagged("soon"));
+        set(store, &a, "1");
+        set(store, &b, "2");
+        let _ = shard(&gone)
+            .write()
+            .insert_str_expiring(&gone, "x", Some(now - 1));
+        let _ = shard(&soon)
+            .write()
+            .insert_str_expiring(&soon, "y", Some(now + 30));
+        let listed = Capture::list(&env, &[(LOST, LOST)]);
+        assert_eq!(listed.len(), OLD + 3, "the key past its time is left out");
+        let mut capture = Capture::new(vec![(LOST, LOST)], listed);
+        let mut dest = HashMap::new();
+        let mut written: Vec<Vec<Vec<u8>>> = Vec::new();
+        let write = |cmd: &[&str], written: &mut Vec<Vec<Vec<u8>>>| {
+            let key = cmd[1];
+            match cmd[0] {
+                "SET" => set(store, key, cmd[2]),
+                "DEL" => {
+                    crate::commands::helpers::delete_key(store, 0, key);
+                }
+                "APPEND" => {
+                    let old = node.value(key).unwrap_or_default();
+                    set(
+                        store,
+                        key,
+                        &format!("{}{}", String::from_utf8(old).unwrap(), cmd[2]),
+                    );
+                }
+                "RENAME" => {
+                    let old = node.value(key).unwrap();
+                    crate::commands::helpers::delete_key(store, 0, key);
+                    set(store, cmd[2], std::str::from_utf8(&old).unwrap());
+                }
+                other => panic!("{other}"),
+            }
+            written.push(parts(cmd));
+        };
+        // Between the first cut and any copy.
+        let new = tagged("new");
+        write(&["SET", &a, "10"], &mut written);
+        write(&["DEL", &b], &mut written);
+        write(&["SET", &new, "n"], &mut written);
+        write(&["APPEND", &old_key(1999), "+"], &mut written);
+        std::thread::sleep(Duration::from_millis(40));
+        let mut rounds = 0;
+        let mut moved = 0;
+        while !capture.done() {
+            capture_round(&env, &mut capture, &mut written, &mut dest);
+            rounds += 1;
+            // Between rounds: keys taken already, keys not taken yet, and
+            // writes that name one of each.
+            write(&["APPEND", &a, "x"], &mut written);
+            write(&["APPEND", &old_key(rounds * 7), "y"], &mut written);
+            let target = tagged(&format!("moved{rounds}"));
+            write(&["SET", &target, "t"], &mut written);
+            write(
+                &["RENAME", &old_key(OLD - 1 - moved), &target],
+                &mut written,
+            );
+            moved += 1;
+            write(&["DEL", &old_key(rounds * 11)], &mut written);
+            assert!(rounds < 100, "the capture does not end");
+        }
+        assert!(rounds >= 2, "{rounds} round(s)");
+        // From here on, writes go as they come.
+        for cmd in written.drain(..) {
+            if capture.route(&cmd).unwrap() {
+                apply(&mut dest, &cmd);
+            }
+        }
+        let mut source = HashMap::new();
+        for shard in store[0].iter() {
+            for entry in crate::read_lock!(shard).entries() {
+                let live = entry.expires().is_none_or(|at| at > now_ms());
+                if key_hash_slot(entry.key()) == LOST && live {
+                    let value = node
+                        .value(std::str::from_utf8(entry.key()).unwrap())
+                        .unwrap();
+                    source.insert(entry.key().to_vec(), value);
+                }
+            }
+        }
+        assert_eq!(dest.len(), source.len());
+        for (key, value) in &source {
+            assert_eq!(
+                dest.get(key),
+                Some(value),
+                "{}",
+                String::from_utf8_lossy(key)
+            );
+        }
+        let last = format!("10{}", "x".repeat(rounds));
+        assert_eq!(dest.get(a.as_bytes()), Some(&last.into_bytes()));
+        assert!(
+            !dest.contains_key(b.as_bytes()),
+            "a key deleted in the window is absent"
+        );
+        assert!(
+            !dest.contains_key(soon.as_bytes()),
+            "a key past its time is absent"
+        );
+        assert!(!dest.contains_key(gone.as_bytes()));
+        assert_eq!(dest.get(new.as_bytes()).map(Vec::as_slice), Some(&b"n"[..]));
     }
 }
