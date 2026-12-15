@@ -70,10 +70,12 @@ def grid(engines, v, p, metric, fname, title, ylabel, scale=1e6):
         label = c if c == "INCR" else f"{c}, {v} B"
         ax.set_title(label, fontsize=10, loc="left")
         ax.set_xticks([])
-        ax.set_ylim(bottom=0)
         ax.set_ylabel(ylabel, fontsize=8)
-        for x, h in zip(xs, hs):
-            ax.text(x, h, f"{h:.2f}" if h < 10 else f"{h:.1f}", ha="center", va="bottom", fontsize=7, color="#333333")
+        tops = hi if hi and len(hi) == len(hs) else [0.0] * len(hs)
+        ax.set_ylim(0, max(h + up for h, up in zip(hs, tops)) * 1.14)
+        for x, h, up in zip(xs, hs, tops):
+            # the label sits above the whisker so the whisker never crosses the number
+            ax.text(x, h + up, f"{h:.2f}" if h < 10 else f"{h:.1f}", ha="center", va="bottom", fontsize=7, color="#333333")
     for k in range(len(cmds), nrow * ncol):
         axes[k // ncol][k % ncol].axis("off")
     handles = [plt.Rectangle((0, 0), 1, 1, color=COLORS[e], ec=EDGES.get(e, COLORS[e])) for e in engines]
@@ -129,7 +131,7 @@ if mem:
             "set-2048": "100k sets x 10\n2 KB members", "zset-2048": "100k zsets x 10\n2 KB members", "list10-2048": "100k lists x 10\n2 KB elements"}
     engines = [e for e in INMEM + ["kvrocks"] if any(m["engine"] == e for m in mem)]
     M = {(m["engine"], m["label"]): m for m in mem}
-    fig, axes = plt.subplots(1, 2, figsize=(13, 4.6))
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.6))
     for ax, group in zip(axes, [labels[:4], labels[4:]]):
         w = 0.8 / len(engines)
         for j, e in enumerate(engines):
@@ -150,10 +152,10 @@ if mem:
         ax.set_ylabel("GiB (RSS after load, minus empty)")
         ax.set_ylim(bottom=0)
     h, lab = axes[0].get_legend_handles_labels()
-    fig.legend(h, lab, loc="lower center", ncol=4, frameon=False)
+    fig.legend(h, lab, loc="lower center", ncol=4, frameon=False, bbox_to_anchor=(0.5, 0.0))
     fig.suptitle(os.environ.get("MEM_TITLE", "Memory after loading each data type"), x=0.01, ha="left",
                  fontsize=13)
-    fig.tight_layout(rect=(0, 0.1, 1, 0.94))
+    fig.tight_layout(rect=(0, 0.13, 1, 0.94))
     fig.savefig(os.path.join(OUT, "memory-by-type.svg"))
     plt.close(fig)
 print("charts in", OUT)

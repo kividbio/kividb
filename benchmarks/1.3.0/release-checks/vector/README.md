@@ -89,7 +89,7 @@ The default worker count of 1.3.0 is 30 here (the CPUs minus 2). For comparison 
 
 ## Charts
 
-![comparison against 1.2.2](charts/comparison-vs-1.2.2.svg)
+![comparison against 1.2.2](charts/comparison-vs-1.2.2.png)
 ![q/s by worker count at 100 clients](charts/qps-by-worker-count.png)
 ![q/s vs recall, filtered h-and-m](charts/qps-vs-recall-h-and-m.png)
 ![q/s vs recall, dbpedia 100K](charts/qps-vs-recall-dbpedia-100K.png)

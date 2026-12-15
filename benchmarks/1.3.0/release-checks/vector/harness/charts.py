@@ -388,11 +388,20 @@ def regression_rows(runs):
     return rows
 
 
+def fit_percent_axis(ax, lows, highs, top_room=0.08):
+    """y limits that follow the data: every bar, whisker and value label stays inside the axes."""
+    lo = min(lows + [100.0])
+    hi = max(highs + [100.0])
+    span = max(hi - lo, 10.0)
+    floor = max(0.0, (lo - 0.06 * span) // 5 * 5)
+    ax.set_ylim(floor, hi + top_room * span + 0.06 * span)
+
+
 def chart_regression(runs, out):
     rows = regression_rows(runs)
     if not rows:
         return
-    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(11, 7.4), gridspec_kw={"height_ratios": [1.6, 1]})
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(11, 8.2), gridspec_kw={"height_ratios": [1.6, 1]})
     x = list(range(len(rows)))
     for off, key, e in ((-0.2, "a", BASE), (0.2, "b", CAND)):
         name, c, *_ = ENGINES[e]
@@ -403,12 +412,15 @@ def chart_regression(runs, out):
         ax.bar([i + off for i in x], ys, width=0.38, color=c, label=name,
                yerr=[[max(0, y - l) for y, l in zip(ys, lo)], [max(0, h - y) for y, h in zip(ys, hi)]], capsize=2,
                error_kw={"ecolor": "#333333", "lw": 0.8})
+    tops = []
     for i, r in zip(x, rows):
-        ax.text(i + 0.2, 100 * r["b"]["hi"] / r["a"]["median_rps"] + 0.4, f"{100 * r['ratio']:.0f}",
-                ha="center", va="bottom", fontsize=7)
+        top = max(100 * r["b"]["hi"] / r["a"]["median_rps"], 100 * r["ratio"])
+        tops.append(max(top, 100 * r["a"]["hi"] / r["a"]["median_rps"]))
+        ax.text(i + 0.2, top + 0.4, f"{100 * r['ratio']:.0f}", ha="center", va="bottom", fontsize=7)
+    fit_percent_axis(ax, [100 * min(r["a"]["lo"], r["b"]["lo"]) / r["a"]["median_rps"] for r in rows], tops)
     ax.set_xticks(x)
     ax.set_xticklabels([f"{SHORT[r['ds']]}\nef{r['ef']} c{r['par']}" for r in rows], fontsize=7, rotation=90)
-    ax.set_ylim(80, 112)
+    ax.set_xlim(-0.7, len(rows) - 0.3)
     ax.axhline(100, color="#555555", lw=0.8)
     ax.set_ylabel(f"q/s, % of {BASE_SHORT}'s median")
     ax.set_title(TITLES.get("comparison", "") + f"Search: every point, median of 3 passes (whiskers: the passes' min-max), as % of {BASE_SHORT}",
@@ -435,15 +447,15 @@ def chart_regression(runs, out):
         ax2.bar([i + off for i in x2], vals, width=0.38, color=c, label=name,
                 yerr=[[max(0, v - l) for v, (l, h) in zip(vals, err)], [max(0, h - v) for v, (l, h) in zip(vals, err)]],
                 capsize=2, error_kw={"ecolor": "#333333", "lw": 0.8})
-    for i, v in zip(x2, vb):
-        ax2.text(i + 0.2, v + 0.6, f"{v:.0f}", ha="center", va="bottom", fontsize=7)
+    for i, v, (l, h) in zip(x2, vb, eb):
+        ax2.text(i + 0.2, max(v, h) + 0.6, f"{v:.0f}", ha="center", va="bottom", fontsize=7)
+    fit_percent_axis(ax2, [l for l, h in ea + eb] + va + vb, [h for l, h in ea + eb] + va + vb)
     ax2.set_xticks(x2)
     ax2.set_xticklabels(labels, fontsize=7.5)
-    ax2.set_ylim(80, 112)
     ax2.axhline(100, color="#555555", lw=0.8)
     ax2.set_ylabel(f"% of {BASE_SHORT} (lower is better)")
     ax2.set_title(f"Ingest time and memory per vector, median of 3 loads (whiskers min-max), as % of {BASE_SHORT}", fontsize=11, loc="left")
-    fig.tight_layout()
+    fig.tight_layout(h_pad=2.5)
     save(fig, out, f"comparison-vs-{BASE_SHORT}.svg")
 
 

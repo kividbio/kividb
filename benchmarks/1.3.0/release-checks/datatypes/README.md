@@ -175,7 +175,7 @@ p99 latency: [100 B p16](svg.tar.gz), [100 B p1](svg.tar.gz),
 [100 B p16](svg.tar.gz), [100 B p1](svg.tar.gz),
 [2 KB p16](svg.tar.gz), [2 KB p1](svg.tar.gz).
 
-![Memory after loading each data type](charts/memory-by-type.svg)
+![Memory after loading each data type](charts/memory-by-type.png)
 
 ### Tables
 
