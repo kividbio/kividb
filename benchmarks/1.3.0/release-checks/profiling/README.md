@@ -135,7 +135,7 @@ range is the lowest and highest of the three rounds. The busiest thread and the 
 
 ### Where the CPU goes
 
-![CPU per request split by category](charts/cpu-per-request-split.svg)
+![CPU per request split by category](charts/cpu-per-request-split.png)
 
 **KiviDB 1.3.0, --threads 16**
 
@@ -212,7 +212,7 @@ range is the lowest and highest of the three rounds. The busiest thread and the 
 | other user space | 0.00 (0%) | 0.00 (0%) | 0.00 (0%) | 0.00 (0%) |
 | **total** | **15.13** | **3.10** | **14.44** | **2.73** |
 
-![Throughput during the windows](charts/ops-per-second.svg)
+![Throughput during the windows](charts/ops-per-second.png)
 
 | engine | get-p1 | get-p16 | set-p1 | set-p16 |
 |---|---:|---:|---:|---:|
@@ -308,3 +308,7 @@ load generator's CPU in the same window.
   `prof_ir.py`, `measure.sh`, `plaincmp.c`, `callgrind-redis.sh`).
 
 The charts and flamegraphs linked on this page that are not shown inline are packed, under their own file names, in [profiling/svg.tar.gz](svg.tar.gz).
+
+The charts shown on this page are PNG files; their SVG sources are in `svg.tar.gz` of this folder.
+
+The JSON summaries are packed with the raw data: `results-cb78c223/summary.json` is `raw/summary.json` in `results-cb78c223/raw.tar.gz`.

@@ -223,3 +223,5 @@ equal in all three; the only output that differs is the `vemb_text` class, as in
 
 Every resource group of the run (one per VM role, tagged with a `purpose` tag) is deleted with `az group delete`
 at the end; `az group exists` returns false for each.
+
+The JSON summaries are packed with the raw data: `results/summary.json` is `summary/summary.json` in `results/raw.tar.gz`.

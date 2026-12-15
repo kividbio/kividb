@@ -143,3 +143,5 @@ Six lines in `evidence/dh071/chk.log` read FAIL; one is the check 3 difference, 
 - `harness/`: the harness of the previous run with this run's changes: `env.sh` (images, operator commit), `dh071c.sh` (checks 3 and 8 end to end: `clean`, `old`, `make`, `new`, `holdstep`, `dist`, `back3`, `deny`, `c3c`, `check8`; the operator swap uses the released 0.7.1 images), `run-c3-rep.sh`, `run-c3-shd.sh`, `run-c3-seq.sh`, `dirhold.sh`, `dh071.sh`, `dh071b.sh`, `build.sh`, `runner*.sh`. Registry names are replaced with `<acr>`.
 - `results/raw.tar.gz`: the runner's work dir (`marks.log`, `events.log`, `operator.log`, `operator-final.log`, `pods-watch.log`, `pingall-shd.log`, track logs, `dh071-*.log`, `res/<scenario>-{stats,verify,timeline}.json`, `evidence/`), engine logs of the pods that were up at the end of each phase (`enginelogs/`, `enginelogs-dh/`), `summary.json`, `ENGINE.txt`. Unpack with `tar -xzf results/raw.tar.gz`.
 - `results/summary.json`, `results/tables.md`: the tables above.
+
+The JSON summaries are packed with the raw data: `results/summary.json` is `summary/summary.json` in `results/raw.tar.gz`.

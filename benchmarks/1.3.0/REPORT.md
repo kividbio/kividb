@@ -361,7 +361,7 @@ With 1.3.0's default worker count (30), two rows are below 1.2.2 beyond the spre
 | Valkey 9.1.3, io-threads 24 | 34.26 (16.91 / 17.42) | 17.39 (12.60 / 4.80) | 18.44 (16.55 / 1.89) | 2.70 (2.06 / 0.65) |
 
 
-![GET throughput by pipeline depth](charts/pipeline-depth.svg)
+![GET throughput by pipeline depth](release-checks/core/charts/pipeline-depth.png)
 
 #### Server CPU per request, 100 B (µs, total (user / kernel))
 

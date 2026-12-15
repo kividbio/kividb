@@ -207,3 +207,5 @@ Worker threads at start (recorded in `results/raw.tar.gz`, `engine.txt` of each 
 - `results/raw.tar.gz`: `tar xzf results/raw.tar.gz` unpacks to `raw/pair-a` (client data, including `loadtime.csv`), `raw/pair-a-threads32`, `raw/warefeats`, `raw/engine` (versions, SHAs, lscpu, VM creation logs), `raw/observations` (the three re-measurements).
 - `charts/`: as in the 1.2.1 suite, with labels 1.3.0 and 1.2.2.
 - `harness/`: the drivers; `harness/queue-a.txt` is the job list; `harness/make_readme.py` writes this file; `harness/obs_*.sh` are the re-measurements.
+
+The JSON summaries are packed with the raw data: `results/summary.json` is `summary/summary.json` in `results/raw.tar.gz`.

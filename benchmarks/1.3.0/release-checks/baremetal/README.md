@@ -195,3 +195,5 @@ The server is confined to 32 of 64 vCPUs, so 50% on the machine is every server 
 - `all.csv`: one row per scenario per round per build. `summary.json`: medians, ranges and differences. `cpu.csv`: CPU per round and machine.
 - `results/raw.tar.gz`: memtier text and JSON output and `summary.csv` per round (`raw/client-results/`), `vmstat` of each machine per round (`raw/server-vmstat/srvvm/`, and `*.vmstat` next to the client results), `launch.log` (start command, version and worker count of every server start), `run.log`.
 - `harness/`: `run-session.sh` (driver), `start-server.sh` (`DEFAULT_THREADS=1` leaves `--threads` off, and the script records the worker count started), `run-matrix.sh`, `stop-server.sh`, `summarize.py` (the kivi-benchmark scripts, not modified), `aggregate.py`, `user_data-server.sh`, `user_data-client.sh`.
+
+The JSON summaries are packed with the raw data: `summary.json` is `summary/summary.json` in `results/raw.tar.gz`; `results-cb78c223/session1-summary.json` is `summary/session1-summary.json` in `results-cb78c223/raw.tar.gz`; `results-cb78c223/session2-summary.json` is `summary/session2-summary.json` in `results-cb78c223/raw.tar.gz`.

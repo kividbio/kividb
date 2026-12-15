@@ -90,26 +90,26 @@ The default worker count of 1.3.0 is 30 here (the CPUs minus 2). For comparison 
 ## Charts
 
 ![comparison against 1.2.2](charts/comparison-vs-1.2.2.svg)
-![q/s by worker count at 100 clients](charts/qps-by-worker-count.svg)
-![q/s vs recall, filtered h-and-m](charts/qps-vs-recall-h-and-m.svg)
-![q/s vs recall, dbpedia 100K](charts/qps-vs-recall-dbpedia-100K.svg)
-![q/s vs recall, dbpedia 1M](charts/qps-vs-recall-dbpedia-1M.svg)
-![q/s vs recall, glove-25](charts/qps-vs-recall-glove-25.svg)
-![q/s by clients, filtered h-and-m](charts/qps-by-parallel-h-and-m.svg)
-![q/s by clients, dbpedia 100K](charts/qps-by-parallel-dbpedia-100K.svg)
-![q/s by clients, dbpedia 1M](charts/qps-by-parallel-dbpedia-1M.svg)
-![ingest time](charts/ingest-time.svg)
-![bytes per vector](charts/memory-per-vector.svg)
-![memory over time, h-and-m](charts/memory-over-time-h-and-m.svg)
-![memory over time, dbpedia 100K](charts/memory-over-time-dbpedia-100K.svg)
-![memory over time, dbpedia 1M](charts/memory-over-time-dbpedia-1M.svg)
-![memory over time, glove-25](charts/memory-over-time-glove-25.svg)
-![memory vs vectors, h-and-m](charts/memory-vs-vectors-h-and-m.svg)
-![memory vs vectors, dbpedia 100K](charts/memory-vs-vectors-dbpedia-100K.svg)
-![memory vs vectors, dbpedia 1M](charts/memory-vs-vectors-dbpedia-1M.svg)
-![memory vs vectors, glove-25](charts/memory-vs-vectors-glove-25.svg)
-![memory after delete, dbpedia 1M](charts/memory-after-delete-dbpedia-1M.svg)
-![MEMORY PURGE, dbpedia 1M](charts/memory-purge-dbpedia-1M.svg)
+![q/s by worker count at 100 clients](charts/qps-by-worker-count.png)
+![q/s vs recall, filtered h-and-m](charts/qps-vs-recall-h-and-m.png)
+![q/s vs recall, dbpedia 100K](charts/qps-vs-recall-dbpedia-100K.png)
+![q/s vs recall, dbpedia 1M](charts/qps-vs-recall-dbpedia-1M.png)
+![q/s vs recall, glove-25](charts/qps-vs-recall-glove-25.png)
+![q/s by clients, filtered h-and-m](charts/qps-by-parallel-h-and-m.png)
+![q/s by clients, dbpedia 100K](charts/qps-by-parallel-dbpedia-100K.png)
+![q/s by clients, dbpedia 1M](charts/qps-by-parallel-dbpedia-1M.png)
+![ingest time](charts/ingest-time.png)
+![bytes per vector](charts/memory-per-vector.png)
+![memory over time, h-and-m](charts/memory-over-time-h-and-m.png)
+![memory over time, dbpedia 100K](charts/memory-over-time-dbpedia-100K.png)
+![memory over time, dbpedia 1M](charts/memory-over-time-dbpedia-1M.png)
+![memory over time, glove-25](charts/memory-over-time-glove-25.png)
+![memory vs vectors, h-and-m](charts/memory-vs-vectors-h-and-m.png)
+![memory vs vectors, dbpedia 100K](charts/memory-vs-vectors-dbpedia-100K.png)
+![memory vs vectors, dbpedia 1M](charts/memory-vs-vectors-dbpedia-1M.png)
+![memory vs vectors, glove-25](charts/memory-vs-vectors-glove-25.png)
+![memory after delete, dbpedia 1M](charts/memory-after-delete-dbpedia-1M.png)
+![MEMORY PURGE, dbpedia 1M](charts/memory-purge-dbpedia-1M.png)
 
 Charts show the two KiviDB builds (1.3.0 default and 1.3.0 `--threads 32` where drawn, and 1.2.2); Redis and Dragonfly were not run.
 
@@ -142,3 +142,7 @@ No compiler ran on the server. Files: `results/tables.md` (every row), `results/
 - Differences from the 1.2.1 method: Ubuntu 24.04 / kernel 7.0 (the VM image the tooling provides) instead of 22.04 / 6.8; server and client are in separate resource groups and talk over public addresses instead of one proximity placement group and virtual network; absolute 1-client numbers are therefore not comparable with the 1.2.1 session, only the builds with each other.
 - Redis 8.10.x and Dragonfly were not run in this session.
 - The 1.3.0 filtered-search changes (TAG/NUMERIC index) are exercised by the h-and-m dataset only (a filtered 2048-d query set).
+
+The charts shown on this page are PNG files; their SVG sources are in `svg.tar.gz` of this folder.
+
+The JSON summaries are packed with the raw data: `results/summary.json` is `summary/summary.json` in `results/raw.tar.gz`.

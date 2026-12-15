@@ -125,3 +125,5 @@ Run on D4s_v5 VMs with the functional checks (`../functional/`, section "Expiry"
 ## Teardown
 
 Both virtual machines of this run were in one resource group, deleted after the run; `az group exists` returns false for it.
+
+The JSON summaries are packed with the raw data: `summary.json` is `summary/summary.json` in `results/raw.tar.gz`.

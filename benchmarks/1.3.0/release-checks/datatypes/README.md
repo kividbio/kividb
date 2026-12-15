@@ -162,13 +162,13 @@ is also the size of the difference between two sessions of the same build.
 
 ## Results
 
-![100 B, pipeline 16](charts/throughput-100B-p16.svg)
+![100 B, pipeline 16](charts/throughput-100B-p16.png)
 
-![100 B, pipeline 1](charts/throughput-100B-p1.svg)
+![100 B, pipeline 1](charts/throughput-100B-p1.png)
 
-![2 KB, pipeline 16](charts/throughput-2048B-p16.svg)
+![2 KB, pipeline 16](charts/throughput-2048B-p16.png)
 
-![2 KB, pipeline 1](charts/throughput-2048B-p1.svg)
+![2 KB, pipeline 1](charts/throughput-2048B-p1.png)
 
 p99 latency: [100 B p16](svg.tar.gz), [100 B p1](svg.tar.gz),
 [2 KB p16](svg.tar.gz), [2 KB p1](svg.tar.gz). kvrocks against KiviDB and Redis:
@@ -417,7 +417,7 @@ range from 0.72M to 1.39M in this session (the first session had 1.2.2 at about 
 gap that repeats, inside the spread. The 100-B LPOP row is +12% and ZADD +9%, both inside the spread. The other
 rows (hashes, sets, counters) are from the first session; the controls above show them unchanged.
 
-![1.3.0 against 1.2.2](charts/vs-1.2.2.svg)
+![1.3.0 against 1.2.2](charts/vs-1.2.2.png)
 
 **Default worker count.** The default (30 workers on this 32-vCPU server) matches `--threads 32` on every row within the
 spreads, with lower p99.9 on pipeline-16 rows (0.6-1.0 ms against 0.9-1.8 ms on most 100-B rows). The 2-KB pipeline-16
@@ -453,3 +453,5 @@ server CPU and memory files, the logs and `summary/` (`summary.csv`, `runs.csv`,
 generated tables). `results/*.csv` are copies of those. `results/controls.csv` compares the control rows of the two sessions; the second session's control runs are in the archive under `raw/controls-recheck`. The VMs of both sessions were deleted when the data was copied off.
 
 The charts and flamegraphs linked on this page that are not shown inline are packed, under their own file names, in [datatypes/svg.tar.gz](svg.tar.gz).
+
+The charts shown on this page are PNG files; their SVG sources are in `svg.tar.gz` of this folder.

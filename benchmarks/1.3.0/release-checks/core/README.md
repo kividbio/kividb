@@ -90,7 +90,7 @@ Files: [results-cb78c223/](results-cb78c223/): `tables.md` (the layout of the re
 - **MGET of 10 keys**: KiviDB 1.11M commands/s (client-bound), Garnet 762K, Dragonfly 571K. **MSET of 10 keys**: Garnet 711K, KiviDB 591K, Dragonfly 543K. KiviDB's MSET p99 is 3.29 ms against Garnet's 5.70 ms; Garnet's p50 is lower (1.28 against 2.01 ms).
 - **Where the CPU goes** ([I/O batching or command execution?](#io-batching-or-command-execution)): at pipeline 1 about four fifths of KiviDB's server CPU per request is kernel time (16.6 of 20.9 µs); at depth 64 it is 0.79 of 1.94 µs.
 
-![100 B throughput](charts/throughput-100.svg)
+![100 B throughput](charts/throughput-100.png)
 
 ## Hardware and setup
 
@@ -302,7 +302,7 @@ The same GET at 100 B, 300 connections, at four pipeline depths, with the server
 | Valkey 9.1.3, io-threads 24 | 34.26 (16.91 / 17.42) | 17.39 (12.60 / 4.80) | 18.44 (16.55 / 1.89) | 2.70 (2.06 / 0.65) |
 
 
-![GET throughput by pipeline depth](charts/pipeline-depth.svg)
+![GET throughput by pipeline depth](charts/pipeline-depth.png)
 
 ### Server CPU per request, 100 B (µs, total (user / kernel))
 
@@ -350,7 +350,7 @@ The same GET at 100 B, 300 connections, at four pipeline depths, with the server
 - [pipeline-depth.svg](charts/pipeline-depth.svg): GET throughput by pipeline depth.
 - [against-1.2.2.svg](charts/against-1.2.2.svg): every round of 1.3.0 and 1.2.2 as a share of 1.2.2's median.
 
-![1.3.0 against 1.2.2](charts/against-1.2.2.svg)
+![1.3.0 against 1.2.2](charts/against-1.2.2.png)
 
 ## Caveats
 
@@ -365,3 +365,5 @@ The same GET at 100 B, 300 connections, at four pipeline depths, with the server
 The harness is in [harness/](harness/README.md): `create-vms.sh`, `setup-server.sh`, `setup-client.sh`, `fetch-kividb.sh`, `engine.sh`, `sample.sh`, `run-suite.sh`, `run-all.sh`, and `summarize.py`, `tables.py`, `charts.py`. All raw output (memtier JSON and histograms, CPU samples, suite logs, launch log) and the summary (`runs.csv`, `summary.csv`, `summary.json`) are in [results/raw.tar.gz](results/raw.tar.gz).
 
 The charts and flamegraphs linked on this page that are not shown inline are packed, under their own file names, in [core/svg.tar.gz](svg.tar.gz).
+
+The charts shown on this page are PNG files; their SVG sources are in `svg.tar.gz` of this folder.
