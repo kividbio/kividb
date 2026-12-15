@@ -629,6 +629,47 @@ fn wait_cluster_ok(nodes: &[&Node], known: usize) {
     panic!("timed out after 30s waiting for: cluster to converge\n{seen}");
 }
 
+/// Wait until the config epochs of a cluster formed by [`form_cluster_of`]
+/// (every node at 0, each epoch taken on a collision) are settled: every
+/// node in `nodes` lists the same nodes, each as a master or a replica
+/// alike, and the same config epoch for each master, and no two masters
+/// share one. A collision can come no more then: a fresh node that joins as
+/// a master at epoch 0 and then becomes a replica (`add_replica`) can still
+/// move a master at 0 to a new epoch, unannounced until its next heartbeat.
+fn wait_epochs_settled(nodes: &[&Node]) {
+    let view = |n: &Node| -> Vec<(String, bool, String)> {
+        let mut rows: Vec<(String, bool, String)> = n
+            .conn()
+            .cmd(&["CLUSTER", "NODES"])
+            .text()
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(' ').collect();
+                let master = f.get(2)?.split(',').any(|x| x == "master");
+                let epoch = if master { f.get(6)?.to_string() } else { String::new() };
+                Some((f[0].to_string(), master, epoch))
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    wait_until(
+        "every node to list the same distinct config epochs",
+        Duration::from_secs(30),
+        || {
+            let first = view(nodes[0]);
+            let mut epochs: Vec<&String> =
+                first.iter().filter(|r| r.1).map(|r| &r.2).collect();
+            let masters = epochs.len();
+            epochs.sort();
+            epochs.dedup();
+            epochs.len() == masters
+                && first.len() == nodes.len()
+                && nodes[1..].iter().all(|n| view(n) == first)
+        },
+    );
+}
+
 /// Attach a fresh node as a replica of `master` and wait for it to sync.
 fn add_replica(cluster: &[Node], master: &Node) -> Node {
     add_replica_with_env(cluster, master, &[])
@@ -10530,6 +10571,11 @@ fn a_replica_holds_the_slots_of_two_takeovers_that_end_in_the_other_order() {
     {
         let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
         wait_cluster_ok(&all, all.len());
+        // The first takeover is to take the slots at the epoch it reserves:
+        // a master still to move on a collision could reach that epoch
+        // meanwhile, and the takeover would be refused and tried again, its
+        // next marker held back with the stream below.
+        wait_epochs_settled(&all);
     }
     set_pause_timeout(&[&nodes[0], &nodes[1], &nodes[2]], "30000");
     let dst_id = nodes[1].id();
