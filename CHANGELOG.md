@@ -800,6 +800,28 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **An atomic slot migration holds client writes on the source for a few
+  milliseconds at a time while it captures the slots.** The first cut
+  through the write stream attaches the tap and lists the keys' names: that
+  hold grows with the number of keys (119 ms for 524,288 keys). The values
+  are then copied in rounds of at most 1,024 keys or 4 ms, each with writes
+  held, and sent between rounds. One large key, or a time series with the
+  series its compaction rules link it to, is copied in one hold, and each
+  round's cut waits for the writes in flight (a long script lengthens it).
+  A write of a key not copied yet is in its copy; a write naming several
+  keys, some not copied yet, is left out and the keys it names are copied
+  again. Every round copies keys not copied yet, so they run out; once the
+  keys left stop going down for 8 rounds, or the keys copied again outlast
+  the others by 64 rounds, one last hold copies every key left.
+  `capture_pause_ms` in `CLUSTER MIGRATION STATUS` is the longest single
+  hold; `write_pause_ms` adds up every hold. 1 GB in one slot on an Azure
+  `Standard_D4s_v5`, longest hold of client writes, 1.2.2 / now: hashes
+  68 / 4 ms, sets 23 / 4, sorted sets 52 / 4, packed lists 36 / 4, plain
+  lists 21 / 4, strings 662 / 119 ms;
+  the source's peak RSS during the move stays within 80 MB of where it
+  starts (1.2.2: about 1 GB more). Method and numbers in
+  `benchmarks/1.3.0/migration-write-pause/`.
+
 - **Lists of elements over 1 KB take their elements' blocks from the value
   slabs.** An element a list keeps in a block of its own (any element of a
   list that holds one over 1,024 bytes) takes a block of the slabs' list
