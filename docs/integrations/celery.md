@@ -3,7 +3,7 @@
 Celery works on KiviDB as its broker (kombu's Redis transport) and as its result backend. It needs the
 `-lua` image, and on 1.2.0 only, the result backend on RESP2:
 
-1. **Use the `-lua` image** (`kividb/kividb:v1.2.0-lua`). kombu's Redis transport runs Lua scripts
+1. **Use the `-lua` image** (`kividb/kividb:v1.3.0-lua`). kombu's Redis transport runs Lua scripts
    (`EVALSHA`) for its queue bindings and its unacked-message lock, so a worker can't even start on the
    default image. It exits with `Unrecoverable error: ResponseError` ("this build of KiviDB has no Lua").
    Celery 5.7's chords also count their results with a Lua script.
@@ -38,7 +38,7 @@ The harness, the commands, the pins and the JUnit files are in
 ## Run KiviDB
 
 ```bash
-docker run -d -p 6380:6380 kividb/kividb:v1.2.0-lua --protected-mode no --aof
+docker run -d -p 6380:6380 kividb/kividb:v1.3.0-lua --protected-mode no --aof
 ```
 
 `--aof` keeps queued tasks across a restart. (Passing your own flags replaces the image's default

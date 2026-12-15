@@ -112,9 +112,12 @@ you).
 - a systemd unit, `kividb.service`, which runs the server as the `kividb`
   system user, with the unit's sandboxing (`ProtectSystem=strict` and the
   rest; see `packaging/kividb.service`);
-- `/etc/kividb/kividb.conf`, which listens on `127.0.0.1:6380` only and turns
-  the [startup update check](UPDATE_CHECK.md) off, since the package manager
-  does upgrades. It is a configuration file: an upgrade keeps your changes;
+- `/etc/kividb/kividb.conf`, which listens on port 6380 of loopback only
+  (`bind 127.0.0.1 -::1`: `127.0.0.1`, and `::1` where the host has IPv6) and
+  turns the [startup update check](UPDATE_CHECK.md) off, since the package
+  manager does upgrades. The unit starts the server with
+  `--configfile /etc/kividb/kividb.conf`, so `CONFIG REWRITE` can write it. It
+  is a configuration file: an upgrade keeps your changes;
 - `/var/lib/kividb`, where the snapshot, the AOF and `nodes.conf` live.
 
 Installing enables and starts the unit:
@@ -216,7 +219,7 @@ uses them (BullMQ and Sidekiq, for example) stops working, so stop those
 first. The libraries stored with `FUNCTION LOAD` are kept as they are: the
 default build writes them into its own snapshots, so after swapping back to
 `kividb-full` they are there again. Scripts loaded with `SCRIPT LOAD` are
-saved by neither build, as in Redis; clients load them again. One case loses
+saved by neither build, as in Redis; clients load them again. One case drops
 libraries: with `appendonly yes`, after `kividb-full` stopped without its
 final snapshot (it crashed, or was killed), the libraries loaded since its
 last snapshot are only in the AOF, as `FUNCTION LOAD` commands the default
@@ -323,14 +326,14 @@ docker pull kividb/kividb:latest
 docker pull ghcr.io/kividbio/kividb:latest
 ```
 
-`latest`, `1.2` and version tags such as `v1.2.0` are the default variant; `v1.2.0-lua`,
-`v1.2.0-tls` and `v1.2.0-full` are the others. Images are built for `amd64` and `arm64`.
+`latest`, `1.3` and version tags such as `v1.3.0` are the default variant; `v1.3.0-lua`,
+`v1.3.0-tls` and `v1.3.0-full` are the others. Images are built for `amd64` and `arm64`.
 
 ```bash
 docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb
 ```
 
-The `-v kividb-data:/home/kividb` flag mounts a named volume where KiviDB keeps its data (`/home/kividb`, the image's working directory), so it survives the container being removed and recreated. Without it, the data is lost with the container.
+The `-v kividb-data:/home/kividb` flag mounts a named volume where KiviDB keeps its data (`/home/kividb`, the image's working directory), so it survives the container being removed and recreated. Without it, the data goes when the container is removed.
 
 A container is reached through its network, never from loopback, so the image's default
 command is `--protected-mode no`. **Arguments you pass replace that default**, which turns
@@ -369,7 +372,7 @@ To keep the data in a host directory instead, create it owned by UID 1000 first
 directory Docker creates for a bind mount belongs to root, and the server stops with
 `Permission denied` when it opens `appendonly.aof`.
 
-With `--aof`, every write is appended to `appendonly.aof`, so a crash loses at most about the
+With `--aof`, every write is appended to `appendonly.aof`, so a crash costs at most about the
 last second of writes (the fsync interval) rather than everything since the last snapshot.
 On startup the snapshot (`dump.kdb`) is loaded first, and the AOF, which holds the writes
 made since that snapshot, is replayed on top of it; see
@@ -426,8 +429,8 @@ It is already off when `CI` is set, and in the apt and dnf packages.
 ### Debugging a container without a shell
 
 The image is distroless: it has the `kividb` binary and nothing else, so there is no shell,
-no `redis-cli` and no `ps` inside. That's on purpose: the tools in a full base image kept
-showing up in vulnerability scans, and KiviDB uses none of them. Debug from outside instead:
+no `redis-cli` and no `ps` inside. That's on purpose: a full base image brings tools
+KiviDB does not use, each one more to keep up to date. Debug from outside instead:
 
 - **Logs** go to standard output: `docker logs <name>`, `kubectl logs <pod>`.
 - **Run commands** from a client in another container on the same network:
@@ -457,7 +460,7 @@ production).
 Release binaries for Linux (x86_64, aarch64) and macOS (Apple silicon, Intel) are published
 on [GitHub Releases](https://github.com/kividbio/kividb/releases). The `latest/download`
 links below always resolve to the newest release; replace `latest/download` with
-`download/v1.2.0` to pin a version.
+`download/v1.3.0` to pin a version.
 
 ```bash
 # Linux x86_64

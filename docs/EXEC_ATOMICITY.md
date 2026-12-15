@@ -14,12 +14,15 @@ for the commands in flight to finish, and hold new ones back until they are
 done. That is the guarantee Redis gives by having one thread.
 
 With `lua-parallel-scripts yes` (the default), a script whose `KEYS` all
-carry one hash tag, once the server has seen it to be quick, takes the gate
-shared plus a lock for its tag instead. It is held to keys of that tag, and
-commands on that tag wait for it, so to every other client it is still one
-step. Scripts with no keys, untagged keys or keys of two tags, and a
-script's first run, go alone as above. [SCRIPTS.md](SCRIPTS.md) has the
-details.
+carry a hash tag (one or several), once the server has seen it to be quick,
+takes the gate shared plus a lock for each of its tags instead. It is held to
+keys of those tags, and commands on those tags wait for it, so to every other
+client it is still one step. A script whose `KEYS` all lack a tag takes the
+gate shared plus a lock for each key instead, when its text shows that it
+keeps to them. Other scripts (no keys, a mix of tagged and untagged keys, a
+script that builds key names or names its commands by a variable), functions,
+scripts inside `MULTI`/`EXEC`, and a script's first run, go alone as above.
+[SCRIPTS.md](SCRIPTS.md) has the details.
 
 What it means for clients:
 
@@ -35,6 +38,16 @@ What it means for clients:
   as in Redis. A command that blocks (`BLPOP` and the like) does not hold
   the gate while it waits, and inside a transaction or a script does not
   wait at all.
+* A transaction runs at one time, as in Redis: `EXEC` takes the clock once,
+  when it starts, and every expiry decision in it uses that time (reads,
+  `TTL`, `PTTL`, `EXPIRETIME` and their hash field forms, `EX` and `PX`), so
+  a key whose deadline falls while it runs is found by all its commands or
+  by none. `TIME` does not move inside it.
+* On a node that is moving a slot, `EXEC` routes its queue once, as one
+  command, with the keys as they are before any of it runs; a queue whose
+  keys are only partly on the node is refused whole with `-TRYAGAIN`, and one
+  none of whose keys is left on the source with `-ASK`. `ASKING` sent before
+  `MULTI` covers the whole transaction, until `EXEC` or `DISCARD`.
 
 Tests: `tests/transaction.rs` (a reader never sees a transfer half done; a
 write from outside cannot slip past `WATCH`), and in the e2e suite
@@ -86,6 +99,13 @@ transactions**: an `EXEC` whose transaction watches keys holds a lock from
 before it checks whether a watched key was modified until its last queued
 command has run, so of two transactions racing on the same watched key the
 second always sees the first one's write and returns nil.
+
+A `WATCH` fails when a watched key really changes, as in Redis: a key that
+had already expired when it was watched, and is then deleted, changes
+nothing (on a replica too), and an `SINTERSTORE`, `SUNIONSTORE` or
+`SDIFFSTORE` with an empty result into a destination that is not there does
+not fail a watch on it. A key that was alive when watched and has expired
+since is a change. A replica's full sync breaks the watches on its keys.
 
 ## The defect this replaced
 

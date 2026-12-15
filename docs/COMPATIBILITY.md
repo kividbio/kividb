@@ -407,8 +407,8 @@ other files:
     (`@p:(a b)=>{…}`) does not score as Redis does; the text of a syntax
     error and its offset differ.
   - After a document with a `PHONETIC` field is changed or deleted, Redis
-    keeps counting it in the frequency of the code term until its garbage
-    collection has run, so scores differ until then; here the count is
+    keeps counting it in the frequency of the code term until its index
+    cleanup has run, so scores differ until then; here the count is
     exact.
   - `FT.SEARCH RETURN` shows a NUMERIC field as it was stored (Redis writes
     it as a double) and a `KNN` distance as the shortest text of a 32-bit
@@ -605,7 +605,7 @@ other files:
   shown; Redis, with one thread, has no such moment. `AUTH` and `HELLO …
   AUTH` are not shown at all (Redis shows them with the password as
   `(redacted)`). Up to 1.2.2 a monitor that fell 4,096
-  lines behind lost lines without a word: with four connections sending at
+  lines behind dropped lines without a word: with four connections sending at
   full speed, half or more of what they sent.
 - A replica doesn't enforce `maxmemory` on what its master sends. A replica
   of a KiviDB master older than 1.1.3 expires keys by its own clock (such a

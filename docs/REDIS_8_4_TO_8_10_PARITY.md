@@ -2,7 +2,7 @@
 
 An account of the Redis open-source release notes from 8.4 to 8.10 against
 KiviDB: what is implemented, what behaves differently from before as a
-result, what was found broken and fixed on the way, and what is not
+result, what was corrected on the way, and what is not
 implemented. Redis 8.8's commands are covered in more detail in
 `docs/REDIS_8_8_COMMANDS.md`; syntax for everything is in `COMMANDS.md`.
 
@@ -20,7 +20,7 @@ counterpart here and are left out.
 | `MSETEX` | |
 | `XREADGROUP … CLAIM min-idle-time` | Idle pending entries and new entries in one read. |
 | `CLUSTER MIGRATION` — atomic slot migration | `IMPORT`, `STATUS`, `CANCEL`. See "Atomic slot migration" below. |
-| `FT.HYBRID` | Present before this work; not re-audited against 8.4's options. |
+| `FT.HYBRID` | Answers as Redis 8.10 does (`total_results`, `results`, `warnings`, `execution_time`; a map under RESP3), takes `SCORER`, `COMBINE RRF` and `LINEAR`, `FILTER`, `RANGE`, `TIMEOUT` and `FORMAT`, so redis-py's and RedisVL's `HybridQuery` read it. Refused in a cluster of more than one master. |
 
 ### Redis 8.6
 
@@ -140,7 +140,7 @@ destination takes the slots at an epoch above it.
 ## JSON
 
 The path engine was replaced. Before, a path could be made of names, indexes,
-`*` and `..`; anything else was silently mis-read. Now paths are parsed, and a
+`*` and `..`; anything else was read as something it was not. Now paths are parsed, and a
 path that cannot be parsed is an error.
 
 Supported: bracket notation with quoted names, negative indexes, unions,
@@ -160,8 +160,8 @@ does.
 
 * A JSONPath (`$…`) is answered for every match by every command.
   `JSON.ARRAPPEND`, `ARRINSERT`, `ARRTRIM`, `ARRINDEX`, `ARRPOP`, `STRAPPEND`,
-  `DEBUG MEMORY` and `RESP` used to answer for the first match with a bare
-  value; they now return an array with one entry per match.
+  `DEBUG MEMORY` and `RESP` answer an array with one entry per match, as
+  Redis does; before, they answered for the first match with a bare value.
 * `JSON.GET key $.missing` returns `[]`, not nil. With a legacy path that
   matches nothing it is an error.
 * `JSON.MGET` with a JSONPath returns each key's matches as a JSON array.
@@ -170,23 +170,22 @@ does.
 * `JSON.TOGGLE` with a legacy path returns `"true"` / `"false"`.
 * A command given no path uses the legacy root, so `JSON.ARRLEN key`,
   `JSON.OBJLEN key`, `JSON.TYPE key` return a plain value.
-* Objects keep their members in insertion order (they used to be sorted by
+* Objects keep their members in insertion order (before, they were sorted by
   name). This shows in `JSON.GET`, `JSON.OBJKEYS` and `$~`.
 * `JSON.SET` on a key holding another type is an error (`Existing key has wrong
-  Redis type`, as RedisJSON answers); it used to
-  replace the key.
-* `JSON.GET` understands `INDENT`, `NEWLINE` and `SPACE`; they used to be
-  taken for paths.
+  Redis type`, as RedisJSON answers); before, it replaced the key.
+* `JSON.GET` understands `INDENT`, `NEWLINE` and `SPACE`; before, they were taken
+  for paths.
 
 **Keys and blocking**
 
 * A list, set, sorted set, hash or vector set that loses its last element is
-  deleted. It used to remain as an empty key — answering `EXISTS` and `TYPE`,
+  deleted. It remained as an empty key — answering `EXISTS` and `TYPE`,
   listed by `KEYS`, counted by `DBSIZE`, saved and replicated.
 * `LPUSH` / `RPUSH` / `ZADD` return the length (or count) with every element
   in, also when a client was blocked on the key.
 * `SUNION`, `SINTER`, `SDIFF`, `SINTERCARD` and their `STORE` forms reply
-  `WRONGTYPE` for a key that is not a set; they used to treat it as empty.
+  `WRONGTYPE` for a key that is not a set; they treated it as empty.
 * A blocked client receives the element its command asks for, and clients are
   served in the order they blocked. See "Fixed along the way".
 
@@ -246,14 +245,14 @@ does.
   >= 3` **and** a smaller `qbuf`; the idle half is met, the shrink half is not,
   and it fails on io_uring alone. The second failure, `… with fat argv`, is a
   knock-on of the first — the first test fails before closing its
-  `test_client`, and `client_query_buffer` then reads that stale entry — not a
-  missing feature. See `docs/REDIS_TEST_SUITE.md`.
+  `test_client`, and `client_query_buffer` then reads that earlier entry. See
+  `docs/REDIS_TEST_SUITE.md`.
 
 ## Fixed along the way
 
-Defects found while doing the above. None is specific to an 8.x feature.
+Corrections made while doing the above. None is specific to an 8.x feature.
 
-* **Blocked pops could take the wrong element, and replicas diverged.** A push
+* **Blocked pops take the element Redis gives them, and replicas agree.** A push
   handed its first element straight to a blocked client. `BRPOP` against
   `RPUSH k a b` therefore returned `a` (Redis: `b`), `BZPOPMIN` the first
   member added rather than the lowest — and the replica, which received the
@@ -269,11 +268,11 @@ Defects found while doing the above. None is specific to an 8.x feature.
   (0 in 40 after the fix). An `EXEC` with watched keys now holds a lock from
   its check to its last command. A plain write from outside a transaction can
   still land in that window; see `docs/EXEC_ATOMICITY.md`.
-* **Writes could be applied to the wrong database downstream.** The write
+* **Writes reach the right database downstream.** The write
   stream marks a change of database with a `SELECT`; with one client writing
   to db 0 and another to db 3, a write could be queued behind the other
   client's `SELECT` and a replica, an AOF replay or a restored backup put the
-  key in the wrong database. From the first time a client selects a database
+  key in another database. From the first time a client selects a database
   other than 0, each write is sent with its own `SELECT` in one piece. Servers
   that only use db 0, and every cluster node, are unaffected and pay nothing.
 * **`CONFIG SET slowlog-log-slower-than` did not reach connections that were
@@ -298,8 +297,8 @@ Defects found while doing the above. None is specific to an 8.x feature.
 * **Relative TTLs restarted on AOF replay, and expired late on replicas.**
   They were logged as typed. `EXPIRE key -1` and `PEXPIRE key 0`, which
   delete the key, were not propagated at all.
-* **`ZUNIONSTORE` / `ZINTERSTORE … WEIGHTS`** applied weights to the wrong
-  sets once the inputs had been reordered by size.
+* **`ZUNIONSTORE` / `ZINTERSTORE … WEIGHTS`** applied weights to other
+  sets than the ones they were given for once the inputs had been reordered by size.
 * **`WATCH`** was dirtied only by a write to a command's first argument: a
   write to `b` by `MSET a 1 b 2`, or by `RENAME a b`, did not abort a
   transaction watching `b`.
@@ -331,11 +330,11 @@ and `SemanticCache` paths run against it unchanged.
 
 Beyond the report:
 
-* **`ON JSON` indexes work.** They used to be created and index nothing. A
+* **`ON JSON` indexes work.** Before, they were created and indexed nothing. A
   schema field is a JSONPath; documents are indexed as they are written by
   any `JSON.*` command, on replicas and on replay as well, and when an index
   is created over documents that are already there.
-* **A hash with a field TTL is still a document.** It used to drop out of
+* **A hash with a field TTL is still a document.** Before, it dropped out of
   every query when one of its fields was given a TTL.
 * **`FT.AGGREGATE`**: `REDUCE COLLECT` (8.8) with its in-group `SORTBY`,
   `LIMIT` and `DISTINCT`; `STDDEV`, `QUANTILE`, `RANDOM_SAMPLE`,
@@ -346,7 +345,7 @@ Beyond the report:
   the query and returns it with its profile; **`FT.CONFIG`** reads and sets
   the engine's settings. All three were stubs.
 * **Synonym groups and dictionaries are saved** in snapshots and sent in a
-  full sync. They used not to survive a restart.
+  full sync. Before, they did not survive a restart.
 * The tokenizer splits where Redis's does, and a backslash keeps the next
   character in the word (`users\.u_1` is one word), in a document and in a
   query. An index can have its own `STOPWORDS`, and `FT.ALTER` covers
@@ -361,13 +360,13 @@ Beyond the report:
   `OBJECT FREQ`. The limit is on allocated memory (`used_memory`), which the
   server's allocator now counts; commands that free memory are not refused
   at the limit, and neither is the replay of the append-only file at startup
-  (a server over its limit used to come up empty).
-* **Pub/Sub does not lose messages.** Subscribers used to be fed through
-  1024-message buffers per channel and silently lost whatever they fell
-  further behind than that. Each has one queue now, in publish order across
+  (before, a server over its limit came up empty).
+* **Pub/Sub keeps every message, in order.** Subscribers were fed through
+  1024-message buffers per channel, and one that fell further behind than
+  that missed messages without a word. Each has one queue now, in publish order across
   its channels; one that falls too far behind is disconnected (32 MB, or 8 MB
   for 60 s). A RESP2 connection that unsubscribes from everything is an
-  ordinary connection again — it used to be closed.
+  ordinary connection again; before, it was closed.
 * **Keys expire on time.** The background task visited one database in
   sixteen each tenth of a second; a key waited up to 1.6 s after its TTL to
   be deleted and announced. It now goes round all of them each cycle, within
@@ -396,7 +395,7 @@ Beyond the report:
 * With clients blocked on a key in both `BLPOP` and `BRPOP`, and pushes
   arriving faster than the blocked clients are scheduled, a `BRPOP` may take a
   later element than Redis would give it. Order of service is unaffected, and
-  nothing is lost or delivered twice.
+  nothing is delivered twice or not at all.
 * `OBJECT IDLETIME` is `0` under `noeviction` and the policies that do not go
   by use unless `key-access-tracking yes` is set: keys are watched only when
   a policy needs it, so that the default costs a command nothing. Redis always
@@ -406,8 +405,9 @@ Beyond the report:
   except under a KiviDB master older than 1.1.3, which sends none: there it
   expires keys by its own clock, as every replica did before 1.1.3. Both hold
   the same absolute expiry times, so they agree to within their clocks.
-* A replica does not enforce `maxmemory` on what its master sends it (Redis's
-  `replica-ignore-maxmemory yes`, which cannot be turned off here).
+* A replica does not enforce `maxmemory` on what its master sends it, and
+  evicts nothing itself (Redis's `replica-ignore-maxmemory yes`, which cannot
+  be turned off here); its `maxmemory` and policy apply once it is promoted.
 * On a JSON index, a NUMERIC path that selects several numbers indexes the
   first; `RETURN` gives the first match of a path (dialect 2), not the array
   of all matches (dialect 3).

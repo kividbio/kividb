@@ -2,7 +2,7 @@
 
 KiviDB implements **Redis Stack–compatible** search and vector commands, so existing clients
 and tutorials largely work unchanged. Use them for **full-text (BM25)**, **tags / numerics**,
-and **vector ANN** (FLAT or **HNSW**) on hash fields.
+and **vector ANN** (FLAT or **HNSW**) on hash fields and JSON documents.
 
 ## Quick start
 
@@ -24,6 +24,87 @@ redis-cli -p 6380 FT.SEARCH idx '*=>[KNN 10 @vec $q]' PARAMS 2 q <blob> DIALECT 
 ```
 
 The full command surface, filters, hybrid search and edge cases are in **[COMMANDS.md](../COMMANDS.md)** (search for `FT.CREATE`, `FT.SEARCH`, `FT.HYBRID`, and so on).
+
+## Query dialect
+
+A query that names no `DIALECT` is read in the default dialect, as in Redis:
+**1**. `search-default-dialect` (`CONFIG SET`, the configuration file) or
+`FT.CONFIG SET DEFAULT_DIALECT` changes it. The dialects read `-` and `~`
+differently: in dialect 1 they take the rest of the query as their operand
+(up to a `)`), so `-red apple` is not (`red apple`) and `~red apple` is an
+optional `red apple`; from dialect 2 on, `-red apple` is `apple` without
+`red`. The shape clauses of `GEOSHAPE` fields need `DIALECT 2` or later.
+Clients that send `DIALECT 2` (RedisVL, LangChain) read their queries the
+same whatever the default. In a cluster, the node that is asked tells the
+others which dialect it read the query in.
+
+## Index options
+
+- **`FILTER <expr>`** in `FT.CREATE` (`ON HASH` and `ON JSON`) restricts the
+  index to the documents the expression accepts. It is held through the first
+  scan, live writes (`HSET`, `JSON.SET`), `FT.ALTER`, `RENAME`, `COPY`,
+  `RESTORE`, expiry, snapshots and AOF rewrites. `FT.INFO` shows it as
+  `filter` under `index_definition`. The expression is the one `FT.AGGREGATE`
+  takes in `FILTER` and `APPLY`.
+- **`NOFREQS`** counts a word once in a document however often it is in it,
+  for every scorer; the document's length and the TFIDF norm are the real
+  ones. `FT.INFO` lists it under `index_options`, and snapshots keep it. An
+  index made before 1.3.0 with `NOFREQS` keeps counting frequencies when it
+  is loaded from a snapshot until it is made again.
+- **`PHONETIC dm:en`, `dm:fr`, `dm:pt` and `dm:es`** on a TEXT field also index
+  each word of `MIN_PHONETIC_TERM_LEN` bytes (3) or more under its Double
+  Metaphone code, as Redis does. A query word on such a field is looked for
+  as the word, as its code and as its stem, so `jon` finds `John`.
+  `$phonetic: false` in a clause turns it off for that clause.
+
+## `GEO` fields
+
+`FT.CREATE ... SCHEMA loc GEO` indexes points. A hash field holds
+`"lon,lat"`; a JSON field holds a string of that form or an array of them. A
+query is `@loc:[lon lat radius unit]` (`m`, `km`, `mi` or `ft`), or
+`GEOFILTER loc lon lat radius unit` on `FT.SEARCH`, several of which narrow
+the query together. A point is found as `GEOSEARCH ... BYRADIUS` finds a
+member of a geo key. A document whose `GEO` field holds no point is left out
+of the index (every field of it), and each such write is counted in
+`FT.INFO`'s `hash_indexing_failures`, with the last error and key under
+`Index Errors`. `SORTBY` on a `GEO` field is refused.
+
+## `INFIELDS`
+
+`FT.SEARCH ... INFIELDS n field ...` makes the query's text clauses look only
+in the fields named (by the name `AS` gave them). A clause's own fields are
+narrowed too (`@title:x` with `INFIELDS 1 body` matches nothing), a name that
+is not a TEXT field of the index is no field to look in rather than an error,
+`INFIELDS 0` is every field, and the last `INFIELDS` given counts. Tag,
+numeric and vector clauses are not affected.
+
+## FLAT indexes: the int8 first pass
+
+`CONFIG SET search-flat-int8 yes` (off by default) gives a `FLAT` vector field
+of 256 dimensions or more an int8 copy of its vectors (rotated, one scale a
+vector, made off the write path by one thread). A scan of 1,024 candidates or
+more then measures a candidate exactly only when its bound could beat the
+k-th held, so the reply is the exact scan's. The copy adds about a quarter of
+the `FLOAT32` vectors' memory. `FT.INFO` shows it under `flat_int8_indexes`.
+x86_64 only.
+
+## Replies
+
+- `FT.AGGREGATE` and `FT.HYBRID` write numbers as Redis does: an integer when
+  the number is one, else 12 significant digits (`2.5`, not `2.500000`); a
+  reducer with nothing to work on gives `nan`, and `QUANTILE` is the value at
+  rank `ceil(q * n)`.
+- `FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports as `total_results`
+  the rows that reached the sort, so a client that pages reads the page count
+  from the first reply.
+- `FT.HYBRID` answers `total_results`, `results`, `warnings` and
+  `execution_time` (a map under RESP3), as Redis 8.10 does, which redis-py and
+  RedisVL read. In a cluster of more than one master it is refused.
+- Over RESP3 the search commands answer as Redis 8 does, a map, unless
+  `search-resp3-reply` or a valkey-glide client asks for valkey-search's shape
+  ([CONFIGURATION.md](CONFIGURATION.md#search-reply-shape-over-resp3)).
+- A hash field past its deadline is left out of a search, as `HGET` leaves it
+  out, though it is removed only when the master sends its `HDEL`.
 
 ## Index builds and `EF_RUNTIME`
 
@@ -81,6 +162,12 @@ The full command surface, filters, hybrid search and edge cases are in **[COMMAN
   default is 10, as in Redis). So the default answers with the recall Redis gives at about
   `EF_RUNTIME 50`, and costs about what that costs; compare the two at the same recall, not
   the same `EF_RUNTIME`.
+- **A KNN walks through the graph nodes of documents that left the index** (deleted,
+  expired, or written with another vector) and never returns them; an unfiltered
+  search walks through at most four times its `EF_RUNTIME` (at least 256) of them, a
+  filtered one at most its `EF_RUNTIME` (at least 64). A graph is compacted whatever
+  way its documents leave it: the compaction worker looks every 500 ms and compacts
+  a graph past 64 removed nodes and a fifth of its size.
 - Measured numbers are in [PERFORMANCE.md](PERFORMANCE.md#vector-index-builds).
 
 ## `GEOSHAPE` fields

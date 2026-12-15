@@ -11,10 +11,10 @@ KiviDB comes in four variants. Pick it first, because the default has no Lua:
 
 | You use | Variant | Docker tag | Release file |
 |---|---|---|---|
-| Plain commands, Pub/Sub, transactions, search, JSON | `default` | `latest`, `v1.1.2` | `kividb-linux-x86_64.tar.gz`, `.deb`, `.rpm` |
-| `EVAL`, `FUNCTION`, `FCALL`: BullMQ, Sidekiq, rate limiters and most job queues | `lua` | `v1.1.2-lua` | `kividb-lua-linux-x86_64.tar.gz` |
-| TLS to clients, replicas or cluster nodes | `tls` | `v1.1.2-tls` | `kividb-tls-…` |
-| Both | `full` | `v1.1.2-full` | `kividb-full-…` |
+| Plain commands, Pub/Sub, transactions, search, JSON | `default` | `latest`, `v1.3.0` | `kividb-linux-x86_64.tar.gz`, `.deb`, `.rpm` |
+| `EVAL`, `FUNCTION`, `FCALL`: BullMQ, Sidekiq, rate limiters and most job queues | `lua` | `v1.3.0-lua` | `kividb-lua-linux-x86_64.tar.gz` |
+| TLS to clients, replicas or cluster nodes | `tls` | `v1.3.0-tls` | `kividb-tls-…` |
+| Both | `full` | `v1.3.0-full` | `kividb-full-…`, and the `kividb-full` apt and dnf packages |
 
 In a build without Lua, the scripting commands return an error. They don't
 quietly do nothing. A build without TLS refuses to start if `--tls-port` is
@@ -151,8 +151,7 @@ What the RDB reader takes from Redis:
   filter with `EXPANSION 1` and a small capacity can reach) loads from an
   RDB file, a full sync or `RESTORE`, and answers; KiviDB's commands add
   to its layers but do not grow it further.
-- **Other module data** (time series, vector sets, Cuckoo filters,
-  Count-min sketches, Top-K, t-digests) is refused, and so is the whole
+- **Other module data** (time series, vector sets, t-digests) is refused, and so is the whole
   file: KiviDB won't load part of a snapshot. Move those keys with `MIGRATE`
   instead, or recreate them.
 - **Dragonfly and KeyDB.** Their RDB files (Dragonfly: `SAVE RDB`) and

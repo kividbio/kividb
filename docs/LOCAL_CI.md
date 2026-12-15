@@ -71,9 +71,26 @@ workflow steps. When a step is added to either workflow, add it there too.
 Not mirrored:
 
 - The release workflow (macOS and ARM builds, packaging).
-- The benchmarks.
+- The benchmarks, and the Python self-tests of the regression suite
+  (`regression-selftest` in `ci.yml`).
+- The test sharding: `ci.yml` builds the tests once with `cargo nextest` and
+  runs them in six shards, where the `test` stage runs `cargo test` in one
+  go.
+
+`ci.yml`'s "Keys stay bytes" step (a command's key argument must not go
+through `from_utf8` on its way to the store) is a script of its own, which
+needs only a shell:
+
+```sh
+bash scripts/check_key_utf8.sh
+```
 
 ## Other suites
 
 - BullMQ and Sidekiq, against KiviDB and Redis: `scripts/client_compat/`
   (about 35 min).
+- A smoke suite across nine client libraries, against KiviDB and Redis:
+  `scripts/client_smoke/run.py --redis HOST:PORT --kividb HOST:PORT`
+  (the `client-smoke.yml` workflow runs it).
+- Redis Sentinel managing KiviDB: `scripts/sentinel/run.sh`
+  ([SENTINEL.md](SENTINEL.md)).
