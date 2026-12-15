@@ -810,11 +810,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the series its compaction rules link it to. `capture_pause_ms` in
   `CLUSTER MIGRATION STATUS` is the longest single hold; `write_pause_ms`
   adds up every hold. 1 GB in one slot on an Azure `Standard_D4s_v5`, longest
-  hold of client writes, 1.2.2 / before / now: hashes 68 / 575 / 4 ms, sets
-  23 / 698 / 4, sorted sets 52 / 867 / 4, packed lists 36 / 590 / 4, plain
-  lists 21 / 521 / 4, strings 662 / 661 / 119 ms; the source's peak RSS
-  during the move stays within 80 MB of where it starts (about 1 GB more
-  before). Method and numbers in
+  hold of client writes, 1.2.2 / now: hashes 68 / 4 ms, sets 23 / 4, sorted
+  sets 52 / 4, packed lists 36 / 4, plain lists 21 / 4, strings 662 / 119 ms;
+  the source's peak RSS during the move stays within 80 MB of where it
+  starts (1.2.2: about 1 GB more). Method and numbers in
   `benchmarks/1.3.0/migration-write-pause/`.
 
 - **Lists of elements over 1 KB take their elements' blocks from the value
