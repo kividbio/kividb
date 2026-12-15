@@ -344,9 +344,9 @@ The same GET at 100 B, 300 connections, at four pipeline depths, with the server
 
 ## Charts
 
-- [throughput-100.svg](charts/throughput-100.svg), [throughput-1024.svg](charts/throughput-1024.svg), [throughput-2048.svg](charts/throughput-2048.svg): GET and SET, pipeline 1 and 16, median with min-max whiskers; hatched bars are rows with a limit.
-- [multikey.svg](charts/multikey.svg): MGET and MSET of 10 keys.
-- [latency-100.svg](charts/latency-100.svg), [latency-1024.svg](charts/latency-1024.svg), [latency-2048.svg](charts/latency-2048.svg): p50, p99 and p99.9 per engine.
+- [throughput-100.svg](charts/throughput-100.svg), [throughput-1024.svg](svg.tar.gz), [throughput-2048.svg](svg.tar.gz): GET and SET, pipeline 1 and 16, median with min-max whiskers; hatched bars are rows with a limit.
+- [multikey.svg](svg.tar.gz): MGET and MSET of 10 keys.
+- [latency-100.svg](svg.tar.gz), [latency-1024.svg](svg.tar.gz), [latency-2048.svg](svg.tar.gz): p50, p99 and p99.9 per engine.
 - [pipeline-depth.svg](charts/pipeline-depth.svg): GET throughput by pipeline depth.
 - [against-1.2.2.svg](charts/against-1.2.2.svg): every round of 1.3.0 and 1.2.2 as a share of 1.2.2's median.
 
@@ -363,3 +363,5 @@ The same GET at 100 B, 300 connections, at four pipeline depths, with the server
 ## Reproduce
 
 The harness is in [harness/](harness/README.md): `create-vms.sh`, `setup-server.sh`, `setup-client.sh`, `fetch-kividb.sh`, `engine.sh`, `sample.sh`, `run-suite.sh`, `run-all.sh`, and `summarize.py`, `tables.py`, `charts.py`. All raw output (memtier JSON and histograms, CPU samples, suite logs, launch log) and the summary (`runs.csv`, `summary.csv`, `summary.json`) are in [results/raw.tar.gz](results/raw.tar.gz).
+
+The charts and flamegraphs linked on this page that are not shown inline are packed, under their own file names, in [core/svg.tar.gz](svg.tar.gz).

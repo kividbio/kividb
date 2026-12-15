@@ -170,10 +170,10 @@ is also the size of the difference between two sessions of the same build.
 
 ![2 KB, pipeline 1](charts/throughput-2048B-p1.svg)
 
-p99 latency: [100 B p16](charts/p99-100B-p16.svg), [100 B p1](charts/p99-100B-p1.svg),
-[2 KB p16](charts/p99-2048B-p16.svg), [2 KB p1](charts/p99-2048B-p1.svg). kvrocks against KiviDB and Redis:
-[100 B p16](charts/kvrocks-100B-p16.svg), [100 B p1](charts/kvrocks-100B-p1.svg),
-[2 KB p16](charts/kvrocks-2048B-p16.svg), [2 KB p1](charts/kvrocks-2048B-p1.svg).
+p99 latency: [100 B p16](svg.tar.gz), [100 B p1](svg.tar.gz),
+[2 KB p16](svg.tar.gz), [2 KB p1](svg.tar.gz). kvrocks against KiviDB and Redis:
+[100 B p16](svg.tar.gz), [100 B p1](svg.tar.gz),
+[2 KB p16](svg.tar.gz), [2 KB p1](svg.tar.gz).
 
 ![Memory after loading each data type](charts/memory-by-type.svg)
 
@@ -451,3 +451,5 @@ the raw bytes on disk right after loading; it was not measured on lists.
 `tables.py`, `charts.py`, `vs_1.2.2.py`; the second session adds `session-recheck.sh` and `merge_recheck.py`. `results/raw.tar.gz` holds every memtier output (merged and per client), the
 server CPU and memory files, the logs and `summary/` (`summary.csv`, `runs.csv`, `memory.csv`, `vs-1.2.2.csv` and the
 generated tables). `results/*.csv` are copies of those. `results/controls.csv` compares the control rows of the two sessions; the second session's control runs are in the archive under `raw/controls-recheck`. The VMs of both sessions were deleted when the data was copied off.
+
+The charts and flamegraphs linked on this page that are not shown inline are packed, under their own file names, in [datatypes/svg.tar.gz](svg.tar.gz).

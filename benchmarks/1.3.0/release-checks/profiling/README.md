@@ -265,12 +265,12 @@ round 1 are in `results/raw.tar.gz` (`kividb-1.3.0-t16-r1/*.folded.gz` and the o
 
 | | pipeline 1 | pipeline 16 |
 |---|---|---|
-| KiviDB 1.3.0 (--threads 16), GET | [get-p1](flamegraphs/kividb-1.3.0-get-p1.svg) | [get-p16](flamegraphs/kividb-1.3.0-get-p16.svg) |
-| KiviDB 1.3.0 (--threads 16), SET | [set-p1](flamegraphs/kividb-1.3.0-set-p1.svg) | [set-p16](flamegraphs/kividb-1.3.0-set-p16.svg) |
-| KiviDB 1.2.2 (--threads 16), GET | [get-p1](flamegraphs/kividb-1.2.2-get-p1.svg) | [get-p16](flamegraphs/kividb-1.2.2-get-p16.svg) |
-| KiviDB 1.2.2 (--threads 16), SET | [set-p1](flamegraphs/kividb-1.2.2-set-p1.svg) | [set-p16](flamegraphs/kividb-1.2.2-set-p16.svg) |
-| Redis 8.10.3, GET | [get-p1](flamegraphs/redis-get-p1.svg) | [get-p16](flamegraphs/redis-get-p16.svg) |
-| Redis 8.10.3, SET | [set-p1](flamegraphs/redis-set-p1.svg) | [set-p16](flamegraphs/redis-set-p16.svg) |
+| KiviDB 1.3.0 (--threads 16), GET | [get-p1](svg.tar.gz) | [get-p16](svg.tar.gz) |
+| KiviDB 1.3.0 (--threads 16), SET | [set-p1](svg.tar.gz) | [set-p16](svg.tar.gz) |
+| KiviDB 1.2.2 (--threads 16), GET | [get-p1](svg.tar.gz) | [get-p16](svg.tar.gz) |
+| KiviDB 1.2.2 (--threads 16), SET | [set-p1](svg.tar.gz) | [set-p16](svg.tar.gz) |
+| Redis 8.10.3, GET | [get-p1](svg.tar.gz) | [get-p16](svg.tar.gz) |
+| Redis 8.10.3, SET | [set-p1](svg.tar.gz) | [set-p16](svg.tar.gz) |
 
 The flamegraphs come from round 1. The default-worker runs have their folded stacks in the raw archive
 too, no drawing.
@@ -306,3 +306,5 @@ load generator's CPU in the same window.
   45 s run, `<workload>.folded.gz` for round 1), `ir-kividb.txt`, `ir-redis.txt`, `ir.md`, `env-server.txt`, `env-client.txt`.
 - `harness/`: the scripts (`profile.sh`, `engines.sh`, `run_all.sh`, `categorize.py`, `prof_summary.py`, `prof_flames.py`,
   `prof_ir.py`, `measure.sh`, `plaincmp.c`, `callgrind-redis.sh`).
+
+The charts and flamegraphs linked on this page that are not shown inline are packed, under their own file names, in [profiling/svg.tar.gz](svg.tar.gz).
