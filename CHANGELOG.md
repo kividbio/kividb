@@ -811,7 +811,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A write of a key not copied yet is in its copy; a write naming several
   keys, some not copied yet, is left out and the keys it names are copied
   again. Every round copies keys not copied yet, so they run out; once the
-  keys left stop going down for 32 rounds, or the keys copied again outlast
+  keys left stop going down for 8 rounds, or the keys copied again outlast
   the others by 64 rounds, one last hold copies every key left.
   `capture_pause_ms` in `CLUSTER MIGRATION STATUS` is the longest single
   hold; `write_pause_ms` adds up every hold. 1 GB in one slot on an Azure

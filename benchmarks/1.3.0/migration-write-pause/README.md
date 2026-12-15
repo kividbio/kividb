@@ -72,7 +72,7 @@ What the holds are made of:
 Every round copies keys not copied yet first, then keys not copied yet and
 keys to be copied again in turn, so the keys not copied yet run out however
 many keys writes set to be copied again. Once the count of keys left has not
-reached a new low for 32 rounds, or the keys copied again outlast the others
+reached a new low for 8 rounds, or the keys copied again outlast the others
 by 64 rounds, one last hold copies every key left (as master does in its one
 cut), and `capture_pause_ms` reports it. Under the loads below the capture
 needs 10 to 12 rounds and reaches a new low every round, so neither limit
@@ -138,21 +138,25 @@ of them exactly once (`mismatches` counts the absent and the doubled).
 
 `76af1fc2` is this change before the rounds took listed keys in turn and
 had a last hold (keys to be copied again were always taken first); `final`
-is with both. Three runs each at 10,000 moves a second for 60 s
+is with both (8 rounds without a new low, 64 late rounds). Three runs each
+at 10,000 moves a second for 60 s
 (`results/storm-76af1fc2.txt`, `results/storm-final.txt`):
 
 | build | rounds | keys copied again | migration | ends while clients write | longest hold | all holds | mismatches |
 |---|---:|---:|---:|---|---:|---:|---:|
 | 76af1fc2 | 449-493 | 9,153-9,371 | 60.8-60.9 s | no: when they stop | 4 ms | 1,928-2,117 ms | 0 |
-| final | 37-55 | 830-1,214 | 7.2-9.5 s | yes | 119-121 ms (the last 256 keys in one hold) | 275-351 ms | 0 |
+| final | 15-30 | 306-679 | 3.9-6.1 s | yes | 116-125 ms (the last 256 keys in one hold) | 186-239 ms | 0 |
 
 At 1,000 and 3,000 moves a second the final build also ends with a last
-hold (50 and 85 rounds, 117-118 ms, 8.7 and 14.1 s); at 100 moves a second
-the rounds take every list without it (16 rounds, 4 ms at most, 2.4 s). The
-last hold copies what master copies in its one cut, here 256 MB.
+hold (20 and 15 rounds, 116 and 121 ms, 4.2 and 3.8 s); at 100 moves a
+second the rounds take every list without it (16 rounds, 4 ms at most,
+2.3 s). The last hold copies what master copies in its one cut, here 256 MB:
+with lists of 1 MB, a round lasts long enough for these writes to reach most
+lists before the next one.
 
-The final build, measured again for the rows above (`results/pause-final.txt`,
-`results/check-final.txt`, `results/check-final-capture-log.txt`): longest hold
-4 ms for hashes, sets, sorted sets and both kinds of lists (slowest `SET`
-5.8-9 ms), 105-115 ms for strings; 20 of 20 check seeds with every key equal
-to the model, 9 to 11 rounds a run, with no last hold.
+The final build, measured again (`results/pause-final.txt`,
+`results/check-final.txt`, `results/check-final-capture-log.txt`): longest
+hold 4 ms for hashes (slowest `SET` 6.0-6.7 ms) and 104-118 ms for strings,
+as in the tables above; 20 of 20 check seeds with every key equal to the
+model, 13,000 to 14,000 writes a run, 10 or 11 rounds and 69 to 103 keys
+copied again, with no last hold.

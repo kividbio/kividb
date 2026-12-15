@@ -8436,7 +8436,7 @@ fn capture_rounds(log: &str) -> u64 {
 }
 
 /// A slot of large lists moves while four clients keep moving elements
-/// between them with `LMOVE` as fast as they can, each on lists of its
+/// between them with `LMOVE`, 1,000 a second each, each on lists of its
 /// own: nearly every write names a list taken already and one not taken
 /// yet, so the capture sets lists to be taken again faster than its rounds
 /// take them. The capture ends while the clients keep writing, and the
@@ -8449,6 +8449,7 @@ fn atomic_slot_migration_ends_under_multi_key_writes_on_large_values() {
 
     const CLIENTS: usize = 4;
     const LISTS: usize = 40;
+    const RATE: u64 = 1000;
     let (nodes, _) = form_cluster(2);
     let (src, dst) = (&nodes[0], &nodes[1]);
     let tag = (0..)
@@ -8492,7 +8493,15 @@ fn atomic_slot_migration_ends_under_multi_key_writes_on_large_values() {
                     (seed % n as u64) as usize
                 };
                 let mut writes = 0u64;
+                let began = std::time::Instant::now();
                 while !stop.load(Ordering::Relaxed) {
+                    // At most `RATE` moves a second each: more than the
+                    // destination of a debug build applies leaves the
+                    // stream behind for the whole test.
+                    if writes > began.elapsed().as_millis() as u64 * RATE / 1000 {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     let from = names[next(LISTS)].clone();
                     let to = names[next(LISTS)].clone();
                     if model.get(&from).is_none_or(VecDeque::is_empty) {
@@ -8519,6 +8528,7 @@ fn atomic_slot_migration_ends_under_multi_key_writes_on_large_values() {
         .collect();
     std::thread::sleep(Duration::from_millis(300));
 
+    let began = std::time::Instant::now();
     let task_id = dst
         .conn()
         .cmd(&[
@@ -8538,6 +8548,7 @@ fn atomic_slot_migration_ends_under_multi_key_writes_on_large_values() {
         assert!(state == "in_progress" || state == "completed", "{status:?}");
         state == "completed"
     });
+    let took = began.elapsed();
     std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
     let mut d = dst.conn();
@@ -8560,7 +8571,7 @@ fn atomic_slot_migration_ends_under_multi_key_writes_on_large_values() {
     let rounds = capture_rounds(&log);
     assert!(rounds > 1, "{rounds} round(s)");
     eprintln!(
-        "{total} LMOVE(s); {}",
+        "{total} LMOVE(s); import {took:?}; {}",
         log.lines()
             .rfind(|l| l.contains("captured in "))
             .unwrap_or_default()

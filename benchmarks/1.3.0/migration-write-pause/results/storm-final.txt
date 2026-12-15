@@ -1,14 +1,12 @@
-build=final rep=1 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=119 write_pause_ms=358 migration_s=9.53 ended_under_load=yes mismatches=0
-build=final rep=1   Slots 13513-13513 captured in 55 round(s), 1214 key(s) taken again, the last 256 in one hold; writes held 119 ms at most, 351 ms in all
-build=final rep=2 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=120 write_pause_ms=282 migration_s=7.15 ended_under_load=yes mismatches=0
-build=final rep=2   Slots 13513-13513 captured in 37 round(s), 830 key(s) taken again, the last 256 in one hold; writes held 120 ms at most, 275 ms in all
-build=final rep=3 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=121 write_pause_ms=327 migration_s=7.97 ended_under_load=yes mismatches=0
-build=final rep=3   Slots 13513-13513 captured in 47 round(s), 961 key(s) taken again, the last 256 in one hold; writes held 121 ms at most, 320 ms in all
-build=final rep=1 lists=256 list_kb=1000 rate=1000 moves=30000 capture_pause_ms=117 write_pause_ms=315 migration_s=8.29 ended_under_load=yes mismatches=0
-build=final rep=1   Slots 13513-13513 captured in 46 round(s), 1060 key(s) taken again, the last 247 in one hold; writes held 117 ms at most, 310 ms in all
-build=final rep=1 lists=256 list_kb=1000 rate=1000 moves=30000 capture_pause_ms=118 write_pause_ms=330 migration_s=8.69 ended_under_load=yes mismatches=0
-build=final rep=1   Slots 13513-13513 captured in 50 round(s), 1108 key(s) taken again, the last 248 in one hold; writes held 118 ms at most, 325 ms in all
-build=final rep=1 lists=256 list_kb=1000 rate=3000 moves=90000 capture_pause_ms=117 write_pause_ms=478 migration_s=14.05 ended_under_load=yes mismatches=0
-build=final rep=1   Slots 13513-13513 captured in 85 round(s), 1947 key(s) taken again, the last 255 in one hold; writes held 117 ms at most, 472 ms in all
-build=final rep=1 lists=256 list_kb=1000 rate=100 moves=3000 capture_pause_ms=4 write_pause_ms=73 migration_s=2.44 ended_under_load=yes mismatches=0
-build=final rep=1   Slots 13513-13513 captured in 16 round(s), 94 key(s) taken again; writes held 4 ms at most, 67 ms in all
+build=final rep=1 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=116 write_pause_ms=246 migration_s=6.10 ended_under_load=yes mismatches=0
+build=final rep=1   Slots 13513-13513 captured in 30 round(s), 679 key(s) taken again, the last 256 in one hold; writes held 116 ms at most, 239 ms in all
+build=final rep=2 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=125 write_pause_ms=205 migration_s=3.91 ended_under_load=yes mismatches=0
+build=final rep=2   Slots 13513-13513 captured in 15 round(s), 306 key(s) taken again, the last 256 in one hold; writes held 125 ms at most, 186 ms in all
+build=final rep=3 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=120 write_pause_ms=227 migration_s=5.19 ended_under_load=yes mismatches=0
+build=final rep=3   Slots 13513-13513 captured in 24 round(s), 519 key(s) taken again, the last 256 in one hold; writes held 120 ms at most, 219 ms in all
+build=final rep=1 lists=256 list_kb=1000 rate=100 moves=3000 capture_pause_ms=4 write_pause_ms=70 migration_s=2.29 ended_under_load=yes mismatches=0
+build=final rep=1   Slots 13513-13513 captured in 16 round(s), 89 key(s) taken again; writes held 4 ms at most, 64 ms in all
+build=final rep=1 lists=256 list_kb=1000 rate=1000 moves=30000 capture_pause_ms=116 write_pause_ms=203 migration_s=4.24 ended_under_load=yes mismatches=0
+build=final rep=1   Slots 13513-13513 captured in 20 round(s), 396 key(s) taken again, the last 249 in one hold; writes held 116 ms at most, 196 ms in all
+build=final rep=1 lists=256 list_kb=1000 rate=3000 moves=90000 capture_pause_ms=121 write_pause_ms=189 migration_s=3.77 ended_under_load=yes mismatches=0
+build=final rep=1   Slots 13513-13513 captured in 15 round(s), 313 key(s) taken again, the last 256 in one hold; writes held 121 ms at most, 181 ms in all

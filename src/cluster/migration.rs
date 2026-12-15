@@ -1874,8 +1874,10 @@ const ROUND_TIME: Duration = Duration::from_millis(4);
 /// Rounds in a row in which the count of pending keys does not reach a new
 /// low, after which the next round takes every key left
 /// ([`Capture::must_finish`]). A capture under ordinary writes takes fewer
-/// keys again than it takes, and reaches a new low every round.
-const STALL_ROUNDS: u32 = 32;
+/// keys again than it takes, and reaches a new low every round; one whose
+/// writes reach every key between two rounds copies the slots again each
+/// round, and each such round costs as much copying as the last hold does.
+const STALL_ROUNDS: u32 = 8;
 /// Rounds after the last listed key is taken, after which the next round
 /// takes every key left. Under ordinary writes the keys taken again go in
 /// one or two rounds after the listed ones.
