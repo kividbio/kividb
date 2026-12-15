@@ -1,0 +1,6 @@
+Session 2 (settle GET p16). Same machine type, region, placement, harness and builds as session 1 (see session1-env.txt).
+2x c7gn.metal us-east-1f, cluster placement group, Ubuntu 22.04 arm64, kernel 6.8.0-1069-aws, nproc 64 (server pinned to cores 0-31, affinity checked every round).
+Session 2026-12-15 13:00-13:38 UTC. 8 rounds, both variants every round, 1.2.2 first on odd rounds and 1.3.0 first on even rounds. Variants: kividb122 = 1.2.2 --threads 32; kividb130 = 1.3.0 --threads 32. No default-worker variant.
+Per round and variant: server env snapshot before/after (env-*-before/after.txt in raw.tar.gz), 1 s sampler of server total_commands_processed on the client (*.cmds).
+CPU governor / frequency: the instance exposes no cpufreq sysfs (no governor, no scaling_cur_freq, no thermal zones, no throttle counters); CPU PSI stayed near 0. Frequency cannot be read from inside the instance.
+Cross-check: server commands/s in the GET p16 window equals memtier ops/s to within 0.1% in all 16 runs (see session2-tables.md).

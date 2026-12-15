@@ -1,0 +1,22 @@
+== server (profiling)
+3fe28780398fc7c0fd4af262779de7101677038b14ab69aeccf1eca20cb776c8  /home/azureuser/bin/kividb-1.2.2
+f78707f672273bc181a696c56acd4d8c361d46f91150d86a081a7d3d96a31e3f  /home/azureuser/bin/kividb-1.3.0
+27dde565e5f349f854ae2895fb95df0efbedf29c351fd20fdcf5def59ce8198f  /home/azureuser/bin/redis-server
+CPU(s):                                  16
+Model name:                              Neoverse-N1
+7.0.0-1017-azure
+perf version 7.0.14
+valgrind-3.22.0
+redis-benchmark 7.0.15
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+kividb 1.3.0 (default build: no Lua, no TLS)
+kividb 1.2.2
+Redis server v=8.10.3 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=a26c585c29575630
+
+== run notes
+region centralindia; server and load generator Standard_D16ps_v5 (create-time image kividb-review-arm64), public addresses inside the region
+KiviDB 1.3.0: GitHub Actions run 49469402519, artifact dist-linux-arm64-default, commit cb78c223, sha256 e5347e6165919b09dc9ac8fecc59de7760b5d6650677ed8135682e8245f7d88a, installed as ~/bin/kividb-1.3.0 (harness name)
+KiviDB 1.2.2: v1.2.2 release asset sha256 03ad857dae7ea37fc220f699be862b4a292ad31b5b6391ee29df538fdf023fdd
+Redis 8.10.3 built on the server with plain make; run in the same session because the harness tables (CPU split, instructions per command) include it
+harness change on the VM copy only: profile.sh line 18 had an apostrophe inside ${CLI:?...} that bash 5.2 rejects; the message text was edited, nothing else
+callgrind: two passes (pass 1 on the profiling server VM, pass 2 on the load generator VM, same image, after the profiling rounds), binaries ~/perf/perf-v122 and perf-v130 (v130 = 1.3.0), CMP=plain, MODEL=uring, N=60000

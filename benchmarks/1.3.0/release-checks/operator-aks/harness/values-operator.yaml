@@ -1,0 +1,6 @@
+manager:
+  image: {repository: <acr>.azurecr.io/kividb-operator, tag: "0.7.x-5f6ab4f", pullPolicy: Always}
+agent:
+  image: {repository: <acr>.azurecr.io/kividb-operator-agent, tag: "0.7.x-5f6ab4f", pullPolicy: Always}
+gui:
+  image: {repository: <acr>.azurecr.io/kividb-operator-gui, tag: "0.7.x-5f6ab4f", pullPolicy: Always}

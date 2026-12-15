@@ -1,0 +1,13 @@
+label,client_busy_mean,client_busy_max,server_busy_mean,server_busy_max
+kividb122-r1,81.7,95.0,47.5,50.0
+kividb122-r2,79.3,95.0,48.4,51.0
+kividb122-r3,78.8,95.0,47.2,50.0
+kividb122-r4,78.7,95.0,47.4,50.0
+kividb130-r1,77.7,95.0,48.2,51.0
+kividb130-r2,78.0,95.0,47.8,51.0
+kividb130-r3,76.4,94.0,47.4,51.0
+kividb130-r4,77.0,95.0,48.1,51.0
+kividb130d-r1,75.7,95.0,46.0,48.0
+kividb130d-r2,74.2,95.0,46.2,49.0
+kividb130d-r3,79.1,95.0,45.6,49.0
+kividb130d-r4,75.4,95.0,46.6,48.0
