@@ -4679,6 +4679,10 @@ pub struct LocalRecovery {
     /// The fingerprint of the `dump.kdb` that was loaded, if one was: what a
     /// point or marker saved beside it must match (#303).
     pub dump_fingerprint: Option<crate::replication::DumpFingerprint>,
+    /// The sources of compactions the loaded images kept as 1.1 kept them
+    /// (`snapshot::CompactionsToLink`): linked by a master once it has its
+    /// write stream, and by no other node.
+    pub compactions_to_link: Vec<(usize, crate::store::Key)>,
 }
 
 /// Load `dump.kdb` (or `dump.rdb`) first, then replay the AOF on top.
@@ -4705,11 +4709,13 @@ pub fn recover_local(
     // though the expiry threads are running already.
     let _hold = crate::expiry::hold();
     let _loading = crate::expiry::Loading::start();
+    let to_link = crate::snapshot::CompactionsToLink::start();
     let mut recovery = LocalRecovery {
         index_names: Vec::new(),
         hnsw_loaded: false,
         exact_dump: false,
         dump_fingerprint: None,
+        compactions_to_link: Vec::new(),
     };
 
     // `preload-file`: load exactly this, and nothing else. An operator who
@@ -4729,6 +4735,7 @@ pub fn recover_local(
         ) {
             Ok(names) => {
                 recovery.index_names = names;
+                recovery.compactions_to_link = to_link.take();
                 return recovery;
             }
             Err(e) => {
@@ -5086,6 +5093,7 @@ pub fn recover_local(
         }
     }
 
+    recovery.compactions_to_link = to_link.take();
     recovery
 }
 

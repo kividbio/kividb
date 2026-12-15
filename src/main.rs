@@ -741,6 +741,41 @@ fn start_configured_replication(
     starter.repl_state.become_slave();
 }
 
+/// The sources of compactions to link (`snapshot::link_loaded_compactions`)
+/// that a node links: all of `found` on a master, none on a node that is a
+/// replica or asks its master to continue from a saved point. A replica
+/// takes its links from its master's stream.
+fn compactions_for_master(
+    config: &Config,
+    cluster_state: &cluster::ClusterState,
+    repl_state: &crate::replication::ReplState,
+    found: Vec<(usize, store::Key)>,
+) -> Vec<(usize, store::Key)> {
+    let replica = config.replicaof_addr().is_some()
+        || cluster_state.my_master_id().is_some()
+        || repl_state
+            .has_resync_point
+            .load(std::sync::atomic::Ordering::Relaxed);
+    if replica { Vec::new() } else { found }
+}
+
+/// Link `sources`' compactions, with the write stream and the AOF in place
+/// and before a client is served, and say how many were linked.
+fn link_compactions(
+    store: &store::Store,
+    repl_state: &crate::replication::ReplState,
+    hub_tx: &crate::replication::HubTx,
+    sources: Vec<(usize, store::Key)>,
+) {
+    let made = crate::snapshot::link_loaded_compactions(store, repl_state, hub_tx, sources);
+    if made > 0 {
+        log_info!(
+            "Time series: {made} compaction(s) kept as 1.1 kept them linked to their source, \
+             and sent to replicas and the AOF as TS.CREATERULE"
+        );
+    }
+}
+
 fn run_tokio(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std::error::Error>> {
     let threads = config.resolve_threads();
     if let Some(line) = crate::cpus::not_pinned_here(config.worker_cpu_affinity, true) {
@@ -940,8 +975,9 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     // that starts empty has no way to notice that the "master" it was pointed
     // at is a blank node about to overwrite the only copy of the data — which
     // is exactly what the full-sync guard needs to see.
+    let compactions_to_link;
     {
-        let loaded = crate::aof::recover_local(
+        let mut loaded = crate::aof::recover_local(
             config.aof,
             &store,
             &index_store,
@@ -1018,6 +1054,12 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
         {
             repl_state.fingerprint_at_start(&store, &hub_tx);
         }
+        compactions_to_link = compactions_for_master(
+            &config,
+            &cluster_state,
+            &repl_state,
+            std::mem::take(&mut loaded.compactions_to_link),
+        );
         if !loaded.index_names.is_empty() {
             vector::SNAPSHOT_INDEX_REBUILD.store(true, std::sync::atomic::Ordering::Release);
             if loaded.hnsw_loaded {
@@ -1163,6 +1205,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
+    link_compactions(&store, &repl_state, &hub_tx, compactions_to_link);
     // The keys active expiry deletes are logged from here on.
     drop(starting);
     let aof_writer = aof::start_aof_writer(tokio_rx);
@@ -1847,7 +1890,7 @@ async fn async_main_tokio(
     // Try native KDB format first, fall back to Redis RDB. Replicas load
     // too — see the note at the same point in `run_uring`.
     {
-        let loaded = crate::aof::recover_local(
+        let mut loaded = crate::aof::recover_local(
             config.aof,
             &store,
             &index_store,
@@ -1924,6 +1967,13 @@ async fn async_main_tokio(
         {
             repl_state.fingerprint_at_start(&store, &hub_tx);
         }
+        let compactions_to_link = compactions_for_master(
+            &config,
+            &cluster_state,
+            &repl_state,
+            std::mem::take(&mut loaded.compactions_to_link),
+        );
+        link_compactions(&store, &repl_state, &hub_tx, compactions_to_link);
         if !loaded.index_names.is_empty() {
             vector::SNAPSHOT_INDEX_REBUILD.store(true, std::sync::atomic::Ordering::Release);
             let mut listening = String::new();

@@ -3337,3 +3337,288 @@ fn a_sync_failing_while_a_checkpoint_clears_an_earlier_one_keeps_writes_refused(
         );
     }
 }
+
+// ── Time series from 1.1 ─────────────────────────────────────────────────────
+
+/// Saved by the KiviDB 1.1.3 release binary (linux-x86_64) after `TS.CREATE
+/// src RETENTION 86400000 DUPLICATE_POLICY MAX LABELS sensor s1`, `TS.CREATE
+/// dst LABELS sensor s1-avg`, `TS.CREATERULE src dst AGGREGATION AVG 60000`,
+/// `TS.ADD src 1000 10`, `TS.ADD src 2000 20` and `SAVE`. 1.1.3 wrote the
+/// open bucket to `dst`: (0, 15).
+const TS_RULES_1_1_3: &str = "tests/fixtures/kividb-1.1.3-ts-rules.kdb";
+
+/// Saved by the same binary after `TS.CREATE a`, `TS.CREATE b`, `TS.CREATE
+/// shared`, `TS.CREATERULE b shared AGGREGATION SUM 1000`, `TS.CREATERULE a
+/// shared AGGREGATION SUM 1000`, `TS.CREATE src2`, `TS.CREATE dexp`,
+/// `TS.CREATERULE src2 dexp AGGREGATION SUM 1000`, `PEXPIRE dexp 1500` and
+/// `SAVE`: two sources of one series, and a destination long past its time.
+const TS_TWO_SOURCES_1_1_3: &str = "tests/fixtures/kividb-1.1.3-ts-two-sources.kdb";
+
+/// `TS.INFO key`'s field `name`.
+fn ts_info(c: &mut Conn, key: &str, name: &str) -> V {
+    c.cmd(&["TS.INFO", key]).field(name).clone()
+}
+
+/// The samples of series `key` from `from` to `to`: (timestamp, value).
+fn samples(c: &mut Conn, key: &str, from: &str, to: &str) -> Vec<(String, String)> {
+    let text = |v: &V| match v {
+        V::Int(n) => n.to_string(),
+        other => other.s().to_string(),
+    };
+    c.cmd(&["TS.RANGE", key, from, to])
+        .arr()
+        .iter()
+        .map(|pair| (text(&pair.arr()[0]), text(&pair.arr()[1])))
+        .collect()
+}
+
+/// `TS.INFO src`'s rules as the fixture's rule is shown.
+fn fixture_rule() -> V {
+    V::Arr(vec![V::Arr(vec![
+        V::Str("dst".into()),
+        V::Str("60000".into()),
+        V::Str("AVG".into()),
+        V::Str("0".into()),
+    ])])
+}
+
+/// A directory with `fixture` as its `dump.kdb`.
+fn dir_with(fixture: &str) -> PathBuf {
+    let dir = tempfile::tempdir().unwrap().keep();
+    std::fs::copy(fixture, dir.join("dump.kdb")).unwrap();
+    dir
+}
+
+/// The links of the fixture as a master has them once it has linked them,
+/// and the rest of the series as 1.1.3 kept it.
+fn assert_fixture_linked(c: &mut Conn) {
+    assert_eq!(ts_info(c, "src", "rules"), fixture_rule());
+    assert_eq!(ts_info(c, "dst", "sourceKey").s(), "src");
+    assert_eq!(ts_info(c, "src", "retentionTime").s(), "86400000");
+    assert_eq!(ts_info(c, "src", "chunkSize").s(), "4096");
+    assert_eq!(
+        ts_info(c, "src", "duplicatePolicy").s().to_lowercase(),
+        "max"
+    );
+    assert_eq!(
+        ts_info(c, "src", "labels"),
+        V::Arr(vec![V::Arr(vec![
+            V::Str("sensor".into()),
+            V::Str("s1".into())
+        ])])
+    );
+}
+
+/// A time series loaded from a 1.1 snapshot by a master keeps its compaction
+/// rule, with the semantics of a rule `TS.CREATERULE` makes: the destination
+/// names its source, and a sample that closes a bucket writes that bucket,
+/// from all of its samples, over the open bucket 1.1 wrote. All of it holds
+/// again after a save and a restart.
+#[test]
+fn a_1_1_snapshot_keeps_its_compaction_rules() {
+    let mut server = start_in(&dir_with(TS_RULES_1_1_3), &[]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    // 1.1.3 wrote (0, 15) for 10 and 20; with 60 the bucket at 0 is 30,
+    // written once 61000 closes it.
+    assert_eq!(c.cmd(&["TS.ADD", "src", "30000", "60"]).i(), 30000);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
+    assert_eq!(
+        samples(&mut c, "dst", "0", "0"),
+        [("0".to_string(), "30".to_string())]
+    );
+
+    assert!(c.cmd(&["SAVE"]).ok());
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    server.restart_with(&[]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    // 120000 closes the bucket at 60000.
+    assert_eq!(c.cmd(&["TS.ADD", "src", "120000", "40"]).i(), 120000);
+    assert_eq!(
+        samples(&mut c, "dst", "60000", "60000"),
+        [("60000".to_string(), "30".to_string())]
+    );
+}
+
+/// Under the AOF, the links a master makes are in its log as
+/// `TS.CREATERULE`: a restart that loads the 1.1 snapshot again and replays
+/// the log on top ends with the same links and the same buckets, and links
+/// nothing more.
+#[test]
+fn links_made_from_a_1_1_snapshot_are_in_the_aof() {
+    let mut server = start_in(&dir_with(TS_RULES_1_1_3), &["--aof"]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
+    let before = samples(&mut c, "dst", "-", "+");
+    assert_eq!(before, [("0".to_string(), "15".to_string())]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let log = server.dir.join("appendonly.aof");
+    while !std::fs::read(&log).is_ok_and(|bytes| {
+        bytes
+            .windows(b"TS.CREATERULE".len())
+            .any(|w| w == b"TS.CREATERULE")
+    }) {
+        assert!(Instant::now() < deadline, "no TS.CREATERULE in the AOF");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+
+    server.restart_with(&["--aof"]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(samples(&mut c, "dst", "-", "+"), before);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "120000", "40"]).i(), 120000);
+    assert_eq!(
+        samples(&mut c, "dst", "60000", "60000"),
+        [("60000".to_string(), "30".to_string())]
+    );
+    let log = std::fs::read(&log).unwrap();
+    let rules = log
+        .windows(b"TS.CREATERULE".len())
+        .filter(|w| *w == b"TS.CREATERULE")
+        .count();
+    assert_eq!(rules, 1, "linked again on the restart");
+}
+
+/// A server started at `port` in `dir`.
+fn start_on(dir: &Path, port: u16, extra: &[&str]) -> Server {
+    let child = kividb(dir, port, extra)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("could not start kividb");
+    let server = Server {
+        port,
+        dir: dir.to_path_buf(),
+        child,
+    };
+    assert_eq!(server.conn().cmd(&["PING"]).s(), "PONG");
+    server
+}
+
+/// What a series shows of its links and buckets, to compare two nodes.
+fn series_state(c: &mut Conn) -> Vec<V> {
+    vec![
+        ts_info(c, "src", "rules"),
+        ts_info(c, "dst", "sourceKey"),
+        c.cmd(&["TS.RANGE", "dst", "-", "+"]),
+    ]
+}
+
+/// A node started as a replica on a 1.1 snapshot does not link it: it takes
+/// its links from its master. A master started on the same snapshot links
+/// it and sends the links down its stream, so the replica, continued or
+/// sent the data, ends with the master's links and buckets.
+#[test]
+fn a_replica_takes_the_links_from_its_master() {
+    let master_port = free_port();
+    let replica_dir = dir_with(TS_RULES_1_1_3);
+    let mut replica = start_on(
+        &replica_dir,
+        free_port(),
+        &["--replicaof", "127.0.0.1", &master_port.to_string()],
+    );
+    let mut r = replica.conn();
+    assert_eq!(ts_info(&mut r, "src", "rules"), V::Arr(vec![]));
+    assert_eq!(ts_info(&mut r, "dst", "sourceKey"), V::Nil);
+
+    let master = start_on(&dir_with(TS_RULES_1_1_3), master_port, &[]);
+    let mut m = master.conn();
+    assert_fixture_linked(&mut m);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !r
+        .cmd(&["INFO", "replication"])
+        .s()
+        .contains("master_link_status:up")
+    {
+        assert!(Instant::now() < deadline, "the replica never synced");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Two buckets closed, at 0 and at 60000.
+    for (at, value) in [(30000, "60"), (61000, "30"), (121000, "1")] {
+        let added = m.cmd(&["TS.ADD", "src", &at.to_string(), value]);
+        assert_eq!(added.i(), at);
+    }
+    assert_eq!(
+        samples(&mut m, "dst", "-", "+"),
+        [
+            ("0".to_string(), "30".to_string()),
+            ("60000".to_string(), "30".to_string())
+        ]
+    );
+    let want = series_state(&mut m);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while series_state(&mut r) != want {
+        assert!(
+            Instant::now() < deadline,
+            "replica {:?}, master {want:?}",
+            series_state(&mut r)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    replica.child.kill().unwrap();
+    replica.child.wait().unwrap();
+}
+
+/// A series that two sources have a 1.1 rule to is linked to the first of
+/// them by name; the other's rule is dead (#593). A destination long past
+/// its time is linked as the snapshot has it, then expired: its source's
+/// rule is dead after.
+#[test]
+fn a_1_1_snapshot_with_two_sources_of_one_series() {
+    let server = start_in(&dir_with(TS_TWO_SOURCES_1_1_3), &[]);
+    let mut c = server.conn();
+    assert_eq!(ts_info(&mut c, "shared", "sourceKey").s(), "a");
+    let rule = V::Arr(vec![V::Arr(vec![
+        V::Str("shared".into()),
+        V::Str("1000".into()),
+        V::Str("SUM".into()),
+        V::Str("0".into()),
+    ])]);
+    assert_eq!(ts_info(&mut c, "a", "rules"), rule);
+    assert_eq!(ts_info(&mut c, "b", "rules"), V::Arr(vec![]));
+    for (key, at) in [("a", "100"), ("b", "200"), ("a", "1500")] {
+        c.cmd(&["TS.ADD", key, at, "1"]);
+    }
+    assert_eq!(
+        samples(&mut c, "shared", "-", "+"),
+        [("0".to_string(), "1".to_string())]
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while c.cmd(&["EXISTS", "dexp"]).i() != 0 {
+        assert!(Instant::now() < deadline, "dexp never expired");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ts_info(&mut c, "src2", "rules"), V::Arr(vec![]));
+}
+
+/// A rule whose destination was deleted and made again is dead (#593), and
+/// stays so through a save and a restart: the snapshot says its links are as
+/// written.
+#[test]
+fn a_dead_compaction_rule_stays_dead_across_a_restart() {
+    let mut server = Server::start(&[]);
+    let mut c = server.conn();
+    assert!(c.cmd(&["TS.CREATE", "s"]).ok());
+    assert!(c.cmd(&["TS.CREATE", "d"]).ok());
+    assert!(
+        c.cmd(&["TS.CREATERULE", "s", "d", "AGGREGATION", "SUM", "10"])
+            .ok()
+    );
+    assert_eq!(c.cmd(&["DEL", "d"]).i(), 1);
+    assert!(c.cmd(&["TS.CREATE", "d"]).ok());
+    assert_eq!(ts_info(&mut c, "s", "rules"), V::Arr(vec![]));
+    assert!(c.cmd(&["SAVE"]).ok());
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    server.restart_with(&[]);
+    let mut c = server.conn();
+    assert_eq!(ts_info(&mut c, "s", "rules"), V::Arr(vec![]));
+    assert_eq!(ts_info(&mut c, "d", "sourceKey"), V::Nil);
+    assert_eq!(c.cmd(&["TS.ADD", "s", "1", "1"]).i(), 1);
+    assert_eq!(c.cmd(&["TS.ADD", "s", "20", "1"]).i(), 20);
+    assert!(samples(&mut c, "d", "-", "+").is_empty());
+}
