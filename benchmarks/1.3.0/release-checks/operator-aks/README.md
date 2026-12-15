@@ -4,6 +4,35 @@ The operator end-to-end plan, run on the published 1.3.0 engine images (distrole
 
 **Result: 0 acknowledged writes not found in 28 checked scenarios** (4,439,229 acknowledged writes read back at the last check: the `rep` loader 2,227,274 and the `shd` loader 2,211,955, each reading every key it was acknowledged since the start; 0 not found, 0 with a differing value). Every pod came back. Every upgrade, rollout and reshard finished. The engine logs of the two main clusters hold two warnings, both connection refusals while a peer pod was down.
 
+## Run again on `cb78c223`
+
+The same scenario list on the final 1.3.0 build, commit `cb78c223`, on 2026-12-15, on AKS 1.36.6 (4 x `Standard_D4s_v5`, centralindia). Two passes one after the other on fresh clusters: with the released operator 0.7.1 (11:57-13:07 UTC) and with operator master `5f6ab4f` (13:10-14:16 UTC). Both clusters of each pass start on 1.2.2 and are upgraded to 1.3.0 under the 800 SET/s loader. **The recorded run below stays as it is.** All rows are in [results-cb78c223/tables.md](results-cb78c223/tables.md).
+
+| item | operator 0.7.1 | operator master `5f6ab4f` | recorded run (master) |
+|---|---|---|---|
+| Final read-back, `rep` / `shd` | 3,066,671 / 3,149,249 keys, 0 not found, 0 different value | 2,628,393 / 2,915,193 keys, 0 not found, 0 different value | 0 not found |
+| Switchover, writes held | 33-60 ms over 58 events | 33-61 ms over 90 events | 35-44 ms (one 82 ms) |
+| Operator upgrade 0.7.1 to master with both clusters running | 0 loader errors; all 13 pods recreated between 12:55:52 and 12:58:49; writes held 33-40 ms | n/a | not run |
+| Replicated upgrade A1, sharded upgrade U2 (errors) | 0, 103 | 0, 0 | 0, 0 |
+| Reshard 3 -> 4 -> 3, two cycles (errors) | 0 | 0 | 0 |
+| Bulk load, 2.5 M SETs of 1 KB | 7 s | 6 s | 355.9k SET/s |
+| Backups and restores | `rep` and `shd` restored, keys equal to the live clusters | the same; `rep` restore Running after 305 s | restored |
+| Image variants | 57 checks pass | 57 checks pass | pass |
+| Data-dir checks 1, 2, 4, 5, 6, 7, 8 | n/a | 19/19, 18/18, 8/8, 18/18, 10/10, 2/2 (in-place kill only), failover 6.6 s with agents answering and 6.6 s with all agents stopped | recorded |
+
+Points that are not equal to the recorded run:
+
+- Rows with more errors under operator master than under 0.7.1: A8 (5,618 against 4,968) and B2a (3,142 against 2,819). Rows where 0.7.1 has errors and master has none: U2 (103), A2a (35), A2b (8,080), B2k (1,399); B2 has 3,404 under 0.7.1 and 53 under master.
+- The first reshard 3 -> 4 of the master pass takes 175 s; the same step takes 60 s in the 0.7.1 pass and in the recorded run. The other reshards take 35 s and 70 s in both passes.
+- The `rep` restore of the master pass is Running after 305 s (56 s in the 0.7.1 pass): the nodes' volume slots were full. On the first restored pod 1,963,377 keys are read; the second pod read 0 keys when counted.
+- Replica SIGSTOP rows (A6r, A6c, B2r) are new in this run: the engine container of a frozen replica restarts after 149-153 s; a 45 s freeze restarts nothing and the link stays up.
+
+First runs that are not part of the numbers: data-dir checks 1 and 2 first ran with a 3 s settle after each disturbance (4 of 19 and 2 of 18 checks did not pass) and were run again with a longer settle (19/19 and 18/18); the first TLS runs of the 0.7.1 pass used an incorrect test certificate in the harness and were run again (16/16 and 7/7). The first runs stay in the archive.
+
+Not run: upgrade of the operator from 1.2.1, check 2 with a leftover `/data/sub` folder, check 7 with a delay of the Secret mount. Check 3 (`dh3`, `dh3s`, `dh3c`) behaves as in the recorded table.
+
+Files, in [results-cb78c223/](results-cb78c223/): `tables.md` and `raw.tar.gz` (`env-info.txt` with the cluster and image versions, per-scenario summaries, loader statistics and verification JSON, events and timeline files, marks and the harness console logs of both passes). Left out of the archive: operator and pod-watch logs, Secrets and certificates, server data and the graphical-console session files.
+
 ## Headlines
 
 | Metric | This run | Previous run (2026-12-09) |

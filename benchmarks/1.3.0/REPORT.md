@@ -5,8 +5,8 @@ Every number from the 1.3.0 benchmarks and release checks in one file, against 1
 Each check's README has the harness, the exact flags, the raw data and how to run it again; this report links to them. The index of the checks is [release-checks/README.md](release-checks/README.md). Sections for which 1.3.0 has no measurement yet say so in one line.
 
 **What was measured.**
-- **The build.** 1.3.0 is commit `cb78c223`. The bare-metal run and the arm64 core run (section 1), the profiling run (section 3), the vector check (section 5) and the release gate (section 7) ran on its published binaries on 2026-12-15. The first bare-metal, core, profiling and vector runs (2026-12-12 to 2026-12-14) ran on `957b0f11`; their tables stay in this report and the folders' READMEs, next to the new ones.
-- **The earlier commit.** The other checks (the Azure D32s_v5 throughput run, memory and snapshots, the other 51 gate suites, the functional checks and the operator run on AKS) ran on commit `d013eed5`. The only source change between `d013eed5` and `957b0f11` is one search filter-set commit (`3e3a0c40`: `src/vector/postings.rs` and `src/commands/search.rs`) plus the version line.
+- **The build.** 1.3.0 is commit `cb78c223`. The bare-metal run and the arm64 core run (section 1), the profiling run (section 3), the vector check (section 5), the release gate (section 7), and the functional and operator checks (section 8) ran on its binaries on 2026-12-15. The first bare-metal, core, profiling and vector runs (2026-12-12 to 2026-12-14) ran on `957b0f11`; their tables stay in this report and the folders' READMEs, next to the new ones.
+- **The earlier commit.** The other checks (the Azure D32s_v5 throughput run, memory and snapshots, the other 51 gate suites, and the first functional and operator runs) ran on commit `d013eed5`. The only source change between `d013eed5` and `957b0f11` is one search filter-set commit (`3e3a0c40`: `src/vector/postings.rs` and `src/commands/search.rs`) plus the version line.
 - **The baseline.** 1.2.2, the published release, on the same machines in the same session.
 
 **Names used in the tables.**
@@ -822,6 +822,28 @@ Cluster, 3 masters + 3 replicas, 4 passes per build in alternation: a manual `CL
 
 Expiry (`Standard_D4s_v5`, 11M keys of which 10M carry a TTL): in every idle, clock-step and oracle run 0 keys expire before their deadline, 0 deadlines change and every key due at the stepped clock is gone. Idle CPU over a 60 s window is 1.45, 1.467, 1.433 % of one core on 1.3.0 against 1.30, 1.317, 1.35 on 1.2.2 (`io_uring`); `tokio` 1.583, 1.583 against 1.45, 1.483. The oracle load with a replica completes 3,304,570 / 3,278,659 operations on 1.3.0 against 3,209,823 / 3,187,356 on 1.2.2 (`io_uring`) and 2,952,545 / 2,960,977 against 2,899,169 / 2,922,571 (`tokio`); every run ends with 0 errors and 0 final mismatches, and the replica compare after quiet is identical (about 345,000 keys).
 
+#### Run again on `cb78c223` (2026-12-15)
+
+The same areas on commit `cb78c223`, with the 1.2.2 default binary of the same session (and 1.2.1 as a source of files and of one replication master). Machines: `Standard_D4s_v5` (Tcl, persistence, power cut with a second D4s_v5 as client, expiry, snapshot and mixed-version checks) and one `Standard_D16s_v5` for replication and, after it, the cluster checks (the VM planned for the cluster could not be created: regional core quota). Tables and raw files: [results-cb78c223](release-checks/functional/results-cb78c223/tables.md). The recorded run above stays as it is.
+
+| area | 1.3.0 `cb78c223` | 1.2.2, same session | recorded 1.3.0 |
+|---|---|---|---|
+| Tcl suite, passed/failed: `io_uring` / `tokio` | 2694/8, 2696/6 | 2698/5, 2700/3 | 2694/8, 2696/6 |
+| Persistence, 47 checks per run | 47/47 in 8 runs | 47/47 in 4 runs | 47/47 in 8 runs |
+| Power cut, `appendfsync always`: acknowledged writes not read back | 0 of 93,102 (7 rounds) | 0 of 105,578 (7 rounds) | 0 of 110,612 |
+| Snapshot, AOF, full sync: files from 1.2.2, files from 1.2.1 | 13/13 in each of 3 combinations, for both sources | 13/13 (control) | 13/13 |
+| WAIT-acknowledged writes not read back after `kill -9` | 0 (3 runs, about 319,000 each) | 0 | 0 |
+| Master/replica comparison | 0 differences; `DIGEST` and `DIGEST-VALUE` equal in 9 of 9 | 0 differences | 0 differences |
+| Failover recovery: plain SET / WAIT / `min-replicas-to-write` / Sentinel | 1.09-1.10 s / 6.29-6.30 s / 6.49-6.50 s / 6.29-6.40 s | the same ranges | 1.09-1.10 s / about 6.3 s / about 6.5 s / 6.3-6.4 s |
+| Rolling upgrade 1.2.2 to 1.3.0 under load (3 runs) | 0 not read back, 14.8-22.8 s | control: same | 14.9-22.8 s |
+| Cluster rolling upgrade, 3 + 3 | 249,089 acknowledged, 0 not read back, 16384 slots | n/a | n/a |
+| Cluster `kill -9` of a master: promoted after | 5.45-5.85 s (4 runs) | 5.64-6.25 s | 5.64-5.75 s |
+| Cluster reshard of 1,200 slots (12 runs per build) | 28.6-35.8 s, three above 33 s | 35.0-40.9 s | 27.2-28.9 s |
+| Idle CPU, `io_uring` / `tokio` (% of one core) | 1.45-1.50 / 1.53-1.57 | 1.32-1.37 / 1.43-1.45 | 1.43-1.47 / 1.58 |
+| Expiry | no key gone before its deadline, no deadline changed, 1M keys without a TTL kept | the same | the same |
+
+Mixed versions: 1.2.2 master with a 1.3.0 replica, 1.3.0 master with a 1.2.2 replica and 1.2.1 master with a 1.3.0 replica: 6 of 6 steps equal in each; slot migration in both directions between 1.3.0 and 1.2.2 completes with 0 acknowledged writes not read back. Not equal to the recorded run: three of the 12 reshards on 1.3.0 take 33.8-35.8 s against 28.6-30.1 s for the other nine; idle CPU on 1.3.0 is 0.1-0.2 percentage points above 1.2.2. The asynchronous replication tail, writes a master acknowledged without WAIT and had not yet sent when it was killed, is 0-2 per run in plain-SET failover on both builds (1.3.0: 5 writes in 4 of 9 runs; 1.2.2: 2 writes in 2 of 9 runs); the other kill scenarios add 3 writes on each build, and in the cluster one list push in one of four `kill -9` runs on 1.3.0 (none in four on 1.2.2). WAIT-acknowledged writes: 0 in all runs. First runs that are not part of the numbers: the Tcl `io_uring` run of 1.2.2 ended 3 units early and was run again; the snapshot and mixed-version checks first ran at the same time on one machine, and were run again one after the other. Not run: `p6`, `drive35` and `repro_orphan.py`.
+
 ### Kubernetes operator on AKS (operator master `5f6ab4f`)
 
 From [operator-aks](release-checks/operator-aks/README.md), the published 1.3.0 engine images (commit `d013eed5`, distroless Debian 13 base: no shell, health checks are exec-form `kividb` subcommands, the operator's probes are HTTP on the engine's health port), 2026-12-11. Both clusters start on the published 1.2.2 image and are upgraded to 1.3.0 under load; `rep` is 1 master + 2 replicas, `shd` is 3 shards x (1 master + 1 replica), each with an acknowledged-write loader at 800 SET/s.
@@ -840,6 +862,20 @@ From [operator-aks](release-checks/operator-aks/README.md), the published 1.3.0 
 
 Scenarios with errors (SETs that failed or timed out without an acknowledgement): forced delete of the replicated master 9,731 over 13 s; in-place SIGKILL of the replicated master's engine 7,282 over 9 s; SIGSTOP of the replicated master 39,455 over 49 s (operator promotion at 48 s); forced delete of a shard master 1,892 over 11 s; SIGSTOP of a shard master 3,369 over 12 s. Every other scenario has 0 errors. The `-lua` and `-full` images start under the operator, replicate and run `EVAL`; the `-tls` image was not run.
 
+#### Run again on `cb78c223` (2026-12-15)
+
+The same scenario list on commit `cb78c223`, on AKS 1.36.6 (4 x `Standard_D4s_v5`, centralindia), in two passes on fresh clusters: operator 0.7.1 (11:57-13:07 UTC), then operator master `5f6ab4f` (13:10-14:16 UTC). Both clusters start on 1.2.2 and are upgraded to 1.3.0 under the 800 SET/s loader. Tables and raw files: [results-cb78c223](release-checks/operator-aks/results-cb78c223/tables.md). The recorded run above stays as it is.
+
+| item | operator 0.7.1 | operator master | recorded run |
+|---|---|---|---|
+| Final read-back, `rep` / `shd` | 3,066,671 / 3,149,249 keys, 0 not found | 2,628,393 / 2,915,193 keys, 0 not found | 0 not found |
+| Switchover, writes held | 33-60 ms (58 events) | 33-61 ms (90 events) | 35-44 ms |
+| Operator upgrade 0.7.1 to master, clusters running | 0 loader errors, 13 pods recreated between 12:55:52 and 12:58:49, writes held 33-40 ms | n/a | not run |
+| Image variants | 57 checks pass | 57 checks pass | pass |
+| Data-dir checks 1, 2, 4, 5, 6, 7 (in-place kill only), 8 | n/a | 19/19, 18/18, 8/8, 18/18, 10/10, 2/2; failover 6.6 s with the agents answering and with all agents stopped | recorded |
+
+Scenarios with errors (SETs that failed or timed out without an acknowledgement), 0.7.1 / master: A8 in-place SIGKILL of the replicated master 4,968 / 5,618; A6 SIGSTOP of the replicated master 44,131 / 36,928; B2a SIGSTOP of a shard master 2,819 / 3,142; B2 forced delete of a shard master 3,404 / 53; A2b forced delete of the replicated master 8,080 / 0; B2k in-place SIGKILL of a shard master 1,399 / 0; U2 sharded upgrade 103 / 0; A2a graceful delete of the replicated master 35 / 0. Every other scenario has 0 errors, and every read-back finds every acknowledged key with its acknowledged value. The first reshard 3 -> 4 of the master pass takes 175 s (60 s in the 0.7.1 pass and in the recorded run). The `rep` restore of the master pass is Running after 305 s (56 s under 0.7.1) because the nodes' volume slots were full. New rows: SIGSTOP of a replica (the engine container restarts after 149-153 s; a 45 s freeze restarts nothing). First runs that are not part of the numbers: data-dir checks 1 and 2 with a 3 s settle (4 of 19 and 2 of 18 checks did not pass; run again 19/19 and 18/18) and the first TLS runs of the 0.7.1 pass (an incorrect test certificate in the harness). Not run: upgrade of the operator from 1.2.1, data-dir check 2 with a leftover `/data/sub`, check 7 with a delay of the Secret mount.
+
 ## 9. Where KiviDB is behind
 
 Each check's README says why.
@@ -851,6 +887,8 @@ Each check's README says why.
 - **System calls, `GET` without pipelining** (profiling on `cb78c223`). At `--threads 16` the server makes 0.95 system calls per request against 0.55 for 1.2.2 in the same session (recorded 1.3.0: 0.65) and uses 19.50 µs of CPU per request against 18.57 recorded (+5.0%; the 1.2.2 control reads +0.7%). A follow-up on the published binaries (2 rounds per build) reads within 1.2% for `957b0f11` and `cb78c223` at 1 connection (5.67 and 5.67), 64 connections (2.88 and 2.85) and pipeline 16 (0.115 and 0.117); at 512 connections with the load generator fully busy it reads 0.99 for `cb78c223`, 0.87 for `957b0f11` and 0.67 for 1.2.2.
 - **Idle CPU.** With 11M keys with TTLs 1.3.0 uses 8-10% more idle CPU than 1.2.2 (about 0.13 percentage points of one core).
 - **Data types (section 2).** `LPUSH` at 100 B and pipeline 16 is 5.75M against 6.18M for 1.2.2 (-7%, below it in each of the three rounds, inside the 7% and 16% spreads). A sorted set of 10 members of 2 KB takes 2105 MiB against 2069 for 1.2.2 (+2%). Dragonfly stores 100 B sorted-set members in 160 MiB per 100k sets against 193; Redis and Valkey are ahead of KiviDB on 100 B hashes (142 and 140 MiB against 169).
+- **Functional, run again on `cb78c223`.** Three of 12 reshards of 1,200 slots take 33.8-35.8 s against 28.6-30.1 s for the other nine (recorded 27.2-28.9 s; 1.2.2 takes 35.0-40.9 s). Idle CPU on 1.3.0 is 1.45-1.50 (`io_uring`) and 1.53-1.57 (`tokio`) against 1.32-1.37 and 1.43-1.45 for 1.2.2. Writes acknowledged without WAIT can be absent on the promoted node after a `kill -9` (0-2 per plain-SET run on both builds; one list push in one of four cluster runs on 1.3.0).
+- **Operator, run again on `cb78c223`.** The first reshard 3 -> 4 of the master pass takes 175 s against 60 s. Under operator master, A8 (5,618 errors) and B2a (3,142) have more errors than under 0.7.1 (4,968 and 2,819). Under 0.7.1, U2, A2a, A2b and B2k have errors (103, 35, 8,080, 1,399) where master has none.
 - **Vector.** No row of 1.3.0 is below 1.2.2 by more than the pass spread. Redis and Dragonfly were not run.
 - **Redis Tcl suite.** 8 failing tests on `io_uring` and 6 on `tokio`, all entries of the known-failures list; 1.2.2 has 5 and 3.
 - **Release gate.** `38-centrifuge-history/default` reads 9 to 10% under its recorded values; the rows pass.
@@ -867,4 +905,5 @@ Each check's README says why.
 - **Memory** is measured for string keys only; the memory check has no per-key figure for hashes, sets or sorted sets (the release gate and the data-type run have per-type rows, section 2).
 - **Functional checks:** cargo test suites, container images, the `.deb`/`.rpm` packages and AArch64 builds were not run (the functional check ran on the release tarballs). The vector check ran on AArch64.
 - **Operator:** the `-tls` image, TLS-enabled clusters, the AOF-off sharded cluster, an operator 0.6.1 upgrade and SIGSTOP of a replica were not run; data-dir check 2 with a leftover `/data/sub` and check 7 with a real kubelet Secret delay were not run.
+- **Functional and operator, run again on `cb78c223`:** not run were `p6`, `drive35` and `repro_orphan.py` (functional), and the upgrade of the operator from 1.2.1, data-dir check 2 with a leftover `/data/sub` and check 7 with a delay of the Secret mount (operator).
 - **Garnet** is not gated in the release gate (`GARNET_SERVER=none`).

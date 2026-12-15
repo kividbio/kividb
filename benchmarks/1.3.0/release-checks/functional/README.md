@@ -31,6 +31,43 @@ start banner checked.
 | replication (two VMs, two runs) | D16s_v5 | 3 servers in network namespaces + client, both builds in alternation |
 | cluster | D16s_v5 | 3 masters + 3 replicas in network namespaces + client |
 
+## Run again on `cb78c223`
+
+The same areas on the final build, commit `cb78c223`, on 2026-12-15: the Linux x86_64 binaries (default, `lua`, `tls`, `full`; SHA-256 of the extracted binaries in `results-cb78c223/env.txt`) against the released 1.2.2 (and 1.2.1 as a source of files and of one replication master) on the same machines in the same session. Machines (Azure, centralindia, Ubuntu 24.04): `Standard_D4s_v5` for the Tcl suite, for persistence and the power cut (server VM plus a second D4s_v5 VM as the client), for expiry, and for the snapshot and mixed-version checks; one `Standard_D16s_v5` for replication, with the cluster checks after them on the same VM (the VM planned for the cluster could not be created: regional core quota). **The recorded run below stays as it is.**
+
+| area | 1.3.0 `cb78c223` | 1.2.2, same session | recorded 1.3.0 |
+|---|---|---|---|
+| Tcl suite, passed/failed: `io_uring` / `tokio` | 2694/8, 2696/6 | 2698/5, 2700/3 | 2694/8, 2696/6 |
+| Persistence, 47 checks per run | 47/47 in 8 runs (default, `lua`, `tls`, `full` x `io_uring`, `tokio`) | 47/47 in 4 runs | 47/47 in 8 runs |
+| Power cut, `appendfsync always`: acknowledged writes not read back | 0 of 93,102 (7 rounds) | 0 of 105,578 (7 rounds) | 0 of 110,612 |
+| Snapshot, AOF and full sync across versions | files from 1.2.2: 13/13 equal in each of 3 combinations; files from 1.2.1: 13/13 in each of 3 | 1.2.2 to 1.2.2 control: 13/13 | 13/13 |
+| WAIT-acknowledged writes not read back after `kill -9` | 0 (3 runs, about 319,000 each) | 0 (3 runs) | 0 |
+| Master/replica comparison | 0 differences; `DIGEST` and `DIGEST-VALUE` equal in 9 of 9 | 0 differences | 0 differences |
+| Failover recovery: plain SET / WAIT / `min-replicas-to-write` / Sentinel | 1.09-1.10 s / 6.29-6.30 s / 6.49-6.50 s / 6.29-6.40 s | the same ranges | 1.09-1.10 s / about 6.3 s / about 6.5 s / 6.3-6.4 s |
+| Rolling upgrade 1.2.2 to 1.3.0 under load (3 runs) | 0 acknowledged writes not read back, 14.8-22.8 s | 1.2.2 to 1.2.2 control: same | 14.9-22.8 s |
+| Cluster rolling upgrade, 3 masters + 3 replicas | 249,089 acknowledged, 0 not read back, `--cluster check` OK, 16384 slots | n/a | n/a |
+| Cluster `kill -9` of a master: promoted after | 5.45-5.85 s (4 runs) | 5.64-6.25 s | 5.64-5.75 s |
+| Manual `CLUSTER FAILOVER` | 0.01 s | 0.01 s (once 0.11 s) | 0.01 s |
+| Reshard of 1,200 slots under load (12 runs per build) | 28.6-35.8 s (three above 33 s) | 35.0-40.9 s | 27.2-28.9 s |
+| Idle CPU, `io_uring` / `tokio` (% of one core) | 1.45-1.50 / 1.53-1.57 | 1.32-1.37 / 1.43-1.45 | 1.43-1.47 / 1.58 |
+| Expiry (idle, clock step, oracle load with a replica) | no key gone before its deadline, no deadline changed, the 1M keys without a TTL kept; 0 errors, 0 final mismatches in 4 oracle runs | the same | the same |
+| Mixed versions | 1.2.2 master + 1.3.0 replica 6/6 steps equal, with partial resync; 1.3.0 master + 1.2.2 replica 6/6 equal (always a full sync, as 1.2.2 with 1.2.2); 1.2.1 master + 1.3.0 replica 6/6; slot migration in both directions between 1.3.0 and 1.2.2 completes with 0 acknowledged writes not read back (reshards 22.4 s and 40.8 s); hash-field TTL scenarios: 0 keys differ; `mixed.sh` 16 match and 13 differ | `mixed.sh` 16 and 13 | `mixed.sh` 16 and 13 |
+
+Points that are not "equal":
+
+- Three of the 12 reshards on 1.3.0 take 33.8, 35.1 and 35.8 s, above the nine that take 28.6-30.1 s and above the recorded 27.2-28.9 s; 1.2.2 takes 35.0-40.9 s in this session (recorded 37.5-42.3 s).
+- Idle CPU on 1.3.0 is 0.1 to 0.2 percentage points of one core above 1.2.2 (about 8-10%), as in the recorded run.
+- **Asynchronous replication tail.** Writes that a master acknowledged without WAIT and had not yet sent to a replica when it was killed are not on the promoted node. In plain-SET failover this is 0-2 writes per run on both builds (1.3.0: 5 writes in 4 of 9 runs; 1.2.2: 2 writes in 2 of 9 runs); the other kill scenarios add 3 writes on 1.3.0 (one each in `min-replicas-to-write`, in the WAIT run for writes made without WAIT, and in Sentinel) and 3 on 1.2.2 (all in Sentinel). In the cluster, one list push in one of four `kill -9` runs on 1.3.0 is not on the promoted node and none in four on 1.2.2; strings: 0 in all runs. WAIT-acknowledged writes: 0 in all runs. Different value read: 0 in every run.
+
+First runs that are not part of the numbers above, and the runs that replace them:
+
+- Tcl suite, 1.2.2 `io_uring`: the first run ended 3 units early (`unit/geo`, `unit/querybuf`, `unit/type/list`: 0 tests run in each; 2375 passed, 3 failed); it was run again from the start (2698/5), which is the row above. Both are in the archive.
+- Snapshot, AOF and full sync and the mixed-version replication checks: a first run that shared its machine with the other check at the same time was discarded and both checks were run again one after the other (the first run's folders are not in the archive).
+
+Not run: `p6` and `drive35` (the cluster import-with-failover rows of the recorded run) and `repro_orphan.py`.
+
+Files, in [results-cb78c223/](results-cb78c223/): `tables.md` (all numbers of this section with their scenario rows), `env.txt` (build, binaries, machines) and `raw.tar.gz` (2,800 small files: the Tcl unit logs, per-run persistence results, the power-cut logs, the expiry and oracle result files, the snapshot comparison diffs, the replication and cluster scenario files `summary.json`, `verify.json`, `kvdiff.json`, `timeline.csv`, `events`, `check` outputs, and `summaries/` with the per-area summary lines). Left out of the archive: server data directories, snapshots and AOF files, server logs, the per-writer logs and timelines (60 KB and more each) and the first runs that were discarded. The per-run driver scripts of this run are not in the archive.
+
 ## Verdict
 
 Every area passes. No WAIT-acked write and no write persisted with `appendfsync always` is absent afterwards, no master/replica
