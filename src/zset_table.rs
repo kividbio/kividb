@@ -259,6 +259,16 @@ pub unsafe trait ScoreOrder: Default + Send + Sync {
 
     /// The bytes it holds on the heap.
     fn heap_bytes(&self) -> usize;
+
+    /// For an index of two forms, whether it is in its small one (tests).
+    #[cfg(test)]
+    fn small_form(&self) -> Option<bool> {
+        None
+    }
+
+    /// The index's own checks, its form's limits included (tests).
+    #[cfg(test)]
+    fn check_index(&self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +372,11 @@ fn probe_key(probe: &Probe<'_>, held: &mut Option<Box<[u64]>>) -> Key {
 // the move to the table (a range of `ZRANGE`, the cells of `GEOSEARCH`): one
 // enum of both, or a step that was not inlined into the command, cost up to
 // 76% more instructions on a walk from a random rank, and 10% on GEOSEARCH.
+// `CountedOrder`'s `OrderIter` is an enum of its two forms: on a tree, a
+// walk from a random rank costs what the tree's own iterator does (within
+// 1%), and GEOSEARCH, whose loop calls the distance arithmetic between
+// steps, about 2% more (benchmarks/1.3.0/zset-memory, "Walks of a large
+// set").
 
 /// [`BTreeOrder`]'s iterator of ranks: the tree walked lazily from either
 /// end, as `keys()` walks it, the members outside the range of ranks stepped
@@ -656,6 +671,23 @@ fn flat_before(flat: &[Held], probe: Probe<'_>, inclusive: bool) -> usize {
     })
 }
 
+/// Ranks `start..end` of the members from `from` to `to` in the array.
+#[inline]
+fn flat_rank_range(flat: &[Held], from: Bound<Probe<'_>>, to: Bound<Probe<'_>>) -> (usize, usize) {
+    let start = match from {
+        Bound::Included(probe) => flat_before(flat, probe, false),
+        Bound::Excluded(probe) => flat_before(flat, probe, true),
+        Bound::Unbounded => 0,
+    };
+    let end = match to {
+        Bound::Included(probe) => flat_before(flat, probe, true),
+        Bound::Excluded(probe) => flat_before(flat, probe, false),
+        Bound::Unbounded => flat.len(),
+    };
+    // Bounds that cross hold nothing.
+    (start, end.max(start))
+}
+
 /// Room for one more member in a full array: half again its length, at
 /// least four, at most [`FLAT_MAX`] in all.
 #[inline]
@@ -722,6 +754,14 @@ impl<'a> Iterator for OrderIter<'a> {
     #[inline]
     fn count(self) -> usize {
         self.len()
+    }
+
+    #[inline]
+    fn last(self) -> Option<Self::Item> {
+        match self {
+            OrderIter::Flat(it) => it.last().map(|(score, entry)| (*score, entry)),
+            OrderIter::Tree(it) => it.last(),
+        }
     }
 
     #[inline]
@@ -978,33 +1018,33 @@ unsafe impl ScoreOrder for CountedOrder {
         }
     }
 
+    #[inline]
     fn range(&self, from: Bound<Probe<'_>>, to: Bound<Probe<'_>>) -> Self::Range<'_> {
-        let (start, end) = self.rank_range(from, to);
-        self.range_by_rank(start, end)
+        // The form tested once, for both the bounds and the walk.
+        match &self.0 {
+            Order::Flat(flat) => {
+                let (start, end) = flat_rank_range(flat, from, to);
+                OrderIter::Flat(flat[start..end].iter())
+            }
+            Order::Tree(tree) => {
+                let from = from.map(|probe| (probe.score, probe.member));
+                let to = to.map(|probe| (probe.score, probe.member));
+                let (start, end) = tree.rank_range(from, to);
+                OrderIter::Tree(tree.range_by_rank(start, end))
+            }
+        }
     }
 
     #[inline]
     fn rank_range(&self, from: Bound<Probe<'_>>, to: Bound<Probe<'_>>) -> (usize, usize) {
-        let flat = match &self.0 {
-            Order::Flat(flat) => flat,
+        match &self.0 {
+            Order::Flat(flat) => flat_rank_range(flat, from, to),
             Order::Tree(tree) => {
                 let from = from.map(|probe| (probe.score, probe.member));
                 let to = to.map(|probe| (probe.score, probe.member));
-                return tree.rank_range(from, to);
+                tree.rank_range(from, to)
             }
-        };
-        let start = match from {
-            Bound::Included(probe) => flat_before(flat, probe, false),
-            Bound::Excluded(probe) => flat_before(flat, probe, true),
-            Bound::Unbounded => 0,
-        };
-        let end = match to {
-            Bound::Included(probe) => flat_before(flat, probe, true),
-            Bound::Excluded(probe) => flat_before(flat, probe, false),
-            Bound::Unbounded => flat.len(),
-        };
-        // Bounds that cross hold nothing.
-        (start, end.max(start))
+        }
     }
 
     fn from_sorted(mut sorted: Vec<(f64, EntryRef)>) -> Self {
@@ -1036,6 +1076,16 @@ unsafe impl ScoreOrder for CountedOrder {
             Order::Flat(flat) => flat.capacity() * size_of::<Held>(),
             Order::Tree(tree) => tree.heap_bytes(),
         }
+    }
+
+    #[cfg(test)]
+    fn small_form(&self) -> Option<bool> {
+        Some(self.is_flat())
+    }
+
+    #[cfg(test)]
+    fn check_index(&self) {
+        self.check();
     }
 }
 // ---------------------------------------------------------------------------
@@ -1662,13 +1712,25 @@ mod tests {
     /// and sets built whole in order and not. Growth and shrinks of the
     /// table happen between them, which move slot words and never entries:
     /// a moved entry would be read freed here (and by Miri).
-    fn run_model<O: ScoreOrder, A: Memory>(rounds: usize, steps: usize, seed: u64) {
+    ///
+    /// The first and third quarters of a round fill the set (most removals
+    /// are inserts), the others drain it (its inserts are pops), so an index
+    /// of two forms goes from one to the other and back: the
+    /// switches are counted, `(to the large form, to the small form)`.
+    fn run_model<O: ScoreOrder, A: Memory>(
+        rounds: usize,
+        steps: usize,
+        seed: u64,
+    ) -> (usize, usize) {
         let mut rng = Rng(seed);
+        let mut switches = (0, 0);
         for round in 0..rounds {
             let space = [30u64, 300, 3000][round % 3];
             let mut large = Large::<O, A>::with_capacity(0);
             let mut model: Model = Default::default();
+            let mut small = large.index.small_form();
             for step in 0..steps {
+                let draining = (step / (steps / 4).max(1)) % 2 == 1;
                 let id = rng.below(space);
                 let mut member = format!("m{id}").into_bytes();
                 if rng.below(10) == 0 {
@@ -1683,7 +1745,13 @@ mod tests {
                     1 => -(rng.below(1000) as f64),
                     _ => rng.below(4) as f64,
                 };
-                match rng.below(12) {
+                let op = match rng.below(12) {
+                    0..=4 if draining => 8,
+                    // Filling: most removals are inserts.
+                    6..=11 if !draining && rng.below(4) != 0 => 0,
+                    op => op,
+                };
+                match op {
                     0..=4 => {
                         assert_eq!(
                             large.insert(&member, score),
@@ -1806,8 +1874,19 @@ mod tests {
                     _ => {}
                 }
                 agree(&large, &model, step);
+                if large.len() <= 2 * FLAT_MAX || step % 97 == 0 {
+                    large.index.check_index();
+                }
+                let now = large.index.small_form();
+                match (small, now) {
+                    (Some(true), Some(false)) => switches.0 += 1,
+                    (Some(false), Some(true)) => switches.1 += 1,
+                    _ => {}
+                }
+                small = now;
             }
         }
+        switches
     }
 
     #[test]
@@ -1890,8 +1969,12 @@ mod tests {
         if cfg!(miri) {
             run_model::<CountedOrder, EntryPool>(3, 150, 0x9E37_79B9_7F4A_7C15);
         } else {
-            run_model::<CountedOrder, EntryPool>(12, 4_000, 0x9E37_79B9_7F4A_7C15);
-            run_model::<CountedOrder, crate::collection_table::SystemMemory>(3, 2_000, 7);
+            // Both switches, both ways, in each run.
+            let (up, down) = run_model::<CountedOrder, EntryPool>(12, 4_000, 0x9E37_79B9_7F4A_7C15);
+            assert!(up > 0 && down > 0, "to a tree {up}, to an array {down}");
+            let (up, down) =
+                run_model::<CountedOrder, crate::collection_table::SystemMemory>(3, 2_000, 7);
+            assert!(up > 0 && down > 0, "to a tree {up}, to an array {down}");
         }
     }
 
@@ -2133,6 +2216,140 @@ mod tests {
         assert_eq!(index.rank(5.5, &entry_of(&entries[1].1)), 6);
         index.check();
         assert!(index.is_flat());
+    }
+
+    /// A range of `rank_range` on an array, bounds at -inf and +inf (open
+    /// and closed), crossed and empty, against the tree's answers.
+    #[test]
+    fn an_arrays_rank_range_takes_infinite_and_crossed_bounds() {
+        let entries = detached(12);
+        let scores = [
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            0.0,
+            0.0,
+            1.0,
+            2.0,
+            2.0,
+            3.0,
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        ];
+        let mut flat = CountedOrder::default();
+        let mut tree = BTreeOrder::default();
+        for (i, (_, entry)) in entries.iter().enumerate() {
+            flat.insert(scores[i], entry_of(entry)).unwrap();
+            tree.insert(scores[i], entry_of(entry)).unwrap();
+        }
+        assert!(flat.is_flat());
+        let probe = |score: f64| Probe { score, member: b"" };
+        let past = |score: f64| Probe {
+            score,
+            member: b"~",
+        };
+        let mut bounds = vec![Bound::Unbounded];
+        for p in [
+            probe(f64::NEG_INFINITY),
+            past(f64::NEG_INFINITY),
+            probe(0.0),
+            past(2.0),
+            probe(f64::INFINITY),
+            past(f64::INFINITY),
+        ] {
+            bounds.extend([Bound::Included(p), Bound::Excluded(p)]);
+        }
+        for &from in &bounds {
+            for &to in &bounds {
+                let (start, end) = flat.rank_range(from, to);
+                assert!(start <= end && end <= flat.len(), "{from:?} to {to:?}");
+                let got: Vec<usize> = flat.range(from, to).map(|(_, e)| e.addr()).collect();
+                // What a `BTreeMap` refuses: bounds that cross, or meet with
+                // both open.
+                let crossed = match (from, to) {
+                    (
+                        Bound::Included(lo) | Bound::Excluded(lo),
+                        Bound::Included(hi) | Bound::Excluded(hi),
+                    ) => match order(lo.score, lo.member, hi.score, hi.member) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => {
+                            matches!((from, to), (Bound::Excluded(_), Bound::Excluded(_)))
+                        }
+                        Ordering::Less => false,
+                    },
+                    _ => false,
+                };
+                if crossed {
+                    assert!(got.is_empty(), "{from:?} to {to:?}");
+                } else {
+                    let want: Vec<usize> = tree.range(from, to).map(|(_, e)| e.addr()).collect();
+                    assert_eq!(got, want, "{from:?} to {to:?}");
+                    assert_eq!(end - start, want.len());
+                }
+            }
+        }
+        // All the infinities, both ends.
+        let all = flat.rank_range(
+            Bound::Included(probe(f64::NEG_INFINITY)),
+            Bound::Included(past(f64::INFINITY)),
+        );
+        assert_eq!(all, (0, 12));
+        let above = flat.rank_range(Bound::Excluded(past(3.0)), Bound::Unbounded);
+        assert_eq!(above, (9, 12));
+        let crossed = flat.rank_range(Bound::Included(probe(3.0)), Bound::Included(probe(-1.0)));
+        assert_eq!(crossed.0, crossed.1, "crossed bounds hold nothing");
+    }
+
+    /// Through `Large`: a `ZREMRANGEBYRANK` that takes a tree below
+    /// `FLAT_AGAIN` leaves an array, and the `ZADD` path (`upsert`, with
+    /// score changes on the way) that takes an array past `FLAT_MAX` leaves
+    /// a tree; every answer as the reference index's.
+    #[test]
+    fn removals_by_rank_and_zadd_cross_the_limits() {
+        let mut a = Large::<BTreeOrder>::with_capacity(0);
+        let mut b = Large::<CountedOrder>::with_capacity(0);
+        let n = FLAT_MAX as u64 + 6;
+        for id in 0..n {
+            let score = (id % 7) as f64;
+            assert_eq!(a.insert(&name(id), score), b.insert(&name(id), score));
+        }
+        assert!(!b.index.is_flat());
+        same(&a, &b);
+        // Down past FLAT_AGAIN in two cuts: still a tree after the first.
+        let first = b.len() - FLAT_AGAIN - 1;
+        assert_eq!(a.remove_ranks(3, 3 + first), b.remove_ranks(3, 3 + first));
+        assert_eq!(b.len(), FLAT_AGAIN + 1);
+        assert!(!b.index.is_flat());
+        same(&a, &b);
+        assert_eq!(a.remove_ranks(0, 2), b.remove_ranks(0, 2));
+        assert!(b.index.is_flat(), "{} members", b.len());
+        same(&a, &b);
+        // Up again through `upsert`: each new member at the score `ZADD`
+        // gives it, and each one there moved (`ZADD` of a new score).
+        let zadd = |score: f64| move |old: Option<f64>| (Some(score), old.is_none());
+        let mut id = n;
+        while b.len() <= FLAT_MAX {
+            let score = (id % 11) as f64 - 5.0;
+            assert_eq!(
+                a.upsert(&name(id), zadd(score)),
+                b.upsert(&name(id), zadd(score))
+            );
+            let moved = name(id / 2);
+            let to = (id % 13) as f64 * 0.5;
+            assert_eq!(a.upsert(&moved, zadd(to)), b.upsert(&moved, zadd(to)));
+            assert_eq!(b.index.is_flat(), b.len() <= FLAT_MAX);
+            b.index.check();
+            id += 1;
+        }
+        assert!(!b.index.is_flat());
+        same(&a, &b);
+        // And score changes once it is a tree.
+        for id in (0..id).step_by(3) {
+            let to = (id % 17) as f64;
+            assert_eq!(a.upsert(&name(id), zadd(to)), b.upsert(&name(id), zadd(to)));
+        }
+        same(&a, &b);
     }
 
     /// Runs `f`, which breaks the index's contract once: reported once. A
@@ -2504,8 +2721,18 @@ mod tests {
     /// The same writes to a set under each index, every answer compared:
     /// ranks, scores, ranges by rank, score and member, pops, removals,
     /// builds and clones. First `fill` members, in no order: even ones alone
-    /// at a score, odd ones in runs of equal scores.
-    fn differential(seed: u64, fill: usize, space: u64, steps: usize, every: usize) {
+    /// at a score, odd ones in runs of equal scores. `tide` (0: none) turns
+    /// the writes every `tide` steps from growing the set (most other writes
+    /// are inserts) to shrinking it (inserts are pops). The counted index's
+    /// switches of form come back: `(to a tree, to an array)`.
+    fn differential(
+        seed: u64,
+        fill: usize,
+        space: u64,
+        steps: usize,
+        every: usize,
+        tide: usize,
+    ) -> (usize, usize) {
         let mut rng = Rng(seed);
         let mut a = Large::<BTreeOrder>::with_capacity(0);
         let mut b = Large::<CountedOrder>::with_capacity(0);
@@ -2523,6 +2750,8 @@ mod tests {
         if fill >= 40_000 {
             assert!(b.index.height() >= 4, "three levels of internal nodes");
         }
+        let mut switches = (0, 0);
+        let mut flat = b.index.is_flat();
         for step in 0..steps {
             let member = name(rng.below(space));
             let score = match rng.below(5) {
@@ -2530,7 +2759,13 @@ mod tests {
                 1 => rng.below(64) as f64,
                 _ => (rng.below(space) * 4) as f64,
             };
-            match rng.below(16) {
+            let growing = tide == 0 || (step / tide).is_multiple_of(2);
+            let op = match rng.below(16) {
+                6..=15 if tide > 0 && growing && rng.below(4) != 0 => 0,
+                0..=3 if !growing => 8,
+                op => op,
+            };
+            match op {
                 0..=3 => assert_eq!(a.insert(&member, score), b.insert(&member, score)),
                 4 | 5 => {
                     // A nudge: mostly keeps the rank, so is made in place.
@@ -2623,8 +2858,16 @@ mod tests {
             if step % every == 0 {
                 same(&a, &b);
             }
+            let now = b.index.is_flat();
+            match (flat, now) {
+                (true, false) => switches.0 += 1,
+                (false, true) => switches.1 += 1,
+                _ => {}
+            }
+            flat = now;
         }
         same(&a, &b);
+        switches
     }
 
     #[test]
@@ -2634,7 +2877,17 @@ mod tests {
         } else {
             (3_000, 30_000)
         };
-        differential(0x5851_F42D_4C95_7F2D, fill, 4_000, steps, 1_000);
+        differential(0x5851_F42D_4C95_7F2D, fill, 4_000, steps, 1_000, 0);
+    }
+
+    /// A set of tens of members, the writes growing it past `FLAT_MAX` and
+    /// shrinking it below `FLAT_AGAIN` in turn, every answer compared and
+    /// the index checked (its form's limits included) after every step.
+    #[test]
+    fn a_small_counted_order_answers_as_the_btree_does_across_its_limits() {
+        let steps = if cfg!(miri) { 600 } else { 6_000 };
+        let (up, down) = differential(0x2F0B_3C1D_77A4_9E15, 40, 100, steps, 1, 300);
+        assert!(up >= 2 && down >= 2, "to a tree {up}, to an array {down}");
     }
 
     /// Past 40,000 members, three levels of internal nodes: neighbours and
@@ -2647,7 +2900,7 @@ mod tests {
             (50_000, 20_000)
         };
         let space = fill as u64 + fill as u64 / 5;
-        differential(0x1405_7B7E_F767_814F, fill, space, steps, 5_000);
+        differential(0x1405_7B7E_F767_814F, fill, space, steps, 5_000, 0);
     }
 
     /// `count` is how many members `range` hands out, in both indexes, for
@@ -2657,7 +2910,17 @@ mod tests {
     /// and crossed ranges, and three levels of the counted index.
     #[test]
     fn a_count_is_its_ranges_length() {
-        let per = if cfg!(miri) { 12 } else { 100 };
+        count_is_its_ranges_length(if cfg!(miri) { 12 } else { 100 });
+    }
+
+    /// The same with a few members a score: the index is one array (-inf,
+    /// +inf, crossed and empty bounds found by its binary searches).
+    #[test]
+    fn a_count_is_its_ranges_length_in_an_array() {
+        count_is_its_ranges_length(5);
+    }
+
+    fn count_is_its_ranges_length(per: usize) {
         let scores = [
             f64::NEG_INFINITY,
             -f64::MAX,
@@ -2686,7 +2949,9 @@ mod tests {
             assert!(b.insert(member, *score));
         }
         same(&a, &b);
-        if !cfg!(miri) {
+        if per * scores.len() <= FLAT_MAX {
+            assert!(b.index.is_flat());
+        } else if per >= 100 {
             assert!(b.index.height() >= 3, "height {}", b.index.height());
         }
         // Each score and some between, at their first key; a member held

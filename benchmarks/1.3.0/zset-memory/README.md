@@ -150,10 +150,74 @@ which is the variation between two builds of the same code path here.
 change alike (0.84x and 0.87x at 100 B, 0.95x at 2 KB); this change does not
 alter that.
 
+## Walks of a large set
+
+Past 64 members the index is the counted tree, as on master, but its
+iterator (`OrderIter`) is an enum of the two forms, so every walk of a
+large set goes through it. Instructions per command, from
+`scripts/perf/run.sh` (callgrind; fat LTO, `CMP=plain`, `WORKLOADS=zsets
+SIZES="10000 1000000"`), master `2c70af04` against this change, both built
+on the same machine:
+
+```sh
+LTO=fat CMP=plain WORKLOADS=zsets SIZES="10000 1000000" \
+ONLY='^(ZRANK|ZRANGE-0-9|ZRANGE-DEEP|ZRANGE-DEEP-100|ZREVRANGE-DEEP|ZRANGEBYSCORE|ZRANGEBYSCORE-100|GEOSEARCH)-Z' \
+REV=2c70af04 scripts/perf/run.sh master
+LTO=fat CMP=plain WORKLOADS=zsets SIZES="10000 1000000" ONLY='...' scripts/perf/run.sh change
+```
+
+| workload | 10,000 members: master / change | 1,000,000 members: master / change |
+|---|---|---|
+| `ZRANK` of a random member | 4,737 / 4,741 (+0.1 %) | 5,187 / 5,161 (-0.5 %) |
+| `ZRANGE z 0 9` | 8,079 / 8,081 (+0.0 %) | 8,115 / 8,114 (-0.0 %) |
+| `ZRANGE` 10 from a random rank | 8,581 / 8,582 (+0.0 %) | 9,420 / 9,342 (-0.8 %) |
+| `ZRANGE` 100 from a random rank | 29,831 / 29,653 (-0.6 %) | 30,926 / 30,806 (-0.4 %) |
+| `ZREVRANGE` 10 from a random rank | 7,355 / 7,353 (-0.0 %) | 8,172 / 8,129 (-0.5 %) |
+| `ZRANGEBYSCORE` 10 from a random score | 8,700 / 8,699 (-0.0 %) | 9,451 / 9,451 (+0.0 %) |
+| `ZRANGEBYSCORE` 100 from a random score | 29,737 / 29,604 (-0.4 %) | 32,015 / 31,812 (-0.6 %) |
+| `GEOSEARCH` | 161,093 / 164,520 (+2.1 %) | 181,043 / 185,247 (+2.3 %) |
+
+Every walk is within 1 % of master but `GEOSEARCH`, at about 2 % more.
+Its loop calls the distance arithmetic (`sin`, `cos`, `asin`) between two
+steps of the walk, and the enum's step costs about 12 instructions more a
+member there; the arithmetic itself is the same. Three other shapes were
+measured and are slower: a walk split by form in `SortedSetInner` (+2.9 %),
+a callback walk that tests the form once (+25 %, +5.6 % with the centre's
+terms worked out once), and collecting a cell's members before measuring
+them (+10 %).
+
+Wall clock, the same commands at pipeline 16 (`walks.sh`: redis-benchmark,
+50 connections, 2,000,000 requests, server on 2 CPUs, client on the other
+2; median of three rounds, spread in brackets; one set `z` of members
+`m:<i>` at score i, one geo set `g` of as many points in a square of
+`sqrt(N)/100` degrees, a 5 km radius around a random member, 10 nearest):
+
+| command | size | master | change | change / master |
+|---|---:|---:|---:|---:|
+| `ZRANK` | 10,000 | 1,405k (1%) | 1,423k (1%) | 1.013 |
+| `ZRANGEBYSCORE ... LIMIT 0 10` | 10,000 | 888k (1%) | 892k (6%) | 1.004 |
+| `ZRANGEBYSCORE ... LIMIT 0 100` | 10,000 | 204k (3%) | 204k (4%) | 0.997 |
+| `ZREVRANGEBYSCORE ... LIMIT 0 10` | 10,000 | 911k (1%) | 927k (1%) | 1.018 |
+| `ZRANGE ... BYSCORE LIMIT 0 10` | 10,000 | 736k (1%) | 744k (1%) | 1.010 |
+| `GEOSEARCH` | 10,000 | 68k (0%) | 67k (1%) | 0.985 |
+| `ZRANK` | 1,000,000 | 861k (2%) | 865k (2%) | 1.005 |
+| `ZRANGEBYSCORE ... LIMIT 0 10` | 1,000,000 | 649k (3%) | 647k (2%) | 0.996 |
+| `ZRANGEBYSCORE ... LIMIT 0 100` | 1,000,000 | 193k (8%) | 191k (4%) | 0.988 |
+| `ZREVRANGEBYSCORE ... LIMIT 0 10` | 1,000,000 | 649k (3%) | 660k (2%) | 1.017 |
+| `ZRANGE ... BYSCORE LIMIT 0 10` | 1,000,000 | 570k (4%) | 569k (3%) | 0.997 |
+| `GEOSEARCH` | 1,000,000 | 24k (7%) | 26k (2%) | 1.078 |
+
+ops/s. Against master 0.98x to 1.02x on every row but `GEOSEARCH` on the
+1,000,000-point set (1.08x, within master's 7 % spread).
+
 ## Files
 
 - `run.sh`: the harness (`mem`, `tput`).
+- `walks.sh`: the wall-clock walks above.
 - `tables.py`: the tables above from the CSVs.
 - `results/memory.csv`, `results/throughput.csv`: the numbers above, as
   `run.sh` wrote them; `results/memory.txt`, `results/throughput.txt`: the
   tables `tables.py` makes of them.
+- `results/walks-instructions.csv`: instructions per command, master and
+  this change; `results/walks.csv`: the wall-clock walks, as `walks.sh`
+  wrote them.
