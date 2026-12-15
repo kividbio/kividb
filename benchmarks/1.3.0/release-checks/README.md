@@ -1,11 +1,14 @@
 # 1.3.0 release checks
 
-Index of the release checks of KiviDB 1.3.0. The release build is commit `957b0f11`. Results from commit `d013eed5` are marked: the only source change between `d013eed5` and `957b0f11` is one search filter-set commit (`3e3a0c40`: `src/vector/postings.rs` and `src/commands/search.rs`) plus the version line. Every check compares 1.3.0 with the published 1.2.2 on the same machines. The full report is [../REPORT.md](../REPORT.md).
+Index of the release checks of KiviDB 1.3.0. The release build is commit `cb78c223`. Checks that ran on earlier commits say so: `957b0f11`, and `d013eed5`, whose only source change to `957b0f11` is one search filter-set commit (`3e3a0c40`: `src/vector/postings.rs` and `src/commands/search.rs`) plus the version line. Every check compares 1.3.0 with the published 1.2.2 on the same machines. The full report is [../REPORT.md](../REPORT.md).
 
 | check | verdict | commit | machines | directory |
 |---|---|---|---|---|
 | Release gate (64 suites) | pass, all 64 | `cb78c223` (earlier runs: `d013eed5`, `957b0f11`) | D4s_v5, D8s_v5 | [regressions](regressions/README.md), results in [../regressions/results](../regressions/results) (`release-1.3.0-cb78c223-*`) |
 | Recorded gains and binary smoke | every recorded gain reads the same | `cb78c223` | D8s_v5, D4s_v5, D4ps_v5 | [gains](gains/README.md) |
+| AWS bare metal (headline throughput) | 100 B `GET` and `SET` at pipeline 16: -1.0% and -1.7% against 1.2.2 over 12 rounds; level without pipelining | `cb78c223` (first run: `957b0f11`) | 2 x c7gn.metal | [baremetal](baremetal/README.md), [results-cb78c223](baremetal/results-cb78c223/session1-tables.md) |
+| Core strings on arm64 | `--threads 32`: no row below 1.2.2 beyond the spread; default workers: 2 rows below (-0.4%, -1.6%) | `957b0f11` (with the other engines); `cb78c223` (1.3.0 and 1.2.2 only, swedencentral) | D32ps_v5 + 2 x D16ps_v5 (arm64) | [core](core/README.md), [results-cb78c223](core/results-cb78c223/compare.md) |
+| Profiling | instructions per command within 0.1-1.4% of the recorded values; CPU per request 4.5-5.8% below 1.2.2 at pipeline 16 and for `SET`; `GET` without pipelining +5.0% against the recorded value | `957b0f11`, `cb78c223` | D16ps_v5 + D16ps_v5 (arm64) | [profiling](profiling/README.md), [results-cb78c223](profiling/results-cb78c223/compare.md) |
 | Functional | pass | `d013eed5` | D4s_v5, D16s_v5 | [functional](functional/README.md) |
 | Operator on AKS | pass | `d013eed5` (engine), operator master `5f6ab4f` | AKS, 4 x D4s_v5 | [operator-aks](operator-aks/README.md) |
 | Memory and snapshots | pass | `d013eed5` | E32ds_v5 + D32ls_v5 | [memory](memory/README.md) |
@@ -41,10 +44,14 @@ No row of 1.3.0 is below 1.2.2 by more than the pass spread. At 100 clients, ef 
 
 ## AWS bare metal
 
-[baremetal](baremetal/README.md): two `c7gn.metal`, the server confined to 32 cores, 10M keys of 100 B, 4 rounds, commit `957b0f11` against 1.2.2. With `--threads 32`: `GET` at pipeline 16 21.88M ops/s against 21.46M (+2.0%), `SET` at pipeline 16 18.71M against 19.01M (-1.6%), p99 0.359 ms and 0.439 ms. With the default 30 workers: 21.25M and 17.79M.
+[baremetal](baremetal/README.md): two `c7gn.metal`, the server confined to 32 cores, 10M keys of 100 B. On `cb78c223` (2026-12-15, two sessions, 12 rounds per build, `--threads 32`): `GET` at pipeline 16 21.51M ops/s against 21.72M for 1.2.2 (-1.0%), `SET` at pipeline 16 18.69M against 19.01M (-1.7%, 1.3.0 ahead in 1 of 8 alternating rounds); without pipelining 3.23M and 3.37M against 3.23M and 3.33M; p99 at pipeline 16 0.363 ms and 0.447 ms against 0.355 ms and 0.423 ms. With the default 30 workers (session 1): 21.04M and 17.75M. The first run on `957b0f11` (4 rounds, 2026-12-14) read 21.88M against 21.46M (+2.0%) and 18.71M against 19.01M (-1.6%).
+
+## Profiling
+
+[profiling](profiling/README.md): where the server CPU goes at pipeline 1 and 16, `GET` and `SET`, with `perf` and callgrind, 1.3.0 against 1.2.2 and Redis 8.10.3 on `Standard_D16ps_v5` (arm64). On `cb78c223` (2026-12-15) the instruction counts are within 0.1-1.4% of the recorded `957b0f11` values (`GET-100` 3,140 against 3,156), CPU per request at pipeline 16 and for `SET` is 4.5-5.8% below 1.2.2 of the same session, and `GET` without pipelining with `--threads 16` is 19.50 µs against 18.57 recorded (+5.0%) with 0.95 system calls per request against 0.55 for 1.2.2 (a follow-up with 2 rounds per build is in the README).
 
 ## Azure D32s_v5 throughput
 
-[core](core/README.md): arm64 cloud VMs (one `Standard_D32ps_v5` server, two `Standard_D16ps_v5` load generators, public addresses), 100 B, 1 KB and 2 KB values, `MGET` and `MSET` of 10 keys, pipeline depth 1 to 64 and server CPU per request, 3 rounds, against 1.2.2, Garnet, Dragonfly, Redis, Redis Cluster and Valkey. 1.3.0 against 1.2.2: `GET` +2.9% and `SET` +4.0% at pipeline 1 (100 B), `MGET` +12.4%, `MSET` +3.9%, 2 KB `SET` at pipeline 1 +12.6%; no row below 1.2.2 beyond the spread.
+[core](core/README.md): arm64 cloud VMs (one `Standard_D32ps_v5` server, two `Standard_D16ps_v5` load generators, public addresses), 100 B, 1 KB and 2 KB values, `MGET` and `MSET` of 10 keys, pipeline depth 1 to 64 and server CPU per request, 3 rounds, against 1.2.2, Garnet, Dragonfly, Redis, Redis Cluster and Valkey. 1.3.0 against 1.2.2: `GET` +2.9% and `SET` +4.0% at pipeline 1 (100 B), `MGET` +12.4%, `MSET` +3.9%, 2 KB `SET` at pipeline 1 +12.6%; no row below 1.2.2 beyond the spread. Run again on `cb78c223` with 1.2.2 in swedencentral (2026-12-15; faster network path, so its absolute numbers stand apart from the recorded tables): no row below 1.2.2 beyond the spread with `--threads 32`; with the default 30 workers `GET` at depth 64 is 17.16M against 17.45M (-1.6%) and 1 KB `GET` at pipeline 16 1.87M against 1.88M (-0.4%).
 
 A cloud VM run: one `Standard_D32s_v5` server and one `Standard_D32s_v5` load generator in westus2, 10M keys of 100 B, memtier_benchmark 60 threads, 3 rounds. The network path of the VM caps the result, so it does not rank the engines on cores and is not a bare-metal or headline number. `GET` at pipeline 16: 5.70M ops/s on 1.3.0 (`--threads 32`), 5.66M on 1.2.2, 6.01M on Redis Cluster, 5.85M on Garnet, 4.80M on Dragonfly, 1.47M on Redis. `SET` at pipeline 16: 5.46M, 5.49M, 5.94M, 5.61M, 4.55M, 1.14M. Directory: [azure-d32](azure-d32/README.md).

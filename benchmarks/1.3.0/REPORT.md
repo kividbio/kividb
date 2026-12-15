@@ -1,11 +1,11 @@
 # KiviDB 1.3.0: the complete benchmark report
 
-Every number from the 1.3.0 benchmarks and release checks in one file, against 1.2.2 and, where a check ran them, against Redis, Dragonfly, Valkey and Garnet. It was measured on Azure VMs and AKS on 2026-12-11 and 2026-12-12.
+Every number from the 1.3.0 benchmarks and release checks in one file, against 1.2.2 and, where a check ran them, against Redis, Dragonfly, Valkey and Garnet. It was measured on Azure VMs, AKS and AWS bare metal from 2026-12-11 to 2026-12-15.
 
 Each check's README has the harness, the exact flags, the raw data and how to run it again; this report links to them. The index of the checks is [release-checks/README.md](release-checks/README.md). Sections for which 1.3.0 has no measurement yet say so in one line.
 
 **What was measured.**
-- **The build.** 1.3.0 is commit `957b0f11`. The bare-metal run (section 1), the vector check (section 5) and 13 search and vector suites of the release gate (section 7) ran on the published binaries of that commit.
+- **The build.** 1.3.0 is commit `cb78c223`. The bare-metal run and the arm64 core run (section 1), the profiling run (section 3), the vector check (section 5) and the release gate (section 7) ran on its published binaries on 2026-12-15. The first bare-metal, core, profiling and vector runs (2026-12-12 to 2026-12-14) ran on `957b0f11`; their tables stay in this report and the folders' READMEs, next to the new ones.
 - **The earlier commit.** The other checks (the Azure D32s_v5 throughput run, memory and snapshots, the other 51 gate suites, the functional checks and the operator run on AKS) ran on commit `d013eed5`. The only source change between `d013eed5` and `957b0f11` is one search filter-set commit (`3e3a0c40`: `src/vector/postings.rs` and `src/commands/search.rs`) plus the version line.
 - **The baseline.** 1.2.2, the published release, on the same machines in the same session.
 
@@ -31,8 +31,8 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 
 | | KiviDB 1.3.0 | KiviDB 1.2.2 | Best other | Redis |
 |---|---|---|---|---|
-| `GET` 100 B, pipeline 16, AWS c7gn.metal, 32 cores | 21.88M ops/s | 21.46M | Garnet 20.51M | 2.39M |
-| `SET` 100 B, pipeline 16, AWS c7gn.metal, 32 cores | 18.71M ops/s | 19.01M | Garnet 20.05M | 1.97M |
+| `GET` 100 B, pipeline 16, AWS c7gn.metal, 32 cores | 21.51M ops/s (median of 12 rounds) | 21.72M (12 rounds) | Garnet 20.51M | 2.39M |
+| `SET` 100 B, pipeline 16, AWS c7gn.metal, 32 cores | 18.69M ops/s (median of 12 rounds) | 19.01M (12 rounds) | Garnet 20.05M | 1.97M |
 | `GET` 100 B, pipeline 16, Azure D32s_v5 (network-capped) | 5.70M ops/s | 5.66M | Redis Cluster 6.01M | 1.47M |
 | `SET` 100 B, pipeline 16, Azure D32s_v5 (network-capped) | 5.46M ops/s | 5.49M | Redis Cluster 5.94M | 1.14M |
 | `GET` 100 B, no pipelining, Azure D32s_v5 | 1.37M ops/s | 1.33M | Garnet 1.37M | 0.89M |
@@ -51,15 +51,18 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 | Redis Tcl suite, per unit (`io_uring` / `tokio`) | 2694/8, 2696/6 | 2698/5, 2700/3 | | |
 | Operator on AKS, 28 scenarios | 0 acknowledged writes not found in 4,439,229 read back | | | |
 
-The D32s_v5 rows are a cloud VM whose network path caps the result. The c7gn.metal rows are the bare-metal headline numbers (section 1); their Garnet and Redis columns are the 2026-11-10 session.
+The D32s_v5 rows are a cloud VM whose network path caps the result. The c7gn.metal rows are the bare-metal headline numbers (section 1): the KiviDB columns are the medians of 12 rounds of two sessions on `cb78c223` (2026-12-15; the first run on `957b0f11` read 21.88M and 18.71M against 21.46M and 19.01M), both builds with 32 workers; their Garnet and Redis columns are the 2026-11-10 session.
 
 ## Hardware
 
-Each check ran on its own VMs, with the server and the load generator on separate machines. These are cloud VMs, not bare-metal machines, so absolute numbers are lower than bare-metal numbers. Engines are compared on the same machines in the same session.
+Each check ran on its own machines, with the server and the load generator on separate machines. Apart from the bare-metal check (two AWS `c7gn.metal`), these are cloud VMs, so their absolute numbers are lower than bare-metal numbers. Engines are compared on the same machines in the same session.
 
 | Check | Server | Load generator | Region |
 |---|---|---|---|
+| Bare metal ([baremetal](release-checks/baremetal/README.md)) | AWS `c7gn.metal`, 64 vCPU Graviton3, Ubuntu 22.04, kernel 6.8 (aws); the engine confined to cores 0-31 | AWS `c7gn.metal`, memtier_benchmark 2.5.2, 60 threads | us-east-1f, cluster placement group |
 | Throughput ([azure-d32](release-checks/azure-d32/README.md)) | `Standard_D32s_v5`, 32 vCPU, Ubuntu 24.04, kernel 7.0 (azure) | `Standard_D32s_v5`, memtier_benchmark 2.5.2, 60 threads | westus2 |
+| Arm64 core ([core](release-checks/core/README.md)) | `Standard_D32ps_v5`, 32 vCPU Ampere Altra, 128 GB, Ubuntu 24.04, kernel 7.0 (azure) | 2 x `Standard_D16ps_v5`, memtier_benchmark 2.5.2 | centralindia (recorded run), swedencentral (run on `cb78c223`) |
+| Profiling ([profiling](release-checks/profiling/README.md)) | `Standard_D16ps_v5`, 16 vCPU Ampere Altra, 64 GB, Ubuntu 24.04 | `Standard_D16ps_v5`, memtier_benchmark 2.6.1 | centralindia |
 | Memory and snapshots ([memory](release-checks/memory/README.md)) | `Standard_E32ds_v5`, 32 vCPU, 251 GiB, Xeon Platinum 8370C, 1.2 TB local disk | `Standard_D32ls_v5`, memtier_benchmark 2.5.1 | swedencentral |
 | Vector ([vector](release-checks/vector/README.md)) | `Standard_D32ps_v5`, 32 vCPU Ampere Altra (arm64), 128 GB | `Standard_D16ps_v5` | swedencentral |
 | Release gate ([regressions](release-checks/regressions/README.md)) | `Standard_D4s_v5` and `Standard_D8s_v5` | on the same VM | |
@@ -72,19 +75,22 @@ From [azure-d32](release-checks/azure-d32/README.md), commit `d013eed5`, with 1.
 
 ### Bare-metal headline throughput against Dragonfly, Redis and Garnet
 
-From [baremetal](release-checks/baremetal/README.md), commit `957b0f11`: two AWS `c7gn.metal` (64 vCPU Graviton3) in one cluster placement group, the server confined to 32 cores, memtier_benchmark 2.5.2 with 60 threads, 10M keys of 100 B, 30 s a scenario, median of 4 rounds. KiviDB 1.2.2 ran in the same session. Garnet, Dragonfly and Redis were not run again: their columns are the 2026-11-10 session on the same instance type, placement, memtier build and launch commands ([benchmarks/1.2.1](../1.2.1/release-checks/baremetal/README.md)).
+From [baremetal](release-checks/baremetal/README.md), commit `cb78c223` (the published binary, run again on 2026-12-15 in two sessions): two AWS `c7gn.metal` (64 vCPU Graviton3) in one cluster placement group, the server confined to 32 cores, memtier_benchmark 2.5.2 with 60 threads, 10M keys of 100 B, 30 s a scenario. KiviDB 1.3.0 and 1.2.2 (both with `--threads 32`): median of 12 rounds, 4 of session 1 and 8 of session 2, where session 2 alternates which build runs first. The default-worker column is session 1 (4 rounds). Garnet, Dragonfly and Redis were not run again: their columns are the 2026-11-10 session on the same instance type, placement, memtier build and launch commands ([benchmarks/1.2.1](../1.2.1/release-checks/baremetal/README.md)).
 
-| | KiviDB 1.3.0, `--threads 32` | KiviDB 1.3.0, default (30 workers) | KiviDB 1.2.2, `--threads 32` | Garnet 2.2.5 | Dragonfly 2.0.2 | Redis 8.10.3 |
+| | KiviDB 1.3.0, `--threads 32` | KiviDB 1.3.0, default (30 workers; session 1) | KiviDB 1.2.2, `--threads 32` | Garnet 2.2.5 | Dragonfly 2.0.2 | Redis 8.10.3 |
 |---|---:|---:|---:|---:|---:|---:|
-| `GET`, pipeline 16 | **21.88M** | 21.25M | 21.46M | 20.51M | 9.01M | 2.39M |
-| `SET`, pipeline 16 | 18.71M | 17.79M | 19.01M | **20.05M** | 8.28M | 1.97M |
-| `GET`, no pipelining | 3.06M | **3.28M** | 3.26M | 2.78M | 3.16M | 1.27M |
-| `SET`, no pipelining | **3.36M** | 3.21M | 3.24M | 2.89M | 3.20M | 1.24M |
-| p99 `GET` / `SET`, pipeline 16 | **0.36 / 0.44 ms** | 0.36 / 0.46 | 0.36 / 0.43 | 0.91 / 1.02 | 0.90 / 1.10 | 2.25 / 2.69 |
+| `GET`, pipeline 16 | 21.51M | 21.04M | **21.72M** | 20.51M | 9.01M | 2.39M |
+| `SET`, pipeline 16 | 18.69M | 17.75M | 19.01M | **20.05M** | 8.28M | 1.97M |
+| `GET`, no pipelining | **3.23M** | 3.13M | **3.23M** | 2.78M | 3.16M | 1.27M |
+| `SET`, no pipelining | 3.37M | **3.41M** | 3.33M | 2.89M | 3.20M | 1.24M |
+| p99 `GET` / `SET`, pipeline 16 | 0.36 / 0.45 ms | 0.36 / 0.46 | **0.36 / 0.42** | 0.91 / 1.02 | 0.90 / 1.10 | 2.25 / 2.69 |
 
-- `GET` at pipeline 16 is 2.0% above 1.2.2 and `SET` at pipeline 16 is 1.6% below it; the four `SET` rounds of 1.3.0 (18.55-18.83M) are all under the lowest round of 1.2.2 (18.87M).
-- The rows without pipelining vary by 8 to 13% from round to round in each build, so their differences are inside the spread.
-- With no `--threads`, 1.3.0 starts 30 workers on the 32 cores (the available CPUs minus 2): 97.1% of the 32-worker `GET` throughput at pipeline 16 and 95.1% of the `SET` throughput.
+- `GET` at pipeline 16 is 1.0% below 1.2.2 over the 12 rounds (21.51M against 21.72M; session 1 20.95M against 21.76M, session 2 21.73M against 21.72M). The rounds of both builds lie between 20.9M and 22.4M (spread 5.6% and 6.8%), and 1.3.0 is ahead in 4 of the 8 alternating rounds. The first run on `957b0f11` read 21.88M against 21.46M (+2.0%, 4 rounds).
+- `SET` at pipeline 16 is 1.7% below 1.2.2 (18.69M against 19.01M); 1.3.0 is ahead in 1 of the 8 alternating rounds (by 0.1%) and in none of the 4 rounds of session 1. The first run read -1.6% (18.71M against 19.01M).
+- The rows without pipelining vary by 15 to 16% from round to round in each build; 1.3.0 and 1.2.2 are level there.
+- p99 at pipeline 16 over the 12 rounds is 0.363 ms against 0.355 ms (`GET`) and 0.447 against 0.423 (`SET`); in session 1 it is 0.375 against 0.355 and 0.451 against 0.427.
+- With no `--threads`, 1.3.0 starts 30 workers on the 32 cores (the available CPUs minus 2). In session 1 that is 100.4% of the 32-worker `GET` throughput at pipeline 16 and 94.7% of the `SET` throughput (the first run: 97.1% and 95.1%).
+- Bytes per key after the load: 143.5 for both builds.
 
 ### Azure D32s_v5 (cloud VM, network-capped; not a bare-metal or headline number)
 
@@ -135,7 +141,7 @@ Bytes per key after the load (10M keys of 100 B): KiviDB 143.5 (both builds), Dr
 
 ### 1 KB and 2 KB values, `MGET` and `MSET` of 10 keys, GET throughput by pipeline depth, server CPU per request
 
-Arm64 cloud VMs in Central India (2026-12-14): one `Standard_D32ps_v5` server and two `Standard_D16ps_v5` load generators, 10M keys, memtier_benchmark, three rounds, the median with the range. 1.3.0 and 1.2.2 run with `--threads 32`; 1.3.0 also runs with its default 30 workers. Directory: [release-checks/core](release-checks/core/README.md).
+Arm64 cloud VMs in Central India (2026-12-14, commit `957b0f11`, the other engines in the same session): one `Standard_D32ps_v5` server and two `Standard_D16ps_v5` load generators, 10M keys, memtier_benchmark, three rounds, the median with the range. 1.3.0 and 1.2.2 run with `--threads 32`; 1.3.0 also runs with its default 30 workers. Directory: [release-checks/core](release-checks/core/README.md).
 
 How to read it:
 
@@ -167,6 +173,31 @@ How to read it:
 | 100 B GET p64 | 16.01M [15.92M - 16.08M] (3) | 16.32M [16.26M - 16.39M] (3) | +1.9% | faster | 1.82 → 1.82 | 1.99 → 1.94 |
 
 *(NIC)*: the row is at the server's network interface, so a change below the spread is not a result. *Beyond spread* means every round of one build is above every round of the other. No row is slower beyond the spread.
+
+#### 1.3.0 against 1.2.2 on `cb78c223` (Sweden Central, 2026-12-15)
+
+The final build, with 1.2.2 in the same session, the same harness and VM sizes, three rounds. It ran in swedencentral, not centralindia, and the network path between the VMs there is faster: 1.2.2 itself reads 10.71M `GET` per second at pipeline 16 (100 B) against 6.05M in the recorded session. Its absolute numbers are higher than the recorded tables above and must not be put next to the Redis, Redis Cluster, Valkey, Dragonfly and Garnet rows, which were not run in this session; compare the two KiviDB builds with each other. Both builds with `--threads 32`; *Beyond spread* is as above.
+
+| Row | 1.2.2 | 1.3.0 | Change | Beyond spread? | spread 1.3.0 / 1.2.2 | p99 ms, 1.2.2 -> 1.3.0 | server us/req, 1.2.2 -> 1.3.0 | limit (1.3.0) |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| 100 B GET p1 | 1.60M [1.58M - 1.67M] | 1.60M [1.58M - 1.72M] | -0.2% | no | 8.5% / 6.0% | 1.16 -> 1.20 | 19.66 -> 19.25 | client |
+| 100 B GET p16 | 10.71M [10.70M - 10.80M] | 11.21M [11.17M - 11.25M] | +4.7% | faster | 0.7% / 0.9% | 0.86 -> 0.81 | 2.87 -> 2.71 | client |
+| 100 B SET p1 | 1.64M [1.59M - 1.65M] | 1.61M [1.60M - 1.62M] | -2.0% | no | 1.3% / 3.5% | 1.13 -> 1.19 | 19.29 -> 19.17 | client |
+| 100 B SET p16 | 8.57M [8.55M - 8.63M] | 8.78M [8.74M - 8.86M] | +2.5% | faster | 1.4% / 1.0% | 1.14 -> 1.16 | 3.43 -> 3.32 | - |
+| 1 KB GET p1 | 1.57M [1.55M - 1.61M] | 1.53M [1.53M - 1.62M] | -2.1% | no | 5.9% / 4.0% | 1.14 -> 1.27 | 20.32 -> 20.21 | client |
+| 1 KB GET p16 | 1.88M [1.87M - 1.88M] | 1.88M [1.87M - 1.88M] | -0.2% | no (NIC) | 0.3% / 0.5% | 7.36 -> 7.39 | 8.00 -> 7.93 | nic |
+| 1 KB SET p1 | 1.55M [1.48M - 1.55M] | 1.56M [1.55M - 1.57M] | +0.6% | no (NIC) | 1.6% / 4.5% | 1.18 -> 1.22 | 20.45 -> 19.98 | client+nic |
+| 1 KB SET p16 | 2.80M [2.79M - 2.80M] | 2.80M [2.80M - 2.81M] | +0.0% | no (NIC) | 0.5% / 0.2% | 7.07 -> 7.01 | 6.06 -> 5.66 | nic |
+| 2 KB GET p1 | 922K [920K - 924K] | 922K [920K - 923K] | -0.0% | no (NIC) | 0.3% / 0.5% | 2.78 -> 2.81 | 28.11 -> 27.59 | nic |
+| 2 KB GET p16 | 949K [944K - 956K] | 942K [941K - 950K] | -0.8% | no (NIC) | 1.0% / 1.3% | 9.21 -> 9.21 | 14.16 -> 14.17 | nic |
+| 2 KB SET p1 | 1.26M [1.23M - 1.27M] | 1.28M [1.28M - 1.30M] | +2.2% | faster | 1.6% / 3.0% | 1.55 -> 1.53 | 25.14 -> 24.53 | client+nic |
+| 2 KB SET p16 | 1.43M [1.43M - 1.43M] | 1.43M [1.43M - 1.46M] | +0.1% | no (NIC) | 2.1% / 0.0% | 9.15 -> 9.15 | 9.06 -> 7.85 | nic |
+| 100 B MGET10 p1 | 1.20M [1.16M - 1.20M] | 1.21M [1.18M - 1.21M] | +1.4% | no | 2.4% / 3.7% | 1.42 -> 1.39 | 26.67 -> 26.31 | client |
+| 100 B MSET10 p1 | 591K [584K - 597K] | 615K [613K - 617K] | +4.1% | faster | 0.6% / 2.2% | 2.99 -> 2.86 | 53.57 -> 51.46 | - |
+| GET p1 (300 conn) 100 B | 1.18M [1.17M - 1.19M] | 1.21M [1.20M - 1.23M] | +2.3% | faster | 2.0% / 1.4% | 0.51 -> 0.50 | 24.00 -> 23.31 | - |
+| GET p4 (300 conn) 100 B | 4.17M [4.13M - 4.23M] | 4.33M [4.31M - 4.37M] | +3.9% | faster | 1.4% / 2.4% | 0.60 -> 0.57 | 7.13 -> 6.74 | - |
+| GET p64 (300 conn) 100 B | 17.45M [17.38M - 17.46M] | 17.46M [17.33M - 17.53M] | +0.1% | no (NIC) | 1.1% / 0.5% | 1.61 -> 1.66 | 1.83 -> 1.83 | client+nic |
+With 1.3.0's default worker count (30), two rows are below 1.2.2 beyond the spread: `GET` at depth 64 reads 17.16M against 17.45M (-1.6%; three rounds 16.91M to 17.32M) and 1 KB `GET` at pipeline 16 reads 1.87M against 1.88M (-0.4%, at the network interface). The other default-worker rows are level or ahead (100 B `GET` at pipeline 16 11.20M, +4.6%). Every row: [results-cb78c223/compare.md](release-checks/core/results-cb78c223/compare.md).
 
 #### 100 B values
 
@@ -527,6 +558,38 @@ Instructions per command on the same machine type (callgrind, one worker thread,
 | DEL | 4,296 | 4,241 | -1.3% | 4,546 | -7% |
 | GET-100-TTL | 3,236 | 3,225 | -0.3% | 4,184 | -23% |
 
+### Run again on `cb78c223` (2026-12-15)
+
+The profiling run on the final build, same machines and harness, with 1.2.2 and Redis 8.10.3 in the same session (three rounds; instructions per command in two passes). Directory: [results-cb78c223](release-checks/profiling/results-cb78c223/). Instructions per command, aarch64, release binaries:
+
+| workload | 1.3.0 `957b0f11` (recorded) | 1.3.0 `cb78c223` | difference | 1.2.2 (same session) | 1.2.2 (recorded) | Redis 8.10.3 (same session) |
+|---|---:|---:|---:|---:|---:|---:|
+| GET-100 | 3,156 | 3,140 | -0.5% | 3,168 | 3,180 | 4,156 |
+| SET-100 | 3,812 | 3,780 | -0.9% | 3,862 | 3,852 | 5,511 |
+| GET-1K | 3,658 | 3,710 | +1.4% | 3,678 | 3,768 | 4,287 |
+| SET-1K | 3,960 | 3,962 | +0.1% | 4,002 | 3,994 | 5,664 |
+| MIX-100 | 6,982 | 6,950 | -0.5% | 7,041 | 7,050 | 9,720 |
+| INCR | 4,380 | 4,389 | +0.2% | 4,413 | 4,409 | 4,555 |
+| DEL | 4,241 | 4,210 | -0.7% | 4,278 | 4,296 | 4,540 |
+| GET-100-TTL | 3,225 | 3,216 | -0.3% | 3,240 | 3,236 | 4,189 |
+The eight rows are within 0.1-1.4% of the recorded 1.3.0 counts; 1.3.0 is below 1.2.2 on seven rows and above it on `GET-1K` (3,710 against 3,678).
+
+Server CPU per request (µs, median of 3 rounds), `cb78c223` next to the recorded 1.3.0 value (`957b0f11`) and the 1.2.2 binary of the same session:
+
+| Engine | GET p1 | GET p16 | SET p1 | SET p16 |
+|---|---:|---:|---:|---:|
+| KiviDB 1.3.0, `--threads 16`, `cb78c223` | 19.50 | 2.88 | 19.40 | 3.33 |
+| KiviDB 1.3.0, `--threads 16`, recorded (`957b0f11`) | 18.57 | 2.89 | 18.99 | 3.32 |
+| KiviDB 1.2.2, `--threads 16`, same session as `cb78c223` | 20.02 | 3.02 | 20.61 | 3.52 |
+| KiviDB 1.3.0, default workers (14), `cb78c223` | 17.98 | 2.73 | 17.68 | 3.15 |
+| KiviDB 1.3.0, default workers (14), recorded (`957b0f11`) | 16.76 | 2.71 | 17.53 | 3.13 |
+| KiviDB 1.2.2, default workers (14), same session as `cb78c223` | 18.85 | 2.86 | 18.36 | 3.32 |
+
+- At pipeline 16 and for `SET`, `cb78c223` uses 4.5-5.8% less CPU per request than 1.2.2 of the same session (the exception is `SET` at pipeline 1 with the default workers, -3.7%, within the spread), and it is within -0.5% to +2.2% of the recorded 1.3.0 values.
+- `GET` without pipelining with `--threads 16`: 19.50 µs (19.45-20.14) against 18.57 recorded (+5.0%); the 1.2.2 control of the session reads 20.02 against 19.87 recorded (+0.7%). The server makes 0.95 system calls per request against 0.55 for 1.2.2 in that session (recorded 1.3.0: 0.65). With the default workers: 17.98 against 16.76 recorded (+7.3%), the 1.2.2 control 18.85 against 17.53 (+7.6%), at 0.69 system calls per request against 0.48 for 1.2.2.
+- A follow-up on the published binaries of 1.2.2, `957b0f11` and `cb78c223` (`--threads 16`, 2 rounds per build, [syscalls.md](release-checks/profiling/results-cb78c223/syscalls.md)) reads, in system calls per request, 5.825 / 5.665 / 5.666 at 1 connection, 2.844 / 2.883 / 2.850 at 64 connections and 0.108 / 0.115 / 0.117 at pipeline 16 with 128 connections. At 512 connections with the load generator fully busy (99.7-99.9%) it reads 0.667 / 0.867 / 0.985, at 811K / 824K / 771K requests per second. `957b0f11` and `cb78c223` read within 1.2% of each other at 1 and 64 connections and at pipeline 16.
+- The Redis control reads 5.20 µs for `GET` at pipeline 16 against 3.10 recorded, at the same 1.49M ops/s; its other rows read 6-8% above the recorded values.
+
 ## 4. Memory
 
 From [memory](release-checks/memory/README.md), commit `d013eed5` against the 1.2.2 release binary, 2026-12-11. Both builds ran in the same session on the same VM pair, alternating, 3 rounds of everything (4 rounds of snapshot and 100 B growth), the 30M-key snapshot load 3 times in every reader/writer combination. Both builds start 30 worker threads. Every table with per-round values is in [results/tables.md](release-checks/memory/results/tables.md).
@@ -780,11 +843,12 @@ Scenarios with errors (SETs that failed or timed out without an acknowledgement)
 ## 9. Where KiviDB is behind
 
 Each check's README says why.
-- **Bare metal.** `SET` at pipeline 16 is 18.71M against 19.01M for 1.2.2 (-1.6%, every round of 1.3.0 under the lowest of 1.2.2) and against Garnet's 20.05M; with the default 30 workers it is 17.79M.
+- **Bare metal** (`cb78c223`, 12 rounds in two sessions). `SET` at pipeline 16 is 18.69M against 19.01M for 1.2.2 (-1.7%; 1.3.0 is ahead in 1 of the 8 alternating rounds and in none of the 4 of session 1) and against Garnet's 20.05M; with the default 30 workers it is 17.75M (session 1). `GET` at pipeline 16 is 21.51M against 21.72M (-1.0%, inside the 5-7% round spread; ahead in 4 of 8 alternating rounds). p99 at pipeline 16 is 0.375 ms against 0.355 ms (`GET`) and 0.451 against 0.427 (`SET`) in session 1, and 0.363 against 0.355 and 0.447 against 0.423 over the 12 rounds.
 - **Azure D32s_v5 throughput.** Redis Cluster (32 primaries) is ahead at pipeline 16 (`GET` 6.01M, `SET` 5.94M against 5.70M and 5.46M) and on `SET` without pipelining (1.86M against 1.36M); Garnet is ahead on `GET` and `SET` at pipeline 16 (5.85M and 5.61M). Dragonfly stores 10M keys of 100 B in 133.8 bytes per key against 143.5.
-- **Arm64 core run.** Garnet is ahead on `SET` at pipeline 16 (6.22M against 5.86M, both bounded by the network path), on `MSET` of 10 keys (711K against 591K commands/s) and on `GET` at depth 64 (17.49M against 16.32M). No row of 1.3.0 is below 1.2.2 beyond the spread.
+- **Arm64 core run.** Garnet is ahead on `SET` at pipeline 16 (6.22M against 5.86M, both bounded by the network path), on `MSET` of 10 keys (711K against 591K commands/s) and on `GET` at depth 64 (17.49M against 16.32M). No row of 1.3.0 with `--threads 32` is below 1.2.2 beyond the spread. On `cb78c223` in swedencentral, with 1.3.0's default worker count, `GET` at depth 64 reads 17.16M against 17.45M for 1.2.2 (-1.6%) and 1 KB `GET` at pipeline 16 reads 1.87M against 1.88M (-0.4%, at the network interface).
 - **Memory, 1.3.0 against 1.2.2.** RSS per key at 1M keys of 100 B is 4.6% higher (160.6 against 153.5) and 5.8% higher in the first million of the warefeats cell (157.6 against 149.0); from 5M keys on it is lower. The worst write during `BGSAVE` is 335 ms against 308 ms (+8.7%). The peak RSS while loading a 30M x 1 KB snapshot is 37.98 GiB against 37.05 GiB (+2.5%).
 - **CPU per request.** Redis with io-threads 8 uses less server CPU per request than KiviDB at pipeline 1 (15.13 against 18.57 µs for `GET`, 14.44 against 18.99 for `SET`) and for `SET` at pipeline 16 (2.73 against 3.32). Against 1.2.2, 1.3.0's user-space CPU at pipeline 1 is higher (`SET` 4.40 against 3.84 µs) and its kernel CPU lower; the total is lower.
+- **System calls, `GET` without pipelining** (profiling on `cb78c223`). At `--threads 16` the server makes 0.95 system calls per request against 0.55 for 1.2.2 in the same session (recorded 1.3.0: 0.65) and uses 19.50 µs of CPU per request against 18.57 recorded (+5.0%; the 1.2.2 control reads +0.7%). A follow-up on the published binaries (2 rounds per build) reads within 1.2% for `957b0f11` and `cb78c223` at 1 connection (5.67 and 5.67), 64 connections (2.88 and 2.85) and pipeline 16 (0.115 and 0.117); at 512 connections with the load generator fully busy it reads 0.99 for `cb78c223`, 0.87 for `957b0f11` and 0.67 for 1.2.2.
 - **Idle CPU.** With 11M keys with TTLs 1.3.0 uses 8-10% more idle CPU than 1.2.2 (about 0.13 percentage points of one core).
 - **Data types (section 2).** `LPUSH` at 100 B and pipeline 16 is 5.75M against 6.18M for 1.2.2 (-7%, below it in each of the three rounds, inside the 7% and 16% spreads). A sorted set of 10 members of 2 KB takes 2105 MiB against 2069 for 1.2.2 (+2%). Dragonfly stores 100 B sorted-set members in 160 MiB per 100k sets against 193; Redis and Valkey are ahead of KiviDB on 100 B hashes (142 and 140 MiB against 169).
 - **Vector.** No row of 1.3.0 is below 1.2.2 by more than the pass spread. Redis and Dragonfly were not run.
@@ -795,7 +859,8 @@ Each check's README says why.
 
 - **Garnet, Dragonfly and Redis on bare metal** were not run again for 1.3.0 (section 1 uses their 2026-11-10 numbers).
 - **Data type throughput** (section 2) is measured for the eleven commands of the suite on Azure arm64 only; the bare-metal machines did not run it, Redis Cluster has no pipeline 1 rows for the write commands (LPUSH, LPOP, HSET, SADD, ZADD, INCR), Garnet was not run, and Redis, Valkey and Dragonfly rows are the first session's. ZINCRBY, ZRANK and ZSCORE are not rows of the suite.
-- **The arm64 core run** (section 1) has no private network or placement group, no pipeline 1 rows for Redis Cluster, and no 1.1.3 column.
+- **The arm64 core run** (section 1) has no private network or placement group, no pipeline 1 rows for Redis Cluster, and no 1.1.3 column. The run on `cb78c223` ran 1.3.0 and 1.2.2 only, in swedencentral, so it has no column of another engine and its absolute numbers stand apart from the recorded tables.
+- **The system-call follow-up** (section 3) has two rounds per build, and 1.2.2 and 1.3.0 only; the cause of the difference at 512 connections is not examined.
 - **The cache test (#202)** and **soak**: not measured yet for 1.3.0.
 - **Redis, Dragonfly and Valkey** did not run in the memory and vector checks; Valkey and Garnet appear only in the D32s_v5 throughput run.
 - **The D32s_v5 throughput run** is a cloud VM whose network path caps the result; it does not rank the engines on cores.
