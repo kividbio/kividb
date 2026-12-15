@@ -2634,6 +2634,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     below half full). The index alone, its nodes as allocated: 20.3
     bytes a member added in order, 25.8 at random, 17.6 built whole.
 
+- **A sorted set of up to 64 members in the large form keeps their order in
+  one array.** A set whose members are longer than
+  `zset-max-listpack-value` (64 bytes) is in the large form (`OBJECT
+  ENCODING` `skiplist`) from its first such member; its index of the
+  members' order is now one array of `(score, entry)` pairs, 16 bytes a
+  member, up to 64 members, and the counted tree past that (a tree brought
+  down to 32 members is an array again). The tree's smallest form is 1,824
+  bytes whatever the set holds. Measured on an Azure D4s_v5, 100,000 keys,
+  RSS after the load, 1.2.2 / now: 10 members of 100 bytes 218 / 194 MiB,
+  one member of 100 bytes 70 / 51, 32 members 722 / 514, 10 members of
+  2,048 bytes 2,071 / 2,105. `ZADD`, `ZINCRBY`, `ZRANGE`, `ZRANK` and
+  `ZSCORE` at 100 bytes and 2 KB, pipeline 1 and 16, run at 0.98-1.04x of
+  their rate with the tree alone.
+  Replies, snapshots, the AOF and replication are unchanged. Method and
+  numbers: `benchmarks/1.3.0/zset-memory/`.
+
 - **Lists take about half the memory, short elements a fifth (#297).** A
   list's elements are kept end to end in chunks of up to 64, each element
   between two copies of its length (one byte each for an element shorter

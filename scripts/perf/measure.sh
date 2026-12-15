@@ -290,6 +290,9 @@ if [ "${WORKLOADS:-}" = zsets ]; then
           else if (op == "ZRANK") c(3, "ZRANK", "z", m(r))
           else if (op == "ZRANGE-0-9") c(4, "ZRANGE", "z", "0", "9")
           else if (op == "ZRANGE-DEEP") c(4, "ZRANGE", "z", sprintf("%d", r), sprintf("%d", r + 9))
+          else if (op == "ZRANGE-DEEP-100") c(4, "ZRANGE", "z", sprintf("%d", r), sprintf("%d", r + 99))
+          else if (op == "ZREVRANGE-DEEP") c(4, "ZREVRANGE", "z", sprintf("%d", r), sprintf("%d", r + 9))
+          else if (op == "ZRANGEBYSCORE-100") c(4, "ZRANGEBYSCORE", "z", sprintf("%d", r), sprintf("%d", r + 99))
           else if (op == "ZRANGEBYSCORE") c(4, "ZRANGEBYSCORE", "z", sprintf("%d", r), sprintf("%d", r + 9))
           else if (op == "ZPOPMIN-ZADD") { c(2, "ZPOPMIN", "z"); c(4, "ZADD", "z", sprintf("%d", top), m(top)); top++ }
           else if (op == "ZADD-ZREMRANGEBYRANK") { c(4, "ZADD", "z", sprintf("%d", top), m(top)); c(4, "ZREMRANGEBYRANK", "z", "0", "0"); top++ }
@@ -331,7 +334,8 @@ if [ "${WORKLOADS:-}" = zsets ]; then
   }
   for tag in "$@"; do
     for size in ${SIZES:-128 1000 100000 1000000}; do
-      for op in ZADD-EXISTING ZREM-ZADD ZINCRBY ZSCORE ZRANK ZRANGE-0-9 ZRANGE-DEEP ZRANGEBYSCORE \
+      for op in ZADD-EXISTING ZREM-ZADD ZINCRBY ZSCORE ZRANK ZRANGE-0-9 ZRANGE-DEEP ZRANGE-DEEP-100 \
+        ZREVRANGE-DEEP ZRANGEBYSCORE ZRANGEBYSCORE-100 \
         ZPOPMIN-ZADD ZADD-ZREMRANGEBYRANK ZRANDMEMBER ZRANDMEMBER-10 GEOSEARCH ZADD-EXISTING-EQ \
         ZRANK-EQ ZRANGEBYSCORE-EQ ZREVRANK ZCOUNT ZRANGEBYSCORE-LIMIT ZRANGEBYSCORE-OFFSET         ZADD-NEW-SEQ ZADD-NEW-RAND ZREM ZINCRBY-MOVE ZADD-NEW-EQ ZREM-ZADD-EQ ZRANGEBYLEX-EQ         ZLEXCOUNT-EQ; do
         load=load; [ "$op" = GEOSEARCH ] && load=geoload
@@ -341,7 +345,7 @@ if [ "${WORKLOADS:-}" = zsets ]; then
         # callgrind at N): NDEEP (600) of them there, the same ones for
         # every tag (the same seed).
         n=$N
-        case $op in ZRANK | ZRANK-EQ | ZRANGE-DEEP) [ "$size" -ge 1000000 ] && n=${NDEEP:-600} ;; esac
+        case $op in ZRANK | ZRANK-EQ | ZRANGE-DEEP*| ZREVRANGE-DEEP) [ "$size" -ge 1000000 ] && n=${NDEEP:-600} ;; esac
         # The same for the rows that walk on a set of 100,000 or more.
         case $op in ZREVRANK | ZCOUNT | ZRANGEBYSCORE-OFFSET | ZRANGEBYLEX-EQ | ZLEXCOUNT-EQ) [ "$size" -ge 100000 ] && n=${NDEEP:-600} ;; esac
         { zgen "$size" 1 0 "$load"; zgen "$size" 2 2000 "$op"; } > /tmp/z-warm
