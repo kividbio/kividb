@@ -114,16 +114,18 @@ with `INFO` directly.
 
 ## Fields KiviDB adds to `INFO`
 
-`INFO` has Redis 8.10's sections and fields, and these as well. `kividb_version` and
+`INFO` has Redis 8.10's sections and fields, and these as well (`mem_not_counted_for_evict` and
+`mem_aof_buffer` are Redis's names, listed for what KiviDB counts in them). `kividb_version` and
 `kividb_variant` (`default`, `lua`, `tls` or `full`) are in `INFO server`, with `valkey_version`
 (`9.0.1`), for clients that gate on the Valkey release.
 
 | Section | Field | What it reports |
 |---|---|---|
-| `memory` | `mem_not_counted_for_evict`, `mem_aof_buffer`, `oom_refused_queues_behind` | What `maxmemory` leaves out of its count, the writes on their way to the AOF, and the writes refused with OOM while the AOF and replica queues were over their cap. See [`maxmemory`](CONFIGURATION.md#configuration) |
+| `memory` | `mem_not_counted_for_evict`, `mem_aof_buffer` | What `maxmemory` leaves out of its count, and the writes on their way to the AOF. See [`maxmemory`](CONFIGURATION.md#configuration) |
 | `memory` | `value_slab_bytes`, `value_slab_live_bytes`, `value_slab_full_free_bytes`, `value_slab_pool_bytes`, `mem_tables_mapped_blocks`, `mem_tables_mapped_bytes`, `mem_tables_mapped_kept` | The slabs and the table blocks that hold values and collections, and what active defrag can get back from them. See [Active defrag](CONFIGURATION.md#active-defrag) and [Resident memory](CONFIGURATION.md#resident-memory) |
 | `memory` | `allocator_trims`, `allocator_trims_skipped_busy` | Times free memory was given back to the system once what is allocated had fallen, and times that was put off because the server was busy. See [Resident memory](CONFIGURATION.md#resident-memory) |
 | `stats` | `expired_keys_active` | Of `expired_keys`, those the background expiry removed, not a read that found them past their time |
+| `stats` | `oom_refused_queues_behind` | The writes refused with OOM while the AOF and replica queues were over their cap. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `stats` | `client_output_buffer_limit_disconnections` | Clients closed for holding more output than `client-output-buffer-limit` allows |
 | `replication` | `replica_full_sync_guard`, `replica_full_syncs_refused`, `replica_last_sync_refusal` | On a replica: the `replica-full-sync-guard` setting, how many full syncs it has refused, and why it refused the last one (shown once it has refused one) |
 | `replication` | `slave0:...,queued=<bytes>` | On a master, each replica's line has the bytes of the stream waiting to be sent to it besides Redis's fields |

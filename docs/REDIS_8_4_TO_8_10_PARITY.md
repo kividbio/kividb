@@ -139,9 +139,8 @@ destination takes the slots at an epoch above it.
 
 ## JSON
 
-The path engine was replaced. Before, a path could be made of names, indexes,
-`*` and `..`; anything else was read as something it was not. Now paths are parsed, and a
-path that cannot be parsed is an error.
+The path engine was replaced. Paths are parsed, and a path that cannot be
+parsed is an error.
 
 Supported: bracket notation with quoted names, negative indexes, unions,
 slices, filters with the full operator set, the `~` operator, all 8.10
@@ -269,11 +268,10 @@ Corrections made while doing the above. None is specific to an 8.x feature.
   its check to its last command. A plain write from outside a transaction can
   still land in that window; see `docs/EXEC_ATOMICITY.md`.
 * **Writes reach the right database downstream.** The write
-  stream marks a change of database with a `SELECT`; with one client writing
-  to db 0 and another to db 3, a write could be queued behind the other
-  client's `SELECT` and a replica, an AOF replay or a restored backup put the
-  key in another database. From the first time a client selects a database
-  other than 0, each write is sent with its own `SELECT` in one piece. Servers
+  stream marks a change of database with a `SELECT`. From the first time a
+  client selects a database other than 0, each write is sent with its own
+  `SELECT` in one piece, so a replica, an AOF replay and a restored backup put
+  each key in the database it was written to. Servers
   that only use db 0, and every cluster node, are unaffected and pay nothing.
 * **`CONFIG SET slowlog-log-slower-than` did not reach connections that were
   already open** when the server had started with the slow log off: each
@@ -297,8 +295,8 @@ Corrections made while doing the above. None is specific to an 8.x feature.
 * **Relative TTLs restarted on AOF replay, and expired late on replicas.**
   They were logged as typed. `EXPIRE key -1` and `PEXPIRE key 0`, which
   delete the key, were not propagated at all.
-* **`ZUNIONSTORE` / `ZINTERSTORE … WEIGHTS`** applied weights to other
-  sets than the ones they were given for once the inputs had been reordered by size.
+* **`ZUNIONSTORE` / `ZINTERSTORE … WEIGHTS`** apply each weight to the set it
+  is given for, also when the inputs are reordered by size.
 * **`WATCH`** was dirtied only by a write to a command's first argument: a
   write to `b` by `MSET a 1 b 2`, or by `RENAME a b`, did not abort a
   transaction watching `b`.
@@ -330,12 +328,11 @@ and `SemanticCache` paths run against it unchanged.
 
 Beyond the report:
 
-* **`ON JSON` indexes work.** Before, they were created and indexed nothing. A
-  schema field is a JSONPath; documents are indexed as they are written by
+* **`ON JSON` indexes work.** A schema field is a JSONPath; documents are indexed as they are written by
   any `JSON.*` command, on replicas and on replay as well, and when an index
   is created over documents that are already there.
-* **A hash with a field TTL is still a document.** Before, it dropped out of
-  every query when one of its fields was given a TTL.
+* **A hash with a field TTL is still a document**, found by every query that
+  matches it when one of its fields is given a TTL.
 * **`FT.AGGREGATE`**: `REDUCE COLLECT` (8.8) with its in-group `SORTBY`,
   `LIMIT` and `DISTINCT`; `STDDEV`, `QUANTILE`, `RANDOM_SAMPLE`,
   `FIRST_VALUE … BY`; `TOLIST` returns a list; `SORTBY … MAX`; `ADDSCORES`;
@@ -345,7 +342,7 @@ Beyond the report:
   the query and returns it with its profile; **`FT.CONFIG`** reads and sets
   the engine's settings. All three were stubs.
 * **Synonym groups and dictionaries are saved** in snapshots and sent in a
-  full sync. Before, they did not survive a restart.
+  full sync, and are there after a restart.
 * The tokenizer splits where Redis's does, and a backslash keeps the next
   character in the word (`users\.u_1` is one word), in a document and in a
   query. An index can have its own `STOPWORDS`, and `FT.ALTER` covers
@@ -359,12 +356,9 @@ Beyond the report:
   `evicted_keys`, the `evicted` keyspace event, and `OBJECT IDLETIME` /
   `OBJECT FREQ`. The limit is on allocated memory (`used_memory`), which the
   server's allocator now counts; commands that free memory are not refused
-  at the limit, and neither is the replay of the append-only file at startup
-  (before, a server over its limit came up empty).
-* **Pub/Sub keeps every message, in order.** Subscribers were fed through
-  1024-message buffers per channel, and one that fell further behind than
-  that missed messages without a word. Each has one queue now, in publish order across
-  its channels; one that falls too far behind is disconnected (32 MB, or 8 MB
+  at the limit, and neither is the replay of the append-only file at startup.
+* **Pub/Sub keeps every message, in order.** Each subscriber has one queue, in
+  publish order across its channels; one that falls too far behind is disconnected (32 MB, or 8 MB
   for 60 s). A RESP2 connection that unsubscribes from everything is an
   ordinary connection again; before, it was closed.
 * **Keys expire on time.** The background task visited one database in

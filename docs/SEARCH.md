@@ -104,7 +104,8 @@ x86_64 only.
   `search-resp3-reply` or a valkey-glide client asks for valkey-search's shape
   ([CONFIGURATION.md](CONFIGURATION.md#search-reply-shape-over-resp3)).
 - A hash field past its deadline is left out of a search, as `HGET` leaves it
-  out, though it is removed only when the master sends its `HDEL`.
+  out, before it is removed: on a replica too, which removes it when its
+  master sends the `HDEL`.
 
 ## Index builds and `EF_RUNTIME`
 

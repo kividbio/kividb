@@ -66,7 +66,7 @@ checks respect lazy expiry — an expired key is treated as absent.
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `DUMP` | `DUMP key` | Serialize the value at key to a binary string in KiviDB's snapshot format with a 10-byte CRC64 envelope; returns nil if key missing or expired; TimeSeries, VectorSet and t-digest payloads are KiviDB's own: they restore on KiviDB nodes, not on Redis; Bloom filters, Cuckoo filters, Count-min sketches and Top-K sketches are written in Redis's format, which Redis restores |
+| `DUMP` | `DUMP key` | Serialize the value at key to a binary string in KiviDB's snapshot format with a 10-byte CRC64 envelope; returns nil if the key does not exist or has expired; TimeSeries, VectorSet and t-digest payloads are KiviDB's own: they restore on KiviDB nodes, not on Redis; Bloom filters, Cuckoo filters, Count-min sketches and Top-K sketches are written in Redis's format, which Redis restores |
 | `RESTORE` | `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]` | Deserialize a value from a `DUMP` payload and store it at key; ttl is in milliseconds (0 = no expiry); `REPLACE` overwrites an existing key; `ABSTTL` treats ttl as a Unix timestamp in milliseconds; returns `BUSYKEY` error if key exists without `REPLACE`. Takes payloads written by Redis up to 8.12 (RDB version 17), each encoding included; two 8.12 types are refused with an error that names them and no key made: a roaring bitmap, and a set in the encoding that keeps a time to live per member. A Count-min sketch made with 8.12's `CELL_SIZE` is read when its counters are 4 bytes (the default). A payload of a newer RDB version is refused, naming its version. `MIGRATE` takes the same payloads |
 
 ### Sorting

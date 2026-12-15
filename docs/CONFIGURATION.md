@@ -215,8 +215,8 @@ compacts).
 ### More settings
 
 These are taken in the configuration file and on the command line (`--<name> <value>`), and
-`CONFIG GET` reports them. The ones marked `CONFIG SET` can be changed at run time; the others
-are read at start-up.
+most can also be changed at run time with `CONFIG SET`. The ones marked "Start-up only" are
+read only at start-up.
 [PERSISTENCE.md](PERSISTENCE.md), [SEARCH.md](SEARCH.md), [SCRIPTS.md](SCRIPTS.md) and
 [COMPATIBILITY.md](COMPATIBILITY.md) say more about the ones they use.
 
@@ -224,8 +224,8 @@ are read at start-up.
 |---------|---------|-------------|
 | `appendfsync <always\|everysec\|no>` | `everysec` | When the append-only file is synced: `always` before the reply to each write, `everysec` once a second. `no` syncs once a second as well, and logs a warning |
 | `aof-rewrite-percentage`, `aof-rewrite-min-size` | `100`, 64 MB | The AOF is rewritten once it has grown by that percentage past its size after the last rewrite, and is at least that size; `0` percent never rewrites on its own. `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` are the same settings |
-| `aof-preamble <yes\|no>` | `yes` | A rewritten AOF starts with an image of the dataset, so that a restart loads it at snapshot speed and replays only what came after; `no` writes a plain command log. `aof-use-rdb-preamble` is the same setting |
-| `backupdirname`, `backup-sealed-ttl`, `preload-file` | `backupdir`, `0`, none | Where `BACKUP START` writes, how many seconds a sealed backup is kept (`0` until `BACKUP CLEANUP`), and a file or backup to load at start-up instead of `dump.kdb` and `appendonly.aof` (`aof:<manifest>` or `rdb:<file>`). Start-up only; see [PERSISTENCE.md](PERSISTENCE.md) |
+| `aof-preamble <yes\|no>` | `yes` | A rewritten AOF starts with an image of the dataset, so that a restart loads it at snapshot speed and replays only what came after; `no` writes a plain command log. `aof-use-rdb-preamble` is the same setting. Start-up only |
+| `backupdirname`, `backup-sealed-ttl`, `preload-file` | `backupdir`, `0`, none | Where `BACKUP START` writes, how many seconds a sealed backup is kept (`0` until `BACKUP CLEANUP`), and a file or backup to load at start-up instead of `dump.kdb` and `appendonly.aof` (`aof:<manifest>` or `rdb:<file>`). `backupdirname` and `preload-file` are start-up only; see [PERSISTENCE.md](PERSISTENCE.md) |
 | `hll-write-format <legacy\|redis>` | `legacy` | The format new HyperLogLogs are written in: KiviDB's own, or Redis's, which Redis reads (see [COMPATIBILITY.md](COMPATIBILITY.md)) |
 | `maxmemory-samples` | `5` | How many keys are looked at to choose the one to evict, from 1 to 64 |
 | `lfu-log-factor`, `lfu-decay-time` | `10`, `1` | For the LFU policies: how slowly a key's use count grows, and the minutes for it to fall by one (`0`: it never falls) |
@@ -255,14 +255,14 @@ are read at start-up.
 | `repl-diskless-load` | `disabled` | `disabled`, `flushdb` and `on-empty-db` drop the replica's data before a full sync loads; `swapdb` keeps serving it until the new data is loaded (memory for two datasets) |
 | `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes` | 256 MiB, 1 GiB | The most a master queues for one replica that is not keeping up, and for one that is loading a full sync. A replica past it is disconnected and must sync again. `0` is no limit. `CONFIG SET` |
 | `replica-full-sync-guard`, `replica-full-sync-guard-ratio` | `empty`, `50` | What a replica does when a full sync would replace its data with less: `off` accepts it, `empty` refuses a master with no keys while the replica holds some, `shrink` also refuses one with fewer than the ratio's percent of the replica's keys. A refused sync keeps the data and is tried again. `CONFIG SET` |
-| `replica-announce-port` | server port | Same as `--replica-announced-port`; `slave-announce-port` is the same setting |
-| `cluster-config-file` | `nodes.conf` | Where the cluster's topology is kept |
+| `replica-announce-port` | server port | Same as `--replica-announced-port`; `slave-announce-port` is the same setting. Start-up only |
+| `cluster-config-file` | `nodes.conf` | Where the cluster's topology is kept. Start-up only |
 | `cluster-port` | `0` (`port` + 10000) | The port of the cluster bus. Start-up only |
 | `cluster-announce-ip`, `cluster-announce-hostname` | none | The address and the hostname this node tells the other nodes. The hostname holds letters, digits, `-` and `.` |
 | `cluster-announce-port`, `cluster-announce-client-port`, `cluster-announce-bus-port` | `0` | The client port announced to the cluster (`0`: `port`), the port clients are told to reach this node on where it differs from the one nodes use (`0`: the client port; `CONFIG SET`), and the bus port announced (`0`: `port` + 10000) |
 | `cluster-preferred-endpoint-type <ip\|hostname\|unknown-endpoint>` | `ip` | What clients are told to connect to in `MOVED`, `ASK` and the topology replies |
-| `cluster-bus-secret` | none | A secret every node shares: a node that connects to another's bus port proves that it knows it before anything it says is read, and the secret is never sent. Set it on every node or none |
-| `cluster-bus-port-protected-mode <yes\|no>` | `no` | `yes` refuses to start a cluster node without `cluster-bus-secret`; `no` starts and logs a warning |
+| `cluster-bus-secret` | none | A secret every node shares: a node that connects to another's bus port proves that it knows it before anything it says is read, and the secret is never sent. Set it on every node or none. Start-up only |
+| `cluster-bus-port-protected-mode <yes\|no>` | `no` | `yes` refuses to start a cluster node without `cluster-bus-secret`; `no` starts and logs a warning. Start-up only |
 | `cluster-require-full-coverage <yes\|no>` | `yes` | Keyed commands are refused while a hash slot has no owner or its owner has failed |
 | `cluster-replica-validity-factor` | `10` | A replica whose link to its master has been down for more than that many node timeouts (plus `repl-ping-replica-period`) does not stand for election; `0` always stands |
 | `cluster-slot-migration-handoff-max-lag-bytes` | `1048576` | In an atomic slot migration, the source pauses writes and hands the slots over once it has less than this many bytes of its write stream left to send |

@@ -71,8 +71,8 @@ workflow steps. When a step is added to either workflow, add it there too.
 Not mirrored:
 
 - The release workflow (macOS and ARM builds, packaging).
-- The benchmarks, and the Python self-tests of the regression suite
-  (`regression-selftest` in `ci.yml`).
+- The benchmarks, and the Python self-tests of the release gate's benchmark
+  suite (`regression-selftest` in `ci.yml`).
 - The test sharding: `ci.yml` builds the tests once with `cargo nextest` and
   runs them in six shards, where the `test` stage runs `cargo test` in one
   go.

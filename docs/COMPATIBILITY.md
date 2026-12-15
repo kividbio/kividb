@@ -604,9 +604,9 @@ other files:
   on two worker threads can have run in the other order than they are
   shown; Redis, with one thread, has no such moment. `AUTH` and `HELLO …
   AUTH` are not shown at all (Redis shows them with the password as
-  `(redacted)`). Up to 1.2.2 a monitor that fell 4,096
-  lines behind dropped lines without a word: with four connections sending at
-  full speed, half or more of what they sent.
+  `(redacted)`). A monitor that falls behind is closed once what it has not
+  read passes `client-output-buffer-limit normal` (see
+  [ERRORS.md](ERRORS.md)), rather than shown only part of what ran.
 - A replica doesn't enforce `maxmemory` on what its master sends. A replica
   of a KiviDB master older than 1.1.3 expires keys by its own clock (such a
   master sends no `DEL` for the keys it expires). A replica of a 1.2.0
