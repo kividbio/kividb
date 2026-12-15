@@ -646,7 +646,11 @@ fn wait_epochs_settled(nodes: &[&Node]) {
             .filter_map(|l| {
                 let f: Vec<&str> = l.split(' ').collect();
                 let master = f.get(2)?.split(',').any(|x| x == "master");
-                let epoch = if master { f.get(6)?.to_string() } else { String::new() };
+                let epoch = if master {
+                    f.get(6)?.to_string()
+                } else {
+                    String::new()
+                };
                 Some((f[0].to_string(), master, epoch))
             })
             .collect();
@@ -658,8 +662,7 @@ fn wait_epochs_settled(nodes: &[&Node]) {
         Duration::from_secs(30),
         || {
             let first = view(nodes[0]);
-            let mut epochs: Vec<&String> =
-                first.iter().filter(|r| r.1).map(|r| &r.2).collect();
+            let mut epochs: Vec<&String> = first.iter().filter(|r| r.1).map(|r| &r.2).collect();
             let masters = epochs.len();
             epochs.sort();
             epochs.dedup();
