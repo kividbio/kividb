@@ -2,6 +2,44 @@
 
 The memory suite of `benchmarks/1.2.1/release-checks/memory/`, run on the **1.3.0 release binary (commit `d013eed544ad7867da16d68b3c1342aa794197fe`)** and the **1.2.2 release binary**, on 2026-12-11 (UTC). Both builds ran in the same session on the same VM pair, alternating, 3 rounds of everything (4 rounds of snapshot and 100 B growth, see below), the 30M-key snapshot load test 3 times in every reader/writer combination. The hardware is the pair of the earlier 1.3.0 session of this suite (Azure v5 sizes, swedencentral); the 1.2.1 session used v7 sizes, so absolute numbers are not comparable with that session; the 1.3.0-against-1.2.2 comparison is.
 
+## Run again on `cb78c223`
+
+The memory suite on the final build, commit `cb78c223`, on 2026-12-15: the published Linux x86_64 default tarball (SHA-256 `8be1b34d76ac1bc7ec91b975397b961c6fde3139bca4d1e11c7f145a62a68d0a`, binary `e0aaa652c148519e3ac86ed45e13b9cbe092e40303632c785286a1adb673e0b0`) against the published 1.2.2 binary (`38fc2cea40c131e041f4914527a98719e5d34dffdfe2abdc1f07ecb86aa6723e`), in the same session on the same VM pair, alternating, 3 rounds of everything and the 30M-key snapshot load test 3 times in every reader/writer combination. Machines as in the recorded run: `Standard_E32ds_v5` server and `Standard_D32ls_v5` client, swedencentral, the client reaching the server over its public address, memtier_benchmark 2.5.1; the CPUs read Xeon Platinum 8573C in this session (8370C in the recorded one). Both builds start 30 worker threads. **The recorded run below stays as it is.**
+
+**Rows where 1.3.0 is behind 1.2.2 of the same session** (median of 3 with the range, *spread* = the larger of the two builds' (max-min)/median):
+
+| row | 1.3.0 | 1.2.2 | change | spread | recorded 1.3.0 / 1.2.2 |
+|---|---:|---:|---:|---:|---|
+| warefeats ASCII, 1st million RSS B/key | 157.7 (157.4-157.8) | 148.9 (148.9-148.9) | +5.9% | 0.3% | 157.6 / 149.0 |
+| warefeats random, 1st million RSS B/key | 157.5 (157.5-157.6) | 148.9 (148.9-148.9) | +5.8% | 0.1% | 157.6 / 148.9 |
+| growth 100 B, RSS B/key at 1M keys | 158.8 (158.5-159.1) | 152.9 (152.6-153.3) | +3.8% | 0.5% | 160.6 / 153.5 |
+| `BGREWRITEAOF`, worst write ms | 272 (263-276) | 225 (224-226) | +20.8% | 5.0% | 357 / 338 |
+| active defrag, GET p99 during compaction ms | 0.29 (0.26-0.30) | 0.24 (0.24-0.27) | +18.1% | 12.5% | 0.47 / 0.64 |
+
+Higher than 1.2.2 but inside the spread: `BGSAVE` worst write 250 ms (248-289) against 216 (205-232), +15.6%, spread 16.2% (recorded 335 / 308); during active defrag the SET p99 is 0.19 ms against 0.14 (+30.8%, spread 42%) and the SET p99.9 0.25 against 0.17 (+41.1%, spread 64%), absolute values of a fifth to a quarter of a millisecond; the peak RSS while loading a 30M x 1 KB dump is 38.43 GiB against 37.05 (+3.7%; recorded 37.98 / 37.05).
+
+All other rows, 1.3.0 against 1.2.2 (full tables in `results-cb78c223/tables.md`, each row next to the recorded values in `compare.md`):
+
+| section | metric | 1.3.0 | 1.2.2 | change |
+|---|---|---:|---:|---:|
+| `used_memory` | B/key at 1M keys of 100 B | 146.8-147.0 | 146.9 | same |
+| growth 100 B | RSS B/key at 5M / 10M / 25M / 50M | 144.8 / 144.0 / 140.5 / 140.4 | 146.0 / 144.8 / 140.9 / 140.6 | -0.8% / -0.6% / -0.3% / -0.2% |
+| growth 1 KB | RSS B/key at 1M / 50M | 1089.7 / 1070.3 | 1085.2 / 1071.6 | +0.4% / -0.1% |
+| warefeats | 2nd million RSS B/key, ASCII / random | 138.0 / 140.7 | 147.3 / 147.3 | -6.3% / -4.5% |
+| `BGSAVE` | memory added GiB / duration s | 1.27 (1.26-1.29) / 29.5 | 1.37 (1.32-1.40) / 31.5 | -7.2% / -6.2% |
+| `BGREWRITEAOF` | memory added GiB / duration s | 0.98 (0.96-1.01) / 32.6 | 1.03 (0.97-1.03) / 34.1 | -4.8% / -4.4% |
+| #284 | keys evicted during a `BGSAVE` at `maxmemory`, 3 rounds | 0 | 0 | same |
+| active defrag | RSS returned MB / give-back s / compaction s | 342 / 11.0 / 5 | 334 / 16.9 / 17 | +2.4% / -35% / -71% |
+| snapshot load, own dump | load s / peak RSS GiB | 80.8 (80.4-81.6) / 38.43 | 82.9 (82.5-87.1) / 37.05 | -2.5% / +3.7% |
+
+- Loading each build's dump with each build: 12 of 12 loads end with 30,000,000 keys and the same `used_memory` (30.08 GiB on 1.3.0, 30.07 on 1.2.2) and 34.29 GiB RSS after the load. 1.3.0 reads the 1.2.2 dump in 79.7 s (peak 38.33 GiB), 1.2.2 reads the 1.3.0 dump in 82.7 s (peak 37.05 GiB).
+- No memtier client reported an error in any snapshot, eviction or defrag run.
+- Not run: round 4 of the snapshot and 100 B growth rows, the `--threads 32` repeat of those rows, the three re-measurements (`harness/obs_*.sh`), and the warefeats throughput cells (not run in the recorded run either).
+
+Files of the re-run, in `results-cb78c223/`: `tables.md`, `compare.md`, `charts/` (two SVGs: bytes per key of the warefeats cell, worst write during the snapshot) and `raw.tar.gz` (432 files, 1.4 MB: `raw/pair-a` client data, `raw/warefeats`, `raw/engine`, all ten charts of the suite in `charts/`, `summary.json`). As in the recorded run, the 54 MB file of seeded deletes of the defrag test (`dels-5000000.resp`) is not in the archive. The harness is the one of the recorded run (`harness/`).
+
+The sections below are the recorded run.
+
 **Verdicts**
 - **Strings, bytes per key:** `used_memory` is identical (146.9 B/key at 1M keys of 100 B, 140.4 RSS at 50M; 1070.3 B/key RSS at 50M x 1 KB). RSS per key at 5M keys and above is 0.2% to 0.6% lower on 1.3.0. At 1M keys it is 4.6% higher on 1.3.0 (160.6 against 153.5 B/key in the growth test, 157.6 against 149.0 in the warefeats cell).
 - **Snapshots:** `BGSAVE` adds 1.51 GiB on 1.3.0 against 1.53 on 1.2.2, `BGREWRITEAOF` 1.10 against 1.12. The worst write during `BGSAVE` is **335 ms on 1.3.0 against 308 ms on 1.2.2 (+8.7%)**, outside the spread (3.4%).

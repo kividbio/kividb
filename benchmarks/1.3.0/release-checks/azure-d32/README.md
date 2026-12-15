@@ -18,6 +18,30 @@ available CPUs minus two) and with `--threads 32`. Both builds, 1.3.0 and 1.2.2,
 | Valkey | 9.1.3 | `io-threads 32` |
 | Garnet | 2.2.5 | its own thread pool |
 
+## Run again on `cb78c223`
+
+1.3.0 against 1.2.2 on the final build, commit `cb78c223`, on 2026-12-15 (17:22-17:49 UTC): the published Linux x86_64 default binary and the published 1.2.2 binary, each with `--threads 32` and with its default worker count (30), `io_uring`, memtier_benchmark 2.5.2, 60 threads, 10 million keys of 100 B, 30 s per scenario, 3 rounds in the order of the recorded run. **Only KiviDB 1.3.0 and 1.2.2 ran. Dragonfly, Redis, Redis Cluster, Valkey and Garnet were not run again, and no number of this section is to be put next to their columns or next to the recorded KiviDB columns below.**
+
+**This run has a different layout from the recorded one.** The recorded run is westus2, both VMs in one virtual network, private addresses. This run is centralindia, two `Standard_D32s_v5` in two resource groups reaching each other over public addresses (Xeon Platinum 8573C, Ubuntu 24.04, kernel 7.0.0-1017-azure). 1.2.2 itself reads 8-26% above its recorded values in this session (`GET` at pipeline 16 7.14M against 5.66M), so the recorded columns, and the other engines, are not comparable with this run. Compare 1.3.0 with 1.2.2 inside each session. The recorded run below stays as it is.
+
+Median ops/s (range of the 3 rounds), both builds in the same session:
+
+| scenario | 1.2.2 `--threads 32` | 1.3.0 `--threads 32` | change | 1.2.2 default (30) | 1.3.0 default (30) | change | spread |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GET, pipeline 16 | 7.14M (6.96M-7.17M) | 7.11M (7.06M-7.20M) | -0.4% | 7.10M (7.01M-7.11M) | 7.19M (6.98M-7.19M) | +1.2% | 2.9% / 3.0% |
+| SET, pipeline 16 | 6.57M (6.47M-6.67M) | 6.69M (6.60M-6.82M) | +1.9% | 6.52M (6.44M-6.68M) | 6.64M (6.64M-6.73M) | +1.9% | 3.3% / 3.6% |
+| GET, no pipelining | 1.47M (1.46M-1.47M) | 1.54M (1.53M-1.54M) | +5.1% | 1.44M (1.43M-1.44M) | 1.52M (1.51M-1.52M) | +5.0% | 1.1% / 1.1% |
+| SET, no pipelining | 1.45M (1.44M-1.45M) | 1.52M (1.51M-1.52M) | +4.9% | 1.41M (1.41M-1.42M) | 1.49M (1.49M-1.50M) | +6.0% | 0.6% / 1.0% |
+
+- The one row where 1.3.0 reads below 1.2.2 is `GET` at pipeline 16 with `--threads 32`: 7.11M against 7.14M (-0.4%, spread 2.9%). 1.3.0 is below 1.2.2 in round 1 (7.06M against 7.14M) and above it in rounds 2 and 3. No row is below 1.2.2 beyond the spread.
+- Without pipelining every round of 1.3.0 is above every round of 1.2.2 (+4.9% to +6.0%). At pipeline 16 the differences are inside the spread.
+- p99 latency in ms, 1.3.0 `--threads 32`: `GET` pipeline 16 1.031, `SET` pipeline 16 1.095, `GET` no pipelining 1.367, `SET` no pipelining 1.383; default workers 1.023, 1.111, 1.359, 1.431. 1.2.2 `--threads 32`: 1.039, 1.135, 1.495, 1.535; default workers 1.047, 1.143, 1.551, 1.543.
+- Bytes per key after the load: 143.5 for all four configurations.
+- CPU busy over the measurement windows (mean / max, server): 1.3.0 `--threads 32` 69.7 / 81.3 %, 1.3.0 default 69.1 / 80.7 %, 1.2.2 `--threads 32` 71.7 / 83.7 %, 1.2.2 default 71.3 / 83.3 %; load generator mean 71.2-72.6 %.
+- Not run: the other engines, and the westus2 one-network layout of the recorded run.
+
+Files, in `results-cb78c223/`: `tables.md` (with the per-round values and p50 / p99 / p99.9), `compare.md` (each row next to the recorded values), `all.csv`, `cpu.csv`, `env.txt` and `raw.tar.gz` (173 files, 0.7 MB: the memtier result files of the 12 runs in `raw/cr/results/`, the server `vmstat` in `raw/vm/`, the session and launch logs, `summary.json`; `kividb-1.3.0-default-r1` is 1.3.0 with the default worker count, round 1).
+
 ## Method
 
 - Server and client: `Standard_D32s_v5`, Ubuntu 24.04, kernel 7.0 (azure), westus2, same virtual network, private addresses.
