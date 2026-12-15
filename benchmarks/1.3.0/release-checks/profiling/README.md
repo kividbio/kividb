@@ -12,6 +12,57 @@ binaries keep their symbols and Rust's aarch64 code keeps frame pointers, so `pe
 the stacks of the release binary itself (no samples without a call chain, see the last table), and the
 function-group split needs no separate frame-pointer build.
 
+## Run again on `cb78c223`
+
+The same harness on the final build, commit `cb78c223` (the published arm64 binary, SHA-256 `e5347e6165919b09dc9ac8fecc59de7760b5d6650677ed8135682e8245f7d88a`), next to the v1.2.2 release binary and Redis 8.10.3 built on the server, on 2026-12-15 in centralindia: a `Standard_D16ps_v5` server and a `Standard_D16ps_v5` load generator, three rounds, the engine order changing each round. One edit was made to the VM copy of `profile.sh` (a message text with an apostrophe that bash 5.2 rejects); nothing else differs from the recorded run. The instructions per command ran in two passes (the first on the server VM, the second on the load generator VM, the same image). Everything is in [results-cb78c223/](results-cb78c223/); the recorded run below (commit `957b0f11`) is unchanged.
+
+### Instructions per command (callgrind, one thread)
+
+| workload | 1.3.0 `957b0f11` (recorded) | 1.3.0 `cb78c223` | difference | 1.2.2 (same session) | 1.2.2 (recorded) | Redis 8.10.3 (same session) |
+|---|---:|---:|---:|---:|---:|---:|
+| GET-100 | 3,156 | 3,140 | -0.5% | 3,168 | 3,180 | 4,156 |
+| SET-100 | 3,812 | 3,780 | -0.9% | 3,862 | 3,852 | 5,511 |
+| GET-1K | 3,658 | 3,710 | +1.4% | 3,678 | 3,768 | 4,287 |
+| SET-1K | 3,960 | 3,962 | +0.1% | 4,002 | 3,994 | 5,664 |
+| MIX-100 | 6,982 | 6,950 | -0.5% | 7,041 | 7,050 | 9,720 |
+| INCR | 4,380 | 4,389 | +0.2% | 4,413 | 4,409 | 4,555 |
+| DEL | 4,241 | 4,210 | -0.7% | 4,278 | 4,296 | 4,540 |
+| GET-100-TTL | 3,225 | 3,216 | -0.3% | 3,240 | 3,236 | 4,189 |
+
+The eight rows are within 0.1-1.4% of the recorded 1.3.0 counts (`GET-100` 3,140 against 3,156, `SET-100` 3,780 against 3,812, `GET-1K` 3,710 against 3,658). Against the 1.2.2 binary of the same session, 1.3.0 is lower on seven rows and higher on `GET-1K` (3,710 against 3,678).
+
+### CPU time per request
+
+Microseconds of server CPU per request, median of three rounds (range), against the recorded values:
+
+| build | workload | 1.3.0 `957b0f11` (recorded) | 1.3.0 `cb78c223` (range) | 1.2.2 (same session) | 1.2.2 (recorded) | `cb78c223` vs 1.2.2 | `cb78c223` vs recorded | 1.2.2 session vs recorded | system calls / request: `cb78c223` / 1.2.2 / recorded |
+|---|---|---:|---:|---:|---:|---|---|---:|---|
+| --threads 16 | get-p1 | 18.57 | 19.50 (19.45-20.14) | 20.02 (19.92-20.92) | 19.87 | -2.6% (within spread) | +5.0% (higher, beyond spread) | +0.7% | 0.95 / 0.55 / 0.65 |
+| --threads 16 | get-p16 | 2.89 | 2.88 (2.87-2.90) | 3.02 (2.99-3.03) | 3.00 | -4.6% (lower, beyond spread) | -0.5% (within spread) | +0.5% | 0.11 / 0.11 / 0.11 |
+| --threads 16 | set-p1 | 18.99 | 19.40 (19.39-20.30) | 20.61 (20.50-21.30) | 19.92 | -5.8% (lower, beyond spread) | +2.2% (within spread) | +3.5% | 0.78 / 0.48 / 0.63 |
+| --threads 16 | set-p16 | 3.32 | 3.33 (3.33-3.35) | 3.52 (3.49-3.52) | 3.52 | -5.5% (lower, beyond spread) | +0.2% (within spread) | +0.1% | 0.13 / 0.14 / 0.13 |
+| default workers | get-p1 | 16.76 | 17.98 (17.23-18.23) | 18.85 (18.83-19.01) | 17.53 | -4.6% (lower, beyond spread) | +7.3% (higher, beyond spread) | +7.6% | 0.69 / 0.48 / 0.45 |
+| default workers | get-p16 | 2.71 | 2.73 (2.72-2.76) | 2.86 (2.85-2.87) | 2.87 | -4.5% (lower, beyond spread) | +0.4% (within spread) | -0.4% | 0.10 / 0.09 / 0.08 |
+| default workers | set-p1 | 17.53 | 17.68 (17.57-18.37) | 18.36 (18.32-19.36) | 17.97 | -3.7% (within spread) | +0.8% (within spread) | +2.2% | 0.53 / 0.32 / 0.47 |
+| default workers | set-p16 | 3.13 | 3.15 (3.14-3.17) | 3.32 (3.30-3.35) | 3.29 | -5.0% (lower, beyond spread) | +0.9% (within spread) | +1.0% | 0.11 / 0.11 / 0.10 |
+
+- **Pipeline 16 and `SET`**: CPU per request is 4.5-5.8% below 1.2.2 of the same session on every row of those workloads except `SET` at pipeline 1 with the default worker count (-3.7%, within the spread), and within -0.5% to +2.2% of the recorded 1.3.0 values.
+- **`GET` without pipelining, `--threads 16`**: 19.50 microseconds per request (19.45-20.14), against 18.57 recorded for 1.3.0 (+5.0%, above the recorded spread). The 1.2.2 control of the same session reads 20.02 against 19.87 recorded (+0.7%). The split is 4.46 user and 15.23 kernel microseconds (recorded: 3.92 and 14.67). The server makes 0.95 system calls per request, against 0.55 for 1.2.2 in this session and 0.65 for 1.3.0 in the recorded run. With the default worker count the same row reads 17.98 (recorded 16.76, +7.3%), and the 1.2.2 control 18.85 (recorded 17.53, +7.6%), at 0.69 system calls per request against 0.48 for 1.2.2.
+- **Redis** (control): `GET` at pipeline 16 reads 5.20 microseconds per request against 3.10 recorded, at the same 1.49M ops/s; the other three Redis rows read 6-8% above the recorded values. The Redis rows are not used for the comparison of the builds.
+
+### System calls per request, 1.2.2 against `957b0f11` and `cb78c223`
+
+A follow-up on the published binaries of the three builds (`--threads 16`, 1,000,000 keys of 100 B, 2 rounds per build, 4 loads; `perf stat` on the server process for 10 s windows): [results-cb78c223/syscalls.md](results-cb78c223/syscalls.md). With two rounds a row is a reading, not a median of three. The driver is `harness/syscalls/srv_run.sh` and `harness/syscalls/analyze.py` makes the table; the raw counters are in `raw.tar.gz` under `raw/syscalls/`.
+
+| load | 1.2.2 | `957b0f11` | `cb78c223` |
+|---|---:|---:|---:|
+| 1 connection, pipeline 1 | 5.825 | 5.665 | 5.666 |
+| 64 connections, pipeline 1 | 2.844 | 2.883 | 2.850 |
+| 128 connections, pipeline 16 | 0.108 | 0.115 | 0.117 |
+| 512 connections, pipeline 1 (load generator 99.7-99.9% busy) | 0.667 | 0.867 | 0.985 |
+
+At 1 and 64 connections the three builds read within 3% of each other, at pipeline 16 within 8%, and `957b0f11` and `cb78c223` read within 1.2% of each other on those three loads. At 512 connections the load generator is fully busy and the server makes 0.67, 0.87 and 0.99 system calls per request; the requests per second reached in those windows are 811K, 824K and 771K, with 20.08, 19.19 and 20.02 microseconds of server CPU per request. No change on the request path between `957b0f11` and `cb78c223` shows in the other three loads.
+
 ## The answer
 
 - **1.3.0 spends 2-7% less CPU per request than 1.2.2 at pipeline 1 and 4-6% less at pipeline 16**, on
