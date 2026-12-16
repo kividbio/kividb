@@ -119,6 +119,8 @@ fn replication_and_cluster_config(ctx: &Ctx) -> Vec<(&'static str, String)> {
             "replica-announced",
             yes_no(rs.replica_announced.load(Relaxed)),
         ),
+        ("replica-announce-ip", rs.replica_announce_ip()),
+        ("slave-announce-ip", rs.replica_announce_ip()),
         (
             "replica-full-sync-guard",
             rs.full_sync_guard().as_str().to_string(),
@@ -945,6 +947,11 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
                 }
                 _ => Some(resp_error("ERR argument must be 'yes' or 'no'")),
             },
+            // Takes effect at the next handshake, as in Redis; the current link stays.
+            "replica-announce-ip" | "slave-announce-ip" => {
+                ctx.repl_state.set_replica_announce_ip(value);
+                Some(resp_simple("OK"))
+            }
             "repl-timeout" => match value.parse::<u64>() {
                 Ok(v) if v >= 1 => {
                     ctx.repl_state
@@ -6395,7 +6402,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Replica sends: REPLCONF listening-port <port>
             //                REPLCONF capa psync2
             //                REPLCONF ACK <offset>  (periodic heartbeat)
-            // We accept all subcommands and respond OK. ACKs are read off the
+            // We accept all subcommands and respond OK, except an
+            // `ip-address` too long for Redis. ACKs are read off the
             // replica link itself once the connection has been handed over.
             // A replica in its handshake from here on: `timeout` leaves it
             // alone (`ClientRegistry::close_idle`).
@@ -6411,6 +6419,20 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 {
                     ctx.client_registry.update(ctx.client_id, |info| {
                         info.replica_listening_port = port;
+                    });
+                }
+                if cmd[i].eq_ignore_ascii_case(b"ip-address") {
+                    let ip = cmd[i + 1];
+                    if ip.len() >= 256 {
+                        return Some(resp_error(&format!(
+                            "ERR REPLCONF ip-address provided by replica instance is too long: \
+                             {} bytes",
+                            ip.len()
+                        )));
+                    }
+                    let ip = String::from_utf8_lossy(ip).into_owned();
+                    ctx.client_registry.update(ctx.client_id, |info| {
+                        info.replica_ip_address = ip;
                     });
                 }
                 // A cluster replica's node id: its link is told apart by it
