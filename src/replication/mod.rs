@@ -330,6 +330,21 @@ pub struct ReplState {
     /// What the replication client needs to ask of the cluster layer; see
     /// [`ClusterLink`]. Not set outside cluster mode.
     cluster_link: std::sync::OnceLock<ClusterLink>,
+    /// Links the compactions the dataset holds as 1.1 kept them, if it holds
+    /// any, as the node becomes a master; see [`CompactionLinker`].
+    compaction_linker: std::sync::OnceLock<CompactionLinker>,
+}
+
+/// What links the time series compactions the node holds as 1.1 kept them
+/// (`snapshot::link_undecided_compactions`), with the store and stream the
+/// node writes to: installed at startup, run by
+/// [`ReplState::become_master`] with writes held.
+pub struct CompactionLinker(pub Box<dyn Fn(&ReplState) + Send + Sync>);
+
+impl std::fmt::Debug for CompactionLinker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompactionLinker")
+    }
 }
 
 /// The replication client's view of the cluster, installed by
@@ -721,7 +736,13 @@ impl ReplState {
             replica_node_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             replica_run_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cluster_link: std::sync::OnceLock::new(),
+            compaction_linker: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Give the node what links its compactions as it is promoted (once).
+    pub fn install_compaction_linker(&self, linker: CompactionLinker) {
+        let _ = self.compaction_linker.set(linker);
     }
 
     /// Give the replication client its view of the cluster (once).
@@ -1588,6 +1609,17 @@ impl ReplState {
         // are to be told of them. At every promotion, with a resync point
         // or not: the markers its hub has kept must be this node's own.
         self.slot_imports_event(SlotImportsEvent::Promoted);
+        // With compaction rules kept as 1.1 kept them in its dataset, writes
+        // are held from here until it has linked them, below: no write of a
+        // client comes before the links (`snapshot::links_undecided`).
+        // Taken with the applier's lock let go: the applier enters the gate
+        // with that lock held.
+        let linking = crate::snapshot::links_undecided() && self.compaction_linker.get().is_some();
+        let _cut = if linking {
+            crate::write_gate::cut()
+        } else {
+            None
+        };
         self.slave_mode.store(false, Ordering::Release);
         stale::note_role(false);
         *self.master_addr.write() = None;
@@ -1630,6 +1662,11 @@ impl ReplState {
                 self.repl_id(),
                 point.offset
             );
+        }
+        // Its links go into its own stream and AOF, after where the old
+        // stream ends, as `TS.CREATERULE`s.
+        if linking && let Some(linker) = self.compaction_linker.get() {
+            (linker.0)(self);
         }
     }
 

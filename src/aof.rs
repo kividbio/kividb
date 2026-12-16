@@ -4536,17 +4536,22 @@ pub fn replay_aof(
         commands.truncate(multi);
     }
     let live = live_after_flushes(&commands);
+    let flushes_all = commands.iter().any(|c| {
+        c.first()
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
+    });
+    // What was loaded before a `FLUSHALL` is gone with it, and the rules of
+    // its time series with it: the rest are the log's, linked as they are
+    // replayed.
+    if flushes_all {
+        crate::snapshot::note_dataset_links(crate::snapshot::TsLinks::AsWritten);
+    }
 
     // A `FLUSHALL` in the tail discards the image along with everything else
     // before it, so loading it would be pure cost. `live_after_flushes` has
     // already dropped the records on the same side of that line.
     let image = match image {
-        Some(_)
-            if commands.iter().any(|c| {
-                c.first()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
-            }) =>
-        {
+        Some(_) if flushes_all => {
             log_info!("AOF preamble skipped — a FLUSHALL later in the log discards it anyway");
             None
         }
@@ -4564,7 +4569,9 @@ pub fn replay_aof(
             expiries,
             functions,
             document_orders,
+            ts_links,
         } = loaded;
+        crate::snapshot::note_image_links(ts_links);
         crate::vector::restore_dictionaries(index_store, dictionaries);
         stats.preamble_keys = crate::snapshot::restore_into_store(dbs, store) as u64;
         crate::snapshot::restore_expiries_into_store(expiries, store);
@@ -4679,10 +4686,6 @@ pub struct LocalRecovery {
     /// The fingerprint of the `dump.kdb` that was loaded, if one was: what a
     /// point or marker saved beside it must match (#303).
     pub dump_fingerprint: Option<crate::replication::DumpFingerprint>,
-    /// The sources of compactions the loaded images kept as 1.1 kept them
-    /// (`snapshot::CompactionsToLink`): linked by a master once it has its
-    /// write stream, and by no other node.
-    pub compactions_to_link: Vec<(usize, crate::store::Key)>,
 }
 
 /// Load `dump.kdb` (or `dump.rdb`) first, then replay the AOF on top.
@@ -4709,13 +4712,14 @@ pub fn recover_local(
     // though the expiry threads are running already.
     let _hold = crate::expiry::hold();
     let _loading = crate::expiry::Loading::start();
-    let to_link = crate::snapshot::CompactionsToLink::start();
+    // Each image loaded below says whether its compaction rules are kept as
+    // 1.1 kept them (`snapshot::note_image_links`), once it is read whole.
+    crate::snapshot::note_dataset_links(crate::snapshot::TsLinks::AsWritten);
     let mut recovery = LocalRecovery {
         index_names: Vec::new(),
         hnsw_loaded: false,
         exact_dump: false,
         dump_fingerprint: None,
-        compactions_to_link: Vec::new(),
     };
 
     // `preload-file`: load exactly this, and nothing else. An operator who
@@ -4735,7 +4739,6 @@ pub fn recover_local(
         ) {
             Ok(names) => {
                 recovery.index_names = names;
-                recovery.compactions_to_link = to_link.take();
                 return recovery;
             }
             Err(e) => {
@@ -4771,7 +4774,9 @@ pub fn recover_local(
                     expiries,
                     functions,
                     document_orders,
+                    ts_links,
                 } = loaded;
+                crate::snapshot::note_image_links(ts_links);
                 if let Err(e) = crate::snapshot::restore_functions(functions) {
                     fatal_persistence(&format!("dump.kdb cannot be loaded: {e}"));
                 }
@@ -5093,7 +5098,6 @@ pub fn recover_local(
         }
     }
 
-    recovery.compactions_to_link = to_link.take();
     recovery
 }
 
@@ -5186,7 +5190,9 @@ fn preload(
             expiries,
             functions,
             document_orders,
+            ts_links,
         } = crate::snapshot::load_snapshot(&base_str)?;
+        crate::snapshot::note_image_links(ts_links);
         crate::snapshot::restore_functions(functions)?;
         crate::vector::restore_dictionaries(index_store, dictionaries);
         let keys = crate::snapshot::restore_into_store(dbs, store);

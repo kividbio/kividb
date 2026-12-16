@@ -51,6 +51,57 @@ pub struct LoadedSnapshot {
     /// keys, first written first. Empty for an image written before it was
     /// kept. Given to the indexes with `vector::restore_document_orders`.
     pub document_orders: Vec<(String, crate::vector::postings::KeyList)>,
+    /// What the image says of its time series links: whether its compaction
+    /// rules are kept as 1.1 kept them, on their source alone. Given to
+    /// [`note_image_links`] or [`note_dataset_links`] by whoever puts the
+    /// dataset in place, once the image is read whole.
+    pub ts_links: TsLinks,
+}
+
+/// What a dataset's time series links are (see [`KDB_TS_LINKS_MAGIC`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TsLinks {
+    /// As written: no compaction rule, a series that names its source, or
+    /// the links section.
+    #[default]
+    AsWritten,
+    /// Rules kept as 1.1 kept them: rules, no series that names its source,
+    /// and no links section. Linked by the node once it is a master
+    /// ([`link_undecided_compactions`]).
+    Undecided,
+}
+
+/// Set while the dataset holds compaction rules as 1.1 kept them that this
+/// node has not linked: from a load of such an image (at startup, or a full
+/// sync) until the node links them as a master, or a full sync of an image
+/// whose links are as written takes the dataset's place. While set, no
+/// image is written with the links section, so that a later start links
+/// what this node did not.
+static LINKS_UNDECIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the dataset holds compaction rules not yet linked (see
+/// [`LINKS_UNDECIDED`]).
+pub fn links_undecided() -> bool {
+    LINKS_UNDECIDED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A whole dataset, whose links are `links`, is now the node's: as startup
+/// begins to load one (with [`TsLinks::AsWritten`]), when a log it replays
+/// flushes everything before it, and after a full sync's swap.
+pub fn note_dataset_links(links: TsLinks) {
+    LINKS_UNDECIDED.store(
+        links == TsLinks::Undecided,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// An image whose links are `links` was read whole and added to the dataset
+/// startup loads (`dump.kdb`, an AOF base, a `preload-file`): with rules kept
+/// as 1.1 kept them, the dataset holds some.
+pub fn note_image_links(links: TsLinks) {
+    if links == TsLinks::Undecided {
+        LINKS_UNDECIDED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Per-database key expiries as absolute Unix milliseconds.
@@ -102,10 +153,11 @@ const KDB_ORDER_MAGIC: &[u8; 8] = b"KIVIDO1\0";
 /// A section with nothing after its magic, which says that the image's time
 /// series links are as written. 1.1 kept a compaction's rule on its source
 /// alone, and a master that loads an image without a series that names its
-/// source links its compactions (see [`CompactionsToLink`]). Written, last,
-/// only for an image that has rules and no series naming its source, all of
-/// its rules dead (#593), which a master would otherwise link on its next
-/// start. An older release reads everything else, and stops here.
+/// source links its compactions (see [`TsLinks`]). Written, last, only for
+/// an image that has rules and no series naming its source, all of its rules
+/// dead (#593), which a master would otherwise link on its next start; and
+/// not while the node holds rules it has not linked ([`links_undecided`]).
+/// An older release reads everything else, and stops here.
 const KDB_TS_LINKS_MAGIC: &[u8; 8] = b"KIVITL1\0";
 
 // Field-type tags used inside the index schema section.
@@ -1093,7 +1145,7 @@ pub fn write_kdb_image<K: AsRef<[u8]>>(
     index_store: Option<&crate::vector::IndexStore>,
 ) -> io::Result<()> {
     write_kdb_header(w, maps.len() as u32)?;
-    let mut links = SeriesLinks::default();
+    let mut links = SeriesLinks::for_image();
     for map in maps {
         for (k, v) in map {
             write_kdb_entry_noting(w, k, v.view(), &mut links)?;
@@ -1185,18 +1237,32 @@ fn write_series(w: &mut impl Write, inner: &TsInner, links: &mut SeriesLinks) ->
 struct SeriesLinks {
     rules: bool,
     sources: bool,
+    /// The node held rules it had not linked when the image was begun
+    /// ([`links_undecided`]): the image is not marked.
+    undecided: bool,
 }
 
 impl SeriesLinks {
+    /// For a whole image, begun now: read before the first series is, so
+    /// that an image begun before the node linked its rules is not marked,
+    /// and one begun after sees every link.
+    fn for_image() -> SeriesLinks {
+        SeriesLinks {
+            undecided: links_undecided(),
+            ..SeriesLinks::default()
+        }
+    }
+
     fn join(&mut self, other: SeriesLinks) {
         self.rules |= other.rules;
         self.sources |= other.sources;
+        self.undecided |= other.undecided;
     }
 
-    /// Whether the image gets the links section: rules, and no series that
-    /// names its source.
+    /// Whether the image gets the links section: rules, no series that
+    /// names its source, and none the node has still to link.
     fn marked(self) -> bool {
-        self.rules && !self.sources
+        self.rules && !self.sources && !self.undecided
     }
 
     fn write_section(self, w: &mut impl Write) -> io::Result<()> {
@@ -1224,63 +1290,30 @@ fn write_kdb_entry_noting(
     }
 }
 
-thread_local! {
-    /// The sources of compactions to link, while the thread loads a dataset
-    /// for [`CompactionsToLink`].
-    static TO_LINK: std::cell::RefCell<Option<Vec<(usize, Key)>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// While this lives, the images this thread loads say which series are
-/// sources of compactions as 1.1 kept them: a rule on the source alone. They
-/// are those of an image with rules, without the links section, and in which
-/// no series names its source; decided as the series are read, before keys
-/// past their time are dropped. Only a master links them, once it has its
-/// write stream (`commands::ts::link_loaded_compactions`): a replica takes
-/// its links from its master's stream.
-pub struct CompactionsToLink(());
-
-impl CompactionsToLink {
-    pub fn start() -> CompactionsToLink {
-        TO_LINK.with(|to_link| *to_link.borrow_mut() = Some(Vec::new()));
-        CompactionsToLink(())
-    }
-
-    /// The sources found: each database and key.
-    pub fn take(self) -> Vec<(usize, Key)> {
-        TO_LINK.with(|to_link| to_link.borrow_mut().take().unwrap_or_default())
-    }
-}
-
-impl Drop for CompactionsToLink {
-    fn drop(&mut self) {
-        TO_LINK.with(|to_link| *to_link.borrow_mut() = None);
-    }
-}
-
-/// Link the compactions of series loaded as 1.1 kept them, a rule on its
-/// source alone ([`CompactionsToLink`]): `sources` are their
-/// databases and keys. Called once by a master, after it has loaded its data
-/// and has its write stream, before it serves a client; never by a replica,
-/// which takes its links from its master's stream.
+/// Link the compactions the node holds as 1.1 kept them, a rule on its
+/// source alone, if it holds any ([`links_undecided`]), and clear that.
+/// Called by a node that is a master: at startup, after it has loaded its
+/// data and has its write stream and before it serves a client; and as it is
+/// promoted, with writes held, once its stream is its own. Never by a
+/// replica, which takes its links from its master's stream or full sync.
 ///
 /// Each link is made as `TS.CREATERULE` makes it on a source that has a rule
 /// to the destination and a destination that names no source: the rule goes
 /// to the end of the source's list, and the destination names the source.
 /// And it goes to replicas and the AOF as that `TS.CREATERULE`, so that a
 /// replica of any release from 1.2.1 on, and a later load of the AOF, end
-/// with the same links; on a node that has the link already it changes
-/// nothing. A rule to a key that is not a series, to a series that names a
+/// with the same links; a link the node has already is left as it is. A
+/// rule to a key that is not a series, to a series that names another
 /// source, or to its own series links nothing. A series that two sources
 /// have a rule to is linked to the first of them by name, as a compaction
-/// has one source. Returns the links made.
-pub fn link_loaded_compactions(
+/// has one source. Each link made, and each rule left unlinked, is logged.
+/// Returns the links made.
+pub fn link_undecided_compactions(
     store: &crate::store::Store,
     repl_state: &crate::replication::ReplState,
     hub_tx: &crate::replication::HubTx,
-    sources: Vec<(usize, Key)>,
 ) -> usize {
-    if sources.is_empty() {
+    if !links_undecided() {
         return 0;
     }
     // Nothing is swept meanwhile: a key past its time is linked as a
@@ -1293,31 +1326,56 @@ pub fn link_loaded_compactions(
             _ => None,
         }
     };
-    // (database, destination, source), names as rules keep them.
+    // (database, destination, source), names as rules keep them: of every
+    // series with a rule, as the dataset is now.
     let mut links: Vec<(usize, String, String)> = Vec::new();
-    for (db, key) in &sources {
-        let Some(source) = series_at(*db, key.as_bytes()) else {
-            continue;
-        };
-        let name = crate::key_bytes::text_of(key.as_bytes()).into_owned();
-        for rule in &source.read().rules {
-            if rule.dest_key != name {
-                links.push((*db, rule.dest_key.clone(), name.clone()));
+    for (db, shards) in store.iter().enumerate() {
+        for shard in shards.iter() {
+            for (key, value) in crate::read_lock!(shard).iter() {
+                let ValueRef::TimeSeries(series) = value else {
+                    continue;
+                };
+                let name = crate::key_bytes::text_of(key);
+                for rule in &series.read().rules {
+                    if rule.dest_key == name {
+                        log_warn!(
+                            "Time series: the compaction rule {name} -> {name} (db {db}) is not \
+                             linked: a series does not feed itself"
+                        );
+                    } else {
+                        links.push((db, rule.dest_key.clone(), name.to_string()));
+                    }
+                }
             }
         }
     }
+    // A destination's sources first by name: the first is linked, and the
+    // others find it named.
     links.sort_unstable();
-    links.dedup_by(|later, first| later.0 == first.0 && later.1 == first.1);
     let mut made = 0;
     for (db, dest_name, source_name) in links {
         let dest_key = crate::key_bytes::bytes_of(&dest_name).into_owned();
         let source_key = crate::key_bytes::bytes_of(&source_name).into_owned();
         let (Some(dest), Some(source)) = (series_at(db, &dest_key), series_at(db, &source_key))
         else {
+            log_warn!(
+                "Time series: the compaction rule {source_name} -> {dest_name} (db {db}) is not \
+                 linked: {dest_name} is not a time series"
+            );
             continue;
         };
-        if dest.read().source.is_some() {
-            continue;
+        let named = dest.read().source.clone();
+        match named {
+            Some(named) if named == source_name => continue,
+            Some(named) => {
+                log_warn!(
+                    "Time series: the compaction rule {source_name} -> {dest_name} (db {db}) is \
+                     not linked: {dest_name} is the compaction of {named}, and a compaction has \
+                     one source"
+                );
+                continue;
+            }
+            None => {}
         }
         let rule = {
             let mut source = source.write();
@@ -1328,7 +1386,7 @@ pub fn link_loaded_compactions(
             source.rules.push(rule.clone());
             rule
         };
-        dest.write().source = Some(source_name);
+        dest.write().source = Some(source_name.clone());
         crate::replication::replicate_expired(
             repl_state,
             hub_tx,
@@ -1343,8 +1401,17 @@ pub fn link_loaded_compactions(
                 rule.align_timestamp.to_string().into_bytes(),
             ],
         );
+        log_info!(
+            "Time series: the compaction rule {source_name} -> {dest_name} (db {db}), kept as 1.1 \
+             kept it, is linked, and sent to replicas and the AOF as TS.CREATERULE"
+        );
         made += 1;
     }
+    if made > 0 {
+        // The dataset is this node's own now, not a position in any stream.
+        repl_state.note_local_write();
+    }
+    LINKS_UNDECIDED.store(false, std::sync::atomic::Ordering::Release);
     made
 }
 
@@ -2893,14 +2960,10 @@ fn read_image_body(
     // can come upon a key in such a database before it fails on what it
     // misread, and has to fail on that, so that the right reading is tried.
     let mut past: Option<String> = None;
-    // For a thread that collects them (`CompactionsToLink`): the series that
-    // have rules, and whether any names its source.
-    let mut to_link: Option<Vec<(usize, Key)>> =
-        if keep && TO_LINK.with(|to_link| to_link.borrow().is_some()) {
-            Some(Vec::new())
-        } else {
-            None
-        };
+    // Whether a series has rules, and whether any names its source: decided
+    // as the series are read, before keys past their time are dropped (see
+    // `TsLinks`).
+    let mut rules_seen = false;
     let mut source_named = false;
 
     for db in 0..db_count {
@@ -3192,12 +3255,8 @@ fn read_image_body(
                             ts.ignore_max_val_diff = val_diff;
                         }
                     }
-                    if let Some(sources) = to_link.as_mut() {
-                        source_named |= ts.source.is_some();
-                        if !ts.rules.is_empty() {
-                            sources.push((db, key.clone()));
-                        }
-                    }
+                    source_named |= ts.source.is_some();
+                    rules_seen |= !ts.rules.is_empty();
                     KiviDBValue::TimeSeries(Arc::new(parking_lot::RwLock::new(ts)))
                 }
                 TAG_VECTORSET | TAG_VECTORSET_V2 => {
@@ -3585,17 +3644,6 @@ fn read_image_body(
         });
     }
 
-    if let Some(sources) = to_link
-        && !links_as_written
-        && !source_named
-    {
-        TO_LINK.with(|to_link| {
-            if let Some(found) = to_link.borrow_mut().as_mut() {
-                found.extend(sources);
-            }
-        });
-    }
-
     // A GEOSHAPE field whose coordinate system the image does not give is
     // refused, not taken for SPHERICAL: FLAT and SPHERICAL answer queries
     // differently.
@@ -3646,6 +3694,11 @@ fn read_image_body(
             expiries,
             functions,
             document_orders,
+            ts_links: if rules_seen && !source_named && !links_as_written {
+                TsLinks::Undecided
+            } else {
+                TsLinks::AsWritten
+            },
         },
         keys_read,
     ))
@@ -6736,7 +6789,8 @@ fn freeze(
     // Set by a capture thread that fails: the others stop at their next
     // shard, and writes are held only as long as it takes to find out.
     let failed = std::sync::atomic::AtomicBool::new(false);
-    let mut series_links = SeriesLinks::default();
+    // Read with writes held, before any series is captured.
+    let mut series_links = SeriesLinks::for_image();
     for db in store.iter() {
         let shards: Vec<_> = db.iter().collect();
         let keys: usize = shards.iter().map(|shard| read_lock!(shard).len()).sum();
@@ -8295,48 +8349,39 @@ mod dump_payload_tests {
         out
     }
 
-    /// What loading `bytes` with a collector finds to link: each database
-    /// and source key, in order.
-    fn to_link(bytes: &[u8]) -> (LoadedSnapshot, Vec<(usize, String)>) {
-        let collect = CompactionsToLink::start();
+    /// What loading `bytes` says of its links, and what it loads.
+    fn links_of(bytes: &[u8]) -> (LoadedSnapshot, TsLinks) {
         let loaded = load_snapshot_from(bytes).unwrap();
-        let mut found: Vec<(usize, String)> = collect
-            .take()
-            .into_iter()
-            .map(|(db, key)| (db, String::from_utf8(key.as_bytes().to_vec()).unwrap()))
-            .collect();
-        found.sort();
-        (loaded, found)
+        let links = loaded.ts_links;
+        (loaded, links)
     }
 
     /// An image as 1.1 wrote it, rules on their sources and no series naming
-    /// its source: each series with rules is found to be linked, and the
-    /// reader itself links nothing (a master does, with its stream). With no
-    /// collector, nothing is found.
+    /// its source, is undecided: a master links it, with its stream. The
+    /// reader itself links nothing.
     #[test]
-    fn an_image_of_1_1_has_its_sources_found() {
+    fn an_image_of_1_1_is_undecided() {
         let bytes = image_of(&[
             ("src", series_with(&["dst", "str", "none", "src"], None)),
             ("dst", series_with(&["dst2"], None)),
             ("dst2", series_with(&[], None)),
             ("str", KiviDBValue::String(SharedBytes::from(&b"v"[..]))),
         ]);
-        let (loaded, found) = to_link(&bytes);
-        assert_eq!(found, [(0, "dst".to_string()), (0, "src".to_string())]);
+        let (loaded, links) = links_of(&bytes);
+        assert_eq!(links, TsLinks::Undecided);
         assert_eq!(source_of(&loaded, "dst"), None);
         assert_eq!(source_of(&loaded, "dst2"), None);
         match loaded.dbs[0].get(&b"src"[..]) {
             Some(KiviDBValue::TimeSeries(arc)) => assert_eq!(arc.read().rules.len(), 4),
             _ => panic!("expected a time series"),
         }
-        let loaded = load_snapshot_from(&bytes[..]).unwrap();
-        assert_eq!(source_of(&loaded, "dst"), None);
-        TO_LINK.with(|to_link| assert!(to_link.borrow().is_none()));
+        // Nothing to decide without a rule.
+        let (_, links) = links_of(&image_of(&[("dst2", series_with(&[], None))]));
+        assert_eq!(links, TsLinks::AsWritten);
     }
 
     /// An image in which a series names its source has its links as
-    /// written: a rule whose destination names no source stays dead (#593),
-    /// and nothing is found to link.
+    /// written: a rule whose destination names no source stays dead (#593).
     #[test]
     fn an_image_with_a_source_keeps_its_links_as_written() {
         let bytes = image_of(&[
@@ -8344,17 +8389,17 @@ mod dump_payload_tests {
             ("live", series_with(&[], Some("src"))),
             ("dead", series_with(&[], None)),
         ]);
-        let (loaded, found) = to_link(&bytes);
-        assert!(found.is_empty());
+        let (loaded, links) = links_of(&bytes);
+        assert_eq!(links, TsLinks::AsWritten);
         assert_eq!(source_of(&loaded, "live").as_deref(), Some("src"));
         assert_eq!(source_of(&loaded, "dead"), None);
     }
 
     /// Whether a series names its source is decided as the series are read,
     /// before keys past their time go: an image whose one destination naming
-    /// its source has expired is not one to link, loaded where expired keys
-    /// are dropped (a master's `RESTORE`, a tool) or kept (a load under the
-    /// AOF, a replica).
+    /// its source has expired is as written, loaded where expired keys are
+    /// dropped (a master's `RESTORE`, a tool) or kept (a load under the AOF,
+    /// a replica).
     #[test]
     fn a_destination_past_its_time_still_counts_as_named() {
         let mut bytes = image_of(&[
@@ -8363,20 +8408,22 @@ mod dump_payload_tests {
         ]);
         let expiries: HashMap<Key, u64> = [(Key::from(&b"dst"[..]), 1u64)].into_iter().collect();
         write_kdb_expiry_maps(&mut bytes, &[expiries]).unwrap();
-        let (loaded, found) = to_link(&bytes);
-        assert!(found.is_empty());
+        let (loaded, links) = links_of(&bytes);
+        assert_eq!(links, TsLinks::AsWritten);
         assert!(!loaded.dbs[0].contains_key(&b"dst"[..]));
         let held = crate::expiry::hold();
-        let (loaded, found) = to_link(&bytes);
+        let (loaded, links) = links_of(&bytes);
         drop(held);
-        assert!(found.is_empty());
+        assert_eq!(links, TsLinks::AsWritten);
         assert_eq!(source_of(&loaded, "dst").as_deref(), Some("src"));
     }
 
     /// An image with rules and no series naming its source, all of its rules
-    /// dead, is written with the links section, and nothing in it is found to
-    /// link; one with a live link, or with no rules, is written without it,
-    /// byte for byte the image this release wrote before the section.
+    /// dead, is written with the links section, and reads back as written;
+    /// one with a live link, or with no rules, is written without it, byte
+    /// for byte the image this release wrote before the section. So by
+    /// `write_kdb_image` and by a capture of the keyspace (`SAVE`, a full
+    /// sync) alike.
     #[test]
     fn an_image_of_dead_rules_alone_reads_back_as_written() {
         let write = |entries: Vec<(&str, KiviDBValue)>| {
@@ -8385,24 +8432,47 @@ mod dump_payload_tests {
                 .map(|(k, v)| (Key::from(k.as_bytes()), v))
                 .collect();
             let mut out = Vec::new();
-            write_kdb_image(&mut out, &[map], None).unwrap();
-            out
+            write_kdb_image(&mut out, std::slice::from_ref(&map), None).unwrap();
+            let store = crate::store::new_store(1);
+            restore_into_store(vec![map], &store);
+            let captured = freeze_dataset(&store, None)
+                .unwrap()
+                .into_payload()
+                .unwrap();
+            (out, captured)
         };
-        let dead = write(vec![("src", series_with(&["dst"], None))]);
+        let (dead, captured) = write(vec![("src", series_with(&["dst"], None))]);
         assert!(dead.ends_with(KDB_TS_LINKS_MAGIC));
-        let (_, found) = to_link(&dead);
-        assert!(found.is_empty());
+        assert_eq!(captured, dead);
+        assert_eq!(links_of(&dead).1, TsLinks::AsWritten);
 
-        let live = write(vec![("dst", series_with(&[], Some("src")))]);
-        let plain = write(vec![("dst", series_with(&[], None))]);
-        for (image, value) in [
-            (&live, series_with(&[], Some("src"))),
-            (&plain, series_with(&[], None)),
-        ] {
+        for value in [series_with(&[], Some("src")), series_with(&[], None)] {
+            let (image, captured) = write(vec![("dst", value.clone())]);
             let mut want = image_of(&[("dst", value)]);
             write_kdb_functions_section(&mut want, function_libraries().as_deref()).unwrap();
-            assert_eq!(*image, want);
+            assert_eq!(image, want);
+            assert_eq!(captured, want);
         }
+    }
+
+    /// An image begun while the node holds rules it has not linked is not
+    /// marked: a later start links them.
+    #[test]
+    fn an_image_begun_with_links_undecided_is_not_marked() {
+        let links = SeriesLinks {
+            rules: true,
+            ..SeriesLinks::default()
+        };
+        assert!(links.marked());
+        let mut undecided = SeriesLinks {
+            undecided: true,
+            ..SeriesLinks::default()
+        };
+        undecided.join(links);
+        assert!(!undecided.marked());
+        let mut out = Vec::new();
+        undecided.write_section(&mut out).unwrap();
+        assert!(out.is_empty());
     }
 
     /// A payload as 1.2.0's `DUMP` wrote a series with links: the image,
