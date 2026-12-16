@@ -85,6 +85,9 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ("BITPOS", false, &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
+    ("BITRANGEINTARRAY", false, &[
+        Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
     ("BLMOVE", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
         Spec { flags: "RW insert", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
