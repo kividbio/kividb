@@ -620,7 +620,11 @@ fn bzmove_parse_errors_match_redis() {
 #[test]
 fn bzmove_waits_for_a_member_and_serves_blocked_clients_in_order() {
     let mut c = conn();
-    let mut first = blocked_client(&mut c, "bz3-first", &["BZMOVE", "bz3:s", "bz3:d1", "MIN", "0"]);
+    let mut first = blocked_client(
+        &mut c,
+        "bz3-first",
+        &["BZMOVE", "bz3:s", "bz3:d1", "MIN", "0"],
+    );
     let mut second = blocked_client(&mut c, "bz3-second", &["BZPOPMIN", "bz3:s", "0"]);
     c.cmd(&["ZADD", "bz3:s", "1", "a", "2", "b"]);
     // The client that blocked first is served first, and the next one gets
@@ -636,7 +640,11 @@ fn bzmove_waits_for_a_member_and_serves_blocked_clients_in_order() {
 fn bzmove_wakes_a_client_waiting_on_the_destination() {
     let mut c = conn();
     let mut popper = blocked_client(&mut c, "bz4-popper", &["BZPOPMIN", "bz4:mid", "0"]);
-    let mut mover = blocked_client(&mut c, "bz4-mover", &["BZMOVE", "bz4:s", "bz4:mid", "MIN", "0"]);
+    let mut mover = blocked_client(
+        &mut c,
+        "bz4-mover",
+        &["BZMOVE", "bz4:s", "bz4:mid", "MIN", "0"],
+    );
     c.cmd(&["ZADD", "bz4:s", "3", "m"]);
     assert_eq!(mover.read().pairs(), ["m:3"]);
     assert_eq!(popper.read().strings(), ["bz4:mid", "m", "3"]);
@@ -645,7 +653,11 @@ fn bzmove_wakes_a_client_waiting_on_the_destination() {
 #[test]
 fn bzmove_into_a_wrong_type_leaves_the_member_in_the_source() {
     let mut c = conn();
-    let mut waiting = blocked_client(&mut c, "bz5-waiting", &["BZMOVE", "bz5:s", "bz5:str", "MIN", "0"]);
+    let mut waiting = blocked_client(
+        &mut c,
+        "bz5-waiting",
+        &["BZMOVE", "bz5:s", "bz5:str", "MIN", "0"],
+    );
     c.cmd(&["SET", "bz5:str", "x"]);
     c.cmd(&["ZADD", "bz5:s", "1", "a"]);
     assert!(waiting.read().err().starts_with("WRONGTYPE"));
@@ -675,7 +687,11 @@ fn bzmove_waits_on_when_both_keys_become_other_types() {
 #[test]
 fn bzmove_stays_blocked_when_the_source_becomes_another_type() {
     let mut c = conn();
-    let mut waiting = blocked_client(&mut c, "bz6-waiting", &["BZMOVE", "bz6:s", "bz6:d", "MIN", "0"]);
+    let mut waiting = blocked_client(
+        &mut c,
+        "bz6-waiting",
+        &["BZMOVE", "bz6:s", "bz6:d", "MIN", "0"],
+    );
     c.cmd(&["SET", "bz6:s", "text"]);
     assert!(waiting.read_within(Duration::from_millis(300)).is_none());
     c.cmd(&["DEL", "bz6:s"]);
@@ -896,9 +912,10 @@ fn moves_reach_a_replica_with_the_same_members_and_scores() {
     assert!(waiting.cmd(&["CLIENT", "SETNAME", "rp-waiting"]).ok());
     waiting.send(&["BZMOVE", "rp:w", "rp:wd", "MIN", "0", "COUNT", "2"]);
     wait_until("rp-waiting to block", || {
-        m.cmd(&["CLIENT", "LIST"]).s().lines().any(|line| {
-            line.contains("name=rp-waiting ") && line.contains("flags=b")
-        })
+        m.cmd(&["CLIENT", "LIST"])
+            .s()
+            .lines()
+            .any(|line| line.contains("name=rp-waiting ") && line.contains("flags=b"))
     });
     m.cmd(&["ZADD", "rp:w", "1", "x", "2", "y", "3", "z"]);
     assert_eq!(waiting.read().pairs(), ["x:1", "y:2"]);
