@@ -87,7 +87,11 @@ The gate counts a run only when its verdict is `ok`, with no failed gate, at
 full scale (no `SCALE`, no `only`), with `FULL=1`, no metric "not run", all suites
 and all three engines, the `scale`, `only`, `engines_selected` and `full` keys
 present in `env.json` (a run from an older `run-all.sh` is refused), and with a
-candidate commit that exists. A minor release with no
+candidate commit that exists. One kind of run with `only` counts: one that ran
+nothing but suites that declare `min_cpus`, on a machine with that many CPUs.
+It counts for the suites it ran, under every other condition above, so the
+`min_cpus` suites can be covered by several such runs instead of one
+`--min-cpus-only` run. A minor release with no
 `benchmarks/X.Y.0/regressions/` directory (every release before 1.3.0, and
 their patch releases) is not checked; a tag with a `-` is never checked. A
 patch release of a minor that has a suite needs a fresh run, because it changes
