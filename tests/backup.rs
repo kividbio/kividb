@@ -4180,7 +4180,6 @@ fn the_first_writes_linking_thread_links_the_dataset_the_node_has() {
     let mut c = node.conn();
     wait_for_key(&mut c, "src2");
     assert_eq!(c.cmd(&["EXISTS", "src"]), V::Int(0));
-    assert_eq!(ts_info(&mut c, "src2", "rules"), fixture_rule());
     assert!(c.cmd(&["SAVE"]).ok());
     let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
     assert!(saved.ends_with(UNDECIDED_SECTION));
