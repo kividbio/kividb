@@ -343,6 +343,15 @@ pub struct ReplState {
     /// the thread of one ends that promotion and no later one. Changed under
     /// `promotion`.
     promotion_seq: AtomicU64,
+    /// Linking threads ([`ReplState::link_on_own_thread`]) that stopped
+    /// before they were done, in a row: while not 0, the hub's clock starts
+    /// another now and then ([`ReplState::retry_compaction_links`]). Back to
+    /// 0 there once the links are made.
+    links_stops: AtomicU32,
+    /// Linking threads ([`ReplState::link_on_own_thread`]) started and not
+    /// ended: the hub's clock starts none while one runs. A count, as a
+    /// promotion's thread and a first write's can run at once.
+    linkers_running: AtomicU32,
     /// Taken to change `promotion_pending`, and by that thread while it
     /// looks at it and ends the promotion. After the write gate, if both.
     promotion: parking_lot::Mutex<()>,
@@ -776,6 +785,8 @@ impl ReplState {
             compaction_linker: std::sync::OnceLock::new(),
             promotion_pending: AtomicBool::new(false),
             promotion_seq: AtomicU64::new(0),
+            links_stops: AtomicU32::new(0),
+            linkers_running: AtomicU32::new(0),
             promotion: parking_lot::Mutex::new(()),
         }
     }
@@ -809,13 +820,24 @@ impl ReplState {
     ///
     /// However the thread ends, promotion `seq` is ended with it, if still
     /// pending: when the thread stops before it links (a panic), the node
-    /// takes writes as a master all the same, its links left undecided for
-    /// a later promotion or start to make, and says so in the log.
+    /// takes writes as a master all the same, its links left undecided, and
+    /// says so in the log. The hub's clock then starts another thread to
+    /// make them ([`ReplState::retry_compaction_links`]); a later promotion
+    /// or start as a master makes them too.
     fn link_on_own_thread(&self, promotion: Option<u64>) {
         let Some(linker) = self.compaction_linker.get() else {
             return;
         };
         let state = linker.state.clone();
+        /// Counts a linking thread out of `linkers_running` however it
+        /// ends, a panic included.
+        struct Running<'a>(&'a AtomicU32);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.linkers_running.fetch_add(1, Ordering::SeqCst);
         use crate::cpus::BuilderExt as _;
         let spawned = std::thread::Builder::new()
             .name("ts-links".into())
@@ -823,30 +845,74 @@ impl ReplState {
                 let Some(state) = state.upgrade() else {
                     return;
                 };
+                let _running = Running(&state.linkers_running);
                 let linked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     state.link_with_writes_held(promotion)
                 }));
+                // Said once for the stops in a row: the hub's clock tries
+                // again, less often after each (`retry_compaction_links`).
+                let first_stop =
+                    linked.is_err() && state.links_stops.fetch_add(1, Ordering::SeqCst) == 0;
                 let ended_here = promotion.is_some_and(|seq| state.end_pending_promotion(seq));
                 if ended_here {
                     log_warn!(
                         "Replication: Promotion ended without the compaction links, which the \
-                         thread making them did not reach; they are made at a later promotion or \
-                         start as a master"
+                         thread making them did not reach; they are made later, with writes held"
                     );
-                } else if linked.is_err() {
+                } else if first_stop {
                     log_warn!(
                         "Time series: The thread making the compaction links stopped before it \
-                         was done; they are made at a later promotion or start as a master"
+                         was done; they are made later, with writes held"
                     );
                 }
                 crate::aof::failpoint("ts-links-ended");
             });
         if let Err(e) = spawned {
             log_warn!("Time series: the compaction links could not be made: {e}");
+            self.linkers_running.fetch_sub(1, Ordering::SeqCst);
+            self.links_stops.fetch_add(1, Ordering::SeqCst);
             if let Some(seq) = promotion {
                 self.end_pending_promotion(seq);
             }
         }
+    }
+
+    /// The hub's clock, once a second. A linking thread
+    /// ([`ReplState::link_on_own_thread`]) that stopped before it was done
+    /// (`links_stops`) left the links undecided: on a master, another thread
+    /// makes them, started here: at the first tick after the first stop,
+    /// then, while each stops again, 2, 4 and up to 64 ticks after the one
+    /// before (`wait`: the ticks left). Not while a linking thread runs (a
+    /// slow one is waited for, not joined by another), and not on a
+    /// replica, which links them as it is promoted. Nothing to do once they
+    /// are made.
+    fn retry_compaction_links(&self, wait: &mut u32) {
+        let stops = self.links_stops.load(Ordering::SeqCst);
+        if stops == 0 {
+            return;
+        }
+        if !crate::snapshot::links_undecided() {
+            // A stop counted since the load is left for the next tick.
+            let _ = self
+                .links_stops
+                .compare_exchange(stops, 0, Ordering::SeqCst, Ordering::SeqCst);
+            *wait = 0;
+            return;
+        }
+        if *wait > 0 {
+            *wait -= 1;
+            if *wait > 0 {
+                return;
+            }
+        }
+        if self.is_slave() || self.linkers_running.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        *wait = 1 << stops.min(6);
+        if stops == 1 {
+            log_info!("Time series: The compaction links are made again, with writes held");
+        }
+        self.link_on_own_thread(None);
     }
 
     /// The work of [`ReplState::link_on_own_thread`]'s thread: the rules
@@ -857,14 +923,20 @@ impl ReplState {
             return;
         };
         // Read while writes go on: as a replica still, if it is promoted,
-        // none of a client's.
-        let candidates = linker.candidates();
+        // none of a client's. With the number of the dataset they are of.
+        let dataset = crate::snapshot::dataset_number();
+        let mut candidates = linker.candidates();
         crate::aof::failpoint("ts-links-gate");
         let _cut = crate::write_gate::cut();
-        if crate::aof::injected("ts-links-panic") {
+        if crate::aof::injected("ts-links-panic")
+            || crate::aof::injected_failure_for_now("ts-links-panic-for-now")
+        {
             panic!("test fault ts-links-panic");
         }
         match promotion {
+            // The dataset changes only on a replica (a full sync), and a
+            // replica promoted again has a later promotion: this one is not
+            // pending then, and the rules read are not linked.
             Some(seq) => {
                 if !self.end_pending_promotion(seq) {
                     return;
@@ -872,6 +944,12 @@ impl ReplState {
                 log_info!("Replication: Promotion ended, compaction links made");
             }
             None if self.is_slave() => return,
+            // Another dataset took the place of the one the rules were read
+            // from (the node made a replica, sent a dataset, and promoted
+            // meanwhile): its own rules are read, with writes held.
+            None if crate::snapshot::dataset_number() != dataset => {
+                candidates = linker.candidates();
+            }
             None => {}
         }
         linker.link(self, candidates);
@@ -4626,6 +4704,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
         let mut paced = false;
         // Messages taken in a row without waiting.
         let mut drained = 0u32;
+        // Ticks until the compaction links are tried again, if a linking
+        // thread stopped (`ReplState::retry_compaction_links`).
+        let mut links_wait = 0u32;
 
         loop {
             // What is queued for the replicas and not yet taken by their
@@ -4714,6 +4795,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     _ = tick.tick() => {
                         backlog.report(&state);
                         writes.trim_if_idle();
+                        state.retry_compaction_links(&mut links_wait);
                         // A queue under the soft limit now is no longer over it,
                         // though nothing was written to find that out: its clock
                         // starts again. Without this, a replica that went over,

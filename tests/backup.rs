@@ -4119,6 +4119,167 @@ fn a_pending_promotion_undone_by_replicaof_stays_undone() {
     assert_eq!(c.cmd(&["TS.ADD", "src", "3000", "1"]).i(), 3000);
 }
 
+/// A promotion inside a transaction whose linking thread stops (a panic the
+/// test injects while `inject.ts-links-panic-for-now` is there) ends all the
+/// same. The node, a master with its links undecided, makes them later on a
+/// thread of its own, with writes held, once that thread gets through; the
+/// write it took meanwhile is kept.
+#[test]
+fn links_a_stopped_thread_left_undecided_are_made_later() {
+    let node = pending_replica_with("ts-links-panic-for-now");
+    let inject = node.dir.join("inject.ts-links-panic-for-now");
+    std::fs::write(&inject, b"").unwrap();
+    let mut c = node.conn();
+    promote_in_a_transaction(&mut c);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refuses_writes(&mut c) {
+        assert!(
+            Instant::now() < deadline,
+            "the node stays a replica to writes"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    // Tried again while the fault is there: still undecided.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+
+    std::fs::remove_file(&inject).unwrap();
+    wait_for_source(&mut c, "dst", "src");
+    assert_fixture_linked(&mut c);
+    assert_eq!(
+        samples(&mut c, "src", "3000", "3000"),
+        [("3000".to_string(), "1".to_string())]
+    );
+}
+
+/// The first write of a master started on a saved resync point, its links
+/// undecided, links them on a thread of its own. A client renames the
+/// source after that thread read the rules and before it holds writes: the
+/// rule, on the renamed source, is linked all the same, and the links are
+/// decided.
+#[test]
+fn a_source_renamed_before_the_links_are_made_is_linked() {
+    let failpoints = "ts-links-gate,ts-links-ended";
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let old = OldMaster::start(image, Vec::new());
+    let dir = tempfile::tempdir().unwrap().keep();
+    let port = free_port();
+    let child = kividb(
+        &dir,
+        port,
+        &["--replicaof", "127.0.0.1", &old.port.to_string()],
+    )
+    .stderr(Stdio::null())
+    .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+    .spawn()
+    .expect("could not start kividb");
+    let mut node = Server { port, dir, child };
+    let mut c = node.conn();
+    wait_for_key(&mut c, "dst");
+    assert!(c.cmd(&["SAVE"]).ok());
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+    let (child, port, _) = restart_verified(
+        |port| {
+            kividb(&node.dir, port, &[])
+                .stderr(Stdio::null())
+                .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+                .spawn()
+                .expect("could not restart kividb")
+        },
+        node.port,
+    );
+    node.child = child;
+    node.port = port;
+    let mut c = node.conn();
+
+    assert!(c.cmd(&["SET", "x", "1"]).ok());
+    wait_for_path(
+        &node.dir.join("failpoint.ts-links-gate.1"),
+        "the first write's linking thread",
+    );
+    assert!(c.cmd(&["RENAME", "src", "src3"]).ok());
+    let_go(&node, "failpoint.ts-links-gate.1");
+    let_go(&node, "failpoint.ts-links-ended.1");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey").s(), "src3");
+    assert_eq!(ts_info(&mut c, "src3", "rules"), fixture_rule());
+    assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(!saved.ends_with(UNDECIDED_SECTION));
+}
+
+/// The first write of a master started on a saved resync point, its links
+/// undecided, links them on a thread of its own. Before that thread holds
+/// writes, the node is made a replica, sent a dataset with a rule kept as
+/// 1.1 kept it, and promoted inside a transaction whose thread stops: the
+/// first thread, let go then, links the rule of the dataset the node has,
+/// not the rule it read before (from `src2`, a source that dataset has not).
+#[test]
+fn the_first_writes_linking_thread_links_the_dataset_the_node_has() {
+    let failpoints = "ts-links-gate,ts-links-ended,ts-links-panic-for-now";
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    // Undecided links: the fixture's rule, on a source of another name.
+    let first = OldMaster::start(image.clone(), resp(&["RENAME", "src", "src2"]));
+    let dir = tempfile::tempdir().unwrap().keep();
+    let port = free_port();
+    let child = kividb(
+        &dir,
+        port,
+        &["--replicaof", "127.0.0.1", &first.port.to_string()],
+    )
+    .stderr(Stdio::null())
+    .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+    .spawn()
+    .expect("could not start kividb");
+    let mut node = Server { port, dir, child };
+    let mut c = node.conn();
+    wait_for_key(&mut c, "src2");
+    assert_eq!(c.cmd(&["EXISTS", "src"]), V::Int(0));
+    assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(saved.ends_with(UNDECIDED_SECTION));
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+    let (child, port, _) = restart_verified(
+        |port| {
+            kividb(&node.dir, port, &[])
+                .stderr(Stdio::null())
+                .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+                .spawn()
+                .expect("could not restart kividb")
+        },
+        node.port,
+    );
+    node.child = child;
+    node.port = port;
+    let mut c = node.conn();
+
+    let gate = |n: u32| format!("failpoint.ts-links-gate.{n}");
+    let ended = |n: u32| format!("failpoint.ts-links-ended.{n}");
+    assert!(c.cmd(&["SET", "x", "1"]).ok());
+    wait_for_path(&node.dir.join(gate(1)), "the first write's linking thread");
+
+    let second = OldMaster::start(image, Vec::new());
+    assert!(
+        c.cmd(&["REPLICAOF", "127.0.0.1", &second.port.to_string()])
+            .ok()
+    );
+    wait_for_key(&mut c, "src");
+    let inject = node.dir.join("inject.ts-links-panic-for-now");
+    std::fs::write(&inject, b"").unwrap();
+    promote_in_a_transaction(&mut c);
+    let_go(&node, &gate(2));
+    let_go(&node, &ended(1));
+    std::fs::remove_file(&inject).unwrap();
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+
+    let_go(&node, &gate(1));
+    let_go(&node, &ended(2));
+    assert_fixture_linked(&mut c);
+}
+
 /// A 1.1 pair upgraded replica first. The replica, sent the old master's
 /// data, links nothing, saves, and is promoted: it links the compactions
 /// then. The old master, upgraded and started as the new master's replica
