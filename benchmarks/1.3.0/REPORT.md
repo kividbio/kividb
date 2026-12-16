@@ -200,6 +200,7 @@ Dragonfly and Valkey have no vector sets.
 **Where KiviDB is behind in this session**
 - Garnet:
   - `SET` at pipeline 16: -13% (17.36M against 19.97M).
+    With 600 connections (the tuning pass, [tuning.md](release-checks/competitive/results/tuning.md)), KiviDB `--threads 32` reached 18.47M (p99 0.751 ms) against Garnet's 21.05M, with Garnet's p99 at 2.943 ms and p99.9 at 11.519 ms.
   - `MSET` of 10 keys: 893K against 1.64M.
   - `SET` 1 KB at pipeline 16: -2.5%.
   - `GET` at pipeline 64: -0.5%, inside the spread.
