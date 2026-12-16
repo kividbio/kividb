@@ -16,6 +16,8 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 
 ## Contents
 
+- [Head to head, same session](#head-to-head-same-session): KiviDB 1.3.0 against Garnet, Dragonfly, Redis, Redis Cluster and Valkey on bare metal, 2026-12-16 (throughput, latency at equal load, Lua, memory, vector, compatibility)
+
 1. [Core strings](#1-core-strings-get-set-mget-mset): `GET`, `SET` on an Azure D32s_v5 VM; bare-metal headline throughput
 2. [Data types](#2-data-types-lists-hashes-sets-sorted-sets-counters): throughput and memory of lists, hashes, sets, sorted sets and counters on Azure arm64; memory by type from the release gate
 3. [Profiling](#3-profiling-where-the-cpu-goes): instructions per command
@@ -47,6 +49,15 @@ Each check's README has the harness, the exact flags, the raw data and how to ru
 | Filtered vector search (h-and-m), 100 clients, ef 128 | 4,499 q/s | 4,388 q/s | | |
 | glove-25, 100 clients, ef 128 | 50,698 q/s | 33,825 q/s | | |
 | dbpedia-1M ingest (upload + index), median of 3 loads | 163.7 s | 232.2 s | | |
+| Same session 2026-12-16, `c7gn.metal`: `GET` 100 B, pipeline 16 | 20.70M ops/s, p99 0.383 ms | | Garnet 19.87M, p99 0.999 ms | 2.38M |
+| Same session: `GET` 100 B, no pipelining | 3.24M ops/s, p99 0.639 ms | | Dragonfly 2.75M, Garnet 2.49M (p99 3.743 ms) | 1.29M |
+| Same session: `SET` 100 B, pipeline 64 | 22.42M ops/s | | Garnet 21.68M | 1.39M |
+| Same session: p99 at an equal 1M `GET`/s, no pipelining | 0.511 ms | | Dragonfly 0.771, Garnet 1.911 | 1.707 |
+| Same session: `MGET` of 10 keys | 2.13M commands/s | | Garnet 1.66M | 221K |
+| Same session: Lua `EVALSHA`, 512 connections | 2.12M ops/s (full build) | | Garnet 1.82M | 457K |
+| Same session: glove-25 vector search, 100 clients, ef 128 | 83,401 q/s | | Dragonfly 39,400 (Garnet: no search index) | 39,116 |
+| Same session: filtered vector search (h-and-m), 100 clients | 6,935 q/s | | Dragonfly 1,088 | 2,795 |
+| Vector sets `VSIM`, 1M vectors, 100 clients (x86-64) | 104,566 q/s @ recall 0.825 | | Garnet 51,578 @ 0.686 | 15,833 @ 0.799 |
 | Release gate, 64 suites | 64 pass on `cb78c223` (1,898 metrics, 0 outside their gate, no row run twice) | | | |
 | Redis Tcl suite, per unit (`io_uring` / `tokio`) | 2694/8, 2696/6 | 2698/5, 2700/3 | | |
 | Operator on AKS, 28 scenarios | 0 acknowledged writes not found in 4,439,229 read back | | | |
@@ -68,6 +79,132 @@ Each check ran on its own machines, with the server and the load generator on se
 | Release gate ([regressions](release-checks/regressions/README.md)) | `Standard_D4s_v5` and `Standard_D8s_v5` | on the same VM | |
 | Functional ([functional](release-checks/functional/README.md)) | `Standard_D4s_v5` (Tcl suite, persistence, power loss, expiry, snapshot compatibility), `Standard_D16s_v5` (replication, cluster) | | |
 | Operator ([operator-aks](release-checks/operator-aks/README.md)) | AKS 1.36.6, 4 x `Standard_D4s_v5`, Azure CNI overlay, free tier | in-cluster loaders | centralindia |
+
+## Head to head, same session
+
+On 2026-12-16 every engine ran on the same two AWS `c7gn.metal` machines in one session: 3 rounds in alternating order, the server confined to cores 0-31, and memtier_benchmark 2.5.2. The engines were:
+- KiviDB 1.3.0 (`--threads 32`, plus the default)
+- Garnet 2.2.15
+- Dragonfly 2.2.0 (32 threads)
+- Redis 8.12.2 with io-threads 8, and Redis Cluster with 32 primaries
+- Valkey 9.2.2 with io-threads 8
+
+Each engine was tuned first. The harness, raw data, every round and the caveats are in [release-checks/competitive](release-checks/competitive/README.md). This section supersedes the other-engine columns of the older sessions elsewhere in this report.
+
+**Throughput, median of 3 rounds, ops/s** (300 connections at pipeline 16 and 64, 1,200 without pipelining)
+
+| scenario | KiviDB 1.3.0 | Garnet 2.2.15 | Dragonfly 2.2.0 | Valkey 9.2.2 | Redis 8.12.2 | Redis Cluster (32) |
+|---|---:|---:|---:|---:|---:|---:|
+| `GET`, no pipelining | **3.24M** | 2.49M | 2.75M | 1.03M | 1.29M | 1.42M |
+| `SET`, no pipelining | **3.40M** | 2.67M | 2.78M | 834K | 1.32M | 1.49M |
+| `GET`, pipeline 16 | **20.70M** | 19.87M | 8.66M | 1.63M | 2.38M | 4.78M |
+| `SET`, pipeline 16 | 17.36M | **19.97M** | 8.14M | 980K | 1.84M | 4.83M |
+| `GET`, pipeline 64 | 22.10M | **22.22M** | 12.18M | 2.16M | 1.83M | 5.64M |
+| `SET`, pipeline 64 | **22.42M** | 21.68M | 11.45M | 977K | 1.39M | 5.58M |
+| `GET` 1 KB, no pipelining | **3.51M** | 2.46M | 2.47M | 940K | 1.22M | 1.43M |
+| `SET` 1 KB, no pipelining | **3.00M** | 2.48M | 2.43M | 994K | 1.11M | 1.39M |
+| `GET` 1 KB, pipeline 16 | **9.71M** | 9.28M | 5.23M | 1.44M | 2.10M | 3.76M |
+| `SET` 1 KB, pipeline 16 | 10.81M | **11.09M** | 5.48M | 1.35M | 1.63M | 4.42M |
+| `MGET` 10 keys (commands/s) | **2.13M** | 1.66M | 1.08M | 206K | 221K | |
+| `MSET` 10 keys (commands/s) | 893K | **1.64M** | 832K | 136K | 206K | |
+
+**p99 in the same runs, ms.**
+
+| Scenario | KiviDB | Garnet | Dragonfly | Redis |
+|---|---:|---:|---:|---:|
+| `GET`, pipeline 16 | **0.383** | 0.999 | 0.935 | 2.255 |
+| `SET`, pipeline 16 | **0.479** | 1.015 | 1.095 | 2.847 |
+| `GET`, no pipelining | **0.639** (p99.9 0.743) | 3.743 (p99.9 10.239) | 0.775 | 1.663 |
+| `MGET` | **0.839** | 5.663 | — | — |
+
+**Latency at the same offered load, p99 ms**
+
+| offered load | KiviDB 1.3.0 | Garnet | Dragonfly | Valkey | Redis |
+|---|---|---|---|---|---|
+| `GET` 1M/s, no pipelining | **0.511** | 1.911 | 0.771 | 1.427 | 1.707 |
+| `SET` 1M/s, no pipelining | **0.451** | 1.711 | 0.731 | reached 748K | 1.403 |
+| `GET` 5M/s, pipeline 16 | **0.339** | 0.491 | 0.903 | reached 1.66M | reached 2.30M |
+| `SET` 5M/s, pipeline 16 | **0.415** | 0.511 | 1.027 | reached 994K | reached 1.78M |
+
+**Lua `EVALSHA` (one-key rate limiter), 512 connections**
+
+| Engine | ops/s | p99 |
+|---|---:|---:|
+| KiviDB 1.3.0, full build | **2.12M** | 0.49 ms |
+| Garnet | 1.82M | 2.29 ms |
+| Dragonfly | 1.81M | |
+| Redis | 457K | |
+| Valkey | 391K | |
+
+At 64 connections, KiviDB and Garnet are level (1.04M against 1.06M).
+
+**Memory**
+
+| Engine | Bytes per key, 10M × 100 B | Bytes per key, 10M × 1 KB | Memory a snapshot adds (10M × 1 KB, 100k SET/s) |
+|---|---:|---:|---:|
+| KiviDB | 144.5 | 1,075 | 0.54 GiB |
+| Garnet | 253.2 | 1,175 | 1.14 GiB |
+| Dragonfly | **133.5** | **962** | **0.05 GiB** |
+| Valkey | 169.3 | 1,347 | 4.89 GiB |
+| Redis | 179.1 | 1,357 | 4.95 GiB |
+
+**Vector search** (vector-db-benchmark, best of 3)
+
+| dataset, clients | KiviDB 1.3.0 | Redis 8.12.2 | Valkey 9.2.2 bundle | Dragonfly 2.2.0 | Garnet 2.2.15 |
+|---|---|---|---|---|---|
+| glove-25, 100, ef 128 | **83,401 q/s** @ recall 0.965 | 39,116 @ 0.937 | 1,749 @ 0.937 | 39,400 @ 0.937 | **not supported** (`FT.CREATE`: unknown command) |
+| glove-25, 100, ef 512 | **39,997 q/s** @ 0.998 | 15,504 @ 0.995 | 1,732 @ 0.995 | 22,794 @ 0.995 | not supported |
+| dbpedia-100K, 100, ef 128 | **15,333 q/s** | 12,855 | 14,464 | 13,945 | not supported |
+| dbpedia-100K, 16, ef 128 | 10,378 | **11,922** | 10,709 | 7,013 | not supported |
+| h-and-m (filtered), 100, ef 128 | **6,935 q/s** | 2,795 | 701 | 1,088 | not supported |
+
+Two caveats:
+- The Valkey glove rows have a fixed cost of about 55 ms per query whose cause was not found.
+- The Valkey h-and-m runs are a single repetition. See the check's README.
+
+> 💡 **Garnet has no search index.** `FT.CREATE`, `FT.SEARCH` and `FT.AGGREGATE` return `ERR unknown command` in Garnet 2.2.15, even with every optional flag on. Its only vector similarity is the vector-set preview (`--enable-vector-set-preview`). On arm64 that preview fails: `VADD` closes the connection, because the linux-arm64 release ships no `libdiskann_garnet.so` (`System.DllNotFoundException`). It is compared on x86-64 below.
+
+**Vector sets (`VADD` / `VSIM`)**
+
+Setup: glove-100, Q8, 100 clients, on a pair of `c7i.8xlarge` (x86-64). Two passes, which agree within 2%.
+
+| vectors | engine | Load (VADD/s) | default EF | EF 400 | Peak RSS |
+|---|---|---:|---|---|---:|
+| 1M | KiviDB 1.3.0 | **45,713** | **104,566 q/s** @ recall 0.825 | **33,244** @ 0.915 | **0.69 GiB** |
+| 1M | Redis 8.12.2 | 1,107 | 15,833 @ 0.799 | 7,176 @ 0.901 | 0.88 GiB |
+| 1M | Garnet 2.2.15 | 12,625 | 51,578 @ 0.686 | 17,907 @ 0.820 | 1.86 GiB |
+| 100k | KiviDB 1.3.0 | **56,390** | **133,428 q/s** @ 0.894 | **46,993** @ 0.964 | |
+| 100k | Redis 8.12.2 | 2,284 | 20,399 @ 0.872 | 11,735 @ 0.957 | |
+| 100k | Garnet 2.2.15 | 14,748 | 74,102 @ 0.786 | 25,331 @ 0.900 | |
+
+Dragonfly and Valkey have no vector sets.
+
+> 💡 **Commands answered (23 families probed).**
+> - KiviDB full build: 23. KiviDB default build: 21 (no Lua and no functions).
+> - Redis with modules: 22.
+> - Dragonfly: 18.
+> - Valkey bundle: 16. Plain Valkey: 11.
+> - Garnet: 5 (6 with every flag on).
+>
+> Garnet returns "unknown command" for:
+> - streams
+> - JSON
+> - search
+> - time series
+> - Bloom, cuckoo, count-min sketch, top-k and t-digest
+> - `FUNCTION`
+> - `WAIT`
+>
+> Garnet also does not support `CLIENT TRACKING`.
+
+**Where KiviDB is behind in this session**
+- Garnet:
+  - `SET` at pipeline 16: -13% (17.36M against 19.97M).
+  - `MSET` of 10 keys: 893K against 1.64M.
+  - `SET` 1 KB at pipeline 16: -2.5%.
+  - `GET` at pipeline 64: -0.5%, inside the spread.
+- Redis: dbpedia vector search at 1 and 16 clients (-17% and -13%).
+- Dragonfly: bytes per key, and the memory a snapshot adds.
 
 ## 1. Core strings: GET, SET, MGET, MSET
 
@@ -935,18 +1072,19 @@ Each check's README says why.
 - **Data types (section 2).** `LPUSH` at 100 B and pipeline 16 is 5.75M against 6.18M for 1.2.2 (-7%, below it in each of the three rounds, inside the 7% and 16% spreads). A sorted set of 10 members of 2 KB takes 2105 MiB against 2069 for 1.2.2 (+2%). Dragonfly stores 100 B sorted-set members in 160 MiB per 100k sets against 193; Redis and Valkey are ahead of KiviDB on 100 B hashes (142 and 140 MiB against 169).
 - **Functional, run again on `cb78c223`.** Three of 12 reshards of 1,200 slots take 33.8-35.8 s against 28.6-30.1 s for the other nine (recorded 27.2-28.9 s; 1.2.2 takes 35.0-40.9 s). Idle CPU on 1.3.0 is 1.45-1.50 (`io_uring`) and 1.53-1.57 (`tokio`) against 1.32-1.37 and 1.43-1.45 for 1.2.2. Writes acknowledged without WAIT can be absent on the promoted node after a `kill -9` (0-2 per plain-SET run on both builds; one list push in one of four cluster runs on 1.3.0).
 - **Operator, run again on `cb78c223`.** The first reshard 3 -> 4 of the master pass takes 175 s against 60 s. Under operator master, A8 (5,618 errors) and B2a (3,142) have more errors than under 0.7.1 (4,968 and 2,819). Under 0.7.1, U2, A2a, A2b and B2k have errors (103, 35, 8,080, 1,399) where master has none.
-- **Vector.** No row of 1.3.0 is below 1.2.2 by more than the pass spread. Redis and Dragonfly were not run.
+- **Vector.** No row of 1.3.0 is below 1.2.2 by more than the pass spread. In the same-session run Redis is ahead on dbpedia at 1 and 16 clients (995 and 11,922 q/s against 829 and 10,378).
+- **Same session, 2026-12-16.** Garnet is ahead on `SET` at pipeline 16 (19.97M against 17.36M, -13%), on `MSET` of 10 keys (1.64M against 893K) and on `SET` 1 KB at pipeline 16 (11.09M against 10.81M); `GET` at pipeline 64 is level (22.10M against 22.22M). Dragonfly stores 100 B keys in 133.5 bytes against 144.5 and adds 0.05 GiB during a snapshot against 0.54 GiB.
 - **Redis Tcl suite.** 8 failing tests on `io_uring` and 6 on `tokio`, all entries of the known-failures list; 1.2.2 has 5 and 3.
 - **Release gate.** `38-centrifuge-history/default` reads 9 to 10% under its recorded values; the rows pass.
 
 ## 10. What is not covered
 
-- **Garnet, Dragonfly and Redis on bare metal** were not run again for 1.3.0 (section 1 uses their 2026-11-10 numbers).
+- **Garnet, Dragonfly and Redis on bare metal** were run again for 1.3.0 in the same-session check ([Head to head, same session](#head-to-head-same-session)); section 1's tables still show their 2026-11-10 numbers.
 - **Data type throughput** (section 2) is measured for the eleven commands of the suite on Azure arm64 only; the bare-metal machines did not run it, Redis Cluster has no pipeline 1 rows for the write commands (LPUSH, LPOP, HSET, SADD, ZADD, INCR), Garnet was not run, and Redis, Valkey and Dragonfly rows are the first session's. ZINCRBY, ZRANK and ZSCORE are not rows of the suite.
 - **The arm64 core run** (section 1) has no private network or placement group, no pipeline 1 rows for Redis Cluster, and no 1.1.3 column. The run on `cb78c223` ran 1.3.0 and 1.2.2 only, in swedencentral, so it has no column of another engine and its absolute numbers stand apart from the recorded tables.
 - **The system-call follow-up** (section 3) has two rounds per build, and 1.2.2 and 1.3.0 only; the cause of the difference at 512 connections is not examined.
 - **The cache test (#202)** and **soak**: not measured yet for 1.3.0.
-- **Redis, Dragonfly and Valkey** did not run in the memory and vector checks; Valkey and Garnet appear only in the D32s_v5 throughput run.
+- **Redis, Dragonfly, Valkey and Garnet** are in the memory and vector rows of the same-session check only; the memory and vector checks (sections 4 and 5) ran KiviDB alone.
 - **The D32s_v5 throughput run** is a cloud VM whose network path caps the result; it does not rank the engines on cores.
 - **Memory** is measured for string keys only; the memory check has no per-key figure for hashes, sets or sorted sets (the release gate and the data-type run have per-type rows, section 2).
 - **Functional checks:** cargo test suites, container images, the `.deb`/`.rpm` packages and AArch64 builds were not run (the functional check ran on the release tarballs). The vector check ran on AArch64.
