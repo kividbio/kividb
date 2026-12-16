@@ -817,17 +817,16 @@ fn run_saddex(ctx: &mut Ctx) -> Vec<u8> {
         }
         Ttl::Keep => record(b"SADDEX", key, &[&b"KEEPTTL"[..]], &added),
     }
-    if !added.is_empty() {
-        notify(ctx.pubsub, db, KS_SET, "sadd", key);
-    }
-    if timed {
-        notify(ctx.pubsub, db, KS_SET, "sexpire", key);
-    }
-    if !persisted.is_empty() {
-        notify(ctx.pubsub, db, KS_SET, "spersist", key);
-    }
+    // Redis 8.12's events: `srem` for members a time already past removed;
+    // else `sadd` for any change (a TTL removed included), and `sexpire`
+    // after it when TTLs were set.
     if !removed.is_empty() {
         notify(ctx.pubsub, db, KS_SET, "srem", key);
+    } else {
+        notify(ctx.pubsub, db, KS_SET, "sadd", key);
+        if timed {
+            notify(ctx.pubsub, db, KS_SET, "sexpire", key);
+        }
     }
     resp_integer(1)
 }

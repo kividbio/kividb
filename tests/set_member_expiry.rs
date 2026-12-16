@@ -813,6 +813,16 @@ fn a_member_past_its_time_goes_and_takes_an_emptied_set_with_it() {
     assert_eq!(next_event(&mut sub), ("sexpired".into(), "lazy".into()));
     assert_eq!(next_event(&mut sub), ("sexpired".into(), "only".into()));
     assert_eq!(next_event(&mut sub), ("del".into(), "only".into()));
+    // `SADDEX` says `sadd` for any change, a TTL removed included, and
+    // `sexpire` after it when it set TTLs, as Redis 8.12 does.
+    assert_eq!(
+        c.cmd(&["SADDEX", "lazy", "EX", "100", "MEMBERS", "1", "b"]).i(),
+        1
+    );
+    assert_eq!(next_event(&mut sub), ("sadd".into(), "lazy".into()));
+    assert_eq!(next_event(&mut sub), ("sexpire".into(), "lazy".into()));
+    assert_eq!(c.cmd(&["SADDEX", "lazy", "MEMBERS", "1", "b"]).i(), 1);
+    assert_eq!(next_event(&mut sub), ("sadd".into(), "lazy".into()));
 
     // The sweep.
     assert_eq!(c.cmd(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]).s(), "OK");
