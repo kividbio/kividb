@@ -3,7 +3,7 @@
 use crate::commands::blocking;
 use crate::commands::ctx::Ctx;
 use crate::commands::helpers::format_score;
-use crate::keyspace_events::{KS_SORTED_SET, notify};
+use crate::keyspace_events::{KS_GENERIC, KS_SORTED_SET, notify};
 use crate::member_set::Member;
 use crate::resp::write::*;
 use crate::store;
@@ -314,6 +314,9 @@ fn run(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         "BZPOPMAX" => Some(bzpopmax(ctx)),
         "ZMPOP" => Some(zmpop(ctx)),
         "BZMPOP" => Some(bzmpop(ctx)),
+        "ZMOVE" => Some(zmove(ctx)),
+        "BZMOVE" => Some(bzmove(ctx)),
+        "ZMOVEMEMBER" => Some(zmovemember(ctx)),
         _ => None,
     }
 }
@@ -3088,6 +3091,672 @@ fn bzmpop(ctx: &mut Ctx) -> Vec<u8> {
         },
         resp_null_array,
     )
+}
+
+// ── ZMOVE, BZMOVE and ZMOVEMEMBER ─────────────────────────────────────────
+//
+// Members go from one sorted set to another with their scores. A member
+// the destination holds already takes the score it had in the source.
+//
+// A move never takes a member out of the source before the destination
+// has it: the members are chosen under the source's read lock, written to
+// the destination, and only then taken out of the source. A destination
+// that cannot take them (it holds another type) is found before any of
+// that, and leaves both keys as they were.
+
+const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+type SharedZset = Arc<RwLock<SortedSetInner>>;
+
+/// What `ZMOVE` and `BZMOVE` take from the source.
+#[derive(Debug, PartialEq)]
+enum Pick {
+    /// The lowest scores, at most this many.
+    Min(usize),
+    /// The highest scores, at most this many.
+    Max(usize),
+    /// Those in a range of scores, lowest first, at most this many
+    /// (`usize::MAX`: all of them). Each bound is as `parse_score_bound`
+    /// reads it: the score, and whether it is left out.
+    Score {
+        min: (f64, bool),
+        max: (f64, bool),
+        count: usize,
+    },
+    /// The members named, in the order named, each once; with `nx` those the
+    /// destination has not, with `xx` those it has.
+    Members {
+        names: Vec<Vec<u8>>,
+        nx: bool,
+        xx: bool,
+    },
+}
+
+impl Pick {
+    /// The keyspace event the source is told of.
+    fn event(&self) -> &'static str {
+        match self {
+            Pick::Min(_) => "zpopmin",
+            Pick::Max(_) => "zpopmax",
+            Pick::Score { .. } | Pick::Members { .. } => "zrem",
+        }
+    }
+}
+
+/// `COUNT n` as `ZMOVE` and `BZMOVE` read it: a positive integer, and any
+/// other text is the same error.
+fn move_count(raw: &[u8], stream: bool) -> Result<usize, Vec<u8>> {
+    crate::commands::helpers::integer_arg(raw, stream)
+        .filter(|n| *n >= 1)
+        .map(|n| n as usize)
+        .ok_or_else(|| resp_error("ERR count should be greater than 0"))
+}
+
+/// What follows the selection of a `ZMOVE` or a `BZMOVE`: nothing, or
+/// `COUNT n`.
+fn move_options(rest: &[&[u8]], stream: bool) -> Result<Option<usize>, Vec<u8>> {
+    match rest {
+        [] => Ok(None),
+        [word, n] if word.eq_ignore_ascii_case(b"COUNT") => move_count(n, stream).map(Some),
+        _ => Err(resp_error("ERR syntax error")),
+    }
+}
+
+/// The selection of `ZMOVE source destination <MIN | MAX | BYSCORE min max>
+/// [COUNT n]`, whose words start at `cmd[3]`.
+fn parse_zmove(cmd: &[&[u8]], stream: bool) -> Result<Pick, Vec<u8>> {
+    let syntax = || resp_error("ERR syntax error");
+    let Some(word) = cmd.get(3) else {
+        return Err(syntax());
+    };
+    if word.eq_ignore_ascii_case(b"MIN") {
+        let count = move_options(&cmd[4..], stream)?;
+        return Ok(Pick::Min(count.unwrap_or(1)));
+    }
+    if word.eq_ignore_ascii_case(b"MAX") {
+        let count = move_options(&cmd[4..], stream)?;
+        return Ok(Pick::Max(count.unwrap_or(1)));
+    }
+    if word.eq_ignore_ascii_case(b"BYSCORE") {
+        if cmd.len() < 6 {
+            return Err(resp_error(
+                "ERR wrong number of arguments for 'zmove' command",
+            ));
+        }
+        let min = parse_score_bound(cmd[4])?;
+        let max = parse_score_bound(cmd[5])?;
+        let count = move_options(&cmd[6..], stream)?;
+        return Ok(Pick::Score {
+            min,
+            max,
+            count: count.unwrap_or(usize::MAX),
+        });
+    }
+    Err(syntax())
+}
+
+/// `BZMOVE source destination <MIN | MAX> timeout [COUNT n]`: the end it
+/// takes from, how long it waits (seconds), and how many.
+fn parse_bzmove(cmd: &[&[u8]], stream: bool) -> Result<(Pick, f64), Vec<u8>> {
+    let end = cmd.get(3).copied().unwrap_or_default();
+    let max = if end.eq_ignore_ascii_case(b"MIN") {
+        false
+    } else if end.eq_ignore_ascii_case(b"MAX") {
+        true
+    } else {
+        return Err(resp_error("ERR syntax error"));
+    };
+    let Some(timeout) = cmd.get(4) else {
+        return Err(resp_error(
+            "ERR wrong number of arguments for 'bzmove' command",
+        ));
+    };
+    let timeout = blocking::parse_timeout(timeout)?;
+    let count = move_options(&cmd[5..], stream)?.unwrap_or(1);
+    Ok((if max { Pick::Max(count) } else { Pick::Min(count) }, timeout))
+}
+
+/// `ZMOVEMEMBER source destination [NX | XX] MEMBERS n member [member ...]`.
+/// The words may come in any order, each at most once; `MEMBERS` takes the
+/// `n` words after it.
+fn parse_zmovemember(cmd: &[&[u8]], stream: bool) -> Result<Pick, Vec<u8>> {
+    let syntax = || resp_error("ERR syntax error");
+    let (mut nx, mut xx) = (false, false);
+    let mut names: Option<Vec<Vec<u8>>> = None;
+    let mut at = 3;
+    while at < cmd.len() {
+        let word = cmd[at];
+        if word.eq_ignore_ascii_case(b"NX") && !nx {
+            nx = true;
+            at += 1;
+        } else if word.eq_ignore_ascii_case(b"XX") && !xx {
+            xx = true;
+            at += 1;
+        } else if word.eq_ignore_ascii_case(b"MEMBERS") && names.is_none() {
+            let wanted = cmd
+                .get(at + 1)
+                .and_then(|n| crate::commands::helpers::integer_arg(n, stream))
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| resp_error("ERR Number of members must be a positive integer"))?;
+            let end = usize::try_from(wanted)
+                .ok()
+                .and_then(|n| (at + 2).checked_add(n))
+                .filter(|end| *end <= cmd.len())
+                .ok_or_else(|| {
+                    resp_error(
+                        "ERR The `num-members` parameter must match the number of arguments",
+                    )
+                })?;
+            // Each member once, in the order named.
+            let mut taken: Vec<Vec<u8>> = Vec::with_capacity(end - at - 2);
+            let mut seen = ahash::AHashSet::with_capacity(end - at - 2);
+            for member in &cmd[at + 2..end] {
+                if seen.insert(*member) {
+                    taken.push(member.to_vec());
+                }
+            }
+            names = Some(taken);
+            at = end;
+        } else {
+            return Err(syntax());
+        }
+    }
+    if nx && xx {
+        return Err(resp_error(
+            "ERR XX and NX options at the same time are not compatible",
+        ));
+    }
+    match names {
+        Some(names) => Ok(Pick::Members { names, nx, xx }),
+        None => Err(syntax()),
+    }
+}
+
+fn zset_at(ctx: &Ctx, key: &[u8]) -> Result<Option<SharedZset>, Vec<u8>> {
+    let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
+    match read_lock!(shard).get(key) {
+        None => Ok(None),
+        Some(ValueRef::SortedSet(zs)) => Ok(Some(Arc::clone(zs))),
+        Some(_) => Err(resp_error(WRONGTYPE)),
+    }
+}
+
+/// A sorted set that has been emptied is deleted. Whether it was.
+fn delete_if_emptied(ctx: &Ctx, key: &[u8], set: &SharedZset) -> bool {
+    if !set.read().is_empty() {
+        return false;
+    }
+    let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
+    let mut map = write_lock!(shard);
+    let still_empty = matches!(
+        map.get(key),
+        Some(ValueRef::SortedSet(zs)) if Arc::ptr_eq(zs, set) && zs.read().is_empty()
+    );
+    if still_empty {
+        let removed = map.remove(key);
+        drop(map);
+        drop(removed);
+    }
+    still_empty
+}
+
+/// What a move did: the members that went, in the order the reply lists
+/// them, and what it did to the two keys.
+struct Moved {
+    pairs: Vec<(Vec<u8>, f64)>,
+    /// The source was left empty, and is deleted.
+    source_deleted: bool,
+    /// The destination gained a member or changed a score.
+    destination_changed: bool,
+}
+
+/// The members `pick` takes from `source`, with their scores, in the order
+/// the reply lists them. `destination` is looked at for `NX` and `XX`.
+fn choose(
+    source: &SortedSetInner,
+    destination: Option<&SharedZset>,
+    pick: &Pick,
+) -> Vec<(Vec<u8>, f64)> {
+    let own = |(member, score): (Member<'_>, f64)| (member.to_vec(), score);
+    match pick {
+        Pick::Min(count) => source.iter().take(*count).map(own).collect(),
+        Pick::Max(count) => source.iter().rev().take(*count).map(own).collect(),
+        Pick::Score { min, max, count } => match score_range(*min, *max) {
+            None => Vec::new(),
+            Some(range) => source.range_by_score(range).take(*count).map(own).collect(),
+        },
+        Pick::Members { names, nx, xx } => {
+            let held = destination.map(|zs| zs.read());
+            names
+                .iter()
+                .filter_map(|name| {
+                    let score = source.score(name)?;
+                    if *nx || *xx {
+                        let there = held.as_ref().is_some_and(|zs| zs.score(name).is_some());
+                        if there == *nx {
+                            return None;
+                        }
+                    }
+                    Some((name.clone(), score))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Move what `pick` takes from `source` to `destination`. `Ok(None)` when
+/// nothing moves (no source, the same key, nothing chosen), with both keys
+/// as they were. `Err` is the reply for a key of another type, found
+/// before anything moves.
+///
+/// `same_key_first`: `source == destination` is answered before the keys
+/// are looked at (`ZMOVEMEMBER`); otherwise a source of another type is an
+/// error first.
+fn move_members(
+    ctx: &Ctx,
+    source: &[u8],
+    destination: &[u8],
+    pick: &Pick,
+    same_key_first: bool,
+) -> Result<Option<Moved>, Vec<u8>> {
+    if same_key_first && source == destination {
+        return Ok(None);
+    }
+    let db = *ctx.selected_db;
+    crate::commands::helpers::lazy_expire_key(ctx.store, db, source);
+    let Some(source_set) = zset_at(ctx, source)? else {
+        return Ok(None);
+    };
+    if source == destination {
+        return Ok(None);
+    }
+    crate::commands::helpers::lazy_expire_key(ctx.store, db, destination);
+    let destination_set = zset_at(ctx, destination)?;
+
+    let chosen = choose(&source_set.read(), destination_set.as_ref(), pick);
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+
+    // The destination has the members before the source loses them.
+    let destination_changed = write_zset(ctx, destination, |inner| {
+        let mut changed = false;
+        for (member, score) in &chosen {
+            inner.upsert(member, |old| {
+                changed |= old != Some(*score);
+                (Some(*score), ())
+            });
+        }
+        changed
+    })?;
+
+    {
+        let mut inner = source_set.write();
+        for (member, _) in &chosen {
+            inner.remove(member);
+        }
+        crate::sorted_set::after_write(&source_set, &mut inner);
+    }
+    let source_deleted = delete_if_emptied(ctx, source, &source_set);
+    Ok(Some(Moved {
+        pairs: chosen,
+        source_deleted,
+        destination_changed,
+    }))
+}
+
+/// What a move that took something is told of: the events of Redis, and a
+/// destination that came out as it was is one a `WATCH` need not abort for.
+fn announce_move(ctx: &Ctx, source: &[u8], destination: &[u8], pick: &Pick, moved: &Moved) {
+    let db = *ctx.selected_db;
+    notify(ctx.pubsub, db, KS_SORTED_SET, pick.event(), source);
+    if moved.source_deleted {
+        notify(ctx.pubsub, db, KS_GENERIC, "del", source);
+    }
+    if moved.destination_changed {
+        notify(ctx.pubsub, db, KS_SORTED_SET, "zadd", destination);
+    } else {
+        crate::watch::unchanged(db, destination);
+    }
+}
+
+/// The reply of a move: each member that went with its score, nested.
+fn moved_reply(ctx: &Ctx, moved: &Moved) -> Vec<u8> {
+    let bytes = moved.pairs.iter().map(|(member, _)| member.len()).sum();
+    pairs_reply(
+        moved.pairs.iter().map(|(member, score)| (&member[..], *score)),
+        moved.pairs.len(),
+        bytes,
+        reply_resp(ctx),
+        true,
+        true,
+    )
+}
+
+/// The reply to a move that is over, whether it took something or not.
+fn move_reply(
+    ctx: &Ctx,
+    source: &[u8],
+    destination: &[u8],
+    pick: &Pick,
+    result: Result<Option<Moved>, Vec<u8>>,
+) -> Option<Vec<u8>> {
+    match result {
+        Err(error) => Some(error),
+        Ok(None) => None,
+        Ok(Some(moved)) => {
+            announce_move(ctx, source, destination, pick, &moved);
+            Some(moved_reply(ctx, &moved))
+        }
+    }
+}
+
+fn zmove(ctx: &mut Ctx) -> Vec<u8> {
+    // ZMOVE source destination <MIN | MAX | BYSCORE min max> [COUNT count]
+    let stream = crate::commands::helpers::applying_stream(ctx);
+    let pick = match parse_zmove(&ctx.cmd, stream) {
+        Ok(pick) => pick,
+        Err(e) => return e,
+    };
+    let (source, destination) = (ctx.cmd[1], ctx.cmd[2]);
+    let result = move_members(ctx, source, destination, &pick, false);
+    move_reply(ctx, source, destination, &pick, result).unwrap_or_else(resp_null_array)
+}
+
+fn zmovemember(ctx: &mut Ctx) -> Vec<u8> {
+    // ZMOVEMEMBER source destination [NX | XX] MEMBERS n member [member ...]
+    let stream = crate::commands::helpers::applying_stream(ctx);
+    let pick = match parse_zmovemember(&ctx.cmd, stream) {
+        Ok(pick) => pick,
+        Err(e) => return e,
+    };
+    let (source, destination) = (ctx.cmd[1], ctx.cmd[2]);
+    let result = move_members(ctx, source, destination, &pick, true);
+    move_reply(ctx, source, destination, &pick, result).unwrap_or_else(resp_null_array)
+}
+
+fn bzmove(ctx: &mut Ctx) -> Vec<u8> {
+    // BZMOVE source destination <MIN | MAX> timeout [COUNT count]
+    let stream = crate::commands::helpers::applying_stream(ctx);
+    let (pick, timeout) = match parse_bzmove(&ctx.cmd, stream) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let source = ctx.cmd[1].to_vec();
+    let destination = ctx.cmd[2].to_vec();
+    if source == destination {
+        // Nothing to wait for: a key onto itself moves nothing.
+        return match zset_at(ctx, &source) {
+            Err(e) => e,
+            Ok(_) => resp_null_array(),
+        };
+    }
+    let keys = [source.clone()];
+    blocking::wait_for_keys(
+        ctx,
+        &keys,
+        blocking::timeout_from_secs(timeout),
+        |ctx, _| {
+            let result = move_members(ctx, &source, &destination, &pick, false);
+            let moved = result.as_ref().is_ok_and(|moved| moved.is_some());
+            let reply = match move_reply(ctx, &source, &destination, &pick, result) {
+                // The destination of another type is an error whenever it is
+                // found; the source's is not one to a client that has waited.
+                Some(error) if error.first() == Some(&b'-') && zset_at(ctx, &destination).is_err() => {
+                    Some(blocking::definite(error))
+                }
+                reply => reply,
+            };
+            if moved {
+                // What waits for the destination is woken here: the
+                // command's own keys are not (see `settle_written_keys`).
+                ctx.wait_table.notify_signal(&destination);
+            }
+            reply
+        },
+        resp_null_array,
+    )
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+
+    fn words(words: &[&str]) -> Vec<Vec<u8>> {
+        words.iter().map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    fn run<T>(
+        parse: fn(&[&[u8]], bool) -> Result<T, Vec<u8>>,
+        text: &[&str],
+    ) -> Result<T, String> {
+        let owned = words(text);
+        let cmd: Vec<&[u8]> = owned.iter().map(|w| w.as_slice()).collect();
+        parse(&cmd, false).map_err(|e| String::from_utf8_lossy(&e).trim_end().to_string())
+    }
+
+    fn zmove_pick(text: &[&str]) -> Result<Pick, String> {
+        run(parse_zmove, text)
+    }
+
+    #[test]
+    fn zmove_takes_one_end_or_a_range_and_an_optional_count() {
+        assert_eq!(zmove_pick(&["ZMOVE", "s", "d", "min"]), Ok(Pick::Min(1)));
+        assert_eq!(
+            zmove_pick(&["ZMOVE", "s", "d", "MAX", "count", "3"]),
+            Ok(Pick::Max(3))
+        );
+        assert_eq!(
+            zmove_pick(&["ZMOVE", "s", "d", "BYSCORE", "(1", "+inf", "COUNT", "2"]),
+            Ok(Pick::Score {
+                min: (1.0, true),
+                max: (f64::INFINITY, false),
+                count: 2
+            })
+        );
+        let Ok(Pick::Score { count, .. }) = zmove_pick(&["ZMOVE", "s", "d", "BYSCORE", "1", "2"])
+        else {
+            panic!("a range");
+        };
+        assert_eq!(count, usize::MAX);
+    }
+
+    #[test]
+    fn zmove_refuses_what_redis_refuses_in_its_words() {
+        let err = |text: &[&str]| zmove_pick(text).unwrap_err();
+        assert_eq!(err(&["ZMOVE", "s", "d", "FOO"]), "-ERR syntax error");
+        assert_eq!(err(&["ZMOVE", "s", "d", "MIN", "MAX"]), "-ERR syntax error");
+        assert_eq!(
+            err(&["ZMOVE", "s", "d", "COUNT", "1", "MIN"]),
+            "-ERR syntax error"
+        );
+        assert_eq!(
+            err(&["ZMOVE", "s", "d", "MIN", "COUNT"]),
+            "-ERR syntax error"
+        );
+        for bad in ["0", "-1", "x", "+1", "1.5", "99999999999999999999"] {
+            assert_eq!(
+                err(&["ZMOVE", "s", "d", "MIN", "COUNT", bad]),
+                "-ERR count should be greater than 0",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            err(&["ZMOVE", "s", "d", "BYSCORE", "1"]),
+            "-ERR wrong number of arguments for 'zmove' command"
+        );
+        assert_eq!(
+            err(&["ZMOVE", "s", "d", "BYSCORE", "x", "2"]),
+            "-ERR min or max is not a float"
+        );
+        assert_eq!(
+            err(&["ZMOVE", "s", "d", "BYSCORE", "1", "2", "3"]),
+            "-ERR syntax error"
+        );
+    }
+
+    #[test]
+    fn bzmove_reads_the_timeout_before_what_follows_it() {
+        let parse = |text: &[&str]| run(parse_bzmove, text);
+        assert_eq!(
+            parse(&["BZMOVE", "s", "d", "MAX", "0", "COUNT", "2"]),
+            Ok((Pick::Max(2), 0.0))
+        );
+        assert_eq!(
+            parse(&["BZMOVE", "s", "d", "min", "1.5"]),
+            Ok((Pick::Min(1), 1.5))
+        );
+        assert_eq!(
+            parse(&["BZMOVE", "s", "d", "FOO", "-1"]).unwrap_err(),
+            "-ERR syntax error"
+        );
+        assert_eq!(
+            parse(&["BZMOVE", "s", "d", "MIN", "-1", "COUNT", "0"]).unwrap_err(),
+            "-ERR timeout is negative"
+        );
+        assert_eq!(
+            parse(&["BZMOVE", "s", "d", "MIN", "abc", "FOO"]).unwrap_err(),
+            "-ERR timeout is not a float or out of range"
+        );
+        assert_eq!(
+            parse(&["BZMOVE", "s", "d", "MIN", "0", "COUNT", "0"]).unwrap_err(),
+            "-ERR count should be greater than 0"
+        );
+        assert_eq!(
+            parse(&["BZMOVE", "s", "d", "BYSCORE", "0", "1"]).unwrap_err(),
+            "-ERR syntax error"
+        );
+    }
+
+    fn member_pick(text: &[&str]) -> Result<Pick, String> {
+        run(parse_zmovemember, text)
+    }
+
+    #[test]
+    fn zmovemember_reads_its_words_in_any_order() {
+        let names = |list: &[&str]| words(list);
+        assert_eq!(
+            member_pick(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "2", "a", "b"]),
+            Ok(Pick::Members {
+                names: names(&["a", "b"]),
+                nx: false,
+                xx: false
+            })
+        );
+        assert_eq!(
+            member_pick(&["ZMOVEMEMBER", "s", "d", "members", "1", "a", "nx"]),
+            Ok(Pick::Members {
+                names: names(&["a"]),
+                nx: true,
+                xx: false
+            })
+        );
+        // Named twice, moved once.
+        assert_eq!(
+            member_pick(&["ZMOVEMEMBER", "s", "d", "XX", "MEMBERS", "3", "a", "b", "a"]),
+            Ok(Pick::Members {
+                names: names(&["a", "b"]),
+                nx: false,
+                xx: true
+            })
+        );
+    }
+
+    #[test]
+    fn zmovemember_refuses_what_redis_refuses_in_its_words() {
+        let err = |text: &[&str]| member_pick(text).unwrap_err();
+        let count = "-ERR Number of members must be a positive integer";
+        let matching = "-ERR The `num-members` parameter must match the number of arguments";
+        assert_eq!(err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "0", "a"]), count);
+        assert_eq!(err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "-1", "a"]), count);
+        assert_eq!(err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "x", "a"]), count);
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "99999999999999999999", "a"]),
+            count
+        );
+        assert_eq!(err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "2", "a"]), matching);
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "99999999999", "a"]),
+            matching
+        );
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "1", "a", "b"]),
+            "-ERR syntax error"
+        );
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "NX", "NX", "MEMBERS", "1", "a"]),
+            "-ERR syntax error"
+        );
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "FOO", "MEMBERS", "1", "a"]),
+            "-ERR syntax error"
+        );
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "1", "a", "MEMBERS", "1", "b"]),
+            "-ERR syntax error"
+        );
+        let both = "-ERR XX and NX options at the same time are not compatible";
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "NX", "XX", "MEMBERS", "1", "a"]),
+            both
+        );
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "1", "a", "XX", "NX"]),
+            both
+        );
+        // The members are read before the two options are weighed.
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "NX", "XX", "MEMBERS", "0", "a"]),
+            count
+        );
+    }
+
+    #[test]
+    fn choose_takes_from_the_ends_by_score_and_by_name() {
+        let set = SortedSetInner::from_pairs([("a", 1.0), ("b", 1.0), ("c", 2.0), ("d", 3.0)]);
+        let names = |picked: Vec<(Vec<u8>, f64)>| -> Vec<String> {
+            picked
+                .into_iter()
+                .map(|(m, _)| String::from_utf8(m).unwrap())
+                .collect()
+        };
+        assert_eq!(names(choose(&set, None, &Pick::Min(2))), ["a", "b"]);
+        assert_eq!(names(choose(&set, None, &Pick::Max(3))), ["d", "c", "b"]);
+        let range = Pick::Score {
+            min: (1.0, true),
+            max: (3.0, false),
+            count: usize::MAX,
+        };
+        assert_eq!(names(choose(&set, None, &range)), ["c", "d"]);
+        let none = Pick::Score {
+            min: (5.0, false),
+            max: (1.0, false),
+            count: usize::MAX,
+        };
+        assert!(choose(&set, None, &none).is_empty());
+
+        let there: SharedZset = crate::sorted_set::shared(SortedSetInner::from_pairs([("b", 9.0)]));
+        let by_name = |nx, xx| Pick::Members {
+            names: words(&["c", "b", "zz", "a"]),
+            nx,
+            xx,
+        };
+        assert_eq!(
+            names(choose(&set, Some(&there), &by_name(false, false))),
+            ["c", "b", "a"]
+        );
+        assert_eq!(
+            names(choose(&set, Some(&there), &by_name(true, false))),
+            ["c", "a"]
+        );
+        assert_eq!(
+            names(choose(&set, Some(&there), &by_name(false, true))),
+            ["b"]
+        );
+        // No destination: nothing is there, so `XX` takes nothing.
+        assert!(choose(&set, None, &by_name(false, true)).is_empty());
+        assert_eq!(names(choose(&set, None, &by_name(true, false))), ["c", "b", "a"]);
+    }
 }
 
 #[cfg(test)]

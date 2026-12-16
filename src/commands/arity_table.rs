@@ -40,6 +40,7 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("BLPOP", -3),
     ("BRPOP", -3),
     ("BRPOPLPUSH", 4),
+    ("BZMOVE", -5), // KiviDB's own
     ("BZMPOP", -5),
     ("BZPOPMAX", -3),
     ("BZPOPMIN", -3),
@@ -396,6 +397,8 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("ZINTERCARD", -3),
     ("ZINTERSTORE", -4),
     ("ZLEXCOUNT", 4),
+    ("ZMOVE", -4), // KiviDB's own
+    ("ZMOVEMEMBER", -6), // KiviDB's own
     ("ZMPOP", -4),
     ("ZMSCORE", -3),
     ("ZPOPMAX", -2),

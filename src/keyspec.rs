@@ -602,6 +602,9 @@ const SOURCE_AND_DESTINATION: &[&str] = &[
     "BLMOVEM",
     "GEOSEARCHSTORE",
     "ZRANGESTORE",
+    "ZMOVE",
+    "BZMOVE",
+    "ZMOVEMEMBER",
     "LCS",
     "TS.CREATERULE",
     "TS.DELETERULE",
@@ -1214,7 +1217,8 @@ mod tests {
 
             // ── Two keys: source, destination ────────────────────────────────
             "RENAME" | "RENAMENX" | "COPY" | "LMOVE" | "RPOPLPUSH" | "SMOVE" | "BRPOPLPUSH"
-            | "BLMOVE" | "LMOVEM" | "BLMOVEM" | "GEOSEARCHSTORE" | "ZRANGESTORE" | "LCS"
+            | "BLMOVE" | "LMOVEM" | "BLMOVEM" | "GEOSEARCHSTORE" | "ZRANGESTORE" | "ZMOVE"
+            | "BZMOVE" | "ZMOVEMEMBER" | "LCS"
             | "TS.CREATERULE" | "TS.DELETERULE" => {
                 if cmd.len() >= 3 {
                     Two(1, 2)
@@ -1529,6 +1533,12 @@ mod tests {
         );
         assert_eq!(
             keys(&["LMOVEM", "a", "b", "LEFT", "LEFT", "COUNT", "2", "OBO"]),
+            ["a", "b"]
+        );
+        assert_eq!(keys(&["ZMOVE", "a", "b", "MIN", "COUNT", "2"]), ["a", "b"]);
+        assert_eq!(keys(&["BZMOVE", "a", "b", "MAX", "0"]), ["a", "b"]);
+        assert_eq!(
+            keys(&["ZMOVEMEMBER", "a", "b", "NX", "MEMBERS", "1", "m"]),
             ["a", "b"]
         );
     }

@@ -272,6 +272,7 @@ fn rewritten_for_propagation(
             blocking_pop_feed(name, cmd, resp)
         }
         "BRPOPLPUSH" => blocking_move_feed(cmd, resp, "RPOPLPUSH", 3),
+        "BZMOVE" => bzmove_feed(cmd, resp),
         _ => return None,
     })
 }
@@ -349,6 +350,21 @@ fn blocking_move_feed(
         parts.remove(timeout_index);
     }
     parts[0] = plain_name.as_bytes().to_vec();
+    vec![parts]
+}
+
+/// `BZMOVE source destination <MIN | MAX> timeout [COUNT n]` propagates as
+/// `ZMOVE source destination <MIN | MAX> [COUNT n]` when it moved something,
+/// and as nothing when it did not (its time ran out, or it never waited).
+/// The replica does not wait: by the time the master replies, the members
+/// are there to be moved, and it moves the same ones from the same state.
+fn bzmove_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    if cmd.len() < 5 || !array_header(resp).is_some_and(|(moved, _)| moved > 0) {
+        return Vec::new();
+    }
+    let mut parts: Vec<Vec<u8>> = cmd[..4].iter().map(|b| b.to_vec()).collect();
+    parts[0] = b"ZMOVE".to_vec();
+    parts.extend(cmd[5..].iter().map(|b| b.to_vec()));
     vec![parts]
 }
 
@@ -1272,6 +1288,26 @@ mod tests {
             blocking_move_feed(&refs(&c), &bulk("a"), "RPOPLPUSH", 3),
             vec![cmd(&["RPOPLPUSH", "s", "d"])]
         );
+    }
+
+    #[test]
+    fn bzmove_propagates_as_the_zmove_that_served_it() {
+        let moved = b"*1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n";
+        let c = cmd(&["BZMOVE", "s", "d", "MAX", "0"]);
+        assert_eq!(
+            bzmove_feed(&refs(&c), moved),
+            vec![cmd(&["ZMOVE", "s", "d", "MAX"])]
+        );
+        let c = cmd(&["bzmove", "s", "d", "min", "1.5", "COUNT", "3"]);
+        assert_eq!(
+            bzmove_feed(&refs(&c), moved),
+            vec![cmd(&["ZMOVE", "s", "d", "min", "COUNT", "3"])]
+        );
+        // Nothing moved: its time ran out, or it never waited.
+        assert!(bzmove_feed(&refs(&c), b"*-1\r\n").is_empty());
+        assert!(bzmove_feed(&refs(&c), b"_\r\n").is_empty());
+        assert!(bzmove_feed(&refs(&c), b"*0\r\n").is_empty());
+        assert!(bzmove_feed(&refs(&c), b"").is_empty());
     }
 
     #[test]

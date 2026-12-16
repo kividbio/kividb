@@ -7,6 +7,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Sorted sets: `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` (Redis 8.12).**
+  `ZMOVE source destination MIN|MAX|BYSCORE ...` moves the lowest or
+  highest members, or those in a score range, from one sorted set to
+  another in one step; `ZMOVEMEMBER` moves named members, with `NX` and
+  `XX` looking at the destination; `BZMOVE` waits for a member. Replies,
+  errors, keyspace events (`zpopmin`/`zpopmax`/`zrem` on the source, `del`
+  when it is emptied, `zadd` on the destination), `WATCH`, `MULTI` and
+  blocking order (first blocked, first served, across `BZPOPMIN` and
+  `BZMOVE`) are those of Redis 8.12. A member is added to the destination
+  before it leaves the source, and a destination of another type fails the
+  command before anything moves. A replica and the AOF get `ZMOVE` and
+  `ZMOVEMEMBER` as sent, and `BZMOVE` as the `ZMOVE` that served it,
+  without the timeout; a command that moved nothing is not sent. ACL checks
+  the source for read and write and the destination for write, by key and
+  not by command name. Both keys must hash to one slot in cluster mode.
+  Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
+
 ### Changed
 
 - **Replication: `repl-timeout` also covers a replica receiving a full
