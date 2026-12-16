@@ -28,6 +28,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   replica, demoted as a master (it keeps where its own stream stands), and
   the thread then neither links nor makes it a master; it ends only the
   promotion it was started for.
+- **Time series: compaction links a stopped thread leaves are made while
+  the node runs.** On a master whose thread making the compaction links
+  (rules kept as 1.1 kept them) stops before it is done, the replication
+  hub's once-a-second clock starts another: at the next second, then 2, 4
+  and up to 64 seconds after the one before while each stops again, never
+  while a linking thread runs, with one line in the log. The thread a
+  master starts at its first write after a saved resync point compares,
+  once it holds writes, the dataset it read the rules from with the one the
+  node has: when a full sync and a promotion came in between, it reads the
+  rules again and links those. A rule whose source a client renamed, moved
+  to another database or swapped with `SWAPDB` after the rules were read is
+  linked on its source as it is then: with writes still held, the rules are
+  read again and those not read before are linked.
 
 ## [1.3.0] - 2026-12-16
 
