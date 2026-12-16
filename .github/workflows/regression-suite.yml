@@ -32,7 +32,7 @@ on:
         required: false
         default: ""
       only:
-        description: "Only these suites, comma separated (e.g. 01,04). A partial run is never accepted by the release gate."
+        description: "Only these suites, comma separated (e.g. 01,04). The release gate accepts a partial run only when every suite in it declares min_cpus and it ran on a machine that big."
         required: false
         default: ""
       full:
