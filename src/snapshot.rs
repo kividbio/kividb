@@ -1408,7 +1408,14 @@ pub fn link_compactions(
     let _loading = crate::expiry::Loading::start();
     let (mut made, mut refused) = (0usize, 0usize);
     let mut read = candidates.clone();
-    if link_candidates(store, repl_state, hub_tx, candidates, &mut made, &mut refused) {
+    if link_candidates(
+        store,
+        repl_state,
+        hub_tx,
+        candidates,
+        &mut made,
+        &mut refused,
+    ) {
         read.sort_unstable();
         let mut again = compaction_candidates(store);
         again.retain(|candidate| read.binary_search(candidate).is_err());
