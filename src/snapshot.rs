@@ -87,6 +87,11 @@ pub fn links_undecided() -> bool {
     LINKS_UNDECIDED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Counts the whole datasets the node has had ([`note_dataset_links`]): a
+/// thread that read the compaction rules of one, and holds writes later,
+/// compares it to see whether another took that one's place meanwhile.
+static DATASETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A whole dataset, whose links are `links`, is now the node's: as startup
 /// begins to load one (with [`TsLinks::AsWritten`]), when a log it replays
 /// flushes everything before it, and after a full sync's swap.
@@ -95,6 +100,13 @@ pub fn note_dataset_links(links: TsLinks) {
         links == TsLinks::Undecided,
         std::sync::atomic::Ordering::Release,
     );
+    DATASETS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Which whole dataset the node has (see [`DATASETS`]): read before its
+/// compaction rules are, and again with writes held.
+pub fn dataset_number() -> u64 {
+    DATASETS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// An image whose links are `links` was read whole and added to the dataset
@@ -1376,6 +1388,12 @@ const LINKS_LOGGED: usize = 20;
 /// has one source. The first [`LINKS_LOGGED`] links made and rules left
 /// unlinked are logged one by one, and a summary counts them all. Returns
 /// the links made.
+///
+/// A candidate whose source or rule is gone by the time writes are held
+/// (its source renamed, moved to another database or swapped with `SWAPDB`
+/// after the rules were read) links nothing. Then, with writes still held,
+/// the rules are read again ([`compaction_candidates`]), and those not read
+/// before are linked too, before the links are decided.
 pub fn link_compactions(
     store: &crate::store::Store,
     repl_state: &crate::replication::ReplState,
@@ -1388,6 +1406,46 @@ pub fn link_compactions(
     // Nothing is swept meanwhile: a key past its time is linked as a
     // replica, which holds it until the master's `DEL`, has it.
     let _loading = crate::expiry::Loading::start();
+    let (mut made, mut refused) = (0usize, 0usize);
+    let mut read = candidates.clone();
+    if link_candidates(
+        store,
+        repl_state,
+        hub_tx,
+        candidates,
+        &mut made,
+        &mut refused,
+    ) {
+        read.sort_unstable();
+        let mut again = compaction_candidates(store);
+        again.retain(|candidate| read.binary_search(candidate).is_err());
+        link_candidates(store, repl_state, hub_tx, again, &mut made, &mut refused);
+    }
+    let unlisted = (made + refused).saturating_sub(LINKS_LOGGED);
+    log_info!(
+        "Time series: compaction rules kept as 1.1 kept them: {made} linked, {refused} not \
+         linked{}",
+        if unlisted > 0 {
+            format!(" ({unlisted} of them not listed above)")
+        } else {
+            String::new()
+        }
+    );
+    LINKS_UNDECIDED.store(false, std::sync::atomic::Ordering::Release);
+    made
+}
+
+/// The pass of [`link_compactions`] over `candidates`, counting into `made`
+/// and `refused`. Whether a candidate's source or rule was gone.
+fn link_candidates(
+    store: &crate::store::Store,
+    repl_state: &crate::replication::ReplState,
+    hub_tx: &crate::replication::HubTx,
+    candidates: Vec<(usize, String, String)>,
+    made: &mut usize,
+    refused: &mut usize,
+) -> bool {
+    let mut gone = false;
     let series_at = |db: usize, key: &[u8]| -> Option<Arc<parking_lot::RwLock<TsInner>>> {
         let shard = store::get_shard(store.get(db)?, key);
         match crate::read_lock!(shard).peek_expiring(key) {
@@ -1395,8 +1453,6 @@ pub fn link_compactions(
             _ => None,
         }
     };
-    let mut made = 0usize;
-    let mut refused = 0usize;
     // Each link made (`None`) or rule left unlinked (`Some(why)`), the first
     // `LINKS_LOGGED` of them: `seen` were before it.
     let note = |seen: usize, db: usize, source: &str, dest: &str, why: Option<String>| {
@@ -1419,20 +1475,22 @@ pub fn link_compactions(
     for (db, dest_name, source_name) in candidates {
         if dest_name == source_name {
             let why = "a series does not feed itself".to_string();
-            note(made + refused, db, &source_name, &dest_name, Some(why));
-            refused += 1;
+            note(*made + *refused, db, &source_name, &dest_name, Some(why));
+            *refused += 1;
             continue;
         }
         let dest_key = crate::key_bytes::bytes_of(&dest_name).into_owned();
         let source_key = crate::key_bytes::bytes_of(&source_name).into_owned();
         let Some(source) = series_at(db, &source_key) else {
-            // Gone since the candidates were read: nothing to link.
+            // Gone since the candidates were read (or renamed, or moved):
+            // nothing to link here.
+            gone = true;
             continue;
         };
         let Some(dest) = series_at(db, &dest_key) else {
             let why = format!("{dest_name} is not a time series");
-            note(made + refused, db, &source_name, &dest_name, Some(why));
-            refused += 1;
+            note(*made + *refused, db, &source_name, &dest_name, Some(why));
+            *refused += 1;
             continue;
         };
         let named = dest.read().source.clone();
@@ -1442,8 +1500,8 @@ pub fn link_compactions(
                 let why = format!(
                     "{dest_name} is the compaction of {named}, and a compaction has one source"
                 );
-                note(made + refused, db, &source_name, &dest_name, Some(why));
-                refused += 1;
+                note(*made + *refused, db, &source_name, &dest_name, Some(why));
+                *refused += 1;
                 continue;
             }
             None => {}
@@ -1451,6 +1509,7 @@ pub fn link_compactions(
         let rule = {
             let mut source = source.write();
             let Some(at) = source.rules.iter().position(|r| r.dest_key == dest_name) else {
+                gone = true;
                 continue;
             };
             let rule = source.rules.remove(at);
@@ -1472,21 +1531,10 @@ pub fn link_compactions(
                 rule.align_timestamp.to_string().into_bytes(),
             ],
         );
-        note(made + refused, db, &source_name, &dest_name, None);
-        made += 1;
+        note(*made + *refused, db, &source_name, &dest_name, None);
+        *made += 1;
     }
-    let unlisted = (made + refused).saturating_sub(LINKS_LOGGED);
-    log_info!(
-        "Time series: compaction rules kept as 1.1 kept them: {made} linked, {refused} not \
-         linked{}",
-        if unlisted > 0 {
-            format!(" ({unlisted} of them not listed above)")
-        } else {
-            String::new()
-        }
-    );
-    LINKS_UNDECIDED.store(false, std::sync::atomic::Ordering::Release);
-    made
+    gone
 }
 
 /// The language section: `index`, its language, its language field (empty
