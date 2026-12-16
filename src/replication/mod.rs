@@ -953,8 +953,8 @@ impl ReplState {
         }
         match promotion {
             // The dataset changes only on a replica (a full sync), and a
-            // replica promoted again has a later promotion: this one is no
-            // longer pending, and the rules read are not linked.
+            // replica promoted again has a later promotion: this one is not
+            // pending then, and the rules read are not linked.
             Some(seq) => {
                 if !self.end_pending_promotion(seq) {
                     return;
