@@ -775,7 +775,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                                 if len == 0 {
                                     return Some(resp_array(vec![]));
                                 }
-                                if !random_picks::from_copy(picks, len) {
+                                // With more members hidden than shown, a pick
+                                // from the set mostly lands on a hidden one:
+                                // the picks are made from a copy of the shown.
+                                if !random_picks::from_copy(picks, len) && hidden <= len {
                                     return Some(random_picks::build(
                                         random_picks::start(picks),
                                         picks,
