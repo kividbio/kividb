@@ -1,0 +1,35 @@
+== kividb-c2 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 0.92, "rounds": [{"wall_s": 1.358, "dels": 205, "max_del_ms": 283.35, "p99_del_ms": 0.55}, {"wall_s": 1.35, "dels": 203, "max_del_ms": 275.98, "p99_del_ms": 0.94}, {"wall_s": 1.338, "dels": 192, "max_del_ms": 281.02, "p99_del_ms": 0.67}]}
+bgsave 1.358 s, 205 DELs during it, longest 283.35 ms (idle longest 0.92 ms)
+bgsave 1.350 s, 203 DELs during it, longest 275.98 ms (idle longest 0.92 ms)
+bgsave 1.338 s, 192 DELs during it, longest 281.02 ms (idle longest 0.92 ms)
+== kividb-c3 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 1.01, "rounds": [{"wall_s": 1.781, "dels": 297, "max_del_ms": 232.31, "p99_del_ms": 0.35}, {"wall_s": 1.469, "dels": 239, "max_del_ms": 226.49, "p99_del_ms": 0.32}, {"wall_s": 1.482, "dels": 192, "max_del_ms": 232.45, "p99_del_ms": 0.27}]}
+bgsave 1.781 s, 297 DELs during it, longest 232.31 ms (idle longest 1.01 ms)
+bgsave 1.469 s, 239 DELs during it, longest 226.49 ms (idle longest 1.01 ms)
+bgsave 1.482 s, 192 DELs during it, longest 232.45 ms (idle longest 1.01 ms)
+== kividb-c4 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 0.94, "rounds": [{"wall_s": 1.56, "dels": 257, "max_del_ms": 210.35, "p99_del_ms": 0.83}, {"wall_s": 1.571, "dels": 261, "max_del_ms": 208.73, "p99_del_ms": 0.68}, {"wall_s": 1.389, "dels": 192, "max_del_ms": 208.84, "p99_del_ms": 0.47}]}
+bgsave 1.560 s, 257 DELs during it, longest 210.35 ms (idle longest 0.94 ms)
+bgsave 1.571 s, 261 DELs during it, longest 208.73 ms (idle longest 0.94 ms)
+bgsave 1.389 s, 192 DELs during it, longest 208.84 ms (idle longest 0.94 ms)
+== kividb-c5 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 0.95, "rounds": [{"wall_s": 1.733, "dels": 291, "max_del_ms": 215.04, "p99_del_ms": 0.35}, {"wall_s": 1.448, "dels": 237, "max_del_ms": 210.35, "p99_del_ms": 0.51}, {"wall_s": 1.338, "dels": 192, "max_del_ms": 214.57, "p99_del_ms": 0.26}]}
+bgsave 1.733 s, 291 DELs during it, longest 215.04 ms (idle longest 0.95 ms)
+bgsave 1.448 s, 237 DELs during it, longest 210.35 ms (idle longest 0.95 ms)
+bgsave 1.338 s, 192 DELs during it, longest 214.57 ms (idle longest 0.95 ms)
+== kividb-c6 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 1.0, "rounds": [{"wall_s": 1.489, "dels": 240, "max_del_ms": 240.31, "p99_del_ms": 0.25}, {"wall_s": 1.446, "dels": 234, "max_del_ms": 229.96, "p99_del_ms": 0.22}, {"wall_s": 1.447, "dels": 192, "max_del_ms": 237.25, "p99_del_ms": 0.46}]}
+bgsave 1.489 s, 240 DELs during it, longest 240.31 ms (idle longest 1.00 ms)
+bgsave 1.446 s, 234 DELs during it, longest 229.96 ms (idle longest 1.00 ms)
+bgsave 1.447 s, 192 DELs during it, longest 237.25 ms (idle longest 1.00 ms)
+== kividb-c7 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 0.94, "rounds": [{"wall_s": 1.581, "dels": 256, "max_del_ms": 244.41, "p99_del_ms": 0.43}, {"wall_s": 1.588, "dels": 258, "max_del_ms": 240.38, "p99_del_ms": 0.56}, {"wall_s": 1.591, "dels": 192, "max_del_ms": 237.01, "p99_del_ms": 0.65}]}
+bgsave 1.581 s, 256 DELs during it, longest 244.41 ms (idle longest 0.94 ms)
+bgsave 1.588 s, 258 DELs during it, longest 240.38 ms (idle longest 0.94 ms)
+bgsave 1.591 s, 192 DELs during it, longest 237.01 ms (idle longest 0.94 ms)
+== kividb-c8 rep 1 bgsave
+RESULT {"n": 200000, "dim": 128, "fraction": 0.19, "state": {"hnsw_live_count": "162000", "hnsw_tombstone_count": "38000", "hnsw_backlog": "0"}, "idle_max_del_ms": 0.96, "rounds": [{"wall_s": 1.516, "dels": 250, "max_del_ms": 204.36, "p99_del_ms": 1.03}, {"wall_s": 1.703, "dels": 283, "max_del_ms": 202.25, "p99_del_ms": 0.73}, {"wall_s": 1.443, "dels": 192, "max_del_ms": 202.59, "p99_del_ms": 0.54}]}
+bgsave 1.516 s, 250 DELs during it, longest 204.36 ms (idle longest 0.96 ms)
+bgsave 1.703 s, 283 DELs during it, longest 202.25 ms (idle longest 0.96 ms)
+bgsave 1.443 s, 192 DELs during it, longest 202.59 ms (idle longest 0.96 ms)

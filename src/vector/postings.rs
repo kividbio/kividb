@@ -121,6 +121,33 @@ impl Bits {
         out
     }
 
+    /// Whether `tests` ids looked up one at a time (`get`, `set`, `unset`),
+    /// all below `below`, cost a list's binary searches that a bitmap of
+    /// them would save: a list, and a test or more for each word the bitmap
+    /// takes. A set of 667 ids among 2,000 tried 2,000 times is a bitmap of
+    /// 32 words; one of 150 among 4,000,000 tried 1,000 times stays a list.
+    pub fn bitmap_pays(&self, tests: usize, below: usize) -> bool {
+        self.is_list() && tests >= below.div_ceil(64)
+    }
+
+    /// The largest id held.
+    pub fn last(&self) -> Option<u32> {
+        match &self.repr {
+            Repr::Sparse(ids) => ids.last().copied(),
+            Repr::Dense(words) => words
+                .iter()
+                .rposition(|&w| w != 0)
+                .map(|w| w as u32 * 64 + 63 - words[w].leading_zeros()),
+        }
+    }
+
+    /// Make the set a bitmap with room for ids below `below`: for a caller
+    /// about to set and unset many ids, a bit each.
+    pub fn make_bitmap(&mut self, below: usize) {
+        self.words_mut();
+        self.reserve_ids(below);
+    }
+
     /// The words of the bitmap, the list turned into one first.
     fn words_mut(&mut self) -> &mut Vec<u64> {
         if let Repr::Sparse(ids) = &self.repr {
@@ -621,6 +648,20 @@ impl TagPostings {
     /// The documents holding any of `values`, or a tag starting with any of
     /// `prefixes`.
     fn any_of(&self, values: &[String], prefixes: &[String], out: &mut Bits) {
+        // One tag whose set is a bitmap already: a copy of that bitmap. It
+        // is one because more than one id in 32 holds the tag, so the bitmap
+        // is small for what it holds; a list made of it would be read bit by
+        // bit and sorted, and each later test of an id against it would be a
+        // binary search instead of a bit.
+        if prefixes.is_empty()
+            && let [value] = values
+            && let Some(n) = self.number(value)
+            && let IdSet::Dense { bits, .. } = &self.tags[n as usize].1
+            && out.is_empty()
+        {
+            *out = bits.clone();
+            return;
+        }
         // Few: as a list, read off the sets' own lists.
         if self.most_of(values, prefixes) <= SPARSE_MOST {
             let mut ids = Vec::new();
@@ -1777,6 +1818,23 @@ impl KeyOrder {
         let expected = (need as u128) * (places as u128) / (of.max(1) as u128);
         let budget = std::cell::Cell::new((expected * 4).max(4096));
         let gave_up = std::cell::Cell::new(false);
+        // Looking up costs a look at each of `ids` and a sort of the `need`
+        // first: for many of them (all, for FT.AGGREGATE), the walk is less.
+        let sort = (need as u128) * u128::from(usize::BITS - need.leading_zeros());
+        let mut look_up = (need as u128) * (places as u128) >= (of as u128) * (of as u128 + sort);
+        // The walk tests each entry it meets against `ids`: a list of them is
+        // made a bitmap first where that costs less than a binary search each.
+        let bitmap;
+        let ids = match usize::try_from(expected.min(places as u128)) {
+            Ok(tests)
+                if !look_up
+                    && ids.bitmap_pays(tests, ids.last().map_or(0, |id| id as usize + 1)) =>
+            {
+                bitmap = ids.to_bitmap();
+                &bitmap
+            }
+            _ => ids,
+        };
         let walk =
             |list: &[u32], live: &dyn Fn(usize, u32) -> bool, ran_out: &mut dyn FnMut() -> bool| {
                 let mut found = Vec::new();
@@ -1801,10 +1859,6 @@ impl KeyOrder {
                 }
                 found
             };
-        // Looking up costs a look at each of `ids` and a sort of the `need`
-        // first: for many of them (all, for FT.AGGREGATE), the walk is less.
-        let sort = (need as u128) * u128::from(usize::BITS - need.leading_zeros());
-        let mut look_up = (need as u128) * (places as u128) >= (of as u128) * (of as u128 + sort);
         if !look_up {
             lists.push(walk(
                 &self.sorted,
@@ -3709,6 +3763,12 @@ mod tests {
             for id in 0..80 {
                 assert_eq!(ad.get(id), as_.get(id));
             }
+            assert_eq!(ad.last(), a.last().copied(), "last");
+            assert_eq!(as_.last(), a.last().copied(), "last");
+            let mut made = as_.clone();
+            made.make_bitmap(span as usize);
+            assert!(!made.is_list() && !made.bitmap_pays(usize::MAX, 0));
+            same(&made, &a, "make_bitmap");
             let and: BTreeSet<u32> = a.intersection(&b).copied().collect();
             let or: BTreeSet<u32> = a.union(&b).copied().collect();
             let not: BTreeSet<u32> = a.difference(&b).copied().collect();

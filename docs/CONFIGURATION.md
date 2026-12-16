@@ -208,9 +208,73 @@ at a time with each write, and a resize that the writes leave part-way is finish
 background, so no write pays for moving every member at once. Active defrag does not move a
 set's or a sorted set's members or a hash's fields: their slabs are not among those it empties, and each slab goes back to the
 system as soon as its last member or field is removed. A list's chunks are blocks of slabs of the same kind, in size classes of
-their own. `INFO memory` reports those slabs (the sets', sorted sets',
+their own, and so is each element of up to 8 KiB of a list that keeps its elements apart. `INFO memory` reports those slabs (the sets', sorted sets',
 hashes' and lists') as `value_slab_pool_bytes`, apart from `value_slab_bytes` (the keyspace's slabs, which defrag
 compacts).
+
+### More settings
+
+These are taken in the configuration file and on the command line (`--<name> <value>`), and
+most can also be changed at run time with `CONFIG SET`. The ones marked "Start-up only" are
+read only at start-up.
+[PERSISTENCE.md](PERSISTENCE.md), [SEARCH.md](SEARCH.md), [SCRIPTS.md](SCRIPTS.md) and
+[COMPATIBILITY.md](COMPATIBILITY.md) say more about the ones they use.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `appendfsync <always\|everysec\|no>` | `everysec` | When the append-only file is synced: `always` before the reply to each write, `everysec` once a second. `no` syncs once a second as well, and logs a warning |
+| `aof-rewrite-percentage`, `aof-rewrite-min-size` | `100`, 64 MB | The AOF is rewritten once it has grown by that percentage past its size after the last rewrite, and is at least that size; `0` percent never rewrites on its own. `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` are the same settings |
+| `aof-preamble <yes\|no>` | `yes` | A rewritten AOF starts with an image of the dataset, so that a restart loads it at snapshot speed and replays only what came after; `no` writes a plain command log. `aof-use-rdb-preamble` is the same setting. Start-up only |
+| `backupdirname`, `backup-sealed-ttl`, `preload-file` | `backupdir`, `0`, none | Where `BACKUP START` writes, how many seconds a sealed backup is kept (`0` until `BACKUP CLEANUP`), and a file or backup to load at start-up instead of `dump.kdb` and `appendonly.aof` (`aof:<manifest>` or `rdb:<file>`). `backupdirname` and `preload-file` are start-up only; see [PERSISTENCE.md](PERSISTENCE.md) |
+| `hll-write-format <legacy\|redis>` | `legacy` | The format new HyperLogLogs are written in: KiviDB's own, or Redis's, which Redis reads (see [COMPATIBILITY.md](COMPATIBILITY.md)) |
+| `maxmemory-samples` | `5` | How many keys are looked at to choose the one to evict, from 1 to 64 |
+| `lfu-log-factor`, `lfu-decay-time` | `10`, `1` | For the LFU policies: how slowly a key's use count grows, and the minutes for it to fall by one (`0`: it never falls) |
+| `notify-keyspace-events` | empty (off) | The keyspace notification events to publish, as in Redis |
+| `tracking-table-max-keys` | `1000000` | The most keys client-side caching tracks; `0` is no limit. `CONFIG SET` changes the limit of the table in use |
+| `client-query-buffer-limit` | `1gb` | A client that holds more unread input than this is closed (logged, and counted in `client_query_buffer_limit_disconnections` of `INFO stats`); from 1 MB up |
+| `busy-reply-threshold` | `5000` | Milliseconds a script may run before the server answers `BUSY` to other clients, in a build with Lua; `lua-time-limit` is the same setting. See [Scripts](SCRIPTS.md) |
+| `latency-monitor-threshold` | `0` | Milliseconds above which an event is recorded by `LATENCY`; `0` is off |
+| `latency-tracking-info-percentiles` | `50 99 99.9` | The percentiles `INFO latencystats` reports |
+| `slowlog-entry-max-argc`, `slowlog-entry-max-string-len` | `32`, `128` | Arguments kept for a slowlog entry, and bytes kept of each |
+| `client-output-buffer-limit <class> <hard> <soft> <seconds>` | `normal 0 0 0`, `pubsub 32mb 8mb 60`, `replica 256mb 0 0` | How much may wait to be written to a client before it is disconnected, by class (`normal`, `pubsub`, `replica` or `slave`): at once at the hard limit, or after the soft limit has been held for the seconds; `0` turns a limit off. The replica class's hard limit is `repl-replica-max-backlog-bytes`. See [COMPATIBILITY.md](COMPATIBILITY.md) |
+| `acllog-max-len` | `128` | Entries `ACL LOG` keeps; `0` keeps none |
+| `stream-idmp-duration`, `stream-idmp-maxsize` | `100`, `100` | The seconds an `XADD ... IDMP` producer and id are remembered, and the ids kept for each producer, for a stream that sets neither |
+| `stream-node-max-entries`, `stream-node-max-bytes` | `100`, `4096` | What decides how many entries an approximate trim (`~`) keeps, as in Redis's stream nodes (`stream-node-max-bytes` `0`: no byte limit) |
+| `ts-duplicate-policy` | `last` | The duplicate policy of a series made without one: `block`, `first`, `last`, `min`, `max` or `sum` |
+| `bf-error-rate`, `bf-initial-size`, `bf-expansion-factor` | `0.01`, `100`, `2` | What `BF.RESERVE` and a `BF.ADD` that makes a filter use when the call names none |
+| `bloom-max-filter-bytes` | 512 MiB | The most a Bloom filter may take, up to 1 TiB (see [COMPATIBILITY.md](COMPATIBILITY.md)) |
+| `cf-bucket-size`, `cf-initial-size`, `cf-expansion-factor`, `cf-max-iterations`, `cf-max-expansions` | `2`, `1024`, `1`, `20`, `32` | What `CF.RESERVE` and a `CF.ADD` that makes a filter use when the call names none |
+| `array-slice-size`, `array-sparse-kmax`, `array-sparse-kmin` | `4096`, `10`, `5` | The array type's slice size (a power of two from 256 to 65536) and the bounds for sparse slices (0 to 256; `array-sparse-kmax 0` turns sparse slices off) |
+| `search-timeout`, `search-on-timeout`, `search-default-dialect`, `search-min-stem-len` | `0`, `return`, `1`, `4` | The same values as `FT.CONFIG` `TIMEOUT`, `ON_TIMEOUT`, `DEFAULT_DIALECT` and `MINSTEMLEN`, under Redis 8's names (`search-on-timeout`: `return`, `fail` or `return-strict`; `search-min-stem-len` from 2). See [SEARCH.md](SEARCH.md) |
+| `masterauth`, `masteruser` | none | The password and ACL user a replica presents to its master; `primaryauth` and `primaryuser` are the same settings. `masterauth` is needed when the master has `requirepass` or ACL users |
+| `repl-timeout` | `60` | Seconds without a byte from the master before a replica takes the link to be down and reconnects; it also bounds each step of the handshake |
+| `shutdown-timeout` | `10` | Seconds a master that is shutting down waits for its replicas to acknowledge the end of its write stream before it saves and exits; `0` does not wait, and neither does `SHUTDOWN NOW` or `NOSAVE` |
+| `min-replicas-to-write`, `min-replicas-max-lag` | `0`, `10` | Writes are refused with `NOREPLICAS` while fewer than that many replicas have acknowledged within that many seconds; `0` is off. `min-slaves-to-write` and `min-slaves-max-lag` are the same settings |
+| `repl-ping-replica-period` | `10` | Seconds between the PINGs a master writes into the replication stream |
+| `repl-backlog-ttl` | `3600` | Seconds a master with no replicas keeps its replication backlog before it frees it; `0` keeps it |
+| `repl-diskless-load` | `disabled` | `disabled`, `flushdb` and `on-empty-db` drop the replica's data before a full sync loads; `swapdb` keeps serving it until the new data is loaded (memory for two datasets) |
+| `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes` | 256 MiB, 1 GiB | The most a master queues for one replica that is not keeping up, and for one that is loading a full sync. A replica past it is disconnected and must sync again. `0` is no limit. `CONFIG SET` |
+| `replica-full-sync-guard`, `replica-full-sync-guard-ratio` | `empty`, `50` | What a replica does when a full sync would replace its data with less: `off` accepts it, `empty` refuses a master with no keys while the replica holds some, `shrink` also refuses one with fewer than the ratio's percent of the replica's keys. A refused sync keeps the data and is tried again. `CONFIG SET` |
+| `replica-announce-port` | server port | Same as `--replica-announced-port`; `slave-announce-port` is the same setting. Start-up only |
+| `cluster-config-file` | `nodes.conf` | Where the cluster's topology is kept. Start-up only |
+| `cluster-port` | `0` (`port` + 10000) | The port of the cluster bus. Start-up only |
+| `cluster-announce-ip`, `cluster-announce-hostname` | none | The address and the hostname this node tells the other nodes. The hostname holds letters, digits, `-` and `.` |
+| `cluster-announce-port`, `cluster-announce-client-port`, `cluster-announce-bus-port` | `0` | The client port announced to the cluster (`0`: `port`), the port clients are told to reach this node on where it differs from the one nodes use (`0`: the client port; `CONFIG SET`), and the bus port announced (`0`: `port` + 10000) |
+| `cluster-preferred-endpoint-type <ip\|hostname\|unknown-endpoint>` | `ip` | What clients are told to connect to in `MOVED`, `ASK` and the topology replies |
+| `cluster-bus-secret` | none | A secret every node shares: a node that connects to another's bus port proves that it knows it before anything it says is read, and the secret is never sent. Set it on every node or none. Start-up only |
+| `cluster-bus-port-protected-mode <yes\|no>` | `no` | `yes` refuses to start a cluster node without `cluster-bus-secret`; `no` starts and logs a warning. Start-up only |
+| `cluster-require-full-coverage <yes\|no>` | `yes` | Keyed commands are refused while a hash slot has no owner or its owner has failed |
+| `cluster-replica-validity-factor` | `10` | A replica whose link to its master has been down for more than that many node timeouts (plus `repl-ping-replica-period`) does not stand for election; `0` always stands |
+| `cluster-slot-migration-handoff-max-lag-bytes` | `1048576` | In an atomic slot migration, the source pauses writes and hands the slots over once it has less than this many bytes of its write stream left to send |
+| `cluster-slot-migration-write-pause-timeout` | `10000` | In an atomic slot migration, the milliseconds the source waits, writes paused, for the destination's answer to the takeover before it asks whether the destination took the slots |
+
+Some of Redis's directives are accepted so that a `redis.conf` carried over starts, and have no
+effect: `daemonize yes` (KiviDB runs in the foreground), `pidfile` and `unixsocket` with a value,
+a `save` schedule (use `appendonly yes` or `BGSAVE`), `replica-read-only no` (a replica is always
+read-only), `aof-load-truncated no` (a truncated append-only file is always loaded),
+`activerehashing`, `hz`, `io-threads` and `maxmemory-clients` (kept for `CONFIG GET`, and no
+client is evicted for it). Each logs one warning. `dbfilename` and `appendfilename` accept only
+`dump.kdb` (or `dump.rdb`) and `appendonly.aof`, which are the names KiviDB uses.
 
 ### Idle clients, keepalive and stale replicas
 
@@ -242,7 +306,7 @@ reported by `CONFIG GET` and written by `CONFIG REWRITE`:
   write is answered `-READONLY` first, as in Redis. Inside `MULTI` a command is refused as it is
   queued, and `EXEC` answers `EXECABORT`; an `EXEC` whose queue holds a refused command once the
   link is down is refused whole, with `EXECABORT Transaction discarded because of: MASTERDOWN
-  ...`. Once the link is up, or after `REPLICAOF NO ONE`, the replica answers as before; with
+  ...`. Once the link is up, or after `REPLICAOF NO ONE`, the replica answers normally; with
   `yes` it answers from what it holds. On a master, and on a replica with `yes`, it costs a
   command nothing.
 
@@ -694,7 +758,7 @@ meanwhile) starts from the serving count. Each extra helper's thread costs its s
 its search buffers: with seven, the peak RSS of a 200,000 × 64-d build was at most 5 MiB
 more than with three. On an Azure D8s_v5, with all seven a one-client load of 50,000
 384-d documents takes 0.89x Redis 8.10's time and one of 200,000 64-d documents
-0.97-0.98x; clients served meanwhile see the three, as before
+0.97-0.98x; clients served meanwhile see the three, as they did
 ([PERFORMANCE.md](PERFORMANCE.md#vector-index-builds) has the builds and the latencies).
 
 A number starts exactly that many on any machine, and all of them always link. The log

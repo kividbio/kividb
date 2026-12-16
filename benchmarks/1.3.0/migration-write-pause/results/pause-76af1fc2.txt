@@ -1,0 +1,6 @@
+build=76af1fc2 rep=1 type=hash keys=5242 mb=1024 encoding=hashtable capture_pause_ms=4 write_pause_ms=508 worst_set_ms=5.5 sets=98754 migration_s=8.28 load_s=2.6 rss_before_mb=1094 rss_peak_mb=1110
+build=76af1fc2 rep=2 type=hash keys=5242 mb=1024 encoding=hashtable capture_pause_ms=4 write_pause_ms=511 worst_set_ms=5.5 sets=98920 migration_s=8.33 load_s=2.7 rss_before_mb=1094 rss_peak_mb=1111
+build=76af1fc2 rep=3 type=hash keys=5242 mb=1024 encoding=hashtable capture_pause_ms=4 write_pause_ms=516 worst_set_ms=6.7 sets=97873 migration_s=8.27 load_s=2.8 rss_before_mb=1094 rss_peak_mb=1110
+build=76af1fc2 rep=1 type=string keys=524288 mb=1024 encoding=raw capture_pause_ms=109 write_pause_ms=1024 worst_set_ms=110.0 sets=130988 migration_s=11.80 load_s=5.4 rss_before_mb=1080 rss_peak_mb=1147
+build=76af1fc2 rep=2 type=string keys=524288 mb=1024 encoding=raw capture_pause_ms=107 write_pause_ms=1026 worst_set_ms=107.5 sets=132319 migration_s=11.85 load_s=5.4 rss_before_mb=1080 rss_peak_mb=1148
+build=76af1fc2 rep=3 type=string keys=524288 mb=1024 encoding=raw capture_pause_ms=115 write_pause_ms=1034 worst_set_ms=115.7 sets=132080 migration_s=11.63 load_s=5.3 rss_before_mb=1080 rss_peak_mb=1145

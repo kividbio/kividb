@@ -7,7 +7,7 @@ prints a short notice, once, above the startup banner.
 ## What is sent
 
 One `GET` request, over HTTPS, for
-`https://github.com/kividbio/kividb/releases/latest` — the page you would
+`https://github.com/kividbio/kividb/releases/latest`, the page you would
 open in a browser to find the newest release. The only header that says
 anything about the server is the `User-Agent`, `kividb/<version>`.
 
@@ -22,14 +22,13 @@ for example:
 
 ```
 HTTP/1.1 302 Found
-Location: https://github.com/kividbio/kividb/releases/tag/v1.1.0
+Location: https://github.com/kividbio/kividb/releases/tag/v1.3.1
 ```
 
 KiviDB reads the tag from the `Location` header and does not follow the
 redirect or read any body. No API, no token, no rate limit. Pre-releases
-(`-rc` tags) are never "latest" on GitHub, so a stable build is only ever
-told about stable releases; a release candidate is told about the release
-that follows it.
+are never "latest" on GitHub, so a stable build is only ever told about stable
+releases.
 
 Only a version-shaped tag is accepted: an optional `v`, numbers separated by
 dots, and an optional `-suffix` of letters, digits and dots, at most 40
@@ -46,13 +45,12 @@ Only when the newest release is newer than the running build:
 
 ```
   +--------------------------------------------------------------------------+
-  | A new KiviDB release is available: 1.1.0 (you are running 1.0.6).        |
-  | Download it from https://github.com/kividbio/kividb/releases/tag/v1.1.0 |
+  | A new KiviDB release is available: 1.3.1 (you are running 1.3.0).        |
+  | Download it from https://github.com/kividbio/kividb/releases/tag/v1.3.1 |
   +--------------------------------------------------------------------------+
 ```
 
-Versions compare as `major.minor.patch`. A release is newer than its own
-release candidates (`1.1.0` > `1.1.0-rc1`), and `rc2` is newer than `rc1`.
+Versions compare as `major.minor.patch`.
 
 ## When
 

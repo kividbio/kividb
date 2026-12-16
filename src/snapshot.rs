@@ -380,6 +380,42 @@ fn write_f32s(w: &mut impl Write, v: &[f32], buf: &mut Vec<u8>) -> io::Result<()
     w.write_all(buf)
 }
 
+/// Floats or ids written as a snapshot holds them, little-endian, in one
+/// write: on a little-endian machine straight from where they are, else
+/// through `buf`.
+fn write_le<T: LeWord>(w: &mut impl Write, v: &[T], buf: &mut Vec<u8>) -> io::Result<()> {
+    if cfg!(target_endian = "little") {
+        // SAFETY: `T` is `f32` or `u32` (see `LeWord`): four bytes, no
+        // padding, each a valid `u8`; on a little-endian machine they are
+        // its `to_le_bytes`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v))
+        };
+        w.write_all(bytes)
+    } else {
+        buf.clear();
+        buf.extend(v.iter().flat_map(|x| x.le()));
+        w.write_all(buf)
+    }
+}
+
+/// The words [`write_le`] writes.
+trait LeWord: Copy {
+    fn le(self) -> [u8; 4];
+}
+
+impl LeWord for f32 {
+    fn le(self) -> [u8; 4] {
+        self.to_le_bytes()
+    }
+}
+
+impl LeWord for u32 {
+    fn le(self) -> [u8; 4] {
+        self.to_le_bytes()
+    }
+}
+
 /// Checked multiply so a corrupt length errors instead of overflowing.
 fn read_items(r: &mut impl Read, count: usize, size: usize) -> io::Result<Vec<u8>> {
     let len = count.checked_mul(size).ok_or_else(|| {
@@ -2794,7 +2830,7 @@ fn read_image_body(
                     let mut list = ListValues::builder(hint(count));
                     for _ in 0..count {
                         let item = read_bytes(&mut r)?;
-                        list.push(&item);
+                        list.push_loaded(&item)?;
                     }
                     KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list.finish())))
                 }
@@ -3603,7 +3639,7 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
 // Old readers stop after the KIVIDX1 schema section; encountering EOF instead
 // of the KIVIHN1 magic is handled by returning an empty map.
 
-fn write_hnsw_graph(
+pub(crate) fn write_hnsw_graph(
     w: &mut impl Write,
     index_name: &str,
     field_name: &str,
@@ -3631,6 +3667,8 @@ fn write_hnsw_graph(
     w.write_all(&(count as u32).to_le_bytes())?;
 
     let mut links: Vec<u32> = Vec::new();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut saved = crate::vector::SavedLinks::default();
     for id in 0..count {
         let (node, vector) = match (nodes.get(id), hnsw.vector(id)) {
             (Some(node), Some(vector)) => (node, vector),
@@ -3641,20 +3679,17 @@ fn write_hnsw_graph(
         };
         w.write_all(&[1u8])?; // live node
         write_bytes(w, &crate::key_bytes::bytes_of(&node.key))?;
+        // Each vector and each list of links in one write: the graph is
+        // held for reading meanwhile, and a write to it waits.
         w.write_all(&(vector.len() as u32).to_le_bytes())?;
-        for f in vector {
-            w.write_all(&f.to_le_bytes())?;
-        }
+        write_le(w, vector, &mut bytes)?;
         let layers = node.layer_count();
         w.write_all(&(layers as u32).to_le_bytes())?;
         for layer in 0..layers {
             links.clear();
-            hnsw.links(&nodes, id, layer, &mut links);
-            links.retain(|&nb| (nb as usize) < count);
+            hnsw.saved_links(&nodes, id, layer, count, &mut saved, &mut links);
             w.write_all(&(links.len() as u32).to_le_bytes())?;
-            for &nb_id in &links {
-                w.write_all(&nb_id.to_le_bytes())?;
-            }
+            write_le(w, &links, &mut bytes)?;
         }
     }
 
@@ -3666,7 +3701,7 @@ fn write_hnsw_graph(
     Ok(())
 }
 
-fn read_hnsw_graphs(
+pub(crate) fn read_hnsw_graphs(
     r: &mut impl Read,
 ) -> io::Result<
     std::collections::HashMap<
@@ -4415,7 +4450,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
             let mut list = ListValues::builder(hint(count as usize));
             for _ in 0..count {
                 let item = rdb_read_string(r)?;
-                list.push(&item);
+                list.push_loaded(&item)?;
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
                 list.finish(),
@@ -4480,7 +4515,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
             let mut deque = VecDeque::new();
             rdb_decode_ziplist_into_list(&blob, &mut deque);
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque.into_iter().collect(),
+                ListValues::from_loaded(deque)?,
             )))))
         }
         11 => {
@@ -4563,7 +4598,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                 rdb_decode_ziplist_into_list(&blob, &mut deque);
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque.into_iter().collect(),
+                ListValues::from_loaded(deque)?,
             )))))
         }
         16 => {
@@ -4599,7 +4634,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                 }
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque.into_iter().collect(),
+                ListValues::from_loaded(deque)?,
             )))))
         }
         20 => {
@@ -7274,7 +7309,7 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             let mut list = ListValues::builder(hint(count));
             for _ in 0..count {
                 let (bytes, next) = read_bytes_slice(payload, pos)?;
-                list.push(bytes);
+                list.push_loaded(bytes).ok()?;
                 pos = next;
             }
             Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
@@ -7593,6 +7628,58 @@ mod stream_idmp_persistence_tests {
 #[cfg(test)]
 mod dump_payload_tests {
     use super::*;
+
+    /// Every list loader refuses an element longer than a list holds
+    /// (`list_values::MAX_ELEMENT`, lowered here to 100 bytes) with an
+    /// error, and loads one at the limit.
+    #[test]
+    fn list_loaders_refuse_an_element_over_the_limit() {
+        crate::list_values::set_test_max_element(Some(100));
+        // An RDB string of `len` bytes (`len` below 16,384).
+        let rdb_string = |len: usize| {
+            let mut out = vec![0x40 | (len >> 8) as u8, len as u8];
+            out.resize(2 + len, b'e');
+            out
+        };
+        for len in [100, 101, 2_000] {
+            let fits = len <= 100;
+            // RDB_TYPE_LIST: a count, then each element.
+            let mut list = vec![2];
+            list.extend(rdb_string(10));
+            list.extend(rdb_string(len));
+            // RDB_TYPE_LIST_QUICKLIST_2: a count of nodes, each a container
+            // (1, a plain element) and its bytes.
+            let mut quicklist = vec![2, 1];
+            quicklist.extend(rdb_string(10));
+            quicklist.push(1);
+            quicklist.extend(rdb_string(len));
+            for (type_id, payload) in [(1u8, &list), (18, &quicklist)] {
+                let read = rdb_read_value(&mut &payload[..], type_id);
+                match read {
+                    Ok(Some(KiviDBValue::List(l))) if fits => {
+                        assert_eq!(l.read().len(), 2, "{type_id} {len}");
+                    }
+                    Err(e) if !fits => {
+                        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{type_id} {len}");
+                        assert!(e.to_string().contains("list element"), "{e}");
+                    }
+                    other => panic!("{type_id} {len}: {:?}", other.map(|v| v.is_some())),
+                }
+            }
+            // The native encoding (snapshots, `DUMP`).
+            let mut native = Vec::new();
+            crate::list_values::set_test_max_element(None);
+            let value: ListValues = [&b"a"[..], &vec![b'e'; len]].into_iter().collect();
+            serialize_value(
+                &KiviDBValue::List(Arc::new(parking_lot::RwLock::new(value))),
+                &mut native,
+            )
+            .unwrap();
+            crate::list_values::set_test_max_element(Some(100));
+            assert_eq!(deserialize_value(&native).is_some(), fits, "{len}");
+        }
+        crate::list_values::set_test_max_element(None);
+    }
 
     #[test]
     fn every_type_round_trips_including_the_ones_dump_used_to_refuse() {

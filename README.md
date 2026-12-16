@@ -27,8 +27,10 @@ libraries work unchanged, and it has full-text and vector search built in. It ru
 core on a sharded in-memory key-value design, and persists to snapshots and an optional
 append-only file.
 
-On 32 cores of AWS bare metal, KiviDB 1.2.0 serves **21.2 million pipelined GETs per second:
-9× Redis 8.10 and 2.3× Dragonfly**, ahead of Garnet, at 0.36 ms p99
+On 32 cores of AWS bare metal, KiviDB 1.3.0 serves **21.5 million pipelined GETs per second:
+9× Redis 8.10 and 2.4× Dragonfly**, ahead of Garnet, at 0.36 ms p99. Against 1.2.2 it answers
+up to 1.8× the vector searches a second, builds a vector index in about 70% of the time, and keeps
+small hashes, sets, sorted sets and lists in a half to a twelfth of the memory
 ([benchmarks](#performance)).
 
 ## Install
@@ -56,11 +58,11 @@ sudo dnf install -y kividb
 ```bash
 brew install kividbio/tap/kividb                  # macOS (Homebrew)
 cargo install --locked kividb                     # Linux and macOS, from crates.io
-docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.2.2
+docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.3.0
 ```
 
 Docker images are on Docker Hub and the GitHub Container Registry (`ghcr.io/kividbio/kividb`),
-tagged `v1.2.2`, `1.2` and `latest`; they are distroless (no shell). The data lives in
+tagged `v1.3.0`, `1.3` and `latest`; they are distroless (no shell). The data lives in
 `/home/kividb`: without a volume there, it is lost when the container is removed or recreated.
 
 The apt and dnf repositories are signed with the key
@@ -90,31 +92,39 @@ configuration file, TLS, logs and the startup update check.
 
 ## Performance
 
-<a href="assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.mp4">
-  <img src="assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.webp" alt="KiviDB 1.2.0 against Garnet, Dragonfly, Redis, Redis Cluster and Valkey: throughput, latency, MSET, memory, snapshots and vector search" width="720">
+<a href="assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.mp4">
+  <img src="assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.webp" alt="KiviDB 1.3.0 against Garnet, Dragonfly, Redis and Valkey, and against 1.2.2: throughput and latency on bare metal, data types, memory, vector search and ingest, and slot migration" width="720">
 </a>
 
-*KiviDB 1.2.0 against Garnet, Dragonfly, Redis, Redis Cluster and Valkey. Click for the full-resolution video.*
+*KiviDB 1.3.0 against Garnet, Dragonfly, Redis and Valkey, and against 1.2.2. Click for the full-resolution video.*
 
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the bare-metal table and method, the full
-suite on Azure VMs, where KiviDB loses, earlier runs and independent reviews.
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the bare-metal table and method, the 1.3.0
+measurements on Azure VMs, where KiviDB is behind, earlier runs and independent reviews;
+[benchmarks/1.3.0/REPORT.md](benchmarks/1.3.0/REPORT.md) has every number.
 
 ## Features
 
 - **Redis 8.10 compatible**: strings, lists, hashes, sets, sorted sets, streams, bitmaps,
   HyperLogLog, geo, pub/sub and transactions over RESP2 and RESP3
   ([COMMANDS.md](COMMANDS.md), [differences](docs/COMPATIBILITY.md))
-- **Search and vectors**: Redis Stack–style `FT.*` commands for full-text, tag, numeric and
-  vector (FLAT / HNSW) search, and vector sets ([docs/SEARCH.md](docs/SEARCH.md))
+- **Search and vectors**: Redis Stack–style `FT.*` commands for full-text, tag, numeric,
+  geo and vector (FLAT / HNSW) search, hybrid search, and vector sets
+  ([docs/SEARCH.md](docs/SEARCH.md))
 - **JSON and time series**: `JSON.*` and `TS.*` commands
-- **Persistence**: snapshots (`dump.kdb`) and an optional append-only file
-  ([docs/PERSISTENCE.md](docs/PERSISTENCE.md))
-- **Replication and cluster**: `--replicaof`, and cluster mode with gossip, failure
-  detection and failover
+- **Probabilistic types**: Bloom and Cuckoo filters, Count-min sketches, Top-K and
+  t-digests (`BF.*`, `CF.*`, `CMS.*`, `TOPK.*`, `TDIGEST.*`)
+- **Persistence**: snapshots (`dump.kdb`), optionally compressed, and an optional
+  append-only file ([docs/PERSISTENCE.md](docs/PERSISTENCE.md))
+- **Replication and cluster**: `--replicaof`, cluster mode with gossip, failure detection,
+  failover and atomic slot migration, and Redis Sentinel
+  ([docs/SENTINEL.md](docs/SENTINEL.md))
 - **Security**: ACL users, `requirepass`, protected mode, and TLS with client certificates
   in the `tls` and `full` builds
-- **Lua scripting**: `EVAL`, `FUNCTION` and `FCALL` in the `lua` and `full` builds
-  ([docs/BUILDING.md](docs/BUILDING.md#builds))
+- **Lua scripting**: `EVAL`, `FUNCTION` and `FCALL` in the `lua` and `full` builds; scripts
+  that keep to their keys run in parallel ([docs/SCRIPTS.md](docs/SCRIPTS.md),
+  [builds](docs/BUILDING.md#builds))
+- **Monitoring**: `INFO`, redis_exporter and a Grafana dashboard
+  ([docs/MONITORING.md](docs/MONITORING.md))
 - **Kubernetes**: the [KiviDB operator](https://github.com/kividbio/kividb-operator)
 
 ## Documentation
@@ -124,6 +134,7 @@ suite on Azure VMs, where KiviDB loses, earlier runs and independent reviews.
 [Migrating from Redis](docs/MIGRATING_FROM_REDIS.md) ·
 [Compatibility and differences](docs/COMPATIBILITY.md) · [Commands](COMMANDS.md) ·
 [Client examples](examples/clients/) · [Vector search](docs/SEARCH.md) ·
+[Scripts](docs/SCRIPTS.md) · [Sentinel](docs/SENTINEL.md) · [Monitoring](docs/MONITORING.md) ·
 [Performance](docs/PERFORMANCE.md) · [Logs](docs/LOGGING.md) and [errors](docs/ERRORS.md) ·
 [FAQ](docs/FAQ.md) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/kividbio/kividb/releases) · Website: [kividb.io](https://kividb.io)

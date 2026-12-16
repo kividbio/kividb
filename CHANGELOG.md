@@ -18,7 +18,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lasts. A replica that closes its connection during the transfer is
   disconnected at once. Both I/O models.
 
-## [1.3.0]
+## [1.3.0] - 2026-12-16
+
+See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before upgrading.
 
 ### Upgrading
 
@@ -120,6 +122,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Upgrade replicas before their master for time series `IGNORE`.** A 1.2
   replica passes `IGNORE` over, and cannot read a snapshot or `DUMP` holding
   a series that has it (tag 17).
+- **Time series that came from 1.1: run `TS.CREATERULE` again for each
+  compaction rule.** 1.1 keeps a rule on its source alone, and since
+  1.2.1 a rule counts where its destination names its source (#593). A
+  series written by 1.1 shows `rules []` in `TS.INFO`, and its destination
+  gets new buckets once `TS.CREATERULE src dst AGGREGATION ...` is run
+  again on the master; the command replicates. Buckets that close before
+  that are not computed afterwards.
 - **A script whose `KEYS` carry several hash tags is held to them (#871).**
   With `lua-parallel-scripts yes` (the default), such a script now runs
   beside other commands, and a key it touches that carries none of its
@@ -812,6 +821,73 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dataset digest lets the replica continue without a full sync.
 
 ### Changed
+
+- **An atomic slot migration holds client writes on the source for a few
+  milliseconds at a time while it captures the slots.** The first cut
+  through the write stream attaches the tap and lists the keys' names: that
+  hold grows with the number of keys (119 ms for 524,288 keys). The values
+  are then copied in rounds of at most 1,024 keys or 4 ms, each with writes
+  held, and sent between rounds. One large key, or a time series with the
+  series its compaction rules link it to, is copied in one hold, and each
+  round's cut waits for the writes in flight (a long script lengthens it).
+  A write of a key not copied yet is in its copy; a write naming several
+  keys, some not copied yet, is left out and the keys it names are copied
+  again. Every round copies keys not copied yet, so they run out; once the
+  keys left stop going down for 8 rounds, or the keys copied again outlast
+  the others by 64 rounds, one last hold copies every key left.
+  `capture_pause_ms` in `CLUSTER MIGRATION STATUS` is the longest single
+  hold; `write_pause_ms` adds up every hold. 1 GB in one slot on an Azure
+  `Standard_D4s_v5`, longest hold of client writes, 1.2.2 / now: hashes
+  68 / 4 ms, sets 23 / 4, sorted sets 52 / 4, packed lists 36 / 4, plain
+  lists 21 / 4, strings 662 / 119 ms;
+  the source's peak RSS during the move stays within 80 MB of where it
+  starts (1.2.2: about 1 GB more). Method and numbers in
+  `benchmarks/1.3.0/migration-write-pause/`.
+
+- **Lists of elements over 1 KB take their elements' blocks from the value
+  slabs.** An element a list keeps in a block of its own (any element of a
+  list that holds one over 1,024 bytes) takes a block of the slabs' list
+  classes, up to 8 KiB, with its length kept in the list, where it was a
+  system allocation of its own. The system allocator's per-thread heaps
+  grow a page at a time, each step a system call under the process's
+  address-space lock: one for every two `LPUSH`es of 2 KB, which on many
+  threads is where the server's time went once hashes, sets and sorted sets
+  keep their members in the slabs too. `LPUSH`, `RPUSH` and `LPOP` of 2 KB
+  at pipeline 16 run 30-37 % faster than in 1.2.2 (8 vCPUs, 4 server
+  threads, fresh server; 13 % after 2 KB set members were written and
+  flushed, which 1.2.2's heaps reuse), and a list of ten 2 KB elements
+  takes 160 bytes less. These blocks are counted in INFO
+  `value_slab_pool_bytes`, with the lists' chunks. Loading a snapshot, a
+  `RESTORE` payload or a full sync refuses a list element over 512 MB, the
+  longest a command can push. `benchmarks/1.3.0/list-large-values`
+  has the method, the script and the numbers against 1.2.2.
+
+- **Writes to a vector index keep pace with KNN searches beside them
+  (#1183).** Two changes. `FT.SEARCH` without a KNN clause counts and pages
+  its matches from the postings when keys have a time to live: it looks for
+  keys past their time only among those that may be due before the next
+  horizon of the expiry lists, not every key with a time to live, so an
+  index whose documents are set to live an hour counts `LIMIT 0 0` from the
+  postings rather than reading, scoring and sorting every match. And with
+  no helper thread (`search-index-threads 0`, or `auto` below 8 CPUs), a
+  vector written by a command that holds the command gate alone (an `HSET`
+  in `MULTI`/`EXEC`, in a script that runs alone, or a single command that
+  takes the gate alone, as a replica applies some) waits in its graph's
+  backlog, where every search measures it, and that command's thread links
+  it into the graph once it has opened the gate again, before the command
+  replies, so other threads serve commands while it links. In a run of
+  scripts, where the gate stays closed between them, a vector is linked
+  where it is written. The commands, their replies, the AOF and the
+  replication stream are unchanged. octelium's
+  vector backend (`UpsertVectors`: `FT._LIST`, `MULTI` `HSET` `SET`
+  `PEXPIRE` `EXEC`, then a `LIMIT 0 0` count) on an Azure
+  `Standard_D8s_v5`, the server on vCPUs 0-1 (`--threads 2`, persistence
+  off), 100,000 384-d vectors in one HNSW index in 125 partitions, 64
+  searchers (`SearchVectors`: KNN 4 with a TAG filter, then `MGET`) and
+  upserts offered at 500 a second, 3 runs: 1,017-1,052 searches and 496-497
+  upserts a second (before: 439-443 and 279-281; Redis 8.12 1,666-1,679 and
+  498-499); at 2,000 offered, 805-817 and 526-533 (before: 424-434 and
+  275-276; Redis 720-738 and 656-659). Searches alone are unchanged.
 
 - **Replication: a replica with `appendfsync always` or
   `aof-ack-after-write yes` acknowledges an offset once its AOF holds the
@@ -2620,6 +2696,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     below half full). The index alone, its nodes as allocated: 20.3
     bytes a member added in order, 25.8 at random, 17.6 built whole.
 
+- **A sorted set of up to 64 members in the large form keeps their order in
+  one array.** A set whose members are longer than
+  `zset-max-listpack-value` (64 bytes) is in the large form (`OBJECT
+  ENCODING` `skiplist`) from its first such member; its index of the
+  members' order is now one array of `(score, entry)` pairs, 16 bytes a
+  member, up to 64 members, and the counted tree past that (a tree brought
+  down to 32 members is an array again). The tree's smallest form is 1,824
+  bytes whatever the set holds. Measured on an Azure D4s_v5, 100,000 keys,
+  RSS after the load, 1.2.2 / now: 10 members of 100 bytes 218 / 194 MiB,
+  one member of 100 bytes 70 / 51, 32 members 722 / 514, 10 members of
+  2,048 bytes 2,071 / 2,105. `ZADD`, `ZINCRBY`, `ZRANGE`, `ZRANK` and
+  `ZSCORE` at 100 bytes and 2 KB, pipeline 1 and 16, run at 0.98-1.04x of
+  their rate with the tree alone.
+  Replies, snapshots, the AOF and replication are unchanged. Method and
+  numbers: `benchmarks/1.3.0/zset-memory/`.
+
 - **Lists take about half the memory, short elements a fifth (#297).** A
   list's elements are kept end to end in chunks of up to 64, each element
   between two copies of its length (one byte each for an element shorter
@@ -3026,6 +3118,35 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with no fix released (7 low, 3 unrated).
 
 ### Fixed
+
+- **An HNSW KNN walks through the nodes of documents that left the index.**
+  A document that is deleted, unlinked, expired or written with another
+  vector leaves its node in the graph with its links, until the slot is
+  filled again or a compaction rebuilds the graph: a search goes on through
+  it and never returns it. When a slot is filled again, the nodes that
+  linked to it link to its nearest neighbour instead; a snapshot keeps each
+  link to such a node as a link to one of the live nodes it links to at
+  that layer (or reaches through others of these nodes), so that a graph
+  read back (at startup, or by a replica in a full sync) is walked the same
+  way. Documents written beside a group that later leaves, and linked
+  mostly through it, are found by a KNN, filtered or not. An unfiltered
+  search walks through at most four times its `EF_RUNTIME` (and at least
+  256) of these nodes, a filtered one at most its `EF_RUNTIME` (and at
+  least 64), outside its budget against a scan; a filtered search that
+  reaches that bound and holds fewer than K documents measures the
+  documents its filter lets in instead. A search whose entry point left
+  starts from it. A snapshot looks through each such node once a layer,
+  however many links lead to it, and reads only links for it: with 200,000
+  128-d vectors, 19% of them deleted, a `DEL` of an indexed document waits
+  on a `BGSAVE` at most some 210 ms on two cores, against 170-180 ms for a
+  graph written with these links dropped
+  (`benchmarks/1.3.0/knn-after-removal`).
+
+- **An HNSW graph is compacted whatever way its documents leave it.** The
+  compaction worker looks at the graphs every 500 ms and compacts one past
+  the thresholds a `DEL` asks for a compaction at (64 deleted nodes and a
+  fifth of the graph): documents that expire, leave the index's filter or
+  lose their vector field are counted as `DEL`ed ones are.
 
 - **`FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports the rows that
   reached the sort as `total_results` (#1130).** `LIMIT` and `SORTBY ...

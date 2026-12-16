@@ -1551,6 +1551,19 @@ fn plan_in(
     };
     let store = &store[db];
     let any_volatile = !volatile.is_empty();
+    // Each of them is set or unset in `ids`: a list is made a bitmap first
+    // where that costs less than a binary search (and a move) each.
+    if ids.is_list() {
+        let below = volatile
+            .iter()
+            .map(|&(_, id)| id)
+            .chain(ids.last())
+            .max()
+            .map_or(0, |id| id as usize + 1);
+        if ids.bitmap_pays(volatile.len(), below) {
+            ids.make_bitmap(below);
+        }
+    }
     for (key, id) in volatile {
         if exact {
             let matches = with_doc(store, def, &key, now, |fields, _| {
@@ -2112,19 +2125,26 @@ fn page_from_postings(
     let mut ids = plan.ids;
     let db = &ctx.store[*ctx.selected_db];
 
-    // Keys whose time to live has ended, which nothing has deleted yet.
-    let ttls: usize = db.iter().map(|shard| shard.ttl_count()).sum();
+    // Keys whose time to live has ended, which nothing has deleted yet. The
+    // lists are gone through only as far as a key may be due (`ttl_list`):
+    // keys set to live an hour, every document of the index among them, are
+    // not looked at. Where more would be looked at than there are matches,
+    // reading the documents costs less than going through the lists.
     let mut expired: Vec<crate::store::Key> = Vec::new();
-    if ttls > 0 {
-        // Reading the documents costs less than going through the lists.
-        if ttls > ids.count() {
-            return None;
-        }
+    if db.iter().any(|shard| !shard.holds_no_ttl()) {
         let now = crate::commands::helpers::now_ms();
+        let mut budget = ids.count();
         for shard in db.iter() {
-            if !shard.holds_no_ttl() {
-                expired.extend(shard.read().due(now, usize::MAX).0);
+            if shard.holds_no_ttl() {
+                continue;
             }
+            let map = shard.read();
+            let looks = map.due_looks(now);
+            if looks > budget {
+                return None;
+            }
+            budget -= looks;
+            expired.extend(map.due(now, usize::MAX).0);
         }
     }
     // And the keys an expiry has taken out of the store and not yet out of

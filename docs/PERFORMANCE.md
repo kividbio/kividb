@@ -1,13 +1,14 @@
 # Performance
 
-<a href="../assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.mp4">
-  <img src="../assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.webp" alt="KiviDB 1.2.0 against Garnet, Dragonfly, Redis, Redis Cluster and Valkey: throughput, latency, MSET, memory, snapshots and vector search" width="720">
+<a href="../assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.mp4">
+  <img src="../assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.webp" alt="KiviDB 1.3.0 against Garnet, Dragonfly, Redis and Valkey, and against 1.2.2: throughput and latency on bare metal, data types, memory, vector search and ingest, and slot migration" width="720">
 </a>
 
-*KiviDB 1.2.0 against Garnet, Dragonfly, Redis, Redis Cluster and Valkey. Click for the full-resolution video.*
+*KiviDB 1.3.0 against Garnet, Dragonfly, Redis and Valkey, and against 1.2.2. Click for the full-resolution video.*
 
 - [Bare metal](#bare-metal)
-- [The full suite, on Azure VMs](#the-full-suite-on-azure-vms)
+- [1.3.0 on Azure VMs](#130-on-azure-vms)
+- [The 1.2.0 suite, on Azure VMs](#the-120-suite-on-azure-vms)
 - [Memory of small sets](#memory-of-small-sets)
 - [Memory of small hashes](#memory-of-small-hashes)
 - [Memory of JSON documents](#memory-of-json-documents)
@@ -18,26 +19,116 @@
 
 ## Bare metal
 
-AWS Graviton3, November 2026: the server on a `c7gn.metal` confined to 32 cores, the load
-generator on a second `c7gn.metal` in the same placement group, one engine at a time,
-persistence off. memtier_benchmark, 10 million keys of 100 bytes, 30 s a run, the mean of
-two rounds; 300 connections pipelined, 1,200 without.
+AWS Graviton3: the server on a `c7gn.metal` confined to 32 cores, the load generator on a
+second `c7gn.metal` in the same placement group, one engine at a time, persistence off.
+memtier_benchmark, 10 million keys of 100 bytes, 30 s a run; 300 connections pipelined,
+1,200 without. KiviDB 1.3.0 and 1.2.2 (`--threads 32`) are the median of 12 rounds in
+December 2026; Garnet, Dragonfly and Redis are the November 2026 session on the same
+instance type, placement and commands.
 
-| | KiviDB 1.2.0 | Garnet 2.2.5 | Dragonfly 2.0.2 | Redis 8.10.3 |
-|---|---:|---:|---:|---:|
-| `GET`, pipeline 16 | **21.24M** | 20.82M | 9.31M | 2.36M |
-| `SET`, pipeline 16 | 17.79M | **20.27M** | 8.70M | 1.94M |
-| `GET`, no pipelining | 2.99M | 2.88M | **3.30M** | 1.47M |
-| `SET`, no pipelining | 3.22M | 3.07M | **3.37M** | 1.26M |
-| p99, `GET` / `SET` at pipeline 16 | **0.36 / 0.45 ms** | 0.67 / 0.80 ms | 0.88 / 1.02 ms | 2.29 / 2.72 ms |
-| Bytes a key, 10M keys of 100 B | 143 | | **134** | 178 |
+| | KiviDB 1.3.0 | KiviDB 1.2.2 | Garnet 2.2.5 | Dragonfly 2.0.2 | Redis 8.10.3 |
+|---|---:|---:|---:|---:|---:|
+| `GET`, pipeline 16 | 21.51M | **21.72M** | 20.51M | 9.01M | 2.39M |
+| `SET`, pipeline 16 | 18.69M | 19.01M | **20.05M** | 8.28M | 1.97M |
+| `GET`, no pipelining | **3.23M** | **3.23M** | 2.78M | 3.16M | 1.27M |
+| `SET`, no pipelining | **3.37M** | 3.33M | 2.89M | 3.20M | 1.24M |
+| p99, `GET` / `SET` at pipeline 16 | 0.36 / 0.45 ms | **0.36 / 0.42 ms** | 0.91 / 1.02 ms | 0.90 / 1.10 ms | 2.25 / 2.69 ms |
 
-Pipelined, KiviDB served 9.0× Redis's GETs and 9.2× its SETs, and more than twice
-Dragonfly's. Garnet was a close second on `GET` and ahead on pipelined `SET`; without
-pipelining Dragonfly was 5-10% ahead. Scripts and raw results:
-[kivi-benchmark](https://github.com/kividbio/kivi-benchmark).
+Pipelined, KiviDB 1.3.0 serves 9.0× Redis's GETs and 9.5× its SETs, and 2.4× and 2.3×
+Dragonfly's. Garnet is a close second on `GET` and ahead on pipelined `SET`. Without
+pipelining KiviDB and Dragonfly are level (those rows vary by 15% from round to round) and
+ahead of Garnet. 1.3.0 and 1.2.2 are level: 1.3.0 reads 1.0% under 1.2.2 on pipelined `GET`
+and 1.7% under on pipelined `SET`, where the rounds of each build spread over 5 to 7%.
+With its default worker count (30 on 32 cores) 1.3.0 serves 21.04M GETs and 17.75M SETs a
+second at pipeline 16. The harness, every round and the raw results:
+[benchmarks/1.3.0/release-checks/baremetal](../benchmarks/1.3.0/release-checks/baremetal/README.md).
 
-## The full suite, on Azure VMs
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/throughput-pipelined-dark.png">
+  <img src="../assets/benchmarks/1.3.0/throughput-pipelined-light.png" alt="Throughput on bare metal at pipeline 16, GET and SET" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/latency-p99-pipelined-dark.png">
+  <img src="../assets/benchmarks/1.3.0/latency-p99-pipelined-light.png" alt="p99 latency on bare metal at pipeline 16" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/throughput-unpipelined-dark.png">
+  <img src="../assets/benchmarks/1.3.0/throughput-unpipelined-light.png" alt="Throughput on bare metal without pipelining, GET and SET" width="720">
+</picture>
+
+## 1.3.0 on Azure VMs
+
+KiviDB 1.3.0 was measured in December 2026 against 1.2.2 on the same machines in the same
+session, and against Redis 8.10, Valkey 9.1, Dragonfly 2.0 and Garnet 2.2 where a check ran
+them. [benchmarks/1.3.0/REPORT.md](../benchmarks/1.3.0/REPORT.md) has every number and
+comparison; [benchmarks/1.3.0/release-checks](../benchmarks/1.3.0/release-checks/README.md)
+has the harnesses and raw results.
+
+| | KiviDB 1.3.0 | KiviDB 1.2.2 | Best other | Redis |
+|---|---|---|---|---|
+| `GET` 100 B, pipeline 16, D32s_v5 (the network path is the limit) | 5.70M ops/s | 5.66M | Redis Cluster 6.01M | 1.47M |
+| `SET` 100 B, pipeline 16, D32s_v5 (the network path is the limit) | 5.46M ops/s | 5.49M | Redis Cluster 5.94M | 1.14M |
+| `GET` 100 B, no pipelining, D32s_v5 | 1.37M ops/s | 1.33M | Garnet 1.37M | 0.89M |
+| `ZADD` 100 B, pipeline 16, D32ps_v5 | 4.09M ops/s | 3.75M | Dragonfly 3.08M | 185k |
+| `HSET` 100 B, pipeline 16, D32ps_v5 | 6.63M ops/s | 6.34M | Dragonfly 4.26M | 876k |
+| `INCR`, pipeline 16, D32ps_v5 | 8.42M ops/s | 8.04M | Dragonfly 5.14M | 1.70M |
+| Memory, 100k sorted sets of 10 members of 100 B | 193 MiB | 217 MiB | Dragonfly 160 MiB | 250 MiB |
+| Memory, 100k hashes of 10 fields of 2 KB | 2,080 MiB | 2,113 MiB | Valkey 2,492 MiB | 2,514 MiB |
+| Bytes per key, 10M keys of 100 B | 143.5 | 143.5 | Dragonfly 133.8 | 178.0 |
+| Load of a 30M x 1 KB snapshot | 85.6 s | 90.5 s | | |
+| Filtered vector search (h-and-m), 100 clients, ef 128 | 4,499 q/s | 4,388 q/s | | |
+| Vector search, glove-25, 100 clients, ef 128 | 50,698 q/s | 33,825 q/s | | |
+| Vector ingest, dbpedia-1M (upload and index) | 163.7 s | 232.2 s | | |
+| Memory held 45 s after deleting dbpedia-1M | 0.18 GiB | 10.61 GiB | | |
+| Slot migration, longest hold of client writes, 1 GB of hashes | 4 ms | 67-69 ms | | |
+
+Where KiviDB is behind: on the D32s_v5 VMs Redis Cluster (32 primaries) and Garnet serve more
+at pipeline 16; Garnet is ahead on `MSET` of 10 keys; Dragonfly stores 100-byte string keys
+and 100-byte sorted-set members in less memory, and Redis and Valkey store 100-byte hashes
+in less; against 1.2.2, RSS per key is 4 to 6% higher in the first million keys and the
+slowest write during `BGREWRITEAOF` is longer (272 ms against 225 ms).
+[Section 9 of the report](../benchmarks/1.3.0/REPORT.md#9-where-kividb-is-behind) lists every
+such row. These are cloud VMs, so absolute numbers are lower than on the
+[bare metal](#bare-metal) above.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/data-types-dark.png">
+  <img src="../assets/benchmarks/1.3.0/data-types-light.png" alt="HSET, ZADD and INCR at pipeline 16 against Dragonfly, Valkey and Redis" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/collection-memory-dark.png">
+  <img src="../assets/benchmarks/1.3.0/collection-memory-light.png" alt="Memory of 100,000 collections of ten 2 KB members" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/small-sorted-sets-dark.png">
+  <img src="../assets/benchmarks/1.3.0/small-sorted-sets-light.png" alt="Bytes a member in sorted sets of 100 members" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/vector-qps-recall-dark.png">
+  <img src="../assets/benchmarks/1.3.0/vector-qps-recall-light.png" alt="Vector search: queries per second against recall, 1.3.0 and 1.2.2" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/vector-ingest-dark.png">
+  <img src="../assets/benchmarks/1.3.0/vector-ingest-light.png" alt="Vector ingest and index build, 1.3.0 and 1.2.2" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/vector-memory-returned-dark.png">
+  <img src="../assets/benchmarks/1.3.0/vector-memory-returned-light.png" alt="Memory held after deleting one million vectors" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/migration-write-hold-dark.png">
+  <img src="../assets/benchmarks/1.3.0/migration-write-hold-light.png" alt="Slot migration: longest hold of client writes" width="720">
+</picture>
+
+## The 1.2.0 suite, on Azure VMs
 
 KiviDB 1.2.0 was measured in November 2026 on Azure VMs against Redis 8.10, Redis Cluster,
 Valkey 9.1, Dragonfly 2.0, Garnet 2.2 and kvrocks 2.17, each on the same machines in the same
