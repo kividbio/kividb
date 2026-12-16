@@ -5546,7 +5546,7 @@ fn rdb_read_set_with_ttls(r: &mut impl Read, type_id: u8) -> io::Result<Option<K
         crate::member_set::MemberSet::with_capacity(members.len()),
     );
     for (member, expires_at) in members {
-        if !inner.members.insert_bytes(&member) {
+        if !inner.members.insert_loaded(&member)? {
             return Err(rdb_invalid("duplicate set members"));
         }
         if expires_at != 0 {

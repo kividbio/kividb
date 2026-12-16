@@ -1692,7 +1692,7 @@ fn zunion(ctx: &mut Ctx) -> Vec<u8> {
 
     for (idx, key_bytes) in cmd[2..2 + num_keys].iter().enumerate() {
         let key: &[u8] = key_bytes;
-        let snapshot = match read_zset_snapshot(ctx, key) {
+        let snapshot = match read_zset_snapshot(ctx, key, true) {
             Ok(Some(s)) => s,
             Ok(None) => continue, // missing key contributes nothing to union
             Err(e) => return e,
@@ -1749,7 +1749,7 @@ fn zunionstore(ctx: &mut Ctx) -> Vec<u8> {
     let mut result: ahash::AHashMap<Vec<u8>, f64> = ahash::AHashMap::new();
     for (idx, key_bytes) in cmd[3..3 + num_keys].iter().enumerate() {
         let key: &[u8] = key_bytes;
-        let snapshot = match read_zset_snapshot(ctx, key) {
+        let snapshot = match read_zset_snapshot(ctx, key, false) {
             Ok(Some(s)) => s,
             Ok(None) => continue,
             Err(e) => return e,
@@ -1799,7 +1799,7 @@ fn zinter(ctx: &mut Ctx) -> Vec<u8> {
     let mut absent = false;
     for key_bytes in &cmd[2..2 + num_keys] {
         let key: &[u8] = key_bytes;
-        match read_zset_snapshot(ctx, key) {
+        match read_zset_snapshot(ctx, key, true) {
             Ok(Some(s)) => snapshots.push(s),
             Ok(None) => absent = true,
             Err(e) => return e,
@@ -1855,7 +1855,7 @@ fn zinterstore(ctx: &mut Ctx) -> Vec<u8> {
     let mut absent = false;
     for key_bytes in &cmd[3..3 + num_keys] {
         let key: &[u8] = key_bytes;
-        match read_zset_snapshot(ctx, key) {
+        match read_zset_snapshot(ctx, key, false) {
             Ok(Some(s)) => snapshots.push(s),
             Ok(None) => absent = true,
             Err(e) => return e,
@@ -1913,7 +1913,7 @@ fn zintercard(ctx: &mut Ctx) -> Vec<u8> {
     let mut absent = false;
     for key_bytes in &cmd[2..2 + num_keys] {
         let key: &[u8] = key_bytes;
-        match read_zset_snapshot(ctx, key) {
+        match read_zset_snapshot(ctx, key, true) {
             Ok(Some(s)) => snapshots.push(s),
             Ok(None) => absent = true,
             Err(e) => return e,
@@ -1968,7 +1968,7 @@ fn zdiff(ctx: &mut Ctx) -> Vec<u8> {
     let mut snapshots: Vec<Option<std::collections::BTreeMap<Vec<u8>, f64>>> = Vec::new();
     for key_bytes in &cmd[2..2 + num_keys] {
         let key: &[u8] = key_bytes;
-        match read_zset_snapshot(ctx, key) {
+        match read_zset_snapshot(ctx, key, true) {
             Ok(s) => snapshots.push(s),
             Err(e) => return e,
         }
@@ -2023,7 +2023,7 @@ fn zdiffstore(ctx: &mut Ctx) -> Vec<u8> {
     let mut snapshots: Vec<Option<std::collections::BTreeMap<Vec<u8>, f64>>> = Vec::new();
     for key_bytes in &cmd[3..3 + num_keys] {
         let key: &[u8] = key_bytes;
-        match read_zset_snapshot(ctx, key) {
+        match read_zset_snapshot(ctx, key, false) {
             Ok(s) => snapshots.push(s),
             Err(e) => return e,
         }
@@ -2447,54 +2447,74 @@ fn zrangestore(ctx: &mut Ctx) -> Vec<u8> {
 
 /// Read a SortedSetInner snapshot out of the store for a given key.
 /// Returns None if key doesn't exist, Err if wrong type.
+///
+/// A set with member TTLs whose members are due is settled first where
+/// this node removes them (`set_card::due_first`): the shard's lock let go,
+/// the members removed and their `SREM` sent ahead of this command, and the
+/// key read again. Then a reader (`hide`) is shown the members this node
+/// does not hide; a command that stores what it reads (`hide` false) takes
+/// every member, as a replica or an AOF replay applying it finds the set.
 fn read_zset_snapshot(
     ctx: &Ctx,
     key: &[u8],
+    hide: bool,
 ) -> Result<Option<std::collections::BTreeMap<Vec<u8>, f64>>, Vec<u8>> {
     let db_ref = &ctx.store[*ctx.selected_db];
     let shard = store::get_shard(db_ref, key);
-    let map = read_lock!(shard);
-
-    match map.get(key) {
-        None => {
-            crate::stats::record_miss();
-            Ok(None)
+    let mut settled = false;
+    loop {
+        let map = read_lock!(shard);
+        // `None`: the set is to be settled first.
+        let read = match map.get(key) {
+            None => {
+                crate::stats::record_miss();
+                Some(Ok(None))
+            }
+            Some(ValueRef::SortedSet(zs)) => {
+                crate::stats::record_hit();
+                // Clone member→score into a plain BTreeMap for manipulation.
+                // We use Vec<u8> keys here (not Arc) since we're working with
+                // owned data outside the lock — the lock is dropped after
+                // this block.
+                let inner = zs.read();
+                let snapshot: std::collections::BTreeMap<Vec<u8>, f64> = inner
+                    .iter_unordered()
+                    .map(|(k, v)| (k.as_ref().to_vec(), v))
+                    .collect();
+                Some(Ok(Some(snapshot)))
+            }
+            Some(ValueRef::Set(set)) => Some(Ok(Some({
+                crate::stats::record_hit();
+                set.read()
+                    .iter()
+                    .map(|member| (member.as_ref().to_vec(), 1.0))
+                    .collect()
+            }))),
+            Some(ValueRef::SetEx(set)) if !settled && super::set_card::due_first(ctx, set) => None,
+            Some(ValueRef::SetEx(set)) => Some(Ok(Some({
+                crate::stats::record_hit();
+                let inner = set.read();
+                let now = crate::types::field_now();
+                inner
+                    .members
+                    .iter()
+                    .filter(|member| !hide || !inner.hides(member, now))
+                    .map(|member| (member.as_ref().to_vec(), 1.0))
+                    .collect()
+            }))),
+            Some(_) => Some(Err({
+                crate::stats::record_hit();
+                resp_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            })),
+        };
+        drop(map);
+        match read {
+            Some(read) => return read,
+            None => {
+                settled = true;
+                super::set_card::expire_members(ctx, &[key]);
+            }
         }
-        Some(ValueRef::SortedSet(zs)) => {
-            crate::stats::record_hit();
-            // Clone member→score into a plain BTreeMap for manipulation.
-            // We use Vec<u8> keys here (not Arc) since we're working with owned
-            // data outside the lock — the lock is dropped after this block.
-            let inner = zs.read();
-            let snapshot: std::collections::BTreeMap<Vec<u8>, f64> = inner
-                .iter_unordered()
-                .map(|(k, v)| (k.as_ref().to_vec(), v))
-                .collect();
-            Ok(Some(snapshot))
-        }
-        Some(ValueRef::Set(set)) => Ok(Some({
-            crate::stats::record_hit();
-            set.read()
-                .iter()
-                .map(|member| (member.as_ref().to_vec(), 1.0))
-                .collect()
-        })),
-        // Without the members due that this node does not show.
-        Some(ValueRef::SetEx(set)) => Ok(Some({
-            crate::stats::record_hit();
-            let inner = set.read();
-            let now = crate::types::field_now();
-            inner
-                .members
-                .iter()
-                .filter(|member| !inner.hides(member, now))
-                .map(|member| (member.as_ref().to_vec(), 1.0))
-                .collect()
-        })),
-        Some(_) => Err({
-            crate::stats::record_hit();
-            resp_error("WRONGTYPE Operation against a key holding the wrong kind of value")
-        }),
     }
 }
 

@@ -8,6 +8,8 @@
 //
 // The I/O model is the platform's own unless `KIVIDB_TEST_IO_MODEL` says.
 #![allow(dead_code)]
+// Plain threads: a test is no pinned worker.
+#![allow(clippy::disallowed_methods)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -455,6 +457,40 @@ fn assert_same(master: &mut Conn, replica: &mut Conn, keys: &[String]) {
     }
 }
 
+/// With the sweep off, a set for each store command with a member past its
+/// time and still held, then `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE` and
+/// `SORT ... STORE` over it: each stores the two members left. The names of
+/// the sets and of what was stored; the sweep is on again after.
+fn store_over_due(c: &mut Conn, prefix: &str) -> Vec<String> {
+    assert_eq!(c.cmd(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]).s(), "OK");
+    let names = ["zunion", "zinter", "zdiff", "sort"];
+    for name in names {
+        let src = format!("{prefix}due:{name}");
+        assert_eq!(c.cmd(&["SADD", &src, "a", "b", "c"]).i(), 3);
+        assert_eq!(
+            c.cmd(&["SPEXPIRE", &src, "1", "MEMBERS", "1", "a"]),
+            arr(&[1])
+        );
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let mut keys = Vec::new();
+    for name in names {
+        let src = format!("{prefix}due:{name}");
+        let dst = format!("{prefix}stored:{name}");
+        let stored = match name {
+            "zunion" => c.cmd(&["ZUNIONSTORE", &dst, "1", &src]),
+            "zinter" => c.cmd(&["ZINTERSTORE", &dst, "1", &src]),
+            "zdiff" => c.cmd(&["ZDIFFSTORE", &dst, "1", &src]),
+            _ => c.cmd(&["SORT", &src, "ALPHA", "STORE", &dst]),
+        };
+        assert_eq!(stored.i(), 2, "{name}");
+        keys.push(src);
+        keys.push(dst);
+    }
+    assert_eq!(c.cmd(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]).s(), "OK");
+    keys
+}
+
 /// Sets of each encoding with member deadlines at `far` and after, made
 /// every way there is; their names.
 fn fixture(c: &mut Conn, prefix: &str, far: u64) -> Vec<String> {
@@ -858,7 +894,7 @@ fn a_replica_holds_the_same_members_and_deadlines() {
     assert_same(&mut m, &mut r, &keys);
 
     keys.extend(fixture(&mut m, "live:", far + 100));
-    let short = unix_ms_now() + 300;
+    let short = unix_ms_now() + 3_000;
     for i in 0..20 {
         let key = format!("short:{i}");
         assert_eq!(m.cmd(&["SADD", &key, "a", "b", "c"]).i(), 3);
@@ -924,6 +960,64 @@ fn a_replica_holds_the_same_members_and_deadlines() {
     );
     assert_same(&mut m, &mut r, &keys);
     assert_eq!(state(&mut r, "short:7"), "set [\"c@-1\"]");
+
+    // Store commands over a set with a member past its time that the
+    // master still holds (no sweep): the master removes it first, and the
+    // replica stores the same.
+    keys.extend(store_over_due(&mut m, ""));
+    assert_same(&mut m, &mut r, &keys);
+
+    // A replica scans and samples the set as it holds it, and leaves out
+    // the members past their time that its master has not removed yet.
+    assert_eq!(m.cmd(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]).s(), "OK");
+    let many: Vec<String> = (0..300).map(|i| format!("m{i}")).collect();
+    let mut sadd = vec!["SADD", "scan:big"];
+    sadd.extend(many.iter().map(String::as_str));
+    assert_eq!(m.cmd(&sadd).i(), 300);
+    assert_eq!(
+        m.cmd(&[
+            "SPEXPIRE", "scan:big", "1", "MEMBERS", "3", "m0", "m1", "m2"
+        ]),
+        arr(&[1, 1, 1])
+    );
+    keys.push("scan:big".to_string());
+    wait_caught_up(&mut m, &mut r);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(r.cmd(&["OBJECT", "ENCODING", "scan:big"]).s(), "hashtable");
+    assert_eq!(r.cmd(&["SCARD", "scan:big"]).i(), 297);
+    let (mut cursor, mut seen, mut pages) = ("0".to_string(), Vec::new(), 0);
+    loop {
+        let page = r.cmd(&["SSCAN", "scan:big", &cursor, "COUNT", "10"]);
+        let page = page.arr();
+        cursor = page[0].s().to_string();
+        seen.extend(page[1].arr().iter().map(|m| m.s().to_string()));
+        pages += 1;
+        if cursor == "0" {
+            break;
+        }
+    }
+    assert!(pages > 1, "one page");
+    seen.sort();
+    seen.dedup();
+    let mut live: Vec<String> = many[3..].to_vec();
+    live.sort();
+    assert_eq!(seen, live);
+    let hidden = |m: &V| ["m0", "m1", "m2"].contains(&m.s());
+    for _ in 0..50 {
+        assert!(!hidden(&r.cmd(&["SRANDMEMBER", "scan:big"])));
+    }
+    let picks = r.cmd(&["SRANDMEMBER", "scan:big", "-1000"]);
+    assert_eq!(picks.arr().len(), 1000);
+    assert!(!picks.arr().iter().any(hidden));
+    let distinct = r.cmd(&["SRANDMEMBER", "scan:big", "290"]);
+    assert_eq!(distinct.arr().len(), 290);
+    assert!(!distinct.arr().iter().any(hidden));
+    assert_eq!(r.cmd(&["SRANDMEMBER", "scan:big", "1000"]).arr().len(), 297);
+    assert_eq!(m.cmd(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]).s(), "OK");
+    wait_until("the sweep to take the members", 30, || {
+        m.cmd(&["SCARD", "scan:big"]).i() == 297
+    });
+    assert_same(&mut m, &mut r, &keys);
 
     // A partial resync: the replica shut down cleanly (it saves its
     // dataset and where it was), writes made meanwhile, and started again.
@@ -1023,6 +1117,28 @@ fn deadlines_come_back_from_the_aof_a_rewrite_and_a_snapshot() {
     let mut c = server.conn();
     assert_eq!(states(&mut c, &keys), before, "after the rewrite");
 
+    // Store commands over a set with a member past its time and still
+    // held (no sweep): the AOF holds the removal ahead of each, so the
+    // replay stores the same.
+    let stored = store_over_due(&mut c, "aof:");
+    let digests = |c: &mut Conn| -> Vec<V> {
+        stored
+            .iter()
+            .map(|key| c.cmd(&["DEBUG", "DIGEST-VALUE", key]))
+            .collect()
+    };
+    let before = (states(&mut c, &stored), digests(&mut c));
+    assert_eq!(c.cmd(&["SET", "last", "3"]).s(), "OK");
+    std::thread::sleep(Duration::from_millis(1_500));
+    server.kill();
+    server.restart();
+    let mut c = server.conn();
+    assert_eq!(
+        (states(&mut c, &stored), digests(&mut c)),
+        before,
+        "after the AOF replay of the stores"
+    );
+
     let mut plain = Server::start(&[]);
     let mut c = plain.conn();
     let keys = fixture(&mut c, "", far);
@@ -1033,6 +1149,47 @@ fn deadlines_come_back_from_the_aof_a_rewrite_and_a_snapshot() {
     let mut c = plain.conn();
     assert_eq!(states(&mut c, &keys), before, "after the snapshot");
     assert_eq!(c.cmd(&["OBJECT", "ENCODING", "small"]).s(), "listpackex");
+}
+
+/// A set given its first member TTL while a reader that took it before
+/// still reads it: the reader reads every member.
+#[test]
+fn a_reader_reads_every_member_of_a_set_given_its_first_ttl_meanwhile() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    let mut reader = server.conn();
+    let many: Vec<String> = (0..5_000).map(|i| format!("m{i}")).collect();
+    for key in ["plain", "s", "t"] {
+        let mut sadd = vec!["SADD", key];
+        sadd.extend(many.iter().map(String::as_str));
+        assert_eq!(c.cmd(&sadd).i(), 5_000);
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (reads, turns) = std::thread::scope(|scope| {
+        let reads = scope.spawn(|| {
+            let mut reads = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let got = reader.cmd(&["SINTER", "s", "t"]).arr().len();
+                assert_eq!(got, 5_000, "SINTER after {reads} reads");
+                reads += 1;
+            }
+            reads
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut turns = 0u64;
+        while Instant::now() < deadline && !reads.is_finished() {
+            // Plain again, then its first member TTL.
+            assert_eq!(c.cmd(&["COPY", "plain", "s", "REPLACE"]).i(), 1);
+            assert_eq!(
+                c.cmd(&["SPEXPIRE", "s", "100000", "MEMBERS", "1", "m0"]),
+                arr(&[1])
+            );
+            turns += 1;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        (reads.join().expect("the reader"), turns)
+    });
+    assert!(reads > 10 && turns > 10, "{reads} reads, {turns} turns");
 }
 
 /// `COPY`, `RENAME` and `MIGRATE` carry each member's deadline.

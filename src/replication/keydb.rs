@@ -2,9 +2,10 @@
 //!
 //! - `EXPIREMEMBER`, `EXPIREMEMBERAT` and `PEXPIREMEMBERAT`: a TTL for one
 //!   member of a hash, set or sorted set. A hash field's is applied as the
-//!   field's TTL (`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`). A set's
-//!   or sorted set's member has no TTL here: the link is closed rather than
-//!   carry on without it.
+//!   field's TTL (`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`), a set
+//!   member's as the member's (`SEXPIRE`, `SPEXPIRE`, `SEXPIREAT`,
+//!   `SPEXPIREAT`). A sorted set's member has no TTL here: the link is
+//!   closed rather than carry on without it.
 //! - `RREPLAY <uuid> <commands> <db> <stamp>`: every write of a master in
 //!   active replication (`active-replica yes`), wrapped, and wrapped again
 //!   for each master of the mesh it went through. It is not followed: the
@@ -53,9 +54,14 @@ fn named(cmd: &[Vec<u8>], name: &[u8]) -> bool {
 pub(crate) enum Translated {
     /// Applied as it is (a form KeyDB refuses itself, and never sends).
     AsIs(Vec<Vec<u8>>),
-    /// A member TTL, as the hash-field command that sets it here. A key that
-    /// is not a hash (`WRONGTYPE`) ends the link: `what` says why.
-    MemberTtl { command: Vec<Vec<u8>>, what: String },
+    /// A member TTL, as the hash-field command that sets it here, and as the
+    /// set-member one, for a key that is not a hash (`WRONGTYPE`). A key
+    /// that is neither ends the link: `what` says why.
+    MemberTtl {
+        command: Vec<Vec<u8>>,
+        set_command: Vec<Vec<u8>>,
+        what: String,
+    },
 }
 
 /// KeyDB's member TTL commands as the hash-field ones. `RREPLAY` is refused.
@@ -69,31 +75,41 @@ pub(crate) fn translate(cmd: Vec<Vec<u8>>) -> Result<Translated, Unfollowable> {
     }
     let name = cmd.first().map(|c| c.to_ascii_uppercase());
     let unit = cmd.get(4).map(|u| u.to_ascii_lowercase());
-    let verb: &[u8] = match (name.as_deref(), cmd.len(), unit.as_deref()) {
-        (Some(b"EXPIREMEMBER"), 4, _) | (Some(b"EXPIREMEMBER"), 5, Some(b"s")) => b"HEXPIRE",
-        (Some(b"EXPIREMEMBER"), 5, Some(b"ms")) => b"HPEXPIRE",
-        (Some(b"EXPIREMEMBERAT"), 4, _) => b"HEXPIREAT",
-        (Some(b"PEXPIREMEMBERAT"), 4, _) => b"HPEXPIREAT",
+    let (verb, set_verb): (&[u8], &[u8]) = match (name.as_deref(), cmd.len(), unit.as_deref()) {
+        (Some(b"EXPIREMEMBER"), 4, _) | (Some(b"EXPIREMEMBER"), 5, Some(b"s")) => {
+            (b"HEXPIRE", b"SEXPIRE")
+        }
+        (Some(b"EXPIREMEMBER"), 5, Some(b"ms")) => (b"HPEXPIRE", b"SPEXPIRE"),
+        (Some(b"EXPIREMEMBERAT"), 4, _) => (b"HEXPIREAT", b"SEXPIREAT"),
+        (Some(b"PEXPIREMEMBERAT"), 4, _) => (b"HPEXPIREAT", b"SPEXPIREAT"),
         _ => return Ok(Translated::AsIs(cmd)),
     };
-    let command = vec![
-        verb.to_vec(),
-        cmd[1].clone(),
-        cmd[3].clone(),
-        b"FIELDS".to_vec(),
-        b"1".to_vec(),
-        cmd[2].clone(),
-    ];
+    let with = |verb: &[u8], word: &[u8]| {
+        vec![
+            verb.to_vec(),
+            cmd[1].clone(),
+            cmd[3].clone(),
+            word.to_vec(),
+            b"1".to_vec(),
+            cmd[2].clone(),
+        ]
+    };
+    let command = with(verb, b"FIELDS");
+    let set_command = with(set_verb, b"MEMBERS");
     let what = format!(
-        "KeyDB's {} gave the member {} of {} its own TTL, and {} is not a hash: KiviDB keeps \
-         no TTLs for set or sorted-set members, and following on without it would keep the \
-         member after KeyDB deletes it",
+        "KeyDB's {} gave the member {} of {} its own TTL, and {} is not a hash or a set: \
+         KiviDB keeps no TTLs for sorted-set members, and following on without it would keep \
+         the member after KeyDB deletes it",
         String::from_utf8_lossy(&cmd[0]),
         String::from_utf8_lossy(&cmd[2]),
         String::from_utf8_lossy(&cmd[1]),
         String::from_utf8_lossy(&cmd[1]),
     );
-    Ok(Translated::MemberTtl { command, what })
+    Ok(Translated::MemberTtl {
+        command,
+        set_command,
+        what,
+    })
 }
 
 #[cfg(test)]
@@ -124,6 +140,26 @@ mod tests {
             Translated::MemberTtl { command, .. } => command,
             Translated::AsIs(cmd) => panic!("not rewritten: {cmd:?}"),
         };
+        let set = |cmd: &[&str]| match translate(args(cmd)).unwrap() {
+            Translated::MemberTtl { set_command, .. } => set_command,
+            Translated::AsIs(cmd) => panic!("not rewritten: {cmd:?}"),
+        };
+        assert_eq!(
+            set(&["EXPIREMEMBER", "s", "m", "10"]),
+            args(&["SEXPIRE", "s", "10", "MEMBERS", "1", "m"])
+        );
+        assert_eq!(
+            set(&["EXPIREMEMBER", "s", "m", "1500", "ms"]),
+            args(&["SPEXPIRE", "s", "1500", "MEMBERS", "1", "m"])
+        );
+        assert_eq!(
+            set(&["EXPIREMEMBERAT", "s", "m", "4102444800"]),
+            args(&["SEXPIREAT", "s", "4102444800", "MEMBERS", "1", "m"])
+        );
+        assert_eq!(
+            set(&["PEXPIREMEMBERAT", "s", "m", "4102444800000"]),
+            args(&["SPEXPIREAT", "s", "4102444800000", "MEMBERS", "1", "m"])
+        );
         assert_eq!(
             one(&["EXPIREMEMBER", "h", "f", "10"]),
             args(&["HEXPIRE", "h", "10", "FIELDS", "1", "f"])

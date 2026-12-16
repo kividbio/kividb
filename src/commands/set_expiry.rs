@@ -101,6 +101,21 @@ fn found(value: Option<ValueRef<'_>>) -> Result<Found, Vec<u8>> {
     }
 }
 
+/// The members of the plain set `set`, for the set with member TTLs that
+/// takes its place, under its shard's write lock: moved out when only the
+/// keyspace and the caller hold `set`, copied when a reader that took it
+/// under the shard lock and let the lock go holds it too, so that reader
+/// still reads every member.
+pub(crate) fn members_to_move(set: &Arc<RwLock<MemberSet>>) -> MemberSet {
+    // One reference is the keyspace's, one the caller's; under the shard's
+    // write lock no other can be taken from the keyspace.
+    if Arc::strong_count(set) <= 2 {
+        std::mem::take(&mut *set.write())
+    } else {
+        set.read().clone()
+    }
+}
+
 /// The plain set `set` at `key` made one with member TTLs, in place: its
 /// members moved into it, under the shard's write lock `map`.
 fn upgrade(
@@ -108,7 +123,7 @@ fn upgrade(
     key: &[u8],
     set: &Arc<RwLock<MemberSet>>,
 ) -> Arc<RwLock<SetInner>> {
-    let members = std::mem::take(&mut *set.write());
+    let members = members_to_move(set);
     let ex = shared_ex(SetInner::from_members(members));
     map.insert(key, KiviDBValue::SetEx(Arc::clone(&ex)));
     ex

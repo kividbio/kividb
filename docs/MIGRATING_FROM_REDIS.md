@@ -153,14 +153,14 @@ What the RDB reader takes from Redis:
   instead, or recreate them.
 - **Dragonfly and KeyDB.** Their RDB files (Dragonfly: `SAVE RDB`) and
   `DUMP` payloads load, including hash field TTLs (Dragonfly's `HSETEX` and
-  `FIELDEXPIRE`, KeyDB's `EXPIREMEMBER` on a hash) and Dragonfly's JSON
-  documents. KiviDB can replicate from a KeyDB primary, but not from one
+  `FIELDEXPIRE`, KeyDB's `EXPIREMEMBER` on a hash), set member TTLs
+  (Dragonfly's `SADDEX`, KeyDB's `EXPIREMEMBER` on a set) and Dragonfly's
+  JSON documents. KiviDB can replicate from a KeyDB primary, but not from one
   in active replication (`active-replica yes`): the link ends at its first
-  `RREPLAY`, saying so; move that data by RDB file or with `MIGRATE`. Set
-  and sorted-set members with their own TTLs in Dragonfly's or KeyDB's form
-  (Dragonfly's `SADDEX`, KeyDB's `EXPIREMEMBER` on a set or sorted set) are
-  not read, so the file, or the replication link, is refused with the key
-  named. Save Dragonfly's file with `--compression_mode=0`: its
+  `RREPLAY`, saying so; move that data by RDB file or with `MIGRATE`.
+  Sorted-set members with their own TTLs (KeyDB's `EXPIREMEMBER` on a
+  sorted set) are not read, so the file, or the replication link, is
+  refused with the key named. Save Dragonfly's file with `--compression_mode=0`: its
   compressed blocks aren't read. Dragonfly's own `.dfs` snapshot format
   isn't read. KeyDB's `DUMP` leaves member TTLs out, so `RESTORE` and
   `MIGRATE` from KeyDB can't carry them: move hashes with field TTLs by

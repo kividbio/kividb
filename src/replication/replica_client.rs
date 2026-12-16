@@ -2833,17 +2833,22 @@ impl ReplicationApplyEnv {
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::replication::keydb::{self, Translated};
         // What KeyDB sends that Redis does not: member TTLs (`EXPIREMEMBER`),
-        // applied as hash-field TTLs, and `RREPLAY`, refused. Any other
-        // command is applied as it is, with nothing done first.
+        // applied as hash-field TTLs, or set-member TTLs on a set, and
+        // `RREPLAY`, refused. Any other command is applied as it is, with
+        // nothing done first.
         let (cmd, member_ttl) = if keydb::is_keydb_command(&cmd) {
             match keydb::translate(cmd)? {
                 Translated::AsIs(cmd) => (cmd, None),
-                Translated::MemberTtl { command, what } => (command, Some(what)),
+                Translated::MemberTtl {
+                    command,
+                    set_command,
+                    what,
+                } => (command, Some((set_command, what))),
             }
         } else {
             (cmd, None)
         };
-        let out = self.execute_applied(
+        let mut out = self.execute_applied(
             cmd,
             store,
             repl_state,
@@ -2857,10 +2862,26 @@ impl ReplicationApplyEnv {
             watch_registry,
             peer_addr,
         );
-        if let Some(what) = member_ttl
+        if let Some((set_command, what)) = member_ttl
             && out.starts_with(b"-WRONGTYPE")
         {
-            return Err(Box::new(keydb::Unfollowable(what)));
+            out = self.execute_applied(
+                set_command,
+                store,
+                repl_state,
+                index_store,
+                dict_store,
+                wait_table,
+                ts_index,
+                config,
+                compaction_tx,
+                selected_db,
+                watch_registry,
+                peer_addr,
+            );
+            if out.starts_with(b"-WRONGTYPE") {
+                return Err(Box::new(keydb::Unfollowable(what)));
+            }
         }
         if !out.is_empty() && out[0] == b'-' {
             let tail = out.len().min(512);

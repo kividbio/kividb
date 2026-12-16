@@ -29,7 +29,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `DUMP` payloads keep each member's TTL under a new type tag, which
   earlier versions refuse; a set without member TTLs keeps the plain set format.
   Redis 8.12 files, full syncs and `DUMP` payloads with such sets (RDB types
-  34 and 35) are read, TTLs included. Plain sets take no more memory.
+  34 and 35) are read, TTLs included, and so are Dragonfly's `SADDEX` sets
+  and KeyDB's `EXPIREMEMBER` on a set member, in a file or a replication
+  stream. Plain sets take no more memory.
 
 ### Changed
 

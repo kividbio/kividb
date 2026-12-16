@@ -30,16 +30,20 @@ use crate::commands::glob_redis::Glob;
 use crate::resp::write::{resp_array, resp_bulk, resp_bulk_str};
 
 /// The `SSCAN` reply for a set held as a table: the next cursor, then the
-/// members of the page that match `pattern`.
+/// members of the page that match `pattern`. A member `hidden` says readers
+/// do not see is left out.
 pub fn sscan_reply<A: Memory>(
     set: &CollectionTable<Members, A>,
     cursor: u64,
     count: usize,
     pattern: Option<&Glob>,
+    hidden: impl Fn(&[u8]) -> bool,
 ) -> Vec<u8> {
     let mut items = Vec::new();
     let next = scan_members(set, cursor, count, pattern, |member| {
-        items.push(resp_bulk(member));
+        if !hidden(member) {
+            items.push(resp_bulk(member));
+        }
     });
     page_reply(next, items)
 }
@@ -300,7 +304,7 @@ mod tests {
     fn a_cursor_past_48_bits_ends_the_scan_and_an_old_one_goes_on() {
         let set = set_of(1_000);
         assert_eq!(
-            sscan_reply(&set, 1 << 48, 10, None),
+            sscan_reply(&set, 1 << 48, 10, None, |_| false),
             b"*2\r\n$1\r\n0\r\n*0\r\n"
         );
         // A cursor from today's form is a 48-bit position: the scan goes on

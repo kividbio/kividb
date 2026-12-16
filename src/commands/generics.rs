@@ -1737,6 +1737,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // ── Collect elements ───────────────────────────────────────────────
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
+            // A set with member TTLs whose members are due is settled first
+            // where this node removes them: the members removed, and their
+            // `SREM` sent, ahead of this command.
+            let due = matches!(
+                read_lock!(shard).get(key),
+                Some(ValueRef::SetEx(s)) if super::set_card::due_first(ctx, s)
+            );
+            if due {
+                super::set_card::expire_members(ctx, &[key]);
+            }
             let map = read_lock!(shard);
             let missing = !map.contains_key(key);
 
@@ -1766,15 +1776,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 None => vec![], // ← don't return, just give empty vec
                 Some(ValueRef::List(l)) => l.read().iter().map(|e| e.to_shared()).collect(),
                 Some(ValueRef::Set(s)) => s.read().iter().map(|m| m.to_shared()).collect(),
-                // Without the members due that this node does not show, as
-                // in Redis 8.12.
+                // A reply leaves out the members due that this node does
+                // not show, as in Redis 8.12. `STORE` takes every member, as
+                // a replica or an AOF replay applying it finds the set.
                 Some(ValueRef::SetEx(s)) => {
                     let inner = s.read();
                     let now = crate::types::field_now();
                     inner
                         .members
                         .iter()
-                        .filter(|m| !inner.hides(m, now))
+                        .filter(|m| store_dst.is_some() || !inner.hides(m, now))
                         .map(|m| m.to_shared())
                         .collect()
                 }

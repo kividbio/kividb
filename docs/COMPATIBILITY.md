@@ -502,11 +502,11 @@ other files:
   limit. `TDIGEST.MERGE` needs read permission on its sources and write
   permission on its destination (Redis takes read
   permission on the destination for write). See [COMMANDS.md](../COMMANDS.md).
-- Sorted-set members can't have their own TTLs, and set member TTLs are
-  read only in Redis 8.12's form. A Dragonfly file with a `SADDEX` set, or a
-  KeyDB file or stream with `EXPIREMEMBER` on a set or sorted-set member, is
-  refused, naming the key. Hash field TTLs from
-  either load. Dragonfly's Bloom, Cuckoo, count-min and top-k keys and its
+- Sorted-set members can't have their own TTLs. Set member TTLs load from
+  Redis 8.12's form, a Dragonfly file's `SADDEX` set, and a KeyDB file's or
+  stream's `EXPIREMEMBER` on a set member; a KeyDB file or stream with
+  `EXPIREMEMBER` on a sorted-set member is refused, naming the key. Hash
+  field TTLs from either load. Dragonfly's Bloom, Cuckoo, count-min and top-k keys and its
   compressed snapshot blocks are refused (save with `--compression_mode=0`).
 - KiviDB can't be a replica of a KeyDB primary in active replication
   (`active-replica yes`): the link ends at its first `RREPLAY`, saying so.

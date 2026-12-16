@@ -42,6 +42,60 @@ impl<'a> Members<'a> {
             _ => return None,
         })
     }
+
+    /// The members of `value` as the set holds them, read-locked, those
+    /// this node does not show included (`hides` tells them); `None` for a
+    /// value that is not a set.
+    fn whole(value: ValueRef<'a>) -> Option<Self> {
+        Some(match value {
+            ValueRef::Set(s) => Members::Plain(s.read()),
+            ValueRef::SetEx(s) => Members::Ex(s.read()),
+            _ => return None,
+        })
+    }
+
+    /// Whether `member` is one a reader is not shown at `now`.
+    #[inline]
+    fn hides(&self, member: &[u8], now: crate::types::FieldDeadline) -> bool {
+        match self {
+            Members::Ex(set) => set.hides(member, now),
+            Members::Plain(_) | Members::Live(_) => false,
+        }
+    }
+
+    /// How many members a reader is not shown at `now`.
+    fn hidden(&self, now: crate::types::FieldDeadline) -> usize {
+        match self {
+            Members::Ex(set) => set.members.len() - set.shown_len(now),
+            Members::Plain(_) | Members::Live(_) => 0,
+        }
+    }
+
+    /// A member picked at random among those shown, `hidden` of the set's
+    /// being not shown: drawn from the whole set until one is shown, and
+    /// picked in one pass over the set when draws keep landing on hidden
+    /// ones.
+    fn random_shown(
+        &self,
+        hidden: usize,
+        now: crate::types::FieldDeadline,
+        rng: &mut impl rand::Rng,
+    ) -> Option<crate::member_set::Member<'_>> {
+        if hidden == 0 {
+            return self.random(rng);
+        }
+        if hidden >= self.len() {
+            return None;
+        }
+        for _ in 0..64 {
+            let member = self.random(rng)?;
+            if !self.hides(&member, now) {
+                return Some(member);
+            }
+        }
+        use rand::seq::IteratorRandom;
+        self.iter().filter(|m| !self.hides(m, now)).choose(rng)
+    }
 }
 
 impl std::ops::Deref for Members<'_> {
@@ -681,31 +735,43 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         return again(ctx, name, &[key]);
                     }
                     Some(value @ (ValueRef::Set(_) | ValueRef::SetEx(_))) => {
-                        let inner = Members::of(value).expect("a set"); // read-only — no removal
+                        // Read-only, no removal. Picks are made from the set
+                        // as it is held; a member due that this node does
+                        // not show yet is passed over where it comes up.
+                        let inner = Members::whole(value).expect("a set");
+                        let now = field_now();
+                        let hidden = inner.hidden(now);
                         let mut rng = rand::thread_rng();
                         crate::stats::record_hit();
                         match count {
                             None => {
-                                return Some(match inner.random(&mut rng) {
+                                return Some(match inner.random_shown(hidden, now, &mut rng) {
                                     Some(member) => resp_bulk(&member),
                                     None => resp_null_bulk(),
                                 });
                             }
                             // A count: that many distinct members, or all of them.
                             Some(n) if n >= 0 => {
+                                let n = n as usize;
+                                let mut picked =
+                                    inner.random_distinct(n.saturating_add(hidden), &mut rng);
+                                if hidden > 0 {
+                                    picked.retain(|m| !inner.hides(m, now));
+                                    if picked.len() > n {
+                                        use rand::seq::SliceRandom;
+                                        picked.shuffle(&mut rng);
+                                        picked.truncate(n);
+                                    }
+                                }
                                 return Some(resp_array(
-                                    inner
-                                        .random_distinct(n as usize, &mut rng)
-                                        .iter()
-                                        .map(|member| resp_bulk(member))
-                                        .collect(),
+                                    picked.iter().map(|member| resp_bulk(member)).collect(),
                                 ));
                             }
                             // A negative count: that many picks, each from the
                             // whole set, so a member may come up more than once.
                             Some(n) => {
                                 let picks = n.unsigned_abs();
-                                let len = inner.len();
+                                let len = inner.len() - hidden;
                                 if len == 0 {
                                     return Some(resp_array(vec![]));
                                 }
@@ -715,14 +781,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                                         picks,
                                         ceiling,
                                         |out| {
-                                            let member = inner.random(&mut rng).expect("not empty");
+                                            let member = inner
+                                                .random_shown(hidden, now, &mut rng)
+                                                .expect("not empty");
                                             random_picks::push_bulk(out, &member);
                                         },
                                     ));
                                 }
                                 let mut copy = random_picks::Elements::with_capacity(len);
                                 for member in inner.iter() {
-                                    copy.add(|out| random_picks::push_bulk(out, &member));
+                                    if hidden == 0 || !inner.hides(&member, now) {
+                                        copy.add(|out| random_picks::push_bulk(out, &member));
+                                    }
                                 }
                                 (copy, picks)
                             }
@@ -845,7 +915,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     Dest::Plain(s) => {
                         // Its first member with a deadline: the set is made
                         // one with member TTLs, under its shard's lock.
-                        let members = std::mem::take(&mut *s.write());
+                        let members = super::set_expiry::members_to_move(&s);
                         let mut inner = SetInner::from_members(members);
                         let added = inner.members.insert_bytes(member);
                         let retimed = set_deadline(&mut inner);
@@ -1110,7 +1180,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         .pattern
                         .as_deref()
                         .map(crate::commands::glob_redis::Glob::new);
-                    let inner = Members::of(value).expect("a set");
+                    // The set as it is held, so that a cursor names a place in
+                    // the same table on every page; a member due that this
+                    // node does not show yet is left out of the page it is on.
+                    let inner = Members::whole(value).expect("a set");
+                    let now = field_now();
+                    let hides = |member: &[u8]| inner.hides(member, now);
                     // A table (#764) gives the cursor itself: a page reads
                     // its own groups, and `COUNT` is the hint it is in Redis
                     // (#770). A cursor from the scan of the earlier form
@@ -1122,6 +1197,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                             cursor,
                             options.count,
                             pattern.as_ref(),
+                            hides,
                         ));
                     }
                     // An array or a block comes back whole, as Redis returns
@@ -1143,7 +1219,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     );
                     let items: Vec<Vec<u8>> = page
                         .into_iter()
-                        .filter(|m| pattern.as_ref().is_none_or(|glob| glob.matches(m)))
+                        .filter(|m| {
+                            !hides(m) && pattern.as_ref().is_none_or(|glob| glob.matches(m))
+                        })
                         .map(|m| resp_bulk(&m))
                         .collect();
 
