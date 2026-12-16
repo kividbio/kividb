@@ -5493,7 +5493,7 @@
         "summary": "Moves the highest- or lowest-scoring members, or the members in a range of scores, from one sorted set to another, with their scores. Deletes the source if its last member moved.",
         "complexity": "O(log(N) + K*(log(N)+log(M))), N and M being the sizes of the source and the destination and K how many members move.",
         "group": "sorted_set",
-        "since": "8.12.0",
+        "since": "",
         "arguments": [
             {
                 "name": "source",
@@ -5552,7 +5552,7 @@
         "summary": "Moves the highest- or lowest-scoring members from one sorted set to another, with their scores, waiting until the source has them. Deletes the source if its last member moved.",
         "complexity": "O(K*(log(N)+log(M))), K being how many members move and N and M the sizes of the source and the destination.",
         "group": "sorted_set",
-        "since": "8.12.0",
+        "since": "",
         "arguments": [
             {
                 "name": "source",
@@ -5596,7 +5596,7 @@
         "summary": "Moves the members named from one sorted set to another, with their scores, only those the destination lacks (NX) or has (XX) if asked. Deletes the source if its last member moved.",
         "complexity": "O(K*(log(N)+log(M))), K being how many members are named and N and M the sizes of the source and the destination.",
         "group": "sorted_set",
-        "since": "8.12.0",
+        "since": "",
         "arguments": [
             {
                 "name": "source",

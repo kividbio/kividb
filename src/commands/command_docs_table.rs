@@ -3603,7 +3603,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("BZMOVE", Docs {
         summary: "Moves the highest- or lowest-scoring members from one sorted set to another, with their scores, waiting until the source has them. Deletes the source if its last member moved.",
-        since: "8.12.0",
+        since: "",
         group: "sorted-set",
         complexity: "O(K*(log(N)+log(M))), K being how many members move and N and M the sizes of the source and the destination.",
         module: None,
@@ -37209,7 +37209,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("ZMOVE", Docs {
         summary: "Moves the highest- or lowest-scoring members, or the members in a range of scores, from one sorted set to another, with their scores. Deletes the source if its last member moved.",
-        since: "8.12.0",
+        since: "",
         group: "sorted-set",
         complexity: "O(log(N) + K*(log(N)+log(M))), N and M being the sizes of the source and the destination and K how many members move.",
         module: None,
@@ -37345,7 +37345,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("ZMOVEMEMBER", Docs {
         summary: "Moves the members named from one sorted set to another, with their scores, only those the destination lacks (NX) or has (XX) if asked. Deletes the source if its last member moved.",
-        since: "8.12.0",
+        since: "",
         group: "sorted-set",
         complexity: "O(K*(log(N)+log(M))), K being how many members are named and N and M the sizes of the source and the destination.",
         module: None,
