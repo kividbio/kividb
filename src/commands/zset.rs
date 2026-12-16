@@ -3526,10 +3526,10 @@ mod move_tests {
         words.iter().map(|w| w.as_bytes().to_vec()).collect()
     }
 
-    fn run<T>(
-        parse: fn(&[&[u8]], bool) -> Result<T, Vec<u8>>,
-        text: &[&str],
-    ) -> Result<T, String> {
+    fn run<T, F>(parse: F, text: &[&str]) -> Result<T, String>
+    where
+        F: Fn(&[&[u8]], bool) -> Result<T, Vec<u8>>,
+    {
         let owned = words(text);
         let cmd: Vec<&[u8]> = owned.iter().map(|w| w.as_slice()).collect();
         parse(&cmd, false).map_err(|e| String::from_utf8_lossy(&e).trim_end().to_string())
