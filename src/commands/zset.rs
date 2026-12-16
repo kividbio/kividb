@@ -3352,21 +3352,14 @@ fn choose(
 /// Move what `pick` takes from `source` to `destination`. `Ok(None)` when
 /// nothing moves (no source, the same key, nothing chosen), with both keys
 /// as they were. `Err` is the reply for a key of another type, found
-/// before anything moves.
-///
-/// `same_key_first`: `source == destination` is answered before the keys
-/// are looked at (`ZMOVEMEMBER`); otherwise a source of another type is an
-/// error first.
+/// before anything moves. A source of another type is an error also when
+/// the destination is the same key.
 fn move_members(
     ctx: &Ctx,
     source: &[u8],
     destination: &[u8],
     pick: &Pick,
-    same_key_first: bool,
 ) -> Result<Option<Moved>, Vec<u8>> {
-    if same_key_first && source == destination {
-        return Ok(None);
-    }
     let db = *ctx.selected_db;
     crate::commands::helpers::lazy_expire_key(ctx.store, db, source);
     let Some(source_set) = zset_at(ctx, source)? else {
@@ -3467,7 +3460,7 @@ fn zmove(ctx: &mut Ctx) -> Vec<u8> {
         Err(e) => return e,
     };
     let (source, destination) = (ctx.cmd[1], ctx.cmd[2]);
-    let result = move_members(ctx, source, destination, &pick, false);
+    let result = move_members(ctx, source, destination, &pick);
     move_reply(ctx, source, destination, &pick, result).unwrap_or_else(resp_null_array)
 }
 
@@ -3479,7 +3472,7 @@ fn zmovemember(ctx: &mut Ctx) -> Vec<u8> {
         Err(e) => return e,
     };
     let (source, destination) = (ctx.cmd[1], ctx.cmd[2]);
-    let result = move_members(ctx, source, destination, &pick, true);
+    let result = move_members(ctx, source, destination, &pick);
     move_reply(ctx, source, destination, &pick, result).unwrap_or_else(resp_null_array)
 }
 
@@ -3505,7 +3498,7 @@ fn bzmove(ctx: &mut Ctx) -> Vec<u8> {
         &keys,
         blocking::timeout_from_secs(timeout),
         |ctx, _| {
-            let result = move_members(ctx, &source, &destination, &pick, false);
+            let result = move_members(ctx, &source, &destination, &pick);
             let moved = result.as_ref().is_ok_and(|moved| moved.is_some());
             let reply = match move_reply(ctx, &source, &destination, &pick, result) {
                 // The destination of another type is an error whenever it is

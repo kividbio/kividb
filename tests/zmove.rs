@@ -533,9 +533,13 @@ fn zmovemember_errors_match_redis() {
             .starts_with("WRONGTYPE")
     );
     assert_eq!(zrange(&mut c, "zmm3:s"), ["a", "1"]);
-    // The same key is checked before the key is looked at.
+    // The same key: a source of another type is still refused.
+    assert!(c
+        .cmd(&["ZMOVEMEMBER", "zmm3:str", "zmm3:str", "MEMBERS", "1", "a"])
+        .err()
+        .starts_with("WRONGTYPE"));
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm3:str", "zmm3:str", "MEMBERS", "1", "a"]),
+        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:s", "MEMBERS", "1", "a"]),
         V::Nil
     );
 }
