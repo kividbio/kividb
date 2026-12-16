@@ -31,5 +31,9 @@
     "ZMOVEMEMBER": {
         "arity": -6,
         "why": "Not in Valkey. ZMOVEMEMBER source destination [NX | XX] MEMBERS n member [member ...] (src/commands/zset.rs zmovemember), as Redis 8.12 takes it."
+    },
+    "BITRANGEINTARRAY": {
+        "arity": -4,
+        "why": "Not in Valkey. BITRANGEINTARRAY key start end [BYTE|BIT] [LIMIT count] [ZEROS] (src/commands/bitmap.rs cmd_bitrangeintarray), as in Redis 8.12."
     }
 }

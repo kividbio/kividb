@@ -837,6 +837,56 @@
             }
         ]
     },
+    "BITRANGEINTARRAY": {
+        "summary": "Returns the offsets of the set bits in a range of a string, or of the clear bits with ZEROS.",
+        "complexity": "O(N + M), N being the number of bytes in the range and M the number of offsets returned. With LIMIT the scan stops after that many offsets, at the end of the byte in BYTE units.",
+        "group": "bitmap",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "start",
+                "type": "integer"
+            },
+            {
+                "name": "end",
+                "type": "integer"
+            },
+            {
+                "name": "unit",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "byte",
+                        "type": "pure-token",
+                        "token": "BYTE"
+                    },
+                    {
+                        "name": "bit",
+                        "type": "pure-token",
+                        "token": "BIT"
+                    }
+                ]
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "LIMIT",
+                "optional": true
+            },
+            {
+                "name": "zeros",
+                "type": "pure-token",
+                "token": "ZEROS",
+                "optional": true
+            }
+        ]
+    },
     "BLMOVEM": {
         "summary": "Moves several elements from one list to another, waiting until the source has them.",
         "complexity": "O(N), N being how many elements move.",

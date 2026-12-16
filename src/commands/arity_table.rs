@@ -35,6 +35,7 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("BITFIELD_RO", -2),
     ("BITOP", -4),
     ("BITPOS", -3),
+    ("BITRANGEINTARRAY", -4), // KiviDB's own
     ("BLMOVE", 6),
     ("BLMPOP", -5),
     ("BLPOP", -3),
