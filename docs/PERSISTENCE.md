@@ -6,9 +6,10 @@ KiviDB keeps its data on disk in two files in `dir`:
   A Redis `dump.rdb` in the same directory is read at startup if there is no
   `dump.kdb`: Redis's files up to 8.12 (RDB version 17), and Valkey 9.0's and
   9.1's. A file from a newer Redis is refused, naming its RDB version, and so
-  is one that holds a roaring bitmap or a set with member TTLs (Redis 8.12's
-  `bitmap` and `SPEXPIRE` sets), which KiviDB has no type for; the same holds
-  for a `RESTORE` of such a payload and for a full sync from such a master.
+  is one that holds a roaring bitmap (Redis 8.12's `bitmap`), which KiviDB
+  has no type for; the same holds for a `RESTORE` of such a payload and for
+  a full sync from such a master. Sets whose members have their own TTLs
+  (Redis 8.12's `SPEXPIRE`) are read with each member's TTL.
 * **`appendonly.aof`**, the append-only file (AOF), with `appendonly yes`
   (or `--aof`). It holds the writes made since the last snapshot, as
   commands.

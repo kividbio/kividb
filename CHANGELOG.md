@@ -17,6 +17,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `LIMIT` stops after that many offsets, in `BYTE` units once it has finished
   the byte, and `LIMIT 0` gives none. The replies and errors are Redis 8.12's,
   checked against `redis:8.12.0`.
+- **Set member TTLs (Redis 8.12, part of #1108).** `SEXPIRE`, `SPEXPIRE`,
+  `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
+  `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
+  errors, conditions (`NX`, `XX`, `GT`, `LT`; `MNX`, `MXX`, `KEEPTTL` for
+  `SADDEX`), keyspace events and `listpackex` encoding. A member past its
+  time is removed by the sweep, or by the next read on a master, and sent
+  on as an `SREM` (the set's `DEL` if it was the last); TTL changes reach
+  replicas and the AOF as absolute times. `SUNIONSTORE`, `SINTERSTORE`,
+  `SDIFFSTORE` and `SMOVE` carry member TTLs as Redis 8.12 does. Snapshots
+  and `DUMP` payloads keep each member's TTL under a new type tag, which
+  earlier versions refuse; a set without member TTLs keeps the plain set format.
+  Redis 8.12 files, full syncs and `DUMP` payloads with such sets (RDB types
+  34 and 35) are read, TTLs included. Plain sets take no more memory.
 
 ### Changed
 

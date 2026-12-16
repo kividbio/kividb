@@ -106,17 +106,14 @@ over, compare `DBSIZE` on both sides and spot-check a few keys of each type.
 What the RDB reader takes from Redis:
 
 - **Every core type:** strings, lists, sets, sorted sets, hashes (including
-  hash fields with their own TTLs, Redis 7.4+), and streams (Redis 7.0 to
-  8.12 encodings). Key expiry times come across too. Files, full syncs and
+  hash fields with their own TTLs, Redis 7.4+, and set members with their
+  own TTLs, Redis 8.12), and streams (Redis 7.0 to 8.12 encodings). Key expiry times come across too. Files, full syncs and
   `DUMP` payloads (`RESTORE`, `MIGRATE`) are read up to Redis 8.12's (RDB
   17).
 - **Not from Redis 8.12:** a roaring bitmap (`TYPE` `bitmap`, written while
-  `bitmap-default-roaring` is `yes`) and a set whose members have their own
-  TTLs (`SPEXPIRE`) are refused, naming the key: KiviDB has no roaring
-  bitmap type and keeps no TTLs for set members. Such a set keeps its
-  encoding in Redis after `SPERSIST` too. Before moving, rewrite a roaring
-  bitmap as a plain one (with `bitmap-default-roaring no`, set its bits into
-  a new key) and copy such a set into a new key with `SMEMBERS` and `SADD`.
+  `bitmap-default-roaring` is `yes`) is refused, naming the key: KiviDB has
+  no roaring bitmap type. Before moving, rewrite it as a plain one (with
+  `bitmap-default-roaring no`, set its bits into a new key).
   A Count-min sketch made with a `CELL_SIZE` other than 4, the default, is
   also refused.
 - **Valkey's files, full syncs and `DUMP` payloads**, Valkey 7.2 to 9.1,
@@ -160,10 +157,10 @@ What the RDB reader takes from Redis:
   documents. KiviDB can replicate from a KeyDB primary, but not from one
   in active replication (`active-replica yes`): the link ends at its first
   `RREPLAY`, saying so; move that data by RDB file or with `MIGRATE`. Set
-  and sorted-set members with their own TTLs
-  (Dragonfly's `SADDEX`, KeyDB's `EXPIREMEMBER` on a set or sorted set) have
-  no equivalent, so the file, or the replication link, is refused with the
-  key named. Save Dragonfly's file with `--compression_mode=0`: its
+  and sorted-set members with their own TTLs in Dragonfly's or KeyDB's form
+  (Dragonfly's `SADDEX`, KeyDB's `EXPIREMEMBER` on a set or sorted set) are
+  not read, so the file, or the replication link, is refused with the key
+  named. Save Dragonfly's file with `--compression_mode=0`: its
   compressed blocks aren't read. Dragonfly's own `.dfs` snapshot format
   isn't read. KeyDB's `DUMP` leaves member TTLs out, so `RESTORE` and
   `MIGRATE` from KeyDB can't carry them: move hashes with field TTLs by

@@ -17,11 +17,66 @@ use crate::read_lock;
 use crate::resp::write::*;
 use crate::store;
 use crate::store::ValueRef;
-use parking_lot::{RwLock, RwLockReadGuard};
+use crate::types::{FieldDeadline, SetInner};
+use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-pub(super) type Set = Arc<RwLock<MemberSet>>;
+/// A set as the set algebra reads it: a plain set, or one whose members may
+/// have TTLs, read through its members.
+#[derive(Clone)]
+pub(super) enum Set {
+    Plain(Arc<RwLock<MemberSet>>),
+    Ex(Arc<RwLock<SetInner>>),
+}
+
+impl From<Arc<RwLock<MemberSet>>> for Set {
+    fn from(set: Arc<RwLock<MemberSet>>) -> Self {
+        Set::Plain(set)
+    }
+}
+
+impl Set {
+    /// The members, read-locked.
+    pub(super) fn read(&self) -> MappedRwLockReadGuard<'_, MemberSet> {
+        match self {
+            Set::Plain(set) => RwLockReadGuard::map(set.read(), |members| members),
+            Set::Ex(set) => RwLockReadGuard::map(set.read(), |inner| &inner.members),
+        }
+    }
+
+    /// Where the set is: what its locks are ordered by.
+    fn addr(&self) -> usize {
+        match self {
+            Set::Plain(set) => Arc::as_ptr(set) as *const () as usize,
+            Set::Ex(set) => Arc::as_ptr(set) as *const () as usize,
+        }
+    }
+
+    fn same(&self, other: &Set) -> bool {
+        self.addr() == other.addr()
+    }
+
+    pub(super) fn has_ttls(&self) -> bool {
+        matches!(self, Set::Ex(set) if !set.read().expiries.is_empty())
+    }
+}
+
+/// The set a reader of `set` is shown: the set itself, or, when a member of
+/// it is due and this thread hides those (`SetInner::shown`), a copy of the
+/// others. A writer (`hide` false) reads every member: the commands that
+/// write remove the members due first where this node removes them, and
+/// elsewhere a write finds the set as it is, as it does on every replica.
+pub(super) fn set_of_ex(set: &Arc<RwLock<SetInner>>, hide: bool) -> Set {
+    if hide {
+        let inner = set.read();
+        let now = crate::types::field_now();
+        if inner.has_due(now) && !crate::field_expiry::due_fields_kept() {
+            return Set::Plain(Arc::new(RwLock::new(inner.live_members(now))));
+        }
+    }
+    Set::Ex(Arc::clone(set))
+}
 
 struct CardArgs<'a> {
     keys: &'a [&'a [u8]],
@@ -74,30 +129,163 @@ fn parse_args<'a>(cmd: &'a [&'a [u8]], allow_approx: bool) -> Result<CardArgs<'a
 /// is copied. A write of several keys takes the command gate alone (#729), so
 /// none can land between two of these lookups.
 pub(super) fn sets_at(ctx: &Ctx, keys: &[&[u8]]) -> Result<Vec<Option<Set>>, Vec<u8>> {
+    sets_at_for(ctx, keys, true)
+}
+
+/// [`sets_at`], for a reader (`hide`: members due left out, see
+/// [`set_of_ex`]) or for a write that stores what it reads.
+pub(super) fn sets_at_for(
+    ctx: &Ctx,
+    keys: &[&[u8]],
+    hide: bool,
+) -> Result<Vec<Option<Set>>, Vec<u8>> {
     let db = *ctx.selected_db;
     let mut out = Vec::with_capacity(keys.len());
     for raw in keys {
         let key: &[u8] = raw;
-        let gone = lazy_expire_on_read(ctx.store, db, key);
-        let shard = store::get_shard(&ctx.store[db], key);
-        match read_lock!(shard).get(key).filter(|_| !gone) {
-            None => {
-                crate::stats::record_miss();
-                out.push(None)
+        let mut settled = false;
+        loop {
+            let gone = lazy_expire_on_read(ctx.store, db, key);
+            let shard = store::get_shard(&ctx.store[db], key);
+            let settle = match read_lock!(shard).get(key).filter(|_| !gone) {
+                None => {
+                    crate::stats::record_miss();
+                    out.push(None);
+                    false
+                }
+                Some(ValueRef::Set(s)) => {
+                    crate::stats::record_hit();
+                    out.push(Some(Set::Plain(Arc::clone(s))));
+                    false
+                }
+                Some(ValueRef::SetEx(s)) if !settled && due_first(ctx, s) => true,
+                Some(ValueRef::SetEx(s)) => {
+                    crate::stats::record_hit();
+                    out.push(Some(set_of_ex(s, hide)));
+                    false
+                }
+                Some(_) => {
+                    crate::stats::record_hit();
+                    return Err(resp_error(
+                        "WRONGTYPE Operation against a key holding the wrong kind of value",
+                    ));
+                }
+            };
+            if !settle {
+                break;
             }
-            Some(ValueRef::Set(s)) => {
-                crate::stats::record_hit();
-                out.push(Some(Arc::clone(s)))
-            }
-            Some(_) => {
-                crate::stats::record_hit();
-                return Err(resp_error(
-                    "WRONGTYPE Operation against a key holding the wrong kind of value",
-                ));
-            }
+            // Its members due removed with no lock of its shard held, and
+            // the key looked at again.
+            settled = true;
+            expire_members(ctx, &[key]);
         }
     }
     Ok(out)
+}
+
+thread_local! {
+    /// Set while a set command runs again once the members due of its sets
+    /// are removed ([`due_first`]): what is due by then is not removed a
+    /// second time.
+    static AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the members of `set` due now are to be removed before the
+/// command looks at it: where this node removes them
+/// (`field_expiry::policy`), and once a command. Elsewhere a reader is
+/// shown the set without them ([`set_of_ex`]) and a write finds it as it is.
+#[inline]
+pub(super) fn due_first(ctx: &Ctx, set: &Arc<RwLock<SetInner>>) -> bool {
+    !AGAIN.get()
+        && set.read().has_due(crate::types::field_now())
+        && crate::field_expiry::policy(ctx.store) == crate::field_expiry::Policy::Expire
+}
+
+/// The members due of the sets at `keys` removed, as their deadlines remove
+/// them (`field_expiry::expire_due`, which propagates the `SREM`), with no
+/// lock of their shards held.
+#[cold]
+#[inline(never)]
+pub(super) fn expire_members(ctx: &Ctx, keys: &[impl AsRef<[u8]>]) {
+    let now = crate::types::field_now();
+    for key in keys {
+        crate::field_expiry::expire_due(
+            ctx.store,
+            ctx.index_store,
+            *ctx.selected_db,
+            key.as_ref(),
+            now,
+        );
+    }
+}
+
+/// The set command `name` run again, once the members due of the sets at
+/// `keys` are removed ([`expire_members`]). For a command that found one due
+/// with its locks held: it lets them go, and comes here.
+#[cold]
+#[inline(never)]
+pub(super) fn again(ctx: &mut Ctx, name: &str, keys: &[Vec<u8>]) -> Option<Vec<u8>> {
+    expire_members(ctx, keys);
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AGAIN.set(self.0);
+        }
+    }
+    let _reset = Reset(AGAIN.replace(true));
+    super::sets::handle(ctx, name)
+}
+
+/// How a stored set's members take their deadlines from the sets it is made
+/// of, as in Redis 8.12: `SUNIONSTORE` the latest a member has in any of
+/// them, `SINTERSTORE` the earliest, `SDIFFSTORE` the first set's. A member
+/// with no deadline in one set and one in another has that one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Merge {
+    Latest,
+    Earliest,
+    First,
+}
+
+/// The deadlines of the members of `result`, made of `sets` ([`Merge`]);
+/// `None` when no member of it has one, as when no set has member TTLs.
+pub(super) fn merged_deadlines(
+    sets: &[Option<Set>],
+    result: &MemberSet,
+    merge: Merge,
+) -> Option<crate::types::Expiries> {
+    if result.is_empty() || !sets.iter().flatten().any(Set::has_ttls) {
+        return None;
+    }
+    let handles: Vec<&Set> = match merge {
+        Merge::First => sets.first().into_iter().flatten().collect(),
+        _ => distinct(sets.iter().flatten()),
+    };
+    // Read-locked together, in address order (`distinct`).
+    let guards: Vec<RwLockReadGuard<'_, SetInner>> = handles
+        .iter()
+        .filter_map(|set| match set {
+            Set::Ex(set) => Some(set.read()),
+            Set::Plain(_) => None,
+        })
+        .collect();
+    let mut out = crate::types::Expiries::new();
+    result.for_each(|member| {
+        let mut at: Option<FieldDeadline> = None;
+        for set in &guards {
+            if let Some(this) = set.deadline(member) {
+                at = Some(match (at, merge) {
+                    (None, _) => this,
+                    (Some(at), Merge::Latest) => at.max(this),
+                    (Some(at), _) => at.min(this),
+                });
+            }
+        }
+        if let Some(at) = at {
+            out.insert(member, at);
+        }
+    });
+    (!out.is_empty()).then_some(out)
 }
 
 /// Each set once, in address order: the order their locks are taken in.
@@ -115,13 +303,13 @@ pub(super) fn sets_at(ctx: &Ctx, keys: &[&[u8]]) -> Result<Vec<Option<Set>>, Vec
 /// command waits for the first set before it holds any.
 fn distinct<'a>(sets: impl Iterator<Item = &'a Set>) -> Vec<&'a Set> {
     let mut out: Vec<&Set> = sets.collect();
-    out.sort_unstable_by_key(|set| Arc::as_ptr(set) as usize);
-    out.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    out.sort_unstable_by_key(|set| set.addr());
+    out.dedup_by(|a, b| a.same(b));
     out
 }
 
 /// Read guards on `sets`, in the order given: `distinct`'s, so address order.
-fn read_all<'a>(sets: &[&'a Set]) -> Vec<RwLockReadGuard<'a, MemberSet>> {
+fn read_all<'a>(sets: &[&'a Set]) -> Vec<MappedRwLockReadGuard<'a, MemberSet>> {
     sets.iter().map(|set| set.read()).collect()
 }
 
@@ -193,9 +381,7 @@ pub(super) fn diff_each(
     // The first set keeps its place as the one walked; the others are
     // deduplicated. A set minus itself is empty.
     let mut handles = distinct(sets[1..].iter().flatten());
-    let at = match handles.binary_search_by_key(&(Arc::as_ptr(first) as usize), |set| {
-        Arc::as_ptr(set) as usize
-    }) {
+    let at = match handles.binary_search_by_key(&first.addr(), |set| set.addr()) {
         Ok(_) => return 0,
         Err(at) => at,
     };
@@ -308,7 +494,7 @@ const TABLE_START: usize = 1024;
 fn union_card(sets: &[Option<Set>], limit: usize) -> usize {
     let mut sets: Vec<&Set> = sets.iter().flatten().collect();
     // One set (or the same one named repeatedly) needs no accumulator at all.
-    sets.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    sets.dedup_by(|a, b| a.same(b));
     if let [only] = sets.as_slice() {
         let len = only.read().len();
         return if limit > 0 { len.min(limit) } else { len };
@@ -339,7 +525,8 @@ pub(super) fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     let union = match name {
         "SUNIONCARD" => true,
         "SDIFFCARD" => false,
-        _ => return None,
+        // Member expiration, and `None` for a name no set command has.
+        _ => return super::set_expiry::handle(ctx, name),
     };
     if ctx.cmd.len() < 3 {
         return Some(resp_error(&format!(
@@ -368,9 +555,9 @@ mod tests {
     use super::*;
 
     fn set(members: &[&str]) -> Option<Set> {
-        Some(Arc::new(RwLock::new(
+        Some(Set::Plain(Arc::new(RwLock::new(
             members.iter().map(|m| Arc::from(m.as_bytes())).collect(),
-        )))
+        ))))
     }
 
     #[test]
@@ -472,8 +659,13 @@ mod tests {
     fn locks_are_taken_in_one_order() {
         // Two readers naming the same sets in opposite orders, with writers
         // queued on both, must not wait for each other.
-        let a = set(&["1", "2"]).unwrap();
-        let b = set(&["2", "3"]).unwrap();
+        let plain = |members: &[&str]| -> Arc<RwLock<MemberSet>> {
+            Arc::new(RwLock::new(
+                members.iter().map(|m| Arc::from(m.as_bytes())).collect(),
+            ))
+        };
+        let a = plain(&["1", "2"]);
+        let b = plain(&["2", "3"]);
         let handles: Vec<_> = (0..8)
             .map(|t| {
                 let (a, b) = (Arc::clone(&a), Arc::clone(&b));
@@ -481,7 +673,10 @@ mod tests {
                     for i in 0..2000 {
                         let (x, y) = if t % 2 == 0 { (&a, &b) } else { (&b, &a) };
                         if t % 4 < 2 {
-                            let sets = [Some(Arc::clone(x)), Some(Arc::clone(y))];
+                            let sets = [
+                                Some(Set::from(Arc::clone(x))),
+                                Some(Set::from(Arc::clone(y))),
+                            ];
                             assert!(inter_each(&sets, 0, |_| {}) >= 1);
                         } else {
                             x.write().insert(Arc::from(format!("w{t}-{i}").as_bytes()));

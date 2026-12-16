@@ -470,6 +470,16 @@ const FIRST: &[&str] = &[
     "SADD",
     "SREM",
     "SPOP",
+    "SADDEX",
+    "SEXPIRE",
+    "SPEXPIRE",
+    "SEXPIREAT",
+    "SPEXPIREAT",
+    "STTL",
+    "SPTTL",
+    "SEXPIRETIME",
+    "SPEXPIRETIME",
+    "SPERSIST",
     // Sorted sets
     "ZCARD",
     "ZRANGE",
@@ -1141,7 +1151,8 @@ mod tests {
             | "LPOP" | "RPOP" | "LSET" | "LINSERT" | "LREM" | "LTRIM"
             // Sets
             | "SCARD" | "SMEMBERS" | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN"
-            | "SADD" | "SREM" | "SPOP"
+            | "SADD" | "SREM" | "SPOP" | "SADDEX" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT"
+            | "SPEXPIREAT" | "STTL" | "SPTTL" | "SEXPIRETIME" | "SPEXPIRETIME" | "SPERSIST"
             // Sorted sets
             | "ZCARD" | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE"
             | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX" | "ZRANK" | "ZREVRANK" | "ZSCORE" | "ZMSCORE"

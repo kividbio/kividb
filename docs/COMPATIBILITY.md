@@ -178,6 +178,26 @@ other files:
 - `SMEMBERS`, `SSCAN`, `SINTER`, `SUNION`, `SDIFF`, `SPOP` and
   `SRANDMEMBER` give a `hashtable`'s members in no particular order, as in
   Redis, and the order is not the one 1.2.x gave.
+- Set members can have their own TTLs, as in Redis 8.12: `SEXPIRE`,
+  `SPEXPIRE`, `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
+  `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
+  errors and keyspace events (`sexpire`, `spersist`, `sexpired`, and `del`
+  when the last member goes). A small set with member TTLs is a
+  `listpackex`, as in Redis. `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE` and
+  `SMOVE` carry the TTLs as Redis 8.12 does. A set with no member TTLs
+  costs no more memory than before.
+- On a master, a read of a set (`SCARD`, `SMEMBERS`, `SISMEMBER` and the
+  others) first removes its members past their time, and sends each
+  removal on as an `SREM`, as KiviDB does for hash fields; Redis hides such
+  members from the read and leaves them until its sweep, so its `SCARD`
+  can count members a read does not show. A replica, and a master whose
+  writes are paused, hide them as Redis does.
+- Member TTL changes reach replicas and the AOF as absolute times
+  (`SPEXPIREAT`, `SADDEX ... PXAT`), without the `NX`/`XX`/`GT`/`LT`
+  condition, and a member set to a time already past as an `SREM`.
+- A snapshot writes a set none of whose members has a TTL left as a plain
+  set: after a restart its `OBJECT ENCODING` is `listpack` (or `intset`,
+  `hashtable`) where Redis keeps `listpackex`.
 
 **Hashes**
 - Small hashes are kept as Redis keeps them, and `OBJECT ENCODING` says so:
@@ -318,12 +338,11 @@ other files:
 - Redis's RDB files, full syncs and `DUMP` payloads are read up to Redis
   8.12's (RDB 17): `RESTORE` and `MIGRATE` from Redis 8.12 take what they
   take from Redis 8.10, in each encoding 8.12 writes (a large sorted set is
-  a `btree` there, and comes across as any sorted set). Two 8.12 types are
-  refused, with an error naming them, and no key is made: a roaring bitmap
-  (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`), and a set
-  whose members have their own TTLs (`SPEXPIRE`), as KiviDB keeps no TTLs
-  for set members. Such a set keeps its encoding after `SPERSIST`; copy it
-  on Redis with `SMEMBERS` and `SADD` into a new key to move it. A Count-min
+  a `btree` there, and comes across as any sorted set). A set whose
+  members have their own TTLs comes across with each member's TTL. One 8.12
+  type is refused, with an error naming it, and no key is made: a roaring
+  bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`).
+  A Count-min
   sketch made with `CELL_SIZE` is read when its counters are 4 bytes (the
   default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A
   file, full sync or payload from a newer Redis is refused, as Redis refuses
@@ -483,9 +502,10 @@ other files:
   limit. `TDIGEST.MERGE` needs read permission on its sources and write
   permission on its destination (Redis takes read
   permission on the destination for write). See [COMMANDS.md](../COMMANDS.md).
-- Set and sorted-set members can't have their own TTLs. A Dragonfly file
-  with a `SADDEX` set, or a KeyDB file or stream with `EXPIREMEMBER` on a set
-  or sorted-set member, is refused, naming the key. Hash field TTLs from
+- Sorted-set members can't have their own TTLs, and set member TTLs are
+  read only in Redis 8.12's form. A Dragonfly file with a `SADDEX` set, or a
+  KeyDB file or stream with `EXPIREMEMBER` on a set or sorted-set member, is
+  refused, naming the key. Hash field TTLs from
   either load. Dragonfly's Bloom, Cuckoo, count-min and top-k keys and its
   compressed snapshot blocks are refused (save with `--compression_mode=0`).
 - KiviDB can't be a replica of a KeyDB primary in active replication

@@ -539,6 +539,11 @@ pub fn allowed_when_out_of_memory(name: &str) -> bool {
             | "LTRIM"
             | "SREM"
             | "SPOP"
+            | "SEXPIRE"
+            | "SPEXPIRE"
+            | "SEXPIREAT"
+            | "SPEXPIREAT"
+            | "SPERSIST"
             | "HDEL"
             | "HGETDEL"
             | "HEXPIRE"
@@ -985,6 +990,7 @@ fn freeing_at_least(value: crate::store::ValueRef<'_>) -> usize {
         // Exact in every form: a large set's table counts what it holds
         // (#764), and a member of up to seven bytes takes no block at all.
         V::Set(set) => set.read().freeing_at_least(ELEMENT),
+        V::SetEx(set) => set.read().members.freeing_at_least(ELEMENT),
         V::SortedSet(zset) => zset.read().freeing_at_least(ELEMENT),
         // The graph too: its slots, nodes and links.
         V::VectorSet(set) => {

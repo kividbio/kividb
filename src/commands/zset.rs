@@ -2479,6 +2479,18 @@ fn read_zset_snapshot(
                 .map(|member| (member.as_ref().to_vec(), 1.0))
                 .collect()
         })),
+        // Without the members due that this node does not show.
+        Some(ValueRef::SetEx(set)) => Ok(Some({
+            crate::stats::record_hit();
+            let inner = set.read();
+            let now = crate::types::field_now();
+            inner
+                .members
+                .iter()
+                .filter(|member| !inner.hides(member, now))
+                .map(|member| (member.as_ref().to_vec(), 1.0))
+                .collect()
+        })),
         Some(_) => Err({
             crate::stats::record_hit();
             resp_error("WRONGTYPE Operation against a key holding the wrong kind of value")

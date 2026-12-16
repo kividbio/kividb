@@ -1,16 +1,67 @@
 use crate::commands::ctx::Ctx;
 use crate::commands::helpers::{applying_stream, integer_arg, lazy_expire_on_read};
 use crate::commands::random_picks;
-use crate::commands::set_card::{collect_set, diff_each, inter_each, sets_at, union_of};
+use crate::commands::set_card::{
+    Merge, Set, again, collect_set, diff_each, due_first, inter_each, merged_deadlines, sets_at,
+    sets_at_for, union_of,
+};
 use crate::keyspace_events::{KS_SET, notify};
-use crate::member_set::{MemberSet, after_write};
+use crate::member_set::{MemberSet, after_write, after_write_ex};
 use crate::resp::write::*;
 use crate::store;
 use crate::store::ValueRef;
-use crate::types::KiviDBValue;
+use crate::types::{Expiries, KiviDBValue, SetInner, field_now};
 use crate::{read_lock, write_lock};
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::sync::Arc;
+
+/// A set's members as a reader is shown them: a plain set's, or those of a
+/// set with member TTLs, less the members due that this node does not show
+/// (`SetInner::shown`): those are copied out of it only then.
+enum Members<'a> {
+    Plain(RwLockReadGuard<'a, MemberSet>),
+    Ex(RwLockReadGuard<'a, SetInner>),
+    Live(MemberSet),
+}
+
+impl<'a> Members<'a> {
+    /// The members of `value`, read-locked; `None` for a value that is not
+    /// a set.
+    fn of(value: ValueRef<'a>) -> Option<Self> {
+        Some(match value {
+            ValueRef::Set(s) => Members::Plain(s.read()),
+            ValueRef::SetEx(s) => {
+                let inner = s.read();
+                let now = field_now();
+                if inner.has_due(now) && !crate::field_expiry::due_fields_kept() {
+                    Members::Live(inner.live_members(now))
+                } else {
+                    Members::Ex(inner)
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl std::ops::Deref for Members<'_> {
+    type Target = MemberSet;
+
+    #[inline]
+    fn deref(&self) -> &MemberSet {
+        match self {
+            Members::Plain(set) => set,
+            Members::Ex(set) => &set.members,
+            Members::Live(set) => set,
+        }
+    }
+}
+
+/// Whether `member` is in `set` as a reader is shown it.
+#[inline]
+fn shows(set: &SetInner, member: &[u8], now: crate::types::FieldDeadline) -> bool {
+    !set.hides(member, now) && set.members.contains(member)
+}
 
 /// Effective protocol for the reply being built (honours `redis.setresp`).
 ///
@@ -54,9 +105,14 @@ fn set_reply(resp: u8, count: usize, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What a store command writes: the members, and their deadlines if any has
+/// one ([`merged_deadlines`]).
+type Stored = (MemberSet, Option<Expiries>);
+
 /// The members in the first set that are absent from all subsequent sets.
-fn set_diff(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
-    let sets = sets_at(ctx, key_args)?;
+fn set_diff(ctx: &Ctx, key_args: &[&[u8]]) -> Result<Stored, Vec<u8>> {
+    // A write reads the sets as they are (`set_card::sets_at_for`).
+    let sets = sets_at_for(ctx, key_args, false)?;
     let len = |set: &Option<crate::commands::set_card::Set>| {
         set.as_ref().map_or(0, |set| set.read().len())
     };
@@ -66,28 +122,40 @@ fn set_diff(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
     let at_least = sets[1..]
         .iter()
         .fold(bound, |left, set| left.saturating_sub(len(set)));
-    Ok(collect_set(bound, at_least, |each| {
+    let result = collect_set(bound, at_least, |each| {
         diff_each(&sets, 0, each);
-    }))
+    });
+    let deadlines = merged_deadlines(&sets, &result, Merge::First);
+    Ok((result, deadlines))
 }
 
 /// The members present in every set.
-fn set_inter(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
-    let sets = sets_at(ctx, key_args)?;
+fn set_inter(ctx: &Ctx, key_args: &[&[u8]]) -> Result<Stored, Vec<u8>> {
+    let sets = sets_at_for(ctx, key_args, false)?;
     let bound = sets
         .iter()
         .map(|set| set.as_ref().map_or(0, |set| set.read().len()))
         .min()
         .unwrap_or(0);
-    Ok(collect_set(bound, 0, |each| {
+    let result = collect_set(bound, 0, |each| {
         inter_each(&sets, 0, each);
-    }))
+    });
+    let deadlines = merged_deadlines(&sets, &result, Merge::Earliest);
+    Ok((result, deadlines))
 }
 
-/// All the distinct members of every set.
-fn set_union(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
-    let sets = sets_at(ctx, key_args)?;
-    Ok(union_of(&sets))
+/// All the distinct members of every set: for `SUNION`, as a reader is
+/// shown them, with no deadlines; for `SUNIONSTORE` (`store`), as they are,
+/// with theirs.
+fn set_union(ctx: &Ctx, key_args: &[&[u8]], store: bool) -> Result<Stored, Vec<u8>> {
+    let sets = sets_at_for(ctx, key_args, !store)?;
+    let result = union_of(&sets);
+    let deadlines = if store {
+        merged_deadlines(&sets, &result, Merge::Latest)
+    } else {
+        None
+    };
+    Ok((result, deadlines))
 }
 
 // ── store_set ─────────────────────────────────────────────────────────────────
@@ -104,20 +172,30 @@ fn set_union(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
 // counted in `used_memory`, and eviction counts only the values it evicts
 // itself as on their way back, so other clients' writes would meet the old
 // value and the new one together.
-fn store_set(ctx: &mut Ctx, dst_key: &[u8], set: MemberSet) {
+//
+// A result whose members have deadlines is stored as a set with member TTLs,
+// and its key watched for them (`field_expiry`).
+fn store_set(ctx: &mut Ctx, dst_key: &[u8], (set, deadlines): Stored) {
     let db = *ctx.selected_db;
     let db_ref = &ctx.store[db];
     let shard = store::get_shard(db_ref, dst_key);
-    let replaced = write_lock!(shard).insert_expiring(
-        dst_key,
-        KiviDBValue::Set(crate::member_set::shared(set)),
-        None,
-    );
+    let timed = deadlines.is_some();
+    let value = match deadlines {
+        None => KiviDBValue::Set(crate::member_set::shared(set)),
+        Some(expiries) => KiviDBValue::SetEx(crate::member_set::shared_ex(SetInner {
+            members: set,
+            expiries,
+        })),
+    };
+    let replaced = write_lock!(shard).insert_expiring(dst_key, value, None);
     if let Some(replaced) = replaced {
         let value = replaced.into_value_to_free();
         if crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             crate::lazyfree::release(value);
         }
+    }
+    if timed {
+        crate::field_expiry::track_key(ctx.store, db, dst_key);
     }
 }
 
@@ -158,8 +236,21 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 after_write(s, &mut inner);
                 added
             };
+            // A member there already keeps its deadline, as in Redis 8.12.
+            let insert_into_ex = |s: &Arc<RwLock<SetInner>>| {
+                let mut inner = s.write();
+                let added = insert(&mut inner.members);
+                after_write_ex(s, &mut inner);
+                added
+            };
+            let mut settle = false;
             let found = match read_lock!(shard).get(key) {
                 Some(ValueRef::Set(s)) => Some(insert_into(s)),
+                Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                    settle = true;
+                    None
+                }
+                Some(ValueRef::SetEx(s)) => Some(insert_into_ex(s)),
                 Some(_) => {
                     return Some(resp_error(
                         "WRONGTYPE Operation against a key holding the wrong kind of value",
@@ -167,6 +258,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 }
                 None => None,
             };
+            if settle {
+                // The members due go first, as in Redis 8.12.
+                let key = key.to_vec();
+                return again(ctx, name, &[key]);
+            }
             let added = match found {
                 Some(added) => added,
                 None => {
@@ -174,6 +270,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     // Looked for again: it may have been made since.
                     match map.get(key) {
                         Some(ValueRef::Set(s)) => insert_into(s),
+                        Some(ValueRef::SetEx(s)) => insert_into_ex(s),
                         Some(_) => {
                             return Some(resp_error(
                                 "WRONGTYPE Operation against a key holding the wrong kind of value",
@@ -220,6 +317,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     crate::stats::record_hit();
                     Some(resp_integer(s.read().len() as i64))
                 }
+                Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                    let key = key.to_vec();
+                    drop(map);
+                    again(ctx, name, &[key])
+                }
+                Some(ValueRef::SetEx(s)) => {
+                    crate::stats::record_hit();
+                    Some(resp_integer(s.read().shown_len(field_now()) as i64))
+                }
                 Some(_) => {
                     crate::stats::record_hit();
                     Some(resp_error(
@@ -250,6 +356,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Some(ValueRef::Set(s)) => {
                     let inner = s.read();
                     let found = inner.contains(member);
+                    crate::stats::record_hit();
+                    Some(resp_integer(found as i64))
+                }
+                Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                    let key = key.to_vec();
+                    drop(map);
+                    again(ctx, name, &[key])
+                }
+                Some(ValueRef::SetEx(s)) => {
+                    let found = shows(&s.read(), member, field_now());
                     crate::stats::record_hit();
                     Some(resp_integer(found as i64))
                 }
@@ -291,6 +407,21 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     crate::stats::record_hit();
                     Some(resp_array(results))
                 }
+                Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                    let key = key.to_vec();
+                    drop(map);
+                    again(ctx, name, &[key])
+                }
+                Some(ValueRef::SetEx(s)) => {
+                    let inner = s.read();
+                    let now = field_now();
+                    let results: Vec<Vec<u8>> = cmd[2..]
+                        .iter()
+                        .map(|m| resp_integer(shows(&inner, m, now) as i64))
+                        .collect();
+                    crate::stats::record_hit();
+                    Some(resp_array(results))
+                }
                 Some(_) => {
                     crate::stats::record_hit();
                     Some(resp_error(
@@ -318,8 +449,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     // (`shared.emptyset[c->resp]`), not an empty array.
                     Some(resp_set_for(reply_resp(ctx), vec![]))
                 }
-                Some(ValueRef::Set(s)) => {
-                    let inner = s.read();
+                Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                    let key = key.to_vec();
+                    drop(map);
+                    again(ctx, name, &[key])
+                }
+                Some(value @ (ValueRef::Set(_) | ValueRef::SetEx(_))) => {
+                    let inner = Members::of(value).expect("a set");
                     // Millions of members, on an io_uring worker: run again
                     // on a thread of its own, while this one serves its
                     // other connections (#762). Not in cluster mode
@@ -377,6 +513,23 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         }
                     }
                     after_write(s, &mut inner);
+                    drop(inner);
+                    if removed > 0 {
+                        notify(ctx.pubsub, *ctx.selected_db, KS_SET, "srem", key);
+                    }
+                    Some(resp_integer(removed))
+                }
+                // A member past its deadline that is still there is removed
+                // and counted, as in Redis 8.12, with its deadline.
+                Some(ValueRef::SetEx(s)) => {
+                    let mut inner = s.write();
+                    let mut removed = 0i64;
+                    for m in cmd.iter().skip(2) {
+                        if inner.remove(m) {
+                            removed += 1;
+                        }
+                    }
+                    after_write_ex(s, &mut inner);
                     drop(inner);
                     if removed > 0 {
                         notify(ctx.pubsub, *ctx.selected_db, KS_SET, "srem", key);
@@ -448,6 +601,40 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         Some(_) => Some(resp_set_for(resp, popped)),
                     }
                 }
+                Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                    let key = key.to_vec();
+                    drop(map);
+                    again(ctx, name, &[key])
+                }
+                Some(ValueRef::SetEx(s)) => {
+                    let mut inner = s.write();
+                    let mut rng = rand::thread_rng();
+                    let wanted = count.unwrap_or(1).min(inner.len());
+                    let mut popped: Vec<Vec<u8>> = Vec::with_capacity(wanted);
+                    // Their deadlines go with them.
+                    let mut taken: Vec<Vec<u8>> = Vec::with_capacity(wanted);
+                    while popped.len() < wanted {
+                        if !inner.members.pop_random_with(&mut rng, |member| {
+                            let member = member.to_vec();
+                            popped.push(resp_bulk(&member));
+                            taken.push(member);
+                        }) {
+                            break;
+                        }
+                    }
+                    for member in &taken {
+                        inner.expiries.remove(&member[..]);
+                    }
+                    after_write_ex(s, &mut inner);
+                    drop(inner);
+                    if !popped.is_empty() {
+                        notify(ctx.pubsub, *ctx.selected_db, KS_SET, "spop", key);
+                    }
+                    match count {
+                        None => Some(popped.pop().unwrap_or_else(resp_null_bulk)),
+                        Some(_) => Some(resp_set_for(resp, popped)),
+                    }
+                }
                 Some(_) => Some(resp_error(
                     "WRONGTYPE Operation against a key holding the wrong kind of value",
                 )),
@@ -488,8 +675,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                             Some(_) => resp_array(vec![]),
                         });
                     }
-                    Some(ValueRef::Set(s)) => {
-                        let inner = s.read(); // read-only — no removal
+                    Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                        let key = key.to_vec();
+                        drop(map);
+                        return again(ctx, name, &[key]);
+                    }
+                    Some(value @ (ValueRef::Set(_) | ValueRef::SetEx(_))) => {
+                        let inner = Members::of(value).expect("a set"); // read-only — no removal
                         let mut rng = rand::thread_rng();
                         crate::stats::record_hit();
                         match count {
@@ -567,55 +759,129 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let source =
                 match read_lock!(store::get_shard(db_ref, &src_key)).get(src_key.as_slice()) {
                     None => None,
-                    Some(ValueRef::Set(s)) => Some(Arc::clone(s)),
+                    Some(ValueRef::Set(s)) => Some(Set::Plain(Arc::clone(s))),
+                    Some(ValueRef::SetEx(s)) => Some(Set::Ex(Arc::clone(s))),
                     Some(_) => return Some(resp_error(WRONGTYPE)),
                 };
-            match read_lock!(store::get_shard(db_ref, &dst_key)).get(dst_key.as_slice()) {
-                None | Some(ValueRef::Set(_)) => {}
-                Some(_) => return Some(resp_error(WRONGTYPE)),
+            let dst_due =
+                match read_lock!(store::get_shard(db_ref, &dst_key)).get(dst_key.as_slice()) {
+                    None | Some(ValueRef::Set(_)) => false,
+                    Some(ValueRef::SetEx(s)) => due_first(ctx, s),
+                    Some(_) => return Some(resp_error(WRONGTYPE)),
+                };
+            if dst_due || matches!(&source, Some(Set::Ex(s)) if due_first(ctx, s)) {
+                // The members due of both go first, as in Redis 8.12: one
+                // due in the source is not moved.
+                drop(source);
+                return again(ctx, name, &[src_key, dst_key]);
             }
             let Some(source) = source else {
                 return Some(resp_integer(0));
             };
             if src_key == dst_key {
                 // Moving it to where it is: it is there or it is not.
-                return Some(resp_integer(source.read().contains(member) as i64));
+                let there = match &source {
+                    Set::Plain(s) => s.read().contains(member),
+                    Set::Ex(s) => shows(&s.read(), member, field_now()),
+                };
+                return Some(resp_integer(there as i64));
             }
-            {
-                let mut inner = source.write();
-                let removed = inner.remove(member);
-                after_write(&source, &mut inner);
-                if !removed {
-                    return Some(resp_integer(0));
+            // Taken out of the source with its deadline, which it has in the
+            // destination too, as in Redis 8.12: a member that has none there
+            // has none in the destination either.
+            let deadline = match &source {
+                Set::Plain(s) => {
+                    let mut inner = s.write();
+                    let removed = inner.remove(member);
+                    after_write(s, &mut inner);
+                    if !removed {
+                        return Some(resp_integer(0));
+                    }
+                    None
                 }
-            }
+                Set::Ex(s) => {
+                    let mut inner = s.write();
+                    let at = inner.deadline(member);
+                    let removed = inner.remove(member);
+                    after_write_ex(s, &mut inner);
+                    if !removed {
+                        return Some(resp_integer(0));
+                    }
+                    at
+                }
+            };
 
-            let added = {
+            enum Dest {
+                Absent,
+                Plain(Arc<RwLock<MemberSet>>),
+                Ex(Arc<RwLock<SetInner>>),
+            }
+            let (added, retimed) = {
                 let shard = store::get_shard(db_ref, &dst_key);
                 let mut map = write_lock!(shard);
-                match map.get(dst_key.as_slice()) {
-                    Some(ValueRef::Set(s)) => {
+                let dest = match map.get(dst_key.as_slice()) {
+                    Some(ValueRef::Set(s)) => Dest::Plain(Arc::clone(s)),
+                    Some(ValueRef::SetEx(s)) => Dest::Ex(Arc::clone(s)),
+                    _ => Dest::Absent,
+                };
+                let set_deadline = |inner: &mut SetInner| match deadline {
+                    Some(at) => inner.expiries.insert(member, at) != Some(at),
+                    None => inner.expiries.remove(member).is_some(),
+                };
+                match dest {
+                    Dest::Ex(s) => {
+                        let mut inner = s.write();
+                        let added = inner.members.insert_bytes(member);
+                        let retimed = set_deadline(&mut inner);
+                        after_write_ex(&s, &mut inner);
+                        (added, retimed)
+                    }
+                    Dest::Plain(s) if deadline.is_none() => {
                         let mut inner = s.write();
                         let added = inner.insert_bytes(member);
-                        after_write(s, &mut inner);
-                        added
+                        after_write(&s, &mut inner);
+                        (added, false)
                     }
-                    _ => {
-                        let mut new_set = crate::member_set::MemberSet::new();
-                        new_set.insert_bytes(member);
+                    Dest::Plain(s) => {
+                        // Its first member with a deadline: the set is made
+                        // one with member TTLs, under its shard's lock.
+                        let members = std::mem::take(&mut *s.write());
+                        let mut inner = SetInner::from_members(members);
+                        let added = inner.members.insert_bytes(member);
+                        let retimed = set_deadline(&mut inner);
                         map.insert(
                             &*dst_key,
-                            KiviDBValue::Set(crate::member_set::shared(new_set)),
+                            KiviDBValue::SetEx(crate::member_set::shared_ex(inner)),
                         );
-                        true
+                        (added, retimed)
+                    }
+                    Dest::Absent => {
+                        let mut new_set = crate::member_set::MemberSet::new();
+                        new_set.insert_bytes(member);
+                        let value = match deadline {
+                            None => KiviDBValue::Set(crate::member_set::shared(new_set)),
+                            Some(at) => {
+                                let mut inner = SetInner::from_members(new_set);
+                                inner.expiries.insert(member, at);
+                                KiviDBValue::SetEx(crate::member_set::shared_ex(inner))
+                            }
+                        };
+                        map.insert(&*dst_key, value);
+                        (true, false)
                     }
                 }
             };
+            if deadline.is_some() {
+                crate::field_expiry::track_key(ctx.store, db, &dst_key);
+            }
 
             notify(ctx.pubsub, db, KS_SET, "srem", &src_key);
             if added {
                 notify(ctx.pubsub, db, KS_SET, "sadd", &dst_key);
-            } else {
+            }
+            if deadline.is_some() {
+                notify(ctx.pubsub, db, KS_SET, "sexpire", &dst_key);
+            } else if !added && !retimed {
                 // It was in the destination already, which is as it was: a
                 // transaction watching it has nothing to be aborted for.
                 crate::watch::unchanged(db, &dst_key);
@@ -649,7 +915,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Ok(result) => result,
                 Err(e) => return Some(e),
             };
-            let len = result.len() as i64;
+            let len = result.0.len() as i64;
             // An empty difference into a destination that is not there
             // writes nothing and deletes nothing: Redis fails no watch on
             // it, and so must we, as for an empty `SINTERSTORE` (#674). A
@@ -695,7 +961,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Ok(result) => result,
                 Err(e) => return Some(e),
             };
-            let len = result.len() as i64;
+            let len = result.0.len() as i64;
             // An empty intersection into a destination that is not there
             // writes nothing and deletes nothing: Redis fails no watch on
             // it, and so must we (#674). A destination that is there goes,
@@ -760,7 +1026,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let resp = reply_resp(ctx);
-            let union = match set_union(ctx, &cmd[1..]) {
+            let (union, _) = match set_union(ctx, &cmd[1..], false) {
                 Ok(union) => union,
                 Err(e) => return Some(e),
             };
@@ -776,11 +1042,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let dst_key: Vec<u8> = cmd[1].to_vec();
-            let result = match set_union(ctx, &cmd[2..]) {
+            let result = match set_union(ctx, &cmd[2..], true) {
                 Ok(result) => result,
                 Err(e) => return Some(e),
             };
-            let len = result.len() as i64;
+            let len = result.0.len() as i64;
             // An empty union into a destination that is not there writes
             // nothing and deletes nothing: Redis fails no watch on it, and
             // so must we, as for an empty `SINTERSTORE` (#674). A
@@ -827,7 +1093,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     crate::stats::record_miss();
                     Some(resp_array(vec![resp_bulk_str("0"), resp_array(vec![])]))
                 }
-                Some(ValueRef::Set(s)) => {
+                Some(ValueRef::SetEx(s)) if due_first(ctx, s) => {
+                    let key = key.to_vec();
+                    drop(map);
+                    again(ctx, name, &[key])
+                }
+                Some(value @ (ValueRef::Set(_) | ValueRef::SetEx(_))) => {
                     // The options are read once the key is known to be a set,
                     // as Redis does: a missing key is an empty scan whatever
                     // they say.
@@ -839,7 +1110,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         .pattern
                         .as_deref()
                         .map(crate::commands::glob_redis::Glob::new);
-                    let inner = s.read();
+                    let inner = Members::of(value).expect("a set");
                     // A table (#764) gives the cursor itself: a page reads
                     // its own groups, and `COUNT` is the hint it is in Redis
                     // (#770). A cursor from the scan of the earlier form

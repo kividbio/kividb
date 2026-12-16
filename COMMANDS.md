@@ -216,6 +216,18 @@ Set values are unordered collections of unique byte strings, reported as type `s
 | `SSCAN` | `SSCAN key cursor [MATCH pattern] [COUNT count]` | Incrementally iterate members; cursor 0 begins and ends a full iteration. Cursors are stable positions, as for `SCAN`. A set kept as an `intset` or a `listpack` (see `OBJECT ENCODING`) comes back whole in one reply, with cursor 0, whatever `COUNT` says, as in Redis |
 | `SUNIONCARD` | `SUNIONCARD numkeys key [key ...] [APPROX] [LIMIT limit]` | Return the cardinality of the union without building it for the client (Redis 8.10); `LIMIT` stops counting once it is reached. `APPROX` is accepted; the count returned is exact |
 | `SDIFFCARD` | `SDIFFCARD numkeys key [key ...] [LIMIT limit]` | Return the cardinality of the difference between the first set and the others (Redis 8.10) |
+| `SEXPIRE` | `SEXPIRE key seconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | Set a TTL on each member (Redis 8.12); per-member returns: `-2`=no such member, `0`=condition not met, `1`=TTL set, `2`=member removed (a TTL of 0, or a time already past) |
+| `SPEXPIRE` | `SPEXPIRE key milliseconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | As `SEXPIRE`, in milliseconds |
+| `SEXPIREAT` | `SEXPIREAT key unix-time-seconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | As `SEXPIRE`, at an absolute Unix time in seconds |
+| `SPEXPIREAT` | `SPEXPIREAT key unix-time-milliseconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | As `SEXPIRE`, at an absolute Unix time in milliseconds |
+| `STTL` | `STTL key MEMBERS nummembers member [member ...]` | Remaining TTL of each member in seconds (Redis 8.12); `-2`=no such member, `-1`=no TTL |
+| `SPTTL` | `SPTTL key MEMBERS nummembers member [member ...]` | As `STTL`, in milliseconds |
+| `SEXPIRETIME` | `SEXPIRETIME key MEMBERS nummembers member [member ...]` | Absolute Unix time in seconds at which each member expires; `-2`=no such member, `-1`=no TTL |
+| `SPEXPIRETIME` | `SPEXPIRETIME key MEMBERS nummembers member [member ...]` | As `SEXPIRETIME`, in milliseconds |
+| `SPERSIST` | `SPERSIST key MEMBERS nummembers member [member ...]` | Remove each member's TTL; `-2`=no such member, `-1`=no TTL, `1`=TTL removed |
+| `SADDEX` | `SADDEX key [MNX \| MXX] [EX seconds \| PX milliseconds \| EXAT unix-time-seconds \| PXAT unix-time-milliseconds \| KEEPTTL] MEMBERS nummembers member [member ...]` | Add members and set, keep (`KEEPTTL`) or remove (no option) their TTLs (Redis 8.12). `MNX` adds only if no member is present, `MXX` only if every one is. Returns 1 if the set changed, else 0 |
+
+Set members can have their own TTLs (Redis 8.12). A member past its time is gone for every read; a master removes it, with a `sexpired` keyspace event, and the set with its last member (`del`). `SUNIONSTORE` keeps the latest TTL of a member, `SINTERSTORE` the earliest, `SDIFFSTORE` the first set's, and `SMOVE` takes the member's TTL along. `OBJECT ENCODING` says `listpackex` for a small set with member TTLs.
 
 ---
 

@@ -278,6 +278,29 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 + names
                 + watched
         }
+        // A set with member TTLs: its members as a plain set's, and as for a
+        // hash's fields, a second copy of the name of each member with a
+        // deadline, and one entry on the list `field_expiry` watches.
+        ValueRef::SetEx(arc) => {
+            let inner = arc.read();
+            let expiring = inner.expiries.len();
+            let names = layout::sampled(expiring, samples, || {
+                inner.expiries.keys().map(|name| name.len())
+            });
+            let watched = if expiring == 0 {
+                0
+            } else {
+                crate::field_expiry::watch_entry_size(key)
+            };
+            entry()
+                + layout::arc_of::<RwLock<crate::types::SetInner>>()
+                + inner.members.allocation_size()
+                + layout::std_hash_map::<Box<[u8]>, crate::types::FieldDeadline>(
+                    inner.expiries.capacity(),
+                )
+                + names
+                + watched
+        }
     };
 
     Some(resp_integer(bytes as i64))

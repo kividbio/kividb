@@ -1,5 +1,5 @@
 {
- "_comment": "Key specs written for KiviDB, for the commands Valkey does not have and the ones KiviDB implements differently, from each command's syntax (COMMANDS.md). Each follows the Valkey command it is most like: the read-only array commands as LLEN or LRANGE, the array writes as HSET, RPUSH or HDEL, LMOVEM as LMOVE, the *CARD commands as SINTERCARD, DELEX as DELIFEQ, INCREX as INCRBY, the stream commands as XACK, XDEL and XADD, and HIMPORT SET, which replaces the hash, as RESTORE. Read by gen_keyspecs.py after Valkey's files, which these replace.",
+ "_comment": "Key specs written for KiviDB, for the commands Valkey does not have and the ones KiviDB implements differently, from each command's syntax (COMMANDS.md). Each follows the Valkey command it is most like: the read-only array commands as LLEN or LRANGE, the array writes as HSET, RPUSH or HDEL, LMOVEM as LMOVE, the *CARD commands as SINTERCARD, DELEX as DELIFEQ, INCREX as INCRBY, the stream commands as XACK, XDEL and XADD, HIMPORT SET, which replaces the hash, as RESTORE, and the Redis 8.12 set member expiry commands as Redis 8.12 gives them. Read by gen_keyspecs.py after Valkey's files, which these replace.",
  "ARCOUNT": {"key_specs": [{"flags": ["RO"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
  "ARLEN": {"key_specs": [{"flags": ["RO"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
  "ARINFO": {"key_specs": [{"flags": ["RO"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
@@ -32,5 +32,15 @@
  "XNACK": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
  "XCFGSET": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
  "XIDMPRECORD": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
- "BITRANGEINTARRAY": {"key_specs": [{"flags": ["RO", "ACCESS"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]}
+ "BITRANGEINTARRAY": {"key_specs": [{"flags": ["RO", "ACCESS"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SEXPIRE": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SPEXPIRE": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SEXPIREAT": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SPEXPIREAT": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "STTL": {"key_specs": [{"flags": ["RO", "ACCESS"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SPTTL": {"key_specs": [{"flags": ["RO", "ACCESS"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SEXPIRETIME": {"key_specs": [{"flags": ["RO", "ACCESS"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SPEXPIRETIME": {"key_specs": [{"flags": ["RO", "ACCESS"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SPERSIST": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]},
+ "SADDEX": {"key_specs": [{"flags": ["RW", "UPDATE"], "begin_search": {"index": {"pos": 1}}, "find_keys": {"range": {"lastkey": 0, "step": 1, "limit": 0}}}]}
 }

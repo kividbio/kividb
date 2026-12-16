@@ -1161,6 +1161,157 @@ impl Default for HashInner {
     }
 }
 
+// ── SetInner — set with per-member TTLs ───────────────────────────────────────
+//
+// This backs `KiviDBValue::SetEx`, the set of Redis 8.12's member expiration
+// (`SEXPIRE`, `SPEXPIRE`, `SEXPIREAT`, `SPEXPIREAT`, `SPERSIST`, `SADDEX`).
+// As with `HashEx`, a set that never has a member TTL is a plain `Set`: same
+// memory, same snapshot bytes, same code. A set becomes a `SetEx` when a
+// member first gets a TTL, and stays one until the key goes, as Redis's
+// keeps its `listpackex` encoding after `SPERSIST`.
+//
+// The deadlines are kept as a hash field's are ([`FieldDeadline`], Unix
+// milliseconds as given), and `field_expiry::expire_due` is the one place a
+// member past its deadline is removed and its removal propagated.
+
+/// A set whose members may have their own deadlines.
+pub struct SetInner {
+    pub members: crate::member_set::MemberSet,
+    /// By member: its bytes, as the set holds them.
+    pub expiries: Expiries,
+}
+
+impl SetInner {
+    pub fn new() -> Self {
+        Self::from_members(crate::member_set::MemberSet::new())
+    }
+
+    /// A set of `members`, none of them with a deadline (a plain set given
+    /// its first member TTL).
+    pub fn from_members(members: crate::member_set::MemberSet) -> Self {
+        Self {
+            members,
+            expiries: Expiries::new(),
+        }
+    }
+
+    /// Every member, due or not.
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// Whether a member's deadline is due at `now` ([`field_due`]). Only the
+    /// clock: what is done about it is `field_expiry::policy`'s to say.
+    #[inline]
+    pub fn has_due(&self, now: FieldDeadline) -> bool {
+        self.expiries.has_due(now)
+    }
+
+    /// Whether `member` has a deadline that is due at `now`.
+    #[inline]
+    pub fn is_due(&self, member: &[u8], now: FieldDeadline) -> bool {
+        self.expiries
+            .get(member)
+            .is_some_and(|at| field_due(*at, now))
+    }
+
+    /// The members due at `now`.
+    pub fn due_members(&self, now: FieldDeadline) -> Vec<Box<[u8]>> {
+        self.expiries
+            .iter()
+            .filter(|(_, at)| field_due(**at, now))
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+
+    /// The members not due at `now`: what a reader is shown of a set whose
+    /// due members are left in place.
+    #[cold]
+    pub fn live_members(&self, now: FieldDeadline) -> crate::member_set::MemberSet {
+        let due = self
+            .expiries
+            .values()
+            .filter(|at| field_due(**at, now))
+            .count();
+        let mut live =
+            crate::member_set::MemberSet::with_capacity(self.members.len().saturating_sub(due));
+        self.members.for_each(|member| {
+            if !self.is_due(member, now) {
+                live.insert_bytes(member);
+            }
+        });
+        live
+    }
+
+    /// The members a reader is shown at `now`: those due left out, unless
+    /// this thread keeps them (`field_expiry::policy` is `Keep`). Nothing is
+    /// removed, and the members are copied only when one is due.
+    #[inline]
+    pub fn shown(&self, now: FieldDeadline) -> std::borrow::Cow<'_, crate::member_set::MemberSet> {
+        if self.has_due(now) && !crate::field_expiry::due_fields_kept() {
+            std::borrow::Cow::Owned(self.live_members(now))
+        } else {
+            std::borrow::Cow::Borrowed(&self.members)
+        }
+    }
+
+    /// How many members [`Self::shown`] shows at `now`.
+    pub fn shown_len(&self, now: FieldDeadline) -> usize {
+        if self.has_due(now) && !crate::field_expiry::due_fields_kept() {
+            let due = self
+                .expiries
+                .values()
+                .filter(|at| field_due(**at, now))
+                .count();
+            self.members.len().saturating_sub(due)
+        } else {
+            self.members.len()
+        }
+    }
+
+    /// Whether [`Self::shown`] leaves `member` out at `now`.
+    #[inline]
+    pub fn hides(&self, member: &[u8], now: FieldDeadline) -> bool {
+        self.has_due(now) && !crate::field_expiry::due_fields_kept() && self.is_due(member, now)
+    }
+
+    /// Remove a member and its deadline. Whether the member was there.
+    pub fn remove(&mut self, member: &[u8]) -> bool {
+        self.expiries.remove(member);
+        self.members.remove(member)
+    }
+
+    /// The deadline of the member `member`, if it has one.
+    #[inline]
+    pub fn deadline(&self, member: &[u8]) -> Option<FieldDeadline> {
+        self.expiries.get(member).copied()
+    }
+
+    /// The earliest deadline of a member, if any has one.
+    pub fn earliest(&self) -> Option<FieldDeadline> {
+        self.expiries.values().min().copied()
+    }
+}
+
+impl Default for SetInner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for SetInner {
+    fn clone(&self) -> Self {
+        Self {
+            members: self.members.clone(),
+            expiries: self.expiries.clone(),
+        }
+    }
+}
+
 // ── Array — Redis 8.8 sparse array type (AR* commands) ───────────────────────
 
 /// `array-slice-size`: how many indices one slice of an array covers, for
@@ -1530,6 +1681,8 @@ pub enum KiviDBValue {
     Array(Arc<RwLock<ArrayInner>>),
     /// The probabilistic types (`BF.*`; see [`crate::sketch`]).
     Sketch(Arc<RwLock<crate::sketch::Sketch>>),
+    /// A set whose members may have their own TTLs ([`SetInner`]).
+    SetEx(Arc<RwLock<SetInner>>),
 }
 
 impl KiviDBValue {
@@ -1579,6 +1732,9 @@ impl KiviDBValue {
             // layer it writes, with memory asked for, not assumed: a copy of
             // a large filter costs nothing here, and cannot abort.
             KiviDBValue::Sketch(sketch) => KiviDBValue::Sketch(fresh(sketch)),
+            KiviDBValue::SetEx(set) => {
+                KiviDBValue::SetEx(crate::member_set::shared_ex(set.read().clone()))
+            }
         }
     }
 
@@ -1593,6 +1749,7 @@ impl KiviDBValue {
             KiviDBValue::SortedSet(zset) => zset.read().is_empty(),
             KiviDBValue::Hash(hash) => hash.read().is_empty(),
             KiviDBValue::HashEx(hash) => hash.read().is_empty(),
+            KiviDBValue::SetEx(set) => set.read().is_empty(),
             KiviDBValue::VectorSet(vset) => vset.read().entries.is_empty(),
             KiviDBValue::String(_)
             | KiviDBValue::Json(_)
@@ -1620,6 +1777,7 @@ impl KiviDBValue {
             (HashEx(a), HashEx(b)) => Arc::ptr_eq(a, b),
             (Array(a), Array(b)) => Arc::ptr_eq(a, b),
             (Sketch(a), Sketch(b)) => Arc::ptr_eq(a, b),
+            (SetEx(a), SetEx(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -1638,6 +1796,7 @@ impl KiviDBValue {
             KiviDBValue::HashEx(_) => "hash",
             KiviDBValue::Array(_) => "array",
             KiviDBValue::Sketch(sketch) => sketch.read().type_name(),
+            KiviDBValue::SetEx(_) => "set",
         }
     }
 }

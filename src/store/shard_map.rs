@@ -150,6 +150,7 @@ pub enum ValueRef<'a> {
     HashEx(&'a Arc<RwLock<HashInner>>),
     Array(&'a Arc<RwLock<ArrayInner>>),
     Sketch(&'a Arc<RwLock<crate::sketch::Sketch>>),
+    SetEx(&'a Arc<RwLock<crate::types::SetInner>>),
 }
 
 impl<'a> From<&'a KiviDBValue> for ValueRef<'a> {
@@ -168,6 +169,7 @@ impl<'a> From<&'a KiviDBValue> for ValueRef<'a> {
             KiviDBValue::HashEx(v) => ValueRef::HashEx(v),
             KiviDBValue::Array(v) => ValueRef::Array(v),
             KiviDBValue::Sketch(v) => ValueRef::Sketch(v),
+            KiviDBValue::SetEx(v) => ValueRef::SetEx(v),
         }
     }
 }
@@ -199,6 +201,7 @@ impl ValueRef<'_> {
             ValueRef::HashEx(v) => KiviDBValue::HashEx(Arc::clone(v)),
             ValueRef::Array(v) => KiviDBValue::Array(Arc::clone(v)),
             ValueRef::Sketch(v) => KiviDBValue::Sketch(Arc::clone(v)),
+            ValueRef::SetEx(v) => KiviDBValue::SetEx(Arc::clone(v)),
         }
     }
 
@@ -215,6 +218,7 @@ impl ValueRef<'_> {
             ValueRef::SortedSet(zset) => zset.read().is_empty(),
             ValueRef::Hash(hash) => hash.read().is_empty(),
             ValueRef::HashEx(hash) => hash.read().is_empty(),
+            ValueRef::SetEx(set) => set.read().is_empty(),
             ValueRef::VectorSet(vset) => vset.read().entries.is_empty(),
             ValueRef::String(_)
             | ValueRef::Json(_)
@@ -240,6 +244,7 @@ impl ValueRef<'_> {
             ValueRef::HashEx(_) => "hash",
             ValueRef::Array(_) => "array",
             ValueRef::Sketch(sketch) => sketch.read().type_name(),
+            ValueRef::SetEx(_) => "set",
         }
     }
 }

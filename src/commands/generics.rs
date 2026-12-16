@@ -196,6 +196,12 @@ pub(crate) fn encoding_of(value: ValueRef<'_>) -> &'static str {
         ValueRef::List(list) => list.read().encoding().name(),
         // The form it is really kept in (#297).
         ValueRef::Set(set) => set.read().encoding().name(),
+        // With member TTLs, an array or a block is a `listpackex`, as Redis
+        // 8.12 names it.
+        ValueRef::SetEx(set) => match set.read().members.encoding() {
+            crate::member_set::Encoding::Hashtable => "hashtable",
+            _ => "listpackex",
+        },
         // The form it is really kept in: a block, or a table and a tree.
         ValueRef::SortedSet(zset) => zset.read().encoding().name(),
         // The form it is really kept in: a block, or a table. With a field
@@ -1742,6 +1748,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 let len = match map.get(key) {
                     Some(ValueRef::List(l)) => l.read().len(),
                     Some(ValueRef::Set(s)) => s.read().len(),
+                    Some(ValueRef::SetEx(s)) => s.read().len(),
                     Some(ValueRef::SortedSet(z)) => z.read().len(),
                     _ => 0,
                 };
@@ -1759,6 +1766,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 None => vec![], // ← don't return, just give empty vec
                 Some(ValueRef::List(l)) => l.read().iter().map(|e| e.to_shared()).collect(),
                 Some(ValueRef::Set(s)) => s.read().iter().map(|m| m.to_shared()).collect(),
+                // Without the members due that this node does not show, as
+                // in Redis 8.12.
+                Some(ValueRef::SetEx(s)) => {
+                    let inner = s.read();
+                    let now = crate::types::field_now();
+                    inner
+                        .members
+                        .iter()
+                        .filter(|m| !inner.hides(m, now))
+                        .map(|m| m.to_shared())
+                        .collect()
+                }
                 Some(ValueRef::SortedSet(z)) => {
                     z.read().iter().map(|(m, _)| m.to_shared()).collect()
                 }
