@@ -816,7 +816,8 @@ fn a_member_past_its_time_goes_and_takes_an_emptied_set_with_it() {
     // `SADDEX` says `sadd` for any change, a TTL removed included, and
     // `sexpire` after it when it set TTLs, as Redis 8.12 does.
     assert_eq!(
-        c.cmd(&["SADDEX", "lazy", "EX", "100", "MEMBERS", "1", "b"]).i(),
+        c.cmd(&["SADDEX", "lazy", "EX", "100", "MEMBERS", "1", "b"])
+            .i(),
         1
     );
     assert_eq!(next_event(&mut sub), ("sadd".into(), "lazy".into()));
