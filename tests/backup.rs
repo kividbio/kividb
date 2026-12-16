@@ -3690,23 +3690,55 @@ fn a_dead_compaction_rule_stays_dead_across_a_restart() {
     assert!(samples(&mut c, "d", "-", "+").is_empty());
 }
 
-/// A master as 1.1 is to a replica: the handshake answered, and a `PSYNC`
-/// with a full sync carrying `image`, after which it sends nothing. The port
-/// it listens on.
-fn old_master(image: Vec<u8>) -> u16 {
-    let port = free_port();
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-    std::thread::spawn(move || {
-        for link in listener.incoming().flatten() {
-            let image = image.clone();
-            std::thread::spawn(move || serve_as_old_master(link, &image));
-        }
-    });
-    port
+/// A master as 1.1 is to a replica: the handshake answered; a `PSYNC` that
+/// asks to continue its stream continued, and any other answered with a full
+/// sync carrying `image` and then `stream`, after which it sends nothing.
+struct OldMaster {
+    port: u16,
+    full_syncs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// One replica's link to [`old_master`].
-fn serve_as_old_master(link: TcpStream, image: &[u8]) {
+/// The id of [`OldMaster`]'s stream.
+const OLD_MASTER_ID: &str = "0000000000000000000000000000000000000000";
+
+impl OldMaster {
+    fn start(image: Vec<u8>, stream: Vec<u8>) -> OldMaster {
+        let port = free_port();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let full_syncs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&full_syncs);
+        std::thread::spawn(move || {
+            for link in listener.incoming().flatten() {
+                let (image, stream) = (image.clone(), stream.clone());
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || serve_as_old_master(link, &image, &stream, &counted));
+            }
+        });
+        OldMaster { port, full_syncs }
+    }
+
+    /// The full syncs it has sent.
+    fn full_syncs(&self) -> usize {
+        self.full_syncs.load(Ordering::SeqCst)
+    }
+}
+
+/// `args` as a command in the stream.
+fn resp(args: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        out.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+    }
+    out
+}
+
+/// One replica's link to an [`OldMaster`].
+fn serve_as_old_master(
+    link: TcpStream,
+    image: &[u8],
+    stream: &[u8],
+    full_syncs: &std::sync::atomic::AtomicUsize,
+) {
     let mut reader = BufReader::new(link.try_clone().unwrap());
     let mut link = link;
     let mut synced = false;
@@ -3739,11 +3771,17 @@ fn serve_as_old_master(link: TcpStream, image: &[u8]) {
         }
         let reply: Vec<u8> = match args.first().map(String::as_str) {
             Some("PING") => b"+PONG\r\n".to_vec(),
+            Some("PSYNC") if args.get(1).map(String::as_str) == Some(OLD_MASTER_ID) => {
+                synced = true;
+                format!("+CONTINUE {OLD_MASTER_ID}\r\n").into_bytes()
+            }
             Some("PSYNC") | Some("SYNC") => {
                 synced = true;
-                let mut out = format!("+FULLRESYNC {} 0\r\n${}\r\n", "0".repeat(40), image.len())
-                    .into_bytes();
+                full_syncs.fetch_add(1, Ordering::SeqCst);
+                let mut out =
+                    format!("+FULLRESYNC {OLD_MASTER_ID} 0\r\n${}\r\n", image.len()).into_bytes();
                 out.extend_from_slice(image);
+                out.extend_from_slice(stream);
                 out
             }
             _ => b"+OK\r\n".to_vec(),
@@ -3751,6 +3789,28 @@ fn serve_as_old_master(link: TcpStream, image: &[u8]) {
         if link.write_all(&reply).is_err() {
             return;
         }
+    }
+}
+
+/// Waits until `c`'s node follows its master, its link up.
+fn wait_for_link(c: &mut Conn) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !c
+        .cmd(&["INFO", "replication"])
+        .s()
+        .contains("master_link_status:up")
+    {
+        assert!(Instant::now() < deadline, "the link never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until series `key` on `c`'s node names `source` as its source.
+fn wait_for_source(c: &mut Conn, key: &str, source: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !matches!(ts_info_or_nil(c, key), V::Str(ref named) if named == source) {
+        assert!(Instant::now() < deadline, "{key} never named {source}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -3763,8 +3823,8 @@ fn wait_for_key(c: &mut Conn, key: &str) {
     }
 }
 
-/// The links section, as an image ends with it.
-const LINKS_SECTION: &[u8] = b"KIVITL1\0";
+/// The undecided section, as an image ends with it.
+const UNDECIDED_SECTION: &[u8] = b"KIVITU1\0";
 
 /// A replica on a 1.1 snapshot links nothing; promoted with `REPLICAOF NO
 /// ONE`, it links its compactions before it answers, and what it saves
@@ -3803,35 +3863,145 @@ fn a_replica_promoted_on_a_1_1_snapshot_links_its_compactions() {
     );
 }
 
-/// A replica sent a 1.1 master's data links nothing, and what it saves does
-/// not say that its links are as written: started again as a master, with
-/// the resync point it saved, it links them.
+/// A replica sent a 1.1 master's data links nothing, also once its master
+/// makes a rule at runtime, and what it saves says its links are undecided.
+/// Started again as a master, with the resync point it saved, it links
+/// nothing until it writes as a master, and links the 1.1 rules then; the
+/// rule made at runtime keeps its link.
 #[test]
-fn a_replica_synced_from_1_1_links_once_started_as_a_master() {
+fn a_replica_synced_from_1_1_links_at_its_first_write_as_a_master() {
     let image = std::fs::read(TS_RULES_1_1_3).unwrap();
-    let old = old_master(image);
+    let stream = [
+        resp(&["TS.CREATE", "n1"]),
+        resp(&["TS.CREATE", "n2"]),
+        resp(&["TS.CREATERULE", "n1", "n2", "AGGREGATION", "SUM", "1000"]),
+    ]
+    .concat();
+    let old = OldMaster::start(image, stream);
     let mut replica = start_on(
         &tempfile::tempdir().unwrap().keep(),
         free_port(),
-        &["--replicaof", "127.0.0.1", &old.to_string()],
+        &["--replicaof", "127.0.0.1", &old.port.to_string()],
     );
     let mut r = replica.conn();
     wait_for_key(&mut r, "dst");
+    wait_for_source(&mut r, "n2", "n1");
     assert_eq!(ts_info(&mut r, "dst", "sourceKey"), V::Nil);
     assert!(r.cmd(&["SAVE"]).ok());
     let saved = std::fs::read(replica.dir.join("dump.kdb")).unwrap();
-    assert!(!saved.ends_with(LINKS_SECTION));
+    assert!(saved.ends_with(UNDECIDED_SECTION));
 
     replica.child.kill().unwrap();
     replica.child.wait().unwrap();
     replica.restart_with(&[]);
     let mut c = replica.conn();
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert_eq!(ts_info(&mut c, "n2", "sourceKey").s(), "n1");
+    assert!(c.cmd(&["SET", "x", "1"]).ok());
+    wait_for_source(&mut c, "dst", "src");
     assert_fixture_linked(&mut c);
+    assert_eq!(ts_info(&mut c, "n2", "sourceKey").s(), "n1");
     assert_eq!(c.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
     assert_eq!(
         samples(&mut c, "dst", "-", "+"),
         [("0".to_string(), "15".to_string())]
     );
+}
+
+/// A replica of a 1.1 master that saved its data and its resync point, and
+/// is started again without `replicaof`, links nothing at startup and keeps
+/// its point: pointed at its master again, it is continued, not sent the
+/// data again.
+#[test]
+fn a_replica_with_a_saved_point_is_continued_by_its_master() {
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let old = OldMaster::start(image, Vec::new());
+    let mut replica = start_on(
+        &tempfile::tempdir().unwrap().keep(),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &old.port.to_string()],
+    );
+    let mut r = replica.conn();
+    wait_for_key(&mut r, "dst");
+    wait_for_link(&mut r);
+    assert!(r.cmd(&["SAVE"]).ok());
+    replica.child.kill().unwrap();
+    replica.child.wait().unwrap();
+
+    replica.restart_with(&[]);
+    let mut c = replica.conn();
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert!(
+        c.cmd(&["REPLICAOF", "127.0.0.1", &old.port.to_string()])
+            .ok()
+    );
+    wait_for_link(&mut c);
+    assert_eq!(old.full_syncs(), 1, "sent the data again");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+}
+
+/// A promotion made inside a transaction, as Sentinel makes it (`MULTI`,
+/// `REPLICAOF NO ONE`, `EXEC`), on a 1.1 snapshot, with a client writing to
+/// a source all along: the node refuses the writes until it has linked the
+/// rules, then takes them; a replica attached after ends with the same links
+/// and buckets.
+#[test]
+fn a_promotion_inside_a_transaction_links_with_writes_held() {
+    let port = free_port();
+    let nowhere = free_port();
+    let mut node = start_on(
+        &dir_with(TS_RULES_1_1_3),
+        port,
+        &["--replicaof", "127.0.0.1", &nowhere.to_string()],
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut w = Conn::connect(port);
+            let (mut at, mut taken) = (3000i64, 0usize);
+            while !stop.load(Ordering::SeqCst) {
+                if w.cmd(&["TS.ADD", "src", &at.to_string(), "1"]) == V::Int(at) {
+                    taken += 1;
+                    at += 500;
+                }
+            }
+            taken
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let mut c = node.conn();
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["REPLICAOF", "NO", "ONE"]).s(), "QUEUED");
+    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Str("OK".into())]));
+    wait_for_source(&mut c, "dst", "src");
+    assert_eq!(ts_info(&mut c, "src", "rules"), fixture_rule());
+
+    let mut replica = start_on(
+        &tempfile::tempdir().unwrap().keep(),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &port.to_string()],
+    );
+    let mut r = replica.conn();
+    wait_for_link(&mut r);
+    std::thread::sleep(Duration::from_millis(500));
+    stop.store(true, Ordering::SeqCst);
+    let taken = writer.join().unwrap();
+    assert!(taken > 0, "no write was taken after the promotion");
+    let want = series_state(&mut c);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while series_state(&mut r) != want {
+        assert!(
+            Instant::now() < deadline,
+            "replica {:?}, master {want:?}",
+            series_state(&mut r)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    replica.child.kill().unwrap();
+    replica.child.wait().unwrap();
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
 }
 
 /// A 1.1 pair upgraded replica first. The replica, sent the old master's
@@ -3842,7 +4012,7 @@ fn a_replica_synced_from_1_1_links_once_started_as_a_master() {
 #[test]
 fn a_1_1_pair_upgraded_replica_first_keeps_its_compactions() {
     let image = std::fs::read(TS_RULES_1_1_3).unwrap();
-    let old = old_master(image);
+    let old = OldMaster::start(image, Vec::new()).port;
     let mut promoted = start_on(
         &tempfile::tempdir().unwrap().keep(),
         free_port(),
