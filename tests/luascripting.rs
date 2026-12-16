@@ -257,14 +257,9 @@ fn sorted_set_moves_in_a_script() {
         other => panic!("not an array: {other:?}"),
     };
     assert_eq!(pair(&eval("'ZMOVE', KEYS[1], KEYS[2], 'MIN'")), "a:1");
+    assert_eq!(pair(&eval("'BZMOVE', KEYS[1], KEYS[2], 'MAX', 0")), "c:3");
     assert_eq!(
-        pair(&eval("'BZMOVE', KEYS[1], KEYS[2], 'MAX', 0")),
-        "c:3"
-    );
-    assert_eq!(
-        pair(&eval(
-            "'ZMOVEMEMBER', KEYS[1], KEYS[2], 'MEMBERS', 1, 'b'"
-        )),
+        pair(&eval("'ZMOVEMEMBER', KEYS[1], KEYS[2], 'MEMBERS', 1, 'b'")),
         "b:2"
     );
     // Nothing left: the empty reply, which reaches Lua as false, and no wait.
