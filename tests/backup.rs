@@ -4004,6 +4004,121 @@ fn a_promotion_inside_a_transaction_links_with_writes_held() {
     node.child.wait().unwrap();
 }
 
+/// A replica on the 1.1 snapshot, with the test steps `failpoints` named,
+/// waiting for a master that is not there.
+fn pending_replica_with(failpoints: &str) -> Server {
+    let (port, nowhere) = (free_port(), free_port());
+    let dir = dir_with(TS_RULES_1_1_3);
+    let child = kividb(
+        &dir,
+        port,
+        &["--replicaof", "127.0.0.1", &nowhere.to_string()],
+    )
+    .stderr(Stdio::null())
+    .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+    .spawn()
+    .expect("could not start kividb");
+    let server = Server { port, dir, child };
+    assert_eq!(server.conn().cmd(&["PING"]).s(), "PONG");
+    server
+}
+
+/// `MULTI`, `REPLICAOF NO ONE`, `EXEC`, as Sentinel promotes.
+fn promote_in_a_transaction(c: &mut Conn) {
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["REPLICAOF", "NO", "ONE"]).s(), "QUEUED");
+    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Str("OK".into())]));
+}
+
+/// Whether the node refuses `TS.ADD src` as a replica does.
+fn refuses_writes(c: &mut Conn) -> bool {
+    let reply = c.cmd(&["TS.ADD", "src", "3000", "1"]);
+    reply.is_err() && reply.s().starts_with("READONLY")
+}
+
+/// Lets failpoint `name` go once it is reached.
+fn let_go(server: &Server, name: &str) {
+    let path = server.dir.join(name);
+    wait_for_path(&path, name);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A promotion inside a transaction whose linking thread stops before it
+/// holds writes (here a panic the test injects) is ended all the same: the
+/// node takes writes as a master, its links left undecided, and a start as
+/// a master on what it saved links them.
+#[test]
+fn a_promotion_inside_a_transaction_ends_when_its_linking_thread_stops() {
+    let mut node = pending_replica_with("ts-links-panic");
+    let mut c = node.conn();
+    promote_in_a_transaction(&mut c);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refuses_writes(&mut c) {
+        assert!(
+            Instant::now() < deadline,
+            "the node stays a replica to writes"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(saved.ends_with(UNDECIDED_SECTION));
+
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+    node.restart_with(&[]);
+    let mut c = node.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(
+        samples(&mut c, "src", "3000", "3000"),
+        [("3000".to_string(), "1".to_string())]
+    );
+}
+
+/// A promotion inside a transaction, its links still to be made, followed
+/// by `REPLICAOF host port` before its thread holds writes: the node is a
+/// replica, and the thread then neither links nor makes it a master. Promoted
+/// again while the first promotion's thread still waits, it ends that second
+/// promotion only with the second's thread, which links.
+#[test]
+fn a_pending_promotion_undone_by_replicaof_stays_undone() {
+    let node = pending_replica_with("ts-links-gate,ts-links-ended");
+    let mut c = node.conn();
+    promote_in_a_transaction(&mut c);
+    let gate = |n: u32| format!("failpoint.ts-links-gate.{n}");
+    let ended = |n: u32| format!("failpoint.ts-links-ended.{n}");
+    wait_for_path(&node.dir.join(gate(1)), "the first linking thread");
+    assert!(refuses_writes(&mut c));
+    let nowhere = free_port().to_string();
+    assert!(c.cmd(&["REPLICAOF", "127.0.0.1", &nowhere]).ok());
+    let_go(&node, &gate(1));
+    let_go(&node, &ended(1));
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "slave");
+    assert!(refuses_writes(&mut c));
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert_eq!(ts_info(&mut c, "src", "rules"), V::Arr(vec![]));
+
+    // Made a replica and promoted again while the first thread waits.
+    promote_in_a_transaction(&mut c);
+    wait_for_path(&node.dir.join(gate(2)), "the second linking thread");
+    assert!(c.cmd(&["REPLICAOF", "127.0.0.1", &nowhere]).ok());
+    promote_in_a_transaction(&mut c);
+    wait_for_path(&node.dir.join(gate(3)), "the third linking thread");
+    let_go(&node, &gate(2));
+    let_go(&node, &ended(2));
+    assert!(
+        refuses_writes(&mut c),
+        "ended by an earlier promotion's thread"
+    );
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    let_go(&node, &gate(3));
+    let_go(&node, &ended(3));
+    assert_fixture_linked(&mut c);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "3000", "1"]).i(), 3000);
+}
+
 /// A 1.1 pair upgraded replica first. The replica, sent the old master's
 /// data, links nothing, saves, and is promoted: it links the compactions
 /// then. The old master, upgraded and started as the new master's replica
