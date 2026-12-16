@@ -4158,13 +4158,13 @@ fn links_a_stopped_thread_left_undecided_are_made_later() {
 /// writes, the node is made a replica, sent a dataset with a rule kept as
 /// 1.1 kept it, and promoted inside a transaction whose thread stops: the
 /// first thread, let go then, links the rule of the dataset the node has,
-/// not the rules it read before (none).
+/// not the rule it read before (from `src2`, a source that dataset has not).
 #[test]
 fn the_first_writes_linking_thread_links_the_dataset_the_node_has() {
     let failpoints = "ts-links-gate,ts-links-ended,ts-links-panic-for-now";
     let image = std::fs::read(TS_RULES_1_1_3).unwrap();
-    // Undecided links, and no rule left to link.
-    let first = OldMaster::start(image.clone(), resp(&["DEL", "src"]));
+    // Undecided links: the fixture's rule, on a source of another name.
+    let first = OldMaster::start(image.clone(), resp(&["RENAME", "src", "src2"]));
     let dir = tempfile::tempdir().unwrap().keep();
     let port = free_port();
     let child = kividb(
@@ -4178,13 +4178,12 @@ fn the_first_writes_linking_thread_links_the_dataset_the_node_has() {
     .expect("could not start kividb");
     let mut node = Server { port, dir, child };
     let mut c = node.conn();
-    wait_for_key(&mut c, "dst");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while c.cmd(&["EXISTS", "src"]) != V::Int(0) {
-        assert!(Instant::now() < deadline, "src never went");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_key(&mut c, "src2");
+    assert_eq!(c.cmd(&["EXISTS", "src"]), V::Int(0));
+    assert_eq!(ts_info(&mut c, "src2", "rules"), fixture_rule());
     assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(saved.ends_with(UNDECIDED_SECTION));
     node.child.kill().unwrap();
     node.child.wait().unwrap();
     let (child, port, _) = restart_verified(
