@@ -348,6 +348,10 @@ pub struct ReplState {
     /// another now and then ([`ReplState::retry_compaction_links`]). Back to
     /// 0 there once the links are made.
     links_stops: AtomicU32,
+    /// Linking threads ([`ReplState::link_on_own_thread`]) started and not
+    /// ended: the hub's clock starts none while one runs. A count, as a
+    /// promotion's thread and a first write's can run at once.
+    linkers_running: AtomicU32,
     /// Taken to change `promotion_pending`, and by that thread while it
     /// looks at it and ends the promotion. After the write gate, if both.
     promotion: parking_lot::Mutex<()>,
@@ -825,6 +829,7 @@ impl ReplState {
             promotion_pending: AtomicBool::new(false),
             promotion_seq: AtomicU64::new(0),
             links_stops: AtomicU32::new(0),
+            linkers_running: AtomicU32::new(0),
             promotion: parking_lot::Mutex::new(()),
         }
     }
@@ -858,13 +863,24 @@ impl ReplState {
     ///
     /// However the thread ends, promotion `seq` is ended with it, if still
     /// pending: when the thread stops before it links (a panic), the node
-    /// takes writes as a master all the same, its links left undecided for
-    /// a later promotion or start to make, and says so in the log.
+    /// takes writes as a master all the same, its links left undecided, and
+    /// says so in the log. The hub's clock then starts another thread to
+    /// make them ([`ReplState::retry_compaction_links`]); a later promotion
+    /// or start as a master makes them too.
     fn link_on_own_thread(&self, promotion: Option<u64>) {
         let Some(linker) = self.compaction_linker.get() else {
             return;
         };
         let state = linker.state.clone();
+        /// Counts a linking thread out of `linkers_running` however it
+        /// ends, a panic included.
+        struct Running<'a>(&'a AtomicU32);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.linkers_running.fetch_add(1, Ordering::SeqCst);
         use crate::cpus::BuilderExt as _;
         let spawned = std::thread::Builder::new()
             .name("ts-links".into())
@@ -872,6 +888,7 @@ impl ReplState {
                 let Some(state) = state.upgrade() else {
                     return;
                 };
+                let _running = Running(&state.linkers_running);
                 let linked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     state.link_with_writes_held(promotion)
                 }));
@@ -895,6 +912,7 @@ impl ReplState {
             });
         if let Err(e) = spawned {
             log_warn!("Time series: the compaction links could not be made: {e}");
+            self.linkers_running.fetch_sub(1, Ordering::SeqCst);
             self.links_stops.fetch_add(1, Ordering::SeqCst);
             if let Some(seq) = promotion {
                 self.end_pending_promotion(seq);
@@ -905,25 +923,32 @@ impl ReplState {
     /// The hub's clock, once a second. A linking thread
     /// ([`ReplState::link_on_own_thread`]) that stopped before it was done
     /// (`links_stops`) left the links undecided: on a master, another thread
-    /// makes them, started here once `wait` more ticks have gone: at the
-    /// first tick after the first stop, then 2 ticks after it was started,
-    /// twice as many after each later stop, up to 64. Not on a replica,
-    /// which links them as it is promoted. Nothing to do once they are made.
+    /// makes them, started here: at the first tick after the first stop,
+    /// then, while each stops again, 2, 4 and up to 64 ticks after the one
+    /// before (`wait`: the ticks left). Not while a linking thread runs (a
+    /// slow one is waited for, not joined by another), and not on a
+    /// replica, which links them as it is promoted. Nothing to do once they
+    /// are made.
     fn retry_compaction_links(&self, wait: &mut u32) {
         let stops = self.links_stops.load(Ordering::SeqCst);
         if stops == 0 {
             return;
         }
         if !crate::snapshot::links_undecided() {
-            self.links_stops.store(0, Ordering::SeqCst);
+            // A stop counted since the load is left for the next tick.
+            let _ = self
+                .links_stops
+                .compare_exchange(stops, 0, Ordering::SeqCst, Ordering::SeqCst);
             *wait = 0;
             return;
         }
         if *wait > 0 {
             *wait -= 1;
-            return;
+            if *wait > 0 {
+                return;
+            }
         }
-        if self.is_slave() {
+        if self.is_slave() || self.linkers_running.load(Ordering::SeqCst) > 0 {
             return;
         }
         *wait = 1 << stops.min(6);

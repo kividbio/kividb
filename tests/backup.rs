@@ -4154,6 +4154,62 @@ fn links_a_stopped_thread_left_undecided_are_made_later() {
 }
 
 /// The first write of a master started on a saved resync point, its links
+/// undecided, links them on a thread of its own. A client renames the
+/// source after that thread read the rules and before it holds writes: the
+/// rule, on the renamed source, is linked all the same, and the links are
+/// decided.
+#[test]
+fn a_source_renamed_before_the_links_are_made_is_linked() {
+    let failpoints = "ts-links-gate,ts-links-ended";
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let old = OldMaster::start(image, Vec::new());
+    let dir = tempfile::tempdir().unwrap().keep();
+    let port = free_port();
+    let child = kividb(
+        &dir,
+        port,
+        &["--replicaof", "127.0.0.1", &old.port.to_string()],
+    )
+    .stderr(Stdio::null())
+    .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+    .spawn()
+    .expect("could not start kividb");
+    let mut node = Server { port, dir, child };
+    let mut c = node.conn();
+    wait_for_key(&mut c, "dst");
+    assert!(c.cmd(&["SAVE"]).ok());
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+    let (child, port, _) = restart_verified(
+        |port| {
+            kividb(&node.dir, port, &[])
+                .stderr(Stdio::null())
+                .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+                .spawn()
+                .expect("could not restart kividb")
+        },
+        node.port,
+    );
+    node.child = child;
+    node.port = port;
+    let mut c = node.conn();
+
+    assert!(c.cmd(&["SET", "x", "1"]).ok());
+    wait_for_path(
+        &node.dir.join("failpoint.ts-links-gate.1"),
+        "the first write's linking thread",
+    );
+    assert!(c.cmd(&["RENAME", "src", "src3"]).ok());
+    let_go(&node, "failpoint.ts-links-gate.1");
+    let_go(&node, "failpoint.ts-links-ended.1");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey").s(), "src3");
+    assert_eq!(ts_info(&mut c, "src3", "rules"), fixture_rule());
+    assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(!saved.ends_with(UNDECIDED_SECTION));
+}
+
+/// The first write of a master started on a saved resync point, its links
 /// undecided, links them on a thread of its own. Before that thread holds
 /// writes, the node is made a replica, sent a dataset with a rule kept as
 /// 1.1 kept it, and promoted inside a transaction whose thread stops: the
