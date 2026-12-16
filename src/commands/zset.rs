@@ -3213,7 +3213,14 @@ fn parse_bzmove(cmd: &[&[u8]], stream: bool) -> Result<(Pick, f64), Vec<u8>> {
     };
     let timeout = blocking::parse_timeout(timeout)?;
     let count = move_options(&cmd[5..], stream)?.unwrap_or(1);
-    Ok((if max { Pick::Max(count) } else { Pick::Min(count) }, timeout))
+    Ok((
+        if max {
+            Pick::Max(count)
+        } else {
+            Pick::Min(count)
+        },
+        timeout,
+    ))
 }
 
 /// `ZMOVEMEMBER source destination [NX | XX] MEMBERS n member [member ...]`.
@@ -3243,9 +3250,7 @@ fn parse_zmovemember(cmd: &[&[u8]], stream: bool) -> Result<Pick, Vec<u8>> {
                 .and_then(|n| (at + 2).checked_add(n))
                 .filter(|end| *end <= cmd.len())
                 .ok_or_else(|| {
-                    resp_error(
-                        "ERR The `num-members` parameter must match the number of arguments",
-                    )
+                    resp_error("ERR The `num-members` parameter must match the number of arguments")
                 })?;
             // Each member once, in the order named.
             let mut taken: Vec<Vec<u8>> = Vec::with_capacity(end - at - 2);
@@ -3424,7 +3429,10 @@ fn announce_move(ctx: &Ctx, source: &[u8], destination: &[u8], pick: &Pick, move
 fn moved_reply(ctx: &Ctx, moved: &Moved) -> Vec<u8> {
     let bytes = moved.pairs.iter().map(|(member, _)| member.len()).sum();
     pairs_reply(
-        moved.pairs.iter().map(|(member, score)| (&member[..], *score)),
+        moved
+            .pairs
+            .iter()
+            .map(|(member, score)| (&member[..], *score)),
         moved.pairs.len(),
         bytes,
         reply_resp(ctx),
@@ -3502,7 +3510,9 @@ fn bzmove(ctx: &mut Ctx) -> Vec<u8> {
             let reply = match move_reply(ctx, &source, &destination, &pick, result) {
                 // The destination of another type is an error whenever it is
                 // found; the source's is not one to a client that has waited.
-                Some(error) if error.first() == Some(&b'-') && zset_at(ctx, &destination).is_err() => {
+                Some(error)
+                    if error.first() == Some(&b'-') && zset_at(ctx, &destination).is_err() =>
+                {
                     Some(blocking::definite(error))
                 }
                 reply => reply,
@@ -3671,10 +3681,20 @@ mod move_tests {
         assert_eq!(err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "-1", "a"]), count);
         assert_eq!(err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "x", "a"]), count);
         assert_eq!(
-            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "99999999999999999999", "a"]),
+            err(&[
+                "ZMOVEMEMBER",
+                "s",
+                "d",
+                "MEMBERS",
+                "99999999999999999999",
+                "a"
+            ]),
             count
         );
-        assert_eq!(err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "2", "a"]), matching);
+        assert_eq!(
+            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "2", "a"]),
+            matching
+        );
         assert_eq!(
             err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "99999999999", "a"]),
             matching
@@ -3692,7 +3712,17 @@ mod move_tests {
             "-ERR syntax error"
         );
         assert_eq!(
-            err(&["ZMOVEMEMBER", "s", "d", "MEMBERS", "1", "a", "MEMBERS", "1", "b"]),
+            err(&[
+                "ZMOVEMEMBER",
+                "s",
+                "d",
+                "MEMBERS",
+                "1",
+                "a",
+                "MEMBERS",
+                "1",
+                "b"
+            ]),
             "-ERR syntax error"
         );
         let both = "-ERR XX and NX options at the same time are not compatible";
@@ -3755,7 +3785,10 @@ mod move_tests {
         );
         // No destination: nothing is there, so `XX` takes nothing.
         assert!(choose(&set, None, &by_name(false, true)).is_empty());
-        assert_eq!(names(choose(&set, None, &by_name(true, false))), ["c", "b", "a"]);
+        assert_eq!(
+            names(choose(&set, None, &by_name(true, false))),
+            ["c", "b", "a"]
+        );
     }
 }
 

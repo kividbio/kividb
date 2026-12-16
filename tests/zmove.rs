@@ -146,7 +146,9 @@ impl Conn {
         self.writer.set_read_timeout(Some(wait)).unwrap();
         let mut probe = [0u8; 1];
         let got = self.reader.get_ref().peek(&mut probe);
-        self.writer.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        self.writer
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
         match got {
             Ok(n) if n > 0 => Some(self.read()),
             _ => None,
@@ -225,8 +227,7 @@ fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
 }
 
 fn zrange(c: &mut Conn, key: &str) -> Vec<String> {
-    c.cmd(&["ZRANGE", key, "0", "-1", "WITHSCORES"])
-        .strings()
+    c.cmd(&["ZRANGE", key, "0", "-1", "WITHSCORES"]).strings()
 }
 
 // ── ZMOVE ─────────────────────────────────────────────────────────────────────
@@ -239,12 +240,16 @@ fn zmove_min_and_max_reply_with_pairs_in_the_order_they_were_taken() {
     assert_eq!(c.cmd(&["ZMOVE", "zm1:s", "zm1:d", "MIN"]).pairs(), ["a:1"]);
     assert_eq!(c.cmd(&["ZMOVE", "zm1:s", "zm1:d", "MAX"]).pairs(), ["d:4"]);
     assert_eq!(
-        c.cmd(&["ZMOVE", "zm1:s", "zm1:d", "MAX", "COUNT", "5"]).pairs(),
+        c.cmd(&["ZMOVE", "zm1:s", "zm1:d", "MAX", "COUNT", "5"])
+            .pairs(),
         ["c:3", "b:2"]
     );
     // The source is gone once it is empty; the destination holds all four.
     assert_eq!(c.cmd(&["EXISTS", "zm1:s"]).i(), 0);
-    assert_eq!(zrange(&mut c, "zm1:d"), ["a", "1", "b", "2", "c", "3", "d", "4"]);
+    assert_eq!(
+        zrange(&mut c, "zm1:d"),
+        ["a", "1", "b", "2", "c", "3", "d", "4"]
+    );
     // Nothing to move: a null array.
     assert_eq!(c.cmd(&["ZMOVE", "zm1:s", "zm1:d", "MIN"]), V::Nil);
 }
@@ -252,15 +257,20 @@ fn zmove_min_and_max_reply_with_pairs_in_the_order_they_were_taken() {
 #[test]
 fn zmove_byscore_takes_a_range_in_ascending_order() {
     let mut c = conn();
-    c.cmd(&["ZADD", "zm2:s", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e"]);
+    c.cmd(&[
+        "ZADD", "zm2:s", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e",
+    ]);
     assert_eq!(
-        c.cmd(&["ZMOVE", "zm2:s", "zm2:d", "BYSCORE", "(1", "4"]).pairs(),
+        c.cmd(&["ZMOVE", "zm2:s", "zm2:d", "BYSCORE", "(1", "4"])
+            .pairs(),
         ["b:2", "c:3", "d:4"]
     );
     // COUNT limits a range.
     assert_eq!(
-        c.cmd(&["ZMOVE", "zm2:s", "zm2:d", "BYSCORE", "-inf", "+inf", "COUNT", "1"])
-            .pairs(),
+        c.cmd(&[
+            "ZMOVE", "zm2:s", "zm2:d", "BYSCORE", "-inf", "+inf", "COUNT", "1"
+        ])
+        .pairs(),
         ["a:1"]
     );
     assert_eq!(zrange(&mut c, "zm2:s"), ["e", "5"]);
@@ -279,7 +289,8 @@ fn zmove_gives_the_destination_the_source_score_and_keeps_its_ttl() {
     c.cmd(&["ZADD", "zm3:s", "1", "a", "2", "b"]);
     c.cmd(&["EXPIRE", "zm3:s", "2000"]);
     assert_eq!(
-        c.cmd(&["ZMOVE", "zm3:s", "zm3:d", "MIN", "COUNT", "1"]).pairs(),
+        c.cmd(&["ZMOVE", "zm3:s", "zm3:d", "MIN", "COUNT", "1"])
+            .pairs(),
         ["a:1"]
     );
     assert_eq!(c.cmd(&["ZSCORE", "zm3:d", "a"]).s(), "1");
@@ -297,16 +308,21 @@ fn zmove_errors_match_redis() {
     let mut c = conn();
     c.cmd(&["ZADD", "zm4:s", "1", "a"]);
     c.cmd(&["SET", "zm4:str", "x"]);
-    assert_eq!(c.cmd(&["ZMOVE", "zm4:s", "zm4:d", "SIDEWAYS"]).err(), "ERR syntax error");
+    assert_eq!(
+        c.cmd(&["ZMOVE", "zm4:s", "zm4:d", "SIDEWAYS"]).err(),
+        "ERR syntax error"
+    );
     for bad in ["0", "-1", "x", "+1", "1.5", "99999999999999999999"] {
         assert_eq!(
-            c.cmd(&["ZMOVE", "zm4:s", "zm4:d", "MIN", "COUNT", bad]).err(),
+            c.cmd(&["ZMOVE", "zm4:s", "zm4:d", "MIN", "COUNT", bad])
+                .err(),
             "ERR count should be greater than 0",
             "COUNT {bad}"
         );
     }
     assert_eq!(
-        c.cmd(&["ZMOVE", "zm4:s", "zm4:d", "BYSCORE", "x", "2"]).err(),
+        c.cmd(&["ZMOVE", "zm4:s", "zm4:d", "BYSCORE", "x", "2"])
+            .err(),
         "ERR min or max is not a float"
     );
     assert_eq!(
@@ -314,10 +330,26 @@ fn zmove_errors_match_redis() {
         "ERR wrong number of arguments for 'zmove' command"
     );
     // A wrong type on either key, even when nothing would move.
-    assert!(c.cmd(&["ZMOVE", "zm4:str", "zm4:d", "MIN"]).err().starts_with("WRONGTYPE"));
-    assert!(c.cmd(&["ZMOVE", "zm4:str", "zm4:str", "MIN"]).err().starts_with("WRONGTYPE"));
-    assert!(c.cmd(&["ZMOVE", "zm4:s", "zm4:str", "MIN"]).err().starts_with("WRONGTYPE"));
-    assert!(c.cmd(&["ZMOVE", "zm4:s", "zm4:str", "BYSCORE", "5", "6"]).err().starts_with("WRONGTYPE"));
+    assert!(
+        c.cmd(&["ZMOVE", "zm4:str", "zm4:d", "MIN"])
+            .err()
+            .starts_with("WRONGTYPE")
+    );
+    assert!(
+        c.cmd(&["ZMOVE", "zm4:str", "zm4:str", "MIN"])
+            .err()
+            .starts_with("WRONGTYPE")
+    );
+    assert!(
+        c.cmd(&["ZMOVE", "zm4:s", "zm4:str", "MIN"])
+            .err()
+            .starts_with("WRONGTYPE")
+    );
+    assert!(
+        c.cmd(&["ZMOVE", "zm4:s", "zm4:str", "BYSCORE", "5", "6"])
+            .err()
+            .starts_with("WRONGTYPE")
+    );
     // Nothing was taken from the source.
     assert_eq!(zrange(&mut c, "zm4:s"), ["a", "1"]);
     // A missing source is a null array, also with a wrong-typed destination
@@ -369,8 +401,18 @@ fn zmovemember_moves_named_members_in_argument_order() {
     c.cmd(&["ZADD", "zmm1:s", "1", "a", "2", "b", "3", "c"]);
     // Argument order, each member once, absent members left out.
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm1:s", "zmm1:d", "MEMBERS", "4", "c", "nope", "a", "c"])
-            .pairs(),
+        c.cmd(&[
+            "ZMOVEMEMBER",
+            "zmm1:s",
+            "zmm1:d",
+            "MEMBERS",
+            "4",
+            "c",
+            "nope",
+            "a",
+            "c"
+        ])
+        .pairs(),
         ["c:3", "a:1"]
     );
     assert_eq!(zrange(&mut c, "zmm1:s"), ["b", "2"]);
@@ -391,8 +433,17 @@ fn zmovemember_nx_and_xx_look_at_the_destination() {
     c.cmd(&["ZADD", "zmm2:s", "1", "a", "2", "b"]);
     // NX leaves members the destination has where they are.
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm2:s", "zmm2:d", "NX", "MEMBERS", "2", "a", "b"])
-            .pairs(),
+        c.cmd(&[
+            "ZMOVEMEMBER",
+            "zmm2:s",
+            "zmm2:d",
+            "NX",
+            "MEMBERS",
+            "2",
+            "a",
+            "b"
+        ])
+        .pairs(),
         ["b:2"]
     );
     assert_eq!(zrange(&mut c, "zmm2:s"), ["a", "1"]);
@@ -400,8 +451,17 @@ fn zmovemember_nx_and_xx_look_at_the_destination() {
     // XX moves only members the destination has.
     c.cmd(&["ZADD", "zmm2:s", "5", "q"]);
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm2:s", "zmm2:d", "XX", "MEMBERS", "2", "a", "q"])
-            .pairs(),
+        c.cmd(&[
+            "ZMOVEMEMBER",
+            "zmm2:s",
+            "zmm2:d",
+            "XX",
+            "MEMBERS",
+            "2",
+            "a",
+            "q"
+        ])
+        .pairs(),
         ["a:1"]
     );
     assert_eq!(zrange(&mut c, "zmm2:s"), ["q", "5"]);
@@ -420,33 +480,58 @@ fn zmovemember_errors_match_redis() {
     c.cmd(&["ZADD", "zmm3:s", "1", "a"]);
     c.cmd(&["SET", "zmm3:str", "x"]);
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "MEMBERS", "0", "a"]).err(),
+        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "MEMBERS", "0", "a"])
+            .err(),
         "ERR Number of members must be a positive integer"
     );
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "MEMBERS", "2", "a"]).err(),
+        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "MEMBERS", "2", "a"])
+            .err(),
         "ERR The `num-members` parameter must match the number of arguments"
     );
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "MEMBERS", "1", "a", "b"]).err(),
+        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "MEMBERS", "1", "a", "b"])
+            .err(),
         "ERR syntax error"
     );
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "NX", "XX", "MEMBERS", "1", "a"]).err(),
+        c.cmd(&[
+            "ZMOVEMEMBER",
+            "zmm3:s",
+            "zmm3:d",
+            "NX",
+            "XX",
+            "MEMBERS",
+            "1",
+            "a"
+        ])
+        .err(),
         "ERR XX and NX options at the same time are not compatible"
     );
     assert_eq!(
-        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:d", "NX", "NX", "MEMBERS", "1", "a"]).err(),
+        c.cmd(&[
+            "ZMOVEMEMBER",
+            "zmm3:s",
+            "zmm3:d",
+            "NX",
+            "NX",
+            "MEMBERS",
+            "1",
+            "a"
+        ])
+        .err(),
         "ERR syntax error"
     );
-    assert!(c
-        .cmd(&["ZMOVEMEMBER", "zmm3:str", "zmm3:d", "MEMBERS", "1", "a"])
-        .err()
-        .starts_with("WRONGTYPE"));
-    assert!(c
-        .cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:str", "MEMBERS", "1", "a"])
-        .err()
-        .starts_with("WRONGTYPE"));
+    assert!(
+        c.cmd(&["ZMOVEMEMBER", "zmm3:str", "zmm3:d", "MEMBERS", "1", "a"])
+            .err()
+            .starts_with("WRONGTYPE")
+    );
+    assert!(
+        c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:str", "MEMBERS", "1", "a"])
+            .err()
+            .starts_with("WRONGTYPE")
+    );
     assert_eq!(zrange(&mut c, "zmm3:s"), ["a", "1"]);
     // The same key is checked before the key is looked at.
     assert_eq!(
@@ -461,9 +546,13 @@ fn zmovemember_errors_match_redis() {
 fn bzmove_moves_at_once_when_the_source_has_members() {
     let mut c = conn();
     c.cmd(&["ZADD", "bz1:s", "1", "a", "2", "b"]);
-    assert_eq!(c.cmd(&["BZMOVE", "bz1:s", "bz1:d", "MAX", "1"]).pairs(), ["b:2"]);
     assert_eq!(
-        c.cmd(&["BZMOVE", "bz1:s", "bz1:d", "MIN", "1", "COUNT", "3"]).pairs(),
+        c.cmd(&["BZMOVE", "bz1:s", "bz1:d", "MAX", "1"]).pairs(),
+        ["b:2"]
+    );
+    assert_eq!(
+        c.cmd(&["BZMOVE", "bz1:s", "bz1:d", "MIN", "1", "COUNT", "3"])
+            .pairs(),
         ["a:1"]
     );
     // Timeout: a null array.
@@ -473,14 +562,21 @@ fn bzmove_moves_at_once_when_the_source_has_members() {
 #[test]
 fn bzmove_parse_errors_match_redis() {
     let mut c = conn();
-    assert_eq!(c.cmd(&["BZMOVE", "bz2:s", "bz2:d", "BYSCORE", "1"]).err(), "ERR syntax error");
-    assert_eq!(c.cmd(&["BZMOVE", "bz2:s", "bz2:d", "MIN", "-1"]).err(), "ERR timeout is negative");
+    assert_eq!(
+        c.cmd(&["BZMOVE", "bz2:s", "bz2:d", "BYSCORE", "1"]).err(),
+        "ERR syntax error"
+    );
+    assert_eq!(
+        c.cmd(&["BZMOVE", "bz2:s", "bz2:d", "MIN", "-1"]).err(),
+        "ERR timeout is negative"
+    );
     assert_eq!(
         c.cmd(&["BZMOVE", "bz2:s", "bz2:d", "MIN", "x"]).err(),
         "ERR timeout is not a float or out of range"
     );
     assert_eq!(
-        c.cmd(&["BZMOVE", "bz2:s", "bz2:d", "MIN", "1", "COUNT", "0"]).err(),
+        c.cmd(&["BZMOVE", "bz2:s", "bz2:d", "MIN", "1", "COUNT", "0"])
+            .err(),
         "ERR count should be greater than 0"
     );
     // The same key never blocks.
@@ -559,7 +655,10 @@ fn subscribe_events(port_conn: &mut Conn, patterns: &[&str]) {
 #[test]
 fn zmove_notifies_the_source_the_emptied_source_and_the_destination() {
     let mut c = conn();
-    assert!(c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "KEAzg"]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "KEAzg"])
+            .ok()
+    );
     let mut sub = conn();
     subscribe_events(&mut sub, &["__keyspace@0__:ev:*"]);
     c.cmd(&["ZADD", "ev:s", "1", "a", "2", "b"]);
@@ -639,12 +738,18 @@ fn acl_checks_the_source_for_read_and_write_and_the_destination_for_write() {
         ("zm_a", ["ZMOVE", "acl:s", "acl:d", "MIN"].as_slice()),
         ("zm_b", ["ZMOVE", "acl:s", "acl:d", "MIN"].as_slice()),
         ("zm_a", ["BZMOVE", "acl:s", "acl:d", "MIN", "1"].as_slice()),
-        ("zm_b", ["ZMOVEMEMBER", "acl:s", "acl:d", "MEMBERS", "1", "a"].as_slice()),
+        (
+            "zm_b",
+            ["ZMOVEMEMBER", "acl:s", "acl:d", "MEMBERS", "1", "a"].as_slice(),
+        ),
     ] {
         let mut args = vec!["ACL", "DRYRUN", user];
         args.extend_from_slice(cmd);
         let r = c.cmd(&args);
-        assert!(r.s().contains("has no permissions to access"), "{user} {cmd:?}: {r:?}");
+        assert!(
+            r.s().contains("has no permissions to access"),
+            "{user} {cmd:?}: {r:?}"
+        );
     }
     for cmd in [
         ["ZMOVE", "acl:s", "acl:d", "MIN"].as_slice(),
@@ -656,9 +761,12 @@ fn acl_checks_the_source_for_read_and_write_and_the_destination_for_write() {
         assert!(c.cmd(&args).ok(), "{cmd:?}");
     }
     // A command-level denial.
-    assert!(c
-        .cmd(&["ACL", "SETUSER", "zm_d", "on", "nopass", "+@all", "-@write", "~*"])
-        .ok());
+    assert!(
+        c.cmd(&[
+            "ACL", "SETUSER", "zm_d", "on", "nopass", "+@all", "-@write", "~*"
+        ])
+        .ok()
+    );
     let r = c.cmd(&["ACL", "DRYRUN", "zm_d", "ZMOVE", "acl:s", "acl:d", "MIN"]);
     assert!(r.s().contains("no permissions to run"), "{r:?}");
     for user in ["zm_a", "zm_b", "zm_c", "zm_d"] {
@@ -680,16 +788,27 @@ fn command_info_and_getkeys_report_two_keys() {
         assert_eq!(entry.arr()[4].i(), 2, "{name}");
     }
     assert_eq!(
-        c.cmd(&["COMMAND", "GETKEYS", "ZMOVE", "s", "d", "MIN"]).strings(),
-        ["s", "d"]
-    );
-    assert_eq!(
-        c.cmd(&["COMMAND", "GETKEYS", "BZMOVE", "s", "d", "MIN", "0"]).strings(),
-        ["s", "d"]
-    );
-    assert_eq!(
-        c.cmd(&["COMMAND", "GETKEYS", "ZMOVEMEMBER", "s", "d", "MEMBERS", "1", "m"])
+        c.cmd(&["COMMAND", "GETKEYS", "ZMOVE", "s", "d", "MIN"])
             .strings(),
+        ["s", "d"]
+    );
+    assert_eq!(
+        c.cmd(&["COMMAND", "GETKEYS", "BZMOVE", "s", "d", "MIN", "0"])
+            .strings(),
+        ["s", "d"]
+    );
+    assert_eq!(
+        c.cmd(&[
+            "COMMAND",
+            "GETKEYS",
+            "ZMOVEMEMBER",
+            "s",
+            "d",
+            "MEMBERS",
+            "1",
+            "m"
+        ])
+        .strings(),
         ["s", "d"]
     );
 }
@@ -710,11 +829,22 @@ fn moves_reach_a_replica_with_the_same_members_and_scores() {
             .contains("master_link_status:up")
     });
 
-    m.cmd(&["ZADD", "rp:s", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e"]);
+    m.cmd(&[
+        "ZADD", "rp:s", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e",
+    ]);
     m.cmd(&["ZADD", "rp:d", "9", "a"]);
     m.cmd(&["ZMOVE", "rp:s", "rp:d", "MIN"]);
     m.cmd(&["ZMOVE", "rp:s", "rp:d", "BYSCORE", "(2", "4", "COUNT", "1"]);
-    m.cmd(&["ZMOVEMEMBER", "rp:s", "rp:d", "NX", "MEMBERS", "2", "d", "e"]);
+    m.cmd(&[
+        "ZMOVEMEMBER",
+        "rp:s",
+        "rp:d",
+        "NX",
+        "MEMBERS",
+        "2",
+        "d",
+        "e",
+    ]);
     m.cmd(&["BZMOVE", "rp:s", "rp:d", "MAX", "1"]);
     // A move that finds nothing is not sent.
     m.cmd(&["ZMOVE", "rp:none", "rp:d", "MIN"]);
