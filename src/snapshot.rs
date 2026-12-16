@@ -87,6 +87,11 @@ pub fn links_undecided() -> bool {
     LINKS_UNDECIDED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Counts the whole datasets the node has had ([`note_dataset_links`]): a
+/// thread that read the compaction rules of one, and holds writes later,
+/// compares it to see whether another took that one's place meanwhile.
+static DATASETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A whole dataset, whose links are `links`, is now the node's: as startup
 /// begins to load one (with [`TsLinks::AsWritten`]), when a log it replays
 /// flushes everything before it, and after a full sync's swap.
@@ -95,6 +100,13 @@ pub fn note_dataset_links(links: TsLinks) {
         links == TsLinks::Undecided,
         std::sync::atomic::Ordering::Release,
     );
+    DATASETS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Which whole dataset the node has (see [`DATASETS`]): read before its
+/// compaction rules are, and again with writes held.
+pub fn dataset_number() -> u64 {
+    DATASETS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// An image whose links are `links` was read whole and added to the dataset
