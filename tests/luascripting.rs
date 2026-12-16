@@ -229,9 +229,6 @@ fn test_fcall_select_does_not_leak_db() {
 
 // ── Blocking commands in a script ────────────────────────────────────────────
 
-/// A blocking command a script calls runs as its non-blocking form, as in
-/// Redis: it takes what is there, and answers its empty reply when nothing
-/// is. It used to answer nil without running, whatever the key held (#558).
 /// `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` in a script: nested `[member, score]`
 /// pairs, a blocking move that takes what is there, and the empty reply.
 #[test]
@@ -267,6 +264,9 @@ fn sorted_set_moves_in_a_script() {
     assert!(eval("'ZMOVE', KEYS[1], KEYS[2], 'MIN'").is_nil());
 }
 
+/// A blocking command a script calls runs as its non-blocking form, as in
+/// Redis: it takes what is there, and answers its empty reply when nothing
+/// is. It used to answer nil without running, whatever the key held (#558).
 #[test]
 fn blocking_commands_in_a_script_take_what_is_there() {
     let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();

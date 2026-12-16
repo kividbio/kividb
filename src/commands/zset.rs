@@ -3504,7 +3504,9 @@ fn bzmove(ctx: &mut Ctx) -> Vec<u8> {
                 // The destination of another type is an error whenever it is
                 // found; the source's is not one to a client that has waited.
                 Some(error)
-                    if error.first() == Some(&b'-') && zset_at(ctx, &destination).is_err() =>
+                    if error.first() == Some(&b'-')
+                        && zset_at(ctx, &source).is_ok()
+                        && zset_at(ctx, &destination).is_err() =>
                 {
                     Some(blocking::definite(error))
                 }

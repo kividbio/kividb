@@ -226,6 +226,24 @@ fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
     panic!("timed out waiting for: {what}");
 }
 
+/// A connection named `name` that has sent `args` and is blocked on them: it is
+/// waited for in `CLIENT LIST` (by its name, so that other tests' clients on
+/// the shared server do not count) before the caller goes on.
+fn blocked_client(port_of: &mut Conn, name: &str, args: &[&str]) -> Conn {
+    let mut client = conn();
+    assert!(client.cmd(&["CLIENT", "SETNAME", name]).ok());
+    client.send(args);
+    let tag = format!("name={name} ");
+    wait_until(&format!("{name} to block"), || {
+        port_of
+            .cmd(&["CLIENT", "LIST"])
+            .s()
+            .lines()
+            .any(|line| line.contains(&tag) && line.contains("flags=b"))
+    });
+    client
+}
+
 fn zrange(c: &mut Conn, key: &str) -> Vec<String> {
     c.cmd(&["ZRANGE", key, "0", "-1", "WITHSCORES"]).strings()
 }
@@ -329,7 +347,7 @@ fn zmove_errors_match_redis() {
         c.cmd(&["ZMOVE", "zm4:s", "zm4:d", "BYSCORE", "1"]).err(),
         "ERR wrong number of arguments for 'zmove' command"
     );
-    // A wrong type on either key, even when nothing would move.
+    // A key of another type on either side is refused, even when nothing would move.
     assert!(
         c.cmd(&["ZMOVE", "zm4:str", "zm4:d", "MIN"])
             .err()
@@ -352,9 +370,9 @@ fn zmove_errors_match_redis() {
     );
     // Nothing was taken from the source.
     assert_eq!(zrange(&mut c, "zm4:s"), ["a", "1"]);
-    // A missing source is a null array, also with a wrong-typed destination
-    // only when the source is missing.
+    // A source that is not there is a null array, whatever the destination holds.
     assert_eq!(c.cmd(&["ZMOVE", "zm4:none", "zm4:d", "MIN"]), V::Nil);
+    assert_eq!(c.cmd(&["ZMOVE", "zm4:none", "zm4:str", "MIN"]), V::Nil);
 }
 
 #[test]
@@ -539,8 +557,19 @@ fn zmovemember_errors_match_redis() {
             .err()
             .starts_with("WRONGTYPE")
     );
+    for flag in [None, Some("NX"), Some("XX")] {
+        let mut args = vec!["ZMOVEMEMBER", "zmm3:str", "zmm3:str"];
+        args.extend(flag);
+        args.extend(["MEMBERS", "1", "a"]);
+        assert!(c.cmd(&args).err().starts_with("WRONGTYPE"), "{flag:?}");
+    }
+    // A key that is not there, or a sorted set, moved onto itself: nothing moves.
     assert_eq!(
         c.cmd(&["ZMOVEMEMBER", "zmm3:s", "zmm3:s", "MEMBERS", "1", "a"]),
+        V::Nil
+    );
+    assert_eq!(
+        c.cmd(&["ZMOVEMEMBER", "zmm3:none", "zmm3:none", "MEMBERS", "1", "a"]),
         V::Nil
     );
 }
@@ -591,12 +620,8 @@ fn bzmove_parse_errors_match_redis() {
 #[test]
 fn bzmove_waits_for_a_member_and_serves_blocked_clients_in_order() {
     let mut c = conn();
-    let mut first = conn();
-    let mut second = conn();
-    first.send(&["BZMOVE", "bz3:s", "bz3:d1", "MIN", "0"]);
-    thread::sleep(Duration::from_millis(100));
-    second.send(&["BZPOPMIN", "bz3:s", "0"]);
-    thread::sleep(Duration::from_millis(100));
+    let mut first = blocked_client(&mut c, "bz3-first", &["BZMOVE", "bz3:s", "bz3:d1", "MIN", "0"]);
+    let mut second = blocked_client(&mut c, "bz3-second", &["BZPOPMIN", "bz3:s", "0"]);
     c.cmd(&["ZADD", "bz3:s", "1", "a", "2", "b"]);
     // The client that blocked first is served first, and the next one gets
     // what is left.
@@ -610,12 +635,8 @@ fn bzmove_waits_for_a_member_and_serves_blocked_clients_in_order() {
 #[test]
 fn bzmove_wakes_a_client_waiting_on_the_destination() {
     let mut c = conn();
-    let mut mover = conn();
-    let mut popper = conn();
-    popper.send(&["BZPOPMIN", "bz4:mid", "0"]);
-    thread::sleep(Duration::from_millis(100));
-    mover.send(&["BZMOVE", "bz4:s", "bz4:mid", "MIN", "0"]);
-    thread::sleep(Duration::from_millis(100));
+    let mut popper = blocked_client(&mut c, "bz4-popper", &["BZPOPMIN", "bz4:mid", "0"]);
+    let mut mover = blocked_client(&mut c, "bz4-mover", &["BZMOVE", "bz4:s", "bz4:mid", "MIN", "0"]);
     c.cmd(&["ZADD", "bz4:s", "3", "m"]);
     assert_eq!(mover.read().pairs(), ["m:3"]);
     assert_eq!(popper.read().strings(), ["bz4:mid", "m", "3"]);
@@ -624,21 +645,37 @@ fn bzmove_wakes_a_client_waiting_on_the_destination() {
 #[test]
 fn bzmove_into_a_wrong_type_leaves_the_member_in_the_source() {
     let mut c = conn();
-    let mut waiting = conn();
-    waiting.send(&["BZMOVE", "bz5:s", "bz5:str", "MIN", "0"]);
-    thread::sleep(Duration::from_millis(100));
+    let mut waiting = blocked_client(&mut c, "bz5-waiting", &["BZMOVE", "bz5:s", "bz5:str", "MIN", "0"]);
     c.cmd(&["SET", "bz5:str", "x"]);
     c.cmd(&["ZADD", "bz5:s", "1", "a"]);
     assert!(waiting.read().err().starts_with("WRONGTYPE"));
     assert_eq!(zrange(&mut c, "bz5:s"), ["a", "1"]);
 }
 
+/// Both keys become strings while a client waits: it stays blocked. Once the
+/// source is a sorted set with a member again, the destination's type is the
+/// error it gets, and the member stays in the source (Redis 8.12.2 does the same).
+#[test]
+fn bzmove_waits_on_when_both_keys_become_other_types() {
+    let mut c = conn();
+    let mut waiting = blocked_client(
+        &mut c,
+        "bz7-waiting",
+        &["BZMOVE", "bz7:s", "bz7:d", "MIN", "0"],
+    );
+    c.cmd(&["SET", "bz7:d", "x"]);
+    c.cmd(&["SET", "bz7:s", "x"]);
+    assert!(waiting.read_within(Duration::from_millis(300)).is_none());
+    c.cmd(&["DEL", "bz7:s"]);
+    c.cmd(&["ZADD", "bz7:s", "5", "e"]);
+    assert!(waiting.read().err().starts_with("WRONGTYPE"));
+    assert_eq!(zrange(&mut c, "bz7:s"), ["e", "5"]);
+}
+
 #[test]
 fn bzmove_stays_blocked_when_the_source_becomes_another_type() {
     let mut c = conn();
-    let mut waiting = conn();
-    waiting.send(&["BZMOVE", "bz6:s", "bz6:d", "MIN", "0"]);
-    thread::sleep(Duration::from_millis(100));
+    let mut waiting = blocked_client(&mut c, "bz6-waiting", &["BZMOVE", "bz6:s", "bz6:d", "MIN", "0"]);
     c.cmd(&["SET", "bz6:s", "text"]);
     assert!(waiting.read_within(Duration::from_millis(300)).is_none());
     c.cmd(&["DEL", "bz6:s"]);
@@ -856,8 +893,13 @@ fn moves_reach_a_replica_with_the_same_members_and_scores() {
 
     // BZMOVE served after it blocked.
     let mut waiting = Conn::connect(master_port);
+    assert!(waiting.cmd(&["CLIENT", "SETNAME", "rp-waiting"]).ok());
     waiting.send(&["BZMOVE", "rp:w", "rp:wd", "MIN", "0", "COUNT", "2"]);
-    thread::sleep(Duration::from_millis(150));
+    wait_until("rp-waiting to block", || {
+        m.cmd(&["CLIENT", "LIST"]).s().lines().any(|line| {
+            line.contains("name=rp-waiting ") && line.contains("flags=b")
+        })
+    });
     m.cmd(&["ZADD", "rp:w", "1", "x", "2", "y", "3", "z"]);
     assert_eq!(waiting.read().pairs(), ["x:1", "y:2"]);
 
