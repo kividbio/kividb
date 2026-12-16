@@ -1304,6 +1304,10 @@ async fn run_replication_session(
             let _cut = crate::write_gate::cut();
             touch_watches_of_replaced(store, &staged.store);
             store::swap_kv_with_staging(store, &staged.store);
+            // Its links are the master's: with rules kept as 1.1 kept them,
+            // this node links them if it is promoted, and writes no image
+            // that says they are as written.
+            crate::snapshot::note_dataset_links(staged.ts_links);
             // The open log is of the dataset this replaced (#350).
             crate::aof::log_superseded();
             index_store.write().clear();
@@ -2127,6 +2131,9 @@ struct StagedSync {
     functions: Option<Vec<u8>>,
     keys: usize,
     keys_with_ttl: usize,
+    /// Whether the image's compaction rules are kept as 1.1 kept them
+    /// (`LoadedSnapshot::ts_links`).
+    ts_links: crate::snapshot::TsLinks,
 }
 
 /// The refusal of a KDB full-sync payload, for `e`. One read whole and
@@ -2168,12 +2175,15 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
     let _loading = crate::expiry::Loading::start();
 
     let is_kividb = crate::snapshot::blocks::is_kdb(payload);
+    // What a KDB image says of its links; a Redis RDB has no compaction rules.
+    let mut ts_links = crate::snapshot::TsLinks::AsWritten;
     let (dbs, expiries, index_schemas, dictionaries, functions, document_orders) = if is_kividb {
         let loaded = crate::snapshot::load_snapshot_bytes(payload).map_err(|e| {
             payload_refusal(e, |e| {
                 format!("full-sync payload is not a valid KDB image: {e}")
             })
         })?;
+        ts_links = loaded.ts_links;
         (
             loaded.dbs,
             loaded.expiries,
@@ -2214,6 +2224,7 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
         functions,
         keys,
         keys_with_ttl,
+        ts_links,
     })
 }
 

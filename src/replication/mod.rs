@@ -330,6 +330,54 @@ pub struct ReplState {
     /// What the replication client needs to ask of the cluster layer; see
     /// [`ClusterLink`]. Not set outside cluster mode.
     cluster_link: std::sync::OnceLock<ClusterLink>,
+    /// Links the compactions the dataset holds as 1.1 kept them, if it holds
+    /// any, as the node becomes a master; see [`CompactionLinker`].
+    compaction_linker: std::sync::OnceLock<CompactionLinker>,
+    /// A promotion made inside a write of the promoting thread (a `MULTI`
+    /// with `REPLICAOF NO ONE` in it) whose compaction links are still to
+    /// be made: until they are, the node keeps refusing writes as a replica,
+    /// and a thread of its own makes them with writes held
+    /// ([`ReplState::link_on_own_thread`]). Changed under `promotion`.
+    promotion_pending: AtomicBool,
+    /// Taken to change `promotion_pending`, and by that thread while it
+    /// looks at it and ends the promotion. After the write gate, if both.
+    promotion: parking_lot::Mutex<()>,
+}
+
+/// What links the time series compactions the node holds as 1.1 kept them
+/// (`snapshot::link_compactions`): the store and stream the node writes to,
+/// and the node's own state, for a thread that links. Installed at startup.
+pub struct CompactionLinker {
+    store: crate::store::Store,
+    hub_tx: HubTx,
+    state: std::sync::Weak<ReplState>,
+}
+
+impl CompactionLinker {
+    pub fn new(store: crate::store::Store, hub_tx: HubTx, state: &Arc<ReplState>) -> Self {
+        CompactionLinker {
+            store,
+            hub_tx,
+            state: Arc::downgrade(state),
+        }
+    }
+
+    /// Link, with writes held by the caller, `candidates` read before
+    /// (`snapshot::compaction_candidates`).
+    fn link(&self, state: &ReplState, candidates: Vec<(usize, String, String)>) -> usize {
+        crate::snapshot::link_compactions(&self.store, state, &self.hub_tx, candidates)
+    }
+
+    /// The compaction rules to link, read without holding writes.
+    fn candidates(&self) -> Vec<(usize, String, String)> {
+        crate::snapshot::compaction_candidates(&self.store)
+    }
+}
+
+impl std::fmt::Debug for CompactionLinker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompactionLinker")
+    }
 }
 
 /// The replication client's view of the cluster, installed by
@@ -721,6 +769,89 @@ impl ReplState {
             replica_node_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             replica_run_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cluster_link: std::sync::OnceLock::new(),
+            compaction_linker: std::sync::OnceLock::new(),
+            promotion_pending: AtomicBool::new(false),
+            promotion: parking_lot::Mutex::new(()),
+        }
+    }
+
+    /// Give the node what links its compactions as it is promoted (once).
+    pub fn install_compaction_linker(&self, linker: CompactionLinker) {
+        let _ = self.compaction_linker.set(linker);
+    }
+
+    /// Link the compactions the node holds as 1.1 kept them, if it holds
+    /// any, with writes held: the rules read first, then writes held, then
+    /// each linked. For a master at startup, before it serves a client.
+    pub fn link_compactions_now(&self) {
+        if !crate::snapshot::links_undecided() {
+            return;
+        }
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        let candidates = linker.candidates();
+        let _cut = crate::write_gate::cut();
+        linker.link(self, candidates);
+    }
+
+    /// Link the compactions the node holds as 1.1 kept them on a thread of
+    /// its own, which can hold writes: the caller is inside a write, where
+    /// they cannot be held. `promotion`: to end a promotion left pending
+    /// (`promotion_pending`), first, which it does only if nothing has
+    /// changed the node's role since; otherwise for a master, which the
+    /// node still is then.
+    fn link_on_own_thread(&self, promotion: bool) {
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        let state = linker.state.clone();
+        use crate::cpus::BuilderExt as _;
+        let spawned = std::thread::Builder::new()
+            .name("ts-links".into())
+            .spawn_released(move || {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                let Some(linker) = state.compaction_linker.get() else {
+                    return;
+                };
+                // Read while writes go on: as a replica still, if it is
+                // promoted, none of a client's.
+                let candidates = linker.candidates();
+                let _cut = crate::write_gate::cut();
+                if promotion {
+                    let _promotion = state.promotion.lock();
+                    if !state.promotion_pending.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+                    state.slave_mode.store(false, Ordering::Release);
+                    stale::note_role(false);
+                    log_info!("Replication: Promotion ended, compaction links made");
+                } else if state.is_slave() {
+                    return;
+                }
+                linker.link(&state, candidates);
+            });
+        if let Err(e) = spawned {
+            log_warn!("Time series: the compaction links could not be made: {e}");
+            if promotion {
+                let _promotion = self.promotion.lock();
+                if self.promotion_pending.swap(false, Ordering::SeqCst) {
+                    self.slave_mode.store(false, Ordering::Release);
+                    stale::note_role(false);
+                }
+            }
+        }
+    }
+
+    /// The node gave up its saved resync point with a write of its own, as a
+    /// master: compaction links it held back for that point are made now,
+    /// after this write, with writes held.
+    #[cold]
+    fn link_after_giving_up_point(&self) {
+        if !self.is_slave() && crate::snapshot::links_undecided() {
+            self.link_on_own_thread(false);
         }
     }
 
@@ -1036,6 +1167,7 @@ impl ReplState {
     pub fn note_local_write(&self) {
         if self.has_resync_point.load(Ordering::Relaxed) {
             self.set_resync_point(None);
+            self.link_after_giving_up_point();
         }
     }
 
@@ -1046,6 +1178,7 @@ impl ReplState {
     pub fn note_local_write_of(&self, name: &str) {
         if self.has_resync_point.load(Ordering::Relaxed) && !matches!(name, "SELECT" | "SCRIPT") {
             self.set_resync_point(None);
+            self.link_after_giving_up_point();
         }
     }
 
@@ -1588,8 +1721,35 @@ impl ReplState {
         // are to be told of them. At every promotion, with a resync point
         // or not: the markers its hub has kept must be this node's own.
         self.slot_imports_event(SlotImportsEvent::Promoted);
-        self.slave_mode.store(false, Ordering::Release);
-        stale::note_role(false);
+        // With compaction rules kept as 1.1 kept them in its dataset
+        // (`snapshot::links_undecided`), no write of a client comes before
+        // the links. The rules are read first, while it is a replica still
+        // and refuses them; then writes are held from here until it has
+        // linked them, below. Taken with the applier's lock let go: the
+        // applier enters the gate with that lock held.
+        let linker = crate::snapshot::links_undecided()
+            .then(|| self.compaction_linker.get())
+            .flatten();
+        // Inside a write of its own (`EXEC`), writes cannot be held here:
+        // the node stays a replica to writes, and a thread of its own ends
+        // the promotion with writes held, once this write is over.
+        let pending = linker.is_some() && crate::write_gate::held_by_this_thread();
+        let candidates = linker
+            .filter(|_| !pending)
+            .map(CompactionLinker::candidates);
+        let _cut = if candidates.is_some() {
+            crate::write_gate::cut()
+        } else {
+            None
+        };
+        {
+            let _promotion = self.promotion.lock();
+            self.promotion_pending.store(pending, Ordering::SeqCst);
+            if !pending {
+                self.slave_mode.store(false, Ordering::Release);
+                stale::note_role(false);
+            }
+        }
         *self.master_addr.write() = None;
         *self.role.write() = "master".into();
         // A master has no upstream link. Leaving these set would have a later
@@ -1630,6 +1790,13 @@ impl ReplState {
                 self.repl_id(),
                 point.offset
             );
+        }
+        // Its links go into its own stream and AOF, after where the old
+        // stream ends, as `TS.CREATERULE`s.
+        if let (Some(linker), Some(candidates)) = (linker, candidates) {
+            linker.link(self, candidates);
+        } else if pending {
+            self.link_on_own_thread(true);
         }
     }
 
@@ -1675,6 +1842,11 @@ impl ReplState {
         } else {
             None
         };
+        // A promotion left pending is not ended: the node is a replica.
+        {
+            let _promotion = self.promotion.lock();
+            self.promotion_pending.store(false, Ordering::SeqCst);
+        }
         if was_master && self.feeds_hub() {
             let offset = self.repl_offset.load(Ordering::Relaxed);
             if offset > 0 {
