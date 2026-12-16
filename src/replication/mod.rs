@@ -339,6 +339,10 @@ pub struct ReplState {
     /// and a thread of its own makes them with writes held
     /// ([`ReplState::link_on_own_thread`]). Changed under `promotion`.
     promotion_pending: AtomicBool,
+    /// Counts the promotions: which one `promotion_pending` is for, so that
+    /// the thread of one ends that promotion and no later one. Changed under
+    /// `promotion`.
+    promotion_seq: AtomicU64,
     /// Taken to change `promotion_pending`, and by that thread while it
     /// looks at it and ends the promotion. After the write gate, if both.
     promotion: parking_lot::Mutex<()>,
@@ -771,6 +775,7 @@ impl ReplState {
             cluster_link: std::sync::OnceLock::new(),
             compaction_linker: std::sync::OnceLock::new(),
             promotion_pending: AtomicBool::new(false),
+            promotion_seq: AtomicU64::new(0),
             promotion: parking_lot::Mutex::new(()),
         }
     }
@@ -797,11 +802,16 @@ impl ReplState {
 
     /// Link the compactions the node holds as 1.1 kept them on a thread of
     /// its own, which can hold writes: the caller is inside a write, where
-    /// they cannot be held. `promotion`: to end a promotion left pending
+    /// they cannot be held. `promotion`: to end promotion `seq` left pending
     /// (`promotion_pending`), first, which it does only if nothing has
     /// changed the node's role since; otherwise for a master, which the
     /// node still is then.
-    fn link_on_own_thread(&self, promotion: bool) {
+    ///
+    /// However the thread ends, promotion `seq` is ended with it, if still
+    /// pending: when the thread stops before it links (a panic), the node
+    /// takes writes as a master all the same, its links left undecided for
+    /// a later promotion or start to make, and says so in the log.
+    fn link_on_own_thread(&self, promotion: Option<u64>) {
         let Some(linker) = self.compaction_linker.get() else {
             return;
         };
@@ -813,36 +823,73 @@ impl ReplState {
                 let Some(state) = state.upgrade() else {
                     return;
                 };
-                let Some(linker) = state.compaction_linker.get() else {
-                    return;
-                };
-                // Read while writes go on: as a replica still, if it is
-                // promoted, none of a client's.
-                let candidates = linker.candidates();
-                let _cut = crate::write_gate::cut();
-                if promotion {
-                    let _promotion = state.promotion.lock();
-                    if !state.promotion_pending.swap(false, Ordering::SeqCst) {
-                        return;
-                    }
-                    state.slave_mode.store(false, Ordering::Release);
-                    stale::note_role(false);
-                    log_info!("Replication: Promotion ended, compaction links made");
-                } else if state.is_slave() {
-                    return;
+                let linked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.link_with_writes_held(promotion)
+                }));
+                let ended_here = promotion.is_some_and(|seq| state.end_pending_promotion(seq));
+                if ended_here {
+                    log_warn!(
+                        "Replication: Promotion ended without the compaction links, which the \
+                         thread making them did not reach; they are made at a later promotion or \
+                         start as a master"
+                    );
+                } else if linked.is_err() {
+                    log_warn!(
+                        "Time series: The thread making the compaction links stopped before it \
+                         was done; they are made at a later promotion or start as a master"
+                    );
                 }
-                linker.link(&state, candidates);
+                crate::aof::failpoint("ts-links-ended");
             });
         if let Err(e) = spawned {
             log_warn!("Time series: the compaction links could not be made: {e}");
-            if promotion {
-                let _promotion = self.promotion.lock();
-                if self.promotion_pending.swap(false, Ordering::SeqCst) {
-                    self.slave_mode.store(false, Ordering::Release);
-                    stale::note_role(false);
-                }
+            if let Some(seq) = promotion {
+                self.end_pending_promotion(seq);
             }
         }
+    }
+
+    /// The work of [`ReplState::link_on_own_thread`]'s thread: the rules
+    /// read, writes held, promotion `promotion` ended if it is still
+    /// pending, and the rules linked.
+    fn link_with_writes_held(&self, promotion: Option<u64>) {
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        // Read while writes go on: as a replica still, if it is promoted,
+        // none of a client's.
+        let candidates = linker.candidates();
+        crate::aof::failpoint("ts-links-gate");
+        let _cut = crate::write_gate::cut();
+        if crate::aof::injected("ts-links-panic") {
+            panic!("test fault ts-links-panic");
+        }
+        match promotion {
+            Some(seq) => {
+                if !self.end_pending_promotion(seq) {
+                    return;
+                }
+                log_info!("Replication: Promotion ended, compaction links made");
+            }
+            None if self.is_slave() => return,
+            None => {}
+        }
+        linker.link(self, candidates);
+    }
+
+    /// End promotion `seq`, left pending: from here the node takes writes as
+    /// a master. Whether it did: not once the node was made a replica again
+    /// (`become_slave`), or promoted again since, which its own thread ends.
+    fn end_pending_promotion(&self, seq: u64) -> bool {
+        let _promotion = self.promotion.lock();
+        if self.promotion_seq.load(Ordering::SeqCst) != seq
+            || !self.promotion_pending.swap(false, Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.slave_mode.store(false, Ordering::Release);
+        stale::note_role(false);
+        true
     }
 
     /// The node gave up its saved resync point with a write of its own, as a
@@ -851,7 +898,7 @@ impl ReplState {
     #[cold]
     fn link_after_giving_up_point(&self) {
         if !self.is_slave() && crate::snapshot::links_undecided() {
-            self.link_on_own_thread(false);
+            self.link_on_own_thread(None);
         }
     }
 
@@ -1742,14 +1789,15 @@ impl ReplState {
         } else {
             None
         };
-        {
+        let seq = {
             let _promotion = self.promotion.lock();
             self.promotion_pending.store(pending, Ordering::SeqCst);
             if !pending {
                 self.slave_mode.store(false, Ordering::Release);
                 stale::note_role(false);
             }
-        }
+            self.promotion_seq.fetch_add(1, Ordering::SeqCst) + 1
+        };
         *self.master_addr.write() = None;
         *self.role.write() = "master".into();
         // A master has no upstream link. Leaving these set would have a later
@@ -1796,7 +1844,7 @@ impl ReplState {
         if let (Some(linker), Some(candidates)) = (linker, candidates) {
             linker.link(self, candidates);
         } else if pending {
-            self.link_on_own_thread(true);
+            self.link_on_own_thread(Some(seq));
         }
     }
 
@@ -1836,13 +1884,25 @@ impl ReplState {
         // (`feeds_hub`); a write of this node's own after it clears it
         // (`note_local_write`). The new master continues it only if it read
         // exactly this far: a byte more here, and it sends the dataset.
-        let was_master = !self.slave_mode.load(Ordering::Acquire);
+        //
+        // A promotion left pending (`promotion_pending`) counts as a master
+        // here: its stream is its own from the promotion on, and its thread
+        // may be about to end it. Both read under `promotion`, which that
+        // thread holds as it ends the promotion.
+        let was_master = {
+            let _promotion = self.promotion.lock();
+            !self.slave_mode.load(Ordering::Acquire)
+                || self.promotion_pending.load(Ordering::SeqCst)
+        };
         let _cut = if was_master {
             crate::write_gate::cut()
         } else {
             None
         };
-        // A promotion left pending is not ended: the node is a replica.
+        // A promotion left pending is not ended: the node is a replica. Its
+        // thread, holding writes after this, finds nothing pending and
+        // neither links nor changes the role; holding them before, it ended
+        // the promotion and linked, and the node is demoted as a master.
         {
             let _promotion = self.promotion.lock();
             self.promotion_pending.store(false, Ordering::SeqCst);
@@ -9162,6 +9222,37 @@ mod replication_invariants_tests {
         quiet.repl_offset.store(99, Ordering::Relaxed);
         quiet.become_slave();
         assert!(quiet.resync_point.lock().is_none());
+    }
+
+    /// A promotion left pending, its compaction links still to be made, is
+    /// demoted as a master: made a replica, the node keeps where its own
+    /// stream stands, and the promotion's thread then ends nothing. The
+    /// thread of an earlier promotion ends no later one.
+    #[test]
+    fn a_pending_promotion_is_demoted_as_a_master() {
+        let s = ReplState::new_master();
+        s.become_slave();
+        s.backlog_active.store(true, Ordering::Relaxed);
+        s.repl_offset.store(1234, Ordering::Relaxed);
+        // As `become_master` leaves a promotion made inside a write.
+        let pending = |seq: u64| {
+            let _promotion = s.promotion.lock();
+            s.promotion_pending.store(true, Ordering::SeqCst);
+            s.promotion_seq.store(seq, Ordering::SeqCst);
+        };
+        pending(1);
+        let id = s.repl_id();
+        s.become_slave();
+        let point = s.resync_point.lock().clone().expect("a resync point");
+        assert_eq!((point.repl_id.as_str(), point.offset), (id.as_str(), 1234));
+        assert!(!s.end_pending_promotion(1));
+        assert!(s.is_slave());
+
+        pending(3);
+        assert!(!s.end_pending_promotion(2));
+        assert!(s.is_slave());
+        assert!(s.end_pending_promotion(3));
+        assert!(!s.is_slave());
     }
 
     /// Link state drives both `ROLE` and `master_link_status`; "up" must mean
