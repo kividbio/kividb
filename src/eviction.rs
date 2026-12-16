@@ -976,11 +976,8 @@ fn freeing_at_least(value: crate::store::ValueRef<'_>) -> usize {
     match value {
         V::String(_) => 0,
         // Chunks of packed elements are a few allocations, of sizes known
-        // exactly.
-        V::List(list) => {
-            let list = list.read();
-            list.packed_bytes().unwrap_or(list.len() * ELEMENT)
-        }
+        // exactly, and so are a plain list's deque and blocks.
+        V::List(list) => list.read().freeing_at_least(),
         // An array or a block of members (#297), or of a hash's fields, is
         // one allocation, of a size known exactly.
         V::Hash(hash) => hash.read().freeing_at_least(ELEMENT),
@@ -1030,12 +1027,16 @@ impl Drop for Freeing {
     }
 }
 
-/// Nothing is left to evict, memory use is `used`: whether the write is
-/// let through all the same, because what evictions under way are freeing
-/// brings memory use under `limit` by itself (#520). Only under an
-/// `allkeys-*` policy, where what the write adds can itself be evicted:
-/// under a `volatile-*` one, nothing left to evict means no key with a time
-/// to live, and a key written without one could never be.
+/// Nothing is left to evict: whether the write is let through all the
+/// same, because what evictions under way are freeing brings memory use
+/// under `limit` by itself (#520). What is being freed is read first and
+/// memory use after it: an eviction lets go of its count only once its
+/// memory is freed, so the two read in this order never miss bytes that
+/// have been freed and taken off the count of what is being freed.
+///
+/// Only under an `allkeys-*` policy, where what the write adds can itself
+/// be evicted: under a `volatile-*` one, nothing left to evict means no key
+/// with a time to live, and a key written without one could never be.
 ///
 /// How far over the limit that lets memory go is bounded, and does not add
 /// up: a write is let through only while memory use, with every write let
@@ -1051,21 +1052,19 @@ impl Drop for Freeing {
 /// then refuses the write; it lets a write through without making room
 /// (`EVICT_RUNNING`) only when keys are left to evict and it ran out of
 /// time evicting them.
-fn room_on_its_way(policy: Policy, used: usize, limit: usize) -> bool {
-    !policy.volatile() && used.saturating_sub(FREEING_BYTES.load(Ordering::Acquire)) <= limit
+fn room_on_its_way(policy: Policy, limit: usize) -> bool {
+    if policy.volatile() {
+        return false;
+    }
+    let freeing = FREEING_BYTES.load(Ordering::Acquire);
+    crate::memory_use::counted().saturating_sub(freeing) <= limit
 }
 
 /// Delete `key` to make room, with everything a deletion entails. Returns
 /// about how much memory that gives back (see `store::Taken::footprint`),
 /// or None if the key was gone already.
-/// `freeing_slowly`: `KIVIDB_TEST_FAILPOINTS` names `eviction-frees-slowly`.
-fn evict(
-    ctx: &mut Ctx,
-    db: usize,
-    key: &[u8],
-    ordered: bool,
-    freeing_slowly: bool,
-) -> Option<usize> {
+/// `hooks`: the test hooks `KIVIDB_TEST_FAILPOINTS` names ([`test_hooks`]).
+fn evict(ctx: &mut Ctx, db: usize, key: &[u8], ordered: bool, hooks: u8) -> Option<usize> {
     // Not a key a script that runs beside others holds, or has its turn
     // for: left as if gone, and another chosen. Its turn held until it has
     // gone, its `DEL` with it, so that no such script starts on it meanwhile.
@@ -1075,18 +1074,28 @@ fn evict(
     let _order = (ordered && !crate::command_gate::alone_on_this_thread())
         .then(|| crate::write_order::lock_keys(db, std::iter::once(key)));
 
-    // A document left its indexes when the shard was let go of
-    // (`ShardMap::remove`).
-    let taken = crate::commands::helpers::take_entry(ctx.store, db, key)?;
+    // Taken out of its shard, and what freeing it gives back counted as on
+    // its way back until it is freed (see `room_on_its_way`), under one hold
+    // of the shard: a write on another thread that finds the keyspace
+    // without the key finds its bytes counted. A string kept in the entry
+    // goes with it. A document left its indexes when the shard was let go
+    // of (`ShardMap::remove`).
+    let (taken, freeing) = crate::commands::helpers::take_entry(ctx.store, db, key, |taken| {
+        // Runs under the shard's write lock: for a vector set,
+        // `freeing_at_least` takes its graph's locks.
+        if taken.is_inline() {
+            None
+        } else {
+            Freeing::start(freeing_at_least(taken.value()))
+        }
+    })?;
+    if hooks & TAKEN_SLOWLY != 0 {
+        // Out of its shard, not yet freed: a test's other clients write
+        // meanwhile.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     let given = taken.footprint();
-    // Until it is freed (see `room_on_its_way`). A string kept in the entry
-    // goes with it.
-    let freeing = if taken.is_inline() {
-        None
-    } else {
-        Freeing::start(freeing_at_least(taken.value()))
-    };
-    if freeing_slowly {
+    if hooks & FREES_SLOWLY != 0 {
         // A large value, slow to free: a test's other clients write
         // meanwhile.
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1130,12 +1139,28 @@ fn evict(
 /// Called with the write gate held and before the command has locked its
 /// own keys' order.
 pub fn make_room(ctx: &mut Ctx, limit: usize, ordered: bool) -> bool {
+    QUEUES_BEHIND.with(|behind| behind.set(false));
+    // A replica leaves eviction to its master, whose deletes it applies, as
+    // Redis's replicas do (`replica-ignore-maxmemory yes`): whatever asks
+    // for room here (a command, `CONFIG SET maxmemory`, an `EXEC`), and
+    // whatever its limit and policy. Promoted, it evicts at its next
+    // command, as any master.
+    if ctx.repl_state.is_slave() {
+        return true;
+    }
     let policy = policy();
     let used = crate::memory_use::counted();
     if used <= limit {
         return true;
     }
     if policy == Policy::NoEviction {
+        return false;
+    }
+    // More is on its way to the AOF and the replication hub than is left
+    // uncounted (`memory_use::in_flight_cap`): evicting would add a `DEL`
+    // to it for each key. The write is refused until they catch up.
+    if crate::memory_use::in_flight_over_cap() > 0 {
+        QUEUES_BEHIND.with(|behind| behind.set(true));
         return false;
     }
     if stalled(used) {
@@ -1146,6 +1171,62 @@ pub fn make_room(ctx: &mut Ctx, limit: usize, ordered: bool) -> bool {
     let done = make_room_in(ctx, policy, limit, ordered, &mut dbs);
     DBS.with(|d| *d.borrow_mut() = dbs);
     done
+}
+
+thread_local! {
+    /// Whether this thread's last [`make_room`] made none because more is
+    /// on its way to the AOF and the replication hub than its cap (see
+    /// [`refused`]).
+    static QUEUES_BEHIND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A write is refused with OOM, [`make_room`] having made no room for it
+/// under `limit`: logged, at most once a minute, with what refused it. When
+/// more is on its way to the AOF and the replication hub than is left out
+/// of what `maxmemory` is measured against (`memory_use::in_flight_cap`),
+/// that is what the line names, with the figures, and the refusal is
+/// counted in `oom_refused_queues_behind` (`INFO stats`) too: keys may be
+/// left to evict, and evicting them would not bring memory use down.
+#[cold]
+#[inline(never)]
+pub fn refused(limit: usize) {
+    if QUEUES_BEHIND.with(Cell::get) {
+        crate::stats::OOM_REFUSED_QUEUES_BEHIND.fetch_add(1, Ordering::Relaxed);
+        // The figures the refusal went by, as last reckoned
+        // (`memory_use::reckon_in_flight_over_cap`).
+        let over = crate::memory_use::in_flight_over_cap();
+        log_throttled!(
+            60,
+            crate::loglevel::WARN,
+            "maxmemory ({limit} bytes) reached with {over} bytes on their way to the AOF and \
+             the replicas past the {} bytes of them left out of what maxmemory is measured \
+             against: write commands are refused with OOM until the AOF and replication \
+             catch up (oom_refused_queues_behind in INFO stats)",
+            crate::memory_use::in_flight_left_out_at_most()
+        );
+    } else {
+        log_throttled!(
+            60,
+            crate::loglevel::WARN,
+            "maxmemory ({limit} bytes) reached and nothing more can be evicted under \
+             maxmemory-policy {}: write commands are refused with OOM. Raise maxmemory, \
+             use an evicting policy such as allkeys-lru, or delete data",
+            policy().name()
+        );
+    }
+}
+
+/// A write in a script is refused with OOM, memory having been over
+/// `limit` when the script started ([`oom_at_start`]): logged and counted
+/// as [`refused`] does. Whether more is on its way to the AOF and the
+/// replication hub than its cap is asked again here, as [`make_room`] asks
+/// it before anything else, rather than taken from the last `make_room` on
+/// this thread, which may have been for an earlier command.
+#[cold]
+#[inline(never)]
+pub fn refused_in_script(limit: usize) {
+    QUEUES_BEHIND.with(|behind| behind.set(crate::memory_use::in_flight_over_cap() > 0));
+    refused(limit);
 }
 
 /// Memory use when deleting keys last stopped giving memory back (see
@@ -1167,10 +1248,155 @@ fn stalled(used: usize) -> bool {
     false
 }
 
+thread_local! {
+    /// Whether memory was over the limit, room made, when the `EXEC` this
+    /// thread runs started: what the scripts inside it are held to (Redis's
+    /// `pre_command_oom_state`). Set as it makes room ([`exec_starts`]),
+    /// cleared when it ends ([`ExecRoom`]).
+    static EXEC_OOM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether `cmd`, queued in a transaction, keeps the transaction from
+/// running with memory over the limit, as Redis's `denyoom` does: a write
+/// that may add to memory, a library of functions loaded, or a script whose
+/// flags say it may write (`lua::script_denies_oom`).
+pub fn denied_when_out_of_memory(name: &str, cmd: &[&[u8]]) -> bool {
+    // A library of functions is memory too (`FUNCTION LOAD`, `RESTORE`:
+    // `denyoom` in Redis), as `handler::run_command` takes it.
+    if name == "FUNCTION" {
+        return cmd.get(1).is_some_and(|sub| {
+            sub.eq_ignore_ascii_case(b"LOAD") || sub.eq_ignore_ascii_case(b"RESTORE")
+        });
+    }
+    if crate::replication::command_mutates_for_replication(name, cmd) {
+        return !allowed_when_out_of_memory(name);
+    }
+    #[cfg(feature = "lua")]
+    {
+        crate::commands::script_denies_oom(name, cmd)
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        false
+    }
+}
+
+/// Whether memory was over the limit when the script now starting on this
+/// thread started, room made: what its writes are held to (Redis's
+/// `pre_command_oom_state`). Inside an `EXEC`, what memory was when the
+/// `EXEC` started. As in Redis, memory is looked at once: a script that
+/// started under the limit may write past it, and its writes go through
+/// (the next command makes room); one that started over it has its writes
+/// refused until its first is let through (`handler::run_from_script`).
+/// Never for what a master sends, the AOF replayed, or on a replica, nor
+/// while writes are paused.
+#[cfg(feature = "lua")]
+pub fn oom_at_start(ctx: &Ctx) -> bool {
+    if crate::lazyfree::in_exec() {
+        return EXEC_OOM.with(Cell::get);
+    }
+    ROOM_NOT_MADE.with(|not_made| not_made.replace(false))
+        && !ctx.apply_replication
+        && !ctx.repl_state.is_slave()
+        && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
+        && over_after_room()
+}
+
+thread_local! {
+    /// Room was asked for before the command now running on this thread,
+    /// memory over the limit, and none could be made ([`room_asked`]).
+    static ROOM_NOT_MADE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Room was asked for before a command (`handler::run_command`), memory
+/// being over the limit, and `made` says whether it was made: what a
+/// script that command starts is held to ([`oom_at_start`]). Each time
+/// room is asked for, the last word: a command that found memory under
+/// the limit makes no room, and its script starts under it.
+#[inline]
+pub fn room_asked(made: bool) {
+    ROOM_NOT_MADE.with(|not_made| not_made.set(!made));
+}
+
+/// Whether memory is over the limit as [`make_room`] judges it, read
+/// afresh: room could not be made before the script's command, and
+/// whether memory is still over now is what the script is held to.
+#[cfg(feature = "lua")]
+#[cold]
+#[inline(never)]
+fn over_after_room() -> bool {
+    let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
+    limit != 0 && crate::memory_use::counted() > limit && !room_on_its_way(policy(), limit)
+}
+
+/// An `EXEC` running its commands, room made before them, as Redis makes
+/// it before the `EXEC`; nothing is evicted or refused for memory for any
+/// of them (`handler::run_command`, inside it).
+pub struct ExecRoom(());
+
+/// An `EXEC` is about to run its commands: room is made now, if memory is
+/// over the limit (`make`, which says whether it was made). `Err` with the
+/// refusal if it could not be, and a command queued may add to memory
+/// ([`denied_when_out_of_memory`]): the transaction is discarded, as Redis
+/// refuses such an `EXEC`.
+#[inline]
+pub fn exec_starts(
+    queue: &[Vec<Vec<u8>>],
+    make: impl FnOnce() -> bool,
+) -> Result<ExecRoom, Vec<u8>> {
+    let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
+    // Not while writes are paused, as for any command (#424): nothing is
+    // evicted, and nothing refused for memory, then.
+    if limit != 0
+        && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
+    {
+        return exec_room_over_limit(queue, make);
+    }
+    Ok(ExecRoom(()))
+}
+
+#[cold]
+#[inline(never)]
+fn exec_room_over_limit(
+    queue: &[Vec<Vec<u8>>],
+    make: impl FnOnce() -> bool,
+) -> Result<ExecRoom, Vec<u8>> {
+    let made = make();
+    if !made
+        && queue.iter().any(|queued| {
+            let Some(cmd0) = queued.first() else {
+                return false;
+            };
+            let parts: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
+            denied_when_out_of_memory(&String::from_utf8_lossy(cmd0).to_ascii_uppercase(), &parts)
+        })
+    {
+        // Refused: what kept the room from being made, logged and counted
+        // (`make` ran `make_room` on this thread just now).
+        refused(crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed));
+        return Err(crate::resp::write::resp_error(
+            "EXECABORT Transaction discarded because of: OOM command not allowed when used \
+             memory > 'maxmemory'.",
+        ));
+    }
+    EXEC_OOM.with(|oom| oom.set(!made));
+    Ok(ExecRoom(()))
+}
+
+impl Drop for ExecRoom {
+    fn drop(&mut self) {
+        EXEC_OOM.with(|oom| oom.set(false));
+    }
+}
+
 /// `maxmemory` changed: whatever made deleting keys no use is looked at
 /// again.
 pub fn limit_changed() {
     STALLED_AT.store(0, Ordering::Relaxed);
+    // The cap on what is in flight moves with the limit.
+    crate::memory_use::reckon_in_flight_over_cap();
 }
 
 /// Whether keys that took `given` bytes have been evicted to no effect:
@@ -1226,6 +1452,8 @@ fn others_allocate(given: usize) {
 const OTHERS_ALLOCATE: u8 = 1;
 /// [`test_hooks`]: `eviction-frees-slowly` (see [`evict`]).
 const FREES_SLOWLY: u8 = 2;
+/// [`test_hooks`]: `eviction-taken-slowly` (see [`evict`]).
+const TAKEN_SLOWLY: u8 = 4;
 
 /// The test hooks `KIVIDB_TEST_FAILPOINTS` names, looked up once: a load on
 /// every eviction after that.
@@ -1241,6 +1469,10 @@ fn test_hooks() -> u8 {
         0
     } | if crate::aof::injected("eviction-frees-slowly") {
         FREES_SLOWLY
+    } else {
+        0
+    } | if crate::aof::injected("eviction-taken-slowly") {
+        TAKEN_SLOWLY
     } else {
         0
     };
@@ -1270,7 +1502,6 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
     let mut given = 0usize;
     let hooks = test_hooks();
     let others_allocating = hooks & OTHERS_ALLOCATE != 0;
-    let freeing_slowly = hooks & FREES_SLOWLY != 0;
     loop {
         let used = crate::memory_use::counted();
         if used <= limit {
@@ -1298,14 +1529,14 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
             if fresh {
                 // Nothing left to evict: refused, unless what is being
                 // freed makes the room (#520).
-                return room_on_its_way(policy, used, limit);
+                return room_on_its_way(policy, limit);
             }
             // Nothing where there were keys: ask again where they are.
             fresh = true;
             continue;
         };
         fresh = false;
-        match evict(ctx, db, &key, ordered, freeing_slowly) {
+        match evict(ctx, db, &key, ordered, hooks) {
             Some(size) => {
                 misses = 0;
                 given = given.saturating_add(size);
@@ -1320,7 +1551,7 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
                     // deleted by others. Once more, from where the keys
                     // are now; then as when nothing is left.
                     if looked_again {
-                        return room_on_its_way(policy, used, limit);
+                        return room_on_its_way(policy, limit);
                     }
                     looked_again = true;
                     misses = 0;
@@ -1335,6 +1566,36 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// What freeing a list gives back, at least, is no more than freeing it
+    /// gives back: a plain list's elements of every small size, empty ones
+    /// included, and one of empty elements only.
+    #[test]
+    fn a_plain_list_frees_at_least_what_it_is_reckoned_at() {
+        use crate::list_values::{Block, ListValues};
+        let mut elements: Vec<Vec<u8>> = vec![vec![b'x'; 2_048]];
+        for len in [0, 0, 1, 7, 8, 9, 16, 64, 1_025, 9_000] {
+            elements.push(vec![b'e'; len]);
+        }
+        let list: ListValues = elements.iter().map(Vec::as_slice).collect();
+        let mut empties: ListValues = [&[b'x'; 2_048][..]].into_iter().collect();
+        for _ in 0..100 {
+            empties.push_back(b"");
+        }
+        let _ = empties.pop_front_with(|_| ());
+        for list in [list, empties] {
+            assert!(!list.is_packed());
+            let value = crate::types::KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)));
+            let floor = freeing_at_least(crate::store::ValueRef::from(&value));
+            assert!(floor >= 100 * std::mem::size_of::<Block>());
+            let Some(before) = crate::memory_use::allocated_by_this_thread() else {
+                return;
+            };
+            drop(value);
+            let freed = before - crate::memory_use::allocated_by_this_thread().unwrap();
+            assert!(floor as isize <= freed, "{floor} reckoned, {freed} freed");
+        }
+    }
 
     /// Eviction stops only once keys well past what memory use was over by
     /// have gone with memory use no lower and their memory not given back:

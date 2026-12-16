@@ -11,7 +11,10 @@ every suite in the judged tree's suites/ with a passing run:
   `needs_more_cpus`), and their metrics are "not run": allowed for those
   suites only;
 - for those suites, a `run-all.sh --min-cpus-only` run (FULL=1, full scale,
-  all engines) on a machine with at least N CPUs (Standard_D8s_v5 for 8).
+  all engines) on a machine with at least N CPUs (Standard_D8s_v5 for 8), or
+  `--only` runs of them there: a run with `--only` counts when every suite it
+  ran declares min_cpus and ran on a machine that big, and then for those
+  suites alone. Any other run with `--only` is a partial run and is refused.
 
 Every counted run is judged again from its raw.tar.gz against the judged
 tree's baseline.json with its compare.py (the committed summary.json is not
@@ -186,23 +189,28 @@ def judge(env, summ, suites, code_reasons=lambda env: [], baseline=None):
     # cannot show it was a full run.
     missing = [k for k in ("scale", "only", "engines_selected", "full") if k not in env]
     min_only = bool(env.get("min_cpus_only"))
+    ran = set((env.get("suite_seconds") or {}).keys())
+    declared = dict(env.get("suite_min_cpus") or {})
+    nproc = int(env.get("nproc") or 0)
+    # A run with --only that ran nothing but suites declaring min_cpus, on a
+    # machine big enough for each, is a piece of the --min-cpus-only run and
+    # counts for the suites it ran. Every other condition applies to it.
+    only_min = bool(env.get("only")) and bool(ran) and all(
+        s in declared and int(declared[s]) <= nproc for s in ran)
     if missing:
         why.append("env.json lacks %s (run it again with the current run-all.sh)" % ", ".join(missing))
     else:
         if str(env["scale"]) not in ("1", "1.0"):
             why.append("SCALE=%s: a smoke run" % env["scale"])
-        if env["only"]:
+        if env["only"] and not only_min:
             why.append("--only %s: a partial run" % env["only"])
         if not {"v1_2_2", "candidate", "redis"} <= set(env["engines_selected"]):
             why.append("not all three engines ran (%s)" % ",".join(env["engines_selected"]))
         if str(env["full"]) not in ("1", "true"):
             why.append("FULL=%s: the long configurations were not run" % env["full"])
-    ran = set((env.get("suite_seconds") or {}).keys())
     needs_more = env.get("needs_more_cpus") or {}
-    declared = dict(env.get("suite_min_cpus") or {})
-    nproc = int(env.get("nproc") or 0)
     not_run = summ.get("not_run") or []
-    if min_only:
+    if min_only or only_min:
         # Only the suites that declare min_cpus, each on a machine that big.
         covers = {s for s in ran if s in declared and int(declared[s]) <= nproc}
     else:

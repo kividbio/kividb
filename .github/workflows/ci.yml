@@ -96,7 +96,7 @@ jobs:
           set -euo pipefail
           for d in benchmarks/*/regressions; do
             [ -f "$d/lib/test_compare.py" ] || continue
-            (cd "$d/lib" && python3 -m unittest -v test_compare $( [ -f test_suite25.py ] && echo test_suite25 ))
+            (cd "$d/lib" && python3 -m unittest -v test_compare $( [ -f test_suite25.py ] && echo test_suite25 ) $( [ -f test_baseline_machines.py ] && echo test_baseline_machines ))
             for f in "$d"/suites/[0-9][0-9]-*.py; do python3 "$f" --configs > /dev/null; done
             bash -n "$d/run-all.sh"
           done

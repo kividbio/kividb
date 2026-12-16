@@ -393,18 +393,9 @@ async fn check_election(
                 state.end_election();
                 return;
             }
-            if election.votes_received.len() >= quorum {
-                log_info!(
-                    "Cluster: Won election at epoch {} ({} votes, quorum {})",
-                    election.epoch,
-                    election.votes_received.len(),
-                    quorum
-                );
-                promote(state, repl_state, master_id, election.epoch, None).await;
-                return;
-            }
             // Election timeout: 10 seconds. After that, abandon and re-start
-            // next tick if master is still FAIL.
+            // next tick if master is still FAIL. Looked at before the votes:
+            // a node that answered no one for longer acts on none of them.
             let now = now_ms_local();
             if now.saturating_sub(election.started_at_ms)
                 > crate::cluster::ELECTION_LIFETIME.as_millis() as u64
@@ -416,6 +407,30 @@ async fn check_election(
                     quorum
                 );
                 state.end_election();
+                return;
+            }
+            if election.votes_received.len() >= quorum {
+                log_info!(
+                    "Cluster: Won election at epoch {} ({} votes, quorum {})",
+                    election.epoch,
+                    election.votes_received.len(),
+                    quorum
+                );
+                // Still fit to stand: a full sync may have begun since the
+                // election did. (Under the dataset's commit lock, the
+                // promotion looks again at the part of this that a full
+                // sync changes.)
+                if !election.manual
+                    && let Some(why) = too_stale_to_stand(state, repl_state)
+                {
+                    log_warn!(
+                        "Cluster: Not taking over from {} after all: {why}",
+                        node_id_str(&master_id)
+                    );
+                    state.end_election();
+                    return;
+                }
+                promote(state, repl_state, master_id, election.epoch, None).await;
             }
         }
     }
@@ -660,19 +675,43 @@ async fn promote(
     let claimed = match completing {
         None => {
             test_hold("promotion-claiming").await;
-            state.promote_self(old_master, epoch)
+            match state.promote_self(old_master, epoch, Some(repl_state), false) {
+                Ok(claimed) => claimed,
+                Err(why) => {
+                    log_warn!(
+                        "Cluster: Not taking over from {} after all: {why}",
+                        node_id_str(&old_master)
+                    );
+                    state.end_election();
+                    return false;
+                }
+            }
         }
-        Some(ranges) => match state.complete_promotion_self(old_master, epoch, ranges) {
-            Ok(claimed) => {
-                test_hold("promotion-taken").await;
-                claimed
+        Some(ranges) => {
+            match state.complete_promotion_self(old_master, epoch, ranges, Some(repl_state)) {
+                Ok(claimed) => {
+                    test_hold("promotion-taken").await;
+                    claimed
+                }
+                Err(why) => {
+                    log_warn!("Cluster: The promotion is not completed: {why}");
+                    return false;
+                }
             }
-            Err(why) => {
-                log_warn!("Cluster: The promotion is not completed: {why}");
-                return false;
-            }
-        },
+        }
     };
+    // A test holds the promotion here, its bus muted, as a node that
+    // answers no one: the cluster view has it a master, and its
+    // replication layer is still a replica's.
+    if let Some(delay) = crate::cluster::test_promotion_delay() {
+        log_info!(
+            "Cluster: Promotion held for a test delay of {} ms",
+            delay.as_millis()
+        );
+        set_test_bus_muted(true);
+        tokio::time::sleep(delay).await;
+        set_test_bus_muted(false);
+    }
     // Flip our INFO replication role too — the cluster sees us as master,
     // repl_state needs to agree.
     repl_state.become_master();

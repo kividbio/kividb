@@ -536,19 +536,20 @@ where
 /// the `EXEC` waits behind it (#882). The `EXEC` is then dispatched again,
 /// whole, holding `waits`. `None`: its client went, and it does not run.
 #[cfg(feature = "lua")]
-async fn exec_waits_for_scripts<S, R>(
-    waits: crate::tag_locks::ExecWaits,
+async fn exec_waits_for_scripts<W, S, R>(
+    waits: W,
     writer: &Arc<Mutex<tokio::io::WriteHalf<S>>>,
     combined: &mut Vec<u8>,
     subscriptions: Option<&crate::pubsub::Subscriptions>,
     waiter: &mut Waiter<'_, R>,
     limit: HardLimit,
-) -> Option<crate::tag_locks::ExecWaits>
+) -> Option<W>
 where
+    W: std::borrow::Borrow<crate::tag_locks::ExecWaits>,
     S: AsyncWrite + Unpin + Send,
     R: tokio::io::AsyncRead + Unpin + Send,
 {
-    let done = crate::tag_locks::scripts_beside_done(&waits);
+    let done = crate::tag_locks::scripts_beside_done_then(waits.borrow());
     asleep_until(done, writer, combined, subscriptions, waiter, limit).await?;
     Some(waits)
 }
@@ -1018,7 +1019,7 @@ pub async fn handle_client<S>(
     mut stream: S,
     store: store::Store,
     lastsave: Arc<RwLock<i64>>,
-    aof_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    aof_tx: crate::aof::AofTx,
     aof_enabled: bool,
     config: Arc<crate::config::Config>,
     started_at: Arc<Instant>,
@@ -1459,6 +1460,11 @@ where
         // dispatch again (`exec_waits_for_scripts`).
         #[cfg(feature = "lua")]
         let mut exec_waits: Option<crate::tag_locks::ExecWaits> = None;
+        // A script that runs alone sent back to wait for the scripts running
+        // beside others: what it waits with, for its dispatch again
+        // (`lua_vm_blocking::run_lua_vm_blocking`).
+        #[cfg(feature = "lua")]
+        let mut script_waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>> = None;
         // What is due before the next command (`output_limits::REDISPATCH`,
         // `WATCH`). REDISPATCH: the next turn dispatches the command of this
         // one again: a parked command resumed, or a write a pause sent back
@@ -1631,6 +1637,12 @@ where
                 != 0
                 && !(blocking_slot.resuming() && (interrupted.gone || interrupted.role_changed))
             {
+                // Held by a pause now, not by the scripts running beside others: what
+                // a script sent back waited with holds back none of them meanwhile.
+                #[cfg(feature = "lua")]
+                if let Some(waits) = &script_waits {
+                    waits.release();
+                }
                 let gated: std::pin::Pin<
                     Box<
                         dyn std::future::Future<Output = Option<Option<crate::pause::Ran>>>
@@ -1756,8 +1768,58 @@ where
                         env,
                         crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
                         resp_version & RESP_VERSION,
+                        &mut script_waits,
                     )
                     .await;
+                    // Sent back to wait for the scripts running beside others: asleep,
+                    // as an `EXEC` (`exec_waits_for_scripts`); dispatched again after.
+                    #[cfg(feature = "lua")]
+                    if crate::lua_vm_blocking::waits_for_scripts_beside(&response) {
+                        let waits = script_waits
+                            .take()
+                            .expect("a script sent back holds what it waits with");
+                        if std::mem::take(&mut aof_wait) {
+                            crate::aof::written(&aof_tx).await;
+                        }
+                        let limit = HardLimit::new(
+                            pubsub.limits(),
+                            subscriptions.is_some(),
+                            combined.len() + carried.len() - carried_from + unpresented,
+                            client_id,
+                        );
+                        match Box::pin(exec_waits_for_scripts(
+                            waits,
+                            &writer,
+                            &mut combined,
+                            subscriptions.as_ref(),
+                            &mut Waiter {
+                                reader: &mut reader,
+                                carried: &mut carried,
+                                carried_from,
+                                held_elsewhere: lengths.len - (parse_offset + consumed),
+                                kill_rx: &mut kill_rx,
+                                client_registry: &client_registry,
+                                client_id,
+                                interrupted: &mut interrupted,
+                                activity: &activity,
+                                socket_fd,
+                                repl_state: &repl_state,
+                            },
+                            limit,
+                        ))
+                        .await
+                        {
+                            Some(waits) => {
+                                script_waits = Some(waits);
+                                due |= crate::output_limits::REDISPATCH;
+                                continue 'commands;
+                            }
+                            None => {
+                                quit_requested = true;
+                                break 'commands;
+                            }
+                        }
+                    }
                     // A script that got past a `CLIENT PAUSE` before it was
                     // set, and did not run (`pause::HELD_IN_GATE`): read
                     // again, and held by the pause check.
@@ -2605,19 +2667,11 @@ where
                         ) {
                             dirty_flag.store(true, std::sync::atomic::Ordering::Release);
                         }
-                        // And to replicas and the AOF as one: its writes in the
-                        // stream between a `MULTI` and an `EXEC`, its records
-                        // written together (#172). Dropped first, while the
-                        // gates are still held.
-                        let _propagation = crate::replication::PropagationGroup::begin(
-                            &repl_state,
-                            &hub_tx,
-                            &aof_tx,
-                        );
                         // A `MIGRATE` is moving one of its keys, or its keys
                         // have left since it was routed (#331): it is given up
-                        // whole. See `routing::exec_refusal_in_gate`.
-                        let refused = crate::cluster::routing::exec_refusal_in_gate(
+                        // whole (`routing::exec_refusal_in_gate`), before it
+                        // makes room, as a command routes before it makes room.
+                        let in_gate = crate::cluster::routing::exec_refusal_in_gate(
                             &crate::cluster::routing::Caller {
                                 cluster: &cluster_state,
                                 registry: &client_registry,
@@ -2629,6 +2683,73 @@ where
                             &tx.queue,
                             routed,
                         );
+                        // Room made now, if memory is over the limit, before
+                        // any of its commands and before its writes are
+                        // grouped, as Redis makes it before the `EXEC`; none
+                        // while they run (`eviction::ExecRoom`). A key evicted
+                        // that it watches has been modified. If none could be
+                        // made and a command queued may add to memory, it is
+                        // refused whole.
+                        let exec_room = if in_gate.is_some() {
+                            Ok(None)
+                        } else {
+                            crate::eviction::exec_starts(&tx.queue, || {
+                                commands::handler::make_room_for_exec(&mut Ctx {
+                                    cmd: Vec::new(),
+                                    store: &store,
+                                    lastsave: &lastsave,
+                                    selected_db: &mut selected_db,
+                                    aof_tx: &aof_tx,
+                                    aof_enabled: crate::aof::AOF_ENABLED
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                    config: &config,
+                                    started_at: &started_at,
+                                    index_store: &index_store,
+                                    dict_store: &dict_store,
+                                    wait_table: &wait_table,
+                                    ts_index: &ts_index,
+                                    pubsub: &pubsub,
+                                    hub_tx: &hub_tx,
+                                    repl_state: &repl_state,
+                                    watch_registry: watch_registry.as_ref(),
+                                    client_id,
+                                    client_registry: &client_registry,
+                                    resp: resp_version,
+                                    acl_store: &acl_store,
+                                    acl_log: &acl_log,
+                                    slowlog: &slowlog,
+                                    latency: &latency,
+                                    compaction_tx: &compaction_tx,
+                                    cluster: &cluster_state,
+                                    bypass_cluster_check: false,
+                                    apply_replication: false,
+                                    skip_write_side_effects: false,
+                                    peer_addr: &peer_addr,
+                                    peer_ipv6,
+                                    monitor_registry: &monitor_registry,
+                                    authenticated_user: authenticated_user
+                                        .as_deref()
+                                        .unwrap_or("default"),
+                                    tracking_table: &tracking_table,
+                                    blocking: None,
+                                })
+                            })
+                            .map(Some)
+                        };
+                        let (_exec_room, no_room) = match exec_room {
+                            Ok(room) => (room, None),
+                            Err(refusal) => (None, Some(refusal)),
+                        };
+                        // And to replicas and the AOF as one: its writes in the
+                        // stream between a `MULTI` and an `EXEC`, its records
+                        // written together (#172). Dropped first, while the
+                        // gates are still held.
+                        let _propagation = crate::replication::PropagationGroup::begin(
+                            &repl_state,
+                            &hub_tx,
+                            &aof_tx,
+                        );
+                        let refused = in_gate.or(no_room);
                         if refused.is_some()
                             || dirty_flag.load(std::sync::atomic::Ordering::Acquire)
                         {
@@ -3152,8 +3273,7 @@ where
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
 
-                        let target =
-                            crate::aof::AOF_WRITTEN.load(std::sync::atomic::Ordering::Relaxed);
+                        let target = crate::aof::waitaof_target();
 
                         crate::aof::request_flush();
 
@@ -3394,6 +3514,7 @@ where
                                 env,
                                 crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
                                 resp_version & RESP_VERSION,
+                                &mut script_waits,
                             )
                             .await
                         } else {
@@ -3496,6 +3617,55 @@ where
                     result
                 }
             };
+            // Sent back to wait for the scripts running beside others: asleep,
+            // as an `EXEC` (`exec_waits_for_scripts`); dispatched again after.
+            #[cfg(feature = "lua")]
+            if crate::lua_vm_blocking::waits_for_scripts_beside(&response) {
+                let waits = script_waits
+                    .take()
+                    .expect("a script sent back holds what it waits with");
+                if std::mem::take(&mut aof_wait) {
+                    crate::aof::written(&aof_tx).await;
+                }
+                let limit = HardLimit::new(
+                    pubsub.limits(),
+                    subscriptions.is_some(),
+                    combined.len() + carried.len() - carried_from + unpresented,
+                    client_id,
+                );
+                match Box::pin(exec_waits_for_scripts(
+                    waits,
+                    &writer,
+                    &mut combined,
+                    subscriptions.as_ref(),
+                    &mut Waiter {
+                        reader: &mut reader,
+                        carried: &mut carried,
+                        carried_from,
+                        held_elsewhere: lengths.len - (parse_offset + consumed),
+                        kill_rx: &mut kill_rx,
+                        client_registry: &client_registry,
+                        client_id,
+                        interrupted: &mut interrupted,
+                        activity: &activity,
+                        socket_fd,
+                        repl_state: &repl_state,
+                    },
+                    limit,
+                ))
+                .await
+                {
+                    Some(waits) => {
+                        script_waits = Some(waits);
+                        due |= crate::output_limits::REDISPATCH;
+                        continue 'commands;
+                    }
+                    None => {
+                        quit_requested = true;
+                        break 'commands;
+                    }
+                }
+            }
             // A write that got past a `CLIENT PAUSE` before it was set, and
             // went no further (`pause::HELD_IN_GATE`): read again, and held.
             if crate::pause::is_held(&response) {
@@ -3785,6 +3955,9 @@ where
                 let node_id = client_registry
                     .get(client_id)
                     .and_then(|info| info.replica_node_id);
+                let run_id = client_registry
+                    .get(client_id)
+                    .and_then(|info| info.replica_run_id);
                 let vset_quant_announced = client_registry
                     .get(client_id)
                     .is_some_and(|info| info.replica_vset_quant == Some(true));
@@ -3824,6 +3997,7 @@ where
                     buffer,
                     listening_port,
                     node_id,
+                    run_id,
                     psync,
                     vset_quant_announced,
                     slot_imports_announced,

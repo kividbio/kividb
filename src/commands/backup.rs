@@ -243,7 +243,21 @@ fn run_backup(handles: Handles, seq: u64, dir: PathBuf, tap: u64) {
     let compressed = crate::snapshot::blocks::enabled();
     let written = frozen
         .and_then(|frozen| frozen.into_image_as(compressed))
-        .and_then(|(image, _not_counted)| write_durably(&base_path, &image));
+        .and_then(|(image, not_counted)| {
+            let written = write_durably(&base_path, &image);
+            // Freed first, and counted again after: an image of hundreds of
+            // megabytes takes the allocator tens of milliseconds to give
+            // back, and its bytes stay out of what `maxmemory` is measured
+            // against until it has.
+            if image.capacity() >= 1 << 20 && crate::aof::injected("snapshot-frees-slowly") {
+                // A large image, slow to give back: a test's other clients
+                // write meanwhile.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            drop(image);
+            drop(not_counted);
+            written
+        });
     if let Err(e) = written {
         close_tap(&handles.repl_state, tap);
         return fail(seq, format!("could not write the base snapshot: {e}"));

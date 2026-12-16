@@ -431,14 +431,17 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
             "ERR CONFIG SET failed (possibly related to argument 'appendonly') - Unable to turn on AOF: {e}"
         ));
     }
-    crate::aof::AOF_ENABLED.store(true, Relaxed);
+    // Until its checkpoint completes, the log does not describe the
+    // dataset: a replica acknowledges nothing new of its master's stream.
+    crate::aof::log_set_apart();
+    crate::aof::set_aof_enabled(true);
     crate::aof::failpoint("aof-enabling");
     // Redis CONFIG SET appendonly yes rewrites before OK. Returning first
     // left a window where the next write could miss both the dump and the
     // delta — and on io_uring the connection still carried the boot-time
     // aof_enabled=false, so that write was never logged at all.
     if let Err(e) = crate::aof::checkpoint_noting(&turn, ctx.store, ctx.index_store, &mut || {}) {
-        crate::aof::AOF_ENABLED.store(false, Relaxed);
+        crate::aof::set_aof_enabled(false);
         return resp_error(&format!("ERR enabling AOF failed: {e}"));
     }
     // A `CONFIG SET appendonly no` took no turn, and may have come in the
@@ -722,7 +725,7 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
                     }))
                 }
                 "no" | "0" | "false" => {
-                    crate::aof::AOF_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    crate::aof::set_aof_enabled(false);
                     Some(resp_simple("OK"))
                 }
                 _ => Some(resp_error("ERR Invalid argument for CONFIG SET appendonly")),
@@ -5109,6 +5112,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "evicted_scripts:{}\r\n",
                     crate::stats::EVICTED_SCRIPTS.load(Ordering::Relaxed)
                 ));
+                out.push_str(&format!(
+                    "oom_refused_queues_behind:{}\r\n",
+                    crate::stats::OOM_REFUSED_QUEUES_BEHIND.load(Ordering::Relaxed)
+                ));
                 // How scripts were run: beside others, or alone and why (#871).
                 #[cfg(feature = "lua")]
                 crate::stats::scripts::info(&mut out);
@@ -5427,6 +5434,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 // measured against — as distinct from what the operating
                 // system has given it, which is the RSS below.
                 let (used, peak) = crate::commands::memory::used_and_peak();
+                // Read next to `used_memory`: what `maxmemory` is measured
+                // against is the one less the other, and memory on its way
+                // to the AOF and the replicas moves between the two as it is
+                // queued, copied and written.
+                let not_counted = crate::memory_use::not_counted();
                 let (frag_ratio, frag_bytes) = crate::commands::memory::fragmentation(rss, used);
                 // What the server had allocated before any data; KiviDB
                 // counts no other overhead apart from the dataset.
@@ -5462,6 +5474,20 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!(
                     "value_slab_pool_bytes:{}\r\n",
                     crate::value_slab::pool_slab_bytes()
+                ));
+                // The large collections' arrays and arena chunks that are
+                // mappings of their own (`collection_table::MAPPED_MIN`).
+                out.push_str(&format!(
+                    "mem_tables_mapped_blocks:{}\r\n",
+                    crate::collection_table::mapped_arrays()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_bytes:{}\r\n",
+                    crate::collection_table::mapped_bytes()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_kept:{}\r\n",
+                    crate::collection_table::mapped_kept()
                 ));
                 // Times freed memory was given back to the system after a
                 // large fall in what is allocated (#753).
@@ -5548,26 +5574,31 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!("mem_fragmentation_bytes:{frag_bytes}\r\n"));
                 // What a snapshot being written keeps alive (#284): in
                 // Redis, the forked child's, outside `used_memory` altogether.
-                out.push_str(&format!(
-                    "mem_not_counted_for_evict:{}\r\n",
-                    crate::memory_use::not_counted()
-                ));
-                // The backlog's bytes, and the clients' query buffers: they
-                // were 0 (#152).
+                out.push_str(&format!("mem_not_counted_for_evict:{not_counted}\r\n"));
+                // What the backlog has allocated, as Redis reports it (it
+                // was 0, #152): not counted against `maxmemory`, and part
+                // of `mem_not_counted_for_evict`.
                 out.push_str(&format!(
                     "mem_replication_backlog:{}\r\n",
-                    ctx.repl_state.backlog_histlen.load(Ordering::Relaxed)
+                    crate::memory_use::backlog_allocated()
                 ));
                 let (clients_normal, clients_replicas) = ctx.client_registry.buffer_totals();
-                // What the backlog holds is all KiviDB keeps for replicas
-                // besides each one's own queue (`mem_clients_slaves`).
+                // The backlog is all KiviDB keeps for replicas besides each
+                // one's own queue (`mem_clients_slaves`): what it has
+                // allocated, as `mem_replication_backlog`.
                 out.push_str(&format!(
                     "mem_total_replication_buffers:{}\r\n",
-                    ctx.repl_state.backlog_histlen.load(Ordering::Relaxed)
+                    crate::memory_use::backlog_allocated()
                 ));
                 out.push_str(&format!("mem_clients_slaves:{clients_replicas}\r\n"));
                 out.push_str(&format!("mem_clients_normal:{clients_normal}\r\n"));
-                out.push_str("mem_aof_buffer:0\r\n");
+                // Records on their way to the file: not counted against
+                // `maxmemory`, as in Redis (part of
+                // `mem_not_counted_for_evict`).
+                out.push_str(&format!(
+                    "mem_aof_buffer:{}\r\n",
+                    crate::memory_use::queued(crate::memory_use::Queue::Aof)
+                ));
                 // `active_defrag_running`, `_hits`, `_misses`, `_panics`
                 // and `_disabled_by_panics` (#358).
                 out.push_str(&crate::compaction::info());
@@ -5738,14 +5769,22 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
                 out.push_str(&format!(
                     "aof_last_write_status:{}\r\n",
-                    // Or holds records it cannot write (a full disk) yet.
+                    // Or holds records it cannot write (a full disk) yet,
+                    // or a sync of the log failed that no checkpoint has
+                    // cleared.
                     if crate::aof::AOF_LOST_RECORDS.load(Ordering::Relaxed) == 0
-                        && !crate::aof::write_failing()
+                        && crate::aof::last_write_ok()
                     {
                         "ok"
                     } else {
                         "err"
                     }
+                ));
+                // Bytes of records held because the disk would not take
+                // them: 0 unless the disk is full or failing.
+                out.push_str(&format!(
+                    "aof_buffer_length:{}\r\n",
+                    crate::aof::unwritten_bytes()
                 ));
                 // Replies to writes sent after 5 s without their records in
                 // the file, because the disk fell that far behind: writes a
@@ -5976,6 +6015,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     crate::stats::EXPIRED_KEYS.store(0, Ordering::Relaxed);
                     crate::stats::EXPIRED_SUBKEYS.store(0, Ordering::Relaxed);
                     crate::stats::EXPIRED_KEYS_ACTIVE.store(0, Ordering::Relaxed);
+                    crate::stats::OOM_REFUSED_QUEUES_BEHIND.store(0, Ordering::Relaxed);
                     crate::lazyfree::reset_freed();
                     // `active_defrag_hits`, `_misses` and `_panics`, as Redis
                     // resets its `stat_active_defrag_*` (#370).
@@ -6385,6 +6425,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     let id = id.to_ascii_lowercase();
                     ctx.client_registry.update(ctx.client_id, |info| {
                         info.replica_node_id = Some(id);
+                    });
+                }
+                // The replica's run id: links with the same one and the same
+                // port are the same replica (`replication::supersede_links`).
+                if cmd[i].eq_ignore_ascii_case(b"run-id")
+                    && let Ok(id) = std::str::from_utf8(cmd[i + 1])
+                    && id.len() == 40
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    let id = id.to_ascii_lowercase();
+                    ctx.client_registry.update(ctx.client_id, |info| {
+                        info.replica_run_id = Some(id);
                     });
                 }
                 if cmd[i].eq_ignore_ascii_case(b"capa")

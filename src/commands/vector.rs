@@ -725,6 +725,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     };
     drop(index_store);
 
+    // Every count a clause gives is checked before a clause is stepped
+    // over or run: a count past the arguments there are is refused.
+    if let Err(e) = crate::commands::aggregate_pipeline::check(cmd, 3) {
+        return Some(resp_error(&e));
+    }
+
     // PARAMS, wherever in the command they are.
     let mut params = crate::vector::filter::Params::new();
     if let Some(at) = cmd.iter().position(|a| a.eq_ignore_ascii_case(b"PARAMS")) {
@@ -871,6 +877,19 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // From postings, if they narrow the filter (see `search::plan`); else
     // every document is read.
     let plan = crate::commands::search::plan(ctx, &def, &filter, None, now);
+    // The query's `VECTOR_RANGE` clause, if it names its distance with
+    // `$YIELD_DISTANCE_AS`: each row holds the distance it measures, as a
+    // number, under that name, for the steps (`@dist` in a REDUCE, an APPLY,
+    // a FILTER or a SORTBY), as FT.SEARCH gives it with each document.
+    let range_yield = match filter.vector_range() {
+        Some(
+            clause @ crate::vector::filter::Filter::VectorRange {
+                yield_as: Some(name),
+                ..
+            },
+        ) => Some((clause, name.clone())),
+        _ => None,
+    };
     // A GROUPBY that takes the documents as they are read needs each one's
     // number (its groups come out in the order of their first documents
     // written): an index that numbers its documents. Reading every document
@@ -878,6 +897,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // GROUPBY whose groups add up the same in any order takes.
     let mut stream = if knn.is_none()
         && !addscores
+        && range_yield.is_none()
         && !json
         && def.gives_ids()
         && !crate::cluster::search::is_forwarded(ctx)
@@ -970,6 +990,14 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             row.insert(
                 shown,
                 crate::commands::aggregate_pipeline::escaped(s).into_owned(),
+            );
+        }
+        if let Some((clause, name)) = &range_yield
+            && let Some(distance) = crate::vector::filter::range_distance(clause, inner)
+        {
+            row.insert(
+                name.clone(),
+                crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
             );
         }
 
@@ -1185,7 +1213,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             })
             .unwrap_or_default()
     };
-    let count = |i: usize| -> usize { word(i).parse::<usize>().unwrap_or(0) };
+    // `i + 2 + count(i + 1)`, no further than the end of the command.
+    let clause_end = |i: usize| -> usize {
+        (i + 2)
+            .saturating_add(word(i + 1).parse::<usize>().unwrap_or(0))
+            .min(cmd.len())
+    };
     let mut everything = false;
     let mut grouped = false;
     // After a GROUPBY, the order of a group's columns: the properties it
@@ -1196,6 +1229,17 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // it showed only when a `SORTBY` or `LOAD` named it, and a plain
     // `ADDSCORES` gave empty rows (#234).
     let mut shown: Vec<(String, String)> = Vec::new();
+    // The distances the query yields, a `KNN` clause's (`AS d`) and a
+    // `VECTOR_RANGE` clause's (`$YIELD_DISTANCE_AS`), come first in a
+    // document's row, before the score, as in Redis.
+    let yielded: Vec<String> = knn
+        .iter()
+        .map(|knn| knn.alias.clone())
+        .chain(range_yield.iter().map(|(_, name)| name.clone()))
+        .collect();
+    for name in &yielded {
+        shown.push((name.clone(), name.clone()));
+    }
     if addscores {
         shown.push(("__score".to_string(), "__score".to_string()));
     }
@@ -1207,7 +1251,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 i += 2;
             }
             "LOAD" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 let mut at = i + 2;
                 while at < end {
                     let field = name(at);
@@ -1241,7 +1285,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 i += 2;
             }
             "SORTBY" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 for arg in &cmd[(i + 2).min(end)..end] {
                     if let Some(field) = arg.strip_prefix(b"@") {
                         let field = String::from_utf8_lossy(field).into_owned();
@@ -1256,31 +1300,59 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     let rows_out: Vec<crate::commands::search_tools::ShownRow> = rows
         .into_iter()
-        .map(|row| {
-            let mut pairs: Vec<(String, String)> = Vec::new();
+        .map(|mut row| {
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(row.len());
             if everything || grouped {
-                // A group is not a document, and has no score.
-                if let Some(score) = row.get("__score").filter(|_| addscores && !grouped) {
-                    pairs.push(("__score".to_string(), score.clone()));
+                // A group is not a document: it has no score, and what it
+                // holds of a distance is what it groups or reduces.
+                let first: &[String] = if grouped { &[] } else { &yielded };
+                // What is shown is moved out of the row, not copied.
+                for name in first {
+                    if let Some(pair) = row.remove_entry(name) {
+                        pairs.push(pair);
+                    } else if let Some(pair) = pairs.iter().find(|p| &p.0 == name).cloned() {
+                        // A name asked for twice is shown twice.
+                        pairs.push(pair);
+                    }
                 }
-                let mut fields: Vec<(&String, &String)> =
-                    row.iter().filter(|(k, _)| !k.starts_with("__")).collect();
-                fields.sort_by_key(|(k, _)| {
-                    let at = group_order.iter().position(|c| c == *k);
-                    (at.unwrap_or(usize::MAX), (*k).clone())
+                if addscores && !grouped {
+                    if let Some(score) = row.remove("__score") {
+                        pairs.push(("__score".to_string(), score));
+                    } else if let Some(pair) = pairs.iter().find(|p| p.0 == "__score").cloned() {
+                        // A distance yielded under this name is shown here too.
+                        pairs.push(pair);
+                    }
+                }
+                let mut fields: Vec<(String, String)> = row
+                    .into_iter()
+                    .filter(|(k, _)| !k.starts_with("__"))
+                    .collect();
+                let place = |k: &String| group_order.iter().position(|c| c == k);
+                fields.sort_by(|(a, _), (b, _)| {
+                    (place(a).unwrap_or(usize::MAX), a).cmp(&(place(b).unwrap_or(usize::MAX), b))
                 });
-                for (k, v) in fields {
-                    pairs.push((k.clone(), v.clone()));
-                }
+                pairs.extend(fields);
             } else {
                 let mut seen: Vec<&str> = Vec::new();
-                for (field, label) in &shown {
+                for (at, (field, label)) in shown.iter().enumerate() {
                     if seen.contains(&label.as_str()) {
                         continue;
                     }
-                    if let Some(value) = row.get(field) {
+                    // A field shown once is moved out of the row, one shown
+                    // under more than one name is copied.
+                    let again = shown[at + 1..].iter().any(|(f, _)| f == field);
+                    if again {
+                        if let Some(value) = row.get(field) {
+                            seen.push(label);
+                            pairs.push((label.clone(), value.clone()));
+                        }
+                    } else if let Some((key, value)) = row.remove_entry(field) {
                         seen.push(label);
-                        pairs.push((label.clone(), value.clone()));
+                        if key == *label {
+                            pairs.push((key, value));
+                        } else {
+                            pairs.push((label.clone(), value));
+                        }
                     }
                 }
             }
@@ -1288,8 +1360,11 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         })
         .collect();
 
-    // `WITHCURSOR`: the first rows now, the rest as they are asked for.
+    // `WITHCURSOR`: the first rows now, the rest as they are asked for. The
+    // first chunk of a grouped aggregation reports its groups; a sorted one
+    // with no `GROUPBY` reports the rows of the chunk.
     if let Some((count, max_idle)) = cursor {
+        let groups = groups.filter(|_| grouped);
         return Some(crate::commands::search_tools::open_cursor(
             crate::commands::search::search_shape(ctx),
             &index_name,
@@ -1300,8 +1375,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             groups,
         ));
     }
-    // A grouped aggregation reports how many groups there were, not how many
-    // are on this page; any other reports the page.
+    // A grouped aggregation reports how many groups there were, and a sorted
+    // one how many rows reached the sort, not how many are on this page; any
+    // other reports the page.
     let total = groups.unwrap_or(rows_out.len());
     let (resp, valkey) = crate::commands::search::search_shape(ctx);
     Some(crate::commands::search_tools::rows_reply(
@@ -2036,8 +2112,10 @@ impl<'a> FilteredKnn<'a> {
         self.best.offer(distance, key);
     }
 
-    /// Measure every vector the index holds, until `deadline` has passed
-    /// (the clock read every [`DEADLINE_EVERY`] vectors): then true.
+    /// Measure every vector the index holds, each key's latest (on HNSW, a
+    /// vector waiting to be linked in place of the graph's), until
+    /// `deadline` has passed (the clock read every [`DEADLINE_EVERY`]
+    /// vectors): then true.
     ///
     /// The index's locks are held for the whole walk, so the caller must not
     /// hold a shard's lock (see [`FilteredKnn`]).
@@ -2054,6 +2132,23 @@ impl<'a> FilteredKnn<'a> {
                 return cut;
             }
             LiveIndex::Hnsw(idx) => {
+                // A vector waiting to be linked is the key's latest: it is
+                // measured as it waits, and what the graph holds for its key
+                // is left out. Taken before the graph's locks, and the
+                // backlog not held while the graph is walked (see
+                // `Backlog::snapshot`).
+                let waiting = idx.backlog.snapshot();
+                let mut measured: ahash::AHashSet<&str> =
+                    ahash::AHashSet::with_capacity(waiting.len());
+                for (key, vector, _) in &waiting {
+                    if crate::commands::search::deadline_due(deadline, &mut seen) {
+                        return true;
+                    }
+                    measured.insert(&**key);
+                    if vector.len() == dim {
+                        self.best.offer(self.query.to_unit(vector), key);
+                    }
+                }
                 // `nodes` before `key_to_id`, as the graph search and
                 // `hnsw_insert` take them: the other way round, a query and
                 // an insert can each hold one and wait for the other.
@@ -2062,6 +2157,9 @@ impl<'a> FilteredKnn<'a> {
                 for (key, &id) in ids.iter() {
                     if crate::commands::search::deadline_due(deadline, &mut seen) {
                         return true;
+                    }
+                    if measured.contains(&**key) {
+                        continue;
                     }
                     if let Some(v) = idx.vector_of(&nodes, id, key)
                         && v.len() == dim
@@ -2215,7 +2313,7 @@ pub(crate) fn knn_planned(
         .ef_runtime
         .unwrap_or(match algo {
             VectorAlgo::Hnsw { ef_runtime, .. } => *ef_runtime,
-            VectorAlgo::Flat => knn.k * 2,
+            VectorAlgo::Flat => knn.k.saturating_mul(2),
         })
         .max(knn.k)
         .max(50);
@@ -2312,6 +2410,15 @@ fn knn_among(
                 n
             };
             let prepared = crate::vector::PreparedQuery::new(metric, &knn.vector);
+            // The graph tests every node it reaches against the set: a
+            // list of ids is made a bitmap once, a bit test each.
+            let bitmap;
+            let ids = if ids.is_list() {
+                bitmap = ids.to_bitmap();
+                &bitmap
+            } else {
+                ids
+            };
             let mut admit = |node: &crate::vector::HnswNode| {
                 let mut doc = node.doc.load(Relaxed);
                 if doc == crate::vector::postings::NO_DOC {

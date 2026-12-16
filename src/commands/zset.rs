@@ -2197,71 +2197,115 @@ fn zrandmember(ctx: &mut Ctx) -> Vec<u8> {
     let resp = reply_resp(ctx);
     let db_ref = &ctx.store[*ctx.selected_db];
     let shard = store::get_shard(db_ref, key);
-    let map = read_lock!(shard);
+    let ceiling = crate::commands::random_picks::ceiling(ctx);
 
-    match map.get(key) {
-        None => {
-            crate::stats::record_miss();
-            if cmd.len() > 2 {
-                resp_array(vec![])
-            } else {
-                resp_null_bulk()
-            }
-        }
-        Some(ValueRef::SortedSet(zs)) => {
-            crate::stats::record_hit();
-            let inner = zs.read();
-            let len = inner.len();
-
-            if len == 0 {
+    // Everything is answered under the lock but more picks than the set has
+    // members: those are made from a copy of its members, once the lock is
+    // let go (`random_picks`).
+    let (copy, picks, out) = {
+        let map = read_lock!(shard);
+        match map.get(key) {
+            None => {
+                crate::stats::record_miss();
                 return if cmd.len() > 2 {
                     resp_array(vec![])
                 } else {
                     resp_null_bulk()
                 };
             }
-
-            // Every member is picked by `random` / `random_distinct`: a
-            // block's by its index, the large form's by a random bucket of
-            // its table. The work is the count asked for, not the size of
-            // the set.
-            let mut rng = rand::thread_rng();
-
-            // No count argument → return single random member as bulk string
-            let Some(count_arg) = count_arg else {
-                return match inner.random(&mut rng) {
-                    Some((member, _)) => resp_bulk(&member),
-                    None => resp_null_bulk(),
-                };
-            };
-
-            if count_arg >= 0 && (count_arg as u64) >= len as u64 {
-                // As many as there are, or more: all of them, as Redis
-                // answers, from the highest score down.
-                let all: Vec<(Member<'_>, f64)> = inner.iter().rev().collect();
-                range_reply(&all, resp, with_scores)
-            } else if count_arg >= 0 {
-                // Distinct members, in a random order.
-                let picks = inner.random_distinct(count_arg as usize, &mut rng);
-                range_reply(&picks, resp, with_scores)
-            } else {
-                // Any members, each picked on its own: written as they are
-                // picked (a sparse table: the rest by one walk).
-                let count = count_arg.unsigned_abs() as usize;
-                let paired = with_scores && resp >= 3;
-                let mut out =
-                    Vec::with_capacity(16 + count.min(1 << 16) * if with_scores { 48 } else { 24 });
-                pairs_header(&mut out, count, with_scores, paired);
-                inner.random_each(count, &mut rng, |member, score| {
-                    push_pair(&mut out, &member, score, resp, with_scores, paired);
-                });
-                out
+            Some(ValueRef::SortedSet(zs)) => {
+                crate::stats::record_hit();
+                let inner = zs.read();
+                match zrandmember_locked(&inner, count_arg, resp, with_scores, ceiling, cmd.len()) {
+                    Ok(reply) => return reply,
+                    Err(copied) => copied,
+                }
+            }
+            Some(_) => {
+                crate::stats::record_hit();
+                return resp_error(
+                    "WRONGTYPE Operation against a key holding the wrong kind of value",
+                );
             }
         }
-        Some(_) => {
-            crate::stats::record_hit();
-            resp_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+    };
+    copy.picks(out, picks, ceiling)
+}
+
+/// `ZRANDMEMBER` on the set it is asked of, under the shard's lock: its
+/// reply, or, for more picks than the set has members, the members copied
+/// out to be picked from once the lock is let go (with the count and the
+/// reply's header).
+fn zrandmember_locked(
+    inner: &SortedSetInner,
+    count_arg: Option<i64>,
+    resp: u8,
+    with_scores: bool,
+    ceiling: usize,
+    args: usize,
+) -> Result<Vec<u8>, (crate::commands::random_picks::Elements, u64, Vec<u8>)> {
+    let len = inner.len();
+
+    if len == 0 {
+        return Ok(if args > 2 {
+            resp_array(vec![])
+        } else {
+            resp_null_bulk()
+        });
+    }
+
+    // Every member is picked by `random` / `random_distinct`: a
+    // block's by its index, the large form's by a random bucket of
+    // its table. The work is the count asked for, not the size of
+    // the set.
+    let mut rng = rand::thread_rng();
+
+    // No count argument → return single random member as bulk string
+    let Some(count_arg) = count_arg else {
+        return Ok(match inner.random(&mut rng) {
+            Some((member, _)) => resp_bulk(&member),
+            None => resp_null_bulk(),
+        });
+    };
+
+    if count_arg >= 0 && (count_arg as u64) >= len as u64 {
+        // As many as there are, or more: all of them, as Redis
+        // answers, from the highest score down.
+        let all: Vec<(Member<'_>, f64)> = inner.iter().rev().collect();
+        Ok(range_reply(&all, resp, with_scores))
+    } else if count_arg >= 0 {
+        // Distinct members, in a random order.
+        let picks = inner.random_distinct(count_arg as usize, &mut rng);
+        Ok(range_reply(&picks, resp, with_scores))
+    } else {
+        // Any members, each picked on its own: written as they are
+        // picked (a sparse table: the rest by one walk), up to the
+        // reply's ceiling. More picks than members are made from a
+        // copy, after the lock.
+        let picks = count_arg.unsigned_abs();
+        let count = picks as usize;
+        let paired = with_scores && resp >= 3;
+        let mut out =
+            Vec::with_capacity(16 + count.min(1 << 16) * if with_scores { 48 } else { 24 });
+        pairs_header(&mut out, count, with_scores, paired);
+        if crate::commands::random_picks::from_copy(picks, len) {
+            let mut copy = crate::commands::random_picks::Elements::with_capacity(len);
+            for (member, score) in inner.iter() {
+                copy.add(|out| push_pair(out, &member, score, resp, with_scores, paired));
+            }
+            return Err((copy, picks, out));
         }
+        let mut over = false;
+        inner.random_each(count, &mut rng, |member, score| {
+            if !over {
+                push_pair(&mut out, &member, score, resp, with_scores, paired);
+                over = out.len() > ceiling;
+            }
+        });
+        if over {
+            return Ok(crate::commands::random_picks::over(ceiling));
+        }
+        Ok(out)
     }
 }
 

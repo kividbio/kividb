@@ -117,7 +117,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--bind` | `* -::*` | Addresses to listen on, separated by spaces: `*` every IPv4 address, `::*` every IPv6 address, a `-` in front for one the host may not have (see [Listen addresses](#listen-addresses)). Setting it explicitly turns off [protected mode](#protected-mode) |
 | `--protected-mode <yes\|no>` | `yes` | See [Protected mode](#protected-mode) |
 | `--enable-debug-command <no\|yes\|local>` | `no` | Who may run `DEBUG`: nobody, any client its ACL user allows, or only clients on loopback; startup only (see below the table) |
-| `--threads` | `0` (auto) | Worker threads; auto is half the CPUs the process may use, rounded up (see [Worker threads](#worker-threads)) |
+| `--threads` | `0` (auto) | Worker threads; auto is the CPUs the process may use minus 2, all of them below 4 (see [Worker threads](#worker-threads)) |
 | `--worker-cpu-affinity <off\|auto>` | `off` | `auto` binds each io_uring worker to a CPU of its own when they are as many as the process's CPUs (see [Worker CPU affinity](#worker-cpu-affinity)) |
 | `--search-index-threads <auto\|N>` | `auto` | Helper threads that link vectors written to HNSW indexes; startup only (see [Search index threads](#search-index-threads)) |
 | `--search-resp3-reply <auto\|redis\|valkey>` | `auto` | The shape of the search commands' replies over RESP3 (see [Search reply shape over RESP3](#search-reply-shape-over-resp3)) |
@@ -125,10 +125,10 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--databases` | `16` | Number of databases |
 | `--dir <path>` | start directory | Where `dump.kdb`, `appendonly.aof` and `nodes.conf` live |
 | `--aof` | off | Append-only file persistence |
-| `--maxmemory <bytes>` | `0` (unlimited) | Memory limit |
+| `--maxmemory <bytes>` | `0` (unlimited) | Memory limit, on what the process has allocated (`used_memory`) less `mem_not_counted_for_evict`. As in Redis, the replicas' output queues are not counted (they are bounded by `repl-replica-max-backlog-bytes`). Unlike Redis, the replication backlog is not counted either (it is bounded by `repl-backlog-size`, 64 MB by default where Redis's is 1 MB, and deleting keys gives none of it back): both are in `mem_not_counted_for_evict`, and in `used_memory`. Nor are writes on their way to the AOF (`mem_aof_buffer`), nor the buffers writes are copied into for the replication hub, whether full or empty: up to a cap of an eighth of `maxmemory`, 64 MB at least (half of `maxmemory` when it is under 128 MB), and besides the cap, for the hub only, the 4 MB of buffer room it has while it keeps up (what it keeps empty for the writes to come is let go of after a second with no writes); past the cap the rest is counted, and writes that find memory over the limit are refused with OOM rather than keys evicted, until the AOF or replication catches up. Those refusals are logged as such, with what is in flight and the cap, and counted in `oom_refused_queues_behind` (`INFO stats`, reset by `CONFIG RESETSTAT`) as well as in `errorstat_OOM`; keys may be left to evict meanwhile. A disk that does not keep up with the AOF while there is no limit can leave far more than the cap queued when a limit is first set: writes are refused until it drains. Scripts and `MULTI`/`EXEC` look at memory once, when they start, as in Redis: one that starts under the limit is not refused for memory part-way, and nothing is evicted while it runs. In all, memory in use can reach `maxmemory` plus the replication backlog (`repl-backlog-size`), plus what is queued for the AOF and replication up to its cap and the hub's 4 MB of buffer room, plus the replicas' queues and what a snapshot being written holds: size a container for that. A replica leaves eviction to its master, as Redis's replicas do (`replica-ignore-maxmemory yes`) |
 | `--maxmemory-policy` | `noeviction` | What happens at the limit: `noeviction`, or the `allkeys-*` / `volatile-*` eviction policies (`kividb --help` lists them) |
-| `--key-access-tracking <yes\|no>` | `no` | `yes` keeps when each key was last used, and how often, under every `maxmemory-policy`, so that `OBJECT IDLETIME`, `OBJECT FREQ` and `RESTORE ... IDLETIME` work under `noeviction` as in Redis. It costs about 1.0 to 1.5% more instructions on a pipelined `GET` or `SET`, 0.5 to 1.5% unpipelined, and no memory. `no` records only under an LRU, LFU or LRM policy. Changeable with `CONFIG SET` |
-| `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process, as in Redis; startup only (see [Resident memory](#resident-memory)) |
+| `--key-access-tracking <yes\|no>` | `no` | `yes` keeps when each key was last used, and how often, under every `maxmemory-policy`, so that `OBJECT IDLETIME`, `OBJECT FREQ` and `RESTORE ... IDLETIME` work under `noeviction` as in Redis. It costs about 1.8 to 3.3% more instructions on a pipelined `GET` or `SET` (2.0% at the median), about 0.7% unpipelined, and no memory. `no` records only under an LRU, LFU or LRM policy. Changeable with `CONFIG SET` |
+| `--disable-thp <yes\|no>` | `yes` | Transparent huge pages off for the process but for the blocks of vector indexes, which ask for them; startup only (see [Resident memory](#resident-memory)) |
 | `--allocator-give-back <yes\|no>` | `yes` | Give free memory back to the system once the server is idle (see [Resident memory](#resident-memory)). Changeable with `CONFIG SET` |
 | `--loglevel` | `info` | `debug`, `verbose`, `notice` (or `info`), `warning`, `nothing` |
 | `--logfile <path>` | standard error | Write the log to a file |
@@ -208,9 +208,73 @@ at a time with each write, and a resize that the writes leave part-way is finish
 background, so no write pays for moving every member at once. Active defrag does not move a
 set's or a sorted set's members or a hash's fields: their slabs are not among those it empties, and each slab goes back to the
 system as soon as its last member or field is removed. A list's chunks are blocks of slabs of the same kind, in size classes of
-their own. `INFO memory` reports those slabs (the sets', sorted sets',
+their own, and so is each element of up to 8 KiB of a list that keeps its elements apart. `INFO memory` reports those slabs (the sets', sorted sets',
 hashes' and lists') as `value_slab_pool_bytes`, apart from `value_slab_bytes` (the keyspace's slabs, which defrag
 compacts).
+
+### More settings
+
+These are taken in the configuration file and on the command line (`--<name> <value>`), and
+most can also be changed at run time with `CONFIG SET`. The ones marked "Start-up only" are
+read only at start-up.
+[PERSISTENCE.md](PERSISTENCE.md), [SEARCH.md](SEARCH.md), [SCRIPTS.md](SCRIPTS.md) and
+[COMPATIBILITY.md](COMPATIBILITY.md) say more about the ones they use.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `appendfsync <always\|everysec\|no>` | `everysec` | When the append-only file is synced: `always` before the reply to each write, `everysec` once a second. `no` syncs once a second as well, and logs a warning |
+| `aof-rewrite-percentage`, `aof-rewrite-min-size` | `100`, 64 MB | The AOF is rewritten once it has grown by that percentage past its size after the last rewrite, and is at least that size; `0` percent never rewrites on its own. `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` are the same settings |
+| `aof-preamble <yes\|no>` | `yes` | A rewritten AOF starts with an image of the dataset, so that a restart loads it at snapshot speed and replays only what came after; `no` writes a plain command log. `aof-use-rdb-preamble` is the same setting. Start-up only |
+| `backupdirname`, `backup-sealed-ttl`, `preload-file` | `backupdir`, `0`, none | Where `BACKUP START` writes, how many seconds a sealed backup is kept (`0` until `BACKUP CLEANUP`), and a file or backup to load at start-up instead of `dump.kdb` and `appendonly.aof` (`aof:<manifest>` or `rdb:<file>`). `backupdirname` and `preload-file` are start-up only; see [PERSISTENCE.md](PERSISTENCE.md) |
+| `hll-write-format <legacy\|redis>` | `legacy` | The format new HyperLogLogs are written in: KiviDB's own, or Redis's, which Redis reads (see [COMPATIBILITY.md](COMPATIBILITY.md)) |
+| `maxmemory-samples` | `5` | How many keys are looked at to choose the one to evict, from 1 to 64 |
+| `lfu-log-factor`, `lfu-decay-time` | `10`, `1` | For the LFU policies: how slowly a key's use count grows, and the minutes for it to fall by one (`0`: it never falls) |
+| `notify-keyspace-events` | empty (off) | The keyspace notification events to publish, as in Redis |
+| `tracking-table-max-keys` | `1000000` | The most keys client-side caching tracks; `0` is no limit. `CONFIG SET` changes the limit of the table in use |
+| `client-query-buffer-limit` | `1gb` | A client that holds more unread input than this is closed (logged, and counted in `client_query_buffer_limit_disconnections` of `INFO stats`); from 1 MB up |
+| `busy-reply-threshold` | `5000` | Milliseconds a script may run before the server answers `BUSY` to other clients, in a build with Lua; `lua-time-limit` is the same setting. See [Scripts](SCRIPTS.md) |
+| `latency-monitor-threshold` | `0` | Milliseconds above which an event is recorded by `LATENCY`; `0` is off |
+| `latency-tracking-info-percentiles` | `50 99 99.9` | The percentiles `INFO latencystats` reports |
+| `slowlog-entry-max-argc`, `slowlog-entry-max-string-len` | `32`, `128` | Arguments kept for a slowlog entry, and bytes kept of each |
+| `client-output-buffer-limit <class> <hard> <soft> <seconds>` | `normal 0 0 0`, `pubsub 32mb 8mb 60`, `replica 256mb 0 0` | How much may wait to be written to a client before it is disconnected, by class (`normal`, `pubsub`, `replica` or `slave`): at once at the hard limit, or after the soft limit has been held for the seconds; `0` turns a limit off. The replica class's hard limit is `repl-replica-max-backlog-bytes`. See [COMPATIBILITY.md](COMPATIBILITY.md) |
+| `acllog-max-len` | `128` | Entries `ACL LOG` keeps; `0` keeps none |
+| `stream-idmp-duration`, `stream-idmp-maxsize` | `100`, `100` | The seconds an `XADD ... IDMP` producer and id are remembered, and the ids kept for each producer, for a stream that sets neither |
+| `stream-node-max-entries`, `stream-node-max-bytes` | `100`, `4096` | What decides how many entries an approximate trim (`~`) keeps, as in Redis's stream nodes (`stream-node-max-bytes` `0`: no byte limit) |
+| `ts-duplicate-policy` | `last` | The duplicate policy of a series made without one: `block`, `first`, `last`, `min`, `max` or `sum` |
+| `bf-error-rate`, `bf-initial-size`, `bf-expansion-factor` | `0.01`, `100`, `2` | What `BF.RESERVE` and a `BF.ADD` that makes a filter use when the call names none |
+| `bloom-max-filter-bytes` | 512 MiB | The most a Bloom filter may take, up to 1 TiB (see [COMPATIBILITY.md](COMPATIBILITY.md)) |
+| `cf-bucket-size`, `cf-initial-size`, `cf-expansion-factor`, `cf-max-iterations`, `cf-max-expansions` | `2`, `1024`, `1`, `20`, `32` | What `CF.RESERVE` and a `CF.ADD` that makes a filter use when the call names none |
+| `array-slice-size`, `array-sparse-kmax`, `array-sparse-kmin` | `4096`, `10`, `5` | The array type's slice size (a power of two from 256 to 65536) and the bounds for sparse slices (0 to 256; `array-sparse-kmax 0` turns sparse slices off) |
+| `search-timeout`, `search-on-timeout`, `search-default-dialect`, `search-min-stem-len` | `0`, `return`, `1`, `4` | The same values as `FT.CONFIG` `TIMEOUT`, `ON_TIMEOUT`, `DEFAULT_DIALECT` and `MINSTEMLEN`, under Redis 8's names (`search-on-timeout`: `return`, `fail` or `return-strict`; `search-min-stem-len` from 2). See [SEARCH.md](SEARCH.md) |
+| `masterauth`, `masteruser` | none | The password and ACL user a replica presents to its master; `primaryauth` and `primaryuser` are the same settings. `masterauth` is needed when the master has `requirepass` or ACL users |
+| `repl-timeout` | `60` | Seconds without a byte from the master before a replica takes the link to be down and reconnects; it also bounds each step of the handshake |
+| `shutdown-timeout` | `10` | Seconds a master that is shutting down waits for its replicas to acknowledge the end of its write stream before it saves and exits; `0` does not wait, and neither does `SHUTDOWN NOW` or `NOSAVE` |
+| `min-replicas-to-write`, `min-replicas-max-lag` | `0`, `10` | Writes are refused with `NOREPLICAS` while fewer than that many replicas have acknowledged within that many seconds; `0` is off. `min-slaves-to-write` and `min-slaves-max-lag` are the same settings |
+| `repl-ping-replica-period` | `10` | Seconds between the PINGs a master writes into the replication stream |
+| `repl-backlog-ttl` | `3600` | Seconds a master with no replicas keeps its replication backlog before it frees it; `0` keeps it |
+| `repl-diskless-load` | `disabled` | `disabled`, `flushdb` and `on-empty-db` drop the replica's data before a full sync loads; `swapdb` keeps serving it until the new data is loaded (memory for two datasets) |
+| `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes` | 256 MiB, 1 GiB | The most a master queues for one replica that is not keeping up, and for one that is loading a full sync. A replica past it is disconnected and must sync again. `0` is no limit. `CONFIG SET` |
+| `replica-full-sync-guard`, `replica-full-sync-guard-ratio` | `empty`, `50` | What a replica does when a full sync would replace its data with less: `off` accepts it, `empty` refuses a master with no keys while the replica holds some, `shrink` also refuses one with fewer than the ratio's percent of the replica's keys. A refused sync keeps the data and is tried again. `CONFIG SET` |
+| `replica-announce-port` | server port | Same as `--replica-announced-port`; `slave-announce-port` is the same setting. Start-up only |
+| `cluster-config-file` | `nodes.conf` | Where the cluster's topology is kept. Start-up only |
+| `cluster-port` | `0` (`port` + 10000) | The port of the cluster bus. Start-up only |
+| `cluster-announce-ip`, `cluster-announce-hostname` | none | The address and the hostname this node tells the other nodes. The hostname holds letters, digits, `-` and `.` |
+| `cluster-announce-port`, `cluster-announce-client-port`, `cluster-announce-bus-port` | `0` | The client port announced to the cluster (`0`: `port`), the port clients are told to reach this node on where it differs from the one nodes use (`0`: the client port; `CONFIG SET`), and the bus port announced (`0`: `port` + 10000) |
+| `cluster-preferred-endpoint-type <ip\|hostname\|unknown-endpoint>` | `ip` | What clients are told to connect to in `MOVED`, `ASK` and the topology replies |
+| `cluster-bus-secret` | none | A secret every node shares: a node that connects to another's bus port proves that it knows it before anything it says is read, and the secret is never sent. Set it on every node or none. Start-up only |
+| `cluster-bus-port-protected-mode <yes\|no>` | `no` | `yes` refuses to start a cluster node without `cluster-bus-secret`; `no` starts and logs a warning. Start-up only |
+| `cluster-require-full-coverage <yes\|no>` | `yes` | Keyed commands are refused while a hash slot has no owner or its owner has failed |
+| `cluster-replica-validity-factor` | `10` | A replica whose link to its master has been down for more than that many node timeouts (plus `repl-ping-replica-period`) does not stand for election; `0` always stands |
+| `cluster-slot-migration-handoff-max-lag-bytes` | `1048576` | In an atomic slot migration, the source pauses writes and hands the slots over once it has less than this many bytes of its write stream left to send |
+| `cluster-slot-migration-write-pause-timeout` | `10000` | In an atomic slot migration, the milliseconds the source waits, writes paused, for the destination's answer to the takeover before it asks whether the destination took the slots |
+
+Some of Redis's directives are accepted so that a `redis.conf` carried over starts, and have no
+effect: `daemonize yes` (KiviDB runs in the foreground), `pidfile` and `unixsocket` with a value,
+a `save` schedule (use `appendonly yes` or `BGSAVE`), `replica-read-only no` (a replica is always
+read-only), `aof-load-truncated no` (a truncated append-only file is always loaded),
+`activerehashing`, `hz`, `io-threads` and `maxmemory-clients` (kept for `CONFIG GET`, and no
+client is evicted for it). Each logs one warning. `dbfilename` and `appendfilename` accept only
+`dump.kdb` (or `dump.rdb`) and `appendonly.aof`, which are the names KiviDB uses.
 
 ### Idle clients, keepalive and stale replicas
 
@@ -242,7 +306,7 @@ reported by `CONFIG GET` and written by `CONFIG REWRITE`:
   write is answered `-READONLY` first, as in Redis. Inside `MULTI` a command is refused as it is
   queued, and `EXEC` answers `EXECABORT`; an `EXEC` whose queue holds a refused command once the
   link is down is refused whole, with `EXECABORT Transaction discarded because of: MASTERDOWN
-  ...`. Once the link is up, or after `REPLICAOF NO ONE`, the replica answers as before; with
+  ...`. Once the link is up, or after `REPLICAOF NO ONE`, the replica answers normally; with
   `yes` it answers from what it holds. On a master, and on a replica with `yes`, it costs a
   command nothing.
 
@@ -302,9 +366,11 @@ default) moves values out of the sparsest slabs so that they empty and their pag
 the system: the slabs a quarter free and more, and the full ones with at least
 `active-defrag-full-slab-free-percent` of their blocks free. What it moves goes into the room
 of the other slabs of its size first, and only then into new slabs. It runs on a thread of its
-own, at most `active-defrag-cycle-max` per cent of one core, resting after every 100 us of
-work, and lets go of a shard between batches, so a command waits for at most one batch of
-moves.
+own and lets go of a shard between batches, so a command waits for at most one batch of moves.
+Every pass uses at most `active-defrag-cycle-max` per cent of one core, resting after every
+100 us of work, except that the pass started right after a delete on a quiet server runs without
+rests until a command arrives (from then on it rests until 20 ms pass with no command, and
+throughout a snapshot, an AOF rewrite, a backup or a client pause).
 
 A pass starts when either of two triggers is met, and stops when the waste is under half of
 both:
@@ -316,7 +382,7 @@ both:
 | `active-defrag-slab-waste-percent` | `10` | or the free room inside the slabs is more than this many per cent of them ... (`0` turns this trigger off) |
 | `active-defrag-slab-waste-bytes` | `16mb` | ... and more than this many bytes |
 | `active-defrag-full-slab-free-percent` | `12` | a full slab is emptied when at least this many per cent of its blocks are free (`0` or `100`: full slabs are left alone) |
-| `active-defrag-cycle-max` | `10` | the most of one core it uses, a percentage |
+| `active-defrag-cycle-max` | `10` | the most of one core a pass uses, a percentage (all but the pass started right after a delete on a quiet server, which runs without rests until a command arrives) |
 
 The slab-waste trigger counts free blocks only: the end of a slab that no block fits in (1,120
 bytes of a slab of 1,952-byte blocks) is no room any pass gets back.
@@ -324,7 +390,18 @@ bytes of a slab of 1,952-byte blocks) is no room any pass gets back.
 No pass starts until the bytes of the blocks in the slabs have changed by less than a 32nd of
 the slabs each second for 5 seconds in a row (a large delete, or its refill: the writes take
 the free room themselves), and a round that sees such a change while it runs (it looks every
-10 ms, or every 20 times as long as its last look took, if longer) ends there, with its pass; the next pass then waits for 5 calm seconds again. A round
+10 ms, or every 20 times as long as its last look took, if longer) ends there, with its pass; the next pass then waits for 5 calm seconds again.
+After a delete that the writes have not filled again (what is in the slabs has not grown back by
+a 32nd of them), a pass does not wait for the 5 calm seconds: it starts at the second look in a
+row that finds the server quiet (the thread looks every 100 ms while a delete waits for that):
+fewer than 10 commands since the look before, nothing waiting to be freed in the background, no
+client pause in progress, and what is in the slabs fallen by less than a 320th of them since the
+look before. While commands keep coming, the 5 calm seconds apply. Once such a pass is cut short,
+the next one waits for the 5 calm seconds again. The defrag thread's own slabs count block by
+block in these bytes, so the values a pass moves look like neither a delete nor a refill. In the
+1.3.0 benchmark suite `03-give-back` (300,000 strings of 32 to 4,096 bytes and 50 hashes, about
+half the strings deleted, a quarter rewritten and half the hashes deleted, on an Azure D4s_v5),
+RSS 1.5 s after the last command is 379-382 MiB, from 686 MiB loaded. A round
 moves values out of a set of slabs in one look through the keys; what it puts in new slabs is
 held twice until the round ends, so a round takes at most a 128th of the slabs' size in new
 slabs (at least 1 MiB), or what is left below the most the slabs have taken before, up to an
@@ -348,7 +425,12 @@ snapshot being written), `active_defrag_passes`, `active_defrag_slabs_emptied` a
 to 0.
 
 Persistence (snapshots and the AOF) is described in [PERSISTENCE.md](PERSISTENCE.md),
-including `rdbcompression` (default `no`; `yes` writes snapshots compressed, which 1.2 cannot read) and the
+including when a write is acknowledged under `appendfsync` and `aof-ack-after-write`, on a
+master and on a replica: a replica with `appendfsync always` or `aof-ack-after-write yes`
+acknowledges an offset to its master (what `WAIT` counts) once its AOF holds the records up to
+it, synced under `always`; with `aof-ack-after-write no` and `everysec` or `no`, once it has
+applied them ([A replica's acknowledgement](PERSISTENCE.md#a-replicas-acknowledgement)). Also
+`rdbcompression` (default `no`; `yes` writes snapshots compressed, which 1.2 cannot read) and the
 `kividb kdb-decompress <in> <out>` and `kividb kdb-compress <in> <out>` tools, which convert a
 snapshot between the compressed form and the plain one KiviDB 1.2 reads (refusing an input the
 server would not load, and an existing output unless `--force` is given).
@@ -360,14 +442,76 @@ server would not load, and an existing output unless `--force` is given).
 process holds. RSS holds besides the binary's own pages (about 15 MB), the threads' stacks,
 the free room of the slabs, and free memory the allocator keeps.
 
-**Transparent huge pages** are off for the process by default (`disable-thp yes`, as in
-Redis). A huge page is two MiB resident whole as soon as one byte of it is touched, however
-little of it is in use, and a host whose `/sys/kernel/mm/transparent_hugepage/enabled` is
-`always` backs every mapping so. mimalloc, the allocator of the builds with Lua, is built not to
-ask for huge pages for its memory (where the setting is `madvise`, none of the process's memory
-is in huge pages). `disable-thp no` leaves the host's setting in effect. It is read at startup
-only: `CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as
-immutable.
+**Transparent huge pages** are off by default for all of the process's memory but the blocks
+of vector indexes, which ask for them (`disable-thp yes`). A huge page is two MiB resident
+whole as soon as one byte of it is touched, however little of it is in use, and a host whose
+`/sys/kernel/mm/transparent_hugepage/enabled` is `always` backs every mapping so. The value
+slabs ask for no huge pages, and mimalloc, the allocator of the builds with Lua, is built not to
+ask for them for its memory. The blocks of a FLAT or HNSW index do ask: a block of 2 MiB or
+more asks (`MADV_HUGEPAGE`) when it is allocated, and smaller blocks, past the first few of an
+index, are cut from chunks of whole huge pages, each of which is collapsed (`MADV_COLLAPSE`)
+once the blocks over it are all in use. A KNN reads vectors from all over these blocks, and in
+4 KiB pages nearly every vector costs a page-table walk: filtered FLAT KNN of 1536-dimension
+vectors (`benchmarks/1.3.0/regressions` suite 51, `big` rows) answers 17-21 % more queries a
+second with them than with huge pages off for the whole process. A block of 2 MiB or more that
+is only partly filled can be resident in full, so an index with few vectors of many dimensions
+can hold up to about 2 MiB more resident memory than in 4 KiB pages; the block is counted in
+`used_memory` at its size.
+
+How the server does this depends on the kernel:
+
+- Linux 6.18 and later: `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED`, whatever
+  the host's setting. Huge pages are then given only to the ranges that ask for them.
+- An older kernel, on a host that gives huge pages only to memory that asks (`madvise`, which
+  is Ubuntu's default, or `never`; and no page size under `hugepages-<size>kB/enabled` set to
+  `always`): nothing is set, which comes to the same.
+- An older kernel, on a host that gives huge pages to memory that does not ask (`always`, which
+  some distributions ship, or a page size set to `always`), or whose settings cannot be read:
+  huge pages are off for the whole process, the vector index blocks included.
+
+The server logs at startup which of these it took, and why. The host's setting is read at
+startup only: on a kernel before 6.18, a host switched to `always` after the server started
+gives its heap huge pages until the server is restarted. An operator who asks the allocator
+for huge pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` on the default build,
+`MIMALLOC_LARGE_OS_PAGES=1` on the builds with Lua) gets them for the heap too, except where
+the whole process has them off.
+
+`disable-thp no` leaves the host's setting in effect. It is read at startup only:
+`CONFIG GET disable-thp` shows it, and `CONFIG SET` to another value is refused as immutable.
+
+**The arrays of large collections** go back to the system as soon as they are freed. A large
+hash, set or sorted set (`OBJECT ENCODING` `hashtable` or `skiplist`) keeps its elements in a
+table: an array of slots, and overflow groups in chunks of up to 64 KiB. An array or chunk of
+64 KiB or more is a memory mapping of its own, with no transparent huge pages, unmapped when
+it is freed, on whichever thread frees it, on both builds and whatever the allocator's
+settings. The array reaches 64 KiB at the collection's 3,137th element and keeps that size
+until the collection is under an eighth full, below 896 elements; a resize then frees it.
+Deleting the key frees all of them. `used_memory` counts each at its size.
+
+Smaller arrays and chunks come from the allocator, and so do new ones while 16,384 are mapped
+(a quarter of the kernel's default `vm.max_map_count`), until mapped ones are freed. glibc
+maps a block of 128 KiB or more itself, and freeing one raises that size (up to 32 MiB); a
+smaller block comes from the heap of the thread that allocates it, and once freed stays there
+as free memory, which `malloc_trim` does not hand back from a thread's heap. mimalloc keeps a
+block freed on another thread (a deleted key is freed on `lazyfree`'s) with the heap of the
+thread that allocated it.
+
+If the kernel refuses to unmap a block (taking out part of a merged mapping needs one more
+mapping, which `vm.max_map_count` can refuse), its pages are released with `MADV_DONTNEED` and
+the empty mapping is kept: it leaves `used_memory` and keeps its place among the 16,384. A
+warning is logged the first time. `INFO memory` reports `mem_tables_mapped_blocks` (mappings
+held, kept ones included), `mem_tables_mapped_bytes` (bytes of the mapped arrays and chunks in
+use) and `mem_tables_mapped_kept` (mappings kept after a refused unmap).
+
+Anonymous memory (`RssAnon`) above an idle server's, 1.5 s and 15 s after the command, measured
+on a `Standard_D4s_v5` with `--threads 2`, default build (build with Lua): `HDEL` of every
+field of a 1,000,000-field hash 0.4 MiB (0.5), of a 10,000,000-field hash 0.6 MiB (0.6), `DEL`
+of a 3,000,000-field hash 0.4 MiB (0.6).
+
+**The slabs' free room** goes back to the system through active defrag (see above): an empty
+slab's pages at once, and the free blocks inside slabs that still hold values once a pass has
+moved those values out. After a delete on a quiet server that is within about a second of the
+last command; under writes, after 5 seconds without a large delete or refill.
 
 **Free memory** goes back to the system with `allocator-give-back` (on by default). On the
 default build (glibc) a thread trims the allocator once the server is idle, after a large fall
@@ -392,38 +536,67 @@ the trims, and on the builds with Lua the times the workers were told to hand ba
 ### Worker threads
 
 Commands run on the worker threads, every worker serving its own share of the connections.
-`--threads N` starts exactly `N`. `--threads 0`, the default, starts half the CPUs the process
-may actually run on, rounded up, and never fewer than 2 where it may use 2 or more: 1 on 1 CPU, 2 on 2, 3 or 4, 3 on 6, 4 on 8, 8 on 16. The
+`--threads N` starts exactly `N`. `--threads 0`, the default, starts the CPUs the process
+may actually run on minus 2, and all of them where it may use fewer than 4: 1 on 1 CPU, 2 on 2,
+3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32. The
 CPUs counted are the CPUs online, cut down to the process's affinity mask (`taskset`, a cpuset,
 Docker's `--cpuset-cpus`, the Kubernetes static CPU manager) and to its cgroup CPU quota
 (Docker's `--cpus`, a Kubernetes CPU limit; a fraction is rounded down, so `--cpus 1.5` is
-1 CPU and one worker), and never fewer than one. A container limited to 2 CPUs on a 64-CPU host
+1 CPU and one worker), and never fewer than one. A container limited to 4 CPUs on a 64-CPU host
 starts 2. The startup banner says how the number was chosen:
 
 ```
-  * CPUs           : 8 online, 2 available (a cgroup CPU quota of 2 CPUs)
-  * Worker threads : 2 (auto: half the available CPUs, at least 2 unless 1 CPU)
+  * CPUs           : 8 online, 4 available (a cgroup CPU quota of 4 CPUs)
+  * Worker threads : 2 (auto: the available CPUs minus 2, all of them below 4)
 ```
 
 The server's other threads (the AOF writer, the replication hub, expiry, a background save,
 the accept and timer threads) run beside the workers; none is given a CPU of its own, and the
-CPUs the workers leave are what they, the application and the load generator use. Measured on
-a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs, across 14 workloads, one worker per
-CPU lost up to 37.9% of the throughput of the best count (8.2% on average) and raised the p99 of a
-server that shared its machine by up to 1011%; half the CPUs lost 6.3% at worst and 1.3% on
-average, with 13 of the 14 within 3% of the best count. On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load; two workers were within a few percent of the best count except on `XADD` and pubaverage, with 13 of the 14 within 3% of the best count. [PERFORMANCE.md](PERFORMANCE.md#worker-threads)sub (91-94%), which is why auto starts at least 2. [PERFORMANCE.md](PERFORMANCE.md#worker-threads)
-has the numbers.
+CPUs the workers leave are what they, the application and the load generator use.
 
-Set `--threads` yourself to use every CPU on a machine the server has to itself, or to keep
-the count of an earlier release. Up to 1.2.2 auto was the CPUs minus 2 (all of them below 4),
-which is:
+On a server that has its machine to itself the count matters a good deal. On a `c7gn.metal`
+confined to 32 cores (memtier_benchmark from a second `c7gn.metal`, 300 connections at pipeline
+16, 10 million keys of 100 bytes), 16 workers (half the CPUs) served `GET` at 13.16M operations
+a second against 21.45M with `--threads 32` (p99 0.531 ms against 0.363 ms), and `SET` at
+10.91M against 18.34M (0.627 ms against 0.451 ms); with no pipelining (1,200 connections),
+`GET` 2.76M against 3.17M and `SET` 2.85M against 3.30M. A query that works a CPU for its whole run, a vector search above all, is
+answered by the worker of its connection, so with more connections searching at once than
+workers the count of workers is the ceiling. Measured on a 32-vCPU `Standard_D32ps_v5` the
+server has to itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW index,
+100 connections, queries per second), what a lower count costs:
 
-| CPUs | 1.2.2 | now |
-|---:|---:|---:|
-| 2 | 2 | 2 |
-| 4 | 2 | 2 |
-| 8 | 6 | 4 |
-| 16 | 14 | 8 |
+| Dataset | 16 workers (half the CPUs) | 32 workers (`--threads 32`) |
+|---|---:|---:|
+| h-and-m, ef 128 | 3,097 | 4,553 |
+| dbpedia-100K, ef 128 | 7,529 | 10,239 |
+| glove-25, ef 64 | 28,702 | 51,579 |
+| glove-25, ef 128 | 27,007 | 49,579 |
+
+With 16 connections the two counts answer the same number of queries (within 3%), and the
+time to load the vectors is the same with either. On the same `Standard_D32ps_v5`, 100
+connections on 16 workers got 0.71-0.80x of 1.2.2's queries a second (30 workers
+there), and 1.02-1.48x with `--threads 32`.
+
+A server that shares a small machine with its load generator or its application, at a
+moderate load, can do better with fewer workers. Measured on a `Standard_D8s_v5` with the
+server on 4, 6 and 8 vCPUs, across 14 workloads, against the best count of each workload:
+
+| count | worst loss | average loss | workloads within 3% of the best |
+|---|---:|---:|---:|
+| the CPUs minus 2, all of them below 4 (the default) | 26.2% | 4.8% | 10 of 14 |
+| half the CPUs, rounded up | 6.3% | 1.3% | 13 of 14 |
+| one per CPU | 37.9% | 8.2% | 9 of 14 |
+
+So the default serves a machine of its own best, and on a machine the server shares, set
+`--threads` to half the CPUs (`--threads 2` on 4 CPUs, `--threads 4` on 8) when the load is
+moderate and the p99 matters more than the last of the throughput. On 2 dedicated CPUs one
+worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on
+`SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500
+connections), which is why auto starts 2 on 2 CPUs.
+[PERFORMANCE.md](PERFORMANCE.md#worker-threads) has the numbers.
+
+`--threads N` starts exactly `N`, whatever the CPUs: give it a count when the server shares
+its machine, or to use every CPU on a machine it has to itself.
 
 A Kubernetes pod with a CPU request but no CPU limit has no quota, so the server sees every CPU
 of the node: give it a limit, or `--threads`.
@@ -585,7 +758,7 @@ meanwhile) starts from the serving count. Each extra helper's thread costs its s
 its search buffers: with seven, the peak RSS of a 200,000 × 64-d build was at most 5 MiB
 more than with three. On an Azure D8s_v5, with all seven a one-client load of 50,000
 384-d documents takes 0.89x Redis 8.10's time and one of 200,000 64-d documents
-0.97-0.98x; clients served meanwhile see the three, as before
+0.97-0.98x; clients served meanwhile see the three, as they did
 ([PERFORMANCE.md](PERFORMANCE.md#vector-index-builds) has the builds and the latencies).
 
 A number starts exactly that many on any machine, and all of them always link. The log
@@ -630,7 +803,7 @@ number. [SEARCH.md](SEARCH.md#index-builds-and-ef_runtime) and
 `CONFIG GET` reports it, it is read only at startup) binds each io_uring worker to a CPU
 of its own: worker N to the N-th CPU the process may use. It does so only when the workers
 are exactly as many as those CPUs: `--threads` set to the CPUs of the cpuset, or to the N CPUs of a
-`taskset`. The default count is half of them (at least 2), so it binds on its own only on 1 or 2 CPUs (as many workers as CPUs); on more it takes `--threads` set to the CPUs. It never binds when what limits the process is a cgroup CPU quota
+`taskset`. The default count is the CPUs minus 2 (all of them below 4), so it binds on its own only on 1, 2 or 3 CPUs (as many workers as CPUs); on more it takes `--threads` set to the CPUs. It never binds when what limits the process is a cgroup CPU quota
 (Docker's `--cpus`, a Kubernetes CPU limit): a quota is time on any CPU, not CPUs of the
 server's own. The default is `off`: the workers run wherever the scheduler puts them.
 

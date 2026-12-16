@@ -1464,7 +1464,19 @@ fn cmd_failover(ctx: &mut Ctx) -> Vec<u8> {
         "takeover" => {
             // Bypass quorum entirely: bump epoch, claim slots, broadcast.
             let epoch = ctx.cluster.bump_epoch();
-            let claimed = ctx.cluster.promote_self(master_id, epoch);
+            let repl_state = Some(ctx.repl_state.as_ref());
+            // With the guard off the operator has accepted that a dataset
+            // only partly loaded is what this node serves.
+            let accept_partial =
+                ctx.repl_state.full_sync_guard() == crate::replication::FullSyncGuard::Off;
+            let claimed =
+                match ctx
+                    .cluster
+                    .promote_self(master_id, epoch, repl_state, accept_partial)
+                {
+                    Ok(claimed) => claimed,
+                    Err(why) => return resp_error(&format!("ERR not taking over: {why}")),
+                };
             ctx.repl_state.become_master();
             ctx.cluster.drop_slots_lost_while_promoting(&claimed);
             log_info!("Cluster: Manual TAKEOVER promoted us to master at epoch {epoch}");

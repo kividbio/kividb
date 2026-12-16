@@ -987,9 +987,11 @@ fn eviction_in_steps_stops_when_what_it_was_asked_under_changes() {
 
 // ── Transactions and scripts ─────────────────────────────────────────────
 
-/// Room is made for a command a transaction runs, as for one from a client.
+/// No room is made for a command a transaction runs, as in Redis, which
+/// evicts only before the `EXEC`: one that does not fit is refused with
+/// `OOM`, and nothing is evicted while the transaction runs.
 #[test]
-fn room_is_made_in_a_transaction() {
+fn no_room_is_made_in_a_transaction() {
     let server = Child::start("multi", &["--maxmemory-policy", "allkeys-lru"]);
     let mut c = server.conn();
     let used = used_memory(&mut c);
@@ -1010,15 +1012,25 @@ fn room_is_made_in_a_transaction() {
         c.cmd(&["CMS.INITBYDIM", "cms", "100000", "2"]),
         b"+QUEUED\r\n"
     );
-    assert_eq!(c.cmd(&["EXEC"]), b"*2\r\n+OK\r\n+OK\r\n");
-    assert!(evicted(&mut c) - before > 100, "room was made for them");
+    let reply = c.cmd(&["EXEC"]);
+    let oom = b"-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+    assert_eq!(
+        reply,
+        [&b"*2\r\n"[..], oom, oom].concat(),
+        "{}",
+        shown(&reply)
+    );
+    // What the EXEC's start may evict to bring memory under the limit, at
+    // most: no room is made for the two (thousands of keys).
+    assert!(evicted(&mut c) - before < 100, "room was made inside EXEC");
 }
 
-/// Room is made for a command a script calls, as for one from a client
-/// (the script runs alone, holding the gates).
+/// No room is made for a command a script calls, as in Redis, which evicts
+/// only before the script: one that does not fit is refused with `OOM`,
+/// and nothing is evicted while the script runs.
 #[cfg(feature = "lua")]
 #[test]
-fn room_is_made_for_a_script() {
+fn no_room_is_made_for_a_script() {
     let server = Child::start("script", &["--maxmemory-policy", "allkeys-lru"]);
     let mut c = server.conn();
     let used = used_memory(&mut c);
@@ -1036,8 +1048,13 @@ fn room_is_made_for_a_script() {
         "1",
         "cf",
     ]);
-    assert_eq!(reply, b"+OK\r\n", "{}", shown(&reply));
-    assert!(evicted(&mut c) - before > 100, "room was made for it");
+    assert!(reply.starts_with(b"-OOM"), "{}", shown(&reply));
+    // What the script's start may evict to bring memory under the limit,
+    // at most: no room is made for the filter (thousands of keys).
+    assert!(
+        evicted(&mut c) - before < 100,
+        "room was made inside the script"
+    );
 }
 
 // ── Replicas under concurrent writers ────────────────────────────────────

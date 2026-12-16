@@ -17,14 +17,20 @@ v1.2.2 has no quantization: it runs every configuration with the default
 quantization with its HNSW search (the PR's "with its HNSW graph" memory and
 "HNSW" q/s; its exact scan, TRUTH, is not run here).
 
+Since #710 a set of 4,096 elements or more has an HNSW graph, so every
+configuration here searches one: the bytes a vector include its links (1,255 B
+as Q8 and 551.9 B as BIN at 50,000 vectors; 863.7 and 191.7 in the recording
+made before it), VSIM q/s is the graph's, and VADD links each element.
+
 Gates: bytes a vector within 5 % and keeping 60 % of the gain; recall@10 not
 more than 2 % under recorded (deterministic: any drop is a change in the
 quantizer); VSIM q/s and VADD/s at 10K within 25 % (#730 saw repeats move by
 up to 15 %). Q8 VSIM q/s at 10K also keeps 60 % of its gain over v1.2.2
 (which searches stored f32): until #793 the int8 kernel was an SSE2 loop on
 x86-64 and Q8 was slower than f32 here; with the run-time AVX-512BW / AVX2
-kernels it is about 3.8x f32 on this VM (#730 measured 7.7x on an Apple M3
-Pro). The ratio is measured within one run, so it holds however fast the VM.
+kernels it was about 3.8x f32 on this VM (#730 measured 7.7x on an Apple M3
+Pro), and with the graph of #710 it is 12.9x. The ratio is measured within
+one run, so it holds however fast the VM.
 """
 import json
 import os

@@ -329,6 +329,18 @@ impl TtlList {
         (due, looked)
     }
 
+    /// How many entries [`TtlList::due`] looks at, at `now`, for every
+    /// entry that is due: the near list, and the far one too once `now` is
+    /// past the horizon.
+    #[inline]
+    pub(super) fn due_looks(&self, now: u64) -> usize {
+        if now > self.horizon {
+            self.len()
+        } else {
+            self.near.len()
+        }
+    }
+
     /// Whether the shard should be swept at `now`: one is under way, the
     /// horizon is close, or it is further ahead than a sweep now would put
     /// it. That is a clock stepped back after a sweep: until it caught up,

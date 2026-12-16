@@ -17,6 +17,7 @@ mod debug_cmd;
 pub mod expr;
 mod generics;
 pub(crate) use generics::restore_wanted;
+pub(crate) use generics::sort_reads_keys_it_does_not_name;
 mod geo;
 mod glob_redis;
 pub mod handler;
@@ -51,7 +52,7 @@ pub(crate) use lua::{
     busy_reply as script_busy_reply, cached_script_declares_no_writes,
     cached_script_declares_writes, function_declares_no_writes, library_snapshot,
     lua_command_runs_long_sync_vm, restore_library_snapshot, running_script_is_over_its_time_limit,
-    script_declares_no_writes, script_declares_writes, script_keeps_to_its_keys,
+    script_declares_no_writes, script_declares_writes, script_denies_oom, script_keeps_to_its_keys,
     take_last_vm_run_us, with_client_resp,
 };
 #[cfg(not(feature = "lua"))]
@@ -76,6 +77,7 @@ mod lua {
 pub(crate) mod memory;
 pub(crate) mod memory_layout;
 mod pubsub;
+mod random_picks;
 pub(crate) mod search;
 pub(crate) mod search_tools;
 pub mod server;

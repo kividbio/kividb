@@ -132,7 +132,7 @@ limits how many such writes there can be.
 On Linux, with Docker, Python 3, Node and Maven:
 
 ```bash
-KIVIDB_IMAGE=kividb/kividb:v1.2.2 scripts/sentinel/run.sh
+KIVIDB_IMAGE=kividb/kividb:v1.3.0 scripts/sentinel/run.sh
 ```
 
 Or with binaries, on Linux or macOS:

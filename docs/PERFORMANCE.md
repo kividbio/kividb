@@ -1,13 +1,14 @@
 # Performance
 
-<a href="../assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.mp4">
-  <img src="../assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.webp" alt="KiviDB 1.2.0 against Garnet, Dragonfly, Redis, Redis Cluster and Valkey: throughput, latency, MSET, memory, snapshots and vector search" width="720">
+<a href="../assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.mp4">
+  <img src="../assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.webp" alt="KiviDB 1.3.0 against Garnet, Dragonfly, Redis and Valkey, and against 1.2.2: throughput and latency on bare metal, data types, memory, vector search and ingest, and slot migration" width="720">
 </a>
 
-*KiviDB 1.2.0 against Garnet, Dragonfly, Redis, Redis Cluster and Valkey. Click for the full-resolution video.*
+*KiviDB 1.3.0 against Garnet, Dragonfly, Redis and Valkey, and against 1.2.2. Click for the full-resolution video.*
 
 - [Bare metal](#bare-metal)
-- [The full suite, on Azure VMs](#the-full-suite-on-azure-vms)
+- [1.3.0 on Azure VMs](#130-on-azure-vms)
+- [The 1.2.0 suite, on Azure VMs](#the-120-suite-on-azure-vms)
 - [Memory of small sets](#memory-of-small-sets)
 - [Memory of small hashes](#memory-of-small-hashes)
 - [Memory of JSON documents](#memory-of-json-documents)
@@ -18,26 +19,116 @@
 
 ## Bare metal
 
-AWS Graviton3, November 2026: the server on a `c7gn.metal` confined to 32 cores, the load
-generator on a second `c7gn.metal` in the same placement group, one engine at a time,
-persistence off. memtier_benchmark, 10 million keys of 100 bytes, 30 s a run, the mean of
-two rounds; 300 connections pipelined, 1,200 without.
+AWS Graviton3: the server on a `c7gn.metal` confined to 32 cores, the load generator on a
+second `c7gn.metal` in the same placement group, one engine at a time, persistence off.
+memtier_benchmark, 10 million keys of 100 bytes, 30 s a run; 300 connections pipelined,
+1,200 without. KiviDB 1.3.0 and 1.2.2 (`--threads 32`) are the median of 12 rounds in
+December 2026; Garnet, Dragonfly and Redis are the November 2026 session on the same
+instance type, placement and commands.
 
-| | KiviDB 1.2.0 | Garnet 2.2.5 | Dragonfly 2.0.2 | Redis 8.10.3 |
-|---|---:|---:|---:|---:|
-| `GET`, pipeline 16 | **21.24M** | 20.82M | 9.31M | 2.36M |
-| `SET`, pipeline 16 | 17.79M | **20.27M** | 8.70M | 1.94M |
-| `GET`, no pipelining | 2.99M | 2.88M | **3.30M** | 1.47M |
-| `SET`, no pipelining | 3.22M | 3.07M | **3.37M** | 1.26M |
-| p99, `GET` / `SET` at pipeline 16 | **0.36 / 0.45 ms** | 0.67 / 0.80 ms | 0.88 / 1.02 ms | 2.29 / 2.72 ms |
-| Bytes a key, 10M keys of 100 B | 143 | | **134** | 178 |
+| | KiviDB 1.3.0 | KiviDB 1.2.2 | Garnet 2.2.5 | Dragonfly 2.0.2 | Redis 8.10.3 |
+|---|---:|---:|---:|---:|---:|
+| `GET`, pipeline 16 | 21.51M | **21.72M** | 20.51M | 9.01M | 2.39M |
+| `SET`, pipeline 16 | 18.69M | 19.01M | **20.05M** | 8.28M | 1.97M |
+| `GET`, no pipelining | **3.23M** | **3.23M** | 2.78M | 3.16M | 1.27M |
+| `SET`, no pipelining | **3.37M** | 3.33M | 2.89M | 3.20M | 1.24M |
+| p99, `GET` / `SET` at pipeline 16 | 0.36 / 0.45 ms | **0.36 / 0.42 ms** | 0.91 / 1.02 ms | 0.90 / 1.10 ms | 2.25 / 2.69 ms |
 
-Pipelined, KiviDB served 9.0× Redis's GETs and 9.2× its SETs, and more than twice
-Dragonfly's. Garnet was a close second on `GET` and ahead on pipelined `SET`; without
-pipelining Dragonfly was 5-10% ahead. Scripts and raw results:
-[kivi-benchmark](https://github.com/kividbio/kivi-benchmark).
+Pipelined, KiviDB 1.3.0 serves 9.0× Redis's GETs and 9.5× its SETs, and 2.4× and 2.3×
+Dragonfly's. Garnet is a close second on `GET` and ahead on pipelined `SET`. Without
+pipelining KiviDB and Dragonfly are level (those rows vary by 15% from round to round) and
+ahead of Garnet. 1.3.0 and 1.2.2 are level: 1.3.0 reads 1.0% under 1.2.2 on pipelined `GET`
+and 1.7% under on pipelined `SET`, where the rounds of each build spread over 5 to 7%.
+With its default worker count (30 on 32 cores) 1.3.0 serves 21.04M GETs and 17.75M SETs a
+second at pipeline 16. The harness, every round and the raw results:
+[benchmarks/1.3.0/release-checks/baremetal](../benchmarks/1.3.0/release-checks/baremetal/README.md).
 
-## The full suite, on Azure VMs
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/throughput-pipelined-dark.png">
+  <img src="../assets/benchmarks/1.3.0/throughput-pipelined-light.png" alt="Throughput on bare metal at pipeline 16, GET and SET" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/latency-p99-pipelined-dark.png">
+  <img src="../assets/benchmarks/1.3.0/latency-p99-pipelined-light.png" alt="p99 latency on bare metal at pipeline 16" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/throughput-unpipelined-dark.png">
+  <img src="../assets/benchmarks/1.3.0/throughput-unpipelined-light.png" alt="Throughput on bare metal without pipelining, GET and SET" width="720">
+</picture>
+
+## 1.3.0 on Azure VMs
+
+KiviDB 1.3.0 was measured in December 2026 against 1.2.2 on the same machines in the same
+session, and against Redis 8.10, Valkey 9.1, Dragonfly 2.0 and Garnet 2.2 where a check ran
+them. [benchmarks/1.3.0/REPORT.md](../benchmarks/1.3.0/REPORT.md) has every number and
+comparison; [benchmarks/1.3.0/release-checks](../benchmarks/1.3.0/release-checks/README.md)
+has the harnesses and raw results.
+
+| | KiviDB 1.3.0 | KiviDB 1.2.2 | Best other | Redis |
+|---|---|---|---|---|
+| `GET` 100 B, pipeline 16, D32s_v5 (the network path is the limit) | 5.70M ops/s | 5.66M | Redis Cluster 6.01M | 1.47M |
+| `SET` 100 B, pipeline 16, D32s_v5 (the network path is the limit) | 5.46M ops/s | 5.49M | Redis Cluster 5.94M | 1.14M |
+| `GET` 100 B, no pipelining, D32s_v5 | 1.37M ops/s | 1.33M | Garnet 1.37M | 0.89M |
+| `ZADD` 100 B, pipeline 16, D32ps_v5 | 4.09M ops/s | 3.75M | Dragonfly 3.08M | 185k |
+| `HSET` 100 B, pipeline 16, D32ps_v5 | 6.63M ops/s | 6.34M | Dragonfly 4.26M | 876k |
+| `INCR`, pipeline 16, D32ps_v5 | 8.42M ops/s | 8.04M | Dragonfly 5.14M | 1.70M |
+| Memory, 100k sorted sets of 10 members of 100 B | 193 MiB | 217 MiB | Dragonfly 160 MiB | 250 MiB |
+| Memory, 100k hashes of 10 fields of 2 KB | 2,080 MiB | 2,113 MiB | Valkey 2,492 MiB | 2,514 MiB |
+| Bytes per key, 10M keys of 100 B | 143.5 | 143.5 | Dragonfly 133.8 | 178.0 |
+| Load of a 30M x 1 KB snapshot | 85.6 s | 90.5 s | | |
+| Filtered vector search (h-and-m), 100 clients, ef 128 | 4,499 q/s | 4,388 q/s | | |
+| Vector search, glove-25, 100 clients, ef 128 | 50,698 q/s | 33,825 q/s | | |
+| Vector ingest, dbpedia-1M (upload and index) | 163.7 s | 232.2 s | | |
+| Memory held 45 s after deleting dbpedia-1M | 0.18 GiB | 10.61 GiB | | |
+| Slot migration, longest hold of client writes, 1 GB of hashes | 4 ms | 67-69 ms | | |
+
+Where KiviDB is behind: on the D32s_v5 VMs Redis Cluster (32 primaries) and Garnet serve more
+at pipeline 16; Garnet is ahead on `MSET` of 10 keys; Dragonfly stores 100-byte string keys
+and 100-byte sorted-set members in less memory, and Redis and Valkey store 100-byte hashes
+in less; against 1.2.2, RSS per key is 4 to 6% higher in the first million keys and the
+slowest write during `BGREWRITEAOF` is longer (272 ms against 225 ms).
+[Section 9 of the report](../benchmarks/1.3.0/REPORT.md#9-where-kividb-is-behind) lists every
+such row. These are cloud VMs, so absolute numbers are lower than on the
+[bare metal](#bare-metal) above.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/data-types-dark.png">
+  <img src="../assets/benchmarks/1.3.0/data-types-light.png" alt="HSET, ZADD and INCR at pipeline 16 against Dragonfly, Valkey and Redis" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/collection-memory-dark.png">
+  <img src="../assets/benchmarks/1.3.0/collection-memory-light.png" alt="Memory of 100,000 collections of ten 2 KB members" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/small-sorted-sets-dark.png">
+  <img src="../assets/benchmarks/1.3.0/small-sorted-sets-light.png" alt="Bytes a member in sorted sets of 100 members" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/vector-qps-recall-dark.png">
+  <img src="../assets/benchmarks/1.3.0/vector-qps-recall-light.png" alt="Vector search: queries per second against recall, 1.3.0 and 1.2.2" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/vector-ingest-dark.png">
+  <img src="../assets/benchmarks/1.3.0/vector-ingest-light.png" alt="Vector ingest and index build, 1.3.0 and 1.2.2" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/vector-memory-returned-dark.png">
+  <img src="../assets/benchmarks/1.3.0/vector-memory-returned-light.png" alt="Memory held after deleting one million vectors" width="720">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/migration-write-hold-dark.png">
+  <img src="../assets/benchmarks/1.3.0/migration-write-hold-light.png" alt="Slot migration: longest hold of client writes" width="720">
+</picture>
+
+## The 1.2.0 suite, on Azure VMs
 
 KiviDB 1.2.0 was measured in November 2026 on Azure VMs against Redis 8.10, Redis Cluster,
 Valkey 9.1, Dragonfly 2.0, Garnet 2.2 and kvrocks 2.17, each on the same machines in the same
@@ -482,7 +573,7 @@ they ran.
 
 A look keeps its thread busy, so connections look only where the CPUs the process may use (its CPU
 mask and its CPU quota) leave one beyond the workers and the script-runner thread: with 4 workers
-that is 6 CPUs or more. The default worker count, half the CPUs, leaves them on 4 CPUs or more; `--threads 4` on
+that is 6 CPUs or more. The default worker count, the CPUs minus 2, leaves them on 4 CPUs or more; `--threads 4` on
 4 CPUs does not, and there a queued script's connection waits as before. A thread whose connections
 have looked 8 times in a row without their reply coming within 400 µs stops looking for 1 ms, then
 2, 4, ... up to 100 ms, until a look finds its reply.
@@ -540,6 +631,32 @@ connections look, 0.975-1.007 / 2.447-2.735 against master's 1.007-1.055 / 2.495
 Left: with as many workers as CPUs, or fewer CPUs, nothing changes here. Getting the rows ahead of
 Redis there takes running the scripts that run alone on one thread together with the connections
 that send them. Regression suite 38 (`benchmarks/1.3.0/regressions`) runs centrifuge's scripts.
+
+## Scripts on one key
+
+Scripts that run beside others on one key or one hash tag run one at a time. One that finds
+another running on its key is queued for the key, and the thread running that script runs the
+queued ones after it, in the order they were queued, and sends each its reply, for up to 200 µs
+([#1167](https://github.com/kividbio/kividb/issues/1167); "Scripts on one key" in
+[SCRIPTS.md](SCRIPTS.md)): no thread is woken between two scripts on the key.
+
+Azure `Standard_D8s_v5`, the server on CPUs 0-3, Redis 8.10.2 with `--io-threads` of the same
+number, the load on CPUs 4-7; 32 connections on the key `lock:hot`, the compare-and-delete
+release, calls a second by the server's own count, `redis-benchmark --threads 3`; median of 3
+rounds, the servers in turn, 2026-12-10:
+
+| one key, calls a second | master before #1167 | with #1167 | Redis 8.10.2 |
+|---|---:|---:|---:|
+| `EVAL`, `--threads 4` | 162.6k | 187.9k | 212.3k |
+| `EVALSHA`, `--threads 4` | 166.7k | 193.6k | 222.6k |
+| `EVAL`, `--threads 2` | 188.2k | 204.9k | 129.4k |
+| `EVALSHA`, `--threads 2` | 192.1k | 212.5k | 137.1k |
+
+Scripts on a key each are where they were (230.5k against 231.3k a second with `--threads 4`;
+Redis 185.4k). With 4 threads on these 4 vCPUs the server uses all the CPU it has, and a call
+on one key costs it more CPU than one costs Redis, so Redis stays ahead there; with 2 threads
+KiviDB is ahead. Suite 63 of `benchmarks/1.3.0` keeps these rows; the
+full table, with an asynq-like enqueue on one tag, is in SCRIPTS.md.
 
 ## Vector index builds
 
@@ -858,6 +975,62 @@ peak until then. Suite `51-filtered-flat-knn` of
 measures the two layouts against 1.2.2 and Redis (given its query engine module) and
 fails a build that loses the gain.
 
+## AND of a large and a small set in FT.SEARCH
+
+Gorse 0.5.11 asks for recommendations with `@collection:{ X } @is_hidden:[0 0]
+@subset:{ Y }`, `SORTBY score DESC LIMIT 0 10000`: `@is_hidden:[0 0]` takes in
+nearly every document, `@subset` a few hundred
+([#1162](https://github.com/kividbio/kividb/issues/1162)). Since 1.3.0 an AND
+of TAG and NUMERIC clauses asks each clause how many documents it may take in
+(two binary searches for a range, the sum of the tag lists for a TAG), reads
+the smallest one's set, and tries the documents left against each larger
+clause one at a time (the document's tags, its value of the field) while they
+are at most an eighth of what that clause may take in; a larger set is read
+whole and intersected. The AND stops at the first empty clause, so
+a tag no document holds answers at once. A set of at most 4,096 documents is
+a sorted list of ids rather than one bit for each document of the index
+(500 KB at 4,000,000), so the steps after it (dropping deleted documents, the
+SORTBY page, the NaN check) cost what the hits cost. `FT.SEARCH` without
+`WITHSCORES` does not score the documents it returns. The documents, their
+order and the counts are the same as reading every clause whole: a test runs
+random AND chains (TAG, NUMERIC, `-`, `|`, `~`, empty clauses) both ways in
+dialects 1 to 3 while documents are rewritten and deleted.
+
+An Azure `Standard_D8s_v5` (Xeon Platinum 8370C), the server on vCPUs 0-1
+(`--threads 2`; Redis 8.10.2 with `redisearch.so`), one client on 2-3 (hiredis);
+4,000,000 documents written as Gorse writes them, p50 ms of the client and, in
+brackets, the server's µs a call (`INFO commandstats`); `3fc89dac` is master
+before this change:
+
+| query | hits | `3fc89dac` | 1.3.0 | Redis 8.10.2 |
+|---|---:|---:|---:|---:|
+| collection + `is_hidden` + subset, SORTBY | 123 | 3.20 (3,067) | **0.83** (689) | 0.83 (678) |
+| collection + subset, SORTBY | 160 | 1.38 (1,244) | **0.85** (670) | 0.84 (667) |
+| collection + `is_hidden` + subset | 160 | 3.03 (2,910) | **0.79** (625) | 0.76 (592) |
+| `is_hidden` + subset + categories, SORTBY | 320 | 4.93 (4,571) | **1.72** (1,399) | 1.71 (1,422) |
+| subset + `is_hidden` + categories, SORTBY | 328 | 5.02 (4,791) | **1.66** (1,383) | 1.68 (1,416) |
+| subset no document holds | 0 | 1.61 (1,552) | **0.063** (5) | 0.099 (31) |
+| two tags no document holds together | 0 | 1.74 (1,675) | **0.066** (10) | 0.110 (33) |
+| category only other documents hold | 0 | 1.83 (1,862) | **0.073** (14) | 0.113 (34) |
+| user-to-user, `is_hidden`, SORTBY | 106 | 3.64 (3,530) | **0.84** (682) | 0.72 (567) |
+| subset alone, SORTBY | 308 | 2.50 (2,232) | **1.71** (1,392) | 1.59 (1,336) |
+
+The queries that match nothing take a sixth to two fifths of Redis's server
+time; the others 0.98x to 1.2x Redis's, most of it each hit's document read
+and written out. The index takes 1.30 GB of `used_memory` against Redis's
+0.97 GB (1.33x; the whole server 2.56 GB against 1.93): about 103 B a document
+of ids (each key, its id and the order the values are written in), 140 B of
+TAG postings (each document's tags for four TAG fields, and about a million
+`id` values of one document each) and 74 B of NUMERIC postings (three fields,
+each with an 8 B value and a 16 B sorted entry a document). An indexed
+`HSET` (two TAG and two NUMERIC fields, pipelined) costs 16,328 and 16,330
+instructions in two runs against `3fc89dac`'s 16,333 and 16,322 (callgrind, the
+whole server); `GET` and `SET` of 100 B are within 2 of its counts. Suite
+`64-ft-and-small-large` of
+[`benchmarks/1.3.0/regressions`](../benchmarks/1.3.0/regressions/README.md)
+runs these queries over 1,000,000 documents against 1.2.2 and Redis in the
+same session and fails a build that loses the gain.
+
 ## Worker threads
 
 How many workers to start on a CPU allowance ([#873](https://github.com/kividbio/kividb/issues/873)),
@@ -866,7 +1039,7 @@ cores with two hyper-threads each): the server confined with `taskset`, memtier_
 2.6.1 with 4 threads on the other CPUs, 1M keys of 100 B and 500k of 2 KB, `GET`:`SET`
 9:1, three runs of 8 s, the median. "4 vCPUs" is the server on the two hyper-threads of 2
 cores, "4 cores" on one hyper-thread of each of the 4 cores with memtier on the siblings.
-Up to 1.2, auto started 2 workers on 4 vCPUs and 2 on 2. The table and the first three bullets below are that study; the default is now half the CPUs ([below](#half-the-cpus-is-the-default)).
+Auto started 2 workers on 4 vCPUs and 2 on 2 at the time of this study, and does so now; the default for more CPUs is described [below](#the-cpus-minus-2-is-the-default).
 
 Unpipelined, 500 connections, ops/s and p99:
 
@@ -897,32 +1070,63 @@ Unpipelined, 500 connections, ops/s and p99:
   two 273k at 2.1 ms; and with `--cpus 2`, three workers 223k at 35.6 ms, two 270k at
   2.0 ms. Auto rounds the quota down.
 
-### Half the CPUs is the default
+### The CPUs minus 2 is the default
 
-`--threads 0` starts half the available CPUs, rounded up, and at least 2 where there are 2 or more (1 on 1, 2 on 2, 3 or 4, 3 on 6,
-4 on 8, 8 on 16). It was chosen from a matrix of worker counts on one Azure `Standard_D8s_v5`
+`--threads 0` starts the available CPUs minus 2, and all of them where there are fewer than 4
+(1 on 1, 2 on 2, 3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32). The count was measured
+on two kinds of machine.
+
+On a `c7gn.metal` confined to 32 cores (memtier_benchmark from a second `c7gn.metal` in the
+same placement group, 300 connections at pipeline 16, 10 million keys of 100 bytes, io_uring,
+persistence off) the release checks measured 16 workers (half the CPUs) against `--threads 32`.
+Pipelined `GET` (16 deep) served 13.16M operations a second with 16 workers and 21.45M with 32
+(p99 0.531 ms and 0.363 ms); pipelined `SET` 10.91M and 18.34M (0.627 ms and 0.451 ms); with no
+pipelining (1,200 connections) `GET` 2.76M and 3.17M, `SET` 2.85M and 3.30M. On the
+`Standard_D32ps_v5` below, 100 connections searching vectors got 0.71-0.80x of 1.2.2's queries a second (30 workers there) with 16
+workers, and 1.02-1.48x of them with `--threads 32`. A query of that kind keeps its CPU for its
+whole run and is answered by the worker of its connection, so with more connections searching
+than workers the count of workers is the ceiling. On a `Standard_D32ps_v5` the server has to
+itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW index, 100 connections,
+queries per second), what 16 workers cost against 32:
+
+| Dataset | 16 workers (half the CPUs) | 32 workers (`--threads 32`) |
+|---|---:|---:|
+| h-and-m, ef 128 | 3,097 | 4,553 |
+| dbpedia-100K, ef 128 | 7,529 | 10,239 |
+| glove-25, ef 64 | 28,702 | 51,579 |
+| glove-25, ef 128 | 27,007 | 49,579 |
+
+With 16 connections the two counts answer the same number of queries (within 3%), and the
+time to load the vectors is the same with either.
+
+On a machine the server shares with its load generator and its application the picture is
+different. A matrix of worker counts on one Azure `Standard_D8s_v5`
 (8 vCPUs, 4 cores with two hyper-threads each): master `006f8d10` built by rustc 1.100.0, the
 v1.2.2 release binary and Redis 8.10.2, three runs, the median. The server was either unpinned
 on all 8 vCPUs beside its load generator (alone, or with an application-like neighbour of 4
 threads busy 3 ms of every 6), or confined to CPUs 0-3 (4 vCPUs, on 2 cores) or 0-5 (6 vCPUs,
 on 3 cores) with the load generator on the others. Over the 14 cells that saturate the server
 (`GET`:`SET` at 100 B and 2 KB, `SET` pipelined 16 and 100, `XADD`, pub/sub), the throughput
-lost against the best count measured in the same cell:
+below the best count measured in the same cell:
 
 | policy | worst loss | average loss | cells within 3% of the best |
 |---|---:|---:|---:|
 | one per CPU | 37.9% | 8.2% | 9 of 14 |
-| CPUs minus 2 (all below 4), as 1.2.2 | 26.2% | 4.8% | 10 of 14 |
+| CPUs minus 2 (all below 4), the default | 26.2% | 4.8% | 10 of 14 |
 | half the CPUs, rounded up | 6.3% | 1.3% | 13 of 14 |
 
 One worker per CPU also raised the p99 of a server that shared its machine with other busy
 threads: by up to 1011% in the paced cells (`GET`, `SET` and `EXPIRE` over 200 connections at a fixed 100,000 requests a
 second and at 2,000) against up to 20% for half the CPUs, and by up to 229% in the saturating cells against up to 4%.
 The worst throughput cell of one per
-CPU was `XADD` on io_uring with the server on 4 vCPUs of 2 cores (37.9% lost).
+CPU was `XADD` on io_uring with the server on 4 vCPUs of 2 cores (37.9% below the best count).
 
-A server that has its CPUs to itself, with its clients elsewhere, can use more workers: set
-`--threads` to the CPUs, and `worker-cpu-affinity auto` then binds them. On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load; two workers were within a few percent of the best count except on `XADD` and pub`--threads` to the CPUs, and `worker-cpu-affinity auto` then binds them. The regression suitesub (91-94%), which is why auto starts at least 2. The regression suite
+So the default is the count that serves a machine of its own, and a server that shares a small machine
+with its load generator or its application at moderate load does better with `--threads` set
+to half its CPUs (`--threads 2` on 4 CPUs, `--threads 4` on 8): fewer workers leave CPUs to the
+others and a lower p99. On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load, which is why the count is 2 on 2 CPUs.
+`worker-cpu-affinity auto` binds the workers only when they are as many as the CPUs: with the
+default count on 1, 2 and 3 CPUs, otherwise with `--threads` set to the CPUs. The suite
 `32-default-threads` records the default against the best explicit count on a
 `Standard_D4s_v5`, with the load generators on the same CPUs.
 
@@ -1056,23 +1260,35 @@ its own (see its [recorded run](../benchmarks/1.3.0/regressions/README.md#record
 
 ## Probabilistic types on one key
 
-A type's commands on one key, `redis-benchmark -P 16 -c 50 -n 1000000` on one
-D4s_v5 VM (4 vCPUs), KiviDB 1.3 (unreleased) at its default threads against Redis 8.10.2
-(one thread), commands a second (2026-11-19). Writes to one key take its lock in turn,
-so one key's writes do not spread over the threads; many keys do. `CMS.INCRBY` runs
+A type's commands on one key, `redis-benchmark -P 16 -c 50`, the median of 3 rounds
+of 8 s each, on one D4s_v5 VM (4 vCPUs): KiviDB 1.3 (unreleased) with `--threads 2`
+against Redis 8.10.2 (one thread) with `redisbloom.so` from the `redis:8.10.2` image,
+commands a second (suite 62, recorded 2026-12-02). Writes to one key take its lock in
+turn, so one key's writes do not spread over the threads; many keys do. `CMS.INCRBY` runs
 beside others on its key (its additions commute); `TOPK.*`'s do not (their draws
-depend on their order). The writes behind Redis's here are not chased yet.
+depend on their order).
 
 | Command | KiviDB | Redis 8.10.2 | |
 |---|---:|---:|---:|
-| `CMS.INCRBY` of one item | 0.97M | 0.84M | +15% |
-| `CMS.QUERY` of one item | 0.98M | 1.05M | -7% |
-| `TOPK.ADD` of one item | 0.55M | 0.87M | -37% |
-| `TOPK.QUERY` of one item | 1.03M | 1.11M | -7% |
-| `CF.ADD` of one item | 0.50M | 0.96M | -48% |
-| `CF.EXISTS` of one item | 1.07M | 0.97M | +10% |
-| `TDIGEST.ADD` of one value | 0.67M | 0.92M | -27% |
-| `TDIGEST.QUANTILE` of one quantile | 0.85M | 0.81M | +5% |
+| `CMS.INCRBY` of one item | 1.03M | 1.01M | +2% |
+| `CMS.QUERY` of one item | 1.09M | 1.12M | -3% |
+| `TOPK.ADD` of one item | 0.85M | 1.11M | -23% |
+| `TOPK.QUERY` of one item | 1.12M | 1.16M | -3% |
+| `CF.ADD` of random items | 0.83M | 0.85M | -2% |
+| `CF.EXISTS` of one item | 1.21M | 1.14M | +6% |
+| `TDIGEST.ADD` of one value | 1.03M | 1.01M | +2% |
+| `TDIGEST.QUANTILE` of one quantile | 1.03M | 0.97M | +7% |
+
+Every row is between 0.83M and 1.21M a second. KiviDB is ahead of Redis on `CMS.INCRBY`,
+`CF.EXISTS`, `TDIGEST.ADD` and `TDIGEST.QUANTILE`, 2 to 7% behind on `CMS.QUERY`, `TOPK.QUERY`
+and `CF.ADD`, and 23% behind on `TOPK.ADD`; the `TOPK.ADD` gap is not closed. `CF.ADD` is
+of random items: `redis-benchmark` stops at the first error reply, and both engines'
+cuckoo filters answer `Maximum expansions reached` after 125 copies of one item.
+
+Suite `62-probabilistic-types` of `benchmarks/1.3.0/regressions` measures these commands, and
+gates them: a rate within 10% of the recorded one and, against Redis in the same session, a
+ratio of at most the factor it records. Its recorded run is in its
+[README](../benchmarks/1.3.0/regressions/README.md#recorded-run-suites-38-60-61-and-62).
 
 ## XINFO STREAM on a long stream
 

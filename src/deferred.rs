@@ -365,7 +365,7 @@ pub fn free_weighed(blocking: &mut Option<&mut BlockingCtl>, value: KiviDBValue,
 /// paths queue on a tokio channel.
 #[derive(Clone)]
 pub(crate) enum AofBridge {
-    Tokio(tokio::sync::mpsc::UnboundedSender<Vec<u8>>),
+    Tokio(crate::aof::AofTx),
 }
 
 impl AofSender for AofBridge {
@@ -374,13 +374,8 @@ impl AofSender for AofBridge {
     // other; discarding them would tear a hole in the AOF that is invisible
     // until a recovery silently comes back short.
     fn send_aof(&self, data: Vec<u8>) {
-        let failed = match self {
-            Self::Tokio(tx) => tx.send(data).is_err(),
-        };
-        if failed {
-            crate::aof::record_lost_aof_record();
-        } else {
-            crate::aof::records_queued();
+        match self {
+            Self::Tokio(tx) => tx.send_aof(data),
         }
     }
 }

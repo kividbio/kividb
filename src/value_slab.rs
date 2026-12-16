@@ -1338,11 +1338,13 @@ pub struct Fill {
     /// The free blocks of the slabs nobody owns, [`FULL`] and [`PARTIAL`]:
     /// the room the slab-waste trigger looks at.
     pub free_bytes: usize,
-    /// The bytes of the blocks handed out of the slabs, but for those of the
-    /// slabs the calling thread owns (counted as `SLAB` each in
-    /// `live_bytes`): what only other threads' allocations and frees move.
-    /// Compaction's own slabs, which it fills with what it moves, then do
-    /// not look like the clients' writes.
+    /// The bytes of the blocks handed out of the slabs, those of the slabs
+    /// the calling thread owns counted block by block (where `live_bytes`
+    /// counts them as `SLAB` each): what only other threads' allocations
+    /// and frees move. A value compaction moves takes a block of a slab it
+    /// owns and frees one of a slab being emptied, which leaves this as it
+    /// was, as does its taking or letting go of a slab; so its moves do not
+    /// look like the clients' writes.
     pub others_bytes: usize,
 }
 
@@ -1366,7 +1368,7 @@ fn fill_where(keep: impl Fn(usize) -> bool, slab_bytes: fn() -> usize) -> Fill {
     let regions = REGION_LIST.lock().clone();
     let mine = MINE.try_with(|m| m as *const Mine as usize).unwrap_or(0);
     let (mut live_bytes, mut full_free_bytes) = (0usize, 0usize);
-    let (mut free_bytes, mut mine_bytes) = (0usize, 0usize);
+    let (mut free_bytes, mut mine_bytes, mut mine_used) = (0usize, 0usize, 0usize);
     for region in regions {
         for slab in headers_of(region) {
             // The state first: a slab taken empty gets its class before its
@@ -1384,6 +1386,11 @@ fn fill_where(keep: impl Fn(usize) -> bool, slab_bytes: fn() -> usize) -> Fill {
                 live_bytes += slab_size(class);
                 if mine != 0 && slab.owner.load(Ordering::Relaxed) == mine {
                     mine_bytes += slab_size(class);
+                    // SAFETY: this thread owns the slab, and `pending` is
+                    // the owner's alone.
+                    let pending = unsafe { *slab.pending.get() };
+                    let used = (slab.live.load(Ordering::Relaxed) + pending).max(0) as usize;
+                    mine_used += used * block_size(class);
                 }
                 continue;
             }
@@ -1403,7 +1410,7 @@ fn fill_where(keep: impl Fn(usize) -> bool, slab_bytes: fn() -> usize) -> Fill {
         live_bytes,
         full_free_bytes,
         free_bytes,
-        others_bytes: live_bytes - mine_bytes,
+        others_bytes: live_bytes - mine_bytes + mine_used,
     }
 }
 
@@ -2198,6 +2205,51 @@ mod tests {
         // 16 a slab; the tables' tests and the other pool tests have the
         // three above it), which `plan` takes like any when asked.
         model_run(model_class());
+    }
+
+    /// A thread's own slabs count in `others_bytes` block by block: a value
+    /// moved by it, a block taken in its slab and one freed in another
+    /// thread's, leaves the count as it was, and its taking a slab with
+    /// blocks in it does not change it. The largest class, which no other
+    /// test allocates.
+    #[test]
+    fn own_slabs_count_block_by_block_in_others_bytes() {
+        let _one = EVACUATION_TESTS.lock();
+        let class = class_of(MAX_BLOCK).unwrap();
+        let size = block_size(class);
+        let free_one = move |b: usize| {
+            // SAFETY: allocated below, freed once.
+            unsafe { free(NonNull::new(b as *mut u8).unwrap(), class) }
+        };
+        // Another thread's blocks, its slab let go of when it ends.
+        let theirs: Vec<usize> = std::thread::spawn(move || {
+            (0..8)
+                .map(|_| alloc(class).as_ptr() as usize)
+                .collect::<Vec<_>>()
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || {
+            let others = || fill_where(move |c| c == class, slab_bytes).others_bytes;
+            let before = others();
+            let mut mine = Vec::new();
+            for &b in &theirs[..4] {
+                mine.push(alloc(class).as_ptr() as usize);
+                free_one(b);
+                assert_eq!(others(), before, "a move changed others_bytes");
+            }
+            let one = alloc(class).as_ptr() as usize;
+            assert_eq!(others(), before + size, "a block more is not one block");
+            for b in mine
+                .into_iter()
+                .chain([one])
+                .chain(theirs[4..].iter().copied())
+            {
+                free_one(b);
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     /// The same for a class of large slabs: the largest, which no other

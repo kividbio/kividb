@@ -30,8 +30,9 @@ static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(not(all(target_os = "linux", feature = "mimalloc")))]
 static INNER: std::alloc::System = std::alloc::System;
 
-/// Transparent huge pages off for the whole process (`disable-thp`, on by
-/// default, as in Redis), called once at startup.
+/// Transparent huge pages off for the process but for the memory that asks
+/// for them (`disable-thp`, on by default, as in Redis), set once at
+/// startup. Returns what was done.
 ///
 /// The kernel backs a range it gives huge pages for two MiB at a time from
 /// the first byte touched in it, and keeps a huge page resident whole
@@ -40,23 +41,203 @@ static INNER: std::alloc::System = std::alloc::System;
 /// size class's pages). On a host whose `transparent_hugepage/enabled` is
 /// `always` every anonymous mapping is backed so, the system allocator's
 /// heap among them. Where it is `madvise`, only ranges marked for them are:
-/// none of KiviDB's, as the value slabs ask for none (`value_slab`) and
+/// of KiviDB's, the blocks of vector indexes that are filled
+/// (`vector::slots`); the value slabs ask for none (`value_slab`) and
 /// mimalloc, the allocator of the builds with Lua, is built not to mark its
 /// memory (its `no_thp` feature, in Cargo.toml).
-pub fn disable_thp(on: bool) {
+///
+/// So the process keeps huge pages for the ranges marked for them and for
+/// nothing else, whatever the host's setting: `PR_THP_DISABLE_EXCEPT_ADVISED`
+/// (Linux 6.18). An older kernel refuses that; there the process is left as
+/// it is where the host gives huge pages only to ranges that ask (the same
+/// thing), and has them off altogether where it gives them unasked (the
+/// vector blocks then have none either). See [`thp_plan`]. The caller logs
+/// what was done ([`ThpStartup::reason`]).
+pub fn disable_thp(on: bool) -> ThpStartup {
     #[cfg(target_os = "linux")]
-    if on {
-        // SAFETY: a prctl with integer arguments only.
-        let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
-        if r != 0 {
-            crate::log_warn!(
-                "could not turn transparent huge pages off for the process (disable-thp): {}",
-                std::io::Error::last_os_error()
-            );
+    {
+        let (one, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
+        // SAFETY: prctls with integer arguments only.
+        let except_advised = on
+            && unsafe {
+                libc::prctl(
+                    libc::PR_SET_THP_DISABLE,
+                    one,
+                    PR_THP_DISABLE_EXCEPT_ADVISED,
+                    zero,
+                    zero,
+                )
+            } == 0;
+        let host = if on && !except_advised {
+            host_thp(std::path::Path::new(THP_SYSFS))
+        } else {
+            HostThp::Unread
+        };
+        let plan = thp_plan(on, except_advised, host);
+        if plan.off_for_process() {
+            // SAFETY: as above.
+            let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, one, zero, zero, zero) };
+            if r != 0 {
+                crate::log_warn!(
+                    "could not turn transparent huge pages off for the process (disable-thp): {}",
+                    std::io::Error::last_os_error()
+                );
+                return ThpStartup::OffRefused;
+            }
         }
+        plan
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = on;
+    {
+        let _ = on;
+        ThpStartup::Host
+    }
+}
+
+/// `PR_THP_DISABLE_EXCEPT_ADVISED` (Linux 6.18): with `PR_SET_THP_DISABLE`,
+/// huge pages stay on for ranges marked `MADV_HUGEPAGE`.
+#[cfg(target_os = "linux")]
+const PR_THP_DISABLE_EXCEPT_ADVISED: libc::c_ulong = 1 << 1;
+
+/// Where the host's transparent huge page settings are.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub const THP_SYSFS: &str = "/sys/kernel/mm/transparent_hugepage";
+
+/// What `disable-thp` did at startup ([`disable_thp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub enum ThpStartup {
+    /// `disable-thp no`: the host's setting applies to the process.
+    Host,
+    /// Off but for the ranges marked for huge pages
+    /// (`PR_THP_DISABLE_EXCEPT_ADVISED`).
+    ExceptAdvised,
+    /// Nothing set: the host gives huge pages only to ranges marked for them,
+    /// or to none, and the kernel has no way to say so for the process.
+    HostAsked,
+    /// Off for the whole process (`PR_SET_THP_DISABLE`): the host gives
+    /// huge pages to ranges that do not ask, and the kernel cannot keep them
+    /// for the ones that do.
+    OffUnasked,
+    /// Off for the whole process (`PR_SET_THP_DISABLE`): the host's settings
+    /// could not be read, and the kernel cannot keep huge pages for the
+    /// ranges that ask.
+    OffUnread,
+    /// The process could not turn them off (`PR_SET_THP_DISABLE` refused):
+    /// the host's setting applies.
+    OffRefused,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+impl ThpStartup {
+    /// Whether transparent huge pages are to be off for the whole process.
+    pub fn off_for_process(self) -> bool {
+        matches!(self, ThpStartup::OffUnasked | ThpStartup::OffUnread)
+    }
+
+    /// What was done and why, for the startup log.
+    pub fn reason(self) -> &'static str {
+        match self {
+            ThpStartup::Host => {
+                "transparent huge pages: the host's setting applies to the process (disable-thp no)"
+            }
+            ThpStartup::ExceptAdvised => {
+                "transparent huge pages: off for the process but for the memory that asks for them, the vector index blocks (disable-thp yes, PR_THP_DISABLE_EXCEPT_ADVISED)"
+            }
+            ThpStartup::HostAsked => {
+                "transparent huge pages: nothing set, as the host gives them only to memory that asks for them, the vector index blocks (disable-thp yes; this kernel has no PR_THP_DISABLE_EXCEPT_ADVISED, which is Linux 6.18)"
+            }
+            ThpStartup::OffUnasked => {
+                "transparent huge pages: off for the whole process, the vector index blocks included, as the host gives them to memory that does not ask and this kernel cannot keep them for the memory that does (disable-thp yes; PR_THP_DISABLE_EXCEPT_ADVISED is Linux 6.18)"
+            }
+            ThpStartup::OffUnread => {
+                "transparent huge pages: off for the whole process, the vector index blocks included, as the host's settings under /sys/kernel/mm/transparent_hugepage could not be read and this kernel has no PR_THP_DISABLE_EXCEPT_ADVISED, which is Linux 6.18 (disable-thp yes)"
+            }
+            ThpStartup::OffRefused => {
+                "transparent huge pages: the host's setting applies to the process, which could not turn them off (disable-thp yes)"
+            }
+        }
+    }
+}
+
+/// Whether the host gives transparent huge pages to anonymous memory that
+/// has not asked for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub enum HostThp {
+    /// `madvise` or `never`, and no page size set to `always`.
+    Asked,
+    /// `always`, or a page size set to `always` (or to `inherit` it).
+    Unasked,
+    /// The settings could not be read.
+    Unread,
+}
+
+/// What `disable-thp` (`on`) does, given whether the kernel took
+/// `PR_THP_DISABLE_EXCEPT_ADVISED` and what the host's setting is.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub fn thp_plan(on: bool, except_advised: bool, host: HostThp) -> ThpStartup {
+    match (on, except_advised, host) {
+        (false, _, _) => ThpStartup::Host,
+        (true, true, _) => ThpStartup::ExceptAdvised,
+        (true, false, HostThp::Asked) => ThpStartup::HostAsked,
+        (true, false, HostThp::Unasked) => ThpStartup::OffUnasked,
+        (true, false, HostThp::Unread) => ThpStartup::OffUnread,
+    }
+}
+
+/// Read the host's setting from `dir` (`/sys/kernel/mm/transparent_hugepage`):
+/// `enabled`, and each page size's `hugepages-<size>kB/enabled` (Linux 6.8),
+/// where `inherit` follows `enabled`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `disable_thp` on Linux
+pub fn host_thp(dir: &std::path::Path) -> HostThp {
+    fn chosen(text: &str) -> Option<&str> {
+        let start = text.find('[')? + 1;
+        let end = start + text[start..].find(']')?;
+        Some(&text[start..end])
+    }
+    let Some(top) = std::fs::read_to_string(dir.join("enabled"))
+        .ok()
+        .and_then(|t| chosen(&t).map(str::to_string))
+    else {
+        return HostThp::Unread;
+    };
+    let mut unasked = top == "always";
+    if let Ok(sizes) = std::fs::read_dir(dir) {
+        let mut any_size = false;
+        let mut sized_unasked = false;
+        for entry in sizes.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hugepages-")
+            {
+                continue;
+            }
+            let Some(own) = std::fs::read_to_string(entry.path().join("enabled"))
+                .ok()
+                .and_then(|t| chosen(&t).map(str::to_string))
+            else {
+                return HostThp::Unread;
+            };
+            any_size = true;
+            let own = if own == "inherit" {
+                top.as_str()
+            } else {
+                own.as_str()
+            };
+            sized_unasked |= own == "always";
+        }
+        // A kernel with page sizes decides by them alone.
+        if any_size {
+            unasked = sized_unasked;
+        }
+    }
+    if unasked {
+        HostThp::Unasked
+    } else {
+        HostThp::Asked
+    }
 }
 
 /// Counters that are each one thread's own: only that thread writes it, so
@@ -73,9 +254,29 @@ const OWNED: usize = 512;
 const SHARED: usize = OWNED;
 
 #[repr(align(128))]
-struct Stripe(AtomicIsize);
+struct Stripe {
+    /// What the thread allocated, less what it freed, and less what it put
+    /// in flight ([`in_flight`]): its share of what is counted against
+    /// `maxmemory`, all [`counted`] has to add up.
+    counted: AtomicIsize,
+    /// What it queued for the AOF's writer, less what it took off that
+    /// queue: see [`in_flight`]. Allocated, and left out of [`counted`].
+    aof: AtomicIsize,
+    /// The same, for the replication hub.
+    hub: AtomicIsize,
+}
 
-static COUNTS: [Stripe; OWNED + 1] = [const { Stripe(AtomicIsize::new(0)) }; OWNED + 1];
+impl Stripe {
+    const fn new() -> Self {
+        Stripe {
+            counted: AtomicIsize::new(0),
+            aof: AtomicIsize::new(0),
+            hub: AtomicIsize::new(0),
+        }
+    }
+}
+
+static COUNTS: [Stripe; OWNED + 1] = [const { Stripe::new() }; OWNED + 1];
 static THREADS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -84,28 +285,47 @@ thread_local! {
     static MINE: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
+/// The calling thread's counters.
+#[inline(always)]
+fn stripe() -> usize {
+    MINE.try_with(|mine| {
+        let mut stripe = mine.get();
+        if stripe == usize::MAX {
+            stripe = THREADS.fetch_add(1, Ordering::Relaxed).min(SHARED);
+            mine.set(stripe);
+        }
+        stripe
+    })
+    // A thread on its way out, its thread-locals gone.
+    .unwrap_or(SHARED)
+}
+
 #[inline]
 fn count(delta: isize) {
-    let stripe = MINE
-        .try_with(|mine| {
-            let mut stripe = mine.get();
-            if stripe == usize::MAX {
-                stripe = THREADS.fetch_add(1, Ordering::Relaxed).min(SHARED);
-                mine.set(stripe);
-            }
-            stripe
-        })
-        // A thread on its way out, its thread-locals gone.
-        .unwrap_or(SHARED);
-    let counter = &COUNTS[stripe].0;
+    let stripe = stripe();
+    add_to(&COUNTS[stripe].counted, stripe, delta);
+    #[cfg(test)]
+    if stripe < OWNED {
+        let counters = &COUNTS[stripe];
+        note_peak(
+            counters
+                .counted
+                .load(Ordering::Relaxed)
+                .wrapping_add(counters.aof.load(Ordering::Relaxed))
+                .wrapping_add(counters.hub.load(Ordering::Relaxed)),
+        );
+    }
+}
+
+/// Add `delta` to `counter`, one of `stripe`'s.
+#[inline(always)]
+fn add_to(counter: &AtomicIsize, stripe: usize, delta: isize) {
     if stripe < OWNED {
         // This thread's own: nobody else writes it.
         counter.store(
             counter.load(Ordering::Relaxed).wrapping_add(delta),
             Ordering::Relaxed,
         );
-        #[cfg(test)]
-        note_peak(counter.load(Ordering::Relaxed));
     } else {
         counter.fetch_add(delta, Ordering::Relaxed);
     }
@@ -196,17 +416,83 @@ pub fn note(delta: isize) {
 /// one: for a test that has the eviction it watches find other threads
 /// writing meanwhile (`eviction::others_allocate`).
 pub fn note_by_another_thread(delta: isize) {
-    COUNTS[SHARED].0.fetch_add(delta, Ordering::Relaxed);
+    COUNTS[SHARED].counted.fetch_add(delta, Ordering::Relaxed);
 }
 
-/// Bytes allocated and not yet freed, by the whole process.
+/// Bytes allocated and not yet freed, by the whole process: what is
+/// counted, and what is in flight besides ([`in_flight`]). Read for `INFO`,
+/// not on a command's way.
 pub fn allocated() -> usize {
     // The counters that have been given out, and the shared one.
+    let total: isize = stripes()
+        .map(|stripe| {
+            stripe
+                .counted
+                .load(Ordering::Relaxed)
+                .wrapping_add(stripe.aof.load(Ordering::Relaxed))
+                .wrapping_add(stripe.hub.load(Ordering::Relaxed))
+        })
+        .fold(0isize, |sum, count| sum.wrapping_add(count));
+    total.max(0) as usize
+}
+
+/// The counters given out, and the shared one.
+fn stripes() -> impl Iterator<Item = &'static Stripe> {
     let owned = THREADS.load(Ordering::Relaxed).min(OWNED);
-    let total: isize = COUNTS[..owned]
+    COUNTS[..owned]
         .iter()
         .chain(std::iter::once(&COUNTS[SHARED]))
-        .map(|stripe| stripe.0.load(Ordering::Relaxed))
+}
+
+/// A queue whose payloads are not counted against `maxmemory` while they
+/// are in it: see [`in_flight`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queue {
+    /// The AOF's: records on their way to the file.
+    Aof,
+    /// The replication hub's: writes on their way to the replicas' queues
+    /// and the backlog.
+    Hub,
+}
+
+/// `delta` bytes put on `queue` (taken off it, if negative): what a write
+/// hands the AOF's writer, on its way there, and the buffers writes are
+/// copied into for the replication hub, whether full or empty, from when
+/// they are allocated until they are freed (`replication::Run`).
+///
+/// The AOF and replication queues are not counted against `maxmemory`, as
+/// in Redis, which leaves out its AOF buffer and its replicas' output
+/// buffers: evicting keys does not reclaim this memory. `INFO` reports
+/// the AOF's as `mem_aof_buffer`, and both in `mem_not_counted_for_evict`.
+/// Past a cap ([`in_flight_cap`]) the rest is counted again.
+///
+/// Put on by the thread that queues and taken off by the one that takes,
+/// each on its own counters, as the allocator counts: moved from what the
+/// thread counts to what it has in flight, and back by the taker (which
+/// then frees it, or keeps it, counted). A thread's counters may go below
+/// nought; only the sums mean anything, and they are exact. So [`counted`]
+/// reads one counter a thread, as it does with nothing in flight, and what
+/// a thread queued is left out of its share ([`counted_by_this_thread`]).
+#[inline]
+pub fn in_flight(queue: Queue, delta: isize) {
+    let stripe = stripe();
+    let counters = &COUNTS[stripe];
+    let counter = match queue {
+        Queue::Aof => &counters.aof,
+        Queue::Hub => &counters.hub,
+    };
+    add_to(counter, stripe, delta);
+    add_to(&counters.counted, stripe, delta.wrapping_neg());
+}
+
+/// Bytes on `queue` now ([`in_flight`]): `mem_aof_buffer` in `INFO`, for
+/// the AOF's.
+pub fn queued(queue: Queue) -> usize {
+    let total = stripes()
+        .map(|stripe| match queue {
+            Queue::Aof => stripe.aof.load(Ordering::Relaxed),
+            Queue::Hub => stripe.hub.load(Ordering::Relaxed),
+        })
         .fold(0isize, |sum, count| sum.wrapping_add(count));
     total.max(0) as usize
 }
@@ -223,7 +509,14 @@ pub fn allocated_by_this_thread() -> Option<isize> {
         // nought.
         return Some(0);
     }
-    (stripe < OWNED).then(|| COUNTS[stripe].0.load(Ordering::Relaxed))
+    (stripe < OWNED).then(|| {
+        let counters = &COUNTS[stripe];
+        counters
+            .counted
+            .load(Ordering::Relaxed)
+            .wrapping_add(counters.aof.load(Ordering::Relaxed))
+            .wrapping_add(counters.hub.load(Ordering::Relaxed))
+    })
 }
 
 /// Bytes allocated that deleting keys would not give back: Redis's
@@ -241,7 +534,8 @@ pub fn allocated_by_this_thread() -> Option<isize> {
 ///   and a full-sync or backup image built in memory ([`NotCounted`]).
 ///
 /// And, kept apart, what is queued for replicas ([`set_replica_queued`]):
-/// Redis does not count its replicas' output buffers either.
+/// Redis does not count its replicas' output buffers either; and what is on
+/// its way to the AOF and to the replication hub ([`in_flight`]).
 ///
 /// Without this, a write during a snapshot found memory over the limit and
 /// evicted a key, which gave nothing back while the snapshot held it, and
@@ -273,10 +567,22 @@ thread_local! {
 /// negative), not moved by what other threads do meanwhile. A key evicted
 /// here that a snapshot still holds is not freed, but is no longer counted
 /// either (#284): it is given back, as far as `maxmemory` is concerned.
+/// Nor is what the thread has queued for the AOF and the replicas, and not
+/// yet seen taken: the `DEL` of a key it evicts adds nothing ([`in_flight`]).
 /// `None` while the thread shares the last counter.
 pub fn counted_by_this_thread() -> Option<isize> {
     let left_out = LEFT_OUT_HERE.try_with(Cell::get).ok()?;
-    allocated_by_this_thread().map(|allocated| allocated.wrapping_sub(left_out as isize))
+    let stripe = MINE.try_with(Cell::get).ok()?;
+    if stripe == usize::MAX {
+        // Nothing counted yet.
+        return Some((left_out as isize).wrapping_neg());
+    }
+    (stripe < OWNED).then(|| {
+        COUNTS[stripe]
+            .counted
+            .load(Ordering::Relaxed)
+            .wrapping_sub(left_out as isize)
+    })
 }
 
 /// Take back `bytes` [`not_counted_add`] counted.
@@ -297,18 +603,127 @@ pub fn set_replica_queued(bytes: usize) {
     }
 }
 
+/// What the replication backlog has allocated: the replication hub says,
+/// as for [`REPLICA_QUEUED`]. Not counted against `maxmemory`, as what is
+/// queued for replicas is not: deleting keys gives none of it back, and
+/// `repl-backlog-size` bounds it. (Redis counts its backlog, a megabyte by
+/// default; ours is 64 MB by default.) `mem_replication_backlog` in `INFO`.
+static BACKLOG_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+/// The replication hub's word on what its backlog has allocated.
+#[inline]
+pub fn set_backlog_allocated(bytes: usize) {
+    if BACKLOG_ALLOCATED.load(Ordering::Relaxed) != bytes {
+        BACKLOG_ALLOCATED.store(bytes, Ordering::Relaxed);
+    }
+}
+
+/// What the replication backlog has allocated ([`set_backlog_allocated`]).
+pub fn backlog_allocated() -> usize {
+    BACKLOG_ALLOCATED.load(Ordering::Relaxed)
+}
+
 /// Bytes allocated that deleting keys would not give back (see
-/// [`NOT_COUNTED`]), and what is queued for replicas:
-/// `mem_not_counted_for_evict` in `INFO`.
+/// [`NOT_COUNTED`]), what is queued for replicas, and what is on its way to
+/// the AOF and the replication hub ([`in_flight`]) but for what is past its
+/// cap ([`past_cap`]): `mem_not_counted_for_evict` in `INFO`.
 pub fn not_counted() -> usize {
+    let (aof, hub) = (queued(Queue::Aof), queued(Queue::Hub));
+    let in_flight = aof.saturating_add(hub);
+    held_besides().saturating_add(in_flight - past_cap(aof, hub, in_flight_cap()))
+}
+
+/// Of `aof` bytes on their way to the AOF and `hub` to the replication hub,
+/// what is past `cap` ([`in_flight_cap`]), and counted: the room the hub
+/// keeps in its buffers for the writes to come ([`HUB_ROOM_KEPT`]) is taken
+/// off the hub's figure first, so that a hub that keeps up never has writes
+/// refused for it, whatever the limit, and the cap is what the AOF and a
+/// hub behind share.
+pub fn past_cap(aof: usize, hub: usize, cap: usize) -> usize {
+    aof.saturating_add(hub.saturating_sub(HUB_ROOM_KEPT))
+        .saturating_sub(cap)
+}
+
+/// What is left out of what `maxmemory` is measured against, at most, of
+/// what is on its way to the AOF and the replication hub now: the cap, and
+/// the hub's kept room ([`past_cap`]). For the log line of a refusal.
+pub fn in_flight_left_out_at_most() -> usize {
+    in_flight_cap().saturating_add(queued(Queue::Hub).min(HUB_ROOM_KEPT))
+}
+
+/// How much of what is on its way to the AOF and the replication hub is not
+/// counted against `maxmemory`, at most, besides the hub's kept room
+/// ([`past_cap`]): an eighth of `maxmemory`, and 64 MB at least; under a
+/// limit of 128 MB, half the limit. Past it (a disk that does not keep up,
+/// under `appendfsync everysec` or `aof-ack-after-write no`; a replication
+/// hub behind), the rest is counted, and writes that find memory over the
+/// limit for it are refused with OOM rather than keys evicted
+/// (`eviction::make_room`), rather than memory growing without bound.
+/// Below it nothing changes.
+pub fn in_flight_cap() -> usize {
+    let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
+    if limit < 2 * IN_FLIGHT_CAP_AT_LEAST {
+        limit / 2
+    } else {
+        (limit / 8).max(IN_FLIGHT_CAP_AT_LEAST)
+    }
+}
+
+/// What the replication hub has, at most, of the buffers writes are copied
+/// into while it keeps up: the open one, the one it is copying, and those
+/// emptied and kept to be filled again (`replication::SPARE_RUNS`), each of
+/// a megabyte at most. Left out besides [`in_flight_cap`] ([`past_cap`]);
+/// what it keeps empty is let go of once it has taken no writes for a
+/// second.
+pub const HUB_ROOM_KEPT: usize = 4 << 20;
+
+/// [`in_flight_cap`]'s floor.
+pub const IN_FLIGHT_CAP_AT_LEAST: usize = 64 << 20;
+
+/// What is in flight past [`in_flight_cap`], as last reckoned
+/// ([`reckon_in_flight_over_cap`]): counted against `maxmemory`.
+static IN_FLIGHT_OVER_CAP: AtomicUsize = AtomicUsize::new(0);
+
+/// What is in flight past its cap, as last reckoned: 0 unless the AOF or
+/// the replication hub are far behind.
+#[inline]
+pub fn in_flight_over_cap() -> usize {
+    IN_FLIGHT_OVER_CAP.load(Ordering::Relaxed)
+}
+
+/// Reckon [`in_flight_over_cap`] again: the queues' counters of every
+/// thread, read now and then by [`over`], not on every command, and when
+/// `maxmemory` changes (`eviction::limit_changed`), which moves the cap.
+/// Kept out of line: `over` is on every command's path.
+#[cold]
+#[inline(never)]
+pub fn reckon_in_flight_over_cap() -> usize {
+    let over = past_cap(queued(Queue::Aof), queued(Queue::Hub), in_flight_cap());
+    if IN_FLIGHT_OVER_CAP.load(Ordering::Relaxed) != over {
+        IN_FLIGHT_OVER_CAP.store(over, Ordering::Relaxed);
+    }
+    over
+}
+
+/// [`not_counted`] but for what is in flight, which the threads' counters
+/// leave out already.
+#[inline]
+fn held_besides() -> usize {
     (NOT_COUNTED.0.load(Ordering::Relaxed).max(0) as usize)
         .saturating_add(REPLICA_QUEUED.load(Ordering::Relaxed))
+        .saturating_add(BACKLOG_ALLOCATED.load(Ordering::Relaxed))
 }
 
 /// What `maxmemory` is measured against: what is allocated, less what
-/// deleting keys would not give back.
+/// deleting keys would not give back. What is in flight is left out
+/// ([`in_flight`]), but for what is past its cap.
 pub fn counted() -> usize {
-    allocated().saturating_sub(not_counted())
+    let total: isize = stripes()
+        .map(|stripe| stripe.counted.load(Ordering::Relaxed))
+        .fold(0isize, |sum, count| sum.wrapping_add(count));
+    (total.max(0) as usize)
+        .saturating_sub(held_besides())
+        .saturating_add(in_flight_over_cap())
 }
 
 /// Bytes a snapshot laid out, not counted against `maxmemory` while this
@@ -383,6 +798,23 @@ mod not_counted_tests {
         assert_eq!(count.bytes(), 0);
     }
 
+    /// The hub's kept room is left out besides the cap, and only the hub's:
+    /// what is queued for the AOF has the cap and no more.
+    #[test]
+    fn the_hubs_kept_room_is_left_out_besides_the_cap_and_only_the_hubs() {
+        use super::{HUB_ROOM_KEPT, past_cap};
+        const MB: usize = 1 << 20;
+        // The AOF alone: past the cap is past it.
+        assert_eq!(past_cap(100 * MB, 0, 54 * MB), 46 * MB);
+        assert_eq!(past_cap(54 * MB, 0, 54 * MB), 0);
+        // The hub's kept room, with no cap at all.
+        assert_eq!(past_cap(0, HUB_ROOM_KEPT, 0), 0);
+        assert_eq!(past_cap(0, HUB_ROOM_KEPT + 1, 0), 1);
+        // Both: the kept room comes off the hub's figure, not the AOF's.
+        assert_eq!(past_cap(10 * MB, 2 * MB, 8 * MB), 2 * MB);
+        assert_eq!(past_cap(10 * MB, HUB_ROOM_KEPT + 3 * MB, 8 * MB), 5 * MB);
+    }
+
     #[test]
     fn a_count_taken_over_leaves_the_other_with_nothing() {
         let mut one = NotCounted::default();
@@ -445,6 +877,12 @@ pub fn over(limit: usize) -> bool {
         NEAR.store(near, Ordering::Relaxed);
     }
     let now = if near || calls.is_multiple_of(32) {
+        // What is in flight past its cap, reckoned again now and then: a
+        // sum over the threads, like `counted`'s. Every 16th call near the
+        // limit, so that at most 16 writes go by on stale figures there.
+        if calls.is_multiple_of(if near { 16 } else { 64 }) {
+            reckon_in_flight_over_cap();
+        }
         let now = counted();
         RECENT.store(now, Ordering::Relaxed);
         now
@@ -474,6 +912,140 @@ fn still_over(limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake `/sys/kernel/mm/transparent_hugepage`: `enabled` set to
+    /// `top`, and one `hugepages-<size>/enabled` for each of `sizes`.
+    fn fake_sysfs(top: Option<&str>, sizes: &[(&str, &str)]) -> tempfile::TempDir {
+        fn line(chosen: &str, choices: &[&str]) -> String {
+            let words: Vec<String> = choices
+                .iter()
+                .map(|c| {
+                    if *c == chosen {
+                        format!("[{c}]")
+                    } else {
+                        (*c).to_string()
+                    }
+                })
+                .collect();
+            words.join(" ") + "\n"
+        }
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(top) = top {
+            std::fs::write(
+                dir.path().join("enabled"),
+                line(top, &["always", "madvise", "never"]),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("defrag"), "[madvise] never\n").unwrap();
+        for (size, setting) in sizes {
+            let sub = dir.path().join(format!("hugepages-{size}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(
+                sub.join("enabled"),
+                line(setting, &["always", "inherit", "madvise", "never"]),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    /// `enabled`, each page size's setting, and what [`host_thp`] makes of
+    /// them.
+    type HostCase<'a> = (Option<&'a str>, &'a [(&'a str, &'a str)], HostThp);
+
+    #[test]
+    fn the_host_setting_is_read_from_enabled_and_each_page_size() {
+        let cases: &[HostCase] = &[
+            // Before Linux 6.8: `enabled` alone.
+            (Some("madvise"), &[], HostThp::Asked),
+            (Some("never"), &[], HostThp::Asked),
+            (Some("always"), &[], HostThp::Unasked),
+            // Page sizes: `inherit` follows `enabled`.
+            (
+                Some("madvise"),
+                &[("2048kB", "inherit"), ("64kB", "never")],
+                HostThp::Asked,
+            ),
+            (
+                Some("always"),
+                &[("2048kB", "inherit"), ("64kB", "never")],
+                HostThp::Unasked,
+            ),
+            // A smaller size given unasked on a `madvise` host.
+            (
+                Some("madvise"),
+                &[("2048kB", "inherit"), ("64kB", "always")],
+                HostThp::Unasked,
+            ),
+            // `always`, but no size takes it.
+            (
+                Some("always"),
+                &[("2048kB", "madvise"), ("64kB", "never")],
+                HostThp::Asked,
+            ),
+            (None, &[], HostThp::Unread),
+        ];
+        for (top, sizes, want) in cases {
+            let dir = fake_sysfs(*top, sizes);
+            assert_eq!(host_thp(dir.path()), *want, "{top:?} {sizes:?}");
+        }
+        assert_eq!(
+            host_thp(std::path::Path::new("/no/such/transparent_hugepage")),
+            HostThp::Unread
+        );
+    }
+
+    #[test]
+    fn what_disable_thp_does_on_each_kind_of_host_and_kernel() {
+        use HostThp::*;
+        use ThpStartup::*;
+        for host in [Asked, Unasked, Unread] {
+            for except_advised in [false, true] {
+                // `no`: the host's setting, always.
+                assert_eq!(thp_plan(false, except_advised, host), Host);
+            }
+            // A kernel that keeps huge pages for the ranges that ask.
+            assert_eq!(thp_plan(true, true, host), ExceptAdvised);
+        }
+        // An older kernel: nothing to do where nothing is given unasked;
+        // off for the whole process otherwise, or where it is not known.
+        assert_eq!(thp_plan(true, false, Asked), HostAsked);
+        assert_eq!(thp_plan(true, false, Unasked), OffUnasked);
+        assert_eq!(thp_plan(true, false, Unread), OffUnread);
+        assert!(OffUnasked.off_for_process() && OffUnread.off_for_process());
+        for plan in [Host, ExceptAdvised, HostAsked, OffRefused] {
+            assert!(!plan.off_for_process(), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn every_startup_plan_is_logged_with_its_reason() {
+        use ThpStartup::*;
+        let all = [
+            Host,
+            ExceptAdvised,
+            HostAsked,
+            OffUnasked,
+            OffUnread,
+            OffRefused,
+        ];
+        for (i, plan) in all.iter().enumerate() {
+            assert!(plan.reason().starts_with("transparent huge pages: "));
+            for other in &all[i + 1..] {
+                assert_ne!(plan.reason(), other.reason(), "{plan:?} {other:?}");
+            }
+        }
+        // Settings that cannot be read, on a kernel without the flag: off
+        // for the whole process, and the log says why.
+        let plan = thp_plan(true, false, HostThp::Unread);
+        assert_eq!(plan, OffUnread);
+        assert!(
+            plan.reason().contains("could not be read"),
+            "{}",
+            plan.reason()
+        );
+    }
 
     /// Held by each test here that measures what the whole process has
     /// allocated: they move it by hundreds of megabytes, far more than the
@@ -539,6 +1111,46 @@ mod tests {
         let then = counted_by_this_thread().unwrap();
         assert!(then.abs_diff(after) < 64 << 10, "{after}, then {then}");
         counted_again(2 * HELD);
+    }
+
+    /// What a thread queues for the AOF or the hub is left out of its share
+    /// until it is taken off, by whichever thread takes it; what is on the
+    /// queues is the sum, whoever put it on or took it off.
+    #[test]
+    fn what_is_in_flight_is_left_out_until_it_is_taken() {
+        let _alone = WHOLE_PROCESS.lock();
+        const SENT: usize = 1 << 20;
+        let before = counted_by_this_thread().expect("a counter of its own");
+        let queued_before = queued(Queue::Aof);
+        // Queued here: allocated, and left out as much.
+        let record = vec![0u8; SENT];
+        in_flight(Queue::Aof, SENT as isize);
+        let sent = counted_by_this_thread().unwrap();
+        assert!(sent.abs_diff(before) < 64 << 10, "{before}, then {sent}");
+        // Other tests may queue meanwhile: a megabyte is far more.
+        assert!(queued(Queue::Aof) >= queued_before + SENT / 2);
+        // Taken and freed by another thread: this one's share is as it was,
+        // and nothing is left on the queue for it.
+        crate::cpus::spawn(move || {
+            in_flight(Queue::Aof, -(SENT as isize));
+            drop(record);
+        })
+        .join()
+        .unwrap();
+        let then = counted_by_this_thread().unwrap();
+        assert!(
+            then.abs_diff(before) < 64 << 10,
+            "{before} before, {then} after: taken and freed elsewhere"
+        );
+        assert!(queued(Queue::Aof) < queued_before + SENT / 2);
+        // Writes for the hub, taken on another thread.
+        in_flight(Queue::Hub, SENT as isize);
+        let hub_before = queued(Queue::Hub);
+        assert!(hub_before >= SENT / 2);
+        crate::cpus::spawn(|| in_flight(Queue::Hub, -(SENT as isize)))
+            .join()
+            .unwrap();
+        assert!(queued(Queue::Hub) + SENT / 2 <= hub_before);
     }
 
     /// Many threads allocating and freeing each other's blocks at once come

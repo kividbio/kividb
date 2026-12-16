@@ -71,6 +71,8 @@ pub async fn handle_replica_connection_uring(
     listening_port: Option<u16>,
     // The cluster node id it gave with `REPLCONF node-id`, if any.
     node_id: Option<String>,
+    // The run id it gave with `REPLCONF run-id`, if any.
+    run_id: Option<String>,
     // What the replica asked to continue from (`PSYNC <replid> <offset>`).
     psync: Option<crate::replication::PsyncRequest>,
     // It sent `REPLCONF capa vset-quant`.
@@ -92,6 +94,7 @@ pub async fn handle_replica_connection_uring(
     let (replica_tx, replica_rx) = mpsc::unbounded_channel::<crate::replication::ReplPayload>();
     let replica_id = crate::replication::next_replica_id();
     repl_state.note_replica_node_id(replica_id, node_id);
+    repl_state.note_replica_run_id(replica_id, run_id, listening_port);
 
     // Shared with the hub: it increments this on enqueue, the forwarder below
     // decrements it after each successful flush. Lets the hub evict us if we fall
@@ -100,7 +103,8 @@ pub async fn handle_replica_connection_uring(
     let pending_bytes = Arc::new(crate::replication::ReplicaQueue::default());
     // Frees what is queued however the connection ends, also before the
     // forwarder runs, and says so.
-    let replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes));
+    let replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes))
+        .publishing_to(&repl_state);
 
     // ── 2. A replica that only lost its connection is sent what it missed.
     // Failing that, take the cut: register with the hub and serialise the
@@ -158,6 +162,15 @@ pub async fn handle_replica_connection_uring(
         }
     };
 
+    // A full sync's payload is ready: from here the replica is timed out on
+    // its taking it (`ReplState::replica_timed_out`).
+    let sync_progress = full_sync
+        .as_ref()
+        .and_then(|_| repl_state.replica(replica_id));
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_progress();
+    }
+
     // ── 3. `+CONTINUE`, or `+FULLRESYNC` (omitted for legacy `SYNC`) ──────
     let word = repl_state.psync_words(vset_quant_announced, slot_imports_announced);
     let greeting = match &full_sync {
@@ -209,37 +222,33 @@ pub async fn handle_replica_connection_uring(
                 // `ReplicaQueue::abandon`).
                 return;
             }
-            let mut batch = Vec::with_capacity(first.len().min(BATCH_MAX_BYTES));
-            batch.extend_from_slice(first.as_ref());
-            // The memory the payloads took while queued (see `ReplicaQueue`).
-            let mut held = crate::replication::ReplicaQueue::held_for(first.len());
-            drop(first);
-            loop {
-                if batch.len() >= BATCH_MAX_BYTES {
-                    break;
-                }
-                match replica_rx.try_recv() {
-                    Ok(p) => {
-                        batch.extend_from_slice(p.as_ref());
-                        held += crate::replication::ReplicaQueue::held_for(p.len());
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        pending_bytes.taken(batch.len(), held);
-                        if !pending_bytes.abandoned() {
-                            let len = batch.len() as u64;
-                            if stream_fwd.write_all(batch).await.0.is_ok() {
-                                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
-                                    .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
-            pending_bytes.taken(batch.len(), held);
+            // What is queued now, in one buffer of its size, part of the
+            // replica's queue until it is written: see the tokio forwarder
+            // (`replica_client`) and `QueueRx::batch`.
+            let crate::replication::StreamBatch {
+                buf: batch,
+                held,
+                closed,
+            } = replica_rx.batch(first, BATCH_MAX_BYTES);
             let len = batch.len() as u64;
-            if stream_fwd.write_all(batch).await.0.is_err() {
+            if closed {
+                if pending_bytes.abandoned() {
+                    drop(batch);
+                } else {
+                    let (written, batch) = stream_fwd.write_all(batch).await;
+                    drop(batch);
+                    if written.is_ok() {
+                        crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                replica_rx.written(len as usize, held);
+                return;
+            }
+            let (written, batch) = stream_fwd.write_all(batch).await;
+            drop(batch);
+            replica_rx.written(len as usize, held);
+            if written.is_err() {
                 break;
             }
             crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
@@ -247,45 +256,14 @@ pub async fn handle_replica_connection_uring(
         }
     });
 
-    // ── 5. Send the RDB dump, if there is one, then release the forwarder ─
-    if let Some(sync) = full_sync {
-        if let Some(replica) = repl_state.replica(replica_id) {
-            replica.set_state(crate::replication::ReplicaState::SendBulk);
-        }
-        let header = format!("${}\r\n", sync.payload.len()).into_bytes();
-        for part in [header, sync.payload] {
-            // A replica that stops reading during its full sync is let go of
-            // once its queue passes its limit: the write is given up then,
-            // rather than waited on for good with its queue held (#542).
-            match write_unless_let_go(&stream, part, &repl_state, replica_id).await {
-                Some(Ok(())) => {}
-                Some(Err(e)) => {
-                    let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
-                    drop(rdb_enqueued_tx);
-                    return Err(e.into());
-                }
-                None => {
-                    log_warn!(
-                        "Replication: uring: replica {endpoint} let go of during its full sync"
-                    );
-                    let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
-                    drop(rdb_enqueued_tx);
-                    forward_task.abort();
-                    return Ok(());
-                }
-            }
-        }
-        log_info!("Replication: uring: sent full RDB; streaming queued writes from hub");
-    }
-
-    let _ = rdb_enqueued_tx.send(());
-
-    // ── 6. Inbound ACK reader, racing the forwarder ───────────────────────
+    // ── 5. Inbound ACK reader, racing the payload's write, then the forwarder
     // Exactly one `read()` in flight at a time, re-issued only after it actually
     // completes. Whichever side ends first (peer gone, write failure, hub tx dropped)
     // wins the select and tears the whole connection down; the loser's in-flight op
     // (at most one, only at teardown) is cancelled once — not thousands of times a
-    // second the way the old timeout-poll loop cancelled its reads.
+    // second the way the old timeout-poll loop cancelled its reads. Started
+    // before the payload is written, so that a replica that closes its side
+    // during its full sync is let go of at once.
     let ack_reader = async {
         let mut ack_buf = Vec::with_capacity(128);
         let mut ack_parse_start = 0usize;
@@ -301,12 +279,7 @@ pub async fn handle_replica_connection_uring(
                     while let Some((consumed, cmd)) =
                         crate::resp::parse::parse_resp_command(&ack_buf[parse_offset..])
                     {
-                        if cmd.len() == 3
-                            && cmd[0].eq_ignore_ascii_case(b"REPLCONF")
-                            && cmd[1].eq_ignore_ascii_case(b"ACK")
-                            && let Ok(s) = std::str::from_utf8(cmd[2])
-                            && let Ok(offset) = s.parse::<u64>()
-                        {
+                        if let Some(offset) = crate::replication::replica_client::ack_offset(&cmd) {
                             // Out of the writes' order: see `HubTx::send_ack`.
                             let _ = hub_tx.send_ack(replica_id, offset);
                         }
@@ -329,6 +302,57 @@ pub async fn handle_replica_connection_uring(
             }
         }
     };
+    let mut ack_reader = std::pin::pin!(ack_reader);
+
+    // ── 6. Send the RDB dump, if there is one, then release the forwarder ─
+    if let Some(sync) = full_sync {
+        if let Some(replica) = &sync_progress {
+            replica.set_state(crate::replication::ReplicaState::SendBulk);
+        }
+        let header = format!("${}\r\n", sync.payload.len()).into_bytes();
+        // Given up on a replica that takes no part of it for `repl-timeout`,
+        // or that the hub lets go of (its queue past its limit, #542), or
+        // that closes its side: the payload and its queue are freed then.
+        let ended = tokio::select! {
+            sent = write_sync_payload(&stream, header, sync.payload, sync_progress.as_deref()) => {
+                sent.err().map(SyncEnd::Failed)
+            }
+            silent = repl_state.replica_timed_out(replica_id) => Some(if silent {
+                SyncEnd::Stalled
+            } else {
+                SyncEnd::LetGo
+            }),
+            _ = &mut ack_reader => Some(SyncEnd::Closed),
+        };
+        if let Some(progress) = &sync_progress {
+            progress.note_sync_written();
+        }
+        if let Some(ended) = ended {
+            match &ended {
+                SyncEnd::Stalled => log_warn!(
+                    "Replication: uring: disconnecting replica {endpoint}: it took no part of its full sync for {} s (repl-timeout)",
+                    repl_state.repl_timeout().as_secs()
+                ),
+                SyncEnd::LetGo => log_warn!(
+                    "Replication: uring: replica {endpoint} let go of during its full sync"
+                ),
+                SyncEnd::Closed => log_warn!(
+                    "Replication: uring: replica {endpoint} closed its connection during its full sync"
+                ),
+                SyncEnd::Failed(_) => {}
+            }
+            let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
+            drop(rdb_enqueued_tx);
+            forward_task.abort();
+            return match ended {
+                SyncEnd::Failed(e) => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        log_info!("Replication: uring: sent full RDB; streaming queued writes from hub");
+    }
+
+    let _ = rdb_enqueued_tx.send(());
 
     tokio::select! {
         _ = ack_reader => {}
@@ -384,6 +408,53 @@ async fn write_unless_let_go(
         },
         _ = repl_state.replica_timed_out(replica_id) => None,
     }
+}
+
+/// Why a full sync's payload was not all written to its replica.
+enum SyncEnd {
+    /// The replica took no part of it for `repl-timeout`.
+    Stalled,
+    /// The hub let go of the replica (its queue past its limit).
+    LetGo,
+    /// The replica closed its side of the connection.
+    Closed,
+    /// A write failed.
+    Failed(std::io::Error),
+}
+
+/// Write a full sync's `header` and `payload` to its replica, in writes of
+/// at most `SYNC_WRITE_MAX` bytes, noting on `progress` each time the
+/// replica takes part of it: `repl-timeout` counts from the last
+/// (`ReplicaProgress::note_sync_progress`).
+async fn write_sync_payload(
+    stream: &TcpStream,
+    header: Vec<u8>,
+    payload: Vec<u8>,
+    progress: Option<&crate::replication::ReplicaProgress>,
+) -> std::io::Result<()> {
+    for mut buf in [header, payload] {
+        let len = buf.len();
+        let mut at = 0;
+        while at < len {
+            let end = len.min(at + crate::replication::SYNC_WRITE_MAX);
+            let (res, slice) = stream.write(buf.slice(at..end)).submit().await;
+            buf = slice.into_inner();
+            match res {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    at += n;
+                    crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                        .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(progress) = progress {
+                        progress.note_sync_progress();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[inline(always)]
@@ -522,11 +593,15 @@ async fn offloaded(
 /// (`tag_locks::exec_alone`), until none does, asleep: see
 /// `server::exec_waits_for_scripts`.
 #[cfg(feature = "lua")]
-async fn exec_waits_for_scripts(
-    waits: crate::tag_locks::ExecWaits,
-    at: Asleep<'_>,
-) -> Option<crate::tag_locks::ExecWaits> {
-    asleep_until(crate::tag_locks::scripts_beside_done(&waits), at).await?;
+async fn exec_waits_for_scripts<W>(waits: W, at: Asleep<'_>) -> Option<W>
+where
+    W: std::borrow::Borrow<crate::tag_locks::ExecWaits>,
+{
+    asleep_until(
+        crate::tag_locks::scripts_beside_done_then(waits.borrow()),
+        at,
+    )
+    .await?;
     Some(waits)
 }
 
@@ -1292,7 +1367,7 @@ pub async fn handle_client(
     stream: TcpStream,
     store: store::Store,
     lastsave: Arc<RwLock<i64>>,
-    aof_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    aof_tx: crate::aof::AofTx,
     _aof_enabled: bool,
     config: Arc<crate::config::Config>,
     started_at: Arc<Instant>,
@@ -1834,6 +1909,11 @@ pub async fn handle_client(
         // dispatch again (`exec_waits_for_scripts`).
         #[cfg(feature = "lua")]
         let mut exec_waits: Option<crate::tag_locks::ExecWaits> = None;
+        // A script that runs alone sent back to wait for the scripts running
+        // beside others: what it waits with, for its dispatch again
+        // (`lua_vm_blocking::run_lua_vm_blocking`).
+        #[cfg(feature = "lua")]
+        let mut script_waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>> = None;
         // What is due before the next command (`output_limits::REDISPATCH`,
         // `WATCH`). REDISPATCH: the next turn dispatches the command of this
         // one again: a parked command resumed, or a write a pause sent back
@@ -2005,6 +2085,12 @@ pub async fn handle_client(
                 != 0
                 && !(blocking_slot.resuming() && (interrupted.gone || interrupted.role_changed))
             {
+                // Held by a pause now, not by the scripts running beside others: what
+                // a script sent back waited with holds back none of them meanwhile.
+                #[cfg(feature = "lua")]
+                if let Some(waits) = &script_waits {
+                    waits.release();
+                }
                 let gated: std::pin::Pin<
                     Box<dyn std::future::Future<Output = Option<Option<crate::pause::Ran>>> + '_>,
                 > = Box::pin(crate::pause::gate(
@@ -2109,8 +2195,53 @@ pub async fn handle_client(
                         env,
                         aof_enabled,
                         resp_version & RESP_VERSION,
+                        &mut script_waits,
                     )
                     .await;
+                    // Sent back to wait for the scripts running beside others: asleep,
+                    // as an `EXEC` (`exec_waits_for_scripts`); dispatched again after.
+                    #[cfg(feature = "lua")]
+                    if crate::lua_vm_blocking::waits_for_scripts_beside(&response) {
+                        let waits = script_waits
+                            .take()
+                            .expect("a script sent back holds what it waits with");
+                        if std::mem::take(&mut aof_wait) {
+                            crate::aof::written(&aof_tx).await;
+                        }
+                        let limit = crate::server::HardLimit::new(
+                            pubsub.limits(),
+                            subscriptions.is_some(),
+                            out_buf.len() + carried.len() - carried_from + unpresented,
+                            client_id,
+                        );
+                        match Box::pin(exec_waits_for_scripts(
+                            waits,
+                            Asleep {
+                                stream: &stream,
+                                write_guard: &write_guard,
+                                out_buf: &mut out_buf,
+                                subscriptions: subscriptions.as_ref(),
+                                watch: &peer_watch,
+                                carried: &mut carried,
+                                carried_from,
+                                held_elsewhere: parse_buf.len() - (parse_offset + consumed),
+                                activity: &activity,
+                                limit,
+                            },
+                        ))
+                        .await
+                        {
+                            Some(waits) => {
+                                script_waits = Some(waits);
+                                due |= crate::output_limits::REDISPATCH;
+                                continue;
+                            }
+                            None => {
+                                quit_requested = true;
+                                break;
+                            }
+                        }
+                    }
                     // A script that got past a `CLIENT PAUSE` before it was
                     // set, and did not run (`pause::HELD_IN_GATE`): read
                     // again, and held by the pause check.
@@ -2969,19 +3100,11 @@ pub async fn handle_client(
                         ) {
                             dirty_flag.store(true, std::sync::atomic::Ordering::Release);
                         }
-                        // And to replicas and the AOF as one: its writes in the
-                        // stream between a `MULTI` and an `EXEC`, its records
-                        // written together (#172). Dropped first, while the
-                        // gates are still held.
-                        let _propagation = crate::replication::PropagationGroup::begin(
-                            &repl_state,
-                            &hub_tx,
-                            &aof_tx,
-                        );
                         // A `MIGRATE` is moving one of its keys, or its keys
                         // have left since it was routed (#331): it is given up
-                        // whole. See `routing::exec_refusal_in_gate`.
-                        let refused = crate::cluster::routing::exec_refusal_in_gate(
+                        // whole (`routing::exec_refusal_in_gate`), before it
+                        // makes room, as a command routes before it makes room.
+                        let in_gate = crate::cluster::routing::exec_refusal_in_gate(
                             &crate::cluster::routing::Caller {
                                 cluster: &cluster_state,
                                 registry: &client_registry,
@@ -2993,6 +3116,72 @@ pub async fn handle_client(
                             &tx.queue,
                             routed,
                         );
+                        // Room made now, if memory is over the limit, before
+                        // any of its commands and before its writes are
+                        // grouped, as Redis makes it before the `EXEC`; none
+                        // while they run (`eviction::ExecRoom`). A key evicted
+                        // that it watches has been modified. If none could be
+                        // made and a command queued may add to memory, it is
+                        // refused whole.
+                        let exec_room = if in_gate.is_some() {
+                            Ok(None)
+                        } else {
+                            crate::eviction::exec_starts(&tx.queue, || {
+                                commands::handler::make_room_for_exec(&mut Ctx {
+                                    cmd: Vec::new(),
+                                    store: &store,
+                                    lastsave: &lastsave,
+                                    selected_db: &mut selected_db,
+                                    aof_tx: &aof_tx,
+                                    aof_enabled,
+                                    config: &config,
+                                    started_at: &started_at,
+                                    index_store: &index_store,
+                                    dict_store: &dict_store,
+                                    wait_table: &wait_table,
+                                    ts_index: &ts_index,
+                                    pubsub: &pubsub,
+                                    hub_tx: &hub_tx,
+                                    repl_state: &repl_state,
+                                    watch_registry: watch_registry.as_ref(),
+                                    client_id,
+                                    client_registry: &client_registry,
+                                    resp: resp_version,
+                                    acl_store: &acl_store,
+                                    acl_log: &acl_log,
+                                    slowlog: &slowlog,
+                                    latency: &latency,
+                                    compaction_tx: &compaction_tx,
+                                    cluster: &cluster_state,
+                                    bypass_cluster_check: false,
+                                    apply_replication: false,
+                                    skip_write_side_effects: false,
+                                    peer_addr: &peer_addr,
+                                    peer_ipv6,
+                                    monitor_registry: &monitor_registry,
+                                    authenticated_user: authenticated_user
+                                        .as_deref()
+                                        .unwrap_or("default"),
+                                    tracking_table: &tracking_table,
+                                    blocking: None,
+                                })
+                            })
+                            .map(Some)
+                        };
+                        let (_exec_room, no_room) = match exec_room {
+                            Ok(room) => (room, None),
+                            Err(refusal) => (None, Some(refusal)),
+                        };
+                        // And to replicas and the AOF as one: its writes in the
+                        // stream between a `MULTI` and an `EXEC`, its records
+                        // written together (#172). Dropped first, while the
+                        // gates are still held.
+                        let _propagation = crate::replication::PropagationGroup::begin(
+                            &repl_state,
+                            &hub_tx,
+                            &aof_tx,
+                        );
+                        let refused = in_gate.or(no_room);
                         if refused.is_some()
                             || dirty_flag.load(std::sync::atomic::Ordering::Acquire)
                         {
@@ -3515,8 +3704,7 @@ pub async fn handle_client(
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
 
-                        let target =
-                            crate::aof::AOF_WRITTEN.load(std::sync::atomic::Ordering::Relaxed);
+                        let target = crate::aof::waitaof_target();
 
                         crate::aof::request_flush();
 
@@ -3741,6 +3929,7 @@ pub async fn handle_client(
                                 env,
                                 aof_enabled,
                                 resp_version & RESP_VERSION,
+                                &mut script_waits,
                             )
                             .await
                         } else {
@@ -3841,6 +4030,50 @@ pub async fn handle_client(
                     result
                 }
             };
+            // Sent back to wait for the scripts running beside others: asleep,
+            // as an `EXEC` (`exec_waits_for_scripts`); dispatched again after.
+            #[cfg(feature = "lua")]
+            if crate::lua_vm_blocking::waits_for_scripts_beside(&response) {
+                let waits = script_waits
+                    .take()
+                    .expect("a script sent back holds what it waits with");
+                if std::mem::take(&mut aof_wait) {
+                    crate::aof::written(&aof_tx).await;
+                }
+                let limit = crate::server::HardLimit::new(
+                    pubsub.limits(),
+                    subscriptions.is_some(),
+                    out_buf.len() + carried.len() - carried_from + unpresented,
+                    client_id,
+                );
+                match Box::pin(exec_waits_for_scripts(
+                    waits,
+                    Asleep {
+                        stream: &stream,
+                        write_guard: &write_guard,
+                        out_buf: &mut out_buf,
+                        subscriptions: subscriptions.as_ref(),
+                        watch: &peer_watch,
+                        carried: &mut carried,
+                        carried_from,
+                        held_elsewhere: parse_buf.len() - (parse_offset + consumed),
+                        activity: &activity,
+                        limit,
+                    },
+                ))
+                .await
+                {
+                    Some(waits) => {
+                        script_waits = Some(waits);
+                        due |= crate::output_limits::REDISPATCH;
+                        continue;
+                    }
+                    None => {
+                        quit_requested = true;
+                        break;
+                    }
+                }
+            }
             // A write that got past a `CLIENT PAUSE` before it was set, and
             // went no further (`pause::HELD_IN_GATE`): read again, and held.
             if crate::pause::is_held(&response) {
@@ -4295,6 +4528,9 @@ pub async fn handle_client(
                 let node_id = client_registry
                     .get(client_id)
                     .and_then(|info| info.replica_node_id);
+                let run_id = client_registry
+                    .get(client_id)
+                    .and_then(|info| info.replica_run_id);
                 let vset_quant_announced = client_registry
                     .get(client_id)
                     .is_some_and(|info| info.replica_vset_quant == Some(true));
@@ -4320,6 +4556,7 @@ pub async fn handle_client(
                     legacy_sync,
                     listening_port,
                     node_id,
+                    run_id,
                     psync,
                     vset_quant_announced,
                     slot_imports_announced,

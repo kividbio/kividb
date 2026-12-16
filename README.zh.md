@@ -23,8 +23,10 @@
 和向量搜索。它采用分片的内存键值设计，能用上全部 CPU 核心，并可将数据持久化为快照及可选的
 追加写入文件（AOF）。
 
-在 AWS 32 核裸金属服务器上，KiviDB 1.2.0 每秒可处理 **2120 万次流水线 GET：是 Redis 8.10 的
-9 倍、Dragonfly 的 2.3 倍**，并领先 Garnet，p99 延迟为 0.36 毫秒（[基准测试](#性能)）。
+在 AWS 32 核裸金属服务器上，KiviDB 1.3.0 每秒可处理 **2150 万次流水线 GET：是 Redis 8.10 的
+9 倍、Dragonfly 的 2.4 倍**，并领先 Garnet，p99 延迟为 0.36 毫秒。与 1.2.2 相比，向量搜索每秒
+查询数最高为 1.8 倍，构建向量索引只需约 70% 的时间，小型哈希、集合、有序集合和列表占用的内存
+为原来的二分之一到十二分之一（[基准测试](#性能)）。
 
 ## 安装
 
@@ -51,11 +53,11 @@ sudo dnf install -y kividb
 ```bash
 brew install kividbio/tap/kividb                  # macOS（Homebrew）
 cargo install --locked kividb                     # Linux 和 macOS，从 crates.io 安装
-docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.2.2
+docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.3.0
 ```
 
 Docker 镜像发布在 Docker Hub 和 GitHub Container Registry（`ghcr.io/kividbio/kividb`），
-标签为 `v1.2.2`、`1.2` 和 `latest`；镜像基于 distroless（不含 shell）。数据位于
+标签为 `v1.3.0`、`1.3` 和 `latest`；镜像基于 distroless（不含 shell）。数据位于
 `/home/kividb`：如果没有在该路径挂载卷，删除或重建容器时数据会丢失。
 
 apt 和 dnf 软件源使用以下密钥签名：
@@ -84,28 +86,34 @@ KiviDB 默认监听 **6380** 端口，而不是 Redis 的 6379，因此两者可
 
 ## 性能
 
-<a href="assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.mp4">
-  <img src="assets/benchmarks/1.2.0/kividb-1.2.0-benchmarks.webp" alt="KiviDB 1.2.0 与 Garnet、Dragonfly、Redis、Redis Cluster 和 Valkey 的对比：吞吐量、延迟、MSET、内存、快照和向量搜索" width="720">
+<a href="assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.mp4">
+  <img src="assets/benchmarks/1.3.0/kividb-1.3.0-benchmarks.webp" alt="KiviDB 1.3.0 与 Garnet、Dragonfly、Redis 和 Valkey 以及 1.2.2 的对比：裸金属上的吞吐量和延迟、数据类型、内存、向量搜索与写入、槽迁移" width="720">
 </a>
 
-*KiviDB 1.2.0 与 Garnet、Dragonfly、Redis、Redis Cluster 和 Valkey 的对比。点击查看全分辨率视频。*
+*KiviDB 1.3.0 与 Garnet、Dragonfly、Redis 和 Valkey 以及 1.2.2 的对比。点击查看全分辨率视频。*
 
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md) 包含裸金属测试结果表和测试方法、在 Azure 虚拟机上的
-完整测试、KiviDB 落后的场景、早期测试结果以及第三方评测。
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) 包含裸金属测试结果表和测试方法、1.3.0 在 Azure
+虚拟机上的测试、KiviDB 落后的场景、早期测试结果以及第三方评测；
+[benchmarks/1.3.0/REPORT.md](benchmarks/1.3.0/REPORT.md) 包含全部数据。
 
 ## 功能
 
 - **兼容 Redis 8.10**：通过 RESP2 和 RESP3 支持字符串、列表、哈希、集合、有序集合、流、位图、
   HyperLogLog、地理位置、发布/订阅和事务（[COMMANDS.md](COMMANDS.md)，
   [差异说明](docs/COMPATIBILITY.md)）
-- **搜索与向量**：Redis Stack 风格的 `FT.*` 命令，支持全文、标签、数值和向量（FLAT / HNSW）搜索，
-  以及向量集合（[docs/SEARCH.md](docs/SEARCH.md)）
+- **搜索与向量**：Redis Stack 风格的 `FT.*` 命令，支持全文、标签、数值、地理位置和向量
+  （FLAT / HNSW）搜索、混合搜索，以及向量集合（[docs/SEARCH.md](docs/SEARCH.md)）
 - **JSON 与时间序列**：`JSON.*` 和 `TS.*` 命令
-- **持久化**：快照（`dump.kdb`）和可选的追加写入文件（[docs/PERSISTENCE.md](docs/PERSISTENCE.md)）
-- **复制与集群**：`--replicaof`，以及支持 gossip 协议、故障检测和故障转移的集群模式
+- **概率数据类型**：布隆过滤器、布谷鸟过滤器、Count-min sketch、Top-K 和 t-digest
+  （`BF.*`、`CF.*`、`CMS.*`、`TOPK.*`、`TDIGEST.*`）
+- **持久化**：快照（`dump.kdb`，可选压缩）和可选的追加写入文件
+  （[docs/PERSISTENCE.md](docs/PERSISTENCE.md)）
+- **复制与集群**：`--replicaof`，支持 gossip 协议、故障检测、故障转移和原子槽迁移的集群模式，
+  以及 Redis Sentinel（[docs/SENTINEL.md](docs/SENTINEL.md)）
 - **安全**：ACL 用户、`requirepass`、保护模式，以及 `tls` 和 `full` 版本中支持客户端证书的 TLS
-- **Lua 脚本**：`lua` 和 `full` 版本支持 `EVAL`、`FUNCTION` 和 `FCALL`
-  （[docs/BUILDING.md](docs/BUILDING.md#builds)）
+- **Lua 脚本**：`lua` 和 `full` 版本支持 `EVAL`、`FUNCTION` 和 `FCALL`；只访问自身键的脚本
+  可并行执行（[docs/SCRIPTS.md](docs/SCRIPTS.md)，[构建版本](docs/BUILDING.md#builds)）
+- **监控**：`INFO`、redis_exporter 和 Grafana 仪表盘（[docs/MONITORING.md](docs/MONITORING.md)）
 - **Kubernetes**：[KiviDB operator](https://github.com/kividbio/kividb-operator)
 
 ## 文档
@@ -115,6 +123,7 @@ KiviDB 默认监听 **6380** 端口，而不是 Redis 的 6379，因此两者可
 [从 Redis 迁移](docs/MIGRATING_FROM_REDIS.md) ·
 [兼容性与差异](docs/COMPATIBILITY.md) · [命令](COMMANDS.md) ·
 [客户端示例](examples/clients/) · [向量搜索](docs/SEARCH.md) ·
+[脚本](docs/SCRIPTS.md) · [Sentinel](docs/SENTINEL.md) · [监控](docs/MONITORING.md) ·
 [性能](docs/PERFORMANCE.md) · [日志](docs/LOGGING.md)与[错误](docs/ERRORS.md) ·
 [常见问题](docs/FAQ.md) · [更新日志](CHANGELOG.md) ·
 [发布版本](https://github.com/kividbio/kividb/releases) · 官网：[kividb.io](https://kividb.io)

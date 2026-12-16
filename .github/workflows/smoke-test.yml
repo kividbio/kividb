@@ -148,9 +148,9 @@ jobs:
           docker cp "$cid:/usr/local/bin/kividb" "$KIVI_BINARY"
           docker rm "$cid" >/dev/null
           chmod +x "$KIVI_BINARY"
-          # The image is bookworm (glibc 2.36) and the runner is newer, which is
-          # forward-compatible — but assert it actually runs here rather than
-          # letting 144 tests fail one by one with a confusing error.
+          # The binary is linked against bookworm's glibc 2.36 and the runner is
+          # newer, which is forward-compatible — but assert it actually runs here
+          # rather than letting 144 tests fail one by one with a confusing error.
           "$KIVI_BINARY" --version
 
       # The deselected pair is the MULTI/EXEC isolation bug: EXEC's lock-held

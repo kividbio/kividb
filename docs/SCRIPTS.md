@@ -15,8 +15,13 @@ Lua: the `lua` and `full` variants.
   had sent it.
 - **A script that runs longer than `lua-time-limit`** (default 5000 ms; also
   `busy-reply-threshold`) is not stopped, but every other client is told
-  `BUSY` until it ends. `SCRIPT KILL` (or `FUNCTION KILL`) stops it if it
-  has not written anything; otherwise only `SHUTDOWN NOSAVE` does.
+  `BUSY` until it ends, whether it runs alone or beside others (below). A
+  command, script or `EXEC` waiting for it is then told `BUSY` too.
+  `SCRIPT KILL` (or `FUNCTION KILL`) stops it if it has not written
+  anything; if it has, `SCRIPT KILL` answers `UNKILLABLE`, other clients
+  are told `BUSY` until it ends, and `SHUTDOWN NOSAVE` stops it. With
+  `--io-model uring` a worker running a long script reads its connections
+  when the script ends.
 - **On a cluster, a script's commands use keys of its own slot**, the slot
   of its first key in `KEYS` (or of the first key it uses, with none),
   that this node serves, as in Redis: a command on keys of another slot
@@ -104,6 +109,26 @@ What is still Lua 5.4, with the way to write it so that it works on both:
 
 Moving scripts to Lua 5.1 entirely, so that these go too, is tracked
 separately.
+
+## Errors a script raises
+
+A script's error reply reads as Redis's does (since 1.3.0):
+
+- What a script raises with `error` is replied with the code `ERR`, the place
+  the error was raised and the script's name: `error('MYERR bad')` on line 1
+  replies `-ERR user_script:1: MYERR bad script: <sha>, on @user_script:1.`
+  and `error('MYERR bad', 0)` replies `-ERR MYERR bad script: <sha>, on
+  @user_script:1.`. A client that reads the code of such a reply reads `ERR`.
+  `redis.error_reply` and `error({err = ...})` keep the code they give.
+- `error` of a value that is not a string (`nil`, a boolean, none) replies
+  `ERR nil`, `ERR true`, `ERR false` with no place of its own, then the
+  script's name and the line it was raised on. A number is written as Lua
+  5.1 writes it (`%.14g`): `error(10/2)` is `user_script:2: 5`.
+- A function library's lines are counted from its `#!lua` line, under the
+  name `user_function`: a `FUNCTION LOAD` error says `user_function:4:`.
+- A script's error is counted once in `errorstat_ERR` and
+  `total_error_replies`, a runtime error such as arithmetic on a nil value
+  included.
 
 ## What a script is to everybody else
 
@@ -256,13 +281,24 @@ between the first `{` and the next `}`, as in `{orders}:waiting`.
   behind it, and the thread serves its other connections. Scripts that
   come while it waits wait for it, so a stream of them cannot keep it out
   (a script that sees more than three `EXEC`s start to wait goes ahead,
-  and the `EXEC`s wait for it too). The transaction then runs whole, alone,
+  and the `EXEC`s wait for it too; not while an `EXEC` or a script that
+  runs alone has waited 5 ms or longer). The transaction then runs whole, alone,
   as before: its `WATCH`es are checked inside the gate, a `CLIENT PAUSE`
   or slot handoff that came meanwhile holds or refuses it whole, and if
   its client goes while it waits, nothing of it runs. While an `EXEC`
   waits for a running script, tagged scripts on other tags that arrive are
   held too (released once more than three `EXEC`s have started waiting),
   so a very long script delays them for its duration.
+
+- **A script that runs alone waits asleep for the scripts running beside
+  others.** It takes the command gate alone, so it runs after every script
+  running beside others. When one of them still holds the gate after a
+  millisecond, it lets go of what it took of the gate, and its connection
+  waits asleep, as an `EXEC`'s does, until none runs; scripts that come
+  meanwhile wait for it as for an `EXEC`. It then runs whole, alone. A
+  function (`FCALL`) waits the same way. Commands that take the gate alone,
+  such as `FLUSHALL` and `DBSIZE`, wait on their thread for running scripts
+  for at most `lua-time-limit`, and are then answered `BUSY`.
 
 - **A script whose `KEYS` all lack a tag, and that keeps to them, runs
   beside others under its keys' locks**: see "Scripts that keep to their
@@ -492,6 +528,64 @@ Run alone, each release held the other commands back around it, and the
 four worker threads were 70 to 76 % busy; beside each other, they were at
 99 %.
 
+### Scripts on one key
+
+Scripts that run beside others on the same key, or the same hash tag, run
+one at a time, as on every engine. A script that finds another one
+running on its key (or tag) is queued for the key, and the thread running
+that script runs the queued ones after it, one after another in the order
+they were queued, each as its own connection would have run it, and sends
+each its reply. A command, or a script of several keys or tags, that
+waits for the key goes before the scripts queued for it. A queued script
+handed back without running (a slot handoff or a move of its key under
+way, or `lua-parallel-scripts` switched since it was queued) is dispatched
+again by its connection, and queues again behind the scripts queued
+meanwhile if it finds the key's turn held. The thread that sent a script does not wait for the key on its own;
+nothing is woken between two scripts on the key. A lock-release script
+(`GET` then `DEL`) sent by many clients on one lock, or a queue's enqueue
+script on one `{queue}` tag, runs at the rate one thread runs scripts.
+
+The thread runs the queued scripts for 200 µs at most, as a run of scripts
+that run alone does, its own connections waiting meanwhile. It stops
+sooner, and hands the key's turn to the next queued script, which then
+runs on its own connection's thread, when a command or a script of several
+keys or tags waits for the key, when a walk of the keyspace (`KEYS`,
+`SCAN`) or an `EXEC` waits for the scripts running beside others, and while
+a slot handoff or a `MIGRATE` of keys is under way. A script of several
+keys or tags waits for each of them on its connection. Queued
+scripts are answered `BUSY` once a script has run longer than
+`lua-time-limit`, as every other client's command is. `INFO stats` counts
+the scripts run by the thread holding their key's turn
+(`scripts_run_by_turn_holder`): with many clients on one key, nearly all of
+them.
+
+Measured on 2026-12-10 on an Azure `Standard_D8s_v5` (the server pinned to
+CPUs 0-3 with `taskset`; Redis 8.10.2 with `--io-threads` of the same
+number; the load on CPUs 4-7): the compare-and-delete release by `EVAL` and
+by `EVALSHA` from 32 connections on one key (`redis-benchmark --threads 3`,
+calls a second by the server's own count over 3 s), and an asynq-like
+enqueue (`EXISTS`, `HSET`, `LPUSH` on keys of the tag `{default}`) and an
+`INCRBY` + `EXPIRE` script on 100,000 keys, without and with a hash tag,
+from 32 connections one call at a time (suite 63's
+`lib/script_load.c`). Median of 3 rounds, the servers in turn:
+
+| calls a second | master before #1167 | with #1167 | Redis 8.10.2 |
+|---|---:|---:|---:|
+| one key, `EVAL`, `--threads 4` | 162.6k | 187.9k | 212.3k |
+| one key, `EVALSHA`, `--threads 4` | 166.7k | 193.6k | 222.6k |
+| asynq enqueue, one tag, `--threads 4` | 99.8k | 107.7k | 132.9k |
+| a key each, no tag, `--threads 4` | 231.3k | 230.5k | 185.4k |
+| a key each, a tag each, `--threads 4` | 235.9k | 233.4k | 186.5k |
+| one key, `EVAL`, `--threads 2` | 188.2k | 204.9k | 129.4k |
+| one key, `EVALSHA`, `--threads 2` | 192.1k | 212.5k | 137.1k |
+| asynq enqueue, one tag, `--threads 2` | 131.4k | 135.5k | 89.1k |
+
+On one key with 4 threads on these 4 vCPUs the server is short of CPU:
+each call still costs more CPU than one of Redis's, which runs every script
+on its main thread and leaves the I/O to the others. With 2 threads it is
+ahead of Redis. Suite 63 of `benchmarks/1.3.0`
+keeps these rows.
+
 ### What to know
 
 - A script that declares tagged keys and also uses a key outside their
@@ -511,6 +605,7 @@ four worker threads were 70 to 76 % busy; beside each other, they were at
   without a tag in `KEYS`, or `lua-parallel-scripts no`).
 - `SCRIPT KILL` stops every running script that has not yet written, not
   one of them: with several running there is no saying which was meant.
+  It answers `UNKILLABLE` when every script running has written.
 - Each thread that runs scripts this way keeps a Lua VM of its own. Scripts
   cannot leave anything behind in a VM, so this is not something a script
   can observe.
@@ -535,6 +630,7 @@ that a server running its scripts one at a time shows it without
 | `scripts_run_alone_not_quick` | ran alone because it has not (or not yet) been seen to be quick |
 | `scripts_handed_to_runner` | (alone, and quick) came while another script was running, and was run by the thread running that one, or by the script-runner thread |
 | `scripts_offloaded_to_pool` | (not yet seen to be quick, or seen to be slow) was run on a thread of the blocking pool |
+| `scripts_run_by_turn_holder` | (beside others, on one key or one tag) was queued for its key's turn and run by the thread holding it (see "Scripts on one key") |
 | `scripts_in_alone_runs` | (alone, and quick) took the gate in a run of such scripts, the other commands held back once for the run: counted per take, so a script sent back to wait (a slot handoff, a `MIGRATE` of its key) and run again counts twice |
 
 `scripts_alone_runs` counts the runs: the times the other commands were
@@ -543,7 +639,8 @@ many takes a run held, on average; a script alone in its run is a run of
 one.
 
 A script that runs alone is counted under the first reason in the table
-that applies. The `scripts_run_*` counts add up to the script calls that
+that applies. The `scripts_run_*` counts, `scripts_run_by_turn_holder`
+aside (a second view of `scripts_run_beside_others`), add up to the script calls that
 reached the point of running: a script refused there (`BUSY`, `NOSCRIPT`,
 `OOM`), or held back by a `CLIENT PAUSE` that started as it arrived and
 then run, is counted each time it got that far. `scripts_handed_to_runner`

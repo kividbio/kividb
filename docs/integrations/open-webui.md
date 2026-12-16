@@ -11,7 +11,7 @@ What the store reads from the server, and what KiviDB answers:
 - **The version gate.** The store reads `valkey_version` from `INFO` (`redis_version` if there is none) and
   wants 9.0.1 or later. KiviDB's `INFO` has `valkey_version:9.0.1` besides `redis_version:8.10.0`. `MODULE
   LIST` names `search` at version 8.10.1, above the 1.2.0 it asks for.
-- **A missing index.** `has_collection` calls `FT.INFO` and takes an index to be absent when the error says
+- **An index that is not there.** `has_collection` calls `FT.INFO` and takes an index to be absent when the error says
   `not found in database`. valkey-glide connections (`CLIENT SETINFO LIB-NAME` begins with `Glide`) get
   valkey-search's text, `Index with name '<name>' not found in database 0`; other clients get Redis 8.10's,
   `SEARCH_INDEX_NOT_FOUND Index not found: <name>`.

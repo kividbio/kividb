@@ -648,6 +648,9 @@ pub struct ClientInfo {
     /// The cluster node id given with `REPLCONF node-id`, if any: read when
     /// the connection turns into a replica link.
     pub replica_node_id: Option<String>,
+    /// The replica's run id given with `REPLCONF run-id`, if any:
+    /// read when the connection turns into a replica link.
+    pub replica_run_id: Option<String>,
     /// A replica that said `REPLCONF capa dataset-digest`, and has not yet
     /// been offered the fingerprint: see `replication::digest`.
     pub replica_takes_digest: bool,
@@ -712,6 +715,7 @@ impl ClientInfo {
             resp: 2,
             replica_listening_port: 0,
             replica_node_id: None,
+            replica_run_id: None,
             replica_takes_digest: false,
             replica_lost_data: 0,
             replica_vset_quant: None,
@@ -1314,6 +1318,7 @@ impl ClientRegistryInner {
                 resp: c.resp,
                 replica_listening_port: c.replica_listening_port,
                 replica_node_id: c.replica_node_id.clone(),
+                replica_run_id: c.replica_run_id.clone(),
                 replica_takes_digest: c.replica_takes_digest,
                 replica_lost_data: c.replica_lost_data,
                 replica_vset_quant: c.replica_vset_quant,
@@ -1361,6 +1366,7 @@ impl ClientRegistryInner {
             resp: c.resp,
             replica_listening_port: c.replica_listening_port,
             replica_node_id: c.replica_node_id.clone(),
+            replica_run_id: c.replica_run_id.clone(),
             replica_takes_digest: c.replica_takes_digest,
             replica_lost_data: c.replica_lost_data,
             replica_vset_quant: c.replica_vset_quant,

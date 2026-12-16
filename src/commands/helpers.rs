@@ -1143,14 +1143,20 @@ pub fn delete_key(store: &Store, db: usize, key: &(impl AsRef<[u8]> + ?Sized)) -
 
 /// [`delete_key`], handing back the key's entry, for eviction to say about
 /// how much memory it took (`store::Taken::footprint`) and then free it, or
-/// leave it to a snapshot that still holds it, with the shard unlocked.
-pub fn take_entry(
+/// leave it to a snapshot that still holds it, with the shard unlocked; and
+/// what `held` made of the entry while the shard was still held, before any
+/// other thread could find the key gone.
+pub fn take_entry<R>(
     store: &Store,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
-) -> Option<store::Taken> {
+    held: impl FnOnce(&store::Taken) -> R,
+) -> Option<(store::Taken, R)> {
     let value_shard = store::get_shard(&store[db], key);
-    write_lock!(value_shard).remove(key)
+    let mut map = write_lock!(value_shard);
+    let taken = map.remove(key)?;
+    let made = held(&taken);
+    Some((taken, made))
 }
 
 /// [`delete_key`], handing back the value, for `UNLINK` to free: after the

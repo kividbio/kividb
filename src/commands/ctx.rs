@@ -22,8 +22,9 @@ pub fn with_no_touch(resp: u8, on: bool) -> u8 {
     (resp & RESP_VERSION) | if on { RESP_NO_TOUCH } else { 0 }
 }
 
-/// Minimal trait so both the tokio and std AOF queues can be stored in Ctx
-/// without making Ctx generic (which would infect every call site).
+/// Minimal trait so the AOF queue ([`crate::aof::AofTx`]) and its stand-ins
+/// can be stored in Ctx without making Ctx generic (which would infect every
+/// call site).
 ///
 /// **A record handed to this trait must not be dropped.** It used to be
 /// `try_send_aof`, implemented as `let _ = self.try_send(data)` on a bounded
@@ -32,15 +33,8 @@ pub fn with_no_touch(resp: u8, on: bool) -> u8 {
 /// entries under exactly the load you would want it for is worse than none,
 /// because it still looks like it is working.
 ///
-/// The two implementations differ because `Sync` is required here and
-/// `std::sync::mpsc::Sender` is not `Sync`, so the std side cannot simply
-/// become unbounded:
-///
-/// * tokio → unbounded; `send` cannot block or fail except on a closed channel.
-/// * std → stays a bounded `SyncSender` but blocks instead of dropping. Its
-///   consumer is a tight loop forwarding into the unbounded tokio queue, so it
-///   drains at memory speed and this should never actually block; if it ever
-///   does, throttling the writer is the correct answer for a durability log.
+/// The queue is unbounded: `send` cannot block or fail except on a closed
+/// channel.
 ///
 /// Either way the only unrecoverable case is a closed channel (shutdown), which
 /// is counted in `aof::AOF_LOST_RECORDS` and logged once rather than ignored.
@@ -51,30 +45,6 @@ pub trait AofSender: Send + Sync {
     fn try_send_aof(&self, data: Vec<u8>) -> bool {
         self.send_aof(data);
         true
-    }
-}
-
-impl AofSender for tokio::sync::mpsc::UnboundedSender<Vec<u8>> {
-    fn send_aof(&self, data: Vec<u8>) {
-        if self.send(data).is_err() {
-            crate::aof::record_lost_aof_record();
-        } else {
-            crate::aof::records_queued();
-        }
-    }
-
-    fn try_send_aof(&self, data: Vec<u8>) -> bool {
-        self.send(data).is_ok()
-    }
-}
-
-impl AofSender for std::sync::mpsc::SyncSender<Vec<u8>> {
-    fn send_aof(&self, data: Vec<u8>) {
-        if self.send(data).is_err() {
-            crate::aof::record_lost_aof_record();
-        } else {
-            crate::aof::records_queued();
-        }
     }
 }
 

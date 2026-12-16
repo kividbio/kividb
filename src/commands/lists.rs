@@ -5,7 +5,7 @@ use crate::commands::helpers::{
 };
 use crate::commands::list_move;
 use crate::keyspace_events::{KS_LIST, notify};
-use crate::list_values::{ListValues, Popped};
+use crate::list_values::{Block, ListValues, Popped};
 use crate::resp::write::*;
 use crate::store;
 use crate::store::ValueRef;
@@ -14,11 +14,12 @@ use crate::{read_lock, write_lock};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
-/// An element taken off a list for a reply: shared bytes, copied into the
-/// reply once the list's lock is let go (an element of any length), or the
-/// reply already written (an element of a chunk, a kilobyte at most).
+/// An element taken off a list for a reply: the block it was kept in,
+/// copied into the reply once the list's lock is let go (an element of a
+/// list that keeps its elements apart), or the reply already written (an
+/// element of a chunk, a kilobyte at most, or one read and left in place).
 pub(super) enum Taken {
-    Shared(Arc<[u8]>),
+    Block(Block),
     /// The element as a RESP bulk string.
     Bulk(Vec<u8>),
 }
@@ -27,26 +28,22 @@ impl Taken {
     #[inline]
     pub(super) fn of(popped: Popped<'_>) -> Taken {
         match popped {
-            Popped::Shared(bytes) => Taken::Shared(bytes),
+            Popped::Block(block) => Taken::Block(block),
             Popped::Bytes(bytes) => Taken::Bulk(resp_bulk(bytes)),
         }
     }
 
-    /// An element read where it is: shared bytes kept, bytes of a chunk
-    /// written as the reply.
+    /// An element read where it is, written as the reply.
     #[inline]
     pub(super) fn of_value(value: crate::list_values::Value<'_>) -> Taken {
-        match value {
-            crate::list_values::Value::Shared(bytes) => Taken::Shared(Arc::clone(bytes)),
-            crate::list_values::Value::Bytes(bytes) => Taken::Bulk(resp_bulk(bytes)),
-        }
+        Taken::Bulk(resp_bulk(value.bytes()))
     }
 
     /// The element as a RESP bulk string.
     #[inline]
     pub(super) fn into_bulk(self) -> Vec<u8> {
         match self {
-            Taken::Shared(bytes) => resp_bulk(&bytes),
+            Taken::Block(block) => resp_bulk(&block),
             Taken::Bulk(bulk) => bulk,
         }
     }
@@ -55,7 +52,7 @@ impl Taken {
     #[inline]
     pub(super) fn bytes(&self) -> &[u8] {
         match self {
-            Taken::Shared(bytes) => bytes,
+            Taken::Block(block) => block,
             Taken::Bulk(bulk) => {
                 // `$<len>\r\n<bytes>\r\n`
                 let start = bulk.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);

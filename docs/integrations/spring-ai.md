@@ -5,7 +5,7 @@ memory repository (`RedisChatMemoryRepository`) work on KiviDB. Both use Jedis w
 commands (`FT.CREATE … ON JSON`, `FT.SEARCH` with KNN, vector range and TEXT queries, `JSON.SET`), which
 KiviDB has built in. Point `spring.data.redis.url` at KiviDB (port `6380` by default).
 
-**Use the `-lua` image for chat memory** (`kividb/kividb:v1.2.0-lua`). The chat memory repository reserves
+**Use the `-lua` image for chat memory** (`kividb/kividb:v1.3.0-lua`). The chat memory repository reserves
 message timestamps with a Lua script. Without Lua it falls back to timestamps in a different unit (epoch
 milliseconds times 1000), and its time-range queries (`findByTimeRange`) then find nothing. The vector
 store alone works on the default `kividb/kividb` image.
@@ -31,7 +31,7 @@ How the tests were run, the per-test comparison and the Maven logs are in
 ## Run KiviDB
 
 ```bash
-docker run -d -p 6380:6380 kividb/kividb:v1.2.0-lua
+docker run -d -p 6380:6380 kividb/kividb:v1.3.0-lua
 ```
 
 ## Configure

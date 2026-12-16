@@ -1,5 +1,6 @@
 use crate::commands::ctx::Ctx;
 use crate::commands::helpers::{applying_stream, integer_arg, lazy_expire_on_read};
+use crate::commands::random_picks;
 use crate::commands::set_card::{collect_set, diff_each, inter_each, sets_at, union_of};
 use crate::keyspace_events::{KS_SET, notify};
 use crate::member_set::{MemberSet, after_write};
@@ -56,11 +57,16 @@ fn set_reply(resp: u8, count: usize, body: &[u8]) -> Vec<u8> {
 /// The members in the first set that are absent from all subsequent sets.
 fn set_diff(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
     let sets = sets_at(ctx, key_args)?;
-    let bound = match sets.first() {
-        Some(Some(first)) => first.read().len(),
-        _ => 0,
+    let len = |set: &Option<crate::commands::set_card::Set>| {
+        set.as_ref().map_or(0, |set| set.read().len())
     };
-    Ok(collect_set(bound, |each| {
+    let bound = sets.first().map_or(0, len);
+    // The first set's members less as many as the others hold, at least:
+    // all of the first set's but a few when the others are small.
+    let at_least = sets[1..]
+        .iter()
+        .fold(bound, |left, set| left.saturating_sub(len(set)));
+    Ok(collect_set(bound, at_least, |each| {
         diff_each(&sets, 0, each);
     }))
 }
@@ -73,7 +79,7 @@ fn set_inter(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
         .map(|set| set.as_ref().map_or(0, |set| set.read().len()))
         .min()
         .unwrap_or(0);
-    Ok(collect_set(bound, |each| {
+    Ok(collect_set(bound, 0, |each| {
         inter_each(&sets, 0, each);
     }))
 }
@@ -90,6 +96,14 @@ fn set_union(ctx: &Ctx, key_args: &[&[u8]]) -> Result<MemberSet, Vec<u8>> {
 // SDIFFSTORE / SINTERSTORE / SUNIONSTORE which always replace the destination:
 // the value, and with it any TTL the old one had. (An empty result leaves no
 // key at all; the dispatcher removes it — see `settle_written_keys`.)
+//
+// With no `maxmemory`, the value replaced is freed as `UNLINK` frees one, as
+// Redis does with `lazyfree-lazy-server-del yes`: a big one in the
+// background (a 20M-member set takes half a second to free). With a limit,
+// it is freed here, before the reply: until the background frees it, it is
+// counted in `used_memory`, and eviction counts only the values it evicts
+// itself as on their way back, so other clients' writes would meet the old
+// value and the new one together.
 fn store_set(ctx: &mut Ctx, dst_key: &[u8], set: MemberSet) {
     let db = *ctx.selected_db;
     let db_ref = &ctx.store[db];
@@ -99,7 +113,12 @@ fn store_set(ctx: &mut Ctx, dst_key: &[u8], set: MemberSet) {
         KiviDBValue::Set(crate::member_set::shared(set)),
         None,
     );
-    drop(replaced);
+    if let Some(replaced) = replaced {
+        let value = replaced.into_value_to_free();
+        if crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            crate::lazyfree::release(value);
+        }
+    }
 }
 
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
@@ -454,57 +473,78 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             let db_ref = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db_ref, key);
-            let map = read_lock!(shard);
+            let ceiling = random_picks::ceiling(ctx);
 
-            match map.get(key) {
-                None => match count {
+            // Everything is answered under the lock but more picks than the
+            // set has members: those are made from a copy of its members,
+            // once the lock is let go (`random_picks`).
+            let (copy, picks) = {
+                let map = read_lock!(shard);
+                match map.get(key) {
                     None => {
                         crate::stats::record_miss();
-                        Some(resp_null_bulk())
-                    }
-                    Some(_) => {
-                        crate::stats::record_miss();
-                        Some(resp_array(vec![]))
-                    }
-                },
-                Some(ValueRef::Set(s)) => {
-                    let inner = s.read(); // read-only — no removal
-                    let mut rng = rand::thread_rng();
-                    crate::stats::record_hit();
-                    match count {
-                        None => Some(match inner.random(&mut rng) {
-                            Some(member) => resp_bulk(&member),
+                        return Some(match count {
                             None => resp_null_bulk(),
-                        }),
-                        // A count: that many distinct members, or all of them.
-                        Some(n) if n >= 0 => Some(resp_array(
-                            inner
-                                .random_distinct(n as usize, &mut rng)
-                                .iter()
-                                .map(|member| resp_bulk(member))
-                                .collect(),
-                        )),
-                        // A negative count: that many picks, each from the
-                        // whole set, so a member may come up more than once.
-                        Some(n) => {
-                            let mut items: Vec<Vec<u8>> = Vec::new();
-                            for _ in 0..n.unsigned_abs() {
-                                match inner.random(&mut rng) {
-                                    Some(member) => items.push(resp_bulk(&member)),
-                                    None => break,
-                                }
+                            Some(_) => resp_array(vec![]),
+                        });
+                    }
+                    Some(ValueRef::Set(s)) => {
+                        let inner = s.read(); // read-only — no removal
+                        let mut rng = rand::thread_rng();
+                        crate::stats::record_hit();
+                        match count {
+                            None => {
+                                return Some(match inner.random(&mut rng) {
+                                    Some(member) => resp_bulk(&member),
+                                    None => resp_null_bulk(),
+                                });
                             }
-                            Some(resp_array(items))
+                            // A count: that many distinct members, or all of them.
+                            Some(n) if n >= 0 => {
+                                return Some(resp_array(
+                                    inner
+                                        .random_distinct(n as usize, &mut rng)
+                                        .iter()
+                                        .map(|member| resp_bulk(member))
+                                        .collect(),
+                                ));
+                            }
+                            // A negative count: that many picks, each from the
+                            // whole set, so a member may come up more than once.
+                            Some(n) => {
+                                let picks = n.unsigned_abs();
+                                let len = inner.len();
+                                if len == 0 {
+                                    return Some(resp_array(vec![]));
+                                }
+                                if !random_picks::from_copy(picks, len) {
+                                    return Some(random_picks::build(
+                                        random_picks::start(picks),
+                                        picks,
+                                        ceiling,
+                                        |out| {
+                                            let member = inner.random(&mut rng).expect("not empty");
+                                            random_picks::push_bulk(out, &member);
+                                        },
+                                    ));
+                                }
+                                let mut copy = random_picks::Elements::with_capacity(len);
+                                for member in inner.iter() {
+                                    copy.add(|out| random_picks::push_bulk(out, &member));
+                                }
+                                (copy, picks)
+                            }
                         }
                     }
+                    Some(_) => {
+                        crate::stats::record_hit();
+                        return Some(resp_error(
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        ));
+                    }
                 }
-                Some(_) => {
-                    crate::stats::record_hit();
-                    Some(resp_error(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    ))
-                }
-            }
+            };
+            Some(copy.picks(random_picks::start(picks), picks, ceiling))
         }
 
         "SMOVE" => {

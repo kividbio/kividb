@@ -24,6 +24,13 @@ fi
 if [ -d /run/systemd/system ] && [ ! -e /usr/lib/systemd/system/kividb.service ] &&
     [ ! -e /lib/systemd/system/kividb.service ]; then
     touch /run/kividb-enable-after-install
+    # rpm: this package's %pre runs while the package it swaps for is still
+    # installed, so with no unit on disk no swap is under way, and a note in
+    # /run is left from an earlier removal: the unit is to be enabled and
+    # started. (apt: see below.)
+    case "$1" in
+        1) rm -f /run/kividb-unit-state ;;
+    esac
 fi
 
 # How the unit is, for the swap between `kividb` and `kividb-full` (see
@@ -48,6 +55,19 @@ if [ -d /run/systemd/system ]; then
             ;;
         2 | upgrade)
             rm -f /run/kividb-unit-state
+            ;;
+        install)
+            # apt: the other package of a swap is removed first, and its
+            # prerm writes the note with its own name. A note with this
+            # package's name is from its own removal, with no swap after
+            # it: dropped, and the unit is enabled and started as after a
+            # first install.
+            if [ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" ] && [ -e /run/kividb-unit-state ]; then
+                state="$(cat /run/kividb-unit-state 2>/dev/null || true)"
+                case "$state" in
+                    *" pkg=$DPKG_MAINTSCRIPT_PACKAGE") rm -f /run/kividb-unit-state ;;
+                esac
+            fi
             ;;
     esac
 fi

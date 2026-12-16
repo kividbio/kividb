@@ -89,6 +89,10 @@ pub static EXPIRED_KEYS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 pub static EVICTED_SCRIPTS: AtomicU64 = AtomicU64::new(0);
 /// Keys deleted to get under `maxmemory` — `evicted_keys`.
 pub static EVICTED_KEYS: AtomicU64 = AtomicU64::new(0);
+/// Writes refused with OOM while more was on its way to the AOF and the
+/// replication hub than its cap (`eviction::refused`) —
+/// `oom_refused_queues_behind`. Also in `errorstat_OOM`.
+pub static OOM_REFUSED_QUEUES_BEHIND: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_INPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_ERROR_REPLIES: AtomicU64 = AtomicU64::new(0);
@@ -314,9 +318,12 @@ pub mod scripts {
     static ALONE: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
     static HANDED_TO_RUNNER: AtomicU64 = AtomicU64::new(0);
     static OFFLOADED_TO_POOL: AtomicU64 = AtomicU64::new(0);
+    /// Per thread, as `BESIDE_OTHERS`: scripts of many keys are run so.
+    static BY_TURN_HOLDER: PerThread = PerThread::new();
 
     thread_local! {
         static TL_BESIDE: std::sync::Arc<Slot> = BESIDE_OTHERS.register();
+        static TL_BY_HOLDER: std::sync::Arc<Slot> = BY_TURN_HOLDER.register();
     }
 
     /// A script runs beside others, under its tags' locks.
@@ -339,6 +346,16 @@ pub mod scripts {
         HANDED_TO_RUNNER.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A script queued for the turn of its tag or key was run by the script
+    /// that held the turn (`lua_vm_blocking::run_queued_for_turn`).
+    #[inline]
+    pub fn run_for_another() {
+        TL_BY_HOLDER.with(|mine| {
+            mine.0
+                .store(mine.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed)
+        });
+    }
+
     /// A script is run on the blocking pool: it has not been seen to be quick.
     pub fn offloaded_to_pool() {
         OFFLOADED_TO_POOL.fetch_add(1, Ordering::Relaxed);
@@ -347,6 +364,7 @@ pub mod scripts {
     /// `CONFIG RESETSTAT`.
     pub fn reset() {
         BESIDE_OTHERS.reset();
+        BY_TURN_HOLDER.reset();
         for count in &ALONE {
             count.store(0, Ordering::Relaxed);
         }
@@ -371,6 +389,10 @@ pub mod scripts {
         out.push_str(&format!(
             "scripts_offloaded_to_pool:{}\r\n",
             OFFLOADED_TO_POOL.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "scripts_run_by_turn_holder:{}\r\n",
+            BY_TURN_HOLDER.total()
         ));
         // The runs of quick scripts that run alone (`command_gate::for_a_run`):
         // times the gate was closed for one, and the scripts' takes of it under those.

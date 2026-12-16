@@ -2,7 +2,7 @@
 
 RAGFlow's self-hosted stack runs on KiviDB in place of its Redis-protocol container: in RAGFlow 1.0 that
 is the `kvrocks` service (Apache Kvrocks), and in RAGFlow 0.27 the `redis` service (Valkey). Swap the
-service's image for **`kividb/kividb:v1.2.0-lua`** and keep everything else. Both need the `-lua` image.
+service's image for **`kividb/kividb:v1.3.0-lua`** and keep everything else. Both need the `-lua` image.
 
 - [RAGFlow 1.0](#ragflow-10): checked with `v1.0.0-rc3`.
 - [RAGFlow 0.27](#ragflow-027): checked with `v0.27.3`.
@@ -32,7 +32,7 @@ From `internal/engine/kvrocks`, `internal/agent/canvas` and their callers, at `v
 (go-redis 9.18 sends `HELLO 3`).
 
 - **The secret key that signs login tokens** (`ragflow:system:secret_key`, no expiry), unless one is
-  configured. If it is lost, every user is logged out.
+  configured. If it is gone, every user is logged out.
 - **The agent-run lease** (`agent:active-session:<session>`, 30 seconds, refreshed while the run lasts) and
   cancel markers. Taking, refreshing, cancelling and releasing it are four Lua scripts (`EVAL`); a lease that
   has expired must be gone at once, so another run can take it.
@@ -48,7 +48,7 @@ From `internal/engine/kvrocks`, `internal/agent/canvas` and their callers, at `v
 
 ### Use the `-lua` image
 
-On the default image (`kividb/kividb:v1.2.0`, no Lua), every script answers
+On the default image (`kividb/kividb:v1.3.0`, no Lua), every script answers
 `this build of KiviDB has no Lua`, and RAGFlow does not carry on:
 
 - **Agents do not run.** Every agent completion answers `Internal storage error while accessing the
@@ -71,7 +71,7 @@ files:
 ```yaml
 services:
   kvrocks:
-    image: kividb/kividb:v1.2.0-lua
+    image: kividb/kividb:v1.3.0-lua
     # Kvrocks' entrypoint script and root user are for Kvrocks: KiviDB takes its settings as flags
     # and runs as its own user. --requirepass also turns off protected mode. --aof logs writes as
     # they happen; RAGFlow keeps the secret key that signs login tokens here.
@@ -105,7 +105,7 @@ logs every write and syncs the log once a second, and it writes a snapshot on a 
 `--aof`: without it, a container that is killed (an out-of-memory kill, a host crash) loses what was
 written since the last clean shutdown, the secret key among it. See [PERSISTENCE.md](../PERSISTENCE.md).
 
-The harness restarts the server twice with parse tasks waiting: none are lost, the secret key is kept,
+The harness restarts the server twice with parse tasks waiting: all of them are kept, and so is the secret key,
 and the login token from before the restarts still works. Those are clean restarts.
 
 The harness ran without a memory cap. Of what RAGFlow had left in the server at the end of it, every key
@@ -117,7 +117,7 @@ secret key stays.
 
 RAGFlow 0.27's Python services use its Valkey container for the task queue (a Redis stream per
 priority, read by the task executors through a consumer group), the executors' heartbeats, the cache,
-and RAGFlow's locks. Swap the image of RAGFlow's `redis` service for **`kividb/kividb:v1.2.0-lua`** and
+and RAGFlow's locks. Swap the image of RAGFlow's `redis` service for **`kividb/kividb:v1.3.0-lua`** and
 keep everything else.
 
 **Checked:** with RAGFlow `v0.27.3`'s own docker-compose, the end-to-end harness passes 20 of 20 checks on
@@ -127,7 +127,7 @@ KiviDB, the same 20 that pass on Redis 8 and on RAGFlow's default Valkey 8. The 
 ### Use the `-lua` image
 
 RAGFlow releases its distributed locks with a Lua script (`delete_if_equal`), and rate-limits agent API
-calls with another (a token bucket). On the default image (`kividb/kividb:v1.2.0`, no Lua), documents are
+calls with another (a token bucket). On the default image (`kividb/kividb:v1.3.0`, no Lua), documents are
 still parsed, because RAGFlow logs the failed release and carries on: each lock is held until its timeout
 (60 seconds for the progress updater) instead of being released, and the agent rate limit's script
 cannot run (agents are not exercised here). In the harness, 19 of 20 checks pass there; the one that
@@ -141,7 +141,7 @@ files:
 ```yaml
 services:
   redis:
-    image: kividb/kividb:v1.2.0-lua
+    image: kividb/kividb:v1.3.0-lua
     # The settings RAGFlow gives Valkey, as KiviDB flags. --requirepass also turns off protected mode.
     command: ["--port", "6379", "--requirepass", "${REDIS_PASSWORD}", "--maxmemory", "1gb",
               "--maxmemory-policy", "volatile-lru", "--dir", "/home/kividb"]
@@ -168,7 +168,7 @@ docker compose -f docker-compose.yml -f docker-compose.override.yml up -d
 
 KiviDB writes its snapshot on a clean shutdown (`docker compose stop` or `restart`), and does not take
 snapshots on a schedule. The harness restarts the server twice with parse tasks waiting in the stream, and
-none are lost, but those are clean shutdowns. If the container can be killed (an out-of-memory kill, a host
+all of them are kept, but those are clean shutdowns. If the container can be killed (an out-of-memory kill, a host
 crash), add `"--aof"` to the command so writes are logged as they happen. See
 [PERSISTENCE.md](../PERSISTENCE.md).
 

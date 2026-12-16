@@ -290,6 +290,13 @@ impl Final<'_> {
                          permission on the data directory",
                         crate::aof::unwritten_bytes()
                     );
+                } else if !crate::aof::last_write_ok() {
+                    log_error!(
+                        "Final snapshot failed: {e}. Writes since the last successful save are \
+                         not in dump.kdb, and a sync of the AOF has failed since its last \
+                         checkpoint: those it holds may not be on the disk. Check the disk, \
+                         free disk space and write permission on the data directory"
+                    );
                 } else {
                     log_error!(
                         "Final snapshot failed: {e}. Writes since the last successful save are \

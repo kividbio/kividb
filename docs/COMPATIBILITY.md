@@ -280,6 +280,14 @@ other files:
   Before 1.2 a write was acknowledged once its record was queued,
   and a hard kill could lose the last few; `aof-ack-after-write no` still
   does that, for more writes a second.
+- A replica with the AOF on and `appendfsync always` or
+  `aof-ack-after-write yes` acknowledges an offset to its master (`REPLCONF
+  ACK`, which `WAIT` counts) once its AOF holds the records up to it, synced
+  to disk under `always`. A Redis replica acknowledges what it has applied,
+  and reports what its AOF holds separately, for `WAITAOF`. With
+  `aof-ack-after-write no` and `appendfsync everysec` or `no`, or the AOF
+  off, a KiviDB replica acknowledges what it has applied, as Redis's does.
+  See [PERSISTENCE.md](PERSISTENCE.md#a-replicas-acknowledgement).
 
 **Data**
 - Keys, values, hash fields, set and sorted-set members, list elements,
@@ -399,8 +407,8 @@ other files:
     (`@p:(a b)=>{…}`) does not score as Redis does; the text of a syntax
     error and its offset differ.
   - After a document with a `PHONETIC` field is changed or deleted, Redis
-    keeps counting it in the frequency of the code term until its garbage
-    collection has run, so scores differ until then; here the count is
+    keeps counting it in the frequency of the code term until its index
+    cleanup has run, so scores differ until then; here the count is
     exact.
   - `FT.SEARCH RETURN` shows a NUMERIC field as it was stored (Redis writes
     it as a double) and a `KNN` distance as the shortest text of a 32-bit
@@ -559,7 +567,7 @@ other files:
   counts the key it looked up before it refused the argument.
 - `OBJECT IDLETIME` is `0` unless a `maxmemory-policy` that uses it is set,
   or `key-access-tracking yes` is (Redis always keeps it; the setting costs
-  about 50 instructions a command, 1 to 1.5% of a pipelined `GET` or `SET`).
+  about 70 to 120 instructions a command, 1.8 to 3.3% of a pipelined `GET` or `SET`).
 - `CLIENT NO-TOUCH`: the client's reads leave a key's idle time and LFU
   count alone, and `TOUCH` still touches, as in Redis. Its writes count as
   uses of their keys, and so do the keys a script declares when the client
@@ -596,9 +604,9 @@ other files:
   on two worker threads can have run in the other order than they are
   shown; Redis, with one thread, has no such moment. `AUTH` and `HELLO …
   AUTH` are not shown at all (Redis shows them with the password as
-  `(redacted)`). Up to 1.2.2 a monitor that fell 4,096
-  lines behind lost lines without a word: with four connections sending at
-  full speed, half or more of what they sent.
+  `(redacted)`). A monitor that falls behind is closed once what it has not
+  read passes `client-output-buffer-limit normal` (see
+  [ERRORS.md](ERRORS.md)), rather than shown only part of what ran.
 - A replica doesn't enforce `maxmemory` on what its master sends. A replica
   of a KiviDB master older than 1.1.3 expires keys by its own clock (such a
   master sends no `DEL` for the keys it expires). A replica of a 1.2.0
