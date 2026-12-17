@@ -1073,6 +1073,18 @@ fn cluster_forms_and_routes_by_slot() {
     let other = key_in(ranges[0].0..=ranges[0].1, "k");
     let reply = nodes[1].conn().cmd(&["MGET", &key, &other]);
     assert!(reply.err().is_some_and(|e| e.starts_with("CROSSSLOT")));
+    // So cannot the two keys of a sorted-set move.
+    for cmd in [
+        vec!["ZMOVE", &key, &other, "MIN"],
+        vec!["BZMOVE", &key, &other, "MIN", "0"],
+        vec!["ZMOVEMEMBER", &key, &other, "MEMBERS", "1", "m"],
+    ] {
+        let reply = nodes[1].conn().cmd(&cmd);
+        assert!(
+            reply.err().is_some_and(|e| e.starts_with("CROSSSLOT")),
+            "{cmd:?}"
+        );
+    }
 
     // SELECT has nothing to select in a cluster.
     let reply = nodes[0].conn().cmd(&["SELECT", "1"]);

@@ -5539,6 +5539,160 @@
             }
         ]
     },
+    "ZMOVE": {
+        "summary": "Moves the highest- or lowest-scoring members, or the members in a range of scores, from one sorted set to another, with their scores. Deletes the source if its last member moved.",
+        "complexity": "O(log(N) + K*(log(N)+log(M))), N and M being the sizes of the source and the destination and K how many members move.",
+        "group": "sorted_set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "source",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "destination",
+                "type": "key",
+                "key_spec_index": 1
+            },
+            {
+                "name": "selection",
+                "type": "oneof",
+                "arguments": [
+                    {
+                        "name": "min",
+                        "type": "pure-token",
+                        "token": "MIN"
+                    },
+                    {
+                        "name": "max",
+                        "type": "pure-token",
+                        "token": "MAX"
+                    },
+                    {
+                        "name": "score-range",
+                        "type": "block",
+                        "arguments": [
+                            {
+                                "name": "byscore",
+                                "type": "pure-token",
+                                "token": "BYSCORE"
+                            },
+                            {
+                                "name": "score-min",
+                                "type": "double"
+                            },
+                            {
+                                "name": "score-max",
+                                "type": "double"
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "COUNT",
+                "optional": true
+            }
+        ]
+    },
+    "BZMOVE": {
+        "summary": "Moves the highest- or lowest-scoring members from one sorted set to another, with their scores, waiting until the source has them. Deletes the source if its last member moved.",
+        "complexity": "O(K*(log(N)+log(M))), K being how many members move and N and M the sizes of the source and the destination.",
+        "group": "sorted_set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "source",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "destination",
+                "type": "key",
+                "key_spec_index": 1
+            },
+            {
+                "name": "where",
+                "type": "oneof",
+                "arguments": [
+                    {
+                        "name": "min",
+                        "type": "pure-token",
+                        "token": "MIN"
+                    },
+                    {
+                        "name": "max",
+                        "type": "pure-token",
+                        "token": "MAX"
+                    }
+                ]
+            },
+            {
+                "name": "timeout",
+                "type": "double"
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "COUNT",
+                "optional": true
+            }
+        ]
+    },
+    "ZMOVEMEMBER": {
+        "summary": "Moves the members named from one sorted set to another, with their scores, only those the destination lacks (NX) or has (XX) if asked. Deletes the source if its last member moved.",
+        "complexity": "O(K*(log(N)+log(M))), K being how many members are named and N and M the sizes of the source and the destination.",
+        "group": "sorted_set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "source",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "destination",
+                "type": "key",
+                "key_spec_index": 1
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "num-members",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
     "LMOVEM": {
         "summary": "Moves several elements from one list to another in one step.",
         "complexity": "O(N), N being how many elements move.",
