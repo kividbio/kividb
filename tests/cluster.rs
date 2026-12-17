@@ -3645,14 +3645,17 @@ fn a_node_whose_nodes_conf_lists_fewer_masters_counts_the_reported_ones() {
     let r = replica.conn().cmd(&["CLUSTER", "FAILOVER"]);
     assert!(r.is_ok(), "{r:?}");
     let replica_id = replica.id();
-    wait_until(
-        "the old master and the other replica to follow the new master",
-        Duration::from_secs(30),
-        || {
-            replica.is_master()
-                && nodes[0].my_row()[3] == replica_id
-                && other.my_row()[3] == replica_id
-        },
+    let followed = wait_until_or(Duration::from_secs(30), || {
+        replica.is_master() && nodes[0].my_row()[3] == replica_id && other.my_row()[3] == replica_id
+    });
+    assert!(
+        followed,
+        "timed out after 30s waiting for: the old master and the other replica to follow \
+         the new master\n--- the replica asked to take over\n{}\n--- the old master\n{}\n\
+         --- the other replica\n{}",
+        replica.log(),
+        nodes[0].log(),
+        other.log()
     );
     nodes[0].kill();
     // A and B take part in nothing of the next election, and hear nothing
