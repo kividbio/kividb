@@ -2080,6 +2080,25 @@ impl PackedList {
         }
     }
 
+    /// Element count and frame bytes of a chunk, excluding popped frames.
+    #[inline]
+    pub(crate) fn chunk_size(&self, index: usize) -> (usize, usize) {
+        let chunk = self.chunk(index);
+        (chunk.count(), chunk.live())
+    }
+
+    /// Visit one whole chunk without seeking through earlier elements.
+    /// Stops at the first rejected element, as in `for_each_in`.
+    #[inline]
+    pub(crate) fn for_each_in_chunk(
+        &self,
+        index: usize,
+        mut each: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let chunk = self.chunk(index);
+        chunk.each_from(0, chunk.count(), &mut each)
+    }
+
     /// Every element, first to last.
     #[inline]
     pub fn iter(&self) -> Iter<'_> {
@@ -2689,6 +2708,30 @@ mod tests {
             model.push_front(element(i));
         }
         assert_same(&list, &model);
+    }
+
+    #[test]
+    fn chunk_walk_stops_at_the_first_rejected_item() {
+        let mut list = PackedList::new();
+        for i in 0..CHUNK_ENTRIES * 3 + 7 {
+            list.push_back(&element(i));
+        }
+        let (n, bytes) = list.chunk_size(1);
+        assert_eq!(n, CHUNK_ENTRIES);
+        let mut seen = 0;
+        assert!(!list.for_each_in_chunk(1, |item| {
+            assert_eq!(item, element(CHUNK_ENTRIES + seen));
+            seen += 1;
+            seen < 2
+        }));
+        assert_eq!(seen, 2);
+        let mut frames = 0;
+        assert!(list.for_each_in_chunk(1, |item| {
+            frames += frame_len(item.len());
+            true
+        }));
+        assert_eq!(frames, bytes);
+        assert_eq!(list.chunk_size(3).0, 7);
     }
 
     #[test]

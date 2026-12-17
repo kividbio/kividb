@@ -470,6 +470,55 @@ fn a_split_hash_replays_increments_exactly_once() {
     }
 }
 
+/// A split list spans partially filled chunks. Push at opposite ends
+/// across turnover to catch lost, duplicated or reordered elements.
+#[test]
+fn a_split_list_keeps_both_ends_across_turnover() {
+    for &io in io_models() {
+        let mut server = Server::start(io, "checkpoint-turned-over");
+        let mut c = server.conn();
+        const N: usize = 131_072;
+        for start in (0..N).step_by(512) {
+            let items: Vec<_> = (start..start + 512).map(|i| i.to_string()).collect();
+            let mut args = vec!["RPUSH", "q"];
+            args.extend(items.iter().map(String::as_str));
+            assert_eq!(c.cmd(&args).i(), (start + 512) as i64);
+        }
+        assert_eq!(c.cmd(&["LPUSH", "q", "head"]).i(), N as i64 + 1);
+        durable(&mut c);
+        assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED);
+        assert!(server.reached("checkpoint-turned-over.1", LONG));
+        assert_eq!(c.cmd(&["RPUSH", "q", "tail"]).i(), N as i64 + 2);
+        durable(&mut c);
+        server.release("checkpoint-turned-over.1");
+        wait_idle(&mut c);
+        assert_eq!(info_field(&mut c, "aof_last_bgrewrite_status"), "ok");
+        if let Ok(n) = kividb::cpus::available_parallelism() {
+            let expected = if n.get() >= 4 { "2" } else { "1" };
+            assert_eq!(info_field(&mut c, "aof_last_rewrite_workers"), expected);
+        }
+        drop(c);
+        server.kill();
+
+        let mut c = server.restart();
+        assert_eq!(c.cmd(&["LLEN", "q"]).i(), N as i64 + 2);
+        assert_eq!(c.cmd(&["LINDEX", "q", "0"]).s(), "head");
+        assert_eq!(c.cmd(&["LINDEX", "q", "-1"]).s(), "tail");
+        for start in (0..N).step_by(512) {
+            let items = c.cmd(&[
+                "LRANGE",
+                "q",
+                &(start + 1).to_string(),
+                &(start + 512).to_string(),
+            ]);
+            assert_eq!(items.arr().len(), 512);
+            for (i, item) in items.arr().iter().enumerate() {
+                assert_eq!(item.s(), (start + i).to_string());
+            }
+        }
+    }
+}
+
 // ── Overlapping checkpoints ───────────────────────────────────────────────────
 
 /// A `BGREWRITEAOF` asked for while one runs used to run beside it, with the
