@@ -19,6 +19,8 @@ use std::sync::Arc;
 pub mod blocks;
 mod large_zset;
 mod rdb_812;
+#[cfg(test)]
+pub(crate) use rdb_812::with_expansion_limit;
 mod rdb_dialect;
 pub use rdb_dialect::is_rdb_header;
 mod rdb_extensions;
@@ -4765,7 +4767,9 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
                 } else if dialect == rdb_dialect::Dialect::Redis
                     && let Some(why) = rdb_812::refuse_type(type_id, version)
                 {
-                    return Err(rdb_invalid(format!(
+                    // Refused for what the file holds: a replica asking
+                    // again would be sent the same (#483).
+                    return Err(rdb_extensions::unrepresentable(format!(
                         "the key {}: {why}",
                         crate::key_bytes::text_of(key.as_ref())
                     )));

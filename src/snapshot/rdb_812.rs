@@ -107,8 +107,33 @@ pub(super) struct Expansion {
     of: &'static str,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A bound in place of `maxmemory` and the machine's memory, for this
+    /// thread's loads ([`with_expansion_limit`]).
+    static TEST_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the loads on this thread held to `limit`, as they would be
+/// under a `maxmemory` of it, which a test cannot set for itself alone.
+#[cfg(test)]
+pub(crate) fn with_expansion_limit<T>(limit: u64, f: impl FnOnce() -> T) -> T {
+    TEST_LIMIT.set(Some(limit));
+    let out = f();
+    TEST_LIMIT.set(None);
+    out
+}
+
 impl Expansion {
     pub(super) fn new() -> Expansion {
+        #[cfg(test)]
+        if let Some(limit) = TEST_LIMIT.get() {
+            return Expansion {
+                total: 0,
+                limit,
+                of: "maxmemory",
+            };
+        }
         let maxmemory = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) as u64;
         if maxmemory != 0 {
             return Expansion {
