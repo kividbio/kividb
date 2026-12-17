@@ -154,6 +154,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to another database or swapped with `SWAPDB` after the rules were read is
   linked on its source as it is then: with writes still held, the rules are
   read again and those not read before are linked.
+- **Cluster: the claim a master keeps for its replicas' full syncs follows
+  its latest config epoch.** When a master's config epoch moves twice in a
+  moment (two epoch collisions handled at once on two bus connections, as
+  a cluster formed with `CLUSTER MEET` alone can see), its claims reach the
+  replication hub in the order their epochs were read. The claim the hub
+  keeps and sends ahead of each full sync's dataset is then at the epoch
+  the master's heartbeats claim, and a replica that syncs in full later
+  claims its master's slots at that epoch when it stands for election. The
+  other masters, which heard the slots at that epoch, grant it their votes.
 
 ## [1.3.0] - 2026-12-16
 
