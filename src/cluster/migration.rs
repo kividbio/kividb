@@ -5876,22 +5876,40 @@ mod tests {
             commands
                 .iter()
                 .filter(|c| c[0] == b"BLESS")
-                .map(|c| format!("{} {}", String::from_utf8_lossy(&c[1]), String::from_utf8_lossy(&c[2])))
+                .map(|c| {
+                    format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&c[1]),
+                        String::from_utf8_lossy(&c[2])
+                    )
+                })
                 .collect()
         };
         let mut commands = Vec::new();
         for key in ["a", "b"] {
-            capture.restore(captured(key, false, false), &mut commands).unwrap();
-            capture.restore(captured(key, false, true), &mut commands).unwrap();
+            capture
+                .restore(captured(key, false, false), &mut commands)
+                .unwrap();
+            capture
+                .restore(captured(key, false, true), &mut commands)
+                .unwrap();
         }
         assert_eq!(commands.len(), 4);
         assert!(blesses(&commands).is_empty());
 
         let mut commands = Vec::new();
-        capture.restore(captured("m", true, false), &mut commands).unwrap();
-        capture.restore(captured("m", true, true), &mut commands).unwrap();
-        capture.restore(captured("m", false, true), &mut commands).unwrap();
-        capture.restore(captured("m", false, true), &mut commands).unwrap();
+        capture
+            .restore(captured("m", true, false), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("m", true, true), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("m", false, true), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("m", false, true), &mut commands)
+            .unwrap();
         assert_eq!(blesses(&commands), ["SET m", "SET m", "CLEAR m"]);
 
         // Marked there by a routed write: cleared when sent again unmarked.
@@ -5901,8 +5919,12 @@ mod tests {
             .map(|s| s.as_bytes().to_vec())
             .collect();
         capture.routed(&routed);
-        capture.restore(captured("r", false, true), &mut commands).unwrap();
-        capture.restore(captured("r", false, true), &mut commands).unwrap();
+        capture
+            .restore(captured("r", false, true), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("r", false, true), &mut commands)
+            .unwrap();
         assert_eq!(blesses(&commands), ["CLEAR r"]);
     }
 

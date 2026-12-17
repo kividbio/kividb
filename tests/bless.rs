@@ -894,7 +894,12 @@ fn blessed_keys_are_not_evicted_under_io_uring() {
 fn victim_chosen(policy: &str, ttl: bool) -> Server {
     let server = Server::start_env(
         tempfile::tempdir().unwrap().keep(),
-        &["--maxmemory-policy", policy, "--repl-backlog-size", "1048576"],
+        &[
+            "--maxmemory-policy",
+            policy,
+            "--repl-backlog-size",
+            "1048576",
+        ],
         &[("KIVIDB_TEST_FAILPOINTS", "eviction-chosen-slowly")],
     );
     let mut c = server.conn();
@@ -1021,7 +1026,12 @@ fn blessed_keys_alone_let_memory_go_a_quarter_over_the_limit() {
     }
     assert_eq!(c.cmd(&["BLESS", "CLEAR", "b0", "NO-EVICT"]).i(), 1);
     assert!(c.cmd(&["BLESS", "GET", "b1"]).arr().len() == 1);
-    assert_eq!(c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "5"]).arr().len(), 2);
+    assert_eq!(
+        c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "5"])
+            .arr()
+            .len(),
+        2
+    );
     // Deleting is let through, and makes room.
     for i in 1..keys / 2 {
         assert_eq!(c.cmd(&["DEL", &format!("b{i}")]).i(), 1);
@@ -1271,7 +1281,10 @@ fn bless_in_a_transaction_is_written_in_its_place() {
         ],
     );
     let set_t = resp(&["BLESS", "SET", "t", "NO-EVICT"]);
-    let times = aof.windows(set_t.len()).filter(|w| w.eq_ignore_ascii_case(&set_t)).count();
+    let times = aof
+        .windows(set_t.len())
+        .filter(|w| w.eq_ignore_ascii_case(&set_t))
+        .count();
     assert_eq!(times, 1, "a BLESS SET that changed nothing is not written");
 }
 
@@ -1300,7 +1313,10 @@ fn bless_from_a_script_is_written_in_its_place() {
         ],
     );
     let set_s = resp(&["BLESS", "SET", "s", "NO-EVICT"]);
-    let times = aof.windows(set_s.len()).filter(|w| w.eq_ignore_ascii_case(&set_s)).count();
+    let times = aof
+        .windows(set_s.len())
+        .filter(|w| w.eq_ignore_ascii_case(&set_s))
+        .count();
     assert_eq!(times, 1, "a BLESS SET that changed nothing is not written");
 }
 

@@ -1340,7 +1340,9 @@ pub fn denied_when_out_of_memory(name: &str, cmd: &[&[u8]]) -> bool {
     }
     // `BLESS SET` is `denyoom` in Redis; `CLEAR`, `GET` and `SCAN` are not.
     if name == "BLESS" {
-        return cmd.get(1).is_some_and(|sub| sub.eq_ignore_ascii_case(b"SET"));
+        return cmd
+            .get(1)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"SET"));
     }
     if crate::replication::command_mutates_for_replication(name, cmd) {
         return !allowed_when_out_of_memory(name);
