@@ -35,5 +35,45 @@
     "BITRANGEINTARRAY": {
         "arity": -4,
         "why": "Not in Valkey. BITRANGEINTARRAY key start end [BYTE|BIT] [LIMIT count] [ZEROS] (src/commands/bitmap.rs cmd_bitrangeintarray), as in Redis 8.12."
+    },
+    "SEXPIRE": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SEXPIRE key seconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPEXPIRE": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPEXPIRE key milliseconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SEXPIREAT": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SEXPIREAT key unix-time-seconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPEXPIREAT": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPEXPIREAT key unix-time-milliseconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "STTL": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. STTL key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPTTL": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPTTL key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SEXPIRETIME": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SEXPIRETIME key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPEXPIRETIME": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPEXPIRETIME key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPERSIST": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPERSIST key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SADDEX": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SADDEX key [MNX | MXX] [EX seconds | PX milliseconds | EXAT unix-time-seconds | PXAT unix-time-milliseconds | KEEPTTL] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
     }
 }

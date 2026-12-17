@@ -3096,6 +3096,7 @@ const ALL_COMMANDS: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SAVE",
     "SCAN",
     "SCARD",
@@ -3106,6 +3107,9 @@ const ALL_COMMANDS: &[&str] = &[
     "SETBIT",
     "SETEX",
     "SETRANGE",
+    "SEXPIRE",
+    "SEXPIREAT",
+    "SEXPIRETIME",
     "SHUTDOWN",
     "SINTER",
     "SINTERCARD",
@@ -3118,11 +3122,17 @@ const ALL_COMMANDS: &[&str] = &[
     "SMOVE",
     "SORT",
     "SORT_RO",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
+    "SPEXPIRETIME",
     "SPOP",
+    "SPTTL",
     "SRANDMEMBER",
     "SREM",
     "SSCAN",
     "SSUBSCRIBE",
+    "STTL",
     "SUBSCRIBE",
     "SUNION",
     "SUNIONSTORE",
@@ -3515,16 +3525,26 @@ const FAST_COMMANDS: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SCARD",
     "SELECT",
     "SETNX",
+    "SEXPIRE",
+    "SEXPIREAT",
+    "SEXPIRETIME",
     "SISMEMBER",
     "SMISMEMBER",
     "SMOVE",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
+    "SPEXPIRETIME",
     "SPOP",
+    "SPTTL",
     "SPUBLISH",
     "SREM",
     "STRLEN",
+    "STTL",
     "TDIGEST.BYRANK",
     "TDIGEST.BYREVRANK",
     "TDIGEST.CDF",
@@ -3812,6 +3832,16 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "SUNIONSTORE",
             "SDIFFCARD",
             "SUNIONCARD",
+            "SADDEX",
+            "SEXPIRE",
+            "SPEXPIRE",
+            "SEXPIREAT",
+            "SPEXPIREAT",
+            "STTL",
+            "SPTTL",
+            "SEXPIRETIME",
+            "SPEXPIRETIME",
+            "SPERSIST",
         ],
         "sorted_set" | "sortedset" => vec![
             "BZMOVE",
@@ -4293,6 +4323,7 @@ fn keysize_count(bins: &mut KeysizeBins, value: crate::store::ValueRef<'_>) {
         crate::store::ValueRef::String(b) => (0, b.len()),
         crate::store::ValueRef::List(l) => (1, l.read().len()),
         crate::store::ValueRef::Set(s) => (2, s.read().len()),
+        crate::store::ValueRef::SetEx(s) => (2, s.read().len()),
         crate::store::ValueRef::SortedSet(z) => (3, z.read().len()),
         crate::store::ValueRef::Hash(h) => (4, h.read().len()),
         crate::store::ValueRef::HashEx(h) => (4, h.read().len()),
@@ -4479,14 +4510,14 @@ pub(crate) fn extract_keys(args: &[&[u8]], with_flags: bool) -> Result<Vec<Vec<u
         | "OBJECT" | "HGET" | "HMGET" | "HGETALL" | "HKEYS" | "HVALS" | "HLEN" | "HEXISTS"
         | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME"
         | "HSTRLEN" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "SCARD" | "SMEMBERS"
-        | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN" | "ZCARD" | "ZRANGE"
-        | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE" | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX"
-        | "ZRANK" | "ZREVRANK" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANDMEMBER"
-        | "ZSCAN" | "XLEN" | "XRANGE" | "XREVRANGE" | "XINFO" | "XPENDING" | "KEYS" | "SCAN"
-        | "RANDOMKEY" | "JSON.GET" | "JSON.TYPE" | "JSON.STRLEN" | "JSON.OBJKEYS"
-        | "JSON.OBJLEN" | "JSON.ARRLEN" | "JSON.ARRINDEX" | "JSON.RESP" | "JSON.DEBUG"
-        | "VCARD" | "VDIM" | "VINFO" | "VISMEMBER" | "VEMB" | "VGETATTR" | "VLINKS"
-        | "VRANDMEMBER" | "VRANGE" | "VSIM" => {
+        | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN" | "STTL" | "SPTTL"
+        | "SEXPIRETIME" | "SPEXPIRETIME" | "ZCARD" | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX"
+        | "ZREVRANGE" | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX" | "ZRANK" | "ZREVRANK" | "ZSCORE"
+        | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANDMEMBER" | "ZSCAN" | "XLEN" | "XRANGE"
+        | "XREVRANGE" | "XINFO" | "XPENDING" | "KEYS" | "SCAN" | "RANDOMKEY" | "JSON.GET"
+        | "JSON.TYPE" | "JSON.STRLEN" | "JSON.OBJKEYS" | "JSON.OBJLEN" | "JSON.ARRLEN"
+        | "JSON.ARRINDEX" | "JSON.RESP" | "JSON.DEBUG" | "VCARD" | "VDIM" | "VINFO"
+        | "VISMEMBER" | "VEMB" | "VGETATTR" | "VLINKS" | "VRANDMEMBER" | "VRANGE" | "VSIM" => {
             if args.len() < 2 {
                 return Err("ERR Invalid arguments specified".into());
             }
@@ -4500,10 +4531,11 @@ pub(crate) fn extract_keys(args: &[&[u8]], with_flags: bool) -> Result<Vec<Vec<u
         | "HINCRBY" | "HINCRBYFLOAT" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
         | "HPERSIST" | "HGETDEL" | "HGETEX" | "HSETEX" | "LPUSH" | "RPUSH" | "LPUSHX"
         | "RPUSHX" | "LPOP" | "RPOP" | "LSET" | "LINSERT" | "LREM" | "LTRIM" | "LMPOP" | "SADD"
-        | "SREM" | "SPOP" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP"
-        | "XADD" | "XDEL" | "XDELEX" | "XTRIM" | "XSETID" | "XGROUP" | "XACK" | "XAUTOCLAIM"
-        | "XCLAIM" | "XREADGROUP" | "PFADD" | "BITOP" | "BITFIELD" | "GEOADD" | "JSON.SET"
-        | "JSON.DEL" | "JSON.MSET" | "JSON.NUMINCRBY" | "JSON.NUMMULTBY" | "JSON.STRAPPEND"
+        | "SREM" | "SPOP" | "SADDEX" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT"
+        | "SPERSIST" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP" | "XADD"
+        | "XDEL" | "XDELEX" | "XTRIM" | "XSETID" | "XGROUP" | "XACK" | "XAUTOCLAIM" | "XCLAIM"
+        | "XREADGROUP" | "PFADD" | "BITOP" | "BITFIELD" | "GEOADD" | "JSON.SET" | "JSON.DEL"
+        | "JSON.MSET" | "JSON.NUMINCRBY" | "JSON.NUMMULTBY" | "JSON.STRAPPEND"
         | "JSON.ARRAPPEND" | "JSON.ARRINSERT" | "JSON.ARRPOP" | "JSON.ARRTRIM" | "JSON.CLEAR"
         | "JSON.TOGGLE" | "JSON.MERGE" | "VADD" | "VREM" | "VSETATTR" | "TS.ADD" | "TS.INCRBY"
         | "TS.DECRBY" | "TS.CREATE" | "TS.DEL" | "TS.ALTER" => {

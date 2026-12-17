@@ -92,23 +92,15 @@ pub(super) fn of_dump_version(version: u16) -> Option<Dialect> {
 }
 
 /// The refusal of a Redis 8.12 type KiviDB does not hold, by what it is:
-/// a roaring bitmap (`TYPE` `bitmap`, RDB type 33), and a set in the
-/// encodings 8.12 keeps for one whose members have their own TTLs
-/// (`SPEXPIRE`; 34 the small one, 35 the large). Such a set keeps that
-/// encoding after `SPERSIST`, so it is refused whatever its members' TTLs
-/// are now: loaded without them, members Redis is going to delete would be
-/// kept. `None` for any other type byte. `key` names it, when known.
+/// a roaring bitmap (`TYPE` `bitmap`, RDB type 33). `None` for any other
+/// type byte; a set whose members have their own TTLs (34, 35) is read
+/// with them. `key` names it, when known.
 pub(super) fn refuse_redis_type(type_id: u8, key: Option<&str>) -> Option<String> {
     let named = key.map(|k| format!(" {k}")).unwrap_or_default();
     match type_id {
         33 => Some(format!(
             "the key{named} is a Redis 8.12 roaring bitmap (TYPE bitmap, RDB type 33), \
              which KiviDB does not have"
-        )),
-        34 | 35 => Some(format!(
-            "the set{named} is in the encoding Redis 8.12 keeps for sets whose members have \
-             their own TTLs (SPEXPIRE, RDB type {type_id}): KiviDB keeps no TTLs for set \
-             members, and loading it without them would keep members Redis is going to delete"
         )),
         _ => None,
     }

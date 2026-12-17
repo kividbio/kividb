@@ -235,6 +235,12 @@ fn rewritten_for_propagation(
         "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HSETEX" | "HGETEX" => {
             effects_take()
         }
+        // The same for a set's members: `SPEXPIREAT ... MEMBERS`, `SPERSIST`,
+        // `SADDEX ... PXAT`, or the `SREM` of those a time already past
+        // removed (`commands::set_expiry`).
+        "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" | "SPERSIST" | "SADDEX" => {
+            effects_take()
+        }
         // A SET of the result, or DEL/UNLINK; see `cmd_increx`.
         "INCREX" => effects_take(),
         "RESTORE" => restore_feed(ctx, cmd),

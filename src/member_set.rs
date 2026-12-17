@@ -1154,6 +1154,64 @@ pub fn shared(mut set: MemberSet) -> Shared {
     shared
 }
 
+type SharedEx = Arc<RwLock<crate::types::SetInner>>;
+
+impl crate::resize_background::Resizable for RwLock<crate::types::SetInner> {
+    fn try_step(&self, budget: usize) -> Option<(bool, Option<crate::collection_table::Retired>)> {
+        Some(self.try_write()?.members.background_step(budget))
+    }
+
+    fn try_settle(&self) -> Option<bool> {
+        let mut inner = self.try_write()?;
+        let Repr::Table(t) = &mut inner.members.repr else {
+            return Some(false);
+        };
+        let released = t.members.transient_bytes() > 0;
+        while !t.members.step_resize(usize::MAX) {}
+        drop(t.members.take_retired());
+        t.queued = false;
+        Some(released)
+    }
+
+    fn let_go(self: Arc<Self>) -> bool {
+        match Arc::into_inner(self) {
+            Some(last) => {
+                crate::lazyfree::free_later(last, 0);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// [`after_write`] for a set whose members may have TTLs.
+#[inline]
+pub fn after_write_ex(set: &SharedEx, inner: &mut crate::types::SetInner) {
+    if inner.members.hand_over() {
+        hand_ex(set);
+    }
+}
+
+#[cold]
+fn hand_ex(set: &SharedEx) {
+    let weak: Weak<RwLock<crate::types::SetInner>> = Arc::downgrade(set);
+    crate::resize_background::hand(weak);
+}
+
+/// [`shared`] for a set whose members may have TTLs: what every such set
+/// made whole goes through.
+pub fn shared_ex(mut set: crate::types::SetInner) -> SharedEx {
+    if let Repr::Table(t) = &mut set.members.repr {
+        t.queued = false;
+    }
+    let due = set.members.hand_over();
+    let shared = Arc::new(RwLock::new(set));
+    if due {
+        hand_ex(&shared);
+    }
+    shared
+}
+
 /// The members of an array, in ascending order, at the width they need.
 #[derive(Clone)]
 enum Ints {

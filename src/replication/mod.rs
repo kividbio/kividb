@@ -6805,6 +6805,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "PSETEX"
                     | "RENAME"
                     | "RPUSHX"
+                    | "SADDEX"
                     | "SELECT"
                     | "SETBIT"
                     | "SWAPDB"
@@ -6831,6 +6832,7 @@ pub fn is_write_command(name: &str) -> bool {
                 | "PFDEBUG"
                 | "PFMERGE"
                 | "RESTORE"
+                | "SEXPIRE"
                 | "TS.MADD"
                 | "XACKDEL"
                 | "XCFGSET"
@@ -6855,6 +6857,8 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.SET"
                     | "RENAMENX"
                     | "SETRANGE"
+                    | "SPERSIST"
+                    | "SPEXPIRE"
                     | "TS.ALTER"
                     | "VSETATTR"
             ) || (matches!(name.as_bytes()[0], b'C' | b'T')
@@ -6869,6 +6873,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.MSET"
                     | "PEXPIREAT"
                     | "RPOPLPUSH"
+                    | "SEXPIREAT"
                     | "TS.CREATE"
                     | "TS.DECRBY"
                     | "TS.INCRBY"
@@ -6886,6 +6891,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.CLEAR"
                     | "JSON.MERGE"
                     | "SDIFFSTORE"
+                    | "SPEXPIREAT"
                     | "XAUTOCLAIM"
                     | "XREADGROUP"
                     | "ZDIFFSTORE"
@@ -7072,6 +7078,7 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SDIFFSTORE",
     "SELECT",
     "SET",
@@ -7079,9 +7086,14 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "SETEX",
     "SETNX",
     "SETRANGE",
+    "SEXPIRE",
+    "SEXPIREAT",
     "SINTERSTORE",
     "SMOVE",
     "SORT",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
     "SPOP",
     "SREM",
     "SUNIONSTORE",
@@ -7165,6 +7177,8 @@ fn is_write_command_reference(name: &str) -> bool {
         // Sets
         "SADD" | "SREM" | "SPOP" | "SMOVE" | "SUNIONSTORE" | "SINTERSTORE" |
         "SDIFFSTORE" |
+        // Set member expiry (Redis 8.12)
+        "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" | "SPERSIST" | "SADDEX" |
         // Sorted sets
         "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZRANGESTORE" |
         "ZDIFFSTORE" | "ZUNIONSTORE" | "ZINTERSTORE" | "ZMPOP" | "BZMPOP" |

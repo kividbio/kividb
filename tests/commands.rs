@@ -2148,60 +2148,110 @@ fn test_restore_reads_valkey_9_payloads_and_refuses_newer_ones() {
 }
 
 // What Redis 8.12 writes for a type KiviDB does not hold is refused saying
-// what it is, and no key is made or replaced: a roaring bitmap (RDB type 33)
-// and a set whose members have their own TTLs (`SPEXPIRE`; RDB type 34 for
-// the small encoding, 35 for the large one). Such a set keeps that encoding
-// after `SPERSIST`, and is refused then too. Captured from redis:8.12.0. A
-// damaged 8.12 payload is refused as any other.
+// what it is, and no key is made or replaced: a roaring bitmap (RDB type 33).
+// A set whose members have their own TTLs (`SPEXPIRE`; RDB type 34 for the
+// small encoding, 35 for the large one) is restored with them, a member past
+// its time removed as the deadline removes it. Captured from redis:8.12.0.
+// A damaged 8.12 payload is refused as any other.
 #[test]
-fn test_restore_refuses_redis_8_12_types_it_does_not_hold() {
+fn test_restore_reads_redis_8_12_member_ttls_and_refuses_bitmaps() {
     let port = free_port();
     start_server(port);
     let mut c = Conn::connect(port);
     const BITMAP: &str = "is a Redis 8.12 roaring bitmap";
-    const MEMBER_TTLS: &str = "KiviDB keeps no TTLs for set members";
-    let payloads = [
-        // SADD a b c, SPEXPIRE ... MEMBERS 1 a
-        (
-            "220248f832a20100001e1e0000000600816102f40248f832a20100000981620200018163020001ff11002df953a478e9afc1",
-            MEMBER_TTLS,
-        ),
-        // SADD 1 2 3, SPEXPIREAT ... MEMBERS 1 2
-        (
-            "2200d8c32cbb0300001b1b00000006000201f400d8c32cbb030000090101000103010001ff1100b6716d46cef5aa40",
-            MEMBER_TTLS,
-        ),
-        // A member of 70 bytes (the large encoding), SPEXPIREAT on another
-        (
-            "2300d8c32cbb0300000201017900c3094046017878e0390001787811002521f015f24f22d9",
-            MEMBER_TTLS,
-        ),
-        // SPEXPIRE, then SPERSIST of the same member
-        (
-            "2200000000000000001111000000040081620200018161020001ff1100727236e3d4c62bc8",
-            MEMBER_TTLS,
-        ),
-        // bitmap-default-roaring yes, SETBIT 7 1, SETBIT 100 1
-        (
-            "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
-            BITMAP,
-        ),
-    ];
     c.cmds(&["SET", "kept", "before"]);
-    for (hex, why) in payloads {
-        let payload = from_hex(hex);
-        let reply = c.cmd(&[b"RESTORE", b"new", b"0", &payload]);
-        assert!(
-            matches!(&reply, RespValue::Error(e)
-                if e.starts_with("ERR Bad data format: ") && e.contains(why)),
-            "type {}: {reply:?}",
-            payload[0]
-        );
-        assert_eq!(c.cmds(&["EXISTS", "new"]).as_int(), 0);
-        let reply = c.cmd(&[b"RESTORE", b"kept", b"0", &payload, b"REPLACE"]);
-        assert!(matches!(&reply, RespValue::Error(_)), "{reply:?}");
-        assert_eq!(c.cmds(&["GET", "kept"]).as_str(), "before");
-    }
+    // bitmap-default-roaring yes, SETBIT 7 1, SETBIT 100 1
+    let payload = from_hex(
+        "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
+    );
+    let reply = c.cmd(&[b"RESTORE", b"new", b"0", &payload]);
+    assert!(
+        matches!(&reply, RespValue::Error(e)
+            if e.starts_with("ERR Bad data format: ") && e.contains(BITMAP)),
+        "{reply:?}"
+    );
+    assert_eq!(c.cmds(&["EXISTS", "new"]).as_int(), 0);
+    let reply = c.cmd(&[b"RESTORE", b"kept", b"0", &payload, b"REPLACE"]);
+    assert!(matches!(&reply, RespValue::Error(_)), "{reply:?}");
+    assert_eq!(c.cmds(&["GET", "kept"]).as_str(), "before");
+
+    let members = |c: &mut Conn, key: &str| -> Vec<String> {
+        let mut out: Vec<String> = c
+            .cmds(&["SMEMBERS", key])
+            .as_array()
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect();
+        out.sort();
+        out
+    };
+    let deadlines = |c: &mut Conn, key: &str, asked: &[&str]| -> Vec<i64> {
+        let n = asked.len().to_string();
+        let mut args = vec!["SPEXPIRETIME", key, "MEMBERS", n.as_str()];
+        args.extend_from_slice(asked);
+        c.cmds(&args)
+            .as_array()
+            .iter()
+            .map(|v| v.as_int())
+            .collect()
+    };
+    const AT_2100: i64 = 4_102_444_800_000;
+
+    // SADD a b c, SPEXPIRE ... MEMBERS 1 a: its time (2026-12-01) has come,
+    // and `a` goes as the deadline removes it.
+    let small = from_hex(
+        "220248f832a20100001e1e0000000600816102f40248f832a20100000981620200018163020001ff11002df953a478e9afc1",
+    );
+    assert!(c.cmd(&[b"RESTORE", b"small", b"0", &small]).is_ok());
+    assert_eq!(members(&mut c, "small"), ["b", "c"]);
+    assert_eq!(deadlines(&mut c, "small", &["a", "b"]), [-2, -1]);
+
+    // SADD 1 2 3, SPEXPIREAT ... MEMBERS 1 2
+    let ints = from_hex(
+        "2200d8c32cbb0300001b1b00000006000201f400d8c32cbb030000090101000103010001ff1100b6716d46cef5aa40",
+    );
+    assert!(c.cmd(&[b"RESTORE", b"ints", b"0", &ints]).is_ok());
+    assert_eq!(members(&mut c, "ints"), ["1", "2", "3"]);
+    assert_eq!(
+        deadlines(&mut c, "ints", &["1", "2", "3"]),
+        [-1, AT_2100, -1]
+    );
+    assert_eq!(
+        c.cmds(&["OBJECT", "ENCODING", "ints"]).as_str(),
+        "listpackex"
+    );
+
+    // A member of 70 bytes (the large encoding), SPEXPIREAT on another
+    let large =
+        from_hex("2300d8c32cbb0300000201017900c3094046017878e0390001787811002521f015f24f22d9");
+    assert!(c.cmd(&[b"RESTORE", b"large", b"0", &large]).is_ok());
+    let long = "x".repeat(70);
+    assert_eq!(c.cmds(&["SCARD", "large"]).as_int(), 2);
+    assert_eq!(deadlines(&mut c, "large", &["y", &long]), [AT_2100, -1]);
+
+    // SPEXPIRE, then SPERSIST of the same member: no member has a TTL, and
+    // the set keeps the encoding, as in Redis.
+    let persisted =
+        from_hex("2200000000000000001111000000040081620200018161020001ff1100727236e3d4c62bc8");
+    assert!(c.cmd(&[b"RESTORE", b"persisted", b"0", &persisted]).is_ok());
+    assert_eq!(members(&mut c, "persisted"), ["a", "b"]);
+    assert_eq!(deadlines(&mut c, "persisted", &["a", "b"]), [-1, -1]);
+    assert_eq!(
+        c.cmds(&["OBJECT", "ENCODING", "persisted"]).as_str(),
+        "listpackex"
+    );
+
+    // What KiviDB dumps of one restores here as it was.
+    let dumped = c.cmds(&["DUMP", "ints"]);
+    let RespValue::Bulk(dumped) = dumped else {
+        panic!("{dumped:?}");
+    };
+    assert!(c.cmd(&[b"RESTORE", b"again", b"0", &dumped]).is_ok());
+    assert_eq!(members(&mut c, "again"), ["1", "2", "3"]);
+    assert_eq!(
+        deadlines(&mut c, "again", &["1", "2", "3"]),
+        [-1, AT_2100, -1]
+    );
 
     // A string as Redis 8.12 DUMPs it: whole, damaged, and cut short.
     let good = from_hex("000568656c6c6f1100f4c8c8e2893f62b6");

@@ -8499,5 +8499,468 @@
                 "optional": true
             }
         ]
+    },
+    "SEXPIRE": {
+        "summary": "Sets a time to live in seconds on each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "seconds",
+                "type": "integer"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPEXPIRE": {
+        "summary": "Sets a time to live in milliseconds on each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "milliseconds",
+                "type": "integer"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SEXPIREAT": {
+        "summary": "Sets the Unix time in seconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "unix-time-seconds",
+                "type": "unix-time"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPEXPIREAT": {
+        "summary": "Sets the Unix time in milliseconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "unix-time-milliseconds",
+                "type": "unix-time"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "STTL": {
+        "summary": "Returns the time to live in seconds of each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPTTL": {
+        "summary": "Returns the time to live in milliseconds of each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SEXPIRETIME": {
+        "summary": "Returns the Unix time in seconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPEXPIRETIME": {
+        "summary": "Returns the Unix time in milliseconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPERSIST": {
+        "summary": "Removes the time to live of each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SADDEX": {
+        "summary": "Adds members to a set and sets, keeps or removes their time to live.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "mnx",
+                        "type": "pure-token",
+                        "token": "MNX"
+                    },
+                    {
+                        "name": "mxx",
+                        "type": "pure-token",
+                        "token": "MXX"
+                    }
+                ]
+            },
+            {
+                "name": "expiration",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "seconds",
+                        "type": "integer",
+                        "token": "EX"
+                    },
+                    {
+                        "name": "milliseconds",
+                        "type": "integer",
+                        "token": "PX"
+                    },
+                    {
+                        "name": "unix-time-seconds",
+                        "type": "unix-time",
+                        "token": "EXAT"
+                    },
+                    {
+                        "name": "unix-time-milliseconds",
+                        "type": "unix-time",
+                        "token": "PXAT"
+                    },
+                    {
+                        "name": "keepttl",
+                        "type": "pure-token",
+                        "token": "KEEPTTL"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
     }
 }

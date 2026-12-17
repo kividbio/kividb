@@ -12,5 +12,11 @@ because they need an older release's binary and a Redis server.
   change of form, removals, every `*STORE`, `SMOVE`, `COPY`, `RENAME`,
   `OBJECT ENCODING` after each step), replies compared, sets as sorted lists.
   Prints each difference and a summary.
+- `ttl_compare.py <redis-port> <kividb-port> [<kividb-replica-port>]`: set
+  member TTLs against a Redis 8.12 server: every command, option and error,
+  the `*STORE` commands and `SMOVE` with TTLs, `OBJECT ENCODING`, keyspace
+  events and members removed for their time; with a third port, a KiviDB
+  server made a replica of the Redis one, its sets compared member by member
+  and deadline by deadline. Prints each difference and a summary.
 
 Memory per member is recorded by regression suite `17-set-memory`.

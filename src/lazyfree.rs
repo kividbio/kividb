@@ -171,6 +171,10 @@ pub fn effort(value: &KiviDBValue) -> u64 {
         }
         KiviDBValue::TimeSeries(series) => series.read().samples.len(),
         KiviDBValue::HashEx(hash) => hash.read().fields.free_effort(),
+        KiviDBValue::SetEx(set) => {
+            let set = set.read();
+            set.members.free_effort() + set.expiries.len()
+        }
         KiviDBValue::Array(array) => array.read().count() as usize,
         KiviDBValue::Sketch(sketch) => sketch.read().free_effort() as usize,
     };

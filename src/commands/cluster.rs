@@ -2651,10 +2651,25 @@ const FIELD_TIME_SLACK_MS: u64 = 5;
 /// not within [`FIELD_TIME_SLACK_MS`] of its time, on either side, is on the
 /// other side too, with the same value and a time (or none) that agrees.
 fn same_hash_but_for_expired_fields(value: &crate::types::KiviDBValue, payload: &[u8]) -> bool {
-    use crate::types::{HashInner, KiviDBValue};
-    let (KiviDBValue::HashEx(now), Some(KiviDBValue::HashEx(then))) =
-        (value, crate::snapshot::restore_payload(payload))
-    else {
+    use crate::types::{HashInner, KiviDBValue, SetInner};
+    let restored = crate::snapshot::restore_payload(payload);
+    // A set with member TTLs, by the same rule: every member not about to
+    // go is on the other side too, with a time (or none) that agrees.
+    if let (KiviDBValue::SetEx(now), Some(KiviDBValue::SetEx(then))) = (value, &restored) {
+        let (now, then) = (now.read(), then.read());
+        let soon = crate::replication::unix_ms().saturating_add(FIELD_TIME_SLACK_MS);
+        let held_by = |a: &SetInner, b: &SetInner| {
+            let mut all = true;
+            a.members.for_each(|member| {
+                let time = a.deadline(member);
+                all &= time.is_some_and(|time| time <= soon)
+                    || (b.members.contains(member) && time == b.deadline(member));
+            });
+            all
+        };
+        return held_by(&now, &then) && held_by(&then, &now);
+    }
+    let (KiviDBValue::HashEx(now), Some(KiviDBValue::HashEx(then))) = (value, restored) else {
         return false;
     };
     let (now, then) = (now.read(), then.read());

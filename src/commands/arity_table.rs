@@ -282,6 +282,7 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("RPUSH", -3),
     ("RPUSHX", -3),
     ("SADD", -3),
+    ("SADDEX", -5), // KiviDB's own
     ("SAVE", 1),
     ("SCAN", -2),
     ("SCARD", 2),
@@ -322,6 +323,9 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("SETEX", 4),
     ("SETNX", 3),
     ("SETRANGE", 4),
+    ("SEXPIRE", -6), // KiviDB's own
+    ("SEXPIREAT", -6), // KiviDB's own
+    ("SEXPIRETIME", -5), // KiviDB's own
     ("SHUTDOWN", -1),
     ("SINTER", -2),
     ("SINTERCARD", -3),
@@ -338,13 +342,19 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("SMOVE", 4),
     ("SORT", -2),
     ("SORT_RO", -2),
+    ("SPERSIST", -5), // KiviDB's own
+    ("SPEXPIRE", -6), // KiviDB's own
+    ("SPEXPIREAT", -6), // KiviDB's own
+    ("SPEXPIRETIME", -5), // KiviDB's own
     ("SPOP", -2),
+    ("SPTTL", -5), // KiviDB's own
     ("SPUBLISH", 3),
     ("SRANDMEMBER", -2),
     ("SREM", -3),
     ("SSCAN", -3),
     ("SSUBSCRIBE", -2),
     ("STRLEN", 2),
+    ("STTL", -5), // KiviDB's own
     ("SUBSCRIBE", -2),
     ("SUBSTR", 4),
     ("SUNION", -2),

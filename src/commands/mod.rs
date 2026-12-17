@@ -82,6 +82,7 @@ pub(crate) mod search;
 pub(crate) mod search_tools;
 pub mod server;
 mod set_card;
+mod set_expiry;
 mod sets;
 pub mod slowlog;
 // HSCAN and SSCAN over the large form of hashes and sets (#770).

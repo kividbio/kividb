@@ -365,9 +365,10 @@ fn an_rdb_file_with_a_valkey_json_document_loads() {
     );
 }
 
-// A Redis 8.12 file (RDB 17) loads; one that holds a roaring bitmap or a set
-// whose members have their own TTLs is refused, naming the key and why, and
-// not loaded without it. The values are Redis 8.12's, from its `DUMP`.
+// A Redis 8.12 file (RDB 17) loads, a set whose members have their own TTLs
+// included, in both encodings Redis 8.12 keeps one in; one that holds a
+// roaring bitmap is refused, naming the key and why, and not loaded without
+// it. The values are Redis 8.12's, from its `DUMP`.
 #[test]
 fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
     fn from_hex(hex: &str) -> Vec<u8> {
@@ -394,18 +395,17 @@ fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
         b"members",
         "220248f832a20100001e1e0000000600816102f40248f832a20100000981620200018163020001ff11002df953a478e9afc1",
     );
-    let refused = refusal(&file(b"REDIS0017", &[string.clone(), set].concat()));
-    assert!(
-        refused.contains("the set members is in the encoding Redis 8.12 keeps")
-            && refused.contains("RDB type 34"),
-        "{refused}"
-    );
+    let (dbs, _, _) =
+        load_redis_rdb_from(&file(b"REDIS0017", &[string.clone(), set].concat())[..]).unwrap();
+    let dbs = texted_all(dbs);
+    assert!(matches!(&dbs[0]["s"], KiviDBValue::String(v) if &v[..] == b"hello"));
+    assert_eq!(dbs[0]["members"].type_name(), "set");
     let large = key_of(
         b"large",
         "2300d8c32cbb0300000201017900c3094046017878e0390001787811002521f015f24f22d9",
     );
-    let refused = refusal(&file(b"REDIS0017", &large));
-    assert!(refused.contains("RDB type 35"), "{refused}");
+    let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &large)[..]).unwrap();
+    assert_eq!(texted_all(dbs)[0]["large"].type_name(), "set");
     let bitmap = key_of(
         b"bits",
         "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",

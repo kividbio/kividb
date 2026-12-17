@@ -470,6 +470,16 @@ const FIRST: &[&str] = &[
     "SADD",
     "SREM",
     "SPOP",
+    "SADDEX",
+    "SEXPIRE",
+    "SPEXPIRE",
+    "SEXPIREAT",
+    "SPEXPIREAT",
+    "STTL",
+    "SPTTL",
+    "SEXPIRETIME",
+    "SPEXPIRETIME",
+    "SPERSIST",
     // Sorted sets
     "ZCARD",
     "ZRANGE",
@@ -788,8 +798,8 @@ struct Slot {
     shape: Shape,
 }
 
-/// A power of two, and about four times the number of names.
-const SLOTS: usize = 1024;
+/// A power of two, and more than three times the number of names.
+const SLOTS: usize = 2048;
 
 /// How many names [`COMMANDS`] has.
 #[cfg(test)]
@@ -844,7 +854,9 @@ const fn key_of(name: &[u8]) -> u64 {
 /// Where a name with `key` and `len` bytes is looked for first.
 #[inline(always)]
 const fn slot_of(key: u64, len: usize) -> usize {
-    ((key ^ (len as u64) << 58).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & (SLOTS - 1)
+    ((key ^ (len as u64) << 58).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        >> (64 - SLOTS.trailing_zeros())) as usize
+        & (SLOTS - 1)
 }
 
 const fn same(a: &[u8], b: &[u8]) -> bool {
@@ -1144,7 +1156,8 @@ mod tests {
             | "LPOP" | "RPOP" | "LSET" | "LINSERT" | "LREM" | "LTRIM"
             // Sets
             | "SCARD" | "SMEMBERS" | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN"
-            | "SADD" | "SREM" | "SPOP"
+            | "SADD" | "SREM" | "SPOP" | "SADDEX" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT"
+            | "SPEXPIREAT" | "STTL" | "SPTTL" | "SEXPIRETIME" | "SPEXPIRETIME" | "SPERSIST"
             // Sorted sets
             | "ZCARD" | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE"
             | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX" | "ZRANK" | "ZREVRANK" | "ZSCORE" | "ZMSCORE"

@@ -259,6 +259,12 @@ const TAG_VECTORSET_V2: u8 = 16;
 /// Written only when either setting is not 0, so other series stay readable
 /// by 1.2, which refuses this one ("unknown type tag 17").
 const TAG_TIMESERIES_V4: u8 = 17;
+/// A set some of whose members have a deadline (Redis 8.12's set member
+/// expiration): `TAG_SET`'s members, then a count and each member with a
+/// deadline, the member's bytes and the deadline (Unix ms). Written only for
+/// such a set, so other sets stay readable by older builds, which refuse
+/// this one ("unknown type tag 18").
+const TAG_SET_EX: u8 = 18;
 
 /// Whether `byte` is a value's type tag: what follows the empty key as 1.2.0
 /// wrote it ([`read_image`]). 1.2.0's tags only: no later one follows it.
@@ -437,6 +443,73 @@ impl Write for PacedFile {
 fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
     w.write_all(&(data.len() as u32).to_le_bytes())?;
     w.write_all(data)
+}
+
+/// A set with member TTLs, as a KDB entry and a `DUMP` payload hold it,
+/// tag first: a plain set's ([`TAG_SET`]) when no member has a deadline,
+/// which every build reads; else [`TAG_SET_EX`].
+fn write_set_ex(w: &mut impl Write, inner: &crate::types::SetInner) -> io::Result<()> {
+    let plain = inner.expiries.is_empty();
+    w.write_all(&[if plain { TAG_SET } else { TAG_SET_EX }])?;
+    w.write_all(&(inner.members.len() as u32).to_le_bytes())?;
+    let mut written = Ok(());
+    inner.members.for_each(|member| {
+        if written.is_ok() {
+            written = write_bytes(w, member);
+        }
+    });
+    written?;
+    if plain {
+        return Ok(());
+    }
+    // In the order of the members, not of the deadlines' own table, which
+    // differs from process to process: the same set is the same bytes
+    // (`MIGRATE` compares `DUMP` payloads).
+    let mut count = 0u32;
+    inner.members.for_each(|member| {
+        count += u32::from(inner.deadline(member).is_some());
+    });
+    w.write_all(&count.to_le_bytes())?;
+    let mut written = Ok(());
+    inner.members.for_each(|member| {
+        if let (Ok(()), Some(at)) = (&written, inner.deadline(member)) {
+            written = write_bytes(w, member).and_then(|()| w.write_all(&at.to_le_bytes()));
+        }
+    });
+    written
+}
+
+/// A [`TAG_SET_EX`] value, after its tag. A member whose deadline has passed
+/// is dropped, unless `keep_past`: then it is kept with its deadline, for
+/// the `SREM` that says it went (under an AOF or a replica's load, where
+/// fields are held, and in a `RESTORE` payload, which every reader of the
+/// stream restores alike). A deadline of a member the set does not have, or
+/// a second one of a member, is refused: no writer makes one.
+fn read_set_ex(r: &mut impl Read, keep_past: bool) -> io::Result<crate::types::SetInner> {
+    let count = read_u32_le(r)? as usize;
+    let mut members = crate::member_set::MemberSet::with_capacity(hint(count));
+    for _ in 0..count {
+        members.insert_loaded(&read_bytes(r)?)?;
+    }
+    let timed = read_u32_le(r)? as usize;
+    let mut expiries = crate::types::Expiries::with_capacity(hint(timed));
+    let now = crate::types::field_now();
+    for _ in 0..timed {
+        let member = read_bytes(r)?;
+        let at = read_u64_le(r)?;
+        if !members.contains(&member) || expiries.contains_key(&member[..]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a set member deadline without its member",
+            ));
+        }
+        if keep_past || !crate::types::field_due(at, now) {
+            expiries.insert(&member[..], at);
+        } else {
+            members.remove(&member);
+        }
+    }
+    Ok(crate::types::SetInner { members, expiries })
 }
 
 /// A hash's field count, then each field's saved name and its value, in
@@ -883,6 +956,8 @@ pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) ->
             });
             written?;
         }
+
+        ValueRef::SetEx(arc) => write_set_ex(w, &arc.read())?,
 
         ValueRef::SortedSet(arc) => {
             w.write_all(&[TAG_SORTEDSET])?;
@@ -3582,6 +3657,10 @@ fn read_image_body(
                     };
                     KiviDBValue::HashEx(crate::hash_fields::shared_ex(inner))
                 }
+                TAG_SET_EX => KiviDBValue::SetEx(crate::member_set::shared_ex(read_set_ex(
+                    &mut r,
+                    crate::expiry::fields_held(),
+                )?)),
                 TAG_ARRAY => {
                     let mut count_buf = [0u8; 4];
                     r.read_exact(&mut count_buf)?;
@@ -3629,6 +3708,7 @@ fn read_image_body(
             keys_read += 1;
             let has_value = match &value {
                 KiviDBValue::HashEx(hash) => !hash.read().is_empty(),
+                KiviDBValue::SetEx(set) => !set.read().is_empty(),
                 _ => true,
             };
             if keep && has_value && !past_databases {
@@ -5054,8 +5134,10 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
         24 | 25 => rdb_read_hash_with_ttls(r, type_id).map(Some),
         // RDB_TYPE_MODULE_2: a module's value. RedisJSON's is read.
         7 => rdb_read_module_value(r).map(Some),
-        // Redis 8.12's roaring bitmap and its sets with member TTLs.
-        33..=35 => Err(rdb_extensions::unrepresentable(
+        // Redis 8.12's sets whose members have their own TTLs.
+        34 | 35 => rdb_read_set_with_ttls(r, type_id),
+        // Redis 8.12's roaring bitmap.
+        33 => Err(rdb_extensions::unrepresentable(
             rdb_dialect::refuse_redis_type(type_id, None).unwrap_or_default(),
         )),
         unknown => {
@@ -5415,6 +5497,69 @@ fn rdb_read_hash_with_ttls(r: &mut impl Read, type_id: u8) -> io::Result<KiviDBV
         inner.fields.insert_loaded(&field, &value)?;
     }
     Ok(KiviDBValue::HashEx(crate::hash_fields::shared_ex(inner)))
+}
+
+/// A set whose members have their own TTLs (Redis 8.12, `SPEXPIRE`). Both
+/// forms open with the soonest expiry in the set, in milliseconds (0 when
+/// no member has one).
+///
+/// - Type 34, a listpack of member, expiry pairs, each expiry in Unix
+///   milliseconds or 0 for none.
+/// - Type 35, a hash table: the member count, then for each member its TTL
+///   and its bytes. A TTL of 0 is none; any other is the expiry less the
+///   soonest one, plus 1.
+///
+/// Members already past their time are kept with that deadline, as a hash's
+/// fields are (see [`rdb_read_hash_with_ttls`]), for `field_expiry` to
+/// remove. A set none of whose members has a TTL any more stays a set with
+/// member TTLs, as Redis keeps its encoding.
+fn rdb_read_set_with_ttls(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBValue>> {
+    let soonest = rdb_read_millisecond_time(r)?;
+    let mut members: Vec<(Vec<u8>, u64)> = Vec::new();
+    if type_id == 35 {
+        for _ in 0..rdb_read_plain_length(r)? {
+            let ttl = rdb_read_plain_length(r)?;
+            let member = rdb_read_string(r)?;
+            let expires_at = if ttl == 0 {
+                0
+            } else {
+                (ttl - 1)
+                    .checked_add(
+                        u64::try_from(soonest).map_err(|_| rdb_invalid("bad set member expiry"))?,
+                    )
+                    .ok_or_else(|| rdb_invalid("bad set member expiry"))?
+            };
+            members.push((member, expires_at));
+        }
+    } else {
+        let elements = lp_elements(&rdb_read_string(r)?)?;
+        if elements.len() % 2 != 0 {
+            return Err(rdb_invalid("set listpack is not member, TTL pairs"));
+        }
+        let mut lp = LpCursor(elements.iter());
+        while !lp.is_empty() {
+            let member = lp.bytes()?.to_vec();
+            members.push((member, lp.count()?));
+        }
+    }
+    let mut inner = crate::types::SetInner::from_members(
+        crate::member_set::MemberSet::with_capacity(members.len()),
+    );
+    for (member, expires_at) in members {
+        if !inner.members.insert_loaded(&member)? {
+            return Err(rdb_invalid("duplicate set members"));
+        }
+        if expires_at != 0 {
+            inner.expiries.insert(&member, expires_at);
+        }
+    }
+    // Nothing there: no key.
+    if inner.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(KiviDBValue::SetEx(crate::member_set::shared_ex(
+        inner,
+    ))))
 }
 
 /// The name a module ID carries: 9 characters of 6 bits each, then 10 bits of
@@ -7683,6 +7828,7 @@ pub fn serialize_value(value: &KiviDBValue, out: &mut Vec<u8>) -> std::io::Resul
                 out.write_all(&at.to_le_bytes())?;
             }
         }
+        KiviDBValue::SetEx(arc) => write_set_ex(out, &arc.read())?,
     }
     Ok(())
 }
@@ -7870,6 +8016,13 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
                 expiries: exps,
             };
             Some(KiviDBValue::HashEx(crate::hash_fields::shared_ex(inner)))
+        }
+        // A member whose time is up is kept with its deadline, as a hash
+        // field is (see `TAG_HASH_EX` above).
+        TAG_SET_EX => {
+            let mut r = payload;
+            let inner = read_set_ex(&mut r, true).ok()?;
+            Some(KiviDBValue::SetEx(crate::member_set::shared_ex(inner)))
         }
         _ => None,
     }
@@ -8087,6 +8240,82 @@ mod dump_payload_tests {
             assert_eq!(deserialize_value(&native).is_some(), fits, "{len}");
         }
         crate::list_values::set_test_max_element(None);
+    }
+
+    /// A set whose members have deadlines is written under its own tag,
+    /// which a build without set member deadlines refuses ("unknown type
+    /// tag 18"), and comes back with each deadline, in a snapshot entry and
+    /// in a `DUMP` payload. Once no member has one it is written as a plain
+    /// set, which every build reads. A member past its time is dropped on
+    /// load, and kept where the stream removes it (`RESTORE`).
+    #[test]
+    fn a_set_with_member_deadlines_has_its_own_tag_and_comes_back_whole() {
+        let far = 4_102_444_800_000;
+        let mut inner = crate::types::SetInner::default();
+        for member in [&b"a"[..], b"b", b"c", b"old"] {
+            inner.members.insert_bytes(member);
+        }
+        inner.expiries.insert(b"b", far);
+        inner.expiries.insert(b"old", 1);
+        let value = KiviDBValue::SetEx(crate::member_set::shared_ex(inner.clone()));
+        let mut entry = Vec::new();
+        serialize_value(&value, &mut entry).unwrap();
+        assert_eq!(entry[0], TAG_SET_EX);
+        let deadlines = |value: Option<KiviDBValue>| match value {
+            Some(KiviDBValue::SetEx(set)) => {
+                let set = set.read();
+                let mut out: Vec<(Vec<u8>, Option<u64>)> = set
+                    .members
+                    .iter()
+                    .map(|m| {
+                        let m = m.to_vec();
+                        let at = set.deadline(&m);
+                        (m, at)
+                    })
+                    .collect();
+                out.sort();
+                out
+            }
+            other => panic!(
+                "not a set with deadlines: {:?}",
+                other.map(|v| v.type_name())
+            ),
+        };
+        let kept = vec![
+            (b"a".to_vec(), None),
+            (b"b".to_vec(), Some(far)),
+            (b"c".to_vec(), None),
+            (b"old".to_vec(), Some(1)),
+        ];
+        assert_eq!(deadlines(deserialize_value(&entry)), kept);
+        assert_eq!(
+            deadlines(restore_payload(&dump_payload(&value).unwrap())),
+            kept
+        );
+        // A snapshot entry read at startup: the member past its time is
+        // left out.
+        let loaded = read_set_ex(&mut &entry[1..], false).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.deadline(b"b"), Some(far));
+        assert!(!loaded.members.contains(b"old"));
+        // A deadline for a member the set does not have is refused.
+        let mut stray = entry.clone();
+        let at = stray.windows(3).rposition(|w| w == b"old").unwrap();
+        stray[at..at + 3].copy_from_slice(b"new");
+        assert!(deserialize_value(&stray).is_none());
+        // No deadlines left: a plain set.
+        inner.expiries.clear();
+        let mut plain = Vec::new();
+        serialize_value(
+            &KiviDBValue::SetEx(crate::member_set::shared_ex(inner)),
+            &mut plain,
+        )
+        .unwrap();
+        assert_eq!(plain[0], TAG_SET);
+        assert!(matches!(
+            deserialize_value(&plain),
+            Some(KiviDBValue::Set(set)) if set.read().len() == 4
+        ));
     }
 
     #[test]
