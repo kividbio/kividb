@@ -12105,7 +12105,10 @@ mod spill_tests {
             ),
             (b"hash:packed", hash("k", "v"), TAG_HASH),
         ];
-        let tags: Vec<_> = marked.iter().map(|(k, _, tag)| (k.to_vec(), *tag)).collect();
+        let tags: Vec<_> = marked
+            .iter()
+            .map(|(k, _, tag)| (k.to_vec(), *tag))
+            .collect();
         let mut db: HashMap<_, _> = marked
             .into_iter()
             .map(|(key, value, _)| (Key::from(key), value))
@@ -12130,7 +12133,10 @@ mod spill_tests {
             );
         }
         let loaded = load_snapshot_bytes(&image).unwrap();
-        let mut back: Vec<Vec<u8>> = loaded.blessed[0].iter().map(|k| k.as_ref().to_vec()).collect();
+        let mut back: Vec<Vec<u8>> = loaded.blessed[0]
+            .iter()
+            .map(|k| k.as_ref().to_vec())
+            .collect();
         back.sort();
         let mut want: Vec<Vec<u8>> = tags.into_iter().map(|(k, _)| k).collect();
         want.sort();

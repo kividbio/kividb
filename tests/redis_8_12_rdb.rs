@@ -394,10 +394,7 @@ fn assert_blessed(c: &mut Conn) {
         c.cmds(&["BLESS", "GET", "blessed"]),
         Reply::Array(vec![Reply::Bulk(b"NO-EVICT".to_vec())])
     );
-    assert_eq!(
-        c.cmds(&["BLESS", "GET", "plain"]),
-        Reply::Array(Vec::new())
-    );
+    assert_eq!(c.cmds(&["BLESS", "GET", "plain"]), Reply::Array(Vec::new()));
 }
 
 // `RESTORE` of what Redis 8.12.2 `DUMP`ed: each value as the file has it.
