@@ -816,7 +816,9 @@ mod tests {
         let blob = values_payload(&[(0, &[7, 100])]);
         data.push(blob.len() as u8);
         data.extend(&blob);
-        let err = read_bitmap(&mut &data[..], Some("bm"), Some(&mut e)).unwrap_err();
+        let Err(err) = read_bitmap(&mut &data[..], Some("bm"), Some(&mut e)) else {
+            panic!("read");
+        };
         assert!(err.to_string().contains("at the key bm"), "{err}");
         // A template hash counts its names, each time one names them.
         let mut templates = Templates::new();
@@ -830,9 +832,10 @@ mod tests {
         for _ in 0..2 {
             assert!(read_template_hash_ref(&mut &hash[..], 32, &templates, "h", &mut e).is_ok());
         }
-        let err = read_template_hash_ref(&mut &hash[..], 32, &templates, "h3", &mut e)
-            .unwrap_err()
-            .to_string();
+        let Err(err) = read_template_hash_ref(&mut &hash[..], 32, &templates, "h3", &mut e) else {
+            panic!("read");
+        };
+        let err = err.to_string();
         assert!(err.contains("at the key h3"), "{err}");
     }
 
@@ -1016,5 +1019,24 @@ mod tests {
         };
         assert!(sealed(17).is_ok());
         assert!(sealed(15).is_err());
+        // And in a file of Redis 8.10's version: a bitmap, a template.
+        let file = |body: &[u8]| {
+            let mut f = b"REDIS0015".to_vec();
+            f.extend([0xFE, 0]);
+            f.extend(body);
+            f.push(0xFF);
+            f.extend([0u8; 8]);
+            f
+        };
+        let key = [&[33u8][..], &s(b"bm"), &payload[1..]].concat();
+        let Err(err) = super::super::load_redis_rdb_from(&file(&key)[..]) else {
+            panic!("loaded");
+        };
+        assert!(err.to_string().contains("the key bm: RDB type 33"), "{err}");
+        let template = [&[0xF2u8, 1, 1][..], &s(b"a")].concat();
+        let Err(err) = super::super::load_redis_rdb_from(&file(&template)[..]) else {
+            panic!("loaded");
+        };
+        assert!(err.to_string().contains("in a file of RDB version 15"), "{err}");
     }
 }

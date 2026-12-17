@@ -216,9 +216,7 @@ class Replica:
             except TimeoutError:
                 pass
         assert marker in self.buf, "the stream did not come"
-        end = self.buf.index(marker) + len(marker)
-        end = self.buf.index(b"\r\n", end) + 2
-        return self.buf[:end]
+        return self.buf[:self.buf.index(marker) + len(marker)]
 
 
 rep = Replica(port)
@@ -249,7 +247,7 @@ ttl_reply = r.execute_command("HPEXPIREAT", "s:tmplttl", FAR, "FIELDS", 1, "age"
 after = r.object("encoding", "s:tmplttl")
 print("template hash with a field TTL:", before, ttl_reply, after)
 r.set("s:done", "1")
-open(f"{out}/redis-8.12.2-stream.resp", "wb").write(rep.until(b"s:done"))
+open(f"{out}/redis-8.12.2-stream.resp", "wb").write(rep.until(resp("SET", "s:done", "1")))
 
 exp["stream"] = {}
 for key in sorted(k.decode() for k in r.keys("s:*")):
