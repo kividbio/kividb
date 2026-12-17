@@ -1406,7 +1406,7 @@ pub fn room_asked(made: bool) {
 /// a replica, or while writes are paused.
 pub fn bless_set_refused(ctx: &Ctx) -> bool {
     #[cfg(feature = "lua")]
-    if crate::commands::lua::script_refuses_writes() {
+    if crate::commands::script_refuses_writes() {
         refused_in_script(crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed));
         return true;
     }
@@ -1974,7 +1974,7 @@ mod tests {
         assert_eq!(ids(&c.top[..c.len]), [7, 2, 5, 3, 8]);
         assert_eq!(
             c.decide()
-                .map(|(db, key)| (db, crate::key_bytes::text_of(&key).into_owned())),
+                .map(|(db, key, _)| (db, crate::key_bytes::text_of(&key).into_owned())),
             Some((3, "k7".to_string()))
         );
         let kept = KEPT_SPOTS.with(|k| k.get());
