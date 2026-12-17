@@ -1,5 +1,6 @@
 use crate::cpus::BuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Bytes of the records queued for the AOF so far. Counted by whoever
@@ -115,10 +116,46 @@ pub const SNAPSHOT_PATH: &str = "dump.kdb";
 // something on disk, can only do that through `INFO persistence` — and until
 // now that section reported a hardcoded `-1` and no size at all.
 
-/// Wall-clock duration of the last *completed* rewrite, in milliseconds.
-/// `u64::MAX` is the sentinel for "no rewrite has run in this process", which
-/// `INFO` renders as Redis's `-1`.
-static AOF_LAST_REWRITE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Publish a successful rewrite's timings together, after the dump is
+/// installed. A failed attempt changes the status but leaves this sample intact.
+#[derive(Clone, Copy)]
+pub(crate) struct RewriteTimes {
+    pub total: Duration,
+    pub gate: Option<Duration>,
+    pub capture: Duration,
+    pub handoff: Duration,
+    pub workers: usize,
+    pub worker_median: Duration,
+    pub worker_max: Duration,
+}
+
+static LAST_REWRITE: parking_lot::Mutex<Option<RewriteTimes>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn last_rewrite() -> Option<RewriteTimes> {
+    *LAST_REWRITE.lock()
+}
+
+fn worker_times(times: &mut [Duration]) -> (Duration, Duration) {
+    times.sort_unstable();
+    let n = times.len();
+    if n == 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let median = (times[(n - 1) / 2] + times[n / 2]) / 2;
+    (median, times[n - 1])
+}
+
+#[test]
+fn capture_worker_median_and_max() {
+    let us = Duration::from_micros;
+    assert_eq!(worker_times(&mut []), (us(0), us(0)));
+    assert_eq!(worker_times(&mut [us(7)]), (us(7), us(7)));
+    assert_eq!(worker_times(&mut [us(9), us(1), us(4)]), (us(4), us(9)));
+    assert_eq!(
+        worker_times(&mut [us(10), us(6), us(2), us(4)]),
+        (us(5), us(10))
+    );
+}
 
 /// AOF size in bytes immediately after the last rewrite swap — or, if none has
 /// run, the size the writer found at startup.
@@ -153,14 +190,6 @@ pub fn base_size() -> u64 {
 /// Latch the current on-disk size as the new rewrite baseline.
 pub fn record_base_size() {
     AOF_BASE_SIZE.store(current_size(), Ordering::Relaxed);
-}
-
-/// Duration of the last completed rewrite, or `None` if none has run.
-pub fn last_rewrite_duration() -> Option<std::time::Duration> {
-    match AOF_LAST_REWRITE_MS.load(Ordering::Relaxed) {
-        u64::MAX => None,
-        ms => Some(std::time::Duration::from_millis(ms)),
-    }
 }
 
 /// Did the last rewrite attempt succeed? True when none has run yet.
@@ -3342,13 +3371,13 @@ pub fn checkpoint_noting(
     let _active = Active;
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let result = checkpoint_inner(store, index_store, at_cut);
+    let result = checkpoint_inner(store, index_store, at_cut, started);
     // With the AOF on, a checkpoint is its rewrite (#149): these were never
     // set.
     if aof_on {
         AOF_LAST_REWRITE_OK.store(result.is_ok(), Ordering::Relaxed);
-        if result.is_ok() {
-            AOF_LAST_REWRITE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if let Ok(times) = &result {
+            *LAST_REWRITE.lock() = Some(*times);
         }
     }
     if result.is_ok() {
@@ -3357,14 +3386,15 @@ pub fn checkpoint_noting(
             log_describes_dataset();
         }
     }
-    result
+    result.map(|_| ())
 }
 
 fn checkpoint_inner(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     at_cut: &mut dyn FnMut(),
-) -> std::io::Result<()> {
+    rewrite_started: std::time::Instant,
+) -> std::io::Result<RewriteTimes> {
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let generation = next_generation();
     failpoint("checkpoint-cutting");
@@ -3382,7 +3412,9 @@ fn checkpoint_inner(
     let cut = crate::write_gate::cut();
     let started = std::time::Instant::now();
     at_cut();
+    let capturing = std::time::Instant::now();
     let frozen = crate::snapshot::freeze_dataset_for_disk(store, Some(index_store));
+    let captured = std::time::Instant::now();
     let turn_over = match (&frozen, aof_on) {
         (Ok(_), true) => {
             // The new log goes on from the dataset captured: cleared here,
@@ -3393,9 +3425,13 @@ fn checkpoint_inner(
         }
         _ => None,
     };
+    // Only the first part of the handoff holds writes. The returned
+    // closure finishes syncing the log after the gate opens.
+    let handoff = captured.elapsed();
+    let exclusive = cut.is_some();
     drop(cut);
     let held = started.elapsed();
-    let frozen = match frozen {
+    let mut frozen = match frozen {
         Ok(frozen) => frozen,
         Err(e) => {
             // Nothing turned over to the log prepared for it, which holds
@@ -3421,6 +3457,8 @@ fn checkpoint_inner(
         );
     }
 
+    let workers = frozen.worker_times.len();
+    let (worker_median, worker_max) = worker_times(&mut frozen.worker_times);
     let tmp_path = temp_dump_name();
     let written = frozen
         .write_file(&tmp_path)
@@ -3455,7 +3493,15 @@ fn checkpoint_inner(
         dump_saved_without_log();
     }
     failpoint("checkpoint-finished");
-    Ok(())
+    Ok(RewriteTimes {
+        total: rewrite_started.elapsed(),
+        gate: exclusive.then_some(held),
+        capture: captured.duration_since(capturing),
+        handoff,
+        workers,
+        worker_median,
+        worker_max,
+    })
 }
 
 /// The length of a file and a hash of its first and last 64 KiB: enough to

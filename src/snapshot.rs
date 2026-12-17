@@ -6281,6 +6281,8 @@ pub struct FrozenDataset {
     /// For `dump.kdb`: the spill of each capture thread (#825), read back
     /// as the image is written.
     spills: Vec<SpillStream>,
+    /// Time in capture_run per worker slot, summed across nonempty databases.
+    pub(crate) worker_times: Vec<std::time::Duration>,
     /// What the captured time series have of their links.
     series_links: SeriesLinks,
 }
@@ -7050,6 +7052,20 @@ fn freeze(
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
+    freeze_with_threads(store, index_store, with_graphs, spill, threads)
+}
+
+/// Smaller databases give all their shards to one capture worker.
+const PARALLEL_CAPTURE_MIN_KEYS: usize = 100_000;
+
+fn freeze_with_threads(
+    store: &crate::store::Store,
+    index_store: Option<&crate::vector::IndexStore>,
+    with_graphs: bool,
+    spill: Option<&Spill>,
+    threads: usize,
+) -> io::Result<FrozenDataset> {
+    let mut worker_times = Vec::with_capacity(threads);
     let mut dbs = Vec::with_capacity(store.len());
     // What the capture lays out, counted as each thread makes it (#848).
     let mut not_counted = crate::memory_use::NotCounted::default();
@@ -7066,14 +7082,14 @@ fn freeze(
     for db in store.iter() {
         let shards: Vec<_> = db.iter().collect();
         let keys: usize = shards.iter().map(|shard| read_lock!(shard).len()).sum();
-        let per = if keys < 100_000 {
+        let per = if keys < PARALLEL_CAPTURE_MIN_KEYS {
             shards.len().max(1)
         } else {
             shards.len().div_ceil(threads).max(1)
         };
         let failed = &failed;
         let mut streams = spills.iter_mut().enumerate();
-        let parts: Vec<std::io::Result<FrozenPart>> = std::thread::scope(|scope| {
+        let parts: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = shards
                 .chunks(per)
                 .map(|run| {
@@ -7081,11 +7097,12 @@ fn freeze(
                         .zip(streams.next())
                         .map(|(spill, (index, stream))| (spill, index, stream));
                     scope.spawn_released(move || {
+                        let started = std::time::Instant::now();
                         let captured = capture_run(run, out, failed);
                         if captured.is_err() {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        captured
+                        captured.map(|part| (part, started.elapsed()))
                     })
                 })
                 .collect();
@@ -7100,8 +7117,13 @@ fn freeze(
         let mut frozen = FrozenDb::default();
         // The first error that is not another thread stopping for it.
         let mut error: Option<std::io::Error> = None;
-        for part in parts {
-            let part = match part {
+        // Each database starts fresh threads. Match the same shard range
+        // across databases by its slot, independent of completion order.
+        if keys != 0 && parts.len() > worker_times.len() {
+            worker_times.resize(parts.len(), std::time::Duration::ZERO);
+        }
+        for (slot, part) in parts.into_iter().enumerate() {
+            let (part, elapsed) = match part {
                 Ok(part) => part,
                 Err(e) => {
                     if error.as_ref().is_none_or(|first| {
@@ -7113,6 +7135,9 @@ fn freeze(
                     continue;
                 }
             };
+            if keys != 0 {
+                worker_times[slot] += elapsed;
+            }
             not_counted.absorb(part.counted);
             series_links.join(part.series_links);
             frozen.strings.push(part.strings);
@@ -7181,6 +7206,7 @@ fn freeze(
         order_section,
         not_counted,
         spills,
+        worker_times,
         series_links,
     })
 }
@@ -11556,6 +11582,28 @@ mod spill_tests {
             .unwrap()
             .into_payload()
             .unwrap()
+    }
+
+    /// Keep the store unchanged across both captures. Comparing the whole
+    /// image also checks ordering, expiries and the sections after the keys.
+    fn assert_same_capture(store: &store::Store, spill: &Spill, threads: usize) -> usize {
+        let capture = |n| freeze_with_threads(store, None, true, Some(spill), n).unwrap();
+        let serial = capture(1);
+        let expected = serial.into_payload().unwrap();
+        let parallel = capture(threads);
+        let used = parallel.worker_times.len();
+        let actual = parallel.into_payload().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        if let Some(at) = expected.iter().zip(&actual).position(|(a, b)| a != b) {
+            panic!("capture differs at byte {at} with {threads} workers");
+        }
+        used
+    }
+
+    #[test]
+    fn parallel_capture_matches_serial_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(assert_same_capture(&dataset(), &spill(dir.path()), 4), 4);
     }
 
     fn pieces(frozen: &FrozenDataset, db: usize) -> impl Iterator<Item = &Piece> {
