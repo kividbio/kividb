@@ -2869,18 +2869,43 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
     /// whether a slot may hold an inline member, which has no entry.
     #[inline]
     fn walk(&self, inline: bool, mut f: impl FnMut(*mut u8)) {
+        let _: Result<_, std::convert::Infallible> = self.walk_range(inline, None, |slot| {
+            f(slot);
+            Ok(())
+        });
+    }
+
+    /// Number the home groups in walk order, keeping every overflow chain
+    /// with its home. Only the unvisited suffix of the old array is live.
+    #[inline(always)]
+    fn walk_range<E>(
+        &self,
+        inline: bool,
+        range: Option<std::ops::Range<usize>>,
+        mut f: impl FnMut(*mut u8) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut base = 0;
         let old = self
             .rare
             .as_ref()
             .and_then(|rare| rare.old.as_ref())
             .map(|o| (o.array, o.next));
         for (array, from) in [Some((self.main(), 0)), old].into_iter().flatten() {
-            for index in from..array.len().min(from + WALK_AHEAD) {
+            let (from, end) = if let Some(range) = &range {
+                let groups = array.len() - from;
+                let end = from + range.end.saturating_sub(base).min(groups);
+                let start = from + range.start.saturating_sub(base).min(groups);
+                base += groups;
+                (start, end)
+            } else {
+                (from, array.len())
+            };
+            for index in from..end.min(from + WALK_AHEAD) {
                 // SAFETY: a group of the array, as below.
                 unsafe { prefetch_entries(array.group(index), inline) };
             }
-            for index in from..array.len() {
-                if index + WALK_AHEAD < array.len() {
+            for index in from..end {
+                if index + WALK_AHEAD < end {
                     // SAFETY: a group of the array, as below.
                     unsafe { prefetch_entries(array.group(index + WALK_AHEAD), inline) };
                 }
@@ -2893,13 +2918,14 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
                         while mask != 0 {
                             let slot = (*group).slots[first(mask)];
                             mask &= mask - 1;
-                            f(slot);
+                            f(slot)?;
                         }
                         group = (*group).link();
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -3165,11 +3191,34 @@ impl<A: Memory> CollectionTable<Fields, A> {
     #[inline]
     pub fn for_each_field(&self, mut f: impl FnMut(&[u8], &[u8])) {
         self.walk(false, |entry| {
-            // SAFETY: a live entry of the table, unchanged while `self` is
-            // borrowed.
+            // SAFETY: a live entry, unchanged while the table is borrowed.
             let (field, value) = unsafe { field_and_value(entry) };
             f(field, value);
         });
+    }
+
+    /// The end of the group range for a snapshot of this table.
+    pub(crate) fn snapshot_groups(&self) -> usize {
+        self.main().len()
+            + self
+                .rare
+                .as_ref()
+                .and_then(|r| r.old.as_ref())
+                .map_or(0, |old| old.array.len() - old.next)
+    }
+
+    #[inline]
+    pub(crate) fn try_for_each_field_range<E>(
+        &self,
+        range: std::ops::Range<usize>,
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.walk_range(false, Some(range), |entry| {
+            // SAFETY: a live entry of the table, unchanged while `self` is
+            // borrowed.
+            let (field, value) = unsafe { field_and_value(entry) };
+            f(field, value)
+        })
     }
 
     /// Calls `f` with every field whose position is at or after `cursor`, a
@@ -5456,6 +5505,48 @@ mod tests {
         check_set(&table, &model);
         while !table.step_resize(usize::MAX) {}
         check_set(&table, &model);
+    }
+
+    #[test]
+    fn field_ranges_cover_a_resize_in_walk_order() {
+        let mut table = HashT::with_capacity_and_seed(0, 26);
+        for i in 0..10_000u32 {
+            table
+                .insert(&i.to_le_bytes(), &i.to_be_bytes(), None)
+                .unwrap();
+            if i > 200 && table.resizing() {
+                break;
+            }
+        }
+        assert!(table.resizing());
+        let expected: Vec<_> = table
+            .iter()
+            .map(|e| (e.field.to_vec(), e.value.to_vec()))
+            .collect();
+        let groups = table.snapshot_groups();
+        let mut visited = 0;
+        let result = table.try_for_each_field_range(0..groups, |_, _| {
+            visited += 1;
+            if visited == 7 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("cancelled"));
+        assert_eq!(visited, 7);
+        for n in [1, 3, 7, groups + 1] {
+            let mut actual = Vec::new();
+            for i in 0..n {
+                table
+                    .try_for_each_field_range(groups * i / n..groups * (i + 1) / n, |k, v| {
+                        actual.push((k.to_vec(), v.to_vec()));
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(actual, expected);
+        }
     }
 
     /// Writes of every kind to fields a growth has not moved yet.

@@ -84,20 +84,43 @@ def server(binary):
                 proc.wait()
 
 
+def chunk_key(chunk, bucket):
+    """Two CPUs give 16 shards. Mirror store::shard_index_of_bytes."""
+    for suffix in range(256):
+        key = f"s{chunk}-c{bucket}-{suffix}"
+        h = 0xcbf29ce484222325
+        for byte in key.encode():
+            h = ((h ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+        if (h & 15) // 8 == chunk:
+            return key
+    raise RuntimeError("could not place the collection")
+
+
 def load(client, kind, members, buckets):
     for first in range(0, BACKGROUND, 512):
         pairs = [s for i in range(first, first + 512) for s in (f"k{i}", "v")]
         if client.cmd("MSET", *pairs) != "OK":
             raise RuntimeError("failed loading background keys")
+    if buckets == "skew":
+        # Four large keys on one shard worker. The other has the same
+        # member count in 32 keys below either split threshold.
+        collections(client, kind, members, 4, 0)
+        collections(client, kind, members, 32, 1)
+    else:
+        collections(client, kind, members, buckets)
+
+
+def collections(client, kind, members, buckets, chunk=None):
     command = "HSET" if kind == "hash" else "ZADD"
     for bucket in range(buckets):
+        key = f"c{bucket}" if chunk is None else chunk_key(chunk, bucket)
         start, end = (members * i // buckets for i in (bucket, bucket + 1))
         for first in range(start, end, 512):
             args = []
             for i in range(first, min(first + 512, end)):
                 name = f"m{i:016x}"
                 args.extend((name, "v" * 64) if kind == "hash" else (str(i // 8), name))
-            if int(client.cmd(command, f"c{bucket}", *args)) != len(args) // 2:
+            if int(client.cmd(command, key, *args)) != len(args) // 2:
                 raise RuntimeError(f"incomplete {command}")
 
 
@@ -196,24 +219,41 @@ def trial(binary, kind, members, buckets):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
-    parser.add_argument("--cores", type=int, choices=(4, 8), default=4)
-    parser.add_argument("--members", type=int, default=262_144)
-    parser.add_argument("--buckets", type=int, default=256)
+    parser.add_argument("--cores", type=int, choices=(2, 4, 8), default=4)
+    parser.add_argument("--skew", action="store_true",
+                        help="only run the two-CPU layout with four large keys opposite 32 smaller keys")
+    parser.add_argument("--members", type=int, help="members per layout (default: 262144)")
+    parser.add_argument("--buckets", type=int, help="keys in the spread layout (default: 256)")
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    if args.skew and (args.members is not None or args.buckets is not None):
+        parser.error("--skew has fixed sizes, omit --members and --buckets")
+    if args.members is None:
+        args.members = 262_144
+    if args.buckets is None:
+        args.buckets = 256
     if not 1 < args.buckets <= args.members or args.runs < 1:
         parser.error("require 1 < buckets <= members and at least one run")
+    if args.skew and args.cores != 2:
+        parser.error("--skew requires --cores 2")
     allowed = sorted(os.sched_getaffinity(0))
     if len(allowed) < args.cores:
         parser.error("not enough available CPUs")
     os.sched_setaffinity(0, allowed[:args.cores])
     binary = str(args.binary.resolve(strict=True))
     for kind in ("hash", "zset"):
-        for buckets in (1, args.buckets):
-            case = dict(kind=kind, buckets=buckets, members=args.members, cores=args.cores)
+        for buckets in (("skew",) if args.skew else (1, args.buckets)):
+            members = args.members
+            if args.skew:
+                members = 4 * (65_536 if kind == "hash" else 131_072)
+            case = dict(kind=kind, buckets=buckets, members=members, cores=args.cores)
+            if args.skew:
+                case.update(keys_per_chunk=[4, 32], members_per_chunk=members, members=2 * members)
             rows = []
             for run in range(1, args.runs + 1):
-                row = trial(binary, kind, args.members, buckets)
+                row = trial(binary, kind, members, buckets)
+                if args.skew and row["workers"] != 2:
+                    raise RuntimeError("the skew layout requires two capture workers")
                 rows.append(row)
                 print(json.dumps(dict(case, run=run, **row)), flush=True)
             summary = {k: statistics.median(row[k] for row in rows) for k in rows[0]}

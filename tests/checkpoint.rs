@@ -430,6 +430,46 @@ fn a_split_sorted_set_replays_increments_exactly_once() {
     }
 }
 
+/// Start with two full field ranges. A non-idempotent change on each
+/// side of log turnover detects both missing and twice-applied writes.
+#[test]
+fn a_split_hash_replays_increments_exactly_once() {
+    for &io in io_models() {
+        let mut server = Server::start(io, "checkpoint-turned-over");
+        let mut c = server.conn();
+        const N: usize = 65_536;
+        for start in (0..N).step_by(512) {
+            let names: Vec<_> = (start..start + 512).map(|i| format!("f{i}")).collect();
+            let mut args = vec!["HSET", "h"];
+            for field in &names {
+                args.extend([field.as_str(), "0"]);
+            }
+            assert_eq!(c.cmd(&args).i(), 512);
+        }
+        assert_eq!(c.cmd(&["HINCRBY", "h", "f0", "2"]).i(), 2);
+        durable(&mut c);
+        assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED);
+        assert!(server.reached("checkpoint-turned-over.1", LONG));
+        assert_eq!(c.cmd(&["HINCRBY", "h", "f0", "5"]).i(), 7);
+        assert_eq!(c.cmd(&["HINCRBY", "h", "f65535", "3"]).i(), 3);
+        durable(&mut c);
+        server.release("checkpoint-turned-over.1");
+        wait_idle(&mut c);
+        assert_eq!(info_field(&mut c, "aof_last_bgrewrite_status"), "ok");
+        if kividb::cpus::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert_eq!(info_field(&mut c, "aof_last_rewrite_workers"), "2");
+        }
+        drop(c);
+        server.kill();
+
+        let mut c = server.restart();
+        assert_eq!(c.cmd(&["HLEN", "h"]).i(), N as i64);
+        assert_eq!(c.cmd(&["HGET", "h", "f0"]).s(), "7");
+        assert_eq!(c.cmd(&["HGET", "h", "f65535"]).s(), "3");
+        assert_eq!(c.cmd(&["HGET", "h", "f1"]).s(), "0");
+    }
+}
+
 // ── Overlapping checkpoints ───────────────────────────────────────────────────
 
 /// A `BGREWRITEAOF` asked for while one runs used to run beside it, with the

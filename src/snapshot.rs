@@ -17,7 +17,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 
 pub mod blocks;
-mod large_zset;
+mod large_collection;
 mod rdb_dialect;
 pub use rdb_dialect::is_rdb_header;
 mod rdb_extensions;
@@ -6291,7 +6291,7 @@ pub struct FrozenDataset {
     /// For `dump.kdb`: the spill of each capture thread (#825), read back
     /// as the image is written.
     spills: Vec<SpillStream>,
-    /// Time spent on shards and sorted set ranges per worker slot, summed
+    /// Time spent on shards and collection ranges per worker slot, summed
     /// across nonempty databases.
     pub(crate) worker_times: Vec<std::time::Duration>,
     /// What the captured time series have of their links.
@@ -6864,14 +6864,11 @@ impl<'a> SpillingBuf<'a> {
         Ok(())
     }
 
-    /// The part, and the count of what it holds in memory.
-    fn finish(mut self) -> io::Result<(EncodedPart, crate::memory_use::NotCounted)> {
-        if self.spill.is_none() {
-            let pieces = vec![Piece::Held(self.current)];
-            return Ok((EncodedPart { pieces }, self.counted));
-        }
+    /// End an encoded run at a deferred entry or at the end of a shard.
+    /// A short part alone need not start a spill writer.
+    fn end_piece(&mut self) -> io::Result<()> {
         let Some((spill, _, stream)) = &mut self.spill else {
-            unreachable!("handled above");
+            unreachable!("only disk captures have piece boundaries");
         };
         let spilling = stream.writer.is_some();
         if self.current.is_empty() {
@@ -6890,6 +6887,16 @@ impl<'a> SpillingBuf<'a> {
             self.counted.add(rest.capacity());
             self.pieces.push(Piece::Held(rest));
         }
+        Ok(())
+    }
+
+    /// The part, and the count of what it holds in memory.
+    fn finish(mut self) -> io::Result<(EncodedPart, crate::memory_use::NotCounted)> {
+        if self.spill.is_none() {
+            let pieces = vec![Piece::Held(self.current)];
+            return Ok((EncodedPart { pieces }, self.counted));
+        }
+        self.end_piece()?;
         Ok((
             EncodedPart {
                 pieces: self.pieces,
@@ -6979,11 +6986,11 @@ impl<W: Write> Write for CountingWriter<W> {
 }
 
 /// One shard worker's part of the capture. It holds string entries and
-/// sorted sets awaiting rank encoding, copies the probabilistic values
+/// collections awaiting range encoding, copies the probabilistic values
 /// (see [`FrozenDb::sketches`]) and encodes the remaining values. It also
 /// records non-string expiries and tracks memory excluded from eviction.
 struct FrozenPart {
-    zsets: Vec<large_zset::Pending>,
+    deferred: Vec<large_collection::Pending>,
     strings: Vec<store::EntryRef>,
     encoded: EncodedPart,
     sketches: Vec<(Key, crate::sketch::Sketch)>,
@@ -7027,7 +7034,7 @@ pub fn freeze_dataset(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    freeze(store, index_store, false, None)
+    freeze(store, index_store, false, None, false)
 }
 
 /// [`freeze_dataset`] for `dump.kdb`: with the vector indexes' graphs, which
@@ -7040,12 +7047,28 @@ pub fn freeze_dataset_for_disk(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    let dir = if cfg!(test) {
+    freeze(store, index_store, true, Some(&disk_spill()), false)
+}
+
+fn disk_spill() -> Spill {
+    Spill::new(if cfg!(test) {
         std::env::temp_dir()
     } else {
         std::path::PathBuf::from(".")
-    };
-    freeze(store, index_store, true, Some(&Spill::new(dir)))
+    })
+}
+
+/// Only a caller holding the write gate can move work past the shard lock.
+/// Borrow the actual cut so that it outlives the entire capture.
+pub(crate) fn freeze_disk_at_cut(
+    store: &crate::store::Store,
+    index_store: Option<&crate::vector::IndexStore>,
+    cut: Option<&crate::write_gate::CutGuard>,
+) -> std::io::Result<FrozenDataset> {
+    if cut.is_none() {
+        return freeze_dataset_for_disk(store, index_store);
+    }
+    freeze(store, index_store, true, Some(&disk_spill()), true)
 }
 
 fn freeze(
@@ -7053,6 +7076,7 @@ fn freeze(
     index_store: Option<&crate::vector::IndexStore>,
     with_graphs: bool,
     spill: Option<&Spill>,
+    exclusive: bool,
 ) -> std::io::Result<FrozenDataset> {
     // Writes are held for all of this, and it is a pass over every key: it
     // is spread over several threads, a run of shards each, and a key is
@@ -7063,7 +7087,7 @@ fn freeze(
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
-    freeze_with_threads(store, index_store, with_graphs, spill, threads)
+    freeze_with_threads(store, index_store, with_graphs, spill, threads, exclusive)
 }
 
 /// Smaller databases give all their shards to one capture worker.
@@ -7075,10 +7099,9 @@ fn freeze_with_threads(
     with_graphs: bool,
     spill: Option<&Spill>,
     threads: usize,
+    exclusive: bool,
 ) -> io::Result<FrozenDataset> {
-    // A nested SAVE has no exclusive cut. In that case never postpone
-    // reading a sorted set past the point where its shard is unlocked.
-    let split_zsets = threads > 1 && spill.is_some() && !crate::write_gate::held_by_this_thread();
+    let split = exclusive && threads > 1 && spill.is_some();
     let mut worker_times = Vec::with_capacity(threads);
     let mut dbs = Vec::with_capacity(store.len());
     // What the capture lays out, counted as each thread makes it (#848).
@@ -7102,6 +7125,8 @@ fn freeze_with_threads(
             shards.len().div_ceil(threads).max(1)
         };
         let failed = &failed;
+        let scanning = std::sync::atomic::AtomicUsize::new(shards.len().div_ceil(per));
+        let scanning = &scanning;
         let mut streams = spills.iter_mut().enumerate();
         let parts: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = shards
@@ -7112,7 +7137,7 @@ fn freeze_with_threads(
                         .map(|(spill, (index, stream))| (spill, index, stream));
                     scope.spawn_released(move || {
                         let started = std::time::Instant::now();
-                        let captured = capture_run(run, out, failed, split_zsets);
+                        let captured = capture_run(run, out, failed, split.then_some(scanning));
                         if captured.is_err() {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -7156,8 +7181,8 @@ fn freeze_with_threads(
             not_counted.absorb(part.counted);
             series_links.join(part.series_links);
             frozen.strings.push(part.strings);
-            if !part.zsets.is_empty() {
-                pending.push((slot, part.zsets));
+            if !part.deferred.is_empty() {
+                pending.push((slot, part.deferred));
             }
             frozen.encoded.push(part.encoded);
             frozen.sketches.push(part.sketches);
@@ -7169,13 +7194,14 @@ fn freeze_with_threads(
         if let Some(spill) = spill
             && !pending.is_empty()
         {
-            large_zset::finish(
+            large_collection::finish(
                 pending,
                 &mut frozen.encoded,
                 spill,
                 &mut spills,
                 &mut worker_times,
                 &mut not_counted,
+                failed,
             )?;
         }
         dbs.push(frozen);
@@ -7247,11 +7273,16 @@ fn capture_run(
     run: &[&store::Shard],
     spill: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
-    split_zsets: bool,
+    scanning: Option<&std::sync::atomic::AtomicUsize>,
 ) -> std::io::Result<FrozenPart> {
-    let mut zsets = Vec::new();
+    let mut deferred = Vec::new();
     let mut strings = Vec::new();
-    let mut encoded = SpillingBuf::new(spill);
+    let mut spill = spill;
+    let mut encoded = SpillingBuf::new(
+        spill
+            .as_mut()
+            .map(|(config, slot, stream)| (*config, *slot, &mut **stream)),
+    );
     let mut sketches = Vec::new();
     let mut timed = Vec::new();
     let mut counted = crate::memory_use::NotCounted::default();
@@ -7282,8 +7313,19 @@ fn capture_run(
                     counted.set(part_bytes(&strings, &sketches, &timed));
                 }
                 other => {
-                    if split_zsets && let ValueRef::SortedSet(zset) = other {
-                        large_zset::capture(&entry, &zset.read(), &mut encoded, &mut zsets)?;
+                    if scanning.is_some()
+                        && let ValueRef::SortedSet(zset) = other
+                    {
+                        large_collection::sorted_set(
+                            &entry,
+                            &zset.read(),
+                            &mut encoded,
+                            &mut deferred,
+                        )?;
+                    } else if scanning.is_some()
+                        && let ValueRef::Hash(hash) = other
+                    {
+                        large_collection::hash(&entry, &hash.read(), &mut encoded, &mut deferred)?;
                     } else {
                         write_kdb_entry_noting(
                             &mut encoded,
@@ -7302,8 +7344,16 @@ fn capture_run(
     }
     let (encoded, encoded_counted) = encoded.finish()?;
     counted.absorb(encoded_counted);
+    if let Some(scanning) = scanning {
+        scanning.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if deferred.len() > 1
+            && let Some(spill) = spill
+        {
+            large_collection::start_ready(&mut deferred, spill, scanning, failed, &mut counted)?;
+        }
+    }
     Ok(FrozenPart {
-        zsets,
+        deferred,
         strings,
         encoded,
         sketches,
@@ -11620,7 +11670,7 @@ mod spill_tests {
 
     /// The image laid out with no spill.
     fn kept(store: &crate::store::Store) -> Vec<u8> {
-        freeze(store, None, true, None)
+        freeze(store, None, true, None, false)
             .unwrap()
             .into_payload()
             .unwrap()
@@ -11629,7 +11679,7 @@ mod spill_tests {
     /// Keep the store unchanged across both captures. Comparing the whole
     /// image also checks ordering, expiries and the sections after the keys.
     fn assert_same_capture(store: &store::Store, spill: &Spill, threads: usize) -> usize {
-        let capture = |n| freeze_with_threads(store, None, true, Some(spill), n).unwrap();
+        let capture = |n| freeze_with_threads(store, None, true, Some(spill), n, true).unwrap();
         let serial = capture(1);
         let expected = serial.into_payload().unwrap();
         let parallel = capture(threads);
@@ -11693,18 +11743,22 @@ mod spill_tests {
         for i in 0..64 {
             first.insert(Key::from(format!("small:{i}").as_bytes()), hash("k", "v"));
         }
-        let second = HashMap::from([(Key::from(&b"small"[..]), big_zset(23, false))]);
+        let second = HashMap::from([
+            (Key::from(&b"small"[..]), big_zset(23, false)),
+            (Key::from(&b"reused"[..]), big_zset(131_073, false)),
+        ]);
         restore_into_store(vec![first, second], &store);
         restore_expiries_into_store(vec![HashMap::from([(a, until)]), HashMap::new()], &store);
         let spill = spill(dir.path());
         assert_eq!(assert_same_capture(&store, &spill, 4), 3);
         assert_eq!(assert_same_capture(&store, &spill, 2), 2);
-        let capture = |sp| freeze_with_threads(&store, None, true, sp, 4).unwrap();
-        let serial = capture(None);
+        let serial = freeze_dataset_for_disk(&store, None).unwrap();
         assert_eq!(serial.worker_times.len(), 1);
         let nested = {
             let _write = crate::write_gate::enter();
-            capture(Some(&spill))
+            let cut = crate::write_gate::cut();
+            assert!(cut.is_none());
+            freeze_disk_at_cut(&store, None, cut.as_ref()).unwrap()
         };
         assert_eq!(nested.worker_times.len(), 1);
         assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
@@ -11723,7 +11777,7 @@ mod spill_tests {
             stalled: Some(stalled.clone()),
             ..spill(dir.path())
         };
-        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2);
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, true);
         stalled.store(false, Ordering::Release);
         let frozen = frozen.unwrap();
         assert_eq!(frozen.worker_times.len(), 2);
@@ -11736,9 +11790,275 @@ mod spill_tests {
         }
         assert!(frozen.into_payload().unwrap() == kept(&store));
         let bad = spill(&dir.path().join("missing"));
-        let result = freeze_with_threads(&store, None, true, Some(&bad), 2)
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, true)
             .and_then(FrozenDataset::into_payload);
         assert!(result.is_err());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn packed_hashes_match_serial_for_short_and_escaped_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let mut fields = crate::types::HashFields::default();
+        for i in 0..64u8 {
+            fields.insert_bytes(&[b'a', i], &[i; 64]);
+        }
+        fields.insert_bytes(b"", b"");
+        fields.insert_bytes(&[0, 0xff], &[0x80, 0]);
+        assert!(!fields.is_table());
+        let value = KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)));
+        restore_into_store(
+            vec![HashMap::from([(Key::from(&b"packed"[..]), value)])],
+            &store,
+        );
+        for part in [31, 64, 127, 512, 1 << 20] {
+            let config = Spill {
+                part,
+                ..spill(dir.path())
+            };
+            assert_eq!(assert_same_capture(&store, &config, 4), 1);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn hash_pairs_match_on_both_sides_of_the_split_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let mut fields = crate::types::HashFields::table_with_capacity(65_536);
+        for i in 0..128u8 {
+            let len = [0, 1, 7, 31, 47, 48, 49, 64, 256, 513][usize::from(i) % 10];
+            fields.insert_bytes(&[i, 0, 255], &vec![i; len]);
+        }
+        fields.insert_bytes(b"", b"");
+        fields.insert_bytes(b"ascii", b"short");
+        for n in 0..65_405u32 {
+            fields.insert_bytes(&n.to_be_bytes(), &n.to_le_bytes());
+        }
+        assert_eq!(fields.len(), 65_535);
+        let fields = Arc::new(parking_lot::RwLock::new(fields));
+        let value = KiviDBValue::Hash(fields.clone());
+        restore_into_store(
+            vec![HashMap::from([(Key::from(&b"pairs"[..]), value)])],
+            &store,
+        );
+        let config = Spill {
+            part: 4093,
+            ..spill(dir.path())
+        };
+        assert_eq!(assert_same_capture(&store, &config, 4), 1);
+        fields.write().insert_bytes(b"one-more", b"");
+        for part in [4093, 4096, 1 << 20] {
+            let config = Spill {
+                part,
+                ..spill(dir.path())
+            };
+            assert_eq!(assert_same_capture(&store, &config, 4), 2);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    fn big_hash(n: u32) -> KiviDBValue {
+        let mut fields = crate::types::HashFields::with_capacity(n as usize);
+        for i in 0..n {
+            fields.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+        }
+        KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)))
+    }
+
+    #[test]
+    fn split_hashes_keep_their_place_in_a_small_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(2);
+        let a = Key::from(&b"large:a"[..]);
+        let until = unix_ms_now() + 3_600_000;
+        let mut first = HashMap::from([
+            (a.clone(), big_hash(196_609)),
+            (Key::from(&b"large:b"[..]), big_hash(131_072)),
+            (Key::from(&b"large:c"[..]), big_hash(131_073)),
+        ]);
+        for i in 0..64 {
+            first.insert(Key::from(format!("small:{i}").as_bytes()), hash("k", "v"));
+        }
+        let mut timed = crate::types::HashInner::new();
+        timed.fields.insert_bytes("f", b"v");
+        timed.expiries.insert("f", until);
+        first.insert(
+            Key::from(&b"timed"[..]),
+            KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(timed))),
+        );
+        restore_into_store(vec![first, HashMap::new()], &store);
+        restore_expiries_into_store(vec![HashMap::from([(a, until)]), HashMap::new()], &store);
+        let spill = spill(dir.path());
+        // Three hashes can use three streams, but the spare slot is
+        // reserved for the spill writers on this four-slot capture.
+        assert_eq!(assert_same_capture(&store, &spill, 4), 3);
+        assert_eq!(assert_same_capture(&store, &spill, 3), 3);
+        assert_eq!(assert_same_capture(&store, &spill, 2), 2);
+        // No proof of a cut: a disk image must stay on its shard worker.
+        let unsplit = freeze_with_threads(&store, None, true, Some(&spill), 4, false).unwrap();
+        assert_eq!(unsplit.worker_times.len(), 1);
+        assert!(unsplit.into_payload().unwrap() == kept(&store));
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_hash_spills_with_a_slow_or_failing_writer() {
+        let store = store::new_store(1);
+        let db = HashMap::from([(Key::from(&b"one"[..]), big_hash(131_072))]);
+        restore_into_store(vec![db], &store);
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let slow = Spill {
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, true);
+        stalled.store(false, Ordering::Release);
+        let frozen = frozen.unwrap();
+        assert_eq!(frozen.worker_times.len(), 2);
+        assert!(pieces(&frozen, 0).any(|piece| matches!(piece, Piece::Held(_))));
+        for slot in 0..2 {
+            assert!(
+                pieces(&frozen, 0)
+                    .any(|p| matches!(p, Piece::Spilled { stream, .. } if *stream == slot))
+            );
+        }
+        assert!(frozen.into_payload().unwrap() == kept(&store));
+        let bad = spill(&dir.path().join("missing"));
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, true)
+            .and_then(FrozenDataset::into_payload);
+        assert!(result.is_err());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn cancelled_collection_ranges_never_start_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(1);
+        let key = Key::from(&b"cancel"[..]);
+        let shard = store::shard_index(store[0].len(), "cancel");
+        restore_into_store(vec![HashMap::from([(key, big_hash(196_608))])], &store);
+        assert_eq!(assert_same_capture(&store, &config, 4), 3);
+        let failed = AtomicBool::new(false);
+        let scanning = std::sync::atomic::AtomicUsize::new(1);
+        let mut streams = [SpillStream::default(), SpillStream::default()];
+        let mut part = capture_run(
+            &[&store[0][shard]],
+            Some((&config, 0, &mut streams[0])),
+            &failed,
+            Some(&scanning),
+        )
+        .unwrap();
+        assert_eq!(part.deferred.len(), 1);
+        failed.store(true, Ordering::Relaxed);
+        let error = large_collection::finish(
+            vec![(0, part.deferred)],
+            &mut [part.encoded],
+            &config,
+            &mut streams,
+            &mut Vec::new(),
+            &mut part.counted,
+            &failed,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(streams.iter().all(|stream| stream.writer.is_none()));
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_short_piece_before_a_range_needs_no_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        let mut stream = SpillStream::default();
+        let mut out = SpillingBuf::new(Some((&spill, 0, &mut stream)));
+        out.write_all(b"small").unwrap();
+        out.end_piece().unwrap();
+        out.write_all(b"tail").unwrap();
+        let (encoded, mut counted) = out.finish().unwrap();
+        assert!(stream.writer.is_none());
+        assert_eq!(stream.buffers, 0);
+        let mut bytes = Vec::new();
+        encoded
+            .write_to(&mut bytes, &mut [stream], &mut counted, &mut Vec::new())
+            .unwrap();
+        assert_eq!(bytes, b"smalltail");
+        assert_eq!(counted.bytes(), 0);
+    }
+
+    #[test]
+    fn mixed_batches_keep_spilled_neighbors_and_early_results_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(1);
+        let mut db = HashMap::new();
+        let mut names = (0u32..)
+            .map(|i| format!("key:{i}"))
+            .filter(|key| store::shard_index(store[0].len(), key) == 0);
+        for i in 0..5 {
+            let key = Key::from(names.next().unwrap().as_bytes());
+            db.insert(
+                key,
+                match i {
+                    0 => big_hash(131_072),
+                    2 => big_hash(65_537),
+                    _ => big_zset(131_073, true),
+                },
+            );
+        }
+        for name in names.take(12) {
+            db.insert(
+                Key::from(name.as_bytes()),
+                hash("k", &"v".repeat(config.part + 7)),
+            );
+        }
+        restore_into_store(vec![db], &store);
+        let run = [&store[0][0]];
+        let failed = AtomicBool::new(false);
+        // Simulate the last worker and a worker whose peer is still scanning.
+        let capture = |scanners| {
+            let scanning = std::sync::atomic::AtomicUsize::new(scanners);
+            let mut streams = [SpillStream::default(), SpillStream::default()];
+            let mut part = capture_run(
+                &run,
+                Some((&config, 0, &mut streams[0])),
+                &failed,
+                (scanners > 0).then_some(&scanning),
+            )
+            .unwrap();
+            let early = part.deferred.iter().filter(|item| item.is_ready()).count();
+            assert_eq!(early, if scanners == 2 { 4 } else { 0 });
+            assert_eq!(part.deferred.len(), if scanners == 0 { 0 } else { 5 });
+            let mut encoded = [part.encoded];
+            if !part.deferred.is_empty() {
+                large_collection::finish(
+                    vec![(0, part.deferred)],
+                    &mut encoded,
+                    &config,
+                    &mut streams,
+                    &mut Vec::new(),
+                    &mut part.counted,
+                    &failed,
+                )
+                .unwrap();
+            }
+            for stream in &mut streams {
+                stream.captured(&config);
+            }
+            let [output] = encoded;
+            let mut bytes = Vec::new();
+            output
+                .write_to(&mut bytes, &mut streams, &mut part.counted, &mut Vec::new())
+                .unwrap();
+            bytes
+        };
+        let expected = capture(0);
+        assert!(capture(1) == expected);
+        assert!(capture(2) == expected);
         assert_eq!(listing(dir.path()), 0);
     }
 
@@ -11762,7 +12082,7 @@ mod spill_tests {
         let store = dataset();
         let dir = tempfile::tempdir().unwrap();
         let spill = spill(dir.path());
-        let spilling = freeze(&store, None, true, Some(&spill)).unwrap();
+        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
         let threads = crate::cpus::available_parallelism()
             .map_or(1, |n| n.get())
             .clamp(1, 8);
@@ -11813,7 +12133,7 @@ mod spill_tests {
             stalled: Some(stalled.clone()),
             ..spill(dir.path())
         };
-        let spilling = freeze(&store, None, true, Some(&spill)).unwrap();
+        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
         let (mut held, mut spilled) = (0, 0);
         for db in 0..3 {
             for piece in pieces(&spilling, db) {
@@ -11844,7 +12164,7 @@ mod spill_tests {
             named: true,
             ..spill(dir.path())
         };
-        let spilling = freeze(&store, None, true, Some(&spill)).unwrap();
+        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
         let image = spilling.into_payload().unwrap();
         assert!(image == kept(&store), "the images differ");
         assert_eq!(listing(dir.path()), 0);
@@ -11858,7 +12178,7 @@ mod spill_tests {
         use std::os::unix::fs::FileExt;
         let store = dataset();
         let dir = tempfile::tempdir().unwrap();
-        let mut spilling = freeze(&store, None, true, Some(&spill(dir.path()))).unwrap();
+        let mut spilling = freeze(&store, None, true, Some(&spill(dir.path())), true).unwrap();
         let written = spilling.spills[0].file().unwrap();
         let mut byte = [0u8; 1];
         written.file.read_exact_at(&mut byte, 100).unwrap();
@@ -11878,7 +12198,8 @@ mod spill_tests {
             waits: false,
             ..spill(&dir.path().join("not-there"))
         };
-        let image = freeze(&store, None, true, Some(&spill)).and_then(FrozenDataset::into_payload);
+        let image =
+            freeze(&store, None, true, Some(&spill), true).and_then(FrozenDataset::into_payload);
         assert!(image.is_err());
         assert_eq!(listing(dir.path()), 0);
     }
