@@ -419,9 +419,20 @@ fn restore_reads_8_12_payloads() {
 // sends (as a redis:8.12.2 master sent them): `BITCONVERT` before the
 // `SETBIT` that converted a key, `BITCONVERT` of a key that is not there (an
 // empty bitmap), `BITROAROP` for a `BITOP` over strings, and the `RESTORE`
-// that carries an `HIMPORT`. Each is applied, and the link stays up.
+// that carries an `HIMPORT`. Each is applied, and the link stays up, with
+// either I/O model.
 #[test]
 fn a_replica_follows_an_8_12_master_through_its_bitmap_commands() {
+    replica_follows_an_8_12_master("tokio");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replica_follows_an_8_12_master_through_its_bitmap_commands_uring() {
+    replica_follows_an_8_12_master("uring");
+}
+
+fn replica_follows_an_8_12_master(io_model: &str) {
     let want = expected();
     let himport = from_hex(want["dumps"]["tmpl:alice"].as_str().unwrap());
     let mut stream: Vec<Vec<&[u8]>> = vec![
@@ -464,7 +475,12 @@ fn a_replica_follows_an_8_12_master_through_its_bitmap_commands() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
-    let (child, port) = common::start_verified(|port| kividb(&path, port).spawn().unwrap());
+    let (child, port) = common::start_verified(|port| {
+        kividb(&path, port)
+            .args(["--io-model", io_model])
+            .spawn()
+            .unwrap()
+    });
     let _replica = Server(child);
     let mut c = Conn::connect(port);
     assert_eq!(
