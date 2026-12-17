@@ -1132,7 +1132,7 @@ fn evict(
     if hooks & CHOSEN_SLOWLY != 0 {
         // Chosen, not yet taken: a test's other clients change the key
         // meanwhile.
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_secs(8));
     }
     // Not a key a script that runs beside others holds, or has its turn
     // for: left as if gone, and another chosen. Its turn held until it has

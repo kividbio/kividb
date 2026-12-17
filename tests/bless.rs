@@ -886,7 +886,7 @@ fn blessed_keys_are_not_evicted_under_io_uring() {
     blessed_keys_survive_on("allkeys-lru", false, "uring");
 }
 
-/// A server with the failpoint that holds eviction two seconds between
+/// A server with the failpoint that holds eviction eight seconds between
 /// choosing a key and taking it (`eviction-chosen-slowly`), one key `victim`
 /// (with a time to live if `ttl`), and `maxmemory` a little under what is in
 /// use, then `policy`; and a write sent on its own connection, which evicts,
@@ -932,7 +932,7 @@ fn victim_chosen(policy: &str, ttl: bool) -> (Server, std::thread::JoinHandle<V>
     let port = server.port;
     let writer = std::thread::spawn(move || Conn::connect(port).cmd(&["SET", "new", "v"]));
     // `spare` gone (actively expired), the write's eviction still waiting.
-    std::thread::sleep(Duration::from_millis(1600).saturating_sub(written.elapsed()));
+    std::thread::sleep(Duration::from_millis(3000).saturating_sub(written.elapsed()));
     (server, writer)
 }
 
