@@ -9,6 +9,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **AOF checkpoint timings in `INFO persistence` (#1216).** The
+  `aof_last_rewrite_*` fields show how long the last successful rewrite
+  holds writes, captures the dataset and switches logs. They also report
+  the number of capture workers and their median and longest capture
+  times. `scripts/bench_rewrite_probe.py` measures write latency before,
+  during and after a rewrite with the same hash fields or sorted set
+  members in one key or spread across many keys.
 - **`BITRANGEINTARRAY`, from Redis 8.12 (#1108).** `BITRANGEINTARRAY key
   start end [BYTE|BIT] [LIMIT count] [ZEROS]` returns the offsets of the set
   bits in a range of a string, or of the clear bits with `ZEROS`. The range is

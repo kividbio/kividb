@@ -6910,6 +6910,9 @@ fn freeze(
     freeze_with_threads(store, index_store, with_graphs, spill, threads)
 }
 
+/// Smaller databases give all their shards to one capture worker.
+const PARALLEL_CAPTURE_MIN_KEYS: usize = 100_000;
+
 fn freeze_with_threads(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
@@ -6934,7 +6937,7 @@ fn freeze_with_threads(
     for db in store.iter() {
         let shards: Vec<_> = db.iter().collect();
         let keys: usize = shards.iter().map(|shard| read_lock!(shard).len()).sum();
-        let per = if keys < 100_000 {
+        let per = if keys < PARALLEL_CAPTURE_MIN_KEYS {
             shards.len().max(1)
         } else {
             shards.len().div_ceil(threads).max(1)

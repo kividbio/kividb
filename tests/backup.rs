@@ -707,7 +707,7 @@ fn lastsave_starts_at_the_start_and_moves_with_every_save() {
     let capture = persistence_field(&mut c, "aof_last_rewrite_capture_us");
     let handoff = persistence_field(&mut c, "aof_last_rewrite_handoff_us");
     assert!(capture >= 0 && handoff >= 0 && gate >= capture + handoff);
-    // Just one key, so only one capture worker.
+    // One key is below snapshot::PARALLEL_CAPTURE_MIN_KEYS.
     assert_eq!(persistence_field(&mut c, "aof_last_rewrite_workers"), 1);
     let median = persistence_field(&mut c, "aof_last_rewrite_worker_median_us");
     let max = persistence_field(&mut c, "aof_last_rewrite_worker_max_us");

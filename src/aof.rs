@@ -192,12 +192,6 @@ pub fn record_base_size() {
     AOF_BASE_SIZE.store(current_size(), Ordering::Relaxed);
 }
 
-/// Duration of the last completed rewrite, or `None` if none has run.
-#[allow(dead_code)] // Public library API. INFO reads the entire sample in one go.
-pub fn last_rewrite_duration() -> Option<std::time::Duration> {
-    last_rewrite().map(|t| Duration::from_millis(t.total.as_millis() as u64))
-}
-
 /// Did the last rewrite attempt succeed? True when none has run yet.
 pub fn last_rewrite_ok() -> bool {
     AOF_LAST_REWRITE_OK.load(Ordering::Relaxed)
