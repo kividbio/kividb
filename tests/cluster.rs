@@ -3646,9 +3646,7 @@ fn a_node_whose_nodes_conf_lists_fewer_masters_counts_the_reported_ones() {
     assert!(r.is_ok(), "{r:?}");
     let replica_id = replica.id();
     let followed = wait_until_or(Duration::from_secs(30), || {
-        replica.is_master()
-            && nodes[0].my_row()[3] == replica_id
-            && other.my_row()[3] == replica_id
+        replica.is_master() && nodes[0].my_row()[3] == replica_id && other.my_row()[3] == replica_id
     });
     assert!(
         followed,
