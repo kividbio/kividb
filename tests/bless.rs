@@ -886,17 +886,24 @@ fn blessed_keys_are_not_evicted_under_io_uring() {
     blessed_keys_survive_on("allkeys-lru", false, "uring");
 }
 
-/// A server with `policy`, the failpoint that holds eviction half a second
-/// between choosing a key and taking it (`eviction-chosen-slowly`), one key
-/// `victim` (with a time to live if `ttl`) and marked keys beside it, and
-/// `maxmemory` a little under what is in use: the next write evicts, and
-/// the only key it can choose is `victim`.
-fn victim_chosen(policy: &str, ttl: bool) -> Server {
+/// A server with the failpoint that holds eviction two seconds between
+/// choosing a key and taking it (`eviction-chosen-slowly`), one key `victim`
+/// (with a time to live if `ttl`), marked keys beside it, and `maxmemory` a
+/// little under what is in use, then `policy`; and a write sent on its own
+/// connection, which evicts, and whose only key to choose is `victim`.
+///
+/// Any command sent while memory is over the limit makes room first, and
+/// would choose `victim` too. So a marked key, `spare`, larger than what
+/// memory is over by, expires a second after it is written: once it has
+/// gone memory is under the limit, and the test's own command changes
+/// `victim` while the write's eviction still waits. Returns the server and
+/// the write's thread, once `spare` has expired.
+fn victim_chosen(policy: &str, ttl: bool) -> (Server, std::thread::JoinHandle<V>) {
     let server = Server::start_env(
         tempfile::tempdir().unwrap().keep(),
         &[
             "--maxmemory-policy",
-            policy,
+            "noeviction",
             "--repl-backlog-size",
             "1048576",
         ],
@@ -916,30 +923,29 @@ fn victim_chosen(policy: &str, ttl: bool) -> Server {
         c.cmd(&["SET", "victim", &big])
     };
     assert!(set.ok());
+    let spare = "s".repeat(400_000);
+    let written = std::time::Instant::now();
+    assert!(c.cmd(&["SET", "spare", &spare, "PX", "1000"]).ok());
+    assert_eq!(c.cmd(&["BLESS", "SET", "spare", "NO-EVICT"]).i(), 1);
     let limit = c.counted() - 50_000;
+    // Under `noeviction` setting the limit evicts nothing.
     assert!(
         c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
             .ok()
     );
-    server
-}
-
-/// A write that evicts, sent on its own connection: its reply, once the
-/// eviction held by the failpoint is over.
-fn write_that_evicts(server: &Server) -> std::thread::JoinHandle<V> {
+    assert!(c.cmd(&["CONFIG", "SET", "maxmemory-policy", policy]).ok());
     let port = server.port;
-    let handle = std::thread::spawn(move || Conn::connect(port).cmd(&["SET", "new", "v"]));
-    // The write has chosen `victim` and waits before taking it.
-    std::thread::sleep(Duration::from_millis(150));
-    handle
+    let writer = std::thread::spawn(move || Conn::connect(port).cmd(&["SET", "new", "v"]));
+    // `spare` gone (actively expired), the write's eviction still waiting.
+    std::thread::sleep(Duration::from_millis(1600).saturating_sub(written.elapsed()));
+    (server, writer)
 }
 
 /// Eviction removes a key only if it is still the entry it chose, unmarked:
 /// a key marked between being chosen and being taken stays.
 #[test]
 fn a_key_marked_after_eviction_chose_it_stays() {
-    let server = victim_chosen("allkeys-lru", false);
-    let writer = write_that_evicts(&server);
+    let (server, writer) = victim_chosen("allkeys-lru", false);
     let mut c = server.conn();
     assert_eq!(c.cmd(&["BLESS", "SET", "victim", "NO-EVICT"]).i(), 1);
     let reply = writer.join().unwrap();
@@ -951,15 +957,14 @@ fn a_key_marked_after_eviction_chose_it_stays() {
 
 /// Under a volatile policy eviction removes a key only if it still has a
 /// time to live: one made persistent between being chosen and being taken
-/// stays, and with no other key with a time to live the write is refused.
+/// stays.
 #[test]
 fn a_key_persisted_after_a_volatile_policy_chose_it_stays() {
-    let server = victim_chosen("volatile-lru", true);
-    let writer = write_that_evicts(&server);
+    let (server, writer) = victim_chosen("volatile-lru", true);
     let mut c = server.conn();
     assert_eq!(c.cmd(&["PERSIST", "victim"]).i(), 1);
     let reply = writer.join().unwrap();
-    assert!(reply.err().starts_with("OOM"), "{reply:?}");
+    assert!(reply.ok(), "{reply:?}");
     assert_eq!(c.cmd(&["EXISTS", "victim"]).i(), 1);
     assert_eq!(c.cmd(&["TTL", "victim"]).i(), -1);
     assert_eq!(c.info_i("stats", "evicted_keys"), 0);
