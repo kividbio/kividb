@@ -888,9 +888,10 @@ fn blessed_keys_are_not_evicted_under_io_uring() {
 
 /// A server with the failpoint that holds eviction two seconds between
 /// choosing a key and taking it (`eviction-chosen-slowly`), one key `victim`
-/// (with a time to live if `ttl`), marked keys beside it, and `maxmemory` a
-/// little under what is in use, then `policy`; and a write sent on its own
-/// connection, which evicts, and whose only key to choose is `victim`.
+/// (with a time to live if `ttl`), and `maxmemory` a little under what is in
+/// use, then `policy`; and a write sent on its own connection, which evicts,
+/// and whose only key to choose is `victim` (the other key, `spare`, is
+/// marked): every sample finds it.
 ///
 /// Any command sent while memory is over the limit makes room first, and
 /// would choose `victim` too. So a marked key, `spare`, larger than what
@@ -910,12 +911,6 @@ fn victim_chosen(policy: &str, ttl: bool) -> (Server, std::thread::JoinHandle<V>
         &[("KIVIDB_TEST_FAILPOINTS", "eviction-chosen-slowly")],
     );
     let mut c = server.conn();
-    let value = value();
-    for i in 0..200 {
-        let key = format!("b{i}");
-        assert!(c.cmd(&["SET", &key, &value]).ok());
-        assert_eq!(c.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).i(), 1);
-    }
     let big = "x".repeat(200_000);
     let set = if ttl {
         c.cmd(&["SET", "victim", &big, "EX", "100000"])
