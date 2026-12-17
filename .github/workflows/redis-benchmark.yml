@@ -70,8 +70,8 @@ concurrency:
 
 jobs:
   benchmark:
-    # Pinned: packages.redis.io has no Redis for a new Ubuntu until some time
-    # after it ships, and ubuntu-latest moves to it on its own.
+    # Pinned: the cached Redis build is for this image, and ubuntu-latest
+    # moves to a new one on its own.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -82,41 +82,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Redis 8.10.2 from packages.redis.io, as vector-benchmark.yml does.
-      # Ubuntu's own redis-server is 7.0, which is not the Redis KiviDB is
-      # compared with anywhere else (it reports itself as 8.10). Pinned: do not
-      # float on whatever the repo's latest is on a given day.
+      # Redis 8.10.2, built from its source at the release tag on GitHub and
+      # checked against a recorded SHA-256, so the job depends on no package
+      # repository or signing key being reachable. Ubuntu's own redis-server
+      # is 7.0, which is not the Redis KiviDB is compared with anywhere else
+      # (it reports itself as 8.10). Pinned: one version, one archive.
+      # The build is cached: a run that finds it compiles nothing.
+      - name: Cache the Redis 8.10.2 build
+        id: redis-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/redis-bin
+          key: redis-8.10.2-src-541a374b-${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04
+
+      - name: Build redis-benchmark and redis-server (Redis 8.10.2)
+        if: steps.redis-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        env:
+          REDIS_VERSION: "8.10.2"
+          REDIS_SHA256: "541a374b753a8405683dd88560465791acc98cf09445ef10ec1bd286904273e8"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o redis.tar.gz \
+            "https://github.com/redis/redis/archive/refs/tags/${REDIS_VERSION}.tar.gz"
+          echo "${REDIS_SHA256}  redis.tar.gz" | sha256sum -c -
+          tar xzf redis.tar.gz
+          make -C "redis-${REDIS_VERSION}" -j"$(nproc)" BUILD_TLS=no
+          mkdir -p /tmp/redis-bin
+          cp "redis-${REDIS_VERSION}/src/redis-server" "redis-${REDIS_VERSION}/src/redis-benchmark" \
+            "redis-${REDIS_VERSION}/src/redis-cli" /tmp/redis-bin/
+
       - name: Install redis-benchmark and redis-server (Redis 8.10.2)
-        timeout-minutes: 10
         env:
           REDIS_VERSION: "8.10.2"
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ca-certificates curl gnupg lsb-release
-          curl -fsSL https://packages.redis.io/gpg \
-            | sudo gpg --yes --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] \
-            https://packages.redis.io/deb $(lsb_release -cs) main" \
-            | sudo tee /etc/apt/sources.list.d/redis.list
-          sudo apt-get update -qq
-          deb=$(apt-cache madison redis-server | awk -v v="$REDIS_VERSION" '$3 ~ (":" v "-") {print $3; exit}')
-          if [[ -z "$deb" ]]; then
-            echo "::error::packages.redis.io has no redis-server $REDIS_VERSION for $(lsb_release -cs)" >&2
-            apt-cache madison redis-server >&2
-            exit 1
-          fi
-          sudo apt-get install -y -qq --allow-downgrades \
-            "redis=$deb" "redis-server=$deb" "redis-tools=$deb"
+          sudo install -m 0755 /tmp/redis-bin/redis-server /tmp/redis-bin/redis-benchmark \
+            /tmp/redis-bin/redis-cli /usr/local/bin/
           redis-benchmark --version
           redis-server --version
           redis-server --version | grep -q "v=$REDIS_VERSION " \
             || { echo "::error::expected Redis $REDIS_VERSION" >&2; exit 1; }
-          # Installing redis-server starts it as a service on the default port;
-          # stop it so the benchmark controls its own instance on :7777 and
-          # nothing else is competing for CPU during a run.
-          sudo systemctl stop redis-server 2>/dev/null || true
-          sudo service redis-server stop 2>/dev/null || true
 
       - uses: dtolnay/rust-toolchain@stable
 
