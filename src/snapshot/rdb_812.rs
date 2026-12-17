@@ -14,6 +14,14 @@
 //!
 //! Every length in the data is checked against the bytes there before room
 //! is made for it, and a payload that does not read whole is refused.
+//!
+//! Two of these take far more room here than in the bytes they come in: a
+//! roaring bitmap, which KiviDB keeps at its whole length (a few KB of
+//! sparse bitmap can say 512 MiB), and a template hash, which keeps its
+//! template's names itself (one 100 MB name in 10,000 six-byte hashes is
+//! about 1 TB from a 400 KB file). A `RESTORE` asks for room for a bitmap
+//! as a sketch does (`sketch::room::declared`); a file or a full sync
+//! counts what they come to ([`Expansion`]) and is refused past its bound.
 
 use super::{
     hint, lp_elements, rdb_invalid, rdb_read_length, rdb_read_plain_length, rdb_read_string,
@@ -23,6 +31,29 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::sync::Arc;
 
+/// The first RDB version Redis writes this module's types and opcodes in
+/// (and the sets whose members have their own TTLs, types 34 and 35):
+/// Redis 8.10 writes 15 and has none of them. Data of an older version
+/// that holds one is not Redis's, and is refused: under RDB 11 and older,
+/// Dragonfly numbers types of its own into the same range.
+pub(super) const FIRST_VERSION: u16 = 16;
+
+/// Whether Redis writes this module's types and opcodes in RDB `version`.
+pub(super) fn written(version: u16) -> bool {
+    version >= FIRST_VERSION
+}
+
+/// Why type `type_id` is refused in Redis data of RDB `version`: one of
+/// Redis 8.12's (28 to 35) in a version before it.
+pub(super) fn refuse_type(type_id: u8, version: u16) -> Option<String> {
+    ((28..=35).contains(&type_id) && !written(version)).then(|| {
+        format!(
+            "RDB type {type_id}, which Redis writes from RDB version {FIRST_VERSION} on, in \
+             data of RDB version {version}"
+        )
+    })
+}
+
 /// The longest string KiviDB holds (Redis's default `proto-max-bulk-len`):
 /// a bitmap longer than this is refused, not made.
 pub(super) const BITMAP_MAX_BYTES: u64 = 512 << 20;
@@ -30,10 +61,21 @@ pub(super) const BITMAP_MAX_BYTES: u64 = 512 << 20;
 /// RDB type 33: the bitmap's length in bytes, then one RDB string holding
 /// its set bits in the 64-bit roaring portable format (RoaringFormatSpec).
 /// `key` names it in a refusal, when known.
-pub(super) fn read_bitmap(r: &mut impl Read, key: Option<&str>) -> io::Result<KiviDBValue> {
+/// In a file or a full sync, `expansion` counts its length.
+pub(super) fn read_bitmap(
+    r: &mut impl Read,
+    key: Option<&str>,
+    expansion: Option<&mut Expansion>,
+) -> io::Result<KiviDBValue> {
     let byte_len = rdb_read_plain_length(r)?;
     if let Some(why) = too_long(byte_len, key) {
         return Err(super::rdb_extensions::unrepresentable(why));
+    }
+    // Room for the whole length, before any of it is made: a client's
+    // `RESTORE` is held to `maxmemory` by it.
+    crate::sketch::room::declared(byte_len)?;
+    if let Some(expansion) = expansion {
+        expansion.add(byte_len, key.unwrap_or_default())?;
     }
     let blob = rdb_read_string(r)?;
     let bytes = bitmap_bytes(byte_len as usize, &blob)?;
@@ -50,6 +92,74 @@ fn too_long(byte_len: u64, key: Option<&str>) -> Option<String> {
              string holds"
         )
     })
+}
+
+/// What a file or a full sync's bitmaps and template hashes come to here,
+/// beyond the bytes they are read from, and the bound past which the load is
+/// refused: `maxmemory` when it is set, as the data could not stay under it
+/// anyway. Without it, the memory this machine has: nothing else holds a
+/// load back, a load past it can only end with the process killed, and
+/// refusing there never refuses one that could have fit.
+pub(super) struct Expansion {
+    total: u64,
+    limit: u64,
+    /// What `limit` is, for the refusal.
+    of: &'static str,
+}
+
+impl Expansion {
+    pub(super) fn new() -> Expansion {
+        let maxmemory = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) as u64;
+        if maxmemory != 0 {
+            return Expansion {
+                total: 0,
+                limit: maxmemory,
+                of: "maxmemory",
+            };
+        }
+        Expansion {
+            total: 0,
+            limit: machine_memory(),
+            of: "the memory of this machine",
+        }
+    }
+
+    /// `bytes` more for the key `key`: an error naming it once the total is
+    /// past the bound.
+    pub(super) fn add(&mut self, bytes: u64, key: &str) -> io::Result<()> {
+        self.total = self.total.saturating_add(bytes);
+        if self.total <= self.limit {
+            return Ok(());
+        }
+        Err(super::rdb_extensions::unrepresentable(format!(
+            "at the key {key}, the Redis 8.12 bitmaps and template hashes read so far take {} \
+             bytes as KiviDB keeps them (a bitmap at its whole length, a template's names in \
+             each hash), more than {} ({} bytes)",
+            self.total, self.of, self.limit
+        )))
+    }
+}
+
+/// The memory this machine has: `MemTotal` on Linux. Elsewhere, and should
+/// it not read, 64 GiB.
+fn machine_memory() -> u64 {
+    const ELSE: u64 = 64 << 30;
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<u64>().ok())
+            })
+            .map_or(ELSE, |kb| kb.saturating_mul(1024))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ELSE
+    }
 }
 
 /// The refusal of a `DUMP` payload's value, before it is read: a bitmap too
@@ -322,17 +432,23 @@ fn template_values(blob: &[u8]) -> io::Result<(u64, Vec<Vec<u8>>)> {
 /// Types 30 and 32, in a file or a full sync: a hash that names one of the
 /// file's templates. 30: one listpack, the template's id, then the values;
 /// 32: the id, then one string per field.
+/// `expansion` counts the names the hash keeps, before it is made.
 pub(super) fn read_template_hash_ref(
     r: &mut impl Read,
     type_id: u8,
     templates: &Templates,
+    key: &str,
+    expansion: &mut Expansion,
 ) -> io::Result<KiviDBValue> {
-    let named = |id: u64| {
-        templates.get(&id).ok_or_else(|| {
+    let mut named = |id: u64| {
+        let names = templates.get(&id).ok_or_else(|| {
             rdb_invalid(format!(
-                "a hash names template {id}, which the file does not hold"
+                "a hash names template {id}, which the file does not hold (before it)"
             ))
-        })
+        })?;
+        let bytes = names.iter().map(|n| n.len() as u64).sum();
+        expansion.add(bytes, key)?;
+        Ok::<_, io::Error>(names)
     };
     if type_id == 30 {
         let (id, values) = template_values(&rdb_read_string(r)?)?;
@@ -594,7 +710,7 @@ mod tests {
         let mut payload = vec![33, 0x80];
         payload.extend((BITMAP_MAX_BYTES as u32).to_be_bytes());
         assert_eq!(refuse_payload(&payload), None);
-        let Err(err) = read_bitmap(&mut &payload[1..], Some("big")) else {
+        let Err(err) = read_bitmap(&mut &payload[1..], Some("big"), None) else {
             panic!("a cut bitmap reads");
         };
         assert!(!err.to_string().contains("512 MiB"), "{err}");
@@ -607,5 +723,278 @@ mod tests {
         assert_eq!(array_float_text(-0.0), "-0.0");
         assert_eq!(array_float_text(1e300), "1e+300");
         assert_eq!(array_float_text(0.1), "0.1");
+    }
+
+    /// A 64-bit roaring payload of one bucket, high bits 0, its 32-bit part
+    /// as given: a cookie and what follows it.
+    fn bucket(cookie_and_rest: &[u8]) -> Vec<u8> {
+        let mut p = 1u64.to_le_bytes().to_vec();
+        p.extend(0u32.to_le_bytes());
+        p.extend(cookie_and_rest);
+        p
+    }
+
+    /// One run container, no offset table: its runs as (start, length less
+    /// one).
+    fn runs_payload(runs: &[(u16, u16)], cardinality: u16) -> Vec<u8> {
+        let mut rest = COOKIE_RUNS.to_le_bytes().to_vec();
+        rest.push(1);
+        rest.extend(0u16.to_le_bytes());
+        rest.extend((cardinality - 1).to_le_bytes());
+        rest.extend((runs.len() as u16).to_le_bytes());
+        for (start, len) in runs {
+            rest.extend(start.to_le_bytes());
+            rest.extend(len.to_le_bytes());
+        }
+        bucket(&rest)
+    }
+
+    fn refused(byte_len: usize, payload: &[u8], why: &str) {
+        match bitmap_bytes(byte_len, payload) {
+            Err(e) => assert!(e.to_string().contains(why), "{e}, not {why}"),
+            Ok(_) => panic!("read, not refused for {why}"),
+        }
+    }
+
+    #[test]
+    fn each_malformed_bitmap_is_refused() {
+        assert!(bitmap_bytes(8192, &runs_payload(&[(3, 9)], 10)).is_ok());
+        // A run past 65535.
+        refused(8192, &runs_payload(&[(0xFFF0, 0x20)], 1), "overlap");
+        // Runs that overlap.
+        refused(8192, &runs_payload(&[(3, 9), (5, 2)], 13), "overlap");
+        // A run container with no runs.
+        refused(8192, &runs_payload(&[], 1), "empty bitmap container");
+        // A bit container whose count does not match its bits.
+        let mut rest = COOKIE_NO_RUNS.to_le_bytes().to_vec();
+        rest.extend(1u32.to_le_bytes());
+        rest.extend(0u16.to_le_bytes());
+        rest.extend(5000u16.to_le_bytes());
+        rest.extend(0u32.to_le_bytes());
+        rest.extend(vec![0xFFu8; BITS_BYTES]);
+        refused(8192, &bucket(&rest), "count does not match");
+        // Buckets out of order: high bits 1, then 0.
+        let one = values_payload(&[(0, &[1])]);
+        let mut two = 2u64.to_le_bytes().to_vec();
+        let mut high1 = one[8..].to_vec();
+        high1[..4].copy_from_slice(&1u32.to_le_bytes());
+        two.extend(&high1);
+        two.extend(&one[8..]);
+        refused(1 << 30, &two, "buckets are out of order");
+        // A cookie that is neither roaring one.
+        refused(8, &bucket(&0x1234u32.to_le_bytes()), "not in roaring format");
+        // More than 2^16 containers.
+        let mut rest = COOKIE_NO_RUNS.to_le_bytes().to_vec();
+        rest.extend((65537u32).to_le_bytes());
+        refused(1 << 20, &bucket(&rest), "more than 2^16 containers");
+    }
+
+    #[test]
+    fn a_load_past_its_bound_is_refused_naming_the_key() {
+        let mut e = Expansion {
+            total: 0,
+            limit: 100,
+            of: "maxmemory",
+        };
+        assert!(e.add(60, "a").is_ok());
+        assert!(e.add(40, "b").is_ok());
+        let err = e.add(1, "c").unwrap_err().to_string();
+        assert!(err.contains("at the key c"), "{err}");
+        assert!(err.contains("maxmemory (100 bytes)"), "{err}");
+        assert!(machine_memory() > 0);
+        // A bitmap counts its whole length before it is made.
+        let mut e = Expansion {
+            total: 0,
+            limit: 12,
+            of: "maxmemory",
+        };
+        let mut data = vec![13u8];
+        let blob = values_payload(&[(0, &[7, 100])]);
+        data.push(blob.len() as u8);
+        data.extend(&blob);
+        let err = read_bitmap(&mut &data[..], Some("bm"), Some(&mut e)).unwrap_err();
+        assert!(err.to_string().contains("at the key bm"), "{err}");
+        // A template hash counts its names, each time one names them.
+        let mut templates = Templates::new();
+        templates.insert(1, vec![vec![b'n'; 50]]);
+        let mut e = Expansion {
+            total: 0,
+            limit: 120,
+            of: "maxmemory",
+        };
+        let hash = [1u8, 1, b'v'];
+        for _ in 0..2 {
+            assert!(read_template_hash_ref(&mut &hash[..], 32, &templates, "h", &mut e).is_ok());
+        }
+        let err = read_template_hash_ref(&mut &hash[..], 32, &templates, "h3", &mut e)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at the key h3"), "{err}");
+    }
+
+    /// An RDB string of these bytes (lengths below 64).
+    fn s(bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![bytes.len() as u8];
+        out.extend(bytes);
+        out
+    }
+
+    /// A listpack of short strings, an integer below 128 first if `id`.
+    fn listpack(id: Option<u8>, items: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        let mut count = 0u16;
+        if let Some(id) = id {
+            body.extend([id, 1]);
+            count += 1;
+        }
+        for item in items {
+            body.push(0x80 | item.len() as u8);
+            body.extend(*item);
+            body.push(1 + item.len() as u8);
+            count += 1;
+        }
+        let total = 6 + body.len() as u32 + 1;
+        let mut out = total.to_le_bytes().to_vec();
+        out.extend(count.to_le_bytes());
+        out.extend(body);
+        out.push(0xFF);
+        out
+    }
+
+    fn template_refused(result: io::Result<KiviDBValue>, why: &str) {
+        match result {
+            Err(e) => assert!(e.to_string().contains(why), "{e}, not {why}"),
+            Ok(_) => panic!("read, not refused for {why}"),
+        }
+    }
+
+    #[test]
+    fn each_malformed_template_is_refused() {
+        let mut templates = Templates::new();
+        let record = [&[1u8, 2][..], &s(b"a"), &s(b"b")].concat();
+        read_template(&mut &record[..], &mut templates).unwrap();
+        let mut e = Expansion::new();
+        // Good: type 32 and type 30.
+        let ok32 = [&[1u8][..], &s(b"x"), &s(b"y")].concat();
+        assert!(read_template_hash_ref(&mut &ok32[..], 32, &templates, "k", &mut e).is_ok());
+        let ok30 = s(&listpack(Some(1), &[b"x", b"y"]));
+        assert!(read_template_hash_ref(&mut &ok30[..], 30, &templates, "k", &mut e).is_ok());
+        // An id no template has.
+        let unknown = [&[9u8][..], &s(b"x"), &s(b"y")].concat();
+        template_refused(
+            read_template_hash_ref(&mut &unknown[..], 32, &templates, "k", &mut e),
+            "which the file does not hold",
+        );
+        // An id listed twice.
+        let err = read_template(&mut &record[..], &mut templates).unwrap_err();
+        assert!(err.to_string().contains("listed twice"), "{err}");
+        // A template of no fields.
+        let empty = [2u8, 0];
+        let err = read_template(&mut &empty[..], &mut templates).unwrap_err();
+        assert!(err.to_string().contains("no fields"), "{err}");
+        // As many values as fields, or refused.
+        let short = s(&listpack(Some(1), &[b"x"]));
+        template_refused(
+            read_template_hash_ref(&mut &short[..], 30, &templates, "k", &mut e),
+            "value count other than its field count",
+        );
+        // A field named twice.
+        let twice = [&[3u8, 2][..], &s(b"a"), &s(b"a")].concat();
+        read_template(&mut &twice[..], &mut templates).unwrap();
+        let hash = [&[3u8][..], &s(b"x"), &s(b"y")].concat();
+        template_refused(
+            read_template_hash_ref(&mut &hash[..], 32, &templates, "k", &mut e),
+            "duplicate hash fields",
+        );
+        // Inline names (types 29 and 31): good, then a field format other
+        // than 0 or 1, no fields, a value short.
+        let ok31 = [&[1u8, 2][..], &s(b"a"), &s(b"b"), &s(b"x"), &s(b"y")].concat();
+        assert!(read_template_hash(&mut &ok31[..], 31).is_ok());
+        let ok29 = [&[0u8][..], &s(&listpack(None, &[b"a", b"b"])), &s(&listpack(Some(4), &[b"x", b"y"]))].concat();
+        assert!(read_template_hash(&mut &ok29[..], 29).is_ok());
+        let format = [&[2u8, 2][..], &s(b"a"), &s(b"b")].concat();
+        template_refused(read_template_hash(&mut &format[..], 31), "field format 2");
+        template_refused(read_template_hash(&mut &[1u8, 0][..], 31), "no fields");
+        let few = [&[0u8][..], &s(&listpack(None, &[b"a", b"b"])), &s(&listpack(Some(4), &[b"x"]))].concat();
+        template_refused(
+            read_template_hash(&mut &few[..], 29),
+            "value count other than its field count",
+        );
+        // Types 30 and 32 outside a file: a `RESTORE`.
+        for type_id in [30u8, 32] {
+            let mut payload = vec![type_id];
+            payload.extend(if type_id == 30 { &ok30 } else { &ok32 });
+            payload.extend(17u16.to_le_bytes());
+            payload.extend([0u8; 8]);
+            assert!(super::super::restore_payload_checked(&payload).is_err(), "{type_id}");
+        }
+    }
+
+    #[test]
+    fn a_hash_naming_a_template_defined_after_it_is_refused() {
+        let mut body = vec![32u8];
+        body.extend(s(b"k"));
+        body.extend([&[1u8][..], &s(b"x")].concat());
+        body.extend([&[0xF2u8, 1, 1][..], &s(b"a")].concat());
+        let mut file = b"REDIS0017".to_vec();
+        file.extend([0xFE, 0]);
+        file.extend(body);
+        file.push(0xFF);
+        file.extend([0u8; 8]);
+        let Err(err) = super::super::load_redis_rdb_from(&file[..]) else {
+            panic!("loaded");
+        };
+        assert!(err.to_string().contains("which the file does not hold"), "{err}");
+    }
+
+    /// An array of RDB type 28: a count, an insert flag and position, the
+    /// elements as given.
+    fn array(count: u8, insert: &[u8], elements: &[u8]) -> io::Result<KiviDBValue> {
+        let data = [&[count][..], insert, elements].concat();
+        read_array(&mut &data[..])
+    }
+
+    #[test]
+    fn each_malformed_array_is_refused() {
+        // Index 5, tag 3 (a short string) "x".
+        let one = [&[5u8, 3][..], &s(b"x")].concat();
+        assert!(array(1, &[0], &one).is_ok());
+        assert!(array(1, &[1, 5], &one).is_ok());
+        let refused = |r: io::Result<KiviDBValue>, why: &str| match r {
+            Err(e) => assert!(e.to_string().contains(why), "{e}, not {why}"),
+            Ok(_) => panic!("read, not refused for {why}"),
+        };
+        refused(array(0, &[0], &[]), "an empty array");
+        refused(array(1, &[2], &one), "flag other than 0 or 1");
+        // A 64-bit length: u64::MAX.
+        let max = [&[0x81u8][..], &u64::MAX.to_be_bytes()].concat();
+        let past = [&max[..], &[3u8], &s(b"x")].concat();
+        refused(array(1, &[0], &past), "index out of range");
+        let twice = [&one[..], &one[..]].concat();
+        refused(array(2, &[0], &twice), "listed twice");
+        let tag = [&[5u8, 9][..], &s(b"x")].concat();
+        refused(array(1, &[0], &tag), "unknown array element tag 9");
+        let insert = [&[1u8][..], &max[..]].concat();
+        refused(array(1, &insert, &one), "insert position out of range");
+    }
+
+    #[test]
+    fn types_of_8_12_in_older_data_are_refused() {
+        assert!(refuse_type(33, 15).is_some());
+        assert!(refuse_type(28, 12).is_some());
+        assert!(refuse_type(33, FIRST_VERSION).is_none());
+        assert!(refuse_type(27, 12).is_none());
+        // A `RESTORE` of an 8.12 bitmap sealed with Redis 8.10's version.
+        let blob = values_payload(&[(0, &[7])]);
+        let mut payload = vec![33u8, 1, blob.len() as u8];
+        payload.extend(&blob);
+        let sealed = |version: u16| {
+            let mut p = payload.clone();
+            p.extend(version.to_le_bytes());
+            p.extend([0u8; 8]);
+            super::super::restore_payload_checked(&p)
+        };
+        assert!(sealed(17).is_ok());
+        assert!(sealed(15).is_err());
     }
 }

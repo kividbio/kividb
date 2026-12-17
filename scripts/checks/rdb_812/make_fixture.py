@@ -2,11 +2,18 @@
 
 usage: make_fixture.py PORT OUTDIR   (PORT: a redis:8.12.2 started with
 --enable-debug-command yes)
-Writes OUTDIR/redis-8.12.2.json; the server's own dump.rdb, saved at the
-end, is redis-8.12.2.rdb.
+Writes OUTDIR/redis-8.12.2.json and OUTDIR/redis-8.12.2-stream.resp; the
+server's own dump.rdb, saved before the stream is taken, is
+redis-8.12.2.rdb.
+
+The stream is what the server sends a replica (a socket that asks for one
+with PSYNC) while bit commands run with bitmap-default-roaring yes, and
+HIMPORT: as it came, after the full sync, up to the SET of s:done. Its keys
+start with "s:"; the JSON's "stream" says what each holds on the server.
 """
 import json
 import random
+import socket
 import sys
 
 import redis
@@ -142,6 +149,123 @@ for c in cmds:
 for key in ("bm:sparse", "bm:runs", "bm:bitset", "bm:empty", "tmpl:alice", "tmpl:big",
             "arr:mixed", "arr:inserted"):
     exp["dumps"][key] = r.dump(key).hex()
+
+
+
+def resp(*args):
+    out = b"*%d\r\n" % len(args)
+    for a in args:
+        a = a if isinstance(a, bytes) else str(a).encode()
+        out += b"$%d\r\n%s\r\n" % (len(a), a)
+    return out
+
+
+class Replica:
+    """A socket the server takes for a replica: diskless full sync, skipped."""
+
+    def __init__(self, port):
+        self.s = socket.create_connection(("127.0.0.1", port))
+        self.s.settimeout(60)
+        self.buf = b""
+        for cmd in (resp("REPLCONF", "listening-port", 9999),
+                    resp("REPLCONF", "capa", "eof", "capa", "psync2")):
+            self.s.sendall(cmd)
+            assert self.line() == b"+OK"
+        self.s.sendall(resp("PSYNC", "?", -1))
+        head = self.line()
+        while head == b"":  # keepalive newlines before the reply
+            head = self.line()
+        assert head.startswith(b"+FULLRESYNC"), head
+        head = self.line()
+        while head == b"":  # keepalive newlines while the server waits
+            head = self.line()
+        if head.startswith(b"$EOF:"):
+            mark = head[5:]
+            while mark not in self.buf:
+                self.more()
+            self.buf = self.buf[self.buf.index(mark) + len(mark):]
+        else:
+            n = int(head[1:])
+            while len(self.buf) < n:
+                self.more()
+            self.buf = self.buf[n:]
+        # A diskless sync's replica gets the stream once it acknowledges, an
+        # acknowledgement before the server has seen the sync end is not
+        # taken: acknowledged each second, as a replica does.
+        self.s.sendall(resp("REPLCONF", "ACK", 0))
+
+    def more(self):
+        chunk = self.s.recv(65536)
+        assert chunk, "the server closed the replica link"
+        self.buf += chunk
+
+    def line(self):
+        while b"\n" not in self.buf:
+            self.more()
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line.rstrip(b"\r")
+
+    def until(self, marker):
+        self.s.settimeout(1)
+        for _ in range(60):
+            if marker in self.buf:
+                break
+            self.s.sendall(resp("REPLCONF", "ACK", 0))
+            try:
+                self.more()
+            except TimeoutError:
+                pass
+        assert marker in self.buf, "the stream did not come"
+        end = self.buf.index(marker) + len(marker)
+        end = self.buf.index(b"\r\n", end) + 2
+        return self.buf[:end]
+
+
+rep = Replica(port)
+r.config_set("bitmap-default-roaring", "yes")
+r.set("s:plain", "a string")
+r.setbit("s:plain", 3, 1)  # a string made a bitmap
+r.setbit("s:fresh", 9, 1)  # a new key
+r.setbit("s:zero", 20, 0)
+r.execute_command("BITFIELD", "s:bf", "SET", "u8", 8, 255)
+r.execute_command("BITFIELD", "s:plain", "INCRBY", "u8", 0, 1)
+r.set("s:a", "foo")
+r.set("s:b", "bar")
+r.bitop("OR", "s:or", "s:a", "s:b")  # over plain strings
+r.bitop("DIFF", "s:diff", "s:a", "s:b")
+r.bitop("NOT", "s:not", "s:a")
+r.bitop("AND", "s:and", "s:fresh", "s:bf")  # over bitmaps
+r.bitop("OR", "s:mixed", "s:a", "s:fresh")
+r.bitop("OR", "s:none", "s:nokey1", "s:nokey2")
+r.setbit("s:fresh", 10, 1)
+r.copy("s:fresh", "s:copy")
+r.config_set("bitmap-default-roaring", "no")
+r.execute_command("HIMPORT", "PREPARE", "suser", "name", "age")
+r.execute_command("HIMPORT", "SET", "s:tmpl", "suser", "al", 3)
+r.execute_command("HIMPORT", "SET", "s:tmplttl", "suser", "bo", 4)
+before = r.object("encoding", "s:tmplttl")
+# A field TTL on a template hash: the server's answer, and what it makes.
+ttl_reply = r.execute_command("HPEXPIREAT", "s:tmplttl", FAR, "FIELDS", 1, "age")
+after = r.object("encoding", "s:tmplttl")
+print("template hash with a field TTL:", before, ttl_reply, after)
+r.set("s:done", "1")
+open(f"{out}/redis-8.12.2-stream.resp", "wb").write(rep.until(b"s:done"))
+
+exp["stream"] = {}
+for key in sorted(k.decode() for k in r.keys("s:*")):
+    kind = r.type(key).decode()
+    if kind == "bitmap":
+        value = r.execute_command("DEBUG", "BITMAP-RAW", key).hex()
+    elif kind == "string":
+        value = r.get(key).hex()
+    elif kind == "hash":
+        fields = sorted(f.decode() for f in r.hkeys(key))
+        ttls = r.execute_command("HPEXPIRETIME", key, "FIELDS", len(fields), *fields)
+        value = {f: [r.hget(key, f).decode(), t] for f, t in zip(fields, ttls)}
+    else:
+        value = None
+    exp["stream"][key] = {"type": kind, "value": value}
+exp["template_ttl"] = [str(before), ttl_reply, str(after)]
 
 open(f"{out}/redis-8.12.2.json", "w").write(json.dumps(exp, separators=(",", ":")))
 for key in sorted(r.keys("*")):

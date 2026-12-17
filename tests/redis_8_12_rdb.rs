@@ -415,11 +415,12 @@ fn restore_reads_8_12_payloads() {
 }
 
 // A replica of a Redis 8.12 master: the full sync holds every kind above,
-// and the stream the commands a master with `bitmap-default-roaring yes`
-// sends (as a redis:8.12.2 master sent them): `BITCONVERT` before the
-// `SETBIT` that converted a key, `BITCONVERT` of a key that is not there (an
-// empty bitmap), `BITROAROP` for a `BITOP` over strings, and the `RESTORE`
-// that carries an `HIMPORT`. Each is applied, and the link stays up, with
+// and then comes the stream a redis:8.12.2 master sent a replica, as it
+// came (`make_fixture.py` takes it): `BITCONVERT` in a `MULTI` before the
+// `SETBIT` or `BITFIELD` that makes a bitmap of a string or a new key,
+// `BITROAROP` for a `BITOP` over plain strings, `BITOP` over bitmaps, and
+// `HIMPORT` as `RESTORE`s of template hashes, one then given a field TTL.
+// Each key ends as it ended on the master, and the link stays up, with
 // either I/O model.
 #[test]
 fn a_replica_follows_an_8_12_master_through_its_bitmap_commands() {
@@ -432,44 +433,16 @@ fn a_replica_follows_an_8_12_master_through_its_bitmap_commands_uring() {
     replica_follows_an_8_12_master("uring");
 }
 
+const STREAM: &[u8] = include_bytes!("fixtures/redis-8.12.2-stream.resp");
+
 fn replica_follows_an_8_12_master(io_model: &str) {
     let want = expected();
-    let himport = from_hex(want["dumps"]["tmpl:alice"].as_str().unwrap());
-    let mut stream: Vec<Vec<&[u8]>> = vec![
-        vec![b"SELECT", b"0"],
-        vec![b"MULTI"],
-        vec![b"BITCONVERT", b"plain"],
-        vec![b"SETBIT", b"plain", b"3", b"1"],
-        vec![b"EXEC"],
-        vec![b"MULTI"],
-        vec![b"BITCONVERT", b"fresh"],
-        vec![b"SETBIT", b"fresh", b"9", b"1"],
-        vec![b"EXEC"],
-        vec![b"BITCONVERT", b"empty"],
-        vec![b"SET", b"a", b"foo"],
-        vec![b"SET", b"b", b"bar"],
-        vec![b"BITROAROP", b"OR", b"or", b"a", b"b"],
-        vec![b"BITROAROP", b"DIFF", b"diff", b"a", b"b"],
-        vec![b"BITCONVERT", b"hash:plain"],
-        vec![b"RESTORE", b"tmpl:new", b"0", &himport, b"REPLACE"],
-        vec![b"SET", b"done", b"1"],
-    ];
-    let mut tail = Vec::new();
-    for cmd in stream.drain(..) {
-        tail.extend_from_slice(format!("*{}\r\n", cmd.len()).as_bytes());
-        for arg in cmd {
-            tail.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-            tail.extend_from_slice(arg);
-            tail.extend_from_slice(b"\r\n");
-        }
-    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", common::free_port())).unwrap();
     let master_port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming().take(5) {
             let Ok(stream) = stream else { continue };
-            let tail = tail.clone();
-            std::thread::spawn(move || fake_master(stream, FILE, &tail));
+            std::thread::spawn(move || fake_master(stream, FILE, STREAM));
         }
     });
 
@@ -488,7 +461,7 @@ fn replica_follows_an_8_12_master(io_model: &str) {
         Reply::Line("OK".into())
     );
     let deadline = Instant::now() + Duration::from_secs(20);
-    while c.cmds(&["GET", "done"]) != Reply::Bulk(b"1".to_vec()) {
+    while c.cmds(&["GET", "s:done"]) != Reply::Bulk(b"1".to_vec()) {
         assert!(Instant::now() < deadline, "the stream was not applied");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -502,18 +475,33 @@ fn replica_follows_an_8_12_master(io_model: &str) {
         format!("{}3", "v".repeat(70))
     );
     assert_eq!(c.cmds(&["ARGET", "arr:mixed", "1"]).text(), "3.5");
-    // The stream. "a string" with bit 3 set: 'a' (0x61) is 'q' (0x71).
-    assert_eq!(c.cmds(&["GET", "plain"]).text(), "q string");
-    assert_eq!(c.cmds(&["GET", "fresh"]), Reply::Bulk(vec![0x00, 0x40]));
-    assert_eq!(c.cmds(&["EXISTS", "empty"]), Reply::Int(1));
-    assert_eq!(c.cmds(&["STRLEN", "empty"]), Reply::Int(0));
-    assert_eq!(c.cmds(&["GET", "or"]), Reply::Bulk(b"fo\x7f".to_vec()));
-    assert_eq!(
-        c.cmds(&["GET", "diff"]),
-        Reply::Bulk(vec![0x04, 0x0E, 0x0D])
-    );
-    assert_eq!(c.cmds(&["TYPE", "hash:plain"]).text(), "hash");
-    assert_eq!(c.cmds(&["HGET", "tmpl:new", "name"]).text(), "alice");
+    // The stream: each key as the master had it.
+    let keys = want["stream"].as_object().unwrap();
+    assert!(keys.len() >= 15);
+    for (key, held) in keys {
+        match held["type"].as_str().unwrap() {
+            "bitmap" | "string" => assert_eq!(
+                c.cmds(&["GET", key]),
+                Reply::Bulk(from_hex(held["value"].as_str().unwrap())),
+                "{key}"
+            ),
+            "hash" => {
+                for (field, value) in held["value"].as_object().unwrap() {
+                    assert_eq!(
+                        c.cmds(&["HGET", key, field]).text(),
+                        value[0].as_str().unwrap(),
+                        "{key} {field}"
+                    );
+                    assert_eq!(
+                        c.cmds(&["HPEXPIRETIME", key, "FIELDS", "1", field]),
+                        Reply::Array(vec![Reply::Int(value[1].as_i64().unwrap())]),
+                        "{key} {field}"
+                    );
+                }
+            }
+            other => panic!("{key}: a {other}"),
+        }
+    }
     let info = c.cmds(&["INFO", "replication"]).text();
     assert!(info.contains("master_link_status:up"), "{info}");
 }
