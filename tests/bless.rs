@@ -377,15 +377,18 @@ fn replies_and_errors(io_model: &str) {
     // BLESS SCAN's arguments.
     let range = "ERR value is out of range, value must between 1 and 9223372036854775807";
     assert_eq!(
-        c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "0"]).err(),
+        c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "0"])
+            .err(),
         range
     );
     assert_eq!(
-        c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "-1"]).err(),
+        c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "-1"])
+            .err(),
         range
     );
     assert_eq!(
-        c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "x"]).err(),
+        c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "x"])
+            .err(),
         "ERR value is not an integer or out of range"
     );
     for args in [
@@ -638,7 +641,10 @@ fn the_mark_goes_with_the_key_as_in_redis() {
     c.cmd(&["PEXPIRE", "g6", "1"]);
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(c.cmd(&["BLESS", "GET", "g6"]).err(), "ERR no such key");
-    assert_eq!(c.cmd(&["BLESS", "SET", "g6", "NO-EVICT"]).err(), "ERR no such key");
+    assert_eq!(
+        c.cmd(&["BLESS", "SET", "g6", "NO-EVICT"]).err(),
+        "ERR no such key"
+    );
 
     // FLUSHALL takes every mark with the keys.
     assert!(c.info_i("stats", "blessed_keys") > 0);
@@ -653,9 +659,16 @@ fn the_mark_goes_with_the_key_as_in_redis() {
 fn keyspace_events_are_bless_and_unbless() {
     let server = Server::start(&[]);
     let mut c = server.conn();
-    assert!(c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "Eg"]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "Eg"])
+            .ok()
+    );
     let mut sub = server.conn();
-    sub.cmd(&["SUBSCRIBE", "__keyevent@0__:bless", "__keyevent@0__:unbless"]);
+    sub.cmd(&[
+        "SUBSCRIBE",
+        "__keyevent@0__:bless",
+        "__keyevent@0__:unbless",
+    ]);
     sub.read();
     sub.read();
     c.cmd(&["SET", "e", "v"]);
@@ -676,11 +689,20 @@ fn keyspace_events_are_bless_and_unbless() {
         ]
     );
     // Not a key-space or key-event class of its own: `g` alone sends them.
-    assert!(c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "E$"]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "E$"])
+            .ok()
+    );
     assert_eq!(c.cmd(&["BLESS", "CLEAR", "e", "NO-EVICT"]).i(), 1);
-    assert!(c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "Eg"]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "Eg"])
+            .ok()
+    );
     assert_eq!(c.cmd(&["BLESS", "SET", "e", "NO-EVICT"]).i(), 1);
-    assert_eq!(sub.read().strings()[1..].join(" "), "__keyevent@0__:bless e");
+    assert_eq!(
+        sub.read().strings()[1..].join(" "),
+        "__keyevent@0__:bless e"
+    );
 }
 
 /// The ACL categories and key permissions of Redis 8.12: `SET` and `CLEAR`
@@ -802,7 +824,10 @@ fn blessed_keys_survive(policy: &str, ttl: bool) {
         assert_eq!(c.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).i(), 1);
     }
     let limit = c.counted() + 3 * MB;
-    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
     for i in 0..8000 {
         set(&mut c, &format!("plain{i}"));
     }
@@ -863,13 +888,19 @@ fn blessed_keys_alone_let_memory_go_a_quarter_over_the_limit() {
     let used = c.counted();
     // A tenth over: writes are let through, and nothing is evicted.
     let limit = used * 10 / 11;
-    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
     let reply = c.cmd(&["SET", "plain", "v"]);
     assert!(reply.ok(), "{reply:?}");
     assert_eq!(c.info_i("stats", "evicted_keys"), 0);
     // A half over: refused.
     let limit = used * 2 / 3;
-    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
     let refused = c.cmd(&["SET", "plain2", &value]);
     assert!(
         refused.err().starts_with("OOM command not allowed"),
@@ -896,7 +927,10 @@ fn noeviction_refuses_bless_set_at_the_limit() {
     let value = value();
     c.cmd(&["SET", "k", "v"]);
     let limit = c.counted() + 2 * MB;
-    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()]).ok());
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
     let mut written = 0;
     loop {
         let reply = c.cmd(&["SET", &format!("p{written}"), &value]);
@@ -1062,8 +1096,7 @@ fn a_redis_8_12_rdb_file_gives_its_marks() {
     body.extend(rdb_str(b"timed"));
     body.extend(rdb_str(b"v"));
     let file = rdb_file(b"REDIS0017", &body);
-    let ((dbs, expiries, _), blessed) =
-        kividb::snapshot::load_redis_rdb_marked(&file[..]).unwrap();
+    let ((dbs, expiries, _), blessed) = kividb::snapshot::load_redis_rdb_marked(&file[..]).unwrap();
     assert_eq!(dbs[0].len(), 3);
     assert_eq!(expiries[0].len(), 1);
     let mut marked: Vec<String> = blessed[0]

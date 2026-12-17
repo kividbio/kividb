@@ -4857,10 +4857,7 @@ pub fn load_redis_rdb_marked(r: impl Read) -> io::Result<(RedisRdb, BlessedKeys)
                 .collect()
         })
         .collect();
-    Ok((
-        (result, expiries, redis_function_dump(&libraries)),
-        blessed,
-    ))
+    Ok(((result, expiries, redis_function_dump(&libraries)), blessed))
 }
 
 /// Whether an RDB file's checksum is checked as it is loaded: unless

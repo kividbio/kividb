@@ -4855,9 +4855,8 @@ pub fn recover_local(
         }
     } else if rdb_path.exists() {
         log_info!("Found dump.rdb — loading Redis RDB snapshot");
-        let loaded = std::fs::File::open("dump.rdb").and_then(|file| {
-            crate::snapshot::load_redis_rdb_marked(std::io::BufReader::new(file))
-        });
+        let loaded = std::fs::File::open("dump.rdb")
+            .and_then(|file| crate::snapshot::load_redis_rdb_marked(std::io::BufReader::new(file)));
         match loaded {
             Ok(((dbs, expiries, functions), blessed)) if !dbs.is_empty() => {
                 if let Err(e) = crate::snapshot::restore_functions(functions) {

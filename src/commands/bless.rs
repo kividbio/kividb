@@ -60,9 +60,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 /// What replicas, the AOF, read-only replicas and read-only scripts go by.
 #[inline]
 pub fn is_write(cmd: &[&[u8]]) -> bool {
-    cmd.get(1).is_some_and(|sub| {
-        sub.eq_ignore_ascii_case(b"SET") || sub.eq_ignore_ascii_case(b"CLEAR")
-    })
+    cmd.get(1)
+        .is_some_and(|sub| sub.eq_ignore_ascii_case(b"SET") || sub.eq_ignore_ascii_case(b"CLEAR"))
 }
 
 /// `BLESS SET` (`on`) and `BLESS CLEAR`.

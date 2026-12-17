@@ -2196,8 +2196,8 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
             loaded.document_orders,
         )
     } else {
-        let ((dbs, expiries, functions), marked) =
-            crate::snapshot::load_redis_rdb_marked(payload).map_err(|e| {
+        let ((dbs, expiries, functions), marked) = crate::snapshot::load_redis_rdb_marked(payload)
+            .map_err(|e| {
                 let what = format!("full-sync payload is not a valid RDB: {e}");
                 // Refused for what it holds (it would be refused again), not
                 // cut short or corrupt: see `SessionError::Unfollowable`.
