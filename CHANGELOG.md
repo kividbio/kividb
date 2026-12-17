@@ -76,6 +76,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Disk snapshots can capture one large sorted set in parallel.** With
+  at least two capture workers, a sorted set of 131,072 or more members
+  can use more than one worker. Ranges are written in rank order, including
+  ties, so the snapshot format stays the same. `aof_last_rewrite_workers`
+  can now exceed one even for a database with a single key.
 - **The builds with Lua: memory freed right after an idle hand-back goes
   back at the next one.** Two quiet seconds after a busy period the
   workers hand their free pages back, and the gap that is left between

@@ -389,6 +389,47 @@ fn wait_idle(c: &mut Conn) {
 
 const STARTED: &str = "Background append only file rewriting started";
 
+/// The increments before the cut belong to the captured set. The ones
+/// after it belong to the new log, even before the dump is installed.
+#[test]
+fn a_split_sorted_set_replays_increments_exactly_once() {
+    for &io in io_models() {
+        let mut server = Server::start(io, "checkpoint-turned-over");
+        let mut c = server.conn();
+        // Two full rank ranges, with a tie spanning the boundary.
+        const N: usize = 131_072;
+        for start in (0..N).step_by(512) {
+            let members: Vec<_> = (start..start + 512).map(|i| format!("m{i:06}")).collect();
+            let mut args = vec!["ZADD", "z"];
+            for member in &members {
+                args.extend(["0", member.as_str()]);
+            }
+            assert_eq!(c.cmd(&args).i(), 512);
+        }
+        assert_eq!(c.cmd(&["ZINCRBY", "z", "2", "m000000"]).s(), "2");
+        durable(&mut c);
+        assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED);
+        assert!(server.reached("checkpoint-turned-over.1", LONG));
+        assert_eq!(c.cmd(&["ZINCRBY", "z", "5", "m000000"]).s(), "7");
+        assert_eq!(c.cmd(&["ZINCRBY", "z", "3", "m065536"]).s(), "3");
+        durable(&mut c);
+        server.release("checkpoint-turned-over.1");
+        wait_idle(&mut c);
+        assert_eq!(info_field(&mut c, "aof_last_bgrewrite_status"), "ok");
+        if kividb::cpus::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert_eq!(info_field(&mut c, "aof_last_rewrite_workers"), "2");
+        }
+        drop(c);
+        server.kill();
+
+        let mut c = server.restart();
+        assert_eq!(c.cmd(&["ZCARD", "z"]).i(), N as i64);
+        assert_eq!(c.cmd(&["ZSCORE", "z", "m000000"]).s(), "7");
+        assert_eq!(c.cmd(&["ZSCORE", "z", "m065536"]).s(), "3");
+        assert_eq!(c.cmd(&["ZRANK", "z", "m065537"]).i(), 65_535);
+    }
+}
+
 // ── Overlapping checkpoints ───────────────────────────────────────────────────
 
 /// A `BGREWRITEAOF` asked for while one runs used to run beside it, with the
