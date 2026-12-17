@@ -22,6 +22,7 @@ because they need an older release's binary and a Redis server.
   GEO commands on small and large sets), replies compared exactly (a
   skiplist's `ZSCAN` as the set of pairs a full scan gives, random replies by
   shape) and `OBJECT ENCODING` after each step, listed apart. Prints each
-  difference and a summary.
+  difference and a summary. The `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` cases run
+  when the Redis side has them (Redis 8.12 or later) and are skipped otherwise.
 
 Memory per member is recorded by regression suite `31-zset-memory`.

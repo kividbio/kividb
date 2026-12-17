@@ -229,6 +229,41 @@ fn test_fcall_select_does_not_leak_db() {
 
 // ── Blocking commands in a script ────────────────────────────────────────────
 
+/// `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` in a script: nested `[member, score]`
+/// pairs, a blocking move that takes what is there, and the empty reply.
+#[test]
+fn sorted_set_moves_in_a_script() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    assert_eq!(
+        c.cmds(&["ZADD", "{zm}s", "1", "a", "2", "b", "3", "c"])
+            .as_int(),
+        3
+    );
+    let mut eval = |call: &str| {
+        let script = format!("return redis.call({call})");
+        c.cmds(&["EVAL", script.as_str(), "2", "{zm}s", "{zm}d"])
+    };
+    let pair = |reply: &RespValue| match reply {
+        RespValue::Array(rows) => match &rows[0] {
+            RespValue::Array(p) => format!("{}:{}", p[0].as_str(), p[1].as_str()),
+            other => panic!("not a pair: {other:?}"),
+        },
+        other => panic!("not an array: {other:?}"),
+    };
+    assert_eq!(pair(&eval("'ZMOVE', KEYS[1], KEYS[2], 'MIN'")), "a:1");
+    assert_eq!(pair(&eval("'BZMOVE', KEYS[1], KEYS[2], 'MAX', 0")), "c:3");
+    assert_eq!(
+        pair(&eval("'ZMOVEMEMBER', KEYS[1], KEYS[2], 'MEMBERS', 1, 'b'")),
+        "b:2"
+    );
+    // Nothing left: the empty reply, which reaches Lua as false, and no wait.
+    assert!(eval("'BZMOVE', KEYS[1], KEYS[2], 'MIN', 0").is_nil());
+    assert!(eval("'ZMOVE', KEYS[1], KEYS[2], 'MIN'").is_nil());
+}
+
 /// A blocking command a script calls runs as its non-blocking form, as in
 /// Redis: it takes what is there, and answers its empty reply when nothing
 /// is. It used to answer nil without running, whatever the key held (#558).

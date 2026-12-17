@@ -3168,6 +3168,8 @@ fn popped_nothing(name: &str, result: &[u8]) -> bool {
             | "ZPOPMIN"
             | "ZPOPMAX"
             | "ZMPOP"
+            | "ZMOVE"
+            | "ZMOVEMEMBER"
             | "SPOP"
             | "BLPOP"
             | "BRPOP"
@@ -3178,6 +3180,7 @@ fn popped_nothing(name: &str, result: &[u8]) -> bool {
             | "BZPOPMIN"
             | "BZPOPMAX"
             | "BZMPOP"
+            | "BZMOVE"
     )
 }
 
@@ -3535,6 +3538,9 @@ fn can_leave_a_key_empty(name: &str) -> bool {
             | "BZPOPMAX"
             | "ZMPOP"
             | "BZMPOP"
+            | "ZMOVE"
+            | "BZMOVE"
+            | "ZMOVEMEMBER"
             | "ZREMRANGEBYSCORE"
             | "ZREMRANGEBYRANK"
             | "ZREMRANGEBYLEX"
@@ -3837,6 +3843,7 @@ fn pops_blocking(name: &str) -> bool {
             | "BZPOPMIN"
             | "BZPOPMAX"
             | "BZMPOP"
+            | "BZMOVE"
             | "XREADGROUP"
     )
 }

@@ -1502,12 +1502,15 @@ const SOURCE_THEN_DESTINATION: &[&str] = &[
     "BLMOVE",
     "BLMOVEM",
     "BRPOPLPUSH",
+    "BZMOVE",
     "LMOVE",
     "LMOVEM",
     "RENAME",
     "RENAMENX",
     "RPOPLPUSH",
     "SMOVE",
+    "ZMOVE",
+    "ZMOVEMEMBER",
 ];
 
 /// What a command does to its `nth` key: (reads it, writes it).
