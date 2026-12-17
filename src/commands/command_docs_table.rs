@@ -3148,7 +3148,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("BLESS", Docs {
         summary: "Keeps keys out of eviction, and lists the keys kept. Use a subcommand.",
-        since: "8.12.0",
+        since: "",
         group: "generic",
         complexity: "Depends on subcommand.",
         module: None,
@@ -3161,7 +3161,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("BLESS|CLEAR", Docs {
         summary: "Lets a key kept out of eviction be evicted again.",
-        since: "8.12.0",
+        since: "",
         group: "generic",
         complexity: "O(1)",
         module: None,
@@ -3199,7 +3199,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("BLESS|GET", Docs {
         summary: "Returns the flags that keep a key out of eviction.",
-        since: "8.12.0",
+        since: "",
         group: "generic",
         complexity: "O(1)",
         module: None,
@@ -3225,7 +3225,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("BLESS|SCAN", Docs {
         summary: "Iterates over the keys of the database that are kept out of eviction.",
-        since: "8.12.0",
+        since: "",
         group: "generic",
         complexity: "O(1) for every call. O(N) for a complete iteration, N being the number of keys kept out of eviction.",
         module: None,
@@ -3275,7 +3275,7 @@ pub(super) const TABLE: &[(&str, Docs)] = &[
     }),
     ("BLESS|SET", Docs {
         summary: "Keeps a key out of eviction.",
-        since: "8.12.0",
+        since: "",
         group: "generic",
         complexity: "O(1)",
         module: None,
