@@ -7191,7 +7191,7 @@ fn bless_scan_returns_the_keys_of_served_slots() {
                 .is_ok()
         );
     }
-    assert_eq!(scanned(&mut cb), [key.clone()]);
+    assert_eq!(scanned(&mut cb), std::slice::from_ref(&key));
     assert!(scanned(&mut ca).is_empty());
 }
 

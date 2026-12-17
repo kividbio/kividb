@@ -2414,7 +2414,12 @@ mod tests {
         assert!(map.remove_chosen("k", id, true).is_none());
         assert!(map.expires("k").is_none());
         assert_eq!(map.len(), 1);
-        assert!(map.remove_chosen("k", id, false).is_some());
+        // The entry as it is now, without a TTL: still left under a
+        // volatile policy, taken under an all-keys one.
+        let now = id_of(&map, "k");
+        assert!(map.remove_chosen("k", now, true).is_none());
+        assert_eq!(map.len(), 1);
+        assert!(map.remove_chosen("k", now, false).is_some());
     }
 
     /// A key deleted and written again after eviction chose it is another
