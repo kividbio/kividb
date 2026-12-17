@@ -9,7 +9,10 @@ KiviDB keeps its data on disk in two files in `dir`:
   is one that holds a roaring bitmap (Redis 8.12's `bitmap`), which KiviDB
   has no type for; the same holds for a `RESTORE` of such a payload and for
   a full sync from such a master. Sets whose members have their own TTLs
-  (Redis 8.12's `SPEXPIRE`) are read with each member's TTL.
+  (Redis 8.12's `SPEXPIRE`) are read with each member's TTL, and keys
+  Redis 8.12 keeps out of eviction (`BLESS`) are read with the mark.
+  KiviDB's snapshot keeps the mark as well; a snapshot with marked keys is
+  one that KiviDB releases without `BLESS` refuse, naming type tag 19.
 * **`appendonly.aof`**, the append-only file (AOF), with `appendonly yes`
   (or `--aof`). It holds the writes made since the last snapshot, as
   commands.

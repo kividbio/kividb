@@ -26,6 +26,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not by command name. Both keys must hash to one slot in cluster mode.
   Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
 
+- **`BLESS`: keys kept out of eviction (Redis 8.12).** `BLESS SET key
+  NO-EVICT` marks a key that no `maxmemory-policy` evicts, `BLESS CLEAR`
+  removes the mark, `BLESS GET` shows it and `BLESS SCAN cursor NO-EVICT
+  [COUNT n]` lists the marked keys of a database. Replies, errors, ACL
+  categories (`SET` and `CLEAR` are `@write @fast @dangerous`), keyspace
+  events (`bless`, `unbless`), `INFO stats` `blessed_keys` and the way the
+  mark goes with a key (kept when it is written over, renamed, copied,
+  moved or swapped; not carried by `DUMP`) are those of Redis 8.12.2. When
+  only marked keys are left to evict, writes go on until memory use is a
+  quarter over `maxmemory` and are then refused with `OOM`. Replicas and
+  the AOF get `BLESS SET` and `BLESS CLEAR` when they change a mark; the
+  snapshot keeps the marks (type tag 19, which releases without `BLESS`
+  refuse), and a Redis 8.12 RDB file or full sync gives its marks.
+  `scripts/checks/bless/compare.py` compares the replies with a Redis 8.12
+  server. Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
+
 - **AOF checkpoint timings in `INFO persistence` (#1216).** The
   `aof_last_rewrite_*` fields show how long the last successful rewrite
   holds writes, captures the dataset and switches logs. They also report

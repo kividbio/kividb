@@ -372,7 +372,7 @@ pub struct ShardMap {
     /// it themselves (`Entry::blessed`), which is what eviction reads; this
     /// is kept beside them, as Redis keeps its own index of them. `None`, a
     /// word, until a key of the shard is blessed.
-    blessed: Option<Box<std::collections::BTreeSet<(u16, crate::store::Key)>>>,
+    blessed: Option<BlessedIndex>,
 }
 
 /// How many keys are kept out of eviction, in every shard map there is: a
@@ -458,28 +458,25 @@ fn document_left(left: &mut Vec<(ToSay, crate::store::Key)>, key: &[u8]) {
     }
 }
 
+/// A shard's index of the keys kept out of eviction, boxed so that a shard
+/// with none pays one word for it.
+#[allow(clippy::box_collection)]
+type BlessedIndex = Box<std::collections::BTreeSet<(u16, crate::store::Key)>>;
+
 /// `key`, hashed `hash`, is kept out of eviction: in the shard's index of
 /// such keys ([`ShardMap::blessed`]).
 #[cold]
-fn index_blessed(
-    index: &mut Option<Box<std::collections::BTreeSet<(u16, crate::store::Key)>>>,
-    hash: u64,
-    key: &[u8],
-) {
+fn index_blessed(index: &mut Option<BlessedIndex>, hash: u64, key: &[u8]) {
     let index = index.get_or_insert_with(Default::default);
     if index.insert((Slot::fragment(hash) as u16, crate::store::Key::new(key))) {
         BLESSED_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// `key`, hashed `hash`, is no longer kept out of eviction, or no longer
-/// there: out of the shard's index of such keys.
+/// `key`, hashed `hash`, may be evicted again, or has gone: out of the
+/// shard's index of such keys.
 #[cold]
-fn unindex_blessed(
-    index: &mut Option<Box<std::collections::BTreeSet<(u16, crate::store::Key)>>>,
-    hash: u64,
-    key: &[u8],
-) {
+fn unindex_blessed(index: &mut Option<BlessedIndex>, hash: u64, key: &[u8]) {
     let Some(set) = index.as_mut() else {
         return;
     };
@@ -1406,13 +1403,14 @@ impl ShardMap {
         if u64::from(from) >= SCAN_POSITIONS {
             return 0;
         }
-        let mut seen = 0usize;
         let mut last: Option<u16> = None;
-        for (position, key) in index.range((from, crate::store::Key::default())..) {
+        for (seen, (position, key)) in index
+            .range((from, crate::store::Key::default())..)
+            .enumerate()
+        {
             if seen >= want.max(1) && last != Some(*position) {
                 return u64::from(*position);
             }
-            seen += 1;
             last = Some(*position);
             let key: &[u8] = key.as_ref();
             let past = self
