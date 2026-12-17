@@ -1,0 +1,127 @@
+{
+ "label": "garnet",
+ "server": {
+  "garnet_version": "2.2.15",
+  "redis_version": "7.4.3"
+ },
+ "modules": "ERR unknown subcommand 'LIST'.",
+ "families": [
+  {
+   "family": "strings",
+   "ok": true,
+   "evidence": "b'v'"
+  },
+  {
+   "family": "hash field expiry (HEXPIRE)",
+   "ok": true,
+   "evidence": "[1]"
+  },
+  {
+   "family": "streams + consumer groups",
+   "ok": false,
+   "evidence": "XADD -> ERR unknown command 'XADD'"
+  },
+  {
+   "family": "Lua scripting (EVAL)",
+   "ok": false,
+   "evidence": "EVAL -> ERR This instance has Lua scripting support disabled"
+  },
+  {
+   "family": "functions (FUNCTION LOAD / FCALL)",
+   "ok": false,
+   "evidence": "FUNCTION -> ERR unknown command 'FUNCTION'"
+  },
+  {
+   "family": "pub/sub (PUBLISH)",
+   "ok": true,
+   "evidence": "0"
+  },
+  {
+   "family": "client-side caching (CLIENT TRACKING, RESP3)",
+   "ok": false,
+   "evidence": "ResponseError unknown subcommand 'TRACKING'."
+  },
+  {
+   "family": "JSON (JSON.SET / JSON.GET)",
+   "ok": false,
+   "evidence": "JSON.SET -> ERR unknown command 'JSON.SET'"
+  },
+  {
+   "family": "search: text index (FT.CREATE / FT.SEARCH)",
+   "ok": false,
+   "evidence": "FT.CREATE -> ERR unknown command 'FT.CREATE'"
+  },
+  {
+   "family": "search: vector index (FT.SEARCH KNN)",
+   "ok": false,
+   "evidence": "FT.CREATE -> ERR unknown command 'FT.CREATE'"
+  },
+  {
+   "family": "search: aggregation (FT.AGGREGATE)",
+   "ok": false,
+   "evidence": "FT.AGGREGATE -> ERR unknown command 'FT.AGGREGATE'"
+  },
+  {
+   "family": "vector sets (VADD / VSIM)",
+   "ok": false,
+   "evidence": "VADD -> ERR Vector Set (preview) commands are not enabled"
+  },
+  {
+   "family": "time series (TS.CREATE / TS.RANGE)",
+   "ok": false,
+   "evidence": "TS.CREATE -> ERR unknown command 'TS.CREATE'"
+  },
+  {
+   "family": "Bloom filter (BF.ADD)",
+   "ok": false,
+   "evidence": "BF.ADD -> ERR unknown command 'BF.ADD'"
+  },
+  {
+   "family": "cuckoo filter (CF.ADD)",
+   "ok": false,
+   "evidence": "CF.ADD -> ERR unknown command 'CF.ADD'"
+  },
+  {
+   "family": "count-min sketch (CMS)",
+   "ok": false,
+   "evidence": "CMS.INITBYDIM -> ERR unknown command 'CMS.INITBYDIM'"
+  },
+  {
+   "family": "top-k (TOPK)",
+   "ok": false,
+   "evidence": "TOPK.RESERVE -> ERR unknown command 'TOPK.RESERVE'"
+  },
+  {
+   "family": "t-digest (TDIGEST)",
+   "ok": false,
+   "evidence": "TDIGEST.CREATE -> ERR unknown command 'TDIGEST.CREATE'"
+  },
+  {
+   "family": "geo (GEOADD / GEOSEARCH)",
+   "ok": true,
+   "evidence": "[b'p']"
+  },
+  {
+   "family": "HyperLogLog",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "WAIT / replication command",
+   "ok": false,
+   "evidence": "WAIT -> ERR unknown command 'WAIT'"
+  },
+  {
+   "family": "ACL",
+   "ok": false,
+   "evidence": "ACL -> ERR ACL Authenticator is disabled."
+  },
+  {
+   "family": "cluster mode (CLUSTER INFO)",
+   "ok": false,
+   "evidence": "CLUSTER -> ERR This instance has cluster support disabled"
+  }
+ ],
+ "passed": 5,
+ "of": 23
+}
