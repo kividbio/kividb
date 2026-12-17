@@ -669,7 +669,7 @@ fn keyspace_events_are_bless_and_unbless() {
         "__keyevent@0__:bless",
         "__keyevent@0__:unbless",
     ]);
-    sub.read();
+    // `cmd` read the first channel's confirmation; this is the second's.
     sub.read();
     c.cmd(&["SET", "e", "v"]);
     assert_eq!(c.cmd(&["BLESS", "SET", "e", "NO-EVICT"]).i(), 1);

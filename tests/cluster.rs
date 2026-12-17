@@ -7110,6 +7110,47 @@ fn atomic_slot_migration_moves_vector_sets_and_series_whole() {
     check_moved(&mut d, &k);
 }
 
+/// An atomic slot migration carries the keys kept out of eviction (`BLESS`)
+/// with their mark, and the others without one.
+#[test]
+fn atomic_slot_migration_carries_the_bless_mark() {
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = key_in(0..=1000, "bless");
+    let k = |name: &str| format!("{{{tag}}}:{name}");
+    let mut s = src.conn();
+    for name in ["kept", "plain", "list"] {
+        if name == "list" {
+            assert_eq!(s.cmd(&["RPUSH", &k(name), "a", "b"]).int(), 2);
+        } else {
+            assert!(s.cmd(&["SET", &k(name), "v"]).is_ok());
+        }
+    }
+    assert_eq!(s.cmd(&["BLESS", "SET", &k("kept"), "NO-EVICT"]).int(), 1);
+    assert_eq!(s.cmd(&["BLESS", "SET", &k("list"), "NO-EVICT"]).int(), 1);
+
+    let task_id = dst
+        .conn()
+        .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "1000"])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_import_completed(dst, &task_id);
+
+    let mut d = dst.conn();
+    let flags = |d: &mut Conn, name: &str| -> Vec<String> {
+        d.cmd(&["BLESS", "GET", &k(name)])
+            .array()
+            .iter()
+            .map(Resp::text)
+            .collect()
+    };
+    assert_eq!(flags(&mut d, "kept"), ["NO-EVICT"]);
+    assert_eq!(flags(&mut d, "list"), ["NO-EVICT"]);
+    assert!(flags(&mut d, "plain").is_empty());
+    let stats = d.cmd(&["INFO", "stats"]).text();
+    assert_eq!(info_field(&stats, "blessed_keys").as_deref(), Some("2"));
+}
+
 /// A slot left open by a reshard that stopped part way, with keys on both
 /// sides, is closed by the commands `redis-cli --cluster fix` sends, and
 /// every key reads back (#295). Fix picks the node with the most keys as
