@@ -936,13 +936,30 @@ fn victim_chosen(policy: &str, ttl: bool) -> (Server, std::thread::JoinHandle<V>
     (server, writer)
 }
 
+/// `args` sent at once on eight connections of their own, and how many of
+/// them answered `1`. The write whose eviction waits holds its worker
+/// thread, and a command on a connection of that thread runs after it; of
+/// eight connections, some are on the other threads and run now.
+fn sent_on_eight(port: u16, args: &'static [&'static str]) -> usize {
+    let senders: Vec<_> = (0..8)
+        .map(|_| std::thread::spawn(move || Conn::connect(port).cmd(args)))
+        .collect();
+    senders
+        .into_iter()
+        .map(|sender| sender.join().unwrap())
+        .filter(|reply| *reply == V::Int(1))
+        .count()
+}
+
 /// Eviction removes a key only if it is still the entry it chose, unmarked:
 /// a key marked between being chosen and being taken stays.
 #[test]
 fn a_key_marked_after_eviction_chose_it_stays() {
     let (server, writer) = victim_chosen("allkeys-lru", false);
+    // One of them marks it; to the others it is marked already.
+    let marked = sent_on_eight(server.port, &["BLESS", "SET", "victim", "NO-EVICT"]);
+    assert_eq!(marked, 1);
     let mut c = server.conn();
-    assert_eq!(c.cmd(&["BLESS", "SET", "victim", "NO-EVICT"]).i(), 1);
     let reply = writer.join().unwrap();
     assert!(reply.ok(), "{reply:?}");
     assert_eq!(c.cmd(&["EXISTS", "victim"]).i(), 1);
@@ -956,8 +973,10 @@ fn a_key_marked_after_eviction_chose_it_stays() {
 #[test]
 fn a_key_persisted_after_a_volatile_policy_chose_it_stays() {
     let (server, writer) = victim_chosen("volatile-lru", true);
+    // One of them takes its time to live off; the others find none.
+    let persisted = sent_on_eight(server.port, &["PERSIST", "victim"]);
+    assert_eq!(persisted, 1);
     let mut c = server.conn();
-    assert_eq!(c.cmd(&["PERSIST", "victim"]).i(), 1);
     let reply = writer.join().unwrap();
     assert!(reply.ok(), "{reply:?}");
     assert_eq!(c.cmd(&["EXISTS", "victim"]).i(), 1);
