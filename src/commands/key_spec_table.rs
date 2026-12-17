@@ -109,6 +109,10 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
         Spec { flags: "RW insert", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
     ]),
+    ("BZMOVE", false, &[
+        Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+        Spec { flags: "RW update", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
     ("BZMPOP", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(2), find: Find::KeyNum(0, 1, 1) },
     ]),
@@ -721,6 +725,14 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ]),
     ("ZLEXCOUNT", false, &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("ZMOVE", false, &[
+        Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+        Spec { flags: "RW update", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
+    ("ZMOVEMEMBER", false, &[
+        Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+        Spec { flags: "RW update", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
     ]),
     ("ZMPOP", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::KeyNum(0, 1, 1) },

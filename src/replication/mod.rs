@@ -6773,6 +6773,7 @@ pub fn is_write_command(name: &str) -> bool {
                 | "SMOVE"
                 | "XNACK"
                 | "XTRIM"
+                | "ZMOVE"
                 | "ZMPOP"
         ),
         6 => {
@@ -6785,6 +6786,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "ARSEEK"
                     | "BLMOVE"
                     | "BLMPOP"
+                    | "BZMOVE"
                     | "BZMPOP"
                     | "DECRBY"
                     | "EXPIRE"
@@ -6910,6 +6912,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "SUNIONSTORE"
                     | "XIDMPRECORD"
                     | "ZINTERSTORE"
+                    | "ZMOVEMEMBER"
                     | "ZRANGESTORE"
                     | "ZUNIONSTORE"
             ) || (matches!(name.as_bytes()[0], b'C' | b'T')
@@ -6973,6 +6976,7 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "BLPOP",
     "BRPOP",
     "BRPOPLPUSH",
+    "BZMOVE",
     "BZMPOP",
     "BZPOPMAX",
     "BZPOPMIN",
@@ -7132,6 +7136,8 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "ZDIFFSTORE",
     "ZINCRBY",
     "ZINTERSTORE",
+    "ZMOVE",
+    "ZMOVEMEMBER",
     "ZMPOP",
     "ZPOPMAX",
     "ZPOPMIN",
@@ -7176,7 +7182,7 @@ fn is_write_command_reference(name: &str) -> bool {
         // Sorted sets
         "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZRANGESTORE" |
         "ZDIFFSTORE" | "ZUNIONSTORE" | "ZINTERSTORE" | "ZMPOP" | "BZMPOP" |
-        "BZPOPMIN" | "BZPOPMAX" |
+        "BZPOPMIN" | "BZPOPMAX" | "ZMOVE" | "BZMOVE" | "ZMOVEMEMBER" |
         "ZREMRANGEBYLEX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" |
         // Hashes
         "HSET" | "HMSET" | "HSETNX" | "HDEL" | 
