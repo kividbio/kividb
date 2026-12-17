@@ -5230,6 +5230,13 @@ fn the_replica_that_read_further_wins_the_election() {
         a.is_master() && !b.is_master(),
         "the replica that had read further must win"
     );
+    // A node takes its slots a moment before it reports the cluster as up,
+    // and answers CLUSTERDOWN until it does.
+    wait_until(
+        "the new master to report the cluster as up",
+        Duration::from_secs(20),
+        || a.cluster_info("cluster_state") == "ok",
+    );
     for k in &keys {
         assert_eq!(a.conn().cmd(&["GET", k]).text(), "v", "{k}");
     }
