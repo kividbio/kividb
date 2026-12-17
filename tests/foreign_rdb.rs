@@ -412,7 +412,7 @@ fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
         "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
     );
     let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &bitmap)[..]).unwrap();
-    let mut want = vec![0u8; 13];
+    let mut want = [0u8; 13];
     want[0] = 0x01;
     want[12] = 0x08;
     assert!(matches!(&texted_all(dbs)[0]["bits"], KiviDBValue::String(v) if v[..] == want[..]));
