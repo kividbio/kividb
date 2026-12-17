@@ -2080,6 +2080,13 @@ impl PackedList {
         }
     }
 
+    /// Chunk boundary nearest to the gap before element `at` (`at < len()`).
+    /// Break ties towards the beginning of the list.
+    pub(crate) fn nearest_chunk_boundary(&self, at: usize) -> usize {
+        let (chunk, offset) = self.locate(at);
+        chunk + usize::from(2 * offset > self.chunk(chunk).count())
+    }
+
     /// Element count and frame bytes of a chunk, excluding popped frames.
     #[inline]
     pub(crate) fn chunk_size(&self, index: usize) -> (usize, usize) {

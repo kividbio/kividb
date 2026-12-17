@@ -6589,7 +6589,7 @@ fn write_spill(
     cancel: Arc<std::sync::atomic::AtomicBool>,
     parts: std::sync::mpsc::Receiver<Vec<u8>>,
     back: std::sync::mpsc::Sender<Vec<u8>>,
-    scanning: bool,
+    yield_after_first: bool,
 ) -> io::Result<SpillFile> {
     use std::sync::atomic::Ordering;
     if let Some(stalled) = &spill.stalled {
@@ -6620,7 +6620,7 @@ fn write_spill(
         // A batch of ordinary list buffers can start several writers
         // while the shard workers still need CPU time. Return one buffer
         // for reuse before giving runnable peers a chance to finish.
-        if scanning && hashes.len() == 1 {
+        if yield_after_first && hashes.len() == 1 {
             std::thread::yield_now();
         }
     }
@@ -6636,7 +6636,7 @@ struct SpillWriter {
 }
 
 impl SpillWriter {
-    fn start(spill: &Spill, index: usize, scanning: bool) -> io::Result<Self> {
+    fn start(spill: &Spill, index: usize, yield_after_first: bool) -> io::Result<Self> {
         use crate::cpus::BuilderExt as _;
         let (parts, received) = std::sync::mpsc::sync_channel(spill.queue);
         let (back, returned) = std::sync::mpsc::channel();
@@ -6644,7 +6644,7 @@ impl SpillWriter {
         let (theirs, stop) = (spill.clone(), cancel.clone());
         let thread = std::thread::Builder::new()
             .name(format!("kividb-spill-{index}"))
-            .spawn_released(move || write_spill(theirs, stop, received, back, scanning))?;
+            .spawn_released(move || write_spill(theirs, stop, received, back, yield_after_first))?;
         Ok(Self {
             parts: Some(parts),
             back: returned,
@@ -6720,11 +6720,11 @@ impl SpillStream {
         spill: &Spill,
         index: usize,
         part: Vec<u8>,
-        scanning: bool,
+        yield_after_first: bool,
     ) -> io::Result<Result<Piece, Vec<u8>>> {
         use std::sync::mpsc::TrySendError;
         if self.writer.is_none() {
-            self.writer = Some(SpillWriter::start(spill, index, scanning)?);
+            self.writer = Some(SpillWriter::start(spill, index, yield_after_first)?);
         }
         let len = part.len();
         let to = self
@@ -7550,7 +7550,10 @@ fn capture_run(
 ) -> std::io::Result<FrozenPart> {
     let slots = team.map_or(1, |(_, slots)| slots);
     let split = slots > 1;
-    let busy = team.is_some_and(|(scanning, slots)| {
+    // Sample once per run. Rounding up the shards per run can leave
+    // fewer runs than slots. With a slot free, start the writer right
+    // away even if every actual run is still scanning.
+    let all_slots_scanning = team.is_some_and(|(scanning, slots)| {
         slots >= 4 && scanning.load(std::sync::atomic::Ordering::Relaxed) == slots
     });
     let mut deferred = Vec::new();
@@ -7600,7 +7603,7 @@ fn capture_run(
                         )?;
                     } else if split && let ValueRef::List(list) = other {
                         let guard = list.read();
-                        encoded.batch_list = busy && guard.is_packed();
+                        encoded.batch_list = all_slots_scanning && guard.is_packed();
                         large_collection::list(
                             &entry,
                             &guard,
@@ -12257,6 +12260,102 @@ mod spill_tests {
         assert_eq!(bytes, data);
         assert_eq!(counted.bytes(), 0);
         assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn batched_lists_and_an_intervening_hash_match_serial_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Spill {
+            part: 257,
+            queue: SPILL_QUEUE,
+            ..spill(dir.path())
+        };
+        // One key per shard fixes their order. A short first list leaves
+        // parts for the hash to flush, a longer one fills the first batch.
+        for n in [32, 128] {
+            let store = store::new_store(1);
+            let values = [
+                packed_sequence(n, false),
+                hash("k", &"v".repeat(2 * config.part)),
+                packed_sequence(65, false),
+                packed_sequence(257, false),
+            ];
+            let db = values
+                .into_iter()
+                .enumerate()
+                .map(|(shard, value)| {
+                    let key = (0..)
+                        .map(|i| format!("key:{i}"))
+                        .find(|k| store::shard_index(store[0].len(), k) == shard)
+                        .unwrap();
+                    (Key::from(key.as_bytes()), value)
+                })
+                .collect();
+            restore_into_store(vec![db], &store);
+            let run: Vec<_> = store[0][..4].iter().collect();
+            let capture = |scanners, slots| {
+                let scanning = std::sync::atomic::AtomicUsize::new(scanners);
+                let mut stream = SpillStream::default();
+                let (mut part, suffix) = capture_slot(
+                    &run,
+                    Some((&config, 0, &mut stream)),
+                    &AtomicBool::new(false),
+                    (scanners > 0).then_some((&scanning, slots)),
+                    None,
+                )
+                .unwrap();
+                assert!(suffix.is_none() && part.deferred.is_empty());
+                assert!(stream.sent >= LIST_FIRST_BATCH);
+                stream.captured(&config);
+                let mut bytes = Vec::new();
+                part.encoded
+                    .write_to(
+                        &mut bytes,
+                        &mut [stream],
+                        &mut part.counted,
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
+                bytes
+            };
+            let serial = capture(0, 1);
+            assert_eq!(capture(4, 4), serial);
+            assert_eq!(capture(4, 5), serial);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn list_ranges_follow_item_counts_after_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let width = crate::packed_list::CHUNK_ENTRIES;
+        for sparse_head in [true, false] {
+            let mut list = ListValues::new();
+            // Leave just over half a chunk so adjacent chunks cannot merge.
+            for i in 0..(8192 * width) {
+                if (i < 4096 * width) == sparse_head && i % width > width / 2 {
+                    list.push_back(b"remove");
+                } else {
+                    list.push_back(&i.to_le_bytes());
+                }
+            }
+            assert_eq!(list.remove_matching(b"remove", 0), 4096 * (width / 2 - 1));
+            let packed = list.as_packed().unwrap();
+            assert_eq!(packed.chunk_count(), 8192);
+            for workers in 2..=4 {
+                for j in 1..workers {
+                    let at = list.len() * j / workers;
+                    let end = packed.nearest_chunk_boundary(at);
+                    let items: usize = (0..end).map(|k| packed.chunk_size(k).0).sum();
+                    assert!(items.abs_diff(at) <= width / 2);
+                }
+            }
+            let store = store::new_store(1);
+            let value = KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)));
+            restore_into_store(vec![HashMap::from([(Key::from("list"), value)])], &store);
+            assert_eq!(assert_same_capture(&store, &config, 8), 4);
+        }
     }
 
     #[test]

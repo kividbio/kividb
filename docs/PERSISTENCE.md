@@ -61,12 +61,15 @@ writes held. Each capture thread lays them out in 1 MiB buffers. Its
 writer thread writes them to a spill file in the data directory. The
 snapshot copies them into `dump.kdb` as it is written. With at least four
 slots, a worker that starts while all slots are scanning shards can
-batch up to five full buffers of ordinary packed lists before starting
-its writer. If a full batch starts the writer during the scan, the
+batch the first buffers of ordinary packed lists. If the shards form
+fewer runs than there are slots, the writer starts on the first spill.
+Once per slot per save, before its writer starts, a slot can hold up to
+four full 1 MiB buffers plus the one being filled. All five count in
+`mem_not_counted_for_evict`. If a full batch starts the writer, the
 writer returns one buffer for reuse and yields once to other runnable
 threads. It never waits for a scanner. An encoded run ending or a value
 of another type filling a buffer also flushes the pending parts.
-The writer receives them in order through the same six-buffer queue.
+The same buffers then enter the existing six-buffer queue in order.
 
 A capture thread does not wait for its writer. When the disk falls behind,
 a full buffer stays in memory until the writer has room. A save holds
@@ -564,10 +567,11 @@ During disk capture with the write gate closed, a hash with at least
 65,536 fields, a sorted set with at least 131,072 members or a packed list
 with at least 131,072 elements can use more than one slot. One read lock
 covers each collection. Workers split hash tables by group, sorted sets
-by rank and lists at chunk boundaries. A partially filled chunk stays
-with one worker. The server assembles the ranges in traversal order,
-preserving list order, score ties and even the field order of a resizing
-hash table.
+by rank and lists at the chunk boundaries nearest to equal element
+counts. This keeps the element counts balanced when removals leave
+many partial chunks at one end. Each chunk stays with one worker.
+The server assembles the ranges in traversal order, preserving list
+order, score ties and even the field order of a resizing hash table.
 
 A shard worker with several large keys can encode whole keys while peers
 still scan their shards. It leaves keys large enough for three or more

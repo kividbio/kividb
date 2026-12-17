@@ -69,7 +69,8 @@ pub(super) fn list(
     write_blessed(out, entry.blessed())?;
     out.write_all(&[TAG_LIST])?;
     out.write_all(&(list.len() as u32).to_le_bytes())?;
-    write_chunks(out, packed, 0..packed.chunk_count(), failed)?;
+    let n = write_chunks(out, packed, 0..packed.chunk_count(), failed)?;
+    debug_assert_eq!(n, list.len());
     Ok(())
 }
 
@@ -324,10 +325,22 @@ fn batch(
     }
     let mut jobs = Vec::with_capacity(streams.len());
     for (i, &workers) in widths.iter().enumerate() {
-        let extent = guards[i].extent()?;
-        let edge = |j| extent / workers * j + extent % workers * j / workers;
-        for j in 0..workers {
-            jobs.push((i, j == 0, edge(j)..edge(j + 1)));
+        let guard = &guards[i];
+        let extent = guard.extent()?;
+        let mut start = 0;
+        for j in 1..=workers {
+            let edge = |n: usize| n / workers * j + n % workers * j / workers;
+            // Edits can leave many partial chunks at one end. Aim for
+            // equal item counts, rounding each cut to a whole chunk.
+            let end = if j == workers {
+                extent
+            } else if let Guard::List(list) = guard {
+                packed(list)?.nearest_chunk_boundary(edge(list.len()))
+            } else {
+                edge(extent)
+            };
+            jobs.push((i, j == 1, start..end));
+            start = end;
         }
     }
     if times.len() < jobs.len() {
