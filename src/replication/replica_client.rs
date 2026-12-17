@@ -1794,6 +1794,9 @@ async fn run_replication_session(
                                 // The rest, on a turn with the gate.
                                 break;
                             }
+                            // Redis 8.12's `BITROAROP` takes the gate as
+                            // the `BITOP` it is applied as.
+                            let cmd = crate::replication::redis_internal::translate(cmd);
                             // One that takes the gate alone: on the next
                             // turn, alone, unless this is that turn; which
                             // goes on as long as the commands want it alone,
@@ -2832,6 +2835,8 @@ impl ReplicationApplyEnv {
         peer_addr: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::replication::keydb::{self, Translated};
+        // Redis 8.12's bitmap commands no client sends: as string ones.
+        let cmd = crate::replication::redis_internal::translate_owned(cmd);
         // What KeyDB sends that Redis does not: member TTLs (`EXPIREMEMBER`),
         // applied as hash-field TTLs, or set-member TTLs on a set, and
         // `RREPLAY`, refused. Any other command is applied as it is, with

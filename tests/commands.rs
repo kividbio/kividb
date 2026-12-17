@@ -2147,32 +2147,39 @@ fn test_restore_reads_valkey_9_payloads_and_refuses_newer_ones() {
     assert_eq!(at, [4_102_444_800_000, 4_102_444_800_000, -1]);
 }
 
-// What Redis 8.12 writes for a type KiviDB does not hold is refused saying
-// what it is, and no key is made or replaced: a roaring bitmap (RDB type 33).
-// A set whose members have their own TTLs (`SPEXPIRE`; RDB type 34 for the
-// small encoding, 35 for the large one) is restored with them, a member past
-// its time removed as the deadline removes it. Captured from redis:8.12.0.
-// A damaged 8.12 payload is refused as any other.
+// A Redis 8.12 roaring bitmap (RDB type 33) restores as the string of its
+// bits; one longer than a KiviDB string is refused saying so, and no key is
+// made or replaced. A set whose members have their own TTLs (`SPEXPIRE`; RDB
+// type 34 for the small encoding, 35 for the large one) is restored with
+// them, a member past its time removed as the deadline removes it. Captured
+// from redis:8.12.0 and 8.12.2. A damaged 8.12 payload is refused as any
+// other.
 #[test]
-fn test_restore_reads_redis_8_12_member_ttls_and_refuses_bitmaps() {
+fn test_restore_reads_redis_8_12_member_ttls_and_bitmaps() {
     let port = free_port();
     start_server(port);
     let mut c = Conn::connect(port);
-    const BITMAP: &str = "is a Redis 8.12 roaring bitmap";
     c.cmds(&["SET", "kept", "before"]);
     // bitmap-default-roaring yes, SETBIT 7 1, SETBIT 100 1
     let payload = from_hex(
         "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
     );
-    let reply = c.cmd(&[b"RESTORE", b"new", b"0", &payload]);
+    assert!(c.cmd(&[b"RESTORE", b"new", b"0", &payload]).is_ok());
+    assert_eq!(c.cmds(&["STRLEN", "new"]).as_int(), 13);
+    assert_eq!(c.cmds(&["BITCOUNT", "new"]).as_int(), 2);
+    assert_eq!(c.cmds(&["GETBIT", "new", "7"]).as_int(), 1);
+    assert_eq!(c.cmds(&["GETBIT", "new", "100"]).as_int(), 1);
+    // proto-max-bulk-len 4gb, SETBIT 4294967296 1, SETBIT 7 1: 512 MiB + 1
+    // bytes.
+    let huge = from_hex(
+        "218020000001c31c34010200e00100043a30000001a00e001020070007600de007150100001100cb5d6779db487bc2",
+    );
+    let reply = c.cmd(&[b"RESTORE", b"kept", b"0", &huge, b"REPLACE"]);
     assert!(
         matches!(&reply, RespValue::Error(e)
-            if e.starts_with("ERR Bad data format: ") && e.contains(BITMAP)),
+            if e.starts_with("ERR Bad data format: ") && e.contains("longer than the 512 MiB")),
         "{reply:?}"
     );
-    assert_eq!(c.cmds(&["EXISTS", "new"]).as_int(), 0);
-    let reply = c.cmd(&[b"RESTORE", b"kept", b"0", &payload, b"REPLACE"]);
-    assert!(matches!(&reply, RespValue::Error(_)), "{reply:?}");
     assert_eq!(c.cmds(&["GET", "kept"]).as_str(), "before");
 
     let members = |c: &mut Conn, key: &str| -> Vec<String> {

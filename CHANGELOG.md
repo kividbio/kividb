@@ -9,6 +9,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Redis 8.12's RDB files, full syncs and `DUMP` payloads are read whole.**
+  A roaring bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring`
+  is `yes`) loads as a string holding the same bits, so `GETBIT`,
+  `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer on it as Redis 8.12
+  answers; `TYPE` says `string`, as KiviDB keeps every bitmap as a string.
+  One longer than 512 MiB, the longest string KiviDB holds, is refused,
+  naming the key, before anything is allocated. A hash made from a
+  template (`HIMPORT`, `hash-min-template-entries`) loads as a plain hash,
+  an array (`ARSET`) as an array with its next insert position, and a key
+  blessed `NO-EVICT` as a plain key, with one warning in the log that
+  counts them. A replica of a Redis 8.12 master applies `BITCONVERT` and
+  `BITROAROP`, the internal commands Redis 8.12 sends for bitmap writes. A cut or altered bitmap, template or array is
+  refused with an error and no key made. Part of
+  [#1108](https://github.com/kividbio/kividb/issues/1108).
+
 - **Sorted sets: `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` (Redis 8.12).**
   `ZMOVE source destination MIN|MAX|BYSCORE ...` moves the lowest or
   highest members, or those in a score range, from one sorted set to
