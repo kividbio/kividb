@@ -344,11 +344,12 @@ other files:
   bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`)
   comes across as a string holding the same bits, as Redis writes the bitmap
   out with `DEBUG BITMAP-RAW`: `TYPE` says `string` and `OBJECT ENCODING`
-  says `raw`, as for any bitmap KiviDB holds, since KiviDB keeps one string
-  type for every bitmap, and `GET`, `STRLEN` and `APPEND` answer on it where
-  Redis answers `WRONGTYPE`. `GETBIT`, `BITCOUNT`, `BITPOS` and
-  `BITRANGEINTARRAY` answer as in Redis. A roaring bitmap longer than 512 MiB, the
-  longest string KiviDB holds, is refused, naming the key. A hash made from
+  `embstr` or `raw` by its length, as for any bitmap KiviDB holds, since
+  KiviDB keeps one string type for every bitmap, and `GET`, `STRLEN` and
+  `APPEND` answer on it where Redis answers `WRONGTYPE`. `GETBIT`,
+  `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer as in Redis. A roaring
+  bitmap longer than 512 MiB, the longest string KiviDB holds, is refused,
+  naming the key. A hash made from
   a template (`HIMPORT`, or `hash-min-template-entries`) comes across as a
   plain hash, an array (`ARSET`) as an array with its next insert position,
   and a key Redis keeps from eviction (`BLESS ... NO-EVICT`) as a plain key,
