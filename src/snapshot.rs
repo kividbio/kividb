@@ -18,6 +18,9 @@ use std::sync::Arc;
 
 pub mod blocks;
 mod large_collection;
+mod rdb_812;
+#[cfg(test)]
+pub(crate) use rdb_812::with_expansion_limit;
 mod rdb_dialect;
 pub use rdb_dialect::is_rdb_header;
 mod rdb_extensions;
@@ -4640,6 +4643,11 @@ pub fn load_redis_rdb_marked(r: impl Read) -> io::Result<(RedisRdb, BlessedKeys)
     let mut pending_blessed = false;
     let mut blessed: Vec<std::collections::HashSet<Key>> =
         (0..16).map(|_| std::collections::HashSet::new()).collect();
+    // Redis 8.12's hash templates, by the id its hashes name them by.
+    let mut templates = rdb_812::Templates::new();
+    // What its 8.12 bitmaps and template hashes come to here, held to a
+    // bound (see `rdb_812::Expansion`).
+    let mut expansion = rdb_812::Expansion::new();
 
     loop {
         let mut type_byte = [0u8];
@@ -4761,9 +4769,6 @@ pub fn load_redis_rdb_marked(r: impl Read) -> io::Result<(RedisRdb, BlessedKeys)
                 }
             }
             0xF7 => rdb_skip_module_aux(&mut r, &mut warned_search)?,
-            // Redis 8.12's `RDB_OPCODE_KEY_NOEVICT`: the next key is kept out
-            // of eviction (`BLESS`). Nothing follows it.
-            0xF1 if dialect == rdb_dialect::Dialect::Redis => pending_blessed = true,
             // Valkey's RDB_OPCODE_SLOT_IMPORT, a slot migration in progress.
             0xF3 if dialect == rdb_dialect::Dialect::Valkey => {
                 return Err(rdb_dialect::refuse_slot_import(&mut r));
@@ -4779,13 +4784,30 @@ pub fn load_redis_rdb_marked(r: impl Read) -> io::Result<(RedisRdb, BlessedKeys)
             }
             // A function library (`FUNCTION2`): its code.
             0xF5 => libraries.push(rdb_read_string(&mut r)?),
+            // Redis 8.12's `RDB_OPCODE_KEY_NOEVICT`, from RDB 16 on: the next
+            // key is kept out of eviction (`BLESS`). Nothing follows it.
+            0xF1 if dialect == rdb_dialect::Dialect::Redis && rdb_812::written(version) => {
+                pending_blessed = true;
+            }
+            // Redis 8.12's RDB_OPCODE_HASH_TEMPLATE: one hash template.
+            0xF2 if dialect == rdb_dialect::Dialect::Redis && rdb_812::written(version) => {
+                rdb_812::read_template(&mut r, &mut templates)?;
+            }
             // Every other opcode from 0xF0 up is refused by what it is, not
             // read as a key's type.
             // Those it names are refused for what they are: a replica
             // asking again would be sent the same (#483).
             opcode @ (0xF2 | 0xF3 | 0xF6) => {
                 return Err(rdb_extensions::unrepresentable(match opcode {
-                    0xF2 => "hash templates (opcode 0xF2) are not supported".to_string(),
+                    0xF2 => format!(
+                        "opcode 0xF2 (a hash template, which Redis writes from RDB version {} \
+                         on) in a file of {}",
+                        rdb_812::FIRST_VERSION,
+                        match dialect {
+                            rdb_dialect::Dialect::Valkey => "Valkey's format".to_string(),
+                            rdb_dialect::Dialect::Redis => format!("RDB version {version}"),
+                        }
+                    ),
                     0xF3 => "module key metadata (opcode 0xF3) is not supported".to_string(),
                     0xF6 => "function libraries in Redis 7.0's pre-release format \
                              (opcode 0xF6) are not supported"
@@ -4812,12 +4834,32 @@ pub fn load_redis_rdb_marked(r: impl Read) -> io::Result<(RedisRdb, BlessedKeys)
                         &crate::key_bytes::text_of(key.as_ref()),
                     ));
                 } else if dialect == rdb_dialect::Dialect::Redis
-                    && let Some(why) = rdb_dialect::refuse_redis_type(
-                        type_id,
-                        Some(&crate::key_bytes::text_of(key.as_ref())),
-                    )
+                    && let Some(why) = rdb_812::refuse_type(type_id, version)
                 {
-                    return Err(rdb_extensions::unrepresentable(why));
+                    // Refused for what the file holds: a replica asking
+                    // again would be sent the same (#483).
+                    return Err(rdb_extensions::unrepresentable(format!(
+                        "the key {}: {why}",
+                        crate::key_bytes::text_of(key.as_ref())
+                    )));
+                } else if dialect == rdb_dialect::Dialect::Redis && type_id == 33 {
+                    // A Redis 8.12 bitmap, named should it be too long.
+                    let name = crate::key_bytes::text_of(key.as_ref());
+                    Some(rdb_812::read_bitmap(
+                        &mut r,
+                        Some(&name),
+                        Some(&mut expansion),
+                    )?)
+                } else if dialect == rdb_dialect::Dialect::Redis && matches!(type_id, 30 | 32) {
+                    // A Redis 8.12 hash that names one of the file's templates.
+                    let name = crate::key_bytes::text_of(key.as_ref());
+                    Some(rdb_812::read_template_hash_ref(
+                        &mut r,
+                        type_id,
+                        &templates,
+                        &name,
+                        &mut expansion,
+                    )?)
                 } else {
                     rdb_dialect::read_value(&mut r, type_id, dialect)?
                 };
@@ -5243,9 +5285,15 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
         7 => rdb_read_module_value(r).map(Some),
         // Redis 8.12's sets whose members have their own TTLs.
         34 | 35 => rdb_read_set_with_ttls(r, type_id),
-        // Redis 8.12's roaring bitmap.
-        33 => Err(rdb_extensions::unrepresentable(
-            rdb_dialect::refuse_redis_type(type_id, None).unwrap_or_default(),
+        // Redis 8.12's bitmap, its array, and its hashes in template form
+        // with their names inline (a `DUMP` payload).
+        33 => rdb_812::read_bitmap(r, None, None).map(Some),
+        28 => rdb_812::read_array(r).map(Some),
+        29 | 31 => rdb_812::read_template_hash(r, type_id).map(Some),
+        // The forms that name a file's template: never in a `DUMP` payload,
+        // and read with the file's templates where they belong.
+        30 | 32 => Err(rdb_invalid(
+            "a hash that names a template of the file it came from, outside that file",
         )),
         unknown => {
             // Unknown type — we can't skip because we don't know the length.
@@ -7927,10 +7975,14 @@ impl RestoreError {
 
 /// Whether a `DUMP` payload may hold a probabilistic value: one whose value
 /// is a module's in Redis's encoding (`RDB_TYPE_MODULE_2`), or a sketch in
-/// KiviDB's. Only those are asked what they allocate before a `RESTORE`
-/// runs (`sketch::room`).
+/// KiviDB's; or a Redis 8.12 bitmap, which takes its whole length here.
+/// Only those are asked what they allocate before a `RESTORE` runs
+/// (`sketch::room`).
 pub fn payload_may_hold_sketch(payload: &[u8]) -> bool {
-    matches!(payload.first(), Some(&7) | Some(&crate::sketch::TAG_SKETCH))
+    matches!(
+        payload.first(),
+        Some(&7) | Some(&crate::sketch::TAG_SKETCH) | Some(&33)
+    )
 }
 
 pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreError> {
@@ -7948,11 +8000,13 @@ pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreErr
     if let Some(dialect) = rdb_dialect::of_dump_version(version)
         && sealed
     {
-        // A Redis 8.12 type KiviDB does not hold is refused saying so.
+        // A Redis 8.12 bitmap longer than a KiviDB string is refused saying
+        // so.
         if dialect == rdb_dialect::Dialect::Redis
             && let Some(&type_id) = data.first()
             && !rdb_extensions::is_dragonfly_type(version, type_id)
-            && let Some(why) = rdb_dialect::refuse_redis_type(type_id, None)
+            && let Some(why) =
+                rdb_812::refuse_payload(data).or_else(|| rdb_812::refuse_type(type_id, version))
         {
             return Err(RestoreError::Unsupported(why));
         }

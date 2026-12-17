@@ -2340,14 +2340,19 @@ fn rdb_files_with_function_libraries_from_redis_7_4_and_8_10_load() {
 }
 
 // An opcode the reader does not handle is refused by what it is, not read
-// as a key's type (#71). 0xF1 is Redis 8.12's mark of a key kept out of
-// eviction (`BLESS`), which is read (tests/bless.rs).
+// as a key's type (#71). Redis 8.12's 0xF1 (a key blessed NO-EVICT) and
+// 0xF2 (a hash template) are read from RDB 16 on, and refused in a file of
+// an older version (`rdb_file` writes RDB 11), 0xF2 by name.
 #[test]
 fn rdb_opcodes_kividb_does_not_read_are_refused_by_name() {
     for (opcode, named) in [
         (0xF6, "pre-release"),
         (0xF3, "key metadata"),
-        (0xF2, "hash templates"),
+        (
+            0xF2,
+            "a hash template, which Redis writes from RDB version 16 on",
+        ),
+        (0xF1, "0xf1"),
         (0xF0, "0xf0"),
     ] {
         let err = kividb::snapshot::load_redis_rdb_from(&rdb_file(0, vec![opcode, 1, 2, 3])[..])
@@ -2355,6 +2360,16 @@ fn rdb_opcodes_kividb_does_not_read_are_refused_by_name() {
             .expect("the opcode is refused");
         assert!(err.to_string().contains(named), "{opcode:#04x}: {err}");
     }
+    // From RDB 16 on, followed by what Redis 8.12 writes after them: a
+    // string key, and a template of one field named "a".
+    let at_16 = |payload: Vec<u8>| {
+        let mut file = rdb_file(0, payload);
+        file[5..9].copy_from_slice(b"0016");
+        kividb::snapshot::load_redis_rdb_from(&file[..])
+    };
+    let (dbs, _, _) = at_16(vec![0xF1, 0, 1, b'k', 1, b'v']).expect("0xF1 at RDB 16");
+    assert!(matches!(&texted_all(dbs)[0]["k"], KiviDBValue::String(v) if v.as_ref() == b"v"));
+    assert!(at_16(vec![0xF2, 1, 1, 1, b'a']).is_ok(), "0xF2 at RDB 16");
 }
 
 // A Dragonfly snapshot in Dragonfly's own format is a summary file and a

@@ -1,7 +1,7 @@
 // RDB files from servers whose format has parted from Redis's: Valkey 9
-// (RDB 80, a `VALKEY080` header), and Redis 8.12's types KiviDB does not
-// hold. What such a file holds loads whole, or the file is refused by name;
-// nothing in it is skipped.
+// (RDB 80, a `VALKEY080` header), and Redis 8.12 (RDB 17; the whole of a
+// real 8.12.2 file is in tests/redis_8_12_rdb.rs). What such a file holds
+// loads whole, or the file is refused by name; nothing in it is skipped.
 
 use kividb::snapshot::load_redis_rdb_from;
 use kividb::types::KiviDBValue;
@@ -366,9 +366,9 @@ fn an_rdb_file_with_a_valkey_json_document_loads() {
 }
 
 // A Redis 8.12 file (RDB 17) loads, a set whose members have their own TTLs
-// included, in both encodings Redis 8.12 keeps one in; one that holds a
-// roaring bitmap is refused, naming the key and why, and not loaded without
-// it. The values are Redis 8.12's, from its `DUMP`.
+// included, in both encodings Redis 8.12 keeps one in, and a roaring bitmap
+// as the string of its bits; a bitmap longer than a KiviDB string is refused,
+// naming the key and why. The values are Redis 8.12's, from its `DUMP`.
 #[test]
 fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
     fn from_hex(hex: &str) -> Vec<u8> {
@@ -406,13 +406,25 @@ fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
     );
     let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &large)[..]).unwrap();
     assert_eq!(texted_all(dbs)[0]["large"].type_name(), "set");
+    // A roaring bitmap loads as the string of its bits: 7 and 100, 13 bytes.
     let bitmap = key_of(
         b"bits",
         "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
     );
-    let refused = refusal(&file(b"REDIS0017", &bitmap));
+    let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &bitmap)[..]).unwrap();
+    let mut want = [0u8; 13];
+    want[0] = 0x01;
+    want[12] = 0x08;
+    assert!(matches!(&texted_all(dbs)[0]["bits"], KiviDBValue::String(v) if v[..] == want[..]));
+    // One longer than a KiviDB string (512 MiB + 1 bytes: bits 7 and 2^32,
+    // with proto-max-bulk-len raised) is refused, naming the key.
+    let huge = key_of(
+        b"huge",
+        "218020000001c31c34010200e00100043a30000001a00e001020070007600de007150100001100cb5d6779db487bc2",
+    );
+    let refused = refusal(&file(b"REDIS0017", &huge));
     assert!(
-        refused.contains("the key bits is a Redis 8.12 roaring bitmap"),
+        refused.contains("the key huge is a Redis 8.12 bitmap of 536870913 bytes"),
         "{refused}"
     );
 }

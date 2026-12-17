@@ -26,10 +26,9 @@ use std::io::{self, Read};
 /// `rdb.h`). Valkey 9.2 writes 81, with a type this does not read yet.
 pub(super) const VALKEY_RDB_VERSION: u16 = 80;
 
-/// The newest Redis RDB version read: the one Redis 8.12 writes. What
-/// 8.12 added to the format is read where it is an encoding of a type KiviDB
-/// has, and refused by name where it is not ([`refuse_redis_type`]).
-/// Only what is read is capped by it: nothing KiviDB writes carries it.
+/// The newest Redis RDB version read: the one Redis 8.12 writes, all of
+/// it (see `rdb_812`). Only what is read is capped by it: nothing KiviDB
+/// writes carries it.
 pub(super) const REDIS_RDB_VERSION_MAX: u16 = 17;
 
 /// Whose numbering an RDB's type bytes and opcodes follow.
@@ -87,21 +86,6 @@ pub(super) fn of_dump_version(version: u16) -> Option<Dialect> {
     match version {
         0..=REDIS_RDB_VERSION_MAX => Some(Dialect::Redis),
         VALKEY_RDB_VERSION => Some(Dialect::Valkey),
-        _ => None,
-    }
-}
-
-/// The refusal of a Redis 8.12 type KiviDB does not hold, by what it is:
-/// a roaring bitmap (`TYPE` `bitmap`, RDB type 33). `None` for any other
-/// type byte; a set whose members have their own TTLs (34, 35) is read
-/// with them. `key` names it, when known.
-pub(super) fn refuse_redis_type(type_id: u8, key: Option<&str>) -> Option<String> {
-    let named = key.map(|k| format!(" {k}")).unwrap_or_default();
-    match type_id {
-        33 => Some(format!(
-            "the key{named} is a Redis 8.12 roaring bitmap (TYPE bitmap, RDB type 33), \
-             which KiviDB does not have"
-        )),
         _ => None,
     }
 }
