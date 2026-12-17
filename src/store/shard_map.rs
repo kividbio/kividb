@@ -1062,9 +1062,12 @@ impl ShardMap {
         value: KiviDBValue,
         expires: Option<u64>,
     ) -> Option<Taken> {
-        self.put(key.as_ref(), Ttl::Set(expires), None, |key, expires, carried| {
-            Entry::new(key, value, expires, carried)
-        })
+        self.put(
+            key.as_ref(),
+            Ttl::Set(expires),
+            None,
+            |key, expires, carried| Entry::new(key, value, expires, carried),
+        )
         .replaced()
     }
 
@@ -1085,9 +1088,12 @@ impl ShardMap {
     #[inline]
     pub fn set_str(&mut self, key: impl AsRef<[u8]>, bytes: impl AsRef<[u8]>) -> Written {
         let bytes = bytes.as_ref();
-        self.put(key.as_ref(), Ttl::Keep, Some(bytes), |key, expires, carried| {
-            Entry::string(key, bytes, expires, carried)
-        })
+        self.put(
+            key.as_ref(),
+            Ttl::Keep,
+            Some(bytes),
+            |key, expires, carried| Entry::string(key, bytes, expires, carried),
+        )
     }
 
     /// [`ShardMap::set_str`], the key's time to live set to `expires`, or
@@ -1256,9 +1262,12 @@ impl ShardMap {
         expires: Option<u64>,
     ) -> Option<Taken> {
         let bytes = bytes.as_ref();
-        self.put(key.as_ref(), Ttl::Set(expires), None, |key, expires, carried| {
-            Entry::string(key, bytes, expires, carried)
-        })
+        self.put(
+            key.as_ref(),
+            Ttl::Set(expires),
+            None,
+            |key, expires, carried| Entry::string(key, bytes, expires, carried),
+        )
         .replaced()
     }
 

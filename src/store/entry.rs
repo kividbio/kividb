@@ -227,12 +227,7 @@ impl Entry {
     /// `expires` is its time to live, as the time it ends at (milliseconds
     /// since the Unix epoch), if it has one. `carried`: the flags it goes on
     /// with from the entry it replaces ([`Entry::carried`]), or 0.
-    pub(super) fn new(
-        key: &[u8],
-        value: KiviDBValue,
-        expires: Option<u64>,
-        carried: u8,
-    ) -> Entry {
+    pub(super) fn new(key: &[u8], value: KiviDBValue, expires: Option<u64>, carried: u8) -> Entry {
         if let KiviDBValue::String(bytes) = &value
             && fits_inline(key.len(), bytes.len(), expires.is_some())
         {
