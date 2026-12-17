@@ -940,7 +940,7 @@ impl ShardMap {
         key: &[u8],
         ttl: Ttl,
         in_place: Option<&[u8]>,
-        make: impl FnOnce(&[u8], Option<u64>) -> Entry,
+        make: impl FnOnce(&[u8], Option<u64>, u8) -> Entry,
     ) -> Written {
         let hash = self.hash_of(key);
         self.make_room_for(hash, key);
@@ -996,6 +996,11 @@ impl ShardMap {
                         return Written::InPlace;
                     }
                 }
+                // The key's use goes on: a value written over keeps the
+                // count of an LFU policy, as in Redis, and its mark against
+                // eviction (made with it, in its one write of its flags).
+                // Not one past its time: that key is gone, and this is a new
+                // one, which starts where a new key does.
                 let entry = make(
                     key,
                     match ttl {
@@ -1003,13 +1008,10 @@ impl ShardMap {
                         Ttl::Keep => old.expires(),
                         Ttl::Set(expires) => expires,
                     },
+                    if stale { 0 } else { old.carried() },
                 );
-                // The key's use goes on: a value written over keeps the
-                // count of an LFU policy, as in Redis, and its mark against
-                // eviction. Not one past its time: that key is gone, and
-                // this is a new one, which starts where a new key does.
                 if !stale {
-                    entry.goes_on_from(old);
+                    entry.set_access(old.access());
                     let was = document_on(old.value());
                     if was.is_some() && was != document_on(entry.value()) {
                         document_left(left, key);
@@ -1028,6 +1030,7 @@ impl ShardMap {
                         Ttl::Keep => None,
                         Ttl::Set(expires) => expires,
                     },
+                    0,
                 );
                 used(entry, hash, map);
                 place.insert(Slot::new(entry, hash));
@@ -1044,8 +1047,8 @@ impl ShardMap {
     /// time to live.
     #[inline]
     pub fn insert(&mut self, key: impl AsRef<[u8]>, value: KiviDBValue) -> Option<Taken> {
-        self.put(key.as_ref(), Ttl::Keep, None, |key, expires| {
-            Entry::new(key, value, expires)
+        self.put(key.as_ref(), Ttl::Keep, None, |key, expires, carried| {
+            Entry::new(key, value, expires, carried)
         })
         .replaced()
     }
@@ -1059,8 +1062,8 @@ impl ShardMap {
         value: KiviDBValue,
         expires: Option<u64>,
     ) -> Option<Taken> {
-        self.put(key.as_ref(), Ttl::Set(expires), None, |key, expires| {
-            Entry::new(key, value, expires)
+        self.put(key.as_ref(), Ttl::Set(expires), None, |key, expires, carried| {
+            Entry::new(key, value, expires, carried)
         })
         .replaced()
     }
@@ -1070,8 +1073,8 @@ impl ShardMap {
     #[inline]
     pub fn insert_str(&mut self, key: impl AsRef<[u8]>, bytes: impl AsRef<[u8]>) -> Option<Taken> {
         let bytes = bytes.as_ref();
-        self.put(key.as_ref(), Ttl::Keep, None, |key, expires| {
-            Entry::string(key, bytes, expires)
+        self.put(key.as_ref(), Ttl::Keep, None, |key, expires, carried| {
+            Entry::string(key, bytes, expires, carried)
         })
         .replaced()
     }
@@ -1082,8 +1085,8 @@ impl ShardMap {
     #[inline]
     pub fn set_str(&mut self, key: impl AsRef<[u8]>, bytes: impl AsRef<[u8]>) -> Written {
         let bytes = bytes.as_ref();
-        self.put(key.as_ref(), Ttl::Keep, Some(bytes), |key, expires| {
-            Entry::string(key, bytes, expires)
+        self.put(key.as_ref(), Ttl::Keep, Some(bytes), |key, expires, carried| {
+            Entry::string(key, bytes, expires, carried)
         })
     }
 
@@ -1101,7 +1104,7 @@ impl ShardMap {
             key.as_ref(),
             Ttl::Set(expires),
             Some(bytes),
-            |key, expires| Entry::string(key, bytes, expires),
+            |key, expires, carried| Entry::string(key, bytes, expires, carried),
         )
     }
 
@@ -1190,8 +1193,8 @@ impl ShardMap {
         }
         // `old` is in the entry `put` replaces, which lives until the
         // caller drops what it gives back.
-        let written = self.put(key, Ttl::Keep, None, |key, expires| {
-            Entry::string_appended(key, old, gap, extra, expires)
+        let written = self.put(key, Ttl::Keep, None, |key, expires, carried| {
+            Entry::string_appended(key, old, gap, extra, expires, carried)
         });
         Ok((len, written))
     }
@@ -1238,8 +1241,8 @@ impl ShardMap {
         }
         // `old` is in the entry `put` replaces, which lives until the
         // caller drops what it gives back.
-        Some(self.put(key, Ttl::Keep, None, |key, expires| {
-            Entry::string_written_at(key, old, offset, patch, expires)
+        Some(self.put(key, Ttl::Keep, None, |key, expires, carried| {
+            Entry::string_written_at(key, old, offset, patch, expires, carried)
         }))
     }
 
@@ -1253,8 +1256,8 @@ impl ShardMap {
         expires: Option<u64>,
     ) -> Option<Taken> {
         let bytes = bytes.as_ref();
-        self.put(key.as_ref(), Ttl::Set(expires), None, |key, expires| {
-            Entry::string(key, bytes, expires)
+        self.put(key.as_ref(), Ttl::Set(expires), None, |key, expires, carried| {
+            Entry::string(key, bytes, expires, carried)
         })
         .replaced()
     }
@@ -1502,11 +1505,11 @@ impl ShardMap {
         {
             Ok(at) => {
                 let entry = at.remove().0.entry();
+                if entry.blessed() {
+                    self.unindex_key(key);
+                }
                 if entry.has_ttl() {
                     self.ttl.take(entry);
-                }
-                if entry.blessed() {
-                    unindex_blessed(&mut self.blessed, hash, key);
                 }
                 if document_on(entry.value()).is_some() {
                     document_left(&mut self.left, key);
@@ -1547,11 +1550,11 @@ impl ShardMap {
                     return Removal::Kept;
                 }
                 let entry = at.remove().0.entry();
+                if entry.blessed() {
+                    self.unindex_key(key);
+                }
                 if entry.has_ttl() {
                     self.ttl.take(entry);
-                }
-                if entry.blessed() {
-                    unindex_blessed(&mut self.blessed, hash, key);
                 }
                 if document_on(entry.value()).is_some() {
                     document_left(&mut self.left, key);
@@ -1561,6 +1564,17 @@ impl ShardMap {
             }
             Err(_) => Removal::Absent,
         }
+    }
+
+    /// `key` has gone, and was kept out of eviction: out of the shard's
+    /// index of such keys. Out of line, hashing the key again, so that
+    /// taking out a key that was not marked pays a test of a flag it reads
+    /// anyway, and nothing more.
+    #[cold]
+    #[inline(never)]
+    fn unindex_key(&mut self, key: &[u8]) {
+        let hash = self.hash_of(key);
+        unindex_blessed(&mut self.blessed, hash, key);
     }
 
     /// Take `key` out for eviction, only if it is still the entry eviction

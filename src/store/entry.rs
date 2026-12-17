@@ -225,16 +225,22 @@ unsafe impl Sync for Entry {}
 impl Entry {
     /// A new entry, with one hold: the caller's (the table's, once in it).
     /// `expires` is its time to live, as the time it ends at (milliseconds
-    /// since the Unix epoch), if it has one.
-    pub(super) fn new(key: &[u8], value: KiviDBValue, expires: Option<u64>) -> Entry {
+    /// since the Unix epoch), if it has one. `carried`: the flags it goes on
+    /// with from the entry it replaces ([`Entry::carried`]), or 0.
+    pub(super) fn new(
+        key: &[u8],
+        value: KiviDBValue,
+        expires: Option<u64>,
+        carried: u8,
+    ) -> Entry {
         if let KiviDBValue::String(bytes) = &value
             && fits_inline(key.len(), bytes.len(), expires.is_some())
         {
-            return Self::inline(key, bytes, expires);
+            return Self::inline(key, bytes, expires, carried);
         }
         let klen = key.len();
         let ttl = expires.is_some();
-        let at = Self::begin(key, whole_size(klen, ttl), WHOLE, 0, expires);
+        let at = Self::begin(key, whole_size(klen, ttl), WHOLE, 0, expires, carried);
         // SAFETY: the block has room for the value at `whole_at`, aligned
         // for it, and nothing else has the block yet.
         unsafe {
@@ -248,15 +254,20 @@ impl Entry {
 
     /// A new entry for the string `bytes`: inline if it fits, else in a
     /// `SharedBytes` of its own.
-    pub(super) fn string(key: &[u8], bytes: &[u8], expires: Option<u64>) -> Entry {
+    pub(super) fn string(key: &[u8], bytes: &[u8], expires: Option<u64>, carried: u8) -> Entry {
         if fits_inline(key.len(), bytes.len(), expires.is_some()) {
-            Self::inline(key, bytes, expires)
+            Self::inline(key, bytes, expires, carried)
         } else {
-            Self::new(key, KiviDBValue::String(SharedBytes::from(bytes)), expires)
+            Self::new(
+                key,
+                KiviDBValue::String(SharedBytes::from(bytes)),
+                expires,
+                carried,
+            )
         }
     }
 
-    fn inline(key: &[u8], bytes: &[u8], expires: Option<u64>) -> Entry {
+    fn inline(key: &[u8], bytes: &[u8], expires: Option<u64>, carried: u8) -> Entry {
         let klen = key.len();
         let ttl = expires.is_some();
         let at = Self::begin(
@@ -265,6 +276,7 @@ impl Entry {
             INLINE,
             bytes.len(),
             expires,
+            carried,
         );
         // SAFETY: the block has room for the bytes after the key.
         unsafe {
@@ -277,13 +289,15 @@ impl Entry {
         Entry(at)
     }
 
-    /// A block of `size`, its header, time to live and key written.
+    /// A block of `size`, its header, time to live and key written; its
+    /// flags written once, with `carried` among them.
     fn begin(
         key: &[u8],
         size: usize,
         form: u32,
         vlen: usize,
         expires: Option<u64>,
+        carried: u8,
     ) -> NonNull<Header> {
         let klen = key.len();
         assert!(klen <= u32::MAX as usize, "a key of {klen} bytes");
@@ -296,7 +310,7 @@ impl Entry {
                 word: AtomicU32::new(1 | form << FORM_SHIFT),
                 lru: AtomicU32::new(0),
                 klen: klen.min(LONG_KEY as usize) as u8,
-                flags: if ttl { HAS_TTL } else { 0 },
+                flags: if ttl { HAS_TTL } else { 0 } | carried,
                 vlen: vlen as u16,
             });
             let base = at.as_ptr() as *mut u8;
@@ -360,21 +374,13 @@ impl Entry {
         }
     }
 
-    /// A new entry written over this one's key goes on from it: its access
-    /// word (a value written over keeps the count of an LFU policy, as in
-    /// Redis), and its mark against eviction (Redis keeps it on the key
-    /// whatever is written to it).
-    ///
-    /// The new entry is the caller's alone.
+    /// The flags a new entry written over this one's key goes on with: its
+    /// mark against eviction (Redis keeps it on the key whatever is written
+    /// to it). Given to the new entry as it is made, in its one write of
+    /// its flags.
     #[inline(always)]
-    pub(super) fn goes_on_from(self, old: Entry) {
-        self.set_access(old.access());
-        // SAFETY: the new entry is nobody else's yet; read and written
-        // through the block's own pointer.
-        unsafe {
-            let flags = std::ptr::addr_of_mut!((*self.0.as_ptr()).flags);
-            flags.write(flags.read() | (old.header().flags & BLESSED));
-        }
+    pub(super) fn carried(self) -> u8 {
+        self.header().flags & BLESSED
     }
 
     #[inline(always)]
@@ -504,12 +510,12 @@ impl Entry {
     pub(super) fn remade(self, expires: Option<u64>) -> Entry {
         let new = match self.value() {
             ValueRef::String(bytes) if bytes.shared().is_none() => {
-                Self::string(self.key(), bytes.as_bytes(), expires)
+                Self::string(self.key(), bytes.as_bytes(), expires, self.carried())
             }
             // Another handle on the same value: a collection is not copied.
-            other => Self::new(self.key(), other.to_value(), expires),
+            other => Self::new(self.key(), other.to_value(), expires, self.carried()),
         };
-        new.goes_on_from(self);
+        new.set_access(self.access());
         new
     }
 
@@ -665,15 +671,23 @@ impl Entry {
         offset: usize,
         patch: &[u8],
         expires: Option<u64>,
+        carried: u8,
     ) -> Entry {
         let klen = key.len();
         let ttl = expires.is_some();
         let len = old.len().max(offset.saturating_add(patch.len()));
         if !fits_inline(klen, len, ttl) {
             let bytes = SharedBytes::written_at(old, offset, patch);
-            return Self::new(key, KiviDBValue::String(bytes), expires);
+            return Self::new(key, KiviDBValue::String(bytes), expires, carried);
         }
-        let at = Self::begin(key, inline_size(klen, len, ttl), INLINE, len, expires);
+        let at = Self::begin(
+            key,
+            inline_size(klen, len, ttl),
+            INLINE,
+            len,
+            expires,
+            carried,
+        );
         // SAFETY: the block has room for `len` bytes after the key, and
         // nothing else has it yet; `old` and `write_at` initialize them all.
         unsafe {
@@ -694,13 +708,14 @@ impl Entry {
         gap: usize,
         extra: &[u8],
         expires: Option<u64>,
+        carried: u8,
     ) -> Entry {
         let len = old.len().saturating_add(gap).saturating_add(extra.len());
         if fits_inline(key.len(), len, expires.is_some()) {
-            return Self::string_written_at(key, old, old.len() + gap, extra, expires);
+            return Self::string_written_at(key, old, old.len() + gap, extra, expires, carried);
         }
         let bytes = SharedBytes::appended(old, gap, extra);
-        Self::new(key, KiviDBValue::String(bytes), expires)
+        Self::new(key, KiviDBValue::String(bytes), expires, carried)
     }
 
     /// `gap` zero bytes and then `extra` added to the end of the string of
@@ -1328,7 +1343,7 @@ mod tests {
         for (klen, vlen) in [(1, 0), (15, 100), (15, 1000), (300, 3000), (15, 70_000)] {
             for ttl in [None, Some(1_700_000_000_000)] {
                 let key = vec![b'k'; klen];
-                let entry = Entry::string(&key, &vec![7u8; vlen], ttl);
+                let entry = Entry::string(&key, &vec![7u8; vlen], ttl, 0);
                 let hash = 0xabc_u64 << 32 | 0x1234_5678;
                 let slot = Slot::new(entry, hash);
                 assert!(slot.entry() == entry);
@@ -1340,7 +1355,7 @@ mod tests {
                 let lines = HINT_LINES[((slot.0 >> ADDRESS_BITS) & 0xf) as usize] as usize;
                 let need = entry.size().div_ceil(64);
                 assert!(lines >= need.min(64), "{lines} lines for {need}");
-                let moved = Entry::string(&key, &vec![7u8; vlen], ttl);
+                let moved = Entry::string(&key, &vec![7u8; vlen], ttl, 0);
                 let again = slot.moved_to(moved);
                 assert!(again.entry() == moved);
                 assert_eq!(again.0 >> ADDRESS_BITS, slot.0 >> ADDRESS_BITS);
@@ -1356,7 +1371,7 @@ mod tests {
     #[test]
     fn the_header_is_twelve_bytes_and_the_key_follows() {
         assert_eq!(HEADER, 12);
-        let entry = Entry::string(b"key", b"value", None);
+        let entry = Entry::string(b"key", b"value", None, 0);
         assert_eq!(entry.size(), 12 + 3 + 5);
         assert_eq!(entry.key(), b"key");
         assert_eq!(entry.form(), INLINE);
@@ -1366,7 +1381,7 @@ mod tests {
         // SAFETY: made here with one hold, used no more.
         unsafe { entry.release() };
         let long = vec![b'x'; 255];
-        let entry = Entry::new(&long, KiviDBValue::List(Default::default()), None);
+        let entry = Entry::new(&long, KiviDBValue::List(Default::default()), None, 0);
         assert_eq!(entry.key(), &long[..]);
         assert_eq!(entry.form(), WHOLE);
         assert_eq!(entry.size() % 8, 0);
@@ -1377,7 +1392,7 @@ mod tests {
     #[test]
     fn a_time_to_live_takes_twelve_bytes_before_the_key() {
         let at = 1_700_000_000_123u64;
-        let entry = Entry::string(b"key", b"value", Some(at));
+        let entry = Entry::string(b"key", b"value", Some(at), 0);
         assert_eq!(entry.size(), 12 + 12 + 3 + 5);
         assert!(entry.has_ttl());
         assert_eq!(entry.expires(), Some(at));
@@ -1404,7 +1419,7 @@ mod tests {
         // A long key's length comes after the time.
         for klen in [254usize, 255, 1000] {
             let long = vec![b'y'; klen];
-            let entry = Entry::new(&long, KiviDBValue::List(Default::default()), Some(at));
+            let entry = Entry::new(&long, KiviDBValue::List(Default::default()), Some(at), 0);
             assert_eq!(entry.key(), &long[..]);
             assert_eq!(entry.expires(), Some(at));
             assert_eq!(entry.size() % 8, 0);
@@ -1434,7 +1449,7 @@ mod tests {
             // Taken to keep under another key: the bytes live on there.
             (&big[..], true, LEFT_HELD),
         ] {
-            let entry = Entry::string(b"k", bytes, None);
+            let entry = Entry::string(b"k", bytes, None, 0);
             // SAFETY: the entry lives, with the table's hold (this one).
             let held = unsafe { EntryRef::new(entry) };
             assert_eq!(entry.holders(), 2);
@@ -1462,7 +1477,7 @@ mod tests {
             drop(held);
             drop(value);
         }
-        let alone = Entry::string(b"k", &big, None);
+        let alone = Entry::string(b"k", &big, None, 0);
         // SAFETY: the only hold, used no more.
         unsafe { alone.let_go() };
     }
@@ -1473,7 +1488,7 @@ mod tests {
         let key = b"k";
         let vlen = INLINE_MAX - HEADER - key.len();
         let bytes = vec![3u8; vlen];
-        let entry = Entry::string(key, &bytes, None);
+        let entry = Entry::string(key, &bytes, None, 0);
         assert_eq!(entry.form(), INLINE);
         let timed = entry.remade(Some(1));
         assert_eq!(timed.form(), WHOLE);
