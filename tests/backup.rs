@@ -672,7 +672,20 @@ fn lastsave_starts_at_the_start_and_moves_with_every_save() {
     let mut c = server.conn();
     let started = c.cmd(&["LASTSAVE"]).i();
     assert!(started >= before && started <= unix_now(), "{started}");
-    assert_eq!(persistence_field(&mut c, "aof_last_rewrite_time_ms"), -1);
+    for suffix in [
+        "time_ms",
+        "gate_us",
+        "capture_us",
+        "handoff_us",
+        "workers",
+        "worker_median_us",
+        "worker_max_us",
+    ] {
+        assert_eq!(
+            persistence_field(&mut c, &format!("aof_last_rewrite_{suffix}")),
+            -1
+        );
+    }
     assert_eq!(persistence_field(&mut c, "rdb_last_bgsave_time_sec"), -1);
 
     // LASTSAVE counts in seconds.
@@ -690,6 +703,15 @@ fn lastsave_starts_at_the_start_and_moves_with_every_save() {
     }
     assert!(persistence_field(&mut c, "aof_last_rewrite_time_ms") >= 0);
     assert!(persistence_field(&mut c, "aof_last_rewrite_time_sec") >= 0);
+    let gate = persistence_field(&mut c, "aof_last_rewrite_gate_us");
+    let capture = persistence_field(&mut c, "aof_last_rewrite_capture_us");
+    let handoff = persistence_field(&mut c, "aof_last_rewrite_handoff_us");
+    assert!(capture >= 0 && handoff >= 0 && gate >= capture + handoff);
+    // Just one key, so only one capture worker.
+    assert_eq!(persistence_field(&mut c, "aof_last_rewrite_workers"), 1);
+    let median = persistence_field(&mut c, "aof_last_rewrite_worker_median_us");
+    let max = persistence_field(&mut c, "aof_last_rewrite_worker_max_us");
+    assert!(median >= 0 && median == max && max <= capture);
 
     assert!(c.cmd(&["BGSAVE"]).s().contains("started"));
     wait_for_field(&mut c, "rdb_bgsave_in_progress", 0);
@@ -3069,6 +3091,7 @@ fn a_failed_sync_of_the_old_log_refuses_writes_until_a_checkpoint() {
         std::fs::remove_file(&marked).unwrap();
         std::fs::remove_file(&start).unwrap();
         wait_for_text(&mut c, "aof_last_bgrewrite_status", "err");
+        assert_eq!(persistence_field(&mut c, "aof_last_rewrite_capture_us"), -1);
         // The disk is healthy again: the writer's next sync, of the old log
         // and of the log, succeeds.
         std::fs::remove_file(&failing).unwrap();

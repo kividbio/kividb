@@ -511,6 +511,12 @@ A replica's `INFO replication` shows `master_replid`, the ID of the stream
 | `aof_rewrite_in_progress` | A checkpoint is running. |
 | `aof_last_rewrite_time_sec` | Redis-compatible whole seconds, `-1` if none has run. |
 | `aof_last_rewrite_time_ms` | The same in milliseconds, because the seconds field shows a short checkpoint as `0`. |
+| `aof_last_rewrite_gate_us` | Time holding the write gate, excluding the wait to acquire it. `-1` if the caller was already inside a write and could not take an exclusive cut. |
+| `aof_last_rewrite_capture_us` | Time capturing the dataset, including starting and joining the capture workers. |
+| `aof_last_rewrite_handoff_us` | Time switching to the new log while holding writes. The subsequent sync runs outside the gate. |
+| `aof_last_rewrite_workers` | Number of capture worker slots used by nonempty databases. |
+| `aof_last_rewrite_worker_median_us` | Median capture time across those slots, zero for an empty dataset. |
+| `aof_last_rewrite_worker_max_us` | Longest capture time across those slots, zero for an empty dataset. |
 | `aof_current_rewrite_time_sec` | Whole seconds the checkpoint running now has taken, `-1` when none is. |
 | `rdb_current_bgsave_time_sec` | Whole seconds the `BGSAVE` running now has taken, `-1` when none is. |
 | `latest_fork_usec` | Always `0` (in `INFO stats`): a save and a checkpoint run in this process, and no fork is made. |
@@ -523,6 +529,28 @@ A replica's `INFO replication` shows `master_replid`, the ID of the stream
 | `aof_superseded_bytes` | Their size in bytes. |
 | `rdb_last_save_raw_size` | The last snapshot written to disk (`dump.kdb`, by a save, a checkpoint or the shutdown): the bytes of its image. 0 before the first. |
 | `rdb_last_save_stored_size` | The bytes it took on disk: fewer than the image with `rdbcompression yes`, the same with `no`. |
+
+The rewrite timings and worker count describe the last **successful** AOF
+checkpoint. They read `-1` until the first success. A failed attempt changes
+`aof_last_bgrewrite_status` and leaves the sample intact. Times ending in
+`_us` are in microseconds. The gate also covers work at the cut, so its
+duration can exceed capture plus handoff.
+
+Databases are captured in sequence. For each worker slot, the server adds
+the time spent capturing its shard range in each nonempty database. A small
+database uses only the first slot. A large gap between the longest and
+median times can indicate uneven work, including a single large collection.
+
+To compare one large hash or sorted set with the same members spread across
+many keys, build with `cargo build --release` and run
+`python3 scripts/bench_rewrite_probe.py --cores 4` on Linux. It starts fresh
+loopback servers in temporary directories and pins the client and server to
+the same CPUs. Each trial measures a control window with no rewrite and the
+latency of individual `INCR` requests before, during and after
+`BGREWRITEAOF`. The during window includes requests overlapping the command
+through the first poll that observes completion. Peak RSS covers the server's
+whole lifetime, including loading. Each layout reports three trials and
+their per-column medians by default.
 
 `rdb_last_bgsave_status` and `LASTSAVE` report snapshots, as in Redis.
 

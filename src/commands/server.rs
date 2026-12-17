@@ -5725,22 +5725,24 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "aof_current_rewrite_time_sec:{}\r\n",
                     crate::aof::current_rewrite_secs()
                 ));
-                match crate::aof::last_rewrite_duration() {
-                    // Redis reports whole seconds, so keep that field
-                    // wire-compatible for tools that already parse it.
-                    Some(d) => {
-                        out.push_str(&format!("aof_last_rewrite_time_sec:{}\r\n", d.as_secs()))
-                    }
-                    None => out.push_str("aof_last_rewrite_time_sec:-1\r\n"),
-                }
-                // ...and report milliseconds alongside it, because a rewrite
-                // here is normally sub-second (16ms at 1M keys), which the
-                // seconds field renders as an indistinguishable `0`.
-                match crate::aof::last_rewrite_duration() {
-                    Some(d) => {
-                        out.push_str(&format!("aof_last_rewrite_time_ms:{}\r\n", d.as_millis()))
-                    }
-                    None => out.push_str("aof_last_rewrite_time_ms:-1\r\n"),
+                let last = crate::aof::last_rewrite();
+                // Keep Redis's seconds and the existing millisecond field.
+                // A short gate hold or log handoff needs finer resolution.
+                for (name, value) in [
+                    ("time_sec", last.map(|t| t.total.as_secs() as u128)),
+                    ("time_ms", last.map(|t| t.total.as_millis())),
+                    ("gate_us", last.and_then(|t| t.gate).map(|d| d.as_micros())),
+                    ("capture_us", last.map(|t| t.capture.as_micros())),
+                    ("handoff_us", last.map(|t| t.handoff.as_micros())),
+                    ("workers", last.map(|t| t.workers as u128)),
+                    (
+                        "worker_median_us",
+                        last.map(|t| t.worker_median.as_micros()),
+                    ),
+                    ("worker_max_us", last.map(|t| t.worker_max.as_micros())),
+                ] {
+                    let value = value.map_or(-1, |n| n as i128);
+                    out.push_str(&format!("aof_last_rewrite_{name}:{value}\r\n"));
                 }
                 out.push_str(&format!(
                     "aof_last_bgrewrite_status:{}\r\n",
