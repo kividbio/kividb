@@ -81,6 +81,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Disk snapshots can capture one large hash in parallel.** Hashes with
+  at least 65,536 fields share the capture workers and spill files with
+  large sorted sets. Workers can start on whole collections while others
+  still walk their shards. With two shard workers the first to finish
+  can take part of the other worker's remaining shards. Empty databases
+  need no capture thread under the write gate. The snapshot format stays
+  the same.
 - **Disk snapshots can capture one large sorted set in parallel.** With
   at least two capture workers, a sorted set of 131,072 or more members
   can use more than one worker. Ranges are written in rank order, including

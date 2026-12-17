@@ -2544,8 +2544,8 @@ fn save_dataset_with(
         // at a time, so a transaction, a script or an MSET whose keys were
         // in two shards could be saved half applied (#148).
         let frozen = {
-            let _cut = crate::write_gate::cut();
-            crate::snapshot::freeze_dataset_for_disk(store, Some(index_store))
+            let cut = crate::write_gate::cut();
+            crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref())
         }?;
         let tmp = crate::aof::temp_dump_name();
         // With a save number of its own, as a checkpoint's: put in place
