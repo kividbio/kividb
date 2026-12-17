@@ -2902,12 +2902,14 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
             };
             for index in from..end.min(from + WALK_AHEAD) {
                 // SAFETY: a group of the array, as below.
-                unsafe { prefetch_entries(array.group(index), inline) };
+                unsafe { prefetch_entries(array.group(index), inline, range.is_some()) };
             }
             for index in from..end {
                 if index + WALK_AHEAD < end {
                     // SAFETY: a group of the array, as below.
-                    unsafe { prefetch_entries(array.group(index + WALK_AHEAD), inline) };
+                    unsafe {
+                        prefetch_entries(array.group(index + WALK_AHEAD), inline, range.is_some())
+                    };
                 }
                 let mut group: *const Group = array.group(index);
                 while !group.is_null() {
@@ -3466,20 +3468,26 @@ impl ExactSizeIterator for MemberIter<'_> {}
 /// How many home groups ahead [`CollectionTable::walk`] asks for entries.
 const WALK_AHEAD: usize = 4;
 
-/// Ask for the first cache line of each entry in `group`'s full slots; with
-/// `inline`, not for an inline member's slot, which has none. A hint: no
-/// entry is read.
+/// Hint at the first cache line of each entry and, for a snapshot range,
+/// the next one. With `inline`, skip inline members that have no entry.
+/// No entry is read.
 ///
 /// # Safety
 /// `group` is a live group of a table.
 #[inline(always)]
-unsafe fn prefetch_entries(group: *const Group, inline: bool) {
+unsafe fn prefetch_entries(group: *const Group, inline: bool, snapshot: bool) {
     // SAFETY: the caller's promise.
     let (mut mask, slots) = unsafe { ((*group).full(), &(*group).slots) };
     while mask != 0 {
         let slot = slots[first(mask)];
         if !(inline && is_inline(slot)) {
             prefetch_line(slot);
+            if snapshot {
+                // A snapshot copies the value as well as the field. Hint
+                // at the next cache line too. This address is never read
+                // here and need not be inside a short entry.
+                prefetch_line(slot.wrapping_add(64));
+            }
         }
         mask &= mask - 1;
     }

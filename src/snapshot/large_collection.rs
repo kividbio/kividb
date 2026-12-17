@@ -52,12 +52,20 @@ pub(super) fn hash(
     out: &mut SpillingBuf<'_>,
     pending: &mut Vec<Pending>,
 ) -> io::Result<()> {
-    if fields.len() >= 2 * FIELDS_PER_WORKER && fields.is_table() {
+    let Some(table) = fields.table() else {
+        write_key(out, entry.key())?;
+        out.write_all(&[TAG_HASH])?;
+        return write_hash_fields(out, fields);
+    };
+    if fields.len() >= 2 * FIELDS_PER_WORKER {
         return defer(entry, out, pending);
     }
     write_key(out, entry.key())?;
     out.write_all(&[TAG_HASH])?;
-    write_hash_fields(out, fields)
+    out.write_all(&(fields.len() as u32).to_le_bytes())?;
+    table.try_for_each_field_range(0..table.snapshot_groups(), |field, value| {
+        write_saved_pair(out, field, value)
+    })
 }
 
 enum Guard<'a> {
