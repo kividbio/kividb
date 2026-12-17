@@ -538,9 +538,15 @@ checkpoint. They read `-1` until the first success. A failed attempt changes
 duration can exceed capture plus handoff.
 
 Databases are captured in sequence. For each worker slot, the server adds
-the time spent on its shard range and any collection ranges it encodes.
+the time spent on the shards and collection ranges it actually encodes.
 A small database uses only the first slot for its shards. A large gap
 between the longest and median times can indicate uneven work.
+
+With the write gate closed, disk capture keeps an empty database's end
+marker without starting a worker for it. With two shard workers, the
+first to finish can take the last half of the other worker's unclaimed
+shards (rounded up). At most one such transfer takes place per database.
+The original shard order is preserved in the file.
 
 During disk capture with the write gate closed, a hash with at least
 65,536 fields or a sorted set with at least 131,072 members can use more
@@ -575,6 +581,11 @@ the same number of fields or members across 32 smaller keys on the other.
 Each side has 262,144 hash fields or 524,288 sorted set members. This
 layout measures how much of the work overlaps while the second worker
 is still scanning.
+
+Use `--cores 2 --one-sided` to put all 32 collections (8,192 items each)
+in the first half of the shards, then repeat in the second half. Background
+strings span both halves. Add `--databases 1` to any layout to measure
+capture without the other, empty databases.
 
 `rdb_last_bgsave_status` and `LASTSAVE` report snapshots, as in Redis.
 

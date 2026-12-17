@@ -7119,6 +7119,12 @@ fn freeze_with_threads(
     for db in store.iter() {
         let shards: Vec<_> = db.iter().collect();
         let keys: usize = shards.iter().map(|shard| read_lock!(shard).len()).sum();
+        // Only a cut makes this count stable. Keep the database (and its
+        // end marker) without starting a thread to scan empty shards.
+        if exclusive && keys == 0 {
+            dbs.push(FrozenDb::default());
+            continue;
+        }
         let per = if keys < PARALLEL_CAPTURE_MIN_KEYS {
             shards.len().max(1)
         } else {
@@ -7127,17 +7133,32 @@ fn freeze_with_threads(
         let failed = &failed;
         let scanning = std::sync::atomic::AtomicUsize::new(shards.len().div_ceil(per));
         let scanning = &scanning;
+        // Only two active shard workers can exchange a suffix. Larger
+        // teams and small databases retain the fixed shard runs.
+        let share = (split && threads == 2 && shards.len() > per)
+            .then(|| ShardShare::new(per, shards.len()));
+        let share = share.as_ref();
         let mut streams = spills.iter_mut().enumerate();
         let parts: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = shards
                 .chunks(per)
-                .map(|run| {
+                .enumerate()
+                .map(|(slot, run)| {
+                    let shards = &shards;
                     let out = spill
                         .zip(streams.next())
                         .map(|(spill, (index, stream))| (spill, index, stream));
                     scope.spawn_released(move || {
                         let started = std::time::Instant::now();
-                        let captured = capture_run(run, out, failed, split.then_some(scanning));
+                        let captured = match (share, out) {
+                            (Some(share), Some(out)) => {
+                                share.capture(slot, shards, run, out, failed, scanning)
+                            }
+                            (_, out) => {
+                                capture_run(run, out, failed, split.then_some(scanning), None)
+                                    .map(|part| (part, None))
+                            }
+                        };
                         if captured.is_err() {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -7161,9 +7182,10 @@ fn freeze_with_threads(
         if keys != 0 && parts.len() > worker_times.len() {
             worker_times.resize(parts.len(), std::time::Duration::ZERO);
         }
-        let mut pending = Vec::new();
+        let mut runs = Vec::with_capacity(parts.len() + usize::from(share.is_some()));
+        let mut tail = None;
         for (slot, part) in parts.into_iter().enumerate() {
-            let (part, elapsed) = match part {
+            let ((part, stolen), elapsed) = match part {
                 Ok(part) => part,
                 Err(e) => {
                     if error.as_ref().is_none_or(|first| {
@@ -7178,18 +7200,31 @@ fn freeze_with_threads(
             if keys != 0 {
                 worker_times[slot] += elapsed;
             }
+            runs.push(part);
+            if let Some(suffix) = stolen {
+                debug_assert!(tail.is_none());
+                tail = Some((1 - slot, suffix));
+            }
+        }
+        if let Some(e) = error {
+            return Err(e);
+        }
+        // The spill stream follows the worker. The bytes, strings, TTLs
+        // and deferred entries must instead follow the original shard order.
+        if let Some((owner, suffix)) = tail {
+            runs.insert(owner + 1, suffix);
+        }
+        let mut pending = Vec::new();
+        for (index, part) in runs.into_iter().enumerate() {
             not_counted.absorb(part.counted);
             series_links.join(part.series_links);
             frozen.strings.push(part.strings);
             if !part.deferred.is_empty() {
-                pending.push((slot, part.deferred));
+                pending.push((index, part.deferred));
             }
             frozen.encoded.push(part.encoded);
             frozen.sketches.push(part.sketches);
             frozen.timed.push(part.timed);
-        }
-        if let Some(e) = error {
-            return Err(e);
         }
         if let Some(spill) = spill
             && !pending.is_empty()
@@ -7267,6 +7302,61 @@ fn freeze_with_threads(
     })
 }
 
+/// Two fixed runs, with at most one hand-off. A worker claims its next
+/// shard before locking it. An idle peer can take the last half of the
+/// unclaimed shards in one operation, never a shard already in progress.
+/// The range lock is never held across shard locks, encoding or I/O.
+struct ShardShare([parking_lot::Mutex<std::ops::Range<usize>>; 2]);
+
+impl ShardShare {
+    fn new(mid: usize, len: usize) -> Self {
+        Self([
+            parking_lot::Mutex::new(0..mid),
+            parking_lot::Mutex::new(mid..len),
+        ])
+    }
+
+    fn take_suffix(&self, slot: usize) -> std::ops::Range<usize> {
+        let mut range = self.0[1 - slot].lock();
+        let end = range.end;
+        range.end -= range.len().div_ceil(2);
+        range.end..end
+    }
+
+    fn capture(
+        &self,
+        slot: usize,
+        shards: &[&store::Shard],
+        run: &[&store::Shard],
+        (spill, index, stream): (&Spill, usize, &mut SpillStream),
+        failed: &std::sync::atomic::AtomicBool,
+        scanning: &std::sync::atomic::AtomicUsize,
+    ) -> io::Result<(FrozenPart, Option<FrozenPart>)> {
+        let part = capture_run(
+            run,
+            Some((spill, index, stream)),
+            failed,
+            Some(scanning),
+            Some(&self.0[slot]),
+        )?;
+        let tail = self.take_suffix(slot);
+        if tail.is_empty() {
+            return Ok((part, None));
+        }
+        // This worker already left the scan count. Keep the cut and
+        // defer large collections, without decrementing that count twice.
+        let alone = std::sync::atomic::AtomicUsize::new(1);
+        let suffix = capture_run(
+            &shards[tail],
+            Some((spill, index, stream)),
+            failed,
+            Some(&alone),
+            None,
+        )?;
+        Ok((part, Some(suffix)))
+    }
+}
+
 /// One capture thread's run of shards: [`freeze`]'s, with writes held.
 /// It stops at the next shard once another thread has failed (`failed`).
 fn capture_run(
@@ -7274,6 +7364,7 @@ fn capture_run(
     spill: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
     scanning: Option<&std::sync::atomic::AtomicUsize>,
+    remaining: Option<&parking_lot::Mutex<std::ops::Range<usize>>>,
 ) -> std::io::Result<FrozenPart> {
     let mut deferred = Vec::new();
     let mut strings = Vec::new();
@@ -7288,6 +7379,9 @@ fn capture_run(
     let mut counted = crate::memory_use::NotCounted::default();
     let mut series_links = SeriesLinks::default();
     for shard in run {
+        if remaining.is_some_and(|range| range.lock().next().is_none()) {
+            break;
+        }
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -11693,6 +11787,64 @@ mod spill_tests {
     }
 
     #[test]
+    fn a_suffix_never_overlaps_a_claimed_shard_in_either_direction() {
+        for idle in 0..2 {
+            let owner = 1 - idle;
+            for claimed in 0..=8 {
+                let share = ShardShare::new(8, 16);
+                let mut done = share.0[idle].lock();
+                done.start = done.end;
+                drop(done);
+                let start = owner * 8;
+                let mut visited = Vec::new();
+                for _ in 0..claimed {
+                    visited.push(share.0[owner].lock().next().unwrap());
+                }
+                let tail = share.take_suffix(idle);
+                assert_eq!(tail.len(), (8usize - claimed).div_ceil(2));
+                visited.extend(share.0[owner].lock().by_ref());
+                visited.extend(tail);
+                assert_eq!(visited, (start..start + 8).collect::<Vec<_>>());
+                assert!(share.take_suffix(owner).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_empty_databases_preserves_the_image_and_worker_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(5);
+        let empty = freeze_with_threads(&store, None, true, Some(&config), 2, true).unwrap();
+        assert!(empty.worker_times.is_empty());
+        assert_eq!(empty.dbs.len(), 5);
+        assert!(empty.dbs.iter().all(|db| db.encoded.is_empty()));
+        assert!(empty.into_payload().unwrap() == kept(&store));
+
+        let key = Key::from(&b"field"[..]);
+        let mut dbs: Vec<_> = (0..5).map(|_| HashMap::new()).collect();
+        dbs[1].insert(key.clone(), hash("a", "b"));
+        dbs[3].insert(Key::from(&b"value"[..]), string("c"));
+        restore_into_store(dbs, &store);
+        let mut times = vec![HashMap::new(); 5];
+        times[1].insert(key, unix_ms_now() + 3_600_000);
+        restore_expiries_into_store(times, &store);
+        let mixed = freeze_with_threads(&store, None, true, Some(&config), 2, true).unwrap();
+        assert_eq!(mixed.worker_times.len(), 1);
+        assert!(mixed.into_payload().unwrap() == kept(&store));
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn two_workers_preserve_shard_order_across_spills_and_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dataset();
+        let config = spill(dir.path());
+        assert_eq!(assert_same_capture(&store, &config, 2), 2);
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
     fn parallel_capture_matches_serial_byte_for_byte() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(assert_same_capture(&dataset(), &spill(dir.path()), 4), 4);
@@ -11951,6 +12103,7 @@ mod spill_tests {
             Some((&config, 0, &mut streams[0])),
             &failed,
             Some(&scanning),
+            None,
         )
         .unwrap();
         assert_eq!(part.deferred.len(), 1);
@@ -12028,6 +12181,7 @@ mod spill_tests {
                 Some((&config, 0, &mut streams[0])),
                 &failed,
                 (scanners > 0).then_some(&scanning),
+                None,
             )
             .unwrap();
             let early = part.deferred.iter().filter(|item| item.is_ready()).count();
