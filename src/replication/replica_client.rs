@@ -3913,7 +3913,7 @@ mod full_sync_guard_tests {
         // hashes, under a bound of 250 bytes.
         let mut expands = b"REDIS0017\xfe\x00\xf2\x01\x01\x40\x64".to_vec();
         expands.extend_from_slice(&[b'n'; 100]);
-        for key in [b'a', b'b', b'c'] {
+        for key in *b"abc" {
             expands.extend_from_slice(&[32, 1, key, 1, 1, b'v']);
         }
         expands.push(0xff);

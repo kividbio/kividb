@@ -2348,7 +2348,10 @@ fn rdb_opcodes_kividb_does_not_read_are_refused_by_name() {
     for (opcode, named) in [
         (0xF6, "pre-release"),
         (0xF3, "key metadata"),
-        (0xF2, "a hash template, which Redis writes from RDB version 16 on"),
+        (
+            0xF2,
+            "a hash template, which Redis writes from RDB version 16 on",
+        ),
         (0xF1, "0xf1"),
         (0xF0, "0xf0"),
     ] {
