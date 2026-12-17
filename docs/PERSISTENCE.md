@@ -538,19 +538,32 @@ checkpoint. They read `-1` until the first success. A failed attempt changes
 duration can exceed capture plus handoff.
 
 Databases are captured in sequence. For each worker slot, the server adds
-the time spent on its shard range and any sorted set ranges it encodes.
+the time spent on the shards and collection ranges it actually encodes.
 A small database uses only the first slot for its shards. A large gap
 between the longest and median times can indicate uneven work.
 
-During disk capture, a sorted set with at least 131,072 members can use
-more than one slot. After the shard workers finish, the server holds one
-read lock per set while workers encode disjoint ranges of ranks. Ranges
-are assembled in rank order, including members with equal scores.
-Several sets can share a batch. Each gets one slot first. To leave CPU
-time for spill writers, the server adds ranges only up to half the slots
-(rounded up, at least two). Both passes use the same worker limit and
-spill files. Packed sets, in-memory captures and saves nested inside a
-write keep their original path.
+With the write gate closed, disk capture keeps an empty database's end
+marker without starting a worker for it. With two shard workers, the
+first to finish can take the last half of the other worker's unclaimed
+shards (rounded up). At most one such transfer takes place per database.
+The original shard order is preserved in the file.
+
+During disk capture with the write gate closed, a hash with at least
+65,536 fields or a sorted set with at least 131,072 members can use more
+than one slot. One read lock covers each collection. Workers encode
+disjoint ranges of hash table groups or sorted set ranks. The server
+assembles those ranges in their original order, preserving ties and the
+order of fields even during a hash table resize.
+
+A shard worker with several large keys can encode whole keys while peers
+still scan their shards. It leaves keys large enough for three or more
+ranges to the shared batch. Each remaining collection in a batch gets
+one slot first. To leave CPU time for spill writers, the server normally
+adds ranges only up to half the slots (rounded up, at least two). A lone
+hash can use one extra slot if that still leaves a slot for I/O and at
+least 65,536 fields per range. Both passes share the same worker limit
+and spill files. Packed collections, in-memory captures and saves nested
+inside a write keep their original path.
 
 To compare one large hash or sorted set with the same members spread across
 many keys, build with `cargo build --release` and run
@@ -562,6 +575,17 @@ latency of individual `INCR` requests before, during and after
 through the first poll that observes completion. Peak RSS covers the server's
 whole lifetime, including loading. Each layout reports three trials and
 their per-column medians by default.
+
+Use `--cores 2 --skew` to put four large keys on one shard worker and
+the same number of fields or members across 32 smaller keys on the other.
+Each side has 262,144 hash fields or 524,288 sorted set members. This
+layout measures how much of the work overlaps while the second worker
+is still scanning.
+
+Use `--cores 2 --one-sided` to put all 32 collections (8,192 items each)
+in the first half of the shards, then repeat in the second half. Background
+strings span both halves. Add `--databases 1` to any layout to measure
+capture without the other, empty databases.
 
 `rdb_last_bgsave_status` and `LASTSAVE` report snapshots, as in Redis.
 
