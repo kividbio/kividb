@@ -254,7 +254,7 @@ fn batch(
     if times.len() < jobs.len() {
         times.resize(jobs.len(), Duration::ZERO);
     }
-    let results: Vec<_> = std::thread::scope(|scope| {
+    let results = std::thread::scope(|scope| {
         let handles: Vec<_> = streams
             .iter_mut()
             .zip(jobs)
@@ -276,39 +276,15 @@ fn batch(
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    failed.store(true, Ordering::Relaxed);
-                    Err(io::Error::other("collection capture worker panicked"))
-                })
-            })
-            .collect()
-    });
+        join_capture_workers(handles, failed)
+    })?;
     let mut written = vec![0; guards.len()];
     let mut parts: Vec<_> = guards.iter().map(|_| EncodedPart::default()).collect();
-    let mut error: Option<io::Error> = None;
-    for (slot, result) in results.into_iter().enumerate() {
-        match result {
-            Ok((i, encoded, held, n, elapsed)) => {
-                times[slot] += elapsed;
-                written[i] += n;
-                counted.absorb(held);
-                parts[i].pieces.extend(encoded.pieces);
-            }
-            Err(e) => {
-                if error
-                    .as_ref()
-                    .is_none_or(|first| first.kind() == io::ErrorKind::Interrupted)
-                {
-                    error = Some(e);
-                }
-            }
-        }
-    }
-    if let Some(e) = error {
-        return Err(e);
+    for (slot, (i, encoded, held, n, elapsed)) in results.into_iter().enumerate() {
+        times[slot] += elapsed;
+        written[i] += n;
+        counted.absorb(held);
+        parts[i].pieces.extend(encoded.pieces);
     }
     if written.iter().zip(&guards).any(|(&n, g)| n != g.len()) {
         return Err(io::Error::other("incomplete collection capture"));

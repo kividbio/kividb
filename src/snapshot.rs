@@ -7093,6 +7093,37 @@ fn freeze(
 /// Smaller databases give all their shards to one capture worker.
 const PARALLEL_CAPTURE_MIN_KEYS: usize = 100_000;
 
+/// Join every worker, even on error. A peer can report cancellation
+/// before we join the worker whose I/O error caused it.
+fn join_capture_workers<T>(
+    handles: Vec<std::thread::ScopedJoinHandle<'_, io::Result<T>>>,
+    failed: &std::sync::atomic::AtomicBool,
+) -> io::Result<Vec<T>> {
+    let mut values = Vec::with_capacity(handles.len());
+    let mut error: Option<io::Error> = None;
+    for worker in handles {
+        match worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("capture worker panicked")))
+        {
+            Ok(value) => values.push(value),
+            Err(e) => {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                if error
+                    .as_ref()
+                    .is_none_or(|first| first.kind() == io::ErrorKind::Interrupted)
+                {
+                    error = Some(e);
+                }
+            }
+        }
+    }
+    match error {
+        Some(error) => Err(error),
+        None => Ok(values),
+    }
+}
+
 fn freeze_with_threads(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
@@ -7139,26 +7170,18 @@ fn freeze_with_threads(
             .then(|| ShardShare::new(per, shards.len()));
         let share = share.as_ref();
         let mut streams = spills.iter_mut().enumerate();
-        let parts: Vec<_> = std::thread::scope(|scope| {
-            let handles: Vec<_> = shards
+        let parts = std::thread::scope(|scope| {
+            let handles = shards
                 .chunks(per)
-                .enumerate()
-                .map(|(slot, run)| {
-                    let shards = &shards;
+                .map(|run| {
                     let out = spill
                         .zip(streams.next())
-                        .map(|(spill, (index, stream))| (spill, index, stream));
+                        .map(|(spill, (slot, stream))| (spill, slot, stream));
+                    let share = share.map(|share| (share, shards.as_slice()));
                     scope.spawn_released(move || {
                         let started = std::time::Instant::now();
-                        let captured = match (share, out) {
-                            (Some(share), Some(out)) => {
-                                share.capture(slot, shards, run, out, failed, scanning)
-                            }
-                            (_, out) => {
-                                capture_run(run, out, failed, split.then_some(scanning), None)
-                                    .map(|part| (part, None))
-                            }
-                        };
+                        let captured =
+                            capture_slot(run, out, failed, split.then_some(scanning), share);
                         if captured.is_err() {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -7166,37 +7189,16 @@ fn freeze_with_threads(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(std::io::Error::other("capture thread panicked")))
-                })
-                .collect()
-        });
+            join_capture_workers(handles, failed)
+        })?;
         let mut frozen = FrozenDb::default();
-        // The first error that is not another thread stopping for it.
-        let mut error: Option<std::io::Error> = None;
-        // Each database starts fresh threads. Match the same shard range
-        // across databases by its slot, independent of completion order.
+        // Charge each worker for its own run and any suffix it took.
         if keys != 0 && parts.len() > worker_times.len() {
             worker_times.resize(parts.len(), std::time::Duration::ZERO);
         }
         let mut runs = Vec::with_capacity(parts.len() + usize::from(share.is_some()));
         let mut tail = None;
-        for (slot, part) in parts.into_iter().enumerate() {
-            let ((part, stolen), elapsed) = match part {
-                Ok(part) => part,
-                Err(e) => {
-                    if error.as_ref().is_none_or(|first| {
-                        first.kind() == std::io::ErrorKind::Interrupted
-                            && e.kind() != std::io::ErrorKind::Interrupted
-                    }) {
-                        error = Some(e);
-                    }
-                    continue;
-                }
-            };
+        for (slot, ((part, stolen), elapsed)) in parts.into_iter().enumerate() {
             if keys != 0 {
                 worker_times[slot] += elapsed;
             }
@@ -7205,9 +7207,6 @@ fn freeze_with_threads(
                 debug_assert!(tail.is_none());
                 tail = Some((1 - slot, suffix));
             }
-        }
-        if let Some(e) = error {
-            return Err(e);
         }
         // The spill stream follows the worker. The bytes, strings, TTLs
         // and deferred entries must instead follow the original shard order.
@@ -7322,39 +7321,52 @@ impl ShardShare {
         range.end -= range.len().div_ceil(2);
         range.end..end
     }
+}
 
-    fn capture(
-        &self,
-        slot: usize,
-        shards: &[&store::Shard],
-        run: &[&store::Shard],
-        (spill, index, stream): (&Spill, usize, &mut SpillStream),
-        failed: &std::sync::atomic::AtomicBool,
-        scanning: &std::sync::atomic::AtomicUsize,
-    ) -> io::Result<(FrozenPart, Option<FrozenPart>)> {
-        let part = capture_run(
-            run,
-            Some((spill, index, stream)),
+/// A slot leaves the scan just once, even when it takes a second run.
+/// The two runs reuse one spill stream but keep separate output positions.
+fn capture_slot(
+    run: &[&store::Shard],
+    out: Option<(&Spill, usize, &mut SpillStream)>,
+    failed: &std::sync::atomic::AtomicBool,
+    scanning: Option<&std::sync::atomic::AtomicUsize>,
+    share: Option<(&ShardShare, &[&store::Shard])>,
+) -> io::Result<(FrozenPart, Option<FrozenPart>)> {
+    let (scanning, spill, slot, stream) = match (scanning, out) {
+        (Some(scanning), Some((spill, slot, stream))) => (scanning, spill, slot, stream),
+        (_, out) => return capture_run(run, out, failed, false, None).map(|part| (part, None)),
+    };
+    let mut part = capture_run(
+        run,
+        Some((spill, slot, stream)),
+        failed,
+        true,
+        share.map(|(ranges, _)| &ranges.0[slot]),
+    )?;
+    scanning.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    if part.deferred.len() > 1 {
+        large_collection::start_ready(
+            &mut part.deferred,
+            (spill, slot, stream),
+            scanning,
             failed,
-            Some(scanning),
-            Some(&self.0[slot]),
+            &mut part.counted,
         )?;
-        let tail = self.take_suffix(slot);
-        if tail.is_empty() {
-            return Ok((part, None));
-        }
-        // This worker already left the scan count. Keep the cut and
-        // defer large collections, without decrementing that count twice.
-        let alone = std::sync::atomic::AtomicUsize::new(1);
-        let suffix = capture_run(
-            &shards[tail],
-            Some((spill, index, stream)),
-            failed,
-            Some(&alone),
-            None,
-        )?;
-        Ok((part, Some(suffix)))
     }
+    if let Some((ranges, shards)) = share {
+        let tail = ranges.take_suffix(slot);
+        if !tail.is_empty() {
+            let suffix = capture_run(
+                &shards[tail],
+                Some((spill, slot, stream)),
+                failed,
+                true,
+                None,
+            )?;
+            return Ok((part, Some(suffix)));
+        }
+    }
+    Ok((part, None))
 }
 
 /// One capture thread's run of shards: [`freeze`]'s, with writes held.
@@ -7363,17 +7375,12 @@ fn capture_run(
     run: &[&store::Shard],
     spill: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
-    scanning: Option<&std::sync::atomic::AtomicUsize>,
+    split: bool,
     remaining: Option<&parking_lot::Mutex<std::ops::Range<usize>>>,
 ) -> std::io::Result<FrozenPart> {
     let mut deferred = Vec::new();
     let mut strings = Vec::new();
-    let mut spill = spill;
-    let mut encoded = SpillingBuf::new(
-        spill
-            .as_mut()
-            .map(|(config, slot, stream)| (*config, *slot, &mut **stream)),
-    );
+    let mut encoded = SpillingBuf::new(spill);
     let mut sketches = Vec::new();
     let mut timed = Vec::new();
     let mut counted = crate::memory_use::NotCounted::default();
@@ -7407,18 +7414,14 @@ fn capture_run(
                     counted.set(part_bytes(&strings, &sketches, &timed));
                 }
                 other => {
-                    if scanning.is_some()
-                        && let ValueRef::SortedSet(zset) = other
-                    {
+                    if split && let ValueRef::SortedSet(zset) = other {
                         large_collection::sorted_set(
                             &entry,
                             &zset.read(),
                             &mut encoded,
                             &mut deferred,
                         )?;
-                    } else if scanning.is_some()
-                        && let ValueRef::Hash(hash) = other
-                    {
+                    } else if split && let ValueRef::Hash(hash) = other {
                         large_collection::hash(&entry, &hash.read(), &mut encoded, &mut deferred)?;
                     } else {
                         write_kdb_entry_noting(
@@ -7438,14 +7441,6 @@ fn capture_run(
     }
     let (encoded, encoded_counted) = encoded.finish()?;
     counted.absorb(encoded_counted);
-    if let Some(scanning) = scanning {
-        scanning.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        if deferred.len() > 1
-            && let Some(spill) = spill
-        {
-            large_collection::start_ready(&mut deferred, spill, scanning, failed, &mut counted)?;
-        }
-    }
     Ok(FrozenPart {
         deferred,
         strings,
@@ -11787,6 +11782,52 @@ mod spill_tests {
     }
 
     #[test]
+    fn a_peer_cancelling_first_does_not_hide_the_capture_error() {
+        let failed = AtomicBool::new(false);
+        let error = std::thread::scope(|scope| {
+            let cancelled =
+                scope.spawn_released(|| Err::<(), _>(io::ErrorKind::Interrupted.into()));
+            let original = scope.spawn_released(|| Err(io::ErrorKind::PermissionDenied.into()));
+            join_capture_workers(vec![cancelled, original], &failed)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn taking_a_suffix_finishes_exactly_one_scan_per_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(1);
+        let shards: Vec<_> = store[0].iter().collect();
+        let mid = shards.len() / 2;
+        let failed = AtomicBool::new(false);
+        for first in 0..2 {
+            let ranges = ShardShare::new(mid, shards.len());
+            let scanning = std::sync::atomic::AtomicUsize::new(2);
+            for slot in [first, 1 - first] {
+                let mut stream = SpillStream::default();
+                let run = if slot == 0 {
+                    &shards[..mid]
+                } else {
+                    &shards[mid..]
+                };
+                let (_, suffix) = capture_slot(
+                    run,
+                    Some((&config, slot, &mut stream)),
+                    &failed,
+                    Some(&scanning),
+                    Some((&ranges, &shards)),
+                )
+                .unwrap();
+                assert_eq!(suffix.is_some(), slot == first);
+                assert_eq!(scanning.load(Ordering::Relaxed), usize::from(slot == first));
+            }
+        }
+    }
+
+    #[test]
     fn a_suffix_never_overlaps_a_claimed_shard_in_either_direction() {
         for idle in 0..2 {
             let owner = 1 - idle;
@@ -12098,7 +12139,7 @@ mod spill_tests {
         let failed = AtomicBool::new(false);
         let scanning = std::sync::atomic::AtomicUsize::new(1);
         let mut streams = [SpillStream::default(), SpillStream::default()];
-        let mut part = capture_run(
+        let (mut part, _) = capture_slot(
             &[&store[0][shard]],
             Some((&config, 0, &mut streams[0])),
             &failed,
@@ -12176,7 +12217,7 @@ mod spill_tests {
         let capture = |scanners| {
             let scanning = std::sync::atomic::AtomicUsize::new(scanners);
             let mut streams = [SpillStream::default(), SpillStream::default()];
-            let mut part = capture_run(
+            let (mut part, _) = capture_slot(
                 &run,
                 Some((&config, 0, &mut streams[0])),
                 &failed,
