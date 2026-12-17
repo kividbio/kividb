@@ -155,7 +155,10 @@ fn cut_or_altered_8_12_data_is_refused_and_nothing_panics() {
     for (key, hex) in want["dumps"].as_object().unwrap() {
         let payload = from_hex(hex.as_str().unwrap());
         let body = &payload[..payload.len() - 8];
-        assert!(kividb::snapshot::restore_payload_checked(&payload).is_ok(), "{key}");
+        assert!(
+            kividb::snapshot::restore_payload_checked(&payload).is_ok(),
+            "{key}"
+        );
         for at in 0..body.len() - 2 {
             for flip in [0x01u8, 0x40, 0xFF] {
                 let mut bad = body.to_vec();
@@ -334,7 +337,11 @@ fn bit_commands_answer_on_loaded_8_12_bitmaps_as_redis_does() {
             .map(|a| a.as_str().unwrap())
             .collect();
         let reply = c.cmds(&args);
-        assert!(reply.matches(&check[1]), "{args:?}: {reply:?}, Redis {}", check[1]);
+        assert!(
+            reply.matches(&check[1]),
+            "{args:?}: {reply:?}, Redis {}",
+            check[1]
+        );
     }
     for (key, bitmap) in want["bitmaps"].as_object().unwrap() {
         let Reply::Bulk(bytes) = c.cmds(&["GET", key]) else {
@@ -344,7 +351,10 @@ fn bit_commands_answer_on_loaded_8_12_bitmaps_as_redis_does() {
         // One encoding here: a bitmap is a string (see docs/COMPATIBILITY.md).
         assert_eq!(c.cmds(&["TYPE", key]).text(), "string", "{key}");
     }
-    assert_eq!(c.cmds(&["PEXPIRETIME", "bm:ttl"]), Reply::Int(4_102_444_800_000));
+    assert_eq!(
+        c.cmds(&["PEXPIRETIME", "bm:ttl"]),
+        Reply::Int(4_102_444_800_000)
+    );
     for (key, fields) in want["hashes"].as_object().unwrap() {
         for (field, value) in fields.as_object().unwrap() {
             assert_eq!(
@@ -457,7 +467,10 @@ fn a_replica_follows_an_8_12_master_through_its_bitmap_commands() {
         panic!("bm:sparse");
     };
     assert_bitmap("bm:sparse", &sparse, &want["bitmaps"]["bm:sparse"]);
-    assert_eq!(c.cmds(&["HGET", "tmpl:big", "field3"]).text(), format!("{}3", "v".repeat(70)));
+    assert_eq!(
+        c.cmds(&["HGET", "tmpl:big", "field3"]).text(),
+        format!("{}3", "v".repeat(70))
+    );
     assert_eq!(c.cmds(&["ARGET", "arr:mixed", "1"]).text(), "3.5");
     // The stream. "a string" with bit 3 set: 'a' (0x61) is 'q' (0x71).
     assert_eq!(c.cmds(&["GET", "plain"]).text(), "q string");
@@ -465,7 +478,10 @@ fn a_replica_follows_an_8_12_master_through_its_bitmap_commands() {
     assert_eq!(c.cmds(&["EXISTS", "empty"]), Reply::Int(1));
     assert_eq!(c.cmds(&["STRLEN", "empty"]), Reply::Int(0));
     assert_eq!(c.cmds(&["GET", "or"]), Reply::Bulk(b"fo\x7f".to_vec()));
-    assert_eq!(c.cmds(&["GET", "diff"]), Reply::Bulk(vec![0x04, 0x0E, 0x0D]));
+    assert_eq!(
+        c.cmds(&["GET", "diff"]),
+        Reply::Bulk(vec![0x04, 0x0E, 0x0D])
+    );
     assert_eq!(c.cmds(&["TYPE", "hash:plain"]).text(), "hash");
     assert_eq!(c.cmds(&["HGET", "tmpl:new", "name"]).text(), "alice");
     let info = c.cmds(&["INFO", "replication"]).text();

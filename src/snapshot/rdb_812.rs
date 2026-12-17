@@ -15,7 +15,9 @@
 //! Every length in the data is checked against the bytes there before room
 //! is made for it, and a payload that does not read whole is refused.
 
-use super::{hint, lp_elements, rdb_invalid, rdb_read_length, rdb_read_plain_length, rdb_read_string};
+use super::{
+    hint, lp_elements, rdb_invalid, rdb_read_length, rdb_read_plain_length, rdb_read_string,
+};
 use crate::types::KiviDBValue;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
@@ -123,10 +125,7 @@ const BITS_BYTES: usize = 8192;
 /// count against its bits, nothing after the end, and no bit at or past
 /// `byte_len * 8`.
 pub(super) fn bitmap_bytes(byte_len: usize, blob: &[u8]) -> io::Result<Vec<u8>> {
-    let mut c = Cursor {
-        bytes: blob,
-        at: 0,
-    };
+    let mut c = Cursor { bytes: blob, at: 0 };
     let buckets = c.u64()?;
     let mut containers: Vec<(u64, Container)> = Vec::new();
     let mut last_high: Option<u32> = None;
@@ -149,7 +148,9 @@ pub(super) fn bitmap_bytes(byte_len: usize, blob: &[u8]) -> io::Result<Vec<u8>> 
             return Err(rdb_invalid("a bitmap that is not in roaring format"));
         };
         if count > 1 << 16 {
-            return Err(rdb_invalid("a bitmap bucket with more than 2^16 containers"));
+            return Err(rdb_invalid(
+                "a bitmap bucket with more than 2^16 containers",
+            ));
         }
         let header = c.take(count * 4)?;
         if runs.is_none() || count >= OFFSETS_FROM {
@@ -157,7 +158,7 @@ pub(super) fn bitmap_bytes(byte_len: usize, blob: &[u8]) -> io::Result<Vec<u8>> 
             c.take(count * 4)?;
         }
         let mut last_key: Option<u16> = None;
-        for (i, entry) in header.chunks_exact(4).enumerate() {
+        for (i, entry) in header.as_chunks::<4>().0.iter().enumerate() {
             let key = u16::from_le_bytes([entry[0], entry[1]]);
             let cardinality = usize::from(u16::from_le_bytes([entry[2], entry[3]])) + 1;
             if last_key.is_some_and(|k| key <= k) {
@@ -170,7 +171,7 @@ pub(super) fn bitmap_bytes(byte_len: usize, blob: &[u8]) -> io::Result<Vec<u8>> 
                 let n = usize::from(c.u16()?);
                 let body = c.take(n * 4)?;
                 let mut end: Option<u32> = None;
-                for run in body.chunks_exact(4) {
+                for run in body.as_chunks::<4>().0 {
                     let start = u32::from(u16::from_le_bytes([run[0], run[1]]));
                     let stop = start + u32::from(u16::from_le_bytes([run[2], run[3]]));
                     if stop > 0xFFFF || end.is_some_and(|e| start <= e) {
@@ -182,7 +183,7 @@ pub(super) fn bitmap_bytes(byte_len: usize, blob: &[u8]) -> io::Result<Vec<u8>> 
             } else if cardinality <= VALUES_MAX {
                 let body = c.take(cardinality * 2)?;
                 let mut prev: Option<u16> = None;
-                for v in body.chunks_exact(2) {
+                for v in body.as_chunks::<2>().0 {
                     let v = u16::from_le_bytes([v[0], v[1]]);
                     if prev.is_some_and(|p| v <= p) {
                         return Err(rdb_invalid("a bitmap's values are out of order"));
@@ -225,7 +226,7 @@ pub(super) fn bitmap_bytes(byte_len: usize, blob: &[u8]) -> io::Result<Vec<u8>> 
     for (base, container) in containers {
         match container {
             Container::Values(body) => {
-                for v in body.chunks_exact(2) {
+                for v in body.as_chunks::<2>().0 {
                     set(&mut out, base | u64::from(u16::from_le_bytes([v[0], v[1]])));
                 }
             }
@@ -240,7 +241,7 @@ pub(super) fn bitmap_bytes(byte_len: usize, blob: &[u8]) -> io::Result<Vec<u8>> 
                 }
             }
             Container::Runs(body) => {
-                for run in body.chunks_exact(4) {
+                for run in body.as_chunks::<4>().0 {
                     let mut bit = base | u64::from(u16::from_le_bytes([run[0], run[1]]));
                     let last = bit + u64::from(u16::from_le_bytes([run[2], run[3]]));
                     while bit <= last && bit & 7 != 0 {
@@ -403,7 +404,11 @@ pub(super) fn read_array(r: &mut impl Read) -> io::Result<KiviDBValue> {
         1 => rdb_read_plain_length(r)?
             .checked_add(1)
             .ok_or_else(|| rdb_invalid("an array insert position out of range"))?,
-        _ => return Err(rdb_invalid("an array insert position flag other than 0 or 1")),
+        _ => {
+            return Err(rdb_invalid(
+                "an array insert position flag other than 0 or 1",
+            ));
+        }
     };
     let mut array = crate::types::ArrayInner::new();
     for _ in 0..count {
@@ -432,7 +437,9 @@ pub(super) fn read_array(r: &mut impl Read) -> io::Result<KiviDBValue> {
         }
     }
     array.next_insert = next_insert;
-    Ok(KiviDBValue::Array(Arc::new(parking_lot::RwLock::new(array))))
+    Ok(KiviDBValue::Array(Arc::new(parking_lot::RwLock::new(
+        array,
+    ))))
 }
 
 /// A float array element as Redis answers it: the shortest text that reads
@@ -587,7 +594,9 @@ mod tests {
         let mut payload = vec![33, 0x80];
         payload.extend((BITMAP_MAX_BYTES as u32).to_be_bytes());
         assert_eq!(refuse_payload(&payload), None);
-        let err = read_bitmap(&mut &payload[1..], Some("big")).unwrap_err();
+        let Err(err) = read_bitmap(&mut &payload[1..], Some("big")) else {
+            panic!("a cut bitmap reads");
+        };
         assert!(!err.to_string().contains("512 MiB"), "{err}");
     }
 
