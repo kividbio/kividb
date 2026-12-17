@@ -60,6 +60,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The builds with Lua: memory freed right after an idle hand-back goes
+  back at the next one.** Two quiet seconds after a busy period the
+  workers hand their free pages back, and the gap that is left between
+  RSS and what is allocated is held as what a hand-back cannot return.
+  That gap is measured a quarter of a second later, and only if the
+  server stayed quiet meanwhile: when a burst of connections arrives in
+  that moment, what it frees is counted for the hand-back that follows
+  the burst, and RSS comes down without a `MEMORY PURGE`.
 - **Replication: `repl-timeout` also covers a replica receiving a full
   sync.** The master writes the payload in writes of at most 4 MB and notes
   each time the replica takes part of it; a replica that takes no part of it
