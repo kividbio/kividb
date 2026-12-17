@@ -540,9 +540,19 @@ checkpoint. They read `-1` until the first success. A failed attempt changes
 duration can exceed capture plus handoff.
 
 Databases are captured in sequence. For each worker slot, the server adds
-the time spent capturing its shard range in each nonempty database. A small
-database uses only the first slot. A large gap between the longest and
-median times can indicate uneven work, including a single large collection.
+the time spent on its shard range and any sorted set ranges it encodes.
+A small database uses only the first slot for its shards. A large gap
+between the longest and median times can indicate uneven work.
+
+During disk capture, a sorted set with at least 131,072 members can use
+more than one slot. After the shard workers finish, the server holds one
+read lock per set while workers encode disjoint ranges of ranks. Ranges
+are assembled in rank order, including members with equal scores.
+Several sets can share a batch. Each gets one slot first. To leave CPU
+time for spill writers, the server adds ranges only up to half the slots
+(rounded up, at least two). Both passes use the same worker limit and
+spill files. Packed sets, in-memory captures and saves nested inside a
+write keep their original path.
 
 To compare one large hash or sorted set with the same members spread across
 many keys, build with `cargo build --release` and run

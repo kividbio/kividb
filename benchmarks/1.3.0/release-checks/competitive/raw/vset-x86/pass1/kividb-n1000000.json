@@ -1,0 +1,172 @@
+{
+ "label": "kividb",
+ "server": {
+  "redis_version": "8.10.0",
+  "kividb_version": "1.3.0",
+  "kividb_variant": "default",
+  "os": "linux x86_64",
+  "arch_bits": 64
+ },
+ "config": {
+  "host": "172.31.74.221",
+  "port": 6379,
+  "label": "kividb",
+  "key": "vsbench",
+  "n": 1000000,
+  "dim": 100,
+  "nq": 1000,
+  "seed": 42,
+  "format": "fp32",
+  "vadd_opts": "Q8",
+  "load_clients": 8,
+  "batch": 500,
+  "clients": "1,16,100",
+  "ef": "default,200,400",
+  "procs": 16,
+  "duration": 10.0,
+  "warmup": 2.0,
+  "skip_load": false,
+  "keep": false,
+  "hdf5": "/home/ubuntu/data/glove-100-angular.hdf5"
+ },
+ "client_host": {
+  "machine": "x86_64",
+  "cpus": 32,
+  "python": "3.10.12",
+  "redis_py": "5.2.1",
+  "numpy": "2.2.6"
+ },
+ "started": "2026-12-16T19:31:29Z",
+ "load": {
+  "seconds": 21.87550377599996,
+  "vectors_per_sec": 45713.23294950215,
+  "errors": 0,
+  "vcard": 1000000,
+  "used_memory_delta": 696696835,
+  "bytes_per_vector": 696.696835
+ },
+ "vinfo": {
+  "quant-type": "int8",
+  "hnsw-m": 16,
+  "vector-dim": 100,
+  "projection-input-dim": 0,
+  "size": 1000000,
+  "max-level": 5,
+  "attributes-count": 0,
+  "vset-uid": 0,
+  "hnsw-max-node-uid": 1000000,
+  "vector-count": 1000000,
+  "index-type": "HNSW",
+  "graph-state": "ready"
+ },
+ "vsim": [
+  {
+   "clients": 1,
+   "ef": null,
+   "queries": 10636,
+   "seconds": 9.996289605000015,
+   "ops_per_sec": 1063.9947840926907,
+   "p50_ms": 0.9170120000021598,
+   "p99_ms": 1.1637087500218968,
+   "mean_ms": 0.9229400156076817,
+   "recall_at_10": 0.8246,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 16,
+   "ef": null,
+   "queries": 167604,
+   "seconds": 9.954476064999994,
+   "ops_per_sec": 16837.04887184337,
+   "p50_ms": 0.9362999999780186,
+   "p99_ms": 1.383142609998913,
+   "mean_ms": 0.9320972273035589,
+   "recall_at_10": 0.8246,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 100,
+   "ef": null,
+   "queries": 1040832,
+   "seconds": 9.953822722999917,
+   "ops_per_sec": 104566.05758057047,
+   "p50_ms": 0.9131424999395676,
+   "p99_ms": 1.7193416599695857,
+   "mean_ms": 0.9481555992013966,
+   "recall_at_10": 0.8246,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 1,
+   "ef": 200,
+   "queries": 8600,
+   "seconds": 9.996307976999901,
+   "ops_per_sec": 860.3176312481959,
+   "p50_ms": 1.1579969999502282,
+   "p99_ms": 1.3897900599886275,
+   "mean_ms": 1.144353269186716,
+   "recall_at_10": 0.8782,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 16,
+   "ef": 200,
+   "queries": 141348,
+   "seconds": 9.953882088,
+   "ops_per_sec": 14200.288766772057,
+   "p50_ms": 1.1064815000167982,
+   "p99_ms": 1.5781556700073907,
+   "mean_ms": 1.1074034771343013,
+   "recall_at_10": 0.8782,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 100,
+   "ef": 200,
+   "queries": 601781,
+   "seconds": 9.953583592999962,
+   "ops_per_sec": 60458.72769112156,
+   "p50_ms": 1.6422800000555071,
+   "p99_ms": 2.593019599999021,
+   "mean_ms": 1.6422892613093178,
+   "recall_at_10": 0.8782,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 1,
+   "ef": 400,
+   "queries": 6741,
+   "seconds": 9.995332429999962,
+   "ops_per_sec": 674.4147878231225,
+   "p50_ms": 1.474184000016976,
+   "p99_ms": 1.7436844000485507,
+   "mean_ms": 1.4645658129360186,
+   "recall_at_10": 0.9151,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 16,
+   "ef": 400,
+   "queries": 108480,
+   "seconds": 9.951759402999983,
+   "ops_per_sec": 10900.585073157861,
+   "p50_ms": 1.4342399999804911,
+   "p99_ms": 1.9909986800132629,
+   "mean_ms": 1.448275343971277,
+   "recall_at_10": 0.9151,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 100,
+   "ef": 400,
+   "queries": 330873,
+   "seconds": 9.952965371000005,
+   "ops_per_sec": 33243.660322989366,
+   "p50_ms": 2.920311000025322,
+   "p99_ms": 4.671764760041694,
+   "mean_ms": 2.9927095009927207,
+   "recall_at_10": 0.9151,
+   "distinct_queries": 1000
+  }
+ ]
+}
