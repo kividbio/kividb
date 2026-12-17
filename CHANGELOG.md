@@ -19,9 +19,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   template (`HIMPORT`, `hash-min-template-entries`) loads as a plain hash,
   an array (`ARSET`) as an array with its next insert position, and a key
   blessed `NO-EVICT` as a plain key, with one warning in the log that
-  counts them. A replica of a Redis 8.12 master applies `BITCONVERT` and
-  `BITROAROP`, the internal commands Redis 8.12 sends for bitmap writes. A cut or altered bitmap, template or array is
-  refused with an error and no key made. Part of
+  counts them. A roaring bitmap takes its whole length here, and a
+  template hash its own copy of the field names: a `RESTORE` of a bitmap is
+  held to `maxmemory` by its length, and a file or full sync whose bitmaps
+  and template hashes come to more than `maxmemory` (without it, the
+  machine's memory) is refused, naming the key. A replica of a Redis 8.12
+  master applies `BITCONVERT` and `BITROAROP`, the internal commands Redis
+  8.12 sends for bitmap writes. Data of an RDB version before Redis 8.12's
+  types is refused when it holds one. A cut or altered bitmap, template or
+  array is refused with an error and no key made. Part of
   [#1108](https://github.com/kividbio/kividb/issues/1108).
 
 - **Sorted sets: `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` (Redis 8.12).**

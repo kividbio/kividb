@@ -7770,8 +7770,8 @@ pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreErr
         if dialect == rdb_dialect::Dialect::Redis
             && let Some(&type_id) = data.first()
             && !rdb_extensions::is_dragonfly_type(version, type_id)
-            && let Some(why) = rdb_812::refuse_payload(data)
-                .or_else(|| rdb_812::refuse_type(type_id, version))
+            && let Some(why) =
+                rdb_812::refuse_payload(data).or_else(|| rdb_812::refuse_type(type_id, version))
         {
             return Err(RestoreError::Unsupported(why));
         }

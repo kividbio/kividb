@@ -506,6 +506,97 @@ fn replica_follows_an_8_12_master(io_model: &str) {
     assert!(info.contains("master_link_status:up"), "{info}");
 }
 
+// A roaring bitmap takes its whole length here: a `RESTORE` of one is held
+// to `maxmemory` by it, before any of it is made.
+#[test]
+fn restore_of_an_8_12_bitmap_is_held_to_maxmemory() {
+    // Type 33: a length, then a roaring payload with no buckets.
+    let bitmap = |len: u32| {
+        let mut p = vec![33u8, 0x80];
+        p.extend(len.to_be_bytes());
+        p.push(8);
+        p.extend([0u8; 8]);
+        p.extend(17u16.to_le_bytes());
+        p.extend([0u8; 8]);
+        p
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (child, port) = common::start_verified(|port| {
+        kividb(&path, port)
+            .args(["--maxmemory", "32mb"])
+            .spawn()
+            .unwrap()
+    });
+    let _server = Server(child);
+    let mut c = Conn::connect(port);
+    let reply = c.cmd(&[b"RESTORE", b"big", b"0", &bitmap(64 << 20)]);
+    assert!(
+        matches!(&reply, Reply::Error(e) if e.starts_with("OOM")),
+        "{reply:?}"
+    );
+    assert_eq!(c.cmds(&["EXISTS", "big"]), Reply::Int(0));
+    let reply = c.cmd(&[b"RESTORE", b"small", b"0", &bitmap(1 << 20)]);
+    assert_eq!(reply, Reply::Line("OK".into()));
+    assert_eq!(c.cmds(&["STRLEN", "small"]), Reply::Int(1 << 20));
+}
+
+/// A server started on `file` as its `dump.rdb` with `args`, which is to
+/// refuse it: what it logged before it stopped.
+fn refused_at_start(file: &[u8], args: &[&str]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("dump.rdb"), file).unwrap();
+    let log = dir.path().join("log");
+    let mut child = kividb(dir.path(), common::free_port())
+        .args(args)
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the server did not refuse the file");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::read_to_string(log).unwrap()
+}
+
+// A file whose bitmaps take more than `maxmemory` at their whole length is
+// refused, naming the key where they went past (bm:far is 12.5 MB here).
+#[test]
+fn a_file_whose_bitmaps_exceed_maxmemory_is_refused() {
+    let log = refused_at_start(FILE, &["--maxmemory", "8mb"]);
+    assert!(log.contains("at the key bm:far"), "{log}");
+    assert!(log.contains("maxmemory"), "{log}");
+}
+
+// A template's names are kept in each hash that names it: a 1 MB name in
+// 100 small hashes is 100 MB here, from a file of about 1 MB.
+#[test]
+fn a_file_whose_template_names_exceed_maxmemory_is_refused() {
+    let name = vec![b'n'; 1 << 20];
+    let mut body = vec![0xF2u8, 1, 1, 0x80];
+    body.extend((name.len() as u32).to_be_bytes());
+    body.extend(&name);
+    for i in 0..100 {
+        let key = format!("h{i:02}");
+        body.push(32);
+        body.push(key.len() as u8);
+        body.extend(key.as_bytes());
+        body.extend([1u8, 1, b'v']);
+    }
+    let mut file = b"REDIS0017".to_vec();
+    file.extend([0xFE, 0]);
+    file.extend(body);
+    file.push(0xFF);
+    file.extend([0u8; 8]);
+    let log = refused_at_start(&file, &["--maxmemory", "50mb"]);
+    assert!(log.contains("at the key h"), "{log}");
+    assert!(log.contains("template"), "{log}");
+}
+
 /// A master that answers the handshake and `PSYNC` with a full
 /// resynchronisation carrying `payload`, then sends `tail` and stays silent.
 fn fake_master(stream: TcpStream, payload: &[u8], tail: &[u8]) {

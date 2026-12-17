@@ -349,13 +349,23 @@ other files:
   `APPEND` answer on it where Redis answers `WRONGTYPE`. `GETBIT`,
   `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer as in Redis. A roaring
   bitmap longer than 512 MiB, the longest string KiviDB holds, is refused,
-  naming the key. A hash made from
-  a template (`HIMPORT`, or `hash-min-template-entries`) comes across as a
-  plain hash, an array (`ARSET`) as an array with its next insert position,
-  and a key Redis keeps from eviction (`BLESS ... NO-EVICT`) as a plain key,
-  with a warning in the log that counts them. A replica of a Redis 8.12
-  master follows the internal commands its bitmap writes reach the replica
-  as (`BITCONVERT`, `BITROAROP`); clients cannot call them, as in Redis.
+  naming the key. A hash made from a template (`HIMPORT`, or
+  `hash-min-template-entries`) comes across as a plain hash, an array
+  (`ARSET`) as an array with its next insert position, and a key Redis
+  keeps from eviction (`BLESS ... NO-EVICT`) as a plain key, with a warning
+  in the log that counts them. Both of the first two can take far more
+  memory here than in Redis: a roaring bitmap takes its whole length as a
+  string (one bit set at offset 4,000,000,000 is 500 MB), and each template
+  hash keeps its own copy of the template's field names. A `RESTORE` of a
+  roaring bitmap is held to `maxmemory` by its length before it is made; a
+  file or full sync whose roaring bitmaps and template hashes come to more
+  than `maxmemory` this way (without `maxmemory`, more than the machine's
+  memory) is refused, naming the key where it went past. A replica of a
+  Redis 8.12 master follows the internal commands its bitmap writes reach
+  the replica as (`BITCONVERT`, `BITROAROP`); clients cannot call them, as
+  in Redis. A KiviDB replica of that replica gets the master's stream as
+  it came, so every KiviDB node behind a Redis 8.12 master needs a release
+  that reads it.
   A Count-min
   sketch made with `CELL_SIZE` is read when its counters are 4 bytes (the
   default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A

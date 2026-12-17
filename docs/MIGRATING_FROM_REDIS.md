@@ -116,6 +116,12 @@ What the RDB reader takes from Redis:
   the longest KiviDB string, is refused, naming the key. Template hashes
   (`HIMPORT`) come across as plain hashes, arrays as arrays, and keys
   blessed `NO-EVICT` as plain keys, which eviction may pick.
+  Size the KiviDB side for two of these: a roaring bitmap takes its whole
+  length here (a sparse one of a few KB in Redis can be hundreds of MB),
+  and a template hash stores the template's field names in each hash, not
+  once. A file or full sync whose bitmaps and template hashes come to more
+  than `maxmemory` (or, without it, the machine's memory) is refused,
+  naming the key; `MEMORY USAGE` on the Redis side does not show this.
 - **Not from Redis 8.12:** a Count-min sketch made with a `CELL_SIZE` other
   than 4, the default, is refused.
 - **Valkey's files, full syncs and `DUMP` payloads**, Valkey 7.2 to 9.1,

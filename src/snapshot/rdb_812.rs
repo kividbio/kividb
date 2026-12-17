@@ -782,7 +782,11 @@ mod tests {
         two.extend(&one[8..]);
         refused(1 << 30, &two, "buckets are out of order");
         // A cookie that is neither roaring one.
-        refused(8, &bucket(&0x1234u32.to_le_bytes()), "not in roaring format");
+        refused(
+            8,
+            &bucket(&0x1234u32.to_le_bytes()),
+            "not in roaring format",
+        );
         // More than 2^16 containers.
         let mut rest = COOKIE_NO_RUNS.to_le_bytes().to_vec();
         rest.extend((65537u32).to_le_bytes());
@@ -910,12 +914,22 @@ mod tests {
         // than 0 or 1, no fields, a value short.
         let ok31 = [&[1u8, 2][..], &s(b"a"), &s(b"b"), &s(b"x"), &s(b"y")].concat();
         assert!(read_template_hash(&mut &ok31[..], 31).is_ok());
-        let ok29 = [&[0u8][..], &s(&listpack(None, &[b"a", b"b"])), &s(&listpack(Some(4), &[b"x", b"y"]))].concat();
+        let ok29 = [
+            &[0u8][..],
+            &s(&listpack(None, &[b"a", b"b"])),
+            &s(&listpack(Some(4), &[b"x", b"y"])),
+        ]
+        .concat();
         assert!(read_template_hash(&mut &ok29[..], 29).is_ok());
         let format = [&[2u8, 2][..], &s(b"a"), &s(b"b")].concat();
         template_refused(read_template_hash(&mut &format[..], 31), "field format 2");
         template_refused(read_template_hash(&mut &[1u8, 0][..], 31), "no fields");
-        let few = [&[0u8][..], &s(&listpack(None, &[b"a", b"b"])), &s(&listpack(Some(4), &[b"x"]))].concat();
+        let few = [
+            &[0u8][..],
+            &s(&listpack(None, &[b"a", b"b"])),
+            &s(&listpack(Some(4), &[b"x"])),
+        ]
+        .concat();
         template_refused(
             read_template_hash(&mut &few[..], 29),
             "value count other than its field count",
@@ -926,7 +940,10 @@ mod tests {
             payload.extend(if type_id == 30 { &ok30 } else { &ok32 });
             payload.extend(17u16.to_le_bytes());
             payload.extend([0u8; 8]);
-            assert!(super::super::restore_payload_checked(&payload).is_err(), "{type_id}");
+            assert!(
+                super::super::restore_payload_checked(&payload).is_err(),
+                "{type_id}"
+            );
         }
     }
 
@@ -944,7 +961,10 @@ mod tests {
         let Err(err) = super::super::load_redis_rdb_from(&file[..]) else {
             panic!("loaded");
         };
-        assert!(err.to_string().contains("which the file does not hold"), "{err}");
+        assert!(
+            err.to_string().contains("which the file does not hold"),
+            "{err}"
+        );
     }
 
     /// An array of RDB type 28: a count, an insert flag and position, the
