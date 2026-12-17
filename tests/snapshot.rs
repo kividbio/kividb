@@ -2340,14 +2340,14 @@ fn rdb_files_with_function_libraries_from_redis_7_4_and_8_10_load() {
 }
 
 // An opcode the reader does not handle is refused by what it is, not read
-// as a key's type (#71).
+// as a key's type (#71). 0xF1 is Redis 8.12's mark of a key kept out of
+// eviction (`BLESS`), which is read (tests/bless.rs).
 #[test]
 fn rdb_opcodes_kividb_does_not_read_are_refused_by_name() {
     for (opcode, named) in [
         (0xF6, "pre-release"),
         (0xF3, "key metadata"),
         (0xF2, "hash templates"),
-        (0xF1, "0xf1"),
         (0xF0, "0xf0"),
     ] {
         let err = kividb::snapshot::load_redis_rdb_from(&rdb_file(0, vec![opcode, 1, 2, 3])[..])
