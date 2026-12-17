@@ -1,5 +1,5 @@
 name: Client smoke suite
-# scripts/client_smoke: the same 99 commands through nine Redis clients (redis-py, valkey-glide,
+# scripts/client_smoke: the same 103 commands through nine Redis clients (redis-py, valkey-glide,
 # ioredis, node-redis, Jedis, Lettuce, go-redis, StackExchange.Redis, redis-rs), over RESP2 and RESP3,
 # against Redis 8.12.2 and against KiviDB. It fails when a client gets another answer from KiviDB
 # than from Redis, outside the cases listed in scripts/client_smoke/reported.json. The matrix is in

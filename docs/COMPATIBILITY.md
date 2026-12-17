@@ -4,6 +4,8 @@ KiviDB 1.3.0 aims to behave like **Redis 8.10** for every command it
 implements; the commands Redis 8.12 adds are tracked in
 [#1108](https://github.com/kividbio/kividb/issues/1108); `ZMOVE`, `BZMOVE`,
 `ZMOVEMEMBER` and `BLESS` are in.
+The compatibility, client smoke and Sentinel workflows compare KiviDB with
+Redis 8.12.2.
 This page sums up where it stands and where it differs. The details are in
 other files:
 
@@ -34,7 +36,7 @@ other files:
 
 - Redis's own test suite: [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md).
 - Nine client libraries, over RESP2 and RESP3: redis-py, valkey-glide, ioredis, node-redis, Jedis,
-  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 99 commands to Redis 8.10 and to
+  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 103 commands to Redis 8.12.2 and to
   KiviDB, and must get the same replies back, of the same kinds (a map, a set, a double), except for
   the cases listed in `scripts/client_smoke/reported.json`: valkey-glide 2.6 cannot read Redis 8's
   RESP3 search replies, and reads KiviDB's (`search-resp3-reply auto`). The Client smoke suite

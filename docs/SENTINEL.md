@@ -8,7 +8,7 @@ through Sentinel follow it.
 
 This is tested by `scripts/sentinel/run.sh`, which the
 [Sentinel workflow](../.github/workflows/sentinel.yml) runs on each release
-and by hand. Three KiviDB nodes run under three Sentinels from Redis 8.10.3,
+and by hand. Three KiviDB nodes run under three Sentinels from Redis 8.12.2,
 the nodes and the Sentinels each with a password. The master fails over
 four ways:
 
