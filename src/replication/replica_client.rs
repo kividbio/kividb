@@ -1794,6 +1794,9 @@ async fn run_replication_session(
                                 // The rest, on a turn with the gate.
                                 break;
                             }
+                            // Redis 8.12's `BITROAROP` takes the gate as
+                            // the `BITOP` it is applied as.
+                            let cmd = crate::replication::redis_internal::translate(cmd);
                             // One that takes the gate alone: on the next
                             // turn, alone, unless this is that turn; which
                             // goes on as long as the commands want it alone,
@@ -2832,6 +2835,8 @@ impl ReplicationApplyEnv {
         peer_addr: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::replication::keydb::{self, Translated};
+        // Redis 8.12's bitmap commands no client sends: as string ones.
+        let cmd = crate::replication::redis_internal::translate_owned(cmd);
         // What KeyDB sends that Redis does not: member TTLs (`EXPIREMEMBER`),
         // applied as hash-field TTLs, or set-member TTLs on a set, and
         // `RREPLAY`, refused. Any other command is applied as it is, with
@@ -3869,11 +3874,13 @@ mod full_sync_guard_tests {
 
     /// A Redis payload refused for what it holds is unfollowable: tried
     /// again later and later, its reason shown, as KeyDB's and Dragonfly's
-    /// are. Before, the refusals of Redis's own content (module values and
-    /// data, opcodes 0xF2/0xF3/0xF6, an unknown type) were link errors,
-    /// retried every second, each a full sync on the master (#483). A wrong
-    /// checksum says the payload was damaged on the way: a link error, as
-    /// before, whatever the reading made of it.
+    /// are, not retried every second, each a full sync on the master
+    /// (#483): module values and data, opcodes 0xF3/0xF6, a type no Redis
+    /// writes, Redis 8.12's types and opcodes in data of an RDB version
+    /// before them, and a dataset whose 8.12 bitmaps and template hashes
+    /// take more room here than the load is allowed. A wrong checksum says
+    /// the payload was damaged on the way: a link error, whatever the
+    /// reading made of it.
     #[test]
     fn a_redis_payload_refused_for_what_it_holds_is_unfollowable() {
         let with_checksum = |body: &[u8], sum: Option<u64>| {
@@ -3894,18 +3901,36 @@ mod full_sync_guard_tests {
                 Err(super::SessionError::Link(_))
             )
         };
-        // A key of RDB type 30, which no Redis writes yet.
-        let mut unknown_type = b"REDIS0012\xfe\x00".to_vec();
-        unknown_type.extend_from_slice(&[30, 1, b'k', 0, 0xff]);
-        // A hash template (opcode 0xF2).
-        let template = b"REDIS0012\xfe\x00\xf2\x00\xff".to_vec();
-        for body in [&unknown_type, &template] {
-            assert!(unfollowable(&with_checksum(body, None)), "{body:?}");
-            // No checksum (`rdbchecksum no`): refused by what it is.
-            assert!(unfollowable(&with_checksum(body, Some(0))), "{body:?}");
-            // A wrong one: damaged on the way.
-            assert!(link(&with_checksum(body, Some(12345))), "{body:?}");
+        // A key of RDB type 37, which no Redis writes.
+        let mut unknown_type = b"REDIS0017\xfe\x00".to_vec();
+        unknown_type.extend_from_slice(&[37, 1, b'k', 0, 0xff]);
+        // Redis 8.12's types and opcodes in data of RDB 12, before them: a
+        // bitmap (type 33) and a hash template (opcode 0xF2).
+        let mut old_bitmap = b"REDIS0012\xfe\x00".to_vec();
+        old_bitmap.extend_from_slice(&[33, 1, b'k', 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff]);
+        let old_template = b"REDIS0012\xfe\x00\xf2\x00\xff".to_vec();
+        // Redis 8.12: a template with a 100-byte name, named by three
+        // hashes, under a bound of 250 bytes.
+        let mut expands = b"REDIS0017\xfe\x00\xf2\x01\x01\x40\x64".to_vec();
+        expands.extend_from_slice(&[b'n'; 100]);
+        for key in *b"abc" {
+            expands.extend_from_slice(&[32, 1, key, 1, 1, b'v']);
         }
+        expands.push(0xff);
+        let bodies = [&unknown_type, &old_bitmap, &old_template, &expands];
+        crate::snapshot::with_expansion_limit(250, || {
+            for body in bodies {
+                assert!(unfollowable(&with_checksum(body, None)), "{body:?}");
+                // No checksum (`rdbchecksum no`): refused by what it is.
+                assert!(unfollowable(&with_checksum(body, Some(0))), "{body:?}");
+                // A wrong one: damaged on the way.
+                assert!(link(&with_checksum(body, Some(12345))), "{body:?}");
+            }
+        });
+        // The same three hashes with room for them load.
+        crate::snapshot::with_expansion_limit(300, || {
+            assert!(load_full_sync_payload(&with_checksum(&expands, None), 16).is_ok());
+        });
         // A payload cut short: no checksum to vouch for it, and nothing
         // refused for what it is.
         assert!(link(b"REDIS0012\xfe\x00\x00\x01k"));

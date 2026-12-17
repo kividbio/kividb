@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 pub mod digest;
 pub(crate) mod keydb;
+pub(crate) mod redis_internal;
 pub mod replica_client; // Step 4 lives here
 pub mod script_feed;
 pub mod stale;

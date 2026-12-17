@@ -38,3 +38,6 @@ benchmarks/[0-9]*/**/*summary*.csv -export-ignore
 
 # The README's benchmark charts and video: nothing builds or tests with them.
 assets/benchmarks export-ignore
+
+# A replication stream as a Redis server sent it: its bytes, CRLF included.
+tests/fixtures/*.resp binary

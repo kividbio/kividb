@@ -110,12 +110,20 @@ What the RDB reader takes from Redis:
   own TTLs, Redis 8.12), and streams (Redis 7.0 to 8.12 encodings). Key expiry times come across too. Files, full syncs and
   `DUMP` payloads (`RESTORE`, `MIGRATE`) are read up to Redis 8.12's (RDB
   17).
-- **Not from Redis 8.12:** a roaring bitmap (`TYPE` `bitmap`, written while
-  `bitmap-default-roaring` is `yes`) is refused, naming the key: KiviDB has
-  no roaring bitmap type. Before moving, rewrite it as a plain one (with
-  `bitmap-default-roaring no`, set its bits into a new key).
-  A Count-min sketch made with a `CELL_SIZE` other than 4, the default, is
-  also refused.
+- **Redis 8.12's new types:** a roaring bitmap (`TYPE` `bitmap`, written
+  while `bitmap-default-roaring` is `yes`) comes across as a string with the
+  same bits, so its `TYPE` is `string` on KiviDB; one longer than 512 MiB,
+  the longest KiviDB string, is refused, naming the key. Template hashes
+  (`HIMPORT`) come across as plain hashes, arrays as arrays, and keys
+  blessed `NO-EVICT` as plain keys, which eviction may pick.
+  Size the KiviDB side for two of these: a roaring bitmap takes its whole
+  length here (a sparse one of a few KB in Redis can be hundreds of MB),
+  and a template hash stores the template's field names in each hash, not
+  once. A file or full sync whose bitmaps and template hashes come to more
+  than `maxmemory` (or, without it, the machine's memory) is refused,
+  naming the key; `MEMORY USAGE` on the Redis side does not show this.
+- **Not from Redis 8.12:** a Count-min sketch made with a `CELL_SIZE` other
+  than 4, the default, is refused.
 - **Valkey's files, full syncs and `DUMP` payloads**, Valkey 7.2 to 9.1,
   including Valkey 9's format (a `VALKEY080` header) and its hashes with
   field TTLs. Valkey 9.2's format (RDB 81) is refused. So is a file a

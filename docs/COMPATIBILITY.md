@@ -340,9 +340,32 @@ other files:
   8.12's (RDB 17): `RESTORE` and `MIGRATE` from Redis 8.12 take what they
   take from Redis 8.10, in each encoding 8.12 writes (a large sorted set is
   a `btree` there, and comes across as any sorted set). A set whose
-  members have their own TTLs comes across with each member's TTL. One 8.12
-  type is refused, with an error naming it, and no key is made: a roaring
-  bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`).
+  members have their own TTLs comes across with each member's TTL. A roaring
+  bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`)
+  comes across as a string holding the same bits, as Redis writes the bitmap
+  out with `DEBUG BITMAP-RAW`: `TYPE` says `string` and `OBJECT ENCODING`
+  `embstr` or `raw` by its length, as for any bitmap KiviDB holds, since
+  KiviDB keeps one string type for every bitmap, and `GET`, `STRLEN` and
+  `APPEND` answer on it where Redis answers `WRONGTYPE`. `GETBIT`,
+  `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer as in Redis. A roaring
+  bitmap longer than 512 MiB, the longest string KiviDB holds, is refused,
+  naming the key. A hash made from a template (`HIMPORT`, or
+  `hash-min-template-entries`) comes across as a plain hash, an array
+  (`ARSET`) as an array with its next insert position, and a key Redis
+  keeps from eviction (`BLESS ... NO-EVICT`) as a plain key, with a warning
+  in the log that counts them. Both of the first two can take far more
+  memory here than in Redis: a roaring bitmap takes its whole length as a
+  string (one bit set at offset 4,000,000,000 is 500 MB), and each template
+  hash keeps its own copy of the template's field names. A `RESTORE` of a
+  roaring bitmap is held to `maxmemory` by its length before it is made; a
+  file or full sync whose roaring bitmaps and template hashes come to more
+  than `maxmemory` this way (without `maxmemory`, more than the machine's
+  memory) is refused, naming the key where it went past. A replica of a
+  Redis 8.12 master follows the internal commands its bitmap writes reach
+  the replica as (`BITCONVERT`, `BITROAROP`); clients cannot call them, as
+  in Redis. A KiviDB replica of that replica gets the master's stream as
+  it came, so every KiviDB node behind a Redis 8.12 master needs a release
+  that reads it.
   A Count-min
   sketch made with `CELL_SIZE` is read when its counters are 4 bytes (the
   default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A
