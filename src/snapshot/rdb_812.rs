@@ -1037,6 +1037,9 @@ mod tests {
         let Err(err) = super::super::load_redis_rdb_from(&file(&template)[..]) else {
             panic!("loaded");
         };
-        assert!(err.to_string().contains("in a file of RDB version 15"), "{err}");
+        assert!(
+            err.to_string().contains("in a file of RDB version 15"),
+            "{err}"
+        );
     }
 }
