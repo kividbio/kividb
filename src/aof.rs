@@ -3413,7 +3413,7 @@ fn checkpoint_inner(
     let started = std::time::Instant::now();
     at_cut();
     let capturing = std::time::Instant::now();
-    let frozen = crate::snapshot::freeze_dataset_for_disk(store, Some(index_store));
+    let frozen = crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref());
     let captured = std::time::Instant::now();
     let turn_over = match (&frozen, aof_on) {
         (Ok(_), true) => {

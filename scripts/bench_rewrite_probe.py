@@ -49,13 +49,16 @@ def connect(port, pid):
 
 
 @contextmanager
-def server(binary):
+def server(binary, databases=None):
     with tempfile.TemporaryDirectory() as directory:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         config = Path(directory) / "probe.conf"
-        config.write_text("auto-aof-rewrite-percentage 0\n")
+        settings = "auto-aof-rewrite-percentage 0\n"
+        if databases is not None:
+            settings += f"databases {databases}\n"
+        config.write_text(settings)
         proc = subprocess.Popen(
             [binary, "--configfile", str(config), "--aof", "--update-check", "no",
              "--bind", "127.0.0.1", "--port", str(port)],
@@ -84,20 +87,47 @@ def server(binary):
                 proc.wait()
 
 
+def chunk_key(chunk, bucket):
+    """Two CPUs give 16 shards. Mirror store::shard_index_of_bytes."""
+    for suffix in range(256):
+        key = f"s{chunk}-c{bucket}-{suffix}"
+        h = 0xcbf29ce484222325
+        for byte in key.encode():
+            h = ((h ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+        if (h & 15) // 8 == chunk:
+            return key
+    raise RuntimeError("could not place the collection")
+
+
 def load(client, kind, members, buckets):
     for first in range(0, BACKGROUND, 512):
         pairs = [s for i in range(first, first + 512) for s in (f"k{i}", "v")]
         if client.cmd("MSET", *pairs) != "OK":
             raise RuntimeError("failed loading background keys")
+    if buckets == "skew":
+        # Four large keys on one shard worker. The other has the same
+        # member count in 32 keys below either split threshold.
+        collections(client, kind, members, 4, 0)
+        collections(client, kind, members, 32, 1)
+    elif buckets in ("first", "second"):
+        # All ordinary collections start on one worker. Only the
+        # background strings span both halves of the shard array.
+        collections(client, kind, members, 32, int(buckets == "second"))
+    else:
+        collections(client, kind, members, buckets)
+
+
+def collections(client, kind, members, buckets, chunk=None):
     command = "HSET" if kind == "hash" else "ZADD"
     for bucket in range(buckets):
+        key = f"c{bucket}" if chunk is None else chunk_key(chunk, bucket)
         start, end = (members * i // buckets for i in (bucket, bucket + 1))
         for first in range(start, end, 512):
             args = []
             for i in range(first, min(first + 512, end)):
                 name = f"m{i:016x}"
                 args.extend((name, "v" * 64) if kind == "hash" else (str(i // 8), name))
-            if int(client.cmd(command, f"c{bucket}", *args)) != len(args) // 2:
+            if int(client.cmd(command, key, *args)) != len(args) // 2:
                 raise RuntimeError(f"incomplete {command}")
 
 
@@ -141,8 +171,8 @@ def observe(control, rewrite):
     return start, time.perf_counter_ns(), state
 
 
-def trial(binary, kind, members, buckets):
-    with server(binary) as (control, probe, pid):
+def trial(binary, kind, members, buckets, databases=None):
+    with server(binary, databases) as (control, probe, pid):
         load(control, kind, members, buckets)
         ready, stop = Event(), Event()
         # INFO can itself block. Keep timing writes on a separate connection
@@ -196,11 +226,28 @@ def trial(binary, kind, members, buckets):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
-    parser.add_argument("--cores", type=int, choices=(4, 8), default=4)
-    parser.add_argument("--members", type=int, default=262_144)
-    parser.add_argument("--buckets", type=int, default=256)
+    parser.add_argument("--cores", type=int, choices=(2, 4, 8), default=4)
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--skew", action="store_true",
+                        help="four large keys opposite 32 smaller keys on two CPUs")
+    layout.add_argument("--one-sided", action="store_true",
+                        help="32 ordinary keys on one half of the shards, then the other")
+    parser.add_argument("--databases", type=int, help="database count (default: server setting)")
+    parser.add_argument("--members", type=int, help="members per layout (default: 262144)")
+    parser.add_argument("--buckets", type=int, help="keys in the spread layout (default: 256)")
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    if args.databases is not None and args.databases < 1:
+        parser.error("--databases must be positive")
+    if args.skew or args.one_sided:
+        if args.cores != 2:
+            parser.error("the selected layout requires --cores 2")
+        if args.members is not None or args.buckets is not None:
+            parser.error("the selected layout has fixed sizes, omit --members and --buckets")
+    if args.members is None:
+        args.members = 262_144
+    if args.buckets is None:
+        args.buckets = 256
     if not 1 < args.buckets <= args.members or args.runs < 1:
         parser.error("require 1 < buckets <= members and at least one run")
     allowed = sorted(os.sched_getaffinity(0))
@@ -208,12 +255,28 @@ def main():
         parser.error("not enough available CPUs")
     os.sched_setaffinity(0, allowed[:args.cores])
     binary = str(args.binary.resolve(strict=True))
+    layouts = (1, args.buckets)
+    if args.skew:
+        layouts = ("skew",)
+    elif args.one_sided:
+        layouts = ("first", "second")
     for kind in ("hash", "zset"):
-        for buckets in (1, args.buckets):
-            case = dict(kind=kind, buckets=buckets, members=args.members, cores=args.cores)
+        for buckets in layouts:
+            members = args.members
+            if args.skew:
+                members = 4 * (65_536 if kind == "hash" else 131_072)
+            case = dict(kind=kind, buckets=buckets, members=members, cores=args.cores)
+            if args.skew:
+                case.update(keys_per_chunk=[4, 32], members_per_chunk=members, members=2 * members)
+            if args.one_sided:
+                case.update(keys_per_chunk=[32, 0] if buckets == "first" else [0, 32])
+            if args.databases is not None:
+                case["databases"] = args.databases
             rows = []
             for run in range(1, args.runs + 1):
-                row = trial(binary, kind, args.members, buckets)
+                row = trial(binary, kind, members, buckets, args.databases)
+                if (args.skew or args.one_sided) and row["workers"] != 2:
+                    raise RuntimeError("the selected layout requires two capture workers")
                 rows.append(row)
                 print(json.dumps(dict(case, run=run, **row)), flush=True)
             summary = {k: statistics.median(row[k] for row in rows) for k in rows[0]}
