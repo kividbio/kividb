@@ -457,6 +457,11 @@ pub struct ClusterState {
     /// old master once promoted, until what they brought is deleted (#741).
     /// See `followed_imports`.
     pub(crate) followed_imports: followed_imports::FollowedImports,
+    /// Held by [`Self::send_own_claims_to_replicas`] from its read of this
+    /// node's config epoch to the hand-off of its claim to the hub: see
+    /// there. Taken with no other lock held; `nodes` and `slots` are taken
+    /// while it is held.
+    own_claims_sending: parking_lot::Mutex<()>,
     /// Slots assigned with `SETSLOT NODE` or removed with `DELSLOTS` here,
     /// and when: for
     /// [`BY_HAND_GRACE`] a peer's claim does not change them (see
@@ -646,6 +651,7 @@ impl ClusterState {
             slot_deletions: Default::default(),
             orphans: Default::default(),
             followed_imports: Default::default(),
+            own_claims_sending: parking_lot::Mutex::new(()),
             by_hand: parking_lot::Mutex::new(AHashMap::new()),
             forgotten: RwLock::new(AHashMap::new()),
             last_vote_for: parking_lot::Mutex::new(AHashMap::new()),
@@ -4814,7 +4820,21 @@ impl ClusterState {
     /// once it starts as a master, so that its replicas hold
     /// every slot it lists at the epoch its heartbeats claim, and the hub
     /// keeps a claim to send ahead of every full sync's dataset.
+    ///
+    /// One call at a time, from its read of the epoch to the claim's
+    /// hand-off to the hub (`own_claims_sending`). Two epoch moves close
+    /// together (two collisions handled on two bus connections at once)
+    /// each call this; the config epoch only grows, so the claims reach the
+    /// hub in the order their epochs were read, and the last one the hub
+    /// keeps is at the epoch the heartbeats claim. Without the lock, the
+    /// call that read the older epoch can hand its claim over last: the hub
+    /// would then send every replica that syncs in full the slots at the
+    /// older epoch, such a replica would claim them at it standing for
+    /// election, and the masters that first heard the slots at the newer
+    /// epoch would refuse their votes (`came_at`) until the master's epoch
+    /// moves again.
     pub(crate) fn send_own_claims_to_replicas(&self) {
+        let _sending = self.own_claims_sending.lock();
         let me = self.myself();
         let epoch = {
             let nodes = self.nodes.read();
