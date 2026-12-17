@@ -1787,22 +1787,39 @@ struct Captured {
     /// `None` for a key that is not there at the cut, or is past its time.
     value: Option<crate::types::KiviDBValue>,
     expires_at: u64,
+    /// Kept out of eviction (`BLESS`) at the cut.
+    blessed: bool,
     /// The destination may hold a copy of the key from before this round.
     sent_before: bool,
 }
 
 impl Captured {
-    /// What makes the key on the destination as it was at the cut: its
-    /// `RESTORE`; a `DEL` for one that is not there, if the destination
-    /// may hold a copy of it; nothing for a key the destination never had.
-    fn into_restore(self) -> std::io::Result<Option<Vec<Vec<u8>>>> {
+    /// What makes the key on the destination as it was at the cut, added to
+    /// `commands`: its `RESTORE`, and a `BLESS SET` if it is kept out of
+    /// eviction (a `RESTORE ... REPLACE` keeps the mark of the key it
+    /// replaces, so a `BLESS CLEAR` if it is not, and the destination may
+    /// hold a copy of it); a `DEL` for one that is not there, if the
+    /// destination may hold a copy of it; nothing for a key the destination
+    /// never had.
+    fn into_restore(self, commands: &mut Vec<Vec<Vec<u8>>>) -> std::io::Result<()> {
+        let key = self.key.as_bytes();
         match &self.value {
-            Some(value) => restore_command(self.key.as_bytes(), value, self.expires_at).map(Some),
-            None if self.sent_before => {
-                Ok(Some(vec![b"DEL".to_vec(), self.key.as_bytes().to_vec()]))
+            Some(value) => {
+                commands.push(restore_command(key, value, self.expires_at)?);
+                if self.blessed || self.sent_before {
+                    let sub: &[u8] = if self.blessed { b"SET" } else { b"CLEAR" };
+                    commands.push(vec![
+                        b"BLESS".to_vec(),
+                        sub.to_vec(),
+                        key.to_vec(),
+                        b"NO-EVICT".to_vec(),
+                    ]);
+                }
             }
-            None => Ok(None),
+            None if self.sent_before => commands.push(vec![b"DEL".to_vec(), key.to_vec()]),
+            None => {}
         }
+        Ok(())
     }
 }
 
@@ -2132,10 +2149,12 @@ impl Capture {
             Some((value, expires_at)) => (Some(value), expires_at),
             None => (None, 0),
         };
+        let blessed = value.is_some() && map.is_blessed(key).unwrap_or(false);
         Captured {
             key: crate::store::Key::new(key),
             value,
             expires_at,
+            blessed,
             sent_before: !self.fresh.contains(key),
         }
     }
@@ -2467,12 +2486,8 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
         debug_assert!(!finish || capture.done());
         let rules = compaction_rules(&round);
         for key in round {
-            if let Some(restore) = key
-                .into_restore()
-                .map_err(|e| format!("could not serialise the slots' keys: {e}"))?
-            {
-                commands.push(restore);
-            }
+            key.into_restore(&mut commands)
+                .map_err(|e| format!("could not serialise the slots' keys: {e}"))?;
         }
         commands.extend(rules);
         forward(&mut peer, &task.id, &commands)?;
@@ -5778,6 +5793,7 @@ mod tests {
                     key: crate::store::Key::new(k.as_bytes()),
                     value: None,
                     expires_at: 0,
+                    blessed: false,
                     sent_before: false,
                 })
                 .collect()

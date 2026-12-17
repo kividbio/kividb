@@ -14,7 +14,7 @@ pub use access::AccessScope;
 #[allow(unused_imports)] // Not every item is named outside the store yet.
 pub use shard_map::{
     AppendRefused, EntryRef, EntryView, Leftover, Lookup, Relocated, Removal, SCAN_POSITIONS,
-    ShardMap, StrRef, Taken, ValueRef, Written,
+    ShardMap, StrRef, Taken, ValueRef, Written, any_blessed,
 };
 
 /// Which shard `key` is in, of `shards` (a power of two).

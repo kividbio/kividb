@@ -22,6 +22,7 @@ fn dispatch_command_handlers_fallback(ctx: &mut Ctx, name: &str) -> Option<Vec<u
         .or_else(|| zset::handle(ctx, name))
         .or_else(|| bitmap::handle(ctx, name))
         .or_else(|| bf::handle(ctx, name))
+        .or_else(|| bless::handle(ctx, name))
         .or_else(|| hyperloglog::handle(ctx, name))
         .or_else(|| geo::handle(ctx, name))
         .or_else(|| ts::handle(ctx, name))
@@ -103,7 +104,9 @@ pub(crate) fn dispatch_command_handlers(ctx: &mut Ctx, name: &str) -> Option<Vec
         b'l' => lists::handle(ctx, name),
         b'h' => hash::handle(ctx, name).or_else(|| hyperloglog::handle(ctx, name)),
         b'z' => zset::handle(ctx, name),
-        b'b' => bitmap::handle(ctx, name).or_else(|| bf::handle(ctx, name)),
+        b'b' => bitmap::handle(ctx, name)
+            .or_else(|| bf::handle(ctx, name))
+            .or_else(|| bless::handle(ctx, name)),
         b'f' => vector::handle(ctx, name),
         b'j' => json::handle(ctx, name),
         b'x' => streams::handle(ctx, name),
@@ -3021,6 +3024,9 @@ fn changed_nothing(name: &str, cmd: &[&[u8]], result: &[u8]) -> bool {
         // A sample `IGNORE` left out, or a `TS.MADD` that added none: the
         // reply is a timestamp (an array of them), which does not say so.
         "TS.ADD" | "TS.MADD" => crate::commands::ts::ts_changed_nothing(),
+        // `BLESS SET` of a key kept out of eviction already, `BLESS CLEAR`
+        // of one that is not.
+        "BLESS" => zero,
         _ => popped_nothing(name, result),
     }
 }

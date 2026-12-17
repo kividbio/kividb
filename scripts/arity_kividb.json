@@ -75,5 +75,25 @@
     "SADDEX": {
         "arity": -5,
         "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SADDEX key [MNX | MXX] [EX seconds | PX milliseconds | EXAT unix-time-seconds | PXAT unix-time-milliseconds | KEEPTTL] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "BLESS": {
+        "arity": -2,
+        "why": "Not in Valkey. BLESS <SET | CLEAR | GET | SCAN> ... (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|SET": {
+        "arity": 4,
+        "why": "Not in Valkey. BLESS SET key NO-EVICT (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|CLEAR": {
+        "arity": 4,
+        "why": "Not in Valkey. BLESS CLEAR key NO-EVICT (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|GET": {
+        "arity": 3,
+        "why": "Not in Valkey. BLESS GET key (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|SCAN": {
+        "arity": -4,
+        "why": "Not in Valkey. BLESS SCAN cursor NO-EVICT [COUNT count] (src/commands/bless.rs), arity as Redis 8.12 gives it."
     }
 }

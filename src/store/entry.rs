@@ -14,7 +14,7 @@
 //! 0   u32  holders (low 24 bits) | form (top 8)
 //! 4   u32  access word: when last used, or how often (`eviction::Access`)
 //! 8   u8   key length, or LONG_KEY: the length is a u32 after the header
-//! 9   u8   flags: HAS_TTL
+//! 9   u8   flags: HAS_TTL, BLESSED
 //! 10  u16  length of an inline string
 //! 12  [u32 position, u64 expiry time]   only with a time to live
 //!     [u32 key length]   only for a long key
@@ -113,6 +113,12 @@ const WHOLE: u32 = 2;
 /// The key has a time to live: its position and expiry time follow the
 /// header.
 const HAS_TTL: u8 = 1;
+/// The key is kept out of eviction (`BLESS SET key NO-EVICT`). A bit of the
+/// flags byte every entry has: a key pays nothing for it. Part of the key,
+/// as its time to live is: changed in place only while the table's is the
+/// only hold, otherwise in a new entry ([`Entry::remade`]), so that a
+/// frozen snapshot reads the mark it captured.
+const BLESSED: u8 = 2;
 /// What a time to live takes in an entry: the position, then the time.
 const TTL_ROOM: usize = 12;
 /// Where the position in the shard's list of keys with a time to live is.
@@ -332,6 +338,45 @@ impl Entry {
         self.header().flags & HAS_TTL != 0
     }
 
+    /// Whether the key is kept out of eviction ([`BLESSED`]).
+    #[inline]
+    pub(super) fn blessed(self) -> bool {
+        self.header().flags & BLESSED != 0
+    }
+
+    /// Mark the key as kept out of eviction, or not, in place.
+    ///
+    /// # Safety
+    /// The caller holds the shard for writing, and the table's is the only
+    /// hold (or the entry is new, and nobody else has it).
+    pub(super) unsafe fn set_blessed(self, on: bool) {
+        debug_assert!(self.holders() == 1);
+        // SAFETY: as the caller promises; read and written through the
+        // block's own pointer, with no reference to the header alive.
+        unsafe {
+            let flags = std::ptr::addr_of_mut!((*self.0.as_ptr()).flags);
+            let was = flags.read();
+            flags.write(if on { was | BLESSED } else { was & !BLESSED });
+        }
+    }
+
+    /// A new entry written over this one's key goes on from it: its access
+    /// word (a value written over keeps the count of an LFU policy, as in
+    /// Redis), and its mark against eviction (Redis keeps it on the key
+    /// whatever is written to it).
+    ///
+    /// The new entry is the caller's alone.
+    #[inline(always)]
+    pub(super) fn goes_on_from(self, old: Entry) {
+        self.set_access(old.access());
+        // SAFETY: the new entry is nobody else's yet; read and written
+        // through the block's own pointer.
+        unsafe {
+            let flags = std::ptr::addr_of_mut!((*self.0.as_ptr()).flags);
+            flags.write(flags.read() | (old.header().flags & BLESSED));
+        }
+    }
+
     #[inline(always)]
     fn klen(&self) -> usize {
         let short = self.header().klen;
@@ -455,7 +500,7 @@ impl Entry {
     /// A new entry with the same key and value, and `expires` for its time
     /// to live: what changes whether a key has one, or changes it when the
     /// entry is held. One hold, the caller's; this entry is left as it was,
-    /// and the new one has its access word.
+    /// and the new one has its access word and its mark against eviction.
     pub(super) fn remade(self, expires: Option<u64>) -> Entry {
         let new = match self.value() {
             ValueRef::String(bytes) if bytes.shared().is_none() => {
@@ -464,7 +509,7 @@ impl Entry {
             // Another handle on the same value: a collection is not copied.
             other => Self::new(self.key(), other.to_value(), expires),
         };
-        new.header().lru.store(self.access(), Ordering::Relaxed);
+        new.goes_on_from(self);
         new
     }
 
@@ -997,6 +1042,11 @@ impl EntryRef {
         self.0.expires()
     }
 
+    /// Whether the key was kept out of eviction when this was taken.
+    pub fn blessed(&self) -> bool {
+        self.0.blessed()
+    }
+
     /// Whether `entry` is this one.
     pub(super) fn is(&self, entry: Entry) -> bool {
         self.0 == entry
@@ -1047,6 +1097,11 @@ impl Taken {
     /// When the key's time to live ended, if it had one.
     pub fn expires(&self) -> Option<u64> {
         self.0.expires()
+    }
+
+    /// Whether the key was kept out of eviction.
+    pub fn blessed(&self) -> bool {
+        self.0.blessed()
     }
 
     /// The entry, and with it the hold this had: for the table to take it
@@ -1117,7 +1172,7 @@ impl Slot {
     pub(super) const NONE: Slot = Slot(0);
 
     #[inline]
-    fn fragment(hash: u64) -> u64 {
+    pub(super) fn fragment(hash: u64) -> u64 {
         // Bits hashbrown uses for neither the bucket (the low bits) nor its
         // tag (the top seven).
         (hash >> 32) & 0xfff

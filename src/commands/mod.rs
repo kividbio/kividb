@@ -5,6 +5,7 @@ mod array;
 pub(crate) mod backup;
 pub(crate) mod bf;
 mod bitmap;
+pub(crate) mod bless;
 pub mod blocking;
 pub(crate) mod cf;
 pub(crate) mod cluster;

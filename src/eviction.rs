@@ -836,22 +836,52 @@ impl Choice {
     }
 }
 
+/// What [`choose`] found.
+enum Chosen {
+    /// The key to delete, and the database it is in.
+    Key(usize, crate::store::Key),
+    /// Keys, every one of them kept out of eviction (`BLESS`).
+    OnlyBlessed,
+    /// No key.
+    Nothing,
+}
+
+/// How many choices in a row may find only keys kept out of eviction before
+/// eviction gives up, as Redis's `EVICTION_MAX_BLESSED_ONLY_ROUNDS`: a
+/// sample of them may be bad luck while other keys are left.
+const BLESSED_ONLY_ROUNDS: u32 = 8;
+
+/// Memory use may go this far past the limit, a quarter of it, when what
+/// holds the memory is keys kept out of eviction, as in Redis 8.12
+/// (`EVICTION_OVERUSE_DIVISOR`): writes are let through until then, and
+/// refused past it.
+fn blessed_overuse(limit: usize) -> usize {
+    limit.saturating_add(limit / 4)
+}
+
 /// The key to delete next: the least wanted of a sample from each database
-/// in `dbs`, and of the keys kept from this thread's last choice.
+/// in `dbs`, and of the keys kept from this thread's last choice. A key kept
+/// out of eviction (`BLESS`) is never one of them.
 fn choose(
     ctx: &Ctx,
     policy: Policy,
     dbs: &[usize],
     weights: &[Vec<usize>],
     rng: &mut impl Rng,
-) -> Option<(usize, crate::store::Key)> {
+) -> Chosen {
     let now = clock();
     let decay = lfu_decay_time();
     let volatile = policy.volatile();
     let random = matches!(policy, Policy::AllKeysRandom | Policy::VolatileRandom);
+    // Whether any key is kept out of eviction: if none is, no key sampled
+    // is asked.
+    let blessed = crate::store::any_blessed();
+    // A key sampled and passed over for its mark.
+    let mut passed_over = false;
     // Under a random policy any key will do: one is enough, and nothing is
-    // worth keeping.
-    let count = if random { 1 } else { samples() };
+    // worth keeping. With keys kept out of eviction, the first of a sample
+    // that is not, as Redis tries up to `maxmemory-samples` random keys.
+    let count = if random && !blessed { 1 } else { samples() };
     let mut choice = Choice::new();
     if !random {
         let kept = KEPT_SPOTS.with(|k| k.take());
@@ -873,6 +903,10 @@ fn choose(
                 map.entry_at(spot.place)
             };
             if let Some(e) = entry.filter(|e| e.id() == spot.id) {
+                // Kept out of eviction since it was kept here.
+                if blessed && e.blessed() {
+                    continue;
+                }
                 let unwanted = unwanted(policy, e.access(), e.expires(), now, decay);
                 choice.offer(Spot { unwanted, ..*spot }, e.key());
             }
@@ -887,6 +921,10 @@ fn choose(
             weights,
             rng,
             |shard, place, e| {
+                if blessed && e.blessed() {
+                    passed_over = true;
+                    return;
+                }
                 let unwanted = unwanted(policy, e.access(), e.expires(), now, decay);
                 let spot = Spot {
                     db,
@@ -899,7 +937,11 @@ fn choose(
             },
         );
     }
-    choice.decide()
+    match choice.decide() {
+        Some((db, key)) => Chosen::Key(db, key),
+        None if passed_over => Chosen::OnlyBlessed,
+        None => Chosen::Nothing,
+    }
 }
 
 /// The databases worth sampling, as a thread last found them: those with
@@ -1508,6 +1550,8 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
     let mut given = 0usize;
     let hooks = test_hooks();
     let others_allocating = hooks & OTHERS_ALLOCATE != 0;
+    // Choices in a row that found only keys kept out of eviction.
+    let mut only_blessed = 0;
     loop {
         let used = crate::memory_use::counted();
         if used <= limit {
@@ -1531,17 +1575,32 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
             return false;
         }
         let (list, weights) = dbs.get(ctx, volatile, fresh);
-        let Some((db, key)) = choose(ctx, policy, list, weights, &mut rng) else {
-            if fresh {
-                // Nothing left to evict: refused, unless what is being
-                // freed makes the room (#520).
-                return room_on_its_way(policy, limit);
+        let (db, key) = match choose(ctx, policy, list, weights, &mut rng) {
+            Chosen::Key(db, key) => (db, key),
+            Chosen::OnlyBlessed => {
+                only_blessed += 1;
+                if only_blessed < BLESSED_ONLY_ROUNDS {
+                    continue;
+                }
+                // What holds the memory is keys kept out of eviction: the
+                // write goes through while memory use is no more than a
+                // quarter over the limit, as in Redis 8.12, and room is made
+                // at later writes if keys that can go come.
+                return room_on_its_way(policy, limit) || used <= blessed_overuse(limit);
             }
-            // Nothing where there were keys: ask again where they are.
-            fresh = true;
-            continue;
+            Chosen::Nothing => {
+                if fresh {
+                    // Nothing left to evict: refused, unless what is being
+                    // freed makes the room (#520).
+                    return room_on_its_way(policy, limit);
+                }
+                // Nothing where there were keys: ask again where they are.
+                fresh = true;
+                continue;
+            }
         };
         fresh = false;
+        only_blessed = 0;
         match evict(ctx, db, &key, ordered, hooks) {
             Some(size) => {
                 misses = 0;
