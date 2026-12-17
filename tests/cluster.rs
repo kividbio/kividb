@@ -7151,6 +7151,50 @@ fn atomic_slot_migration_carries_the_bless_mark() {
     assert_eq!(info_field(&stats, "blessed_keys").as_deref(), Some("2"));
 }
 
+/// `BLESS SCAN` returns the keys of the slots this node serves, as Redis
+/// does: a marked key a node holds in a slot it is importing is left out
+/// until the slot is its own.
+#[test]
+fn bless_scan_returns_the_keys_of_served_slots() {
+    let (nodes, ranges) = form_cluster(2);
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let (a_id, b_id) = (a.id(), b.id());
+    let tag = key_in(ranges[0].0..=ranges[0].1, "blessscan");
+    let slot = slot_of(&tag).to_string();
+    let key = format!("{{{tag}}}:k");
+    let mut ca = a.conn();
+    let mut cb = b.conn();
+    assert!(ca.cmd(&["SET", &key, "v"]).is_ok());
+    assert!(
+        cb.cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &a_id])
+            .is_ok()
+    );
+    assert!(
+        ca.cmd(&["CLUSTER", "SETSLOT", &slot, "MIGRATING", &b_id])
+            .is_ok()
+    );
+    let b_port = b.port.to_string();
+    assert!(
+        ca.cmd(&["MIGRATE", "127.0.0.1", &b_port, &key, "0", "5000"])
+            .is_ok()
+    );
+    assert!(cb.cmd(&["ASKING"]).is_ok());
+    assert_eq!(cb.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).int(), 1);
+    let scanned = |c: &mut Conn| -> Vec<String> {
+        let reply = c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "1000"]);
+        reply.array()[1].array().iter().map(Resp::text).collect()
+    };
+    assert!(scanned(&mut cb).is_empty(), "a slot being imported");
+    for node in [&mut ca, &mut cb] {
+        assert!(
+            node.cmd(&["CLUSTER", "SETSLOT", &slot, "NODE", &b_id])
+                .is_ok()
+        );
+    }
+    assert_eq!(scanned(&mut cb), [key.clone()]);
+    assert!(scanned(&mut ca).is_empty());
+}
+
 /// A slot left open by a reshard that stopped part way, with keys on both
 /// sides, is closed by the commands `redis-cli --cluster fix` sends, and
 /// every key reads back (#295). Fix picks the node with the most keys as

@@ -35,10 +35,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mark goes with a key (kept when it is written over, renamed, copied,
   moved or swapped; not carried by `DUMP`) are those of Redis 8.12.2. When
   only marked keys are left to evict, writes go on until memory use is a
-  quarter over `maxmemory` and are then refused with `OOM`. Replicas and
-  the AOF get `BLESS SET` and `BLESS CLEAR` when they change a mark; the
-  snapshot keeps the marks (type tag 19, which releases without `BLESS`
-  refuse), and a Redis 8.12 RDB file or full sync gives its marks.
+  quarter over `maxmemory` and are then refused with `OOM`; `BLESS SET` is
+  refused over the limit as other writes are, and `BLESS CLEAR` runs.
+  Eviction removes a key only if it is still the entry it chose, unmarked,
+  and under a volatile policy still has a TTL. Replicas and the AOF get
+  `BLESS SET` and `BLESS CLEAR` when they change a mark; the snapshot keeps
+  the marks (type tag 19), and a Redis 8.12 RDB file or full sync gives its
+  marks. In cluster mode `BLESS SCAN` returns the keys of the slots the node
+  serves, and a slot migration sends a key's mark after it, and nothing of
+  `BLESS` when no key of the slots is marked. Upgrade replicas and slot
+  migration destinations before using `BLESS`: an older node refuses a
+  snapshot with tag 19 and does not know the command.
   `scripts/checks/bless/compare.py` compares the replies with a Redis 8.12
   server. Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
 

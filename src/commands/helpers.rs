@@ -1141,20 +1141,25 @@ pub fn delete_key(store: &Store, db: usize, key: &(impl AsRef<[u8]> + ?Sized)) -
     take_key(store, db, key).is_some()
 }
 
-/// [`delete_key`], handing back the key's entry, for eviction to say about
-/// how much memory it took (`store::Taken::footprint`) and then free it, or
-/// leave it to a snapshot that still holds it, with the shard unlocked; and
-/// what `held` made of the entry while the shard was still held, before any
-/// other thread could find the key gone.
-pub fn take_entry<R>(
+/// [`delete_key`] for eviction, handing back the key's entry, for eviction
+/// to say about how much memory it took (`store::Taken::footprint`) and
+/// then free it, or leave it to a snapshot that still holds it, with the
+/// shard unlocked; and what `held` made of the entry while the shard was
+/// still held, before any other thread could find the key gone. `key` is
+/// taken only if it is still the entry eviction chose (`id`), not kept out
+/// of eviction, and under a `volatile-*` policy (`volatile`) still has a
+/// time to live (`ShardMap::remove_chosen`). None if it is gone or is not.
+pub fn take_chosen_entry<R>(
     store: &Store,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
+    id: usize,
+    volatile: bool,
     held: impl FnOnce(&store::Taken) -> R,
 ) -> Option<(store::Taken, R)> {
     let value_shard = store::get_shard(&store[db], key);
     let mut map = write_lock!(value_shard);
-    let taken = map.remove(key)?;
+    let taken = map.remove_chosen(key, id, volatile)?;
     let made = held(&taken);
     Some((taken, made))
 }

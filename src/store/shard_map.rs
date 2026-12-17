@@ -1563,6 +1563,40 @@ impl ShardMap {
         }
     }
 
+    /// Take `key` out for eviction, only if it is still the entry eviction
+    /// chose (`id`, as [`EntryView::id`] gave it), not kept out of eviction
+    /// (`BLESS`), and, for a `volatile-*` policy (`volatile`), still has a
+    /// time to live. Otherwise the key is left as it is, its access word
+    /// with it: looking is not a use. Past its time or not, as
+    /// [`ShardMap::remove`].
+    pub fn remove_chosen(
+        &mut self,
+        key: &(impl AsRef<[u8]> + ?Sized),
+        id: usize,
+        volatile: bool,
+    ) -> Option<Taken> {
+        let key = key.as_ref();
+        let hash = self.hash_of(key);
+        self.settle(hash, key);
+        let at = self
+            .table
+            .find_entry(hash, |s| s.may_be(hash) && s.entry().has_key(key))
+            .ok()?;
+        let entry = at.get().entry();
+        if entry.base() as usize != id || entry.blessed() || (volatile && !entry.has_ttl()) {
+            return None;
+        }
+        let entry = at.remove().0.entry();
+        if entry.has_ttl() {
+            self.ttl.take(entry);
+        }
+        if document_on(entry.value()).is_some() {
+            document_left(&mut self.left, key);
+        }
+        // SAFETY: the table's hold goes to the caller.
+        Some(unsafe { Taken::new(entry) })
+    }
+
     /// Put an entry [`ShardMap::remove`] took, from this table or another
     /// database's, under its key here: the entry itself, so that the key's
     /// value, time to live and access word are what they were, as Redis
@@ -2332,6 +2366,72 @@ mod tests {
 
     fn s(v: &str) -> KiviDBValue {
         KiviDBValue::String(SharedBytes::from(v))
+    }
+
+    /// Which entry `key` is now, as eviction notes it (`EntryView::id`).
+    fn id_of(map: &ShardMap, key: &str) -> usize {
+        let key = key.as_bytes();
+        map.find(map.hash_of(key), key).unwrap().entry().base() as usize
+    }
+
+    /// Eviction takes the entry it chose, as it was chosen.
+    #[test]
+    fn remove_chosen_takes_the_entry_chosen() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("plain", b"v", None);
+        map.insert_str_expiring("timed", b"v", Some(u64::MAX / 2));
+        let id = id_of(&map, "plain");
+        assert!(map.remove_chosen("plain", id, false).is_some());
+        let id = id_of(&map, "timed");
+        assert!(map.remove_chosen("timed", id, true).is_some());
+        assert_eq!(map.len(), 0);
+        assert!(map.remove_chosen("timed", id, true).is_none());
+    }
+
+    /// A key marked (`BLESS SET`) after eviction chose it is left.
+    #[test]
+    fn remove_chosen_leaves_a_key_marked_since() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", None);
+        let id = id_of(&map, "k");
+        assert_eq!(map.set_blessed("k", true), Some(true));
+        assert!(map.remove_chosen("k", id, false).is_none());
+        assert_eq!(map.is_blessed("k"), Some(true));
+        assert_eq!(map.blessed_len(), 1);
+        assert_eq!(map.set_blessed("k", false), Some(true));
+        assert!(map.remove_chosen("k", id, false).is_some());
+        assert_eq!(map.blessed_len(), 0);
+    }
+
+    /// A key whose time to live was taken away (`PERSIST`) after a
+    /// volatile policy chose it is left; an all-keys policy takes it.
+    #[test]
+    fn remove_chosen_leaves_a_key_persisted_since_under_a_volatile_policy() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", Some(u64::MAX / 2));
+        let id = id_of(&map, "k");
+        assert!(map.persist("k"));
+        assert!(map.remove_chosen("k", id, true).is_none());
+        assert!(map.expires("k").is_none());
+        assert_eq!(map.len(), 1);
+        assert!(map.remove_chosen("k", id, false).is_some());
+    }
+
+    /// A key deleted and written again after eviction chose it is another
+    /// entry, and is left.
+    #[test]
+    fn remove_chosen_leaves_a_key_made_again_since() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", None);
+        let id = id_of(&map, "k");
+        // Held while the key is written again, so that the new entry is
+        // not made in the old one's memory.
+        let old = map.remove("k").unwrap();
+        map.insert_str_expiring("k", b"again", None);
+        assert_ne!(id_of(&map, "k"), id);
+        assert!(map.remove_chosen("k", id, false).is_none());
+        assert_eq!(text(map.get("k")), Some(b"again".to_vec()));
+        drop(old);
     }
 
     fn text(v: Option<ValueRef<'_>>) -> Option<Vec<u8>> {

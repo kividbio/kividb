@@ -237,6 +237,12 @@ impl Server {
 
     /// Start one in `dir`, on whatever is saved there.
     fn start_in(dir: PathBuf, extra: &[&str]) -> Self {
+        Self::start_env(dir, extra, &[])
+    }
+
+    /// [`Server::start_in`], with `env` set for the process (test
+    /// failpoints).
+    fn start_env(dir: PathBuf, extra: &[&str], env: &[(&str, &str)]) -> Self {
         let port = free_port();
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -264,6 +270,7 @@ impl Server {
             ])
             .args(io_model)
             .args(extra)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
@@ -802,11 +809,17 @@ fn bless_runs_from_scripts() {
 /// to make room. `ttl` gives every key a time to live, for the volatile
 /// policies.
 fn blessed_keys_survive(policy: &str, ttl: bool) {
+    blessed_keys_survive_on(policy, ttl, "tokio");
+}
+
+fn blessed_keys_survive_on(policy: &str, ttl: bool, io_model: &str) {
     let server = Server::start(&[
         "--maxmemory-policy",
         policy,
         "--repl-backlog-size",
         "1048576",
+        "--io-model",
+        io_model,
     ]);
     let mut c = server.conn();
     let value = value();
@@ -867,9 +880,92 @@ fn volatile_ttl_never_evicts_blessed_keys() {
     blessed_keys_survive("volatile-ttl", true);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn blessed_keys_are_not_evicted_under_io_uring() {
+    blessed_keys_survive_on("allkeys-lru", false, "uring");
+}
+
+/// A server with `policy`, the failpoint that holds eviction half a second
+/// between choosing a key and taking it (`eviction-chosen-slowly`), one key
+/// `victim` (with a time to live if `ttl`) and marked keys beside it, and
+/// `maxmemory` a little under what is in use: the next write evicts, and
+/// the only key it can choose is `victim`.
+fn victim_chosen(policy: &str, ttl: bool) -> Server {
+    let server = Server::start_env(
+        tempfile::tempdir().unwrap().keep(),
+        &["--maxmemory-policy", policy, "--repl-backlog-size", "1048576"],
+        &[("KIVIDB_TEST_FAILPOINTS", "eviction-chosen-slowly")],
+    );
+    let mut c = server.conn();
+    let value = value();
+    for i in 0..200 {
+        let key = format!("b{i}");
+        assert!(c.cmd(&["SET", &key, &value]).ok());
+        assert_eq!(c.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).i(), 1);
+    }
+    let big = "x".repeat(200_000);
+    let set = if ttl {
+        c.cmd(&["SET", "victim", &big, "EX", "100000"])
+    } else {
+        c.cmd(&["SET", "victim", &big])
+    };
+    assert!(set.ok());
+    let limit = c.counted() - 50_000;
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    server
+}
+
+/// A write that evicts, sent on its own connection: its reply, once the
+/// eviction held by the failpoint is over.
+fn write_that_evicts(server: &Server) -> std::thread::JoinHandle<V> {
+    let port = server.port;
+    let handle = std::thread::spawn(move || Conn::connect(port).cmd(&["SET", "new", "v"]));
+    // The write has chosen `victim` and waits before taking it.
+    std::thread::sleep(Duration::from_millis(150));
+    handle
+}
+
+/// Eviction removes a key only if it is still the entry it chose, unmarked:
+/// a key marked between being chosen and being taken stays.
+#[test]
+fn a_key_marked_after_eviction_chose_it_stays() {
+    let server = victim_chosen("allkeys-lru", false);
+    let writer = write_that_evicts(&server);
+    let mut c = server.conn();
+    assert_eq!(c.cmd(&["BLESS", "SET", "victim", "NO-EVICT"]).i(), 1);
+    let reply = writer.join().unwrap();
+    assert!(reply.ok(), "{reply:?}");
+    assert_eq!(c.cmd(&["EXISTS", "victim"]).i(), 1);
+    assert!(c.blessed("victim"));
+    assert_eq!(c.info_i("stats", "evicted_keys"), 0);
+}
+
+/// Under a volatile policy eviction removes a key only if it still has a
+/// time to live: one made persistent between being chosen and being taken
+/// stays, and with no other key with a time to live the write is refused.
+#[test]
+fn a_key_persisted_after_a_volatile_policy_chose_it_stays() {
+    let server = victim_chosen("volatile-lru", true);
+    let writer = write_that_evicts(&server);
+    let mut c = server.conn();
+    assert_eq!(c.cmd(&["PERSIST", "victim"]).i(), 1);
+    let reply = writer.join().unwrap();
+    assert!(reply.err().starts_with("OOM"), "{reply:?}");
+    assert_eq!(c.cmd(&["EXISTS", "victim"]).i(), 1);
+    assert_eq!(c.cmd(&["TTL", "victim"]).i(), -1);
+    assert_eq!(c.info_i("stats", "evicted_keys"), 0);
+}
+
 /// With only keys kept out of eviction left, writes go on until memory use
 /// is a quarter over the limit, then are refused, and nothing is evicted.
-/// `DEL` and `BLESS CLEAR` under the limit let eviction make room again.
+/// `BLESS CLEAR` runs over it, `BLESS SET` is refused; `DEL` runs and makes
+/// room again. The marked keys take at least three times what the server
+/// uses without them, whatever that is (it grows with the number of cores), so
+/// that deleting half of them brings memory use under the limit.
 #[test]
 fn blessed_keys_alone_let_memory_go_a_quarter_over_the_limit() {
     let server = Server::start(&[
@@ -880,10 +976,16 @@ fn blessed_keys_alone_let_memory_go_a_quarter_over_the_limit() {
     ]);
     let mut c = server.conn();
     let value = value();
-    for i in 0..4000 {
-        let key = format!("b{i}");
-        assert!(c.cmd(&["SET", &key, &value]).ok());
-        assert_eq!(c.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).i(), 1);
+    let empty = c.counted();
+    let mut keys = 0;
+    while c.counted() < 4 * empty + 8 * MB {
+        for i in keys..keys + 500 {
+            let key = format!("b{i}");
+            assert!(c.cmd(&["SET", &key, &value]).ok());
+            assert_eq!(c.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).i(), 1);
+        }
+        keys += 500;
+        assert!(keys <= 1_000_000, "memory use does not grow");
     }
     let used = c.counted();
     // A tenth over: writes are let through, and nothing is evicted.
@@ -908,24 +1010,39 @@ fn blessed_keys_alone_let_memory_go_a_quarter_over_the_limit() {
     );
     // At most the plain key went; the blessed ones did not.
     assert!(c.info_i("stats", "evicted_keys") <= 1);
-    for i in 0..4000 {
+    for i in 0..keys {
         assert_eq!(c.cmd(&["EXISTS", &format!("b{i}")]).i(), 1, "b{i}");
     }
+    // `BLESS SET` is refused before it looks at the key; `BLESS CLEAR`
+    // runs, as in Redis, and `GET` and `SCAN` with it.
+    for key in ["b0", "nosuchkey"] {
+        let refused = c.cmd(&["BLESS", "SET", key, "NO-EVICT"]);
+        assert!(refused.err().starts_with("OOM"), "{refused:?}");
+    }
+    assert_eq!(c.cmd(&["BLESS", "CLEAR", "b0", "NO-EVICT"]).i(), 1);
+    assert!(c.cmd(&["BLESS", "GET", "b1"]).arr().len() == 1);
+    assert_eq!(c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "5"]).arr().len(), 2);
     // Deleting is let through, and makes room.
-    for i in 0..2000 {
+    for i in 1..keys / 2 {
         assert_eq!(c.cmd(&["DEL", &format!("b{i}")]).i(), 1);
     }
     assert!(c.cmd(&["SET", "plain2", &value]).ok());
 }
 
 /// `noeviction` refuses writes at the limit, `BLESS SET` among them (it is
-/// `denyoom` in Redis), and evicts nothing.
+/// `denyoom` in Redis), and evicts nothing. `BLESS CLEAR` runs, as in
+/// Redis, on its own and in a transaction; a transaction with a `BLESS SET`
+/// is refused.
 #[test]
 fn noeviction_refuses_bless_set_at_the_limit() {
     let server = Server::start(&["--repl-backlog-size", "1048576"]);
     let mut c = server.conn();
     let value = value();
     c.cmd(&["SET", "k", "v"]);
+    for key in ["m1", "m2"] {
+        c.cmd(&["SET", key, "v"]);
+        assert_eq!(c.cmd(&["BLESS", "SET", key, "NO-EVICT"]).i(), 1);
+    }
     let limit = c.counted() + 2 * MB;
     assert!(
         c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
@@ -944,7 +1061,59 @@ fn noeviction_refuses_bless_set_at_the_limit() {
     let refused = c.cmd(&["BLESS", "SET", "k", "NO-EVICT"]);
     assert!(refused.err().starts_with("OOM"), "{refused:?}");
     assert!(c.cmd(&["BLESS", "GET", "k"]).arr().is_empty());
+    assert_eq!(c.cmd(&["BLESS", "CLEAR", "m1", "NO-EVICT"]).i(), 1);
+    assert!(c.cmd(&["BLESS", "GET", "m1"]).arr().is_empty());
+
+    // In a transaction: `BLESS CLEAR` runs, `BLESS SET` is refused as it
+    // is queued and the transaction with it.
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["BLESS", "CLEAR", "m2", "NO-EVICT"]).s(), "QUEUED");
+    let replies = c.cmd(&["EXEC"]);
+    assert_eq!(replies.arr()[0].i(), 1, "{replies:?}");
+    assert!(c.cmd(&["MULTI"]).ok());
+    let queued = c.cmd(&["BLESS", "SET", "k", "NO-EVICT"]);
+    assert!(queued.err().starts_with("OOM"), "{queued:?}");
+    let refused = c.cmd(&["EXEC"]);
+    assert!(refused.err().starts_with("EXECABORT"), "{refused:?}");
+    assert!(c.cmd(&["BLESS", "GET", "k"]).arr().is_empty());
     assert_eq!(c.info_i("stats", "evicted_keys"), 0);
+}
+
+/// Over the limit under an evicting policy with only marked keys left, a
+/// transaction of `BLESS CLEAR` runs; one with a `BLESS SET` is refused at
+/// `EXEC`.
+#[test]
+fn bless_clear_runs_in_a_transaction_over_the_limit() {
+    let server = Server::start(&[
+        "--maxmemory-policy",
+        "allkeys-lru",
+        "--repl-backlog-size",
+        "1048576",
+    ]);
+    let mut c = server.conn();
+    let value = value();
+    for i in 0..2000 {
+        let key = format!("b{i}");
+        assert!(c.cmd(&["SET", &key, &value]).ok());
+        assert_eq!(c.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).i(), 1);
+    }
+    c.cmd(&["SET", "plain", "v"]);
+    // Half over: past the quarter marked keys may take.
+    let limit = c.counted() * 2 / 3;
+    assert!(
+        c.cmd(&["CONFIG", "SET", "maxmemory", &limit.to_string()])
+            .ok()
+    );
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["BLESS", "CLEAR", "b0", "NO-EVICT"]).s(), "QUEUED");
+    assert_eq!(c.cmd(&["BLESS", "GET", "b0"]).s(), "QUEUED");
+    let replies = c.cmd(&["EXEC"]);
+    assert_eq!(replies.arr()[0].i(), 1, "{replies:?}");
+    assert!(replies.arr()[1].arr().is_empty());
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["BLESS", "SET", "b1", "NO-EVICT"]).s(), "QUEUED");
+    let refused = c.cmd(&["EXEC"]);
+    assert!(refused.err().starts_with("EXECABORT"), "{refused:?}");
 }
 
 // ── Replication and persistence ───────────────────────────────────────────────
@@ -1022,6 +1191,117 @@ fn the_aof_keeps_the_marks() {
     assert!(c.blessed("a") && c.blessed("l") && c.blessed("b"));
     assert!(!c.blessed("c"));
     assert_eq!(c.info_i("stats", "blessed_keys"), 3);
+}
+
+/// Every byte of the AOF files in `dir`, in the order of their names.
+fn aof_bytes(dir: &std::path::Path) -> Vec<u8> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().contains("appendonly") {
+            continue;
+        }
+        if path.is_dir() {
+            for inner in std::fs::read_dir(&path).unwrap().filter_map(Result::ok) {
+                files.push(inner.path());
+            }
+        } else {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+        .iter()
+        .flat_map(|f| std::fs::read(f).unwrap_or_default())
+        .collect()
+}
+
+/// `args` as RESP, as the AOF and a replica's stream hold a command.
+fn resp(args: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        out.extend_from_slice(format!("${}\r\n{a}\r\n", a.len()).as_bytes());
+    }
+    out
+}
+
+/// Where each of `commands` is in `aof`, in order: each after the one
+/// before it.
+fn in_order(aof: &[u8], commands: &[&[&str]]) {
+    let mut from = 0;
+    for args in commands {
+        let wanted = resp(args);
+        let at = aof[from..]
+            .windows(wanted.len())
+            .position(|w| w.eq_ignore_ascii_case(&wanted))
+            .unwrap_or_else(|| panic!("{args:?} is not in the AOF after byte {from}"));
+        from += at + wanted.len();
+    }
+}
+
+/// A `BLESS` inside `MULTI` reaches the AOF (what a replica is sent) in
+/// its place among the transaction's writes, inside the transaction; one
+/// that changes nothing does not.
+#[test]
+fn bless_in_a_transaction_is_written_in_its_place() {
+    let server = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+    let mut c = server.conn();
+    c.cmd(&["SET", "other", "v"]);
+    assert_eq!(c.cmd(&["BLESS", "SET", "other", "NO-EVICT"]).i(), 1);
+    assert!(c.cmd(&["MULTI"]).ok());
+    c.cmd(&["SET", "t", "v"]);
+    c.cmd(&["BLESS", "SET", "t", "NO-EVICT"]);
+    c.cmd(&["BLESS", "SET", "t", "NO-EVICT"]);
+    c.cmd(&["APPEND", "t", "w"]);
+    c.cmd(&["BLESS", "CLEAR", "other", "NO-EVICT"]);
+    c.cmd(&["BLESS", "CLEAR", "t2", "NO-EVICT"]);
+    let replies = c.cmd(&["EXEC"]);
+    assert_eq!(replies.arr()[2].i(), 0);
+    assert!(c.cmd(&["PING"]).s() == "PONG");
+    let aof = aof_bytes(&server.dir);
+    in_order(
+        &aof,
+        &[
+            &["MULTI"],
+            &["SET", "t", "v"],
+            &["BLESS", "SET", "t", "NO-EVICT"],
+            &["APPEND", "t", "w"],
+            &["BLESS", "CLEAR", "other", "NO-EVICT"],
+            &["EXEC"],
+        ],
+    );
+    let set_t = resp(&["BLESS", "SET", "t", "NO-EVICT"]);
+    let times = aof.windows(set_t.len()).filter(|w| w.eq_ignore_ascii_case(&set_t)).count();
+    assert_eq!(times, 1, "a BLESS SET that changed nothing is not written");
+}
+
+/// A `BLESS` a script calls reaches the AOF after the script's writes
+/// before it, and before those after it.
+#[cfg(feature = "lua")]
+#[test]
+fn bless_from_a_script_is_written_in_its_place() {
+    let server = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+    let mut c = server.conn();
+    let script = "redis.call('SET', KEYS[1], 'v') \
+                  redis.call('BLESS', 'SET', KEYS[1], 'NO-EVICT') \
+                  redis.call('BLESS', 'SET', KEYS[1], 'NO-EVICT') \
+                  redis.call('APPEND', KEYS[1], 'w') \
+                  return redis.call('BLESS', 'CLEAR', KEYS[1], 'NO-EVICT')";
+    assert_eq!(c.cmd(&["EVAL", script, "1", "s"]).i(), 1);
+    assert!(!c.blessed("s"));
+    let aof = aof_bytes(&server.dir);
+    in_order(
+        &aof,
+        &[
+            &["SET", "s", "v"],
+            &["BLESS", "SET", "s", "NO-EVICT"],
+            &["APPEND", "s", "w"],
+            &["BLESS", "CLEAR", "s", "NO-EVICT"],
+        ],
+    );
+    let set_s = resp(&["BLESS", "SET", "s", "NO-EVICT"]);
+    let times = aof.windows(set_s.len()).filter(|w| w.eq_ignore_ascii_case(&set_s)).count();
+    assert_eq!(times, 1, "a BLESS SET that changed nothing is not written");
 }
 
 /// A snapshot keeps the marks, of every type and in every database, and a

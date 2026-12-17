@@ -1796,27 +1796,39 @@ struct Captured {
 impl Captured {
     /// What makes the key on the destination as it was at the cut, added to
     /// `commands`: its `RESTORE`, and a `BLESS SET` if it is kept out of
-    /// eviction (a `RESTORE ... REPLACE` keeps the mark of the key it
-    /// replaces, so a `BLESS CLEAR` if it is not, and the destination may
-    /// hold a copy of it); a `DEL` for one that is not there, if the
+    /// eviction; a `BLESS CLEAR` if it is not and the destination may hold
+    /// it marked (`marked_there`: a `RESTORE ... REPLACE` keeps the mark of
+    /// the key it replaces); a `DEL` for one that is not there, if the
     /// destination may hold a copy of it; nothing for a key the destination
     /// never had.
-    fn into_restore(self, commands: &mut Vec<Vec<Vec<u8>>>) -> std::io::Result<()> {
+    fn into_restore(
+        self,
+        commands: &mut Vec<Vec<Vec<u8>>>,
+        marked_there: &mut HashSet<Box<[u8]>>,
+    ) -> std::io::Result<()> {
         let key = self.key.as_bytes();
+        let bless = |sub: &[u8]| {
+            vec![
+                b"BLESS".to_vec(),
+                sub.to_vec(),
+                key.to_vec(),
+                b"NO-EVICT".to_vec(),
+            ]
+        };
         match &self.value {
             Some(value) => {
                 commands.push(restore_command(key, value, self.expires_at)?);
-                if self.blessed || self.sent_before {
-                    let sub: &[u8] = if self.blessed { b"SET" } else { b"CLEAR" };
-                    commands.push(vec![
-                        b"BLESS".to_vec(),
-                        sub.to_vec(),
-                        key.to_vec(),
-                        b"NO-EVICT".to_vec(),
-                    ]);
+                if self.blessed {
+                    commands.push(bless(b"SET"));
+                    marked_there.insert(Box::from(key));
+                } else if marked_there.remove(key) {
+                    commands.push(bless(b"CLEAR"));
                 }
             }
-            None if self.sent_before => commands.push(vec![b"DEL".to_vec(), key.to_vec()]),
+            None if self.sent_before => {
+                commands.push(vec![b"DEL".to_vec(), key.to_vec()]);
+                marked_there.remove(key);
+            }
             None => {}
         }
         Ok(())
@@ -1945,6 +1957,12 @@ struct Capture {
     late_rounds: u32,
     /// The keys the last round took when it took every key left.
     at_once: Option<usize>,
+    /// Keys the destination may hold kept out of eviction (`BLESS`): sent
+    /// with a `BLESS SET`, or a `BLESS SET` of them routed to it. A key of
+    /// these sent again without its mark is sent a `BLESS CLEAR`; no other
+    /// key is sent anything of `BLESS`, so that a destination without the
+    /// command takes slots in which no key was ever marked.
+    marked_there: HashSet<Box<[u8]>>,
 }
 
 impl Capture {
@@ -1989,7 +2007,28 @@ impl Capture {
             since_fewer: 0,
             late_rounds: 0,
             at_once: None,
+            marked_there: HashSet::new(),
         }
+    }
+
+    /// `parts`, a write the tap routed to the destination: a `BLESS SET`
+    /// or `BLESS CLEAR` there is noted ([`Capture::marked_there`]).
+    fn routed(&mut self, parts: &[Vec<u8>]) {
+        if let [name, sub, key, ..] = parts
+            && name.eq_ignore_ascii_case(b"BLESS")
+        {
+            if sub.eq_ignore_ascii_case(b"SET") {
+                self.marked_there.insert(Box::from(key.as_slice()));
+            } else if sub.eq_ignore_ascii_case(b"CLEAR") {
+                self.marked_there.remove(key.as_slice());
+            }
+        }
+    }
+
+    /// What makes `key` on the destination as it was at the cut, added to
+    /// `commands` ([`Captured::into_restore`]).
+    fn restore(&mut self, key: Captured, commands: &mut Vec<Vec<Vec<u8>>>) -> std::io::Result<()> {
+        key.into_restore(commands, &mut self.marked_there)
     }
 
     /// How many keys are pending.
@@ -2457,6 +2496,7 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
             if let Some((parts, _)) = crate::aof::parse_one_command(&payload)
                 && capture.route(&parts)?
             {
+                capture.routed(&parts);
                 commands.push(parts);
             }
         }
@@ -2486,7 +2526,8 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
         debug_assert!(!finish || capture.done());
         let rules = compaction_rules(&round);
         for key in round {
-            key.into_restore(&mut commands)
+            capture
+                .restore(key, &mut commands)
                 .map_err(|e| format!("could not serialise the slots' keys: {e}"))?;
         }
         commands.extend(rules);
@@ -5814,6 +5855,55 @@ mod tests {
             ),
             Ok(true)
         );
+    }
+
+    /// `BLESS` reaches the destination only for keys kept out of eviction,
+    /// and a `BLESS CLEAR` only for a key it may hold marked: a capture in
+    /// which no key is marked sends nothing of `BLESS`.
+    #[test]
+    fn bless_is_sent_only_for_marked_keys() {
+        let mut capture = Capture::new(vec![(0, 16383)], Vec::new());
+        let captured = |key: &str, blessed: bool, sent_before: bool| Captured {
+            key: crate::store::Key::new(key.as_bytes()),
+            value: Some(crate::types::KiviDBValue::String(
+                crate::types::SharedBytes::from("v"),
+            )),
+            expires_at: 0,
+            blessed,
+            sent_before,
+        };
+        let blesses = |commands: &[Vec<Vec<u8>>]| -> Vec<String> {
+            commands
+                .iter()
+                .filter(|c| c[0] == b"BLESS")
+                .map(|c| format!("{} {}", String::from_utf8_lossy(&c[1]), String::from_utf8_lossy(&c[2])))
+                .collect()
+        };
+        let mut commands = Vec::new();
+        for key in ["a", "b"] {
+            capture.restore(captured(key, false, false), &mut commands).unwrap();
+            capture.restore(captured(key, false, true), &mut commands).unwrap();
+        }
+        assert_eq!(commands.len(), 4);
+        assert!(blesses(&commands).is_empty());
+
+        let mut commands = Vec::new();
+        capture.restore(captured("m", true, false), &mut commands).unwrap();
+        capture.restore(captured("m", true, true), &mut commands).unwrap();
+        capture.restore(captured("m", false, true), &mut commands).unwrap();
+        capture.restore(captured("m", false, true), &mut commands).unwrap();
+        assert_eq!(blesses(&commands), ["SET m", "SET m", "CLEAR m"]);
+
+        // Marked there by a routed write: cleared when sent again unmarked.
+        let mut commands = Vec::new();
+        let routed: Vec<Vec<u8>> = ["BLESS", "SET", "r", "NO-EVICT"]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        capture.routed(&routed);
+        capture.restore(captured("r", false, true), &mut commands).unwrap();
+        capture.restore(captured("r", false, true), &mut commands).unwrap();
+        assert_eq!(blesses(&commands), ["CLEAR r"]);
     }
 
     /// The destination, as far as the strings of the test below go: what

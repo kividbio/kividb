@@ -74,6 +74,12 @@ fn set(ctx: &mut Ctx, on: bool) -> Vec<u8> {
             "ERR wrong number of arguments for 'bless|clear' command"
         });
     }
+    // `BLESS SET` is refused over the memory limit when no room could be
+    // made, as Redis's `denyoom` refuses it, before its arguments are
+    // looked at; `BLESS CLEAR` runs.
+    if on && crate::eviction::bless_set_refused(ctx) {
+        return resp_error("OOM command not allowed when used memory > 'maxmemory'.");
+    }
     // The flag before the key, as Redis checks them.
     if !cmd[3].eq_ignore_ascii_case(NO_EVICT) {
         return resp_error("ERR syntax error");
@@ -176,11 +182,23 @@ fn scan(ctx: &mut Ctx) -> Vec<u8> {
     let mut looked_at = 0usize;
     let mut past: Vec<store::Key> = Vec::new();
     let mut next_cursor = 0u64;
+    // In a cluster, only the keys of the slots this node serves, as Redis
+    // returns them: read off the slot table before any shard is locked.
+    let served = ctx
+        .cluster
+        .enabled
+        .then(|| crate::cluster::search::served_slots(ctx.cluster));
     while shard < shards {
         let map = read_lock!(db[shard as usize]);
         let want = count.saturating_sub(looked_at).max(1);
         let next = map.scan_blessed(position, want, |key, is_past| {
             looked_at += 1;
+            if served
+                .as_deref()
+                .is_some_and(|served| !crate::cluster::search::in_served(served, key))
+            {
+                return;
+            }
             if is_past {
                 past.push(store::Key::new(key));
             } else {

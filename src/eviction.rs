@@ -579,6 +579,9 @@ pub fn allowed_when_out_of_memory(name: &str) -> bool {
             | "EXEC"
             | "DISCARD"
             | "RESTORE-ASKING"
+            // `BLESS CLEAR` runs over the limit, as in Redis; `BLESS SET`
+            // refuses itself (`bless_set_refused`).
+            | "BLESS"
             // Propagated, so `replication::is_write_command` has it, but it
             // writes nothing (#411).
             | "SELECT"
@@ -822,24 +825,26 @@ impl Choice {
         self.len = len;
     }
 
-    /// The key to delete, and the database it is in; the keys after it are
-    /// kept for the thread's next choice.
-    fn decide(self) -> Option<(usize, crate::store::Key)> {
+    /// The key to delete, the database it is in and which entry it was
+    /// ([`Spot::id`]); the keys after it are kept for the thread's next
+    /// choice.
+    fn decide(self) -> Option<(usize, crate::store::Key, usize)> {
         let mut kept = Kept::default();
         if self.len > 1 {
             kept.len = self.len - 1;
             kept.spots[..kept.len].copy_from_slice(&self.top[1..self.len]);
         }
         KEPT_SPOTS.with(|k| k.set(kept));
-        let db = self.top[0].db;
-        self.key.map(|key| (db, key))
+        let (db, id) = (self.top[0].db, self.top[0].id);
+        self.key.map(|key| (db, key, id))
     }
 }
 
 /// What [`choose`] found.
 enum Chosen {
-    /// The key to delete, and the database it is in.
-    Key(usize, crate::store::Key),
+    /// The key to delete, the database it is in, and which entry it was
+    /// (`EntryView::id`).
+    Key(usize, crate::store::Key, usize),
     /// Keys, every one of them kept out of eviction (`BLESS`).
     OnlyBlessed,
     /// No key.
@@ -938,7 +943,7 @@ fn choose(
         );
     }
     match choice.decide() {
-        Some((db, key)) => Chosen::Key(db, key),
+        Some((db, key, id)) => Chosen::Key(db, key, id),
         None if passed_over => Chosen::OnlyBlessed,
         None => Chosen::Nothing,
     }
@@ -1110,9 +1115,25 @@ fn room_on_its_way(policy: Policy, limit: usize) -> bool {
 
 /// Delete `key` to make room, with everything a deletion entails. Returns
 /// about how much memory that gives back (see `store::Taken::footprint`),
-/// or None if the key was gone already.
+/// or None if the key was not taken: gone already, or not as it was
+/// chosen. Eviction removes a key only if it is still the entry it chose
+/// (`id`), unmarked (`BLESS`), and under a volatile policy (`volatile`)
+/// still has a TTL.
 /// `hooks`: the test hooks `KIVIDB_TEST_FAILPOINTS` names ([`test_hooks`]).
-fn evict(ctx: &mut Ctx, db: usize, key: &[u8], ordered: bool, hooks: u8) -> Option<usize> {
+fn evict(
+    ctx: &mut Ctx,
+    db: usize,
+    key: &[u8],
+    id: usize,
+    volatile: bool,
+    ordered: bool,
+    hooks: u8,
+) -> Option<usize> {
+    if hooks & CHOSEN_SLOWLY != 0 {
+        // Chosen, not yet taken: a test's other clients change the key
+        // meanwhile.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     // Not a key a script that runs beside others holds, or has its turn
     // for: left as if gone, and another chosen. Its turn held until it has
     // gone, its `DEL` with it, so that no such script starts on it meanwhile.
@@ -1128,15 +1149,16 @@ fn evict(ctx: &mut Ctx, db: usize, key: &[u8], ordered: bool, hooks: u8) -> Opti
     // without the key finds its bytes counted. A string kept in the entry
     // goes with it. A document left its indexes when the shard was let go
     // of (`ShardMap::remove`).
-    let (taken, freeing) = crate::commands::helpers::take_entry(ctx.store, db, key, |taken| {
-        // Runs under the shard's write lock: for a vector set,
-        // `freeing_at_least` takes its graph's locks.
-        if taken.is_inline() {
-            None
-        } else {
-            Freeing::start(freeing_at_least(taken.value()))
-        }
-    })?;
+    let (taken, freeing) =
+        crate::commands::helpers::take_chosen_entry(ctx.store, db, key, id, volatile, |taken| {
+            // Runs under the shard's write lock: for a vector set,
+            // `freeing_at_least` takes its graph's locks.
+            if taken.is_inline() {
+                None
+            } else {
+                Freeing::start(freeing_at_least(taken.value()))
+            }
+        })?;
     if hooks & TAKEN_SLOWLY != 0 {
         // Out of its shard, not yet freed: a test's other clients write
         // meanwhile.
@@ -1316,6 +1338,10 @@ pub fn denied_when_out_of_memory(name: &str, cmd: &[&[u8]]) -> bool {
             sub.eq_ignore_ascii_case(b"LOAD") || sub.eq_ignore_ascii_case(b"RESTORE")
         });
     }
+    // `BLESS SET` is `denyoom` in Redis; `CLEAR`, `GET` and `SCAN` are not.
+    if name == "BLESS" {
+        return cmd.get(1).is_some_and(|sub| sub.eq_ignore_ascii_case(b"SET"));
+    }
     if crate::replication::command_mutates_for_replication(name, cmd) {
         return !allowed_when_out_of_memory(name);
     }
@@ -1367,10 +1393,42 @@ pub fn room_asked(made: bool) {
     ROOM_NOT_MADE.with(|not_made| not_made.set(!made));
 }
 
+/// Whether a `BLESS SET` that would mark a key is refused for memory, as
+/// Redis's `denyoom` refuses it; `BLESS CLEAR`, `GET` and `SCAN` run
+/// however much memory is in use ([`allowed_when_out_of_memory`] has
+/// `BLESS`, and `handler::run_command` makes room for it all the same).
+/// Refused, and counted as a refusal, when room could not be made before
+/// the command and memory is still over the limit; inside an `EXEC`, when
+/// it was over as the `EXEC` started; from a script, when the script's
+/// writes are refused. Never for what a master sends, the AOF replayed, on
+/// a replica, or while writes are paused.
+pub fn bless_set_refused(ctx: &Ctx) -> bool {
+    #[cfg(feature = "lua")]
+    if crate::commands::lua::script_refuses_writes() {
+        refused_in_script(crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed));
+        return true;
+    }
+    if ctx.apply_replication
+        || ctx.repl_state.is_slave()
+        || crate::pause::expiry_deferred()
+        || !crate::commands::handler::check_memory_limit()
+    {
+        return false;
+    }
+    let over = if crate::lazyfree::in_exec() {
+        EXEC_OOM.with(Cell::get)
+    } else {
+        ROOM_NOT_MADE.with(Cell::get) && over_after_room()
+    };
+    if over {
+        refused(crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed));
+    }
+    over
+}
+
 /// Whether memory is over the limit as [`make_room`] judges it, read
 /// afresh: room could not be made before the script's command, and
 /// whether memory is still over now is what the script is held to.
-#[cfg(feature = "lua")]
 #[cold]
 #[inline(never)]
 fn over_after_room() -> bool {
@@ -1502,6 +1560,8 @@ const OTHERS_ALLOCATE: u8 = 1;
 const FREES_SLOWLY: u8 = 2;
 /// [`test_hooks`]: `eviction-taken-slowly` (see [`evict`]).
 const TAKEN_SLOWLY: u8 = 4;
+/// [`test_hooks`]: `eviction-chosen-slowly` (see [`evict`]).
+const CHOSEN_SLOWLY: u8 = 8;
 
 /// The test hooks `KIVIDB_TEST_FAILPOINTS` names, looked up once: a load on
 /// every eviction after that.
@@ -1521,6 +1581,10 @@ fn test_hooks() -> u8 {
         0
     } | if crate::aof::injected("eviction-taken-slowly") {
         TAKEN_SLOWLY
+    } else {
+        0
+    } | if crate::aof::injected("eviction-chosen-slowly") {
+        CHOSEN_SLOWLY
     } else {
         0
     };
@@ -1575,8 +1639,8 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
             return false;
         }
         let (list, weights) = dbs.get(ctx, volatile, fresh);
-        let (db, key) = match choose(ctx, policy, list, weights, &mut rng) {
-            Chosen::Key(db, key) => (db, key),
+        let (db, key, id) = match choose(ctx, policy, list, weights, &mut rng) {
+            Chosen::Key(db, key, id) => (db, key, id),
             Chosen::OnlyBlessed => {
                 only_blessed += 1;
                 if only_blessed < BLESSED_ONLY_ROUNDS {
@@ -1601,7 +1665,7 @@ fn make_room_in(ctx: &mut Ctx, policy: Policy, limit: usize, ordered: bool, dbs:
         };
         fresh = false;
         only_blessed = 0;
-        match evict(ctx, db, &key, ordered, hooks) {
+        match evict(ctx, db, &key, id, volatile, ordered, hooks) {
             Some(size) => {
                 misses = 0;
                 given = given.saturating_add(size);
