@@ -394,9 +394,23 @@ fn restore_reads_8_12_payloads() {
         let copy = format!("copy:{key}");
         let reply = c.cmd(&[b"RESTORE", copy.as_bytes(), b"0", &payload]);
         assert_eq!(reply, Reply::Line("OK".into()), "{key}");
-        let dumped_here = c.cmds(&["DUMP", key]);
-        let copied = c.cmds(&["DUMP", &copy]);
-        assert_eq!(dumped_here, copied, "{key}: not the value the file loaded");
+        // A hash's `DUMP` lists its fields in the order the hash keeps
+        // them, which two equal hashes need not share: compare the fields.
+        let read = if c.cmds(&["TYPE", key]).text() == "hash" {
+            "HGETALL"
+        } else {
+            "DUMP"
+        };
+        let mut loaded = c.cmds(&[read, key]);
+        let mut copied = c.cmds(&[read, &copy]);
+        for reply in [&mut loaded, &mut copied] {
+            if let Reply::Array(items) = reply {
+                let mut pairs: Vec<_> = items.chunks(2).map(|p| format!("{p:?}")).collect();
+                pairs.sort();
+                *reply = Reply::Line(pairs.join(","));
+            }
+        }
+        assert_eq!(loaded, copied, "{key}: not the value the file loaded");
     }
 }
 
