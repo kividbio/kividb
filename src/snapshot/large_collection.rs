@@ -129,11 +129,12 @@ impl Guard<'_> {
         &self,
         out: &mut SpillingBuf<'_>,
         key: &[u8],
+        first: bool,
         range: Range<usize>,
         failed: &AtomicBool,
     ) -> io::Result<usize> {
         check(failed)?;
-        if range.start == 0 {
+        if first {
             write_key(out, key)?;
             let tag = match self {
                 Self::Hash(_) => TAG_HASH,
@@ -174,7 +175,7 @@ impl Guard<'_> {
 
 /// A shard worker that finishes early can encode whole keys while its
 /// peers still walk their shards. Keep larger keys for range splitting.
-/// The worker owns its stream and no longer holds a shard lock.
+/// The worker owns its stream and holds no shard lock.
 pub(super) fn start_ready(
     pending: &mut [Pending],
     (spill, slot, stream): (&Spill, usize, &mut SpillStream),
@@ -196,7 +197,7 @@ pub(super) fn start_ready(
             continue;
         }
         let mut out = SpillingBuf::new(Some((spill, slot, stream)));
-        let n = guard.encode(&mut out, item.entry.key(), 0..guard.extent()?, failed)?;
+        let n = guard.encode(&mut out, item.entry.key(), true, 0..guard.extent()?, failed)?;
         if n != guard.len() {
             return Err(io::Error::other("incomplete collection capture"));
         }
@@ -248,7 +249,7 @@ fn batch(
         let extent = guards[i].extent()?;
         let edge = |j| extent / workers * j + extent % workers * j / workers;
         for j in 0..workers {
-            jobs.push((i, edge(j)..edge(j + 1)));
+            jobs.push((i, j == 0, edge(j)..edge(j + 1)));
         }
     }
     if times.len() < jobs.len() {
@@ -259,16 +260,18 @@ fn batch(
             .iter_mut()
             .zip(jobs)
             .enumerate()
-            .map(|(slot, (stream, (i, range)))| {
+            .map(|(slot, (stream, (i, first, range)))| {
                 let guard = &guards[i];
                 let key = items[i].entry.key();
                 scope.spawn_released(move || {
                     let started = Instant::now();
                     let mut out = SpillingBuf::new(Some((spill, slot, stream)));
-                    let result = guard.encode(&mut out, key, range, failed).and_then(|n| {
-                        let (encoded, held) = out.finish()?;
-                        Ok((i, encoded, held, n, started.elapsed()))
-                    });
+                    let result = guard
+                        .encode(&mut out, key, first, range, failed)
+                        .and_then(|n| {
+                            let (encoded, held) = out.finish()?;
+                            Ok((i, encoded, held, n, started.elapsed()))
+                        });
                     if result.is_err() {
                         failed.store(true, Ordering::Relaxed);
                     }

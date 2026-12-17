@@ -12061,6 +12061,53 @@ mod spill_tests {
     }
 
     #[test]
+    fn split_hash_captures_both_arrays_during_a_resize() {
+        let mut fields = crate::types::HashFields::table_with_capacity(0);
+        for i in 0..262_144u32 {
+            fields.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+            if fields.len() >= 65_536 && fields.table().unwrap().resizing() {
+                break;
+            }
+        }
+        // Move some groups into the new array, leaving the rest in the old one.
+        let n = fields.len() as u32;
+        for i in n..n + 64 {
+            fields.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+        }
+        assert!(fields.table().unwrap().resizing());
+        let count = fields.len();
+        let store = store::new_store(1);
+        let value = KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)));
+        restore_into_store(vec![HashMap::from([(Key::from(&b"h"[..]), value)])], &store);
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        for threads in [2, 4] {
+            assert!(assert_same_capture(&store, &spill, threads) >= 2);
+        }
+
+        // Both writers share the table walk. Check the loaded fields against
+        // the original sequence independently of either traversal.
+        let image = freeze_with_threads(&store, None, true, Some(&spill), 4, true)
+            .unwrap()
+            .into_payload()
+            .unwrap();
+        let loaded = load_snapshot_bytes(&image).unwrap();
+        let KiviDBValue::Hash(hash) = &loaded.dbs[0][&b"h"[..]] else {
+            panic!("expected a hash");
+        };
+        let hash = hash.read();
+        assert_eq!(hash.len(), count);
+        for i in 0..count as u32 {
+            assert_eq!(
+                hash.get_bytes(&i.to_le_bytes()),
+                Some(i.to_be_bytes().as_slice()),
+                "field {i}"
+            );
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
     fn split_hashes_keep_their_place_in_a_small_database() {
         let dir = tempfile::tempdir().unwrap();
         let store = store::new_store(2);

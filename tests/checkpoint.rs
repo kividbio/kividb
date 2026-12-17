@@ -431,7 +431,7 @@ fn a_split_sorted_set_replays_increments_exactly_once() {
 }
 
 /// Start with two full field ranges. A non-idempotent change on each
-/// side of log turnover detects both missing and twice-applied writes.
+/// side of log turnover detects writes applied zero times or twice.
 #[test]
 fn a_split_hash_replays_increments_exactly_once() {
     for &io in io_models() {
