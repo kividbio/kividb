@@ -60,6 +60,10 @@ pub struct LoadedSnapshot {
     /// [`note_image_links`] or [`note_dataset_links`] by whoever puts the
     /// dataset in place, once the image is read whole.
     pub ts_links: TsLinks,
+    /// The keys of each database kept out of eviction (`BLESS`), as the
+    /// image marks them ([`TAG_BLESSED`]). Given to the store with
+    /// [`restore_blessed_into_store`] once its keys are in it.
+    pub blessed: BlessedKeys,
 }
 
 /// What a dataset's time series links are (see [`KDB_TS_LINKS_MAGIC`]).
@@ -269,6 +273,16 @@ const TAG_TIMESERIES_V4: u8 = 17;
 /// such a set, so other sets stay readable by older builds, which refuse
 /// this one ("unknown type tag 18").
 const TAG_SET_EX: u8 = 18;
+/// Not a type: written between a key and its type tag for a key kept out of
+/// eviction (`BLESS SET key NO-EVICT`). Written only for such a key, so
+/// other keys stay readable by older builds, which refuse this one
+/// ("unknown type tag 19") rather than load it as a key that can be
+/// evicted.
+const TAG_BLESSED: u8 = 19;
+
+/// Per-database keys kept out of eviction (`BLESS`), as an image or a Redis
+/// RDB file marks them.
+pub type BlessedKeys = Vec<Vec<Key>>;
 
 /// Whether `byte` is a value's type tag: what follows the empty key as 1.2.0
 /// wrote it ([`read_image`]). 1.2.0's tags only: no later one follows it.
@@ -1258,7 +1272,7 @@ pub fn write_kdb_image<K: AsRef<[u8]>>(
     let mut links = SeriesLinks::for_image();
     for map in maps {
         for (k, v) in map {
-            write_kdb_entry_noting(w, k, v.view(), &mut links)?;
+            write_kdb_entry_noting(w, k, v.view(), false, &mut links)?;
         }
         write_kdb_db_end(w)?;
     }
@@ -1405,20 +1419,30 @@ impl SeriesLinks {
     }
 }
 
+/// The mark of a key kept out of eviction ([`TAG_BLESSED`]), if it is
+/// `blessed`: after the key, before its type tag.
+fn write_blessed(w: &mut impl Write, blessed: bool) -> io::Result<()> {
+    if blessed {
+        w.write_all(&[TAG_BLESSED])?;
+    }
+    Ok(())
+}
+
 /// [`write_kdb_entry`], noting in `links` what a time series has of its
-/// links, as it is written.
+/// links, as it is written, and marking a key kept out of eviction
+/// ([`TAG_BLESSED`]) if it is `blessed`.
 fn write_kdb_entry_noting(
     w: &mut impl Write,
     key: &(impl AsRef<[u8]> + ?Sized),
     value: crate::store::ValueRef<'_>,
+    blessed: bool,
     links: &mut SeriesLinks,
 ) -> io::Result<()> {
+    write_key(w, key.as_ref())?;
+    write_blessed(w, blessed)?;
     match value {
-        ValueRef::TimeSeries(arc) => {
-            write_key(w, key.as_ref())?;
-            write_series(w, &arc.read(), links)
-        }
-        other => write_kdb_entry(w, key, other),
+        ValueRef::TimeSeries(arc) => write_series(w, &arc.read(), links),
+        other => write_kdb_value(w, other),
     }
 }
 
@@ -3176,8 +3200,11 @@ fn read_image_body(
     let mut rules_seen = false;
     let mut source_named = false;
 
+    let mut blessed_dbs: BlessedKeys = Vec::with_capacity(hint(db_count));
     for db in 0..db_count {
         let mut map: HashMap<Key, KiviDBValue> = HashMap::new();
+        // Its keys kept out of eviction ([`TAG_BLESSED`]).
+        let mut blessed_here: Vec<Key> = Vec::new();
         let last = db + 1 == db_count;
         // Whether this database's 1.2.0 empty key has been read.
         let mut legacy_read = false;
@@ -3281,6 +3308,11 @@ fn read_image_body(
             match legacy_tag {
                 Some(legacy_tag) => tag[0] = legacy_tag,
                 None => r.read_exact(&mut tag)?,
+            }
+            // A key kept out of eviction: the mark, then its type tag.
+            let blessed = legacy_tag.is_none() && tag[0] == TAG_BLESSED;
+            if blessed {
+                r.read_exact(&mut tag)?;
             }
 
             let value = match tag[0] {
@@ -3725,11 +3757,15 @@ fn read_image_body(
                 _ => true,
             };
             if keep && has_value && !past_databases {
+                if blessed {
+                    blessed_here.push(key.clone());
+                }
                 map.insert(key, value);
             }
         }
 
         result.push(map);
+        blessed_dbs.push(blessed_here);
     }
 
     // ── Optional trailing sections ────────────────────────────────────────────
@@ -3919,6 +3955,7 @@ fn read_image_body(
             } else {
                 TsLinks::AsWritten
             },
+            blessed: blessed_dbs,
         },
         keys_read,
     ))
@@ -3971,6 +4008,27 @@ pub fn restore_expiries_into_store(expiries: ExpiryMaps, store: &store::Store) -
         };
         for (key, at_ms) in map {
             if write_lock!(store::get_shard(db, &key)).set_expires(&key, at_ms) {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+/// Keep the keys of `blessed` out of eviction in `store`, whose values are
+/// in already, as `BLESS SET` does. A key that is not there (dropped as past
+/// its time) is passed over. Returns how many were marked.
+pub fn restore_blessed_into_store(blessed: BlessedKeys, store: &store::Store) -> usize {
+    let mut total = 0usize;
+    for (db_idx, keys) in blessed.into_iter().enumerate() {
+        let Some(db) = store.get(db_idx) else {
+            continue;
+        };
+        for key in keys {
+            if write_lock!(store::get_shard(db, &key))
+                .set_blessed(&key, true)
+                .is_some()
+            {
                 total += 1;
             }
         }
@@ -4525,6 +4583,13 @@ pub fn load_redis_rdb_with_expiry(path: &str) -> io::Result<RedisRdb> {
 /// file of a Dragonfly snapshot in Dragonfly's own format. Each used to load,
 /// often with no keys at all, and the server started on that (#444).
 pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
+    load_redis_rdb_marked(r).map(|(rdb, _)| rdb)
+}
+
+/// [`load_redis_rdb_from`], with the keys the file keeps out of eviction
+/// (Redis 8.12's `BLESS`: opcode `0xF1` before the key), for
+/// [`restore_blessed_into_store`].
+pub fn load_redis_rdb_marked(r: impl Read) -> io::Result<(RedisRdb, BlessedKeys)> {
     let mut r = Crc64Reader { inner: r, crc: 0 };
     let now_ms = unix_ms_now();
 
@@ -4573,8 +4638,11 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
     let mut keydb_member: Option<Vec<u8>> = None;
     // Keys Dragonfly kept from eviction (`STICK`), which load as any other.
     let mut sticky = 0usize;
-    // Keys Redis 8.12 kept from eviction (`BLESS ... NO-EVICT`), the same.
-    let mut no_evict = 0usize;
+    // Whether the next key is kept out of eviction (Redis 8.12's `BLESS`,
+    // `RDB_OPCODE_KEY_NOEVICT`), and the keys that are, by database.
+    let mut pending_blessed = false;
+    let mut blessed: Vec<std::collections::HashSet<Key>> =
+        (0..16).map(|_| std::collections::HashSet::new()).collect();
     // Redis 8.12's hash templates, by the id its hashes name them by.
     let mut templates = rdb_812::Templates::new();
     // What its 8.12 bitmaps and template hashes come to here, held to a
@@ -4716,10 +4784,10 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
             }
             // A function library (`FUNCTION2`): its code.
             0xF5 => libraries.push(rdb_read_string(&mut r)?),
-            // Redis 8.12's RDB_OPCODE_KEY_NOEVICT: the next key is blessed
-            // NO-EVICT. Nothing follows it.
+            // Redis 8.12's `RDB_OPCODE_KEY_NOEVICT`, from RDB 16 on: the next
+            // key is kept out of eviction (`BLESS`). Nothing follows it.
             0xF1 if dialect == rdb_dialect::Dialect::Redis && rdb_812::written(version) => {
-                no_evict += 1;
+                pending_blessed = true;
             }
             // Redis 8.12's RDB_OPCODE_HASH_TEMPLATE: one hash template.
             0xF2 if dialect == rdb_dialect::Dialect::Redis && rdb_812::written(version) => {
@@ -4757,6 +4825,7 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
                 // to become one (#446).
                 let key = Key::from(key_bytes);
                 let expiry_ms = pending_expiry.take();
+                let marked = std::mem::take(&mut pending_blessed);
                 let value = if rdb_extensions::is_dragonfly_type(version, type_id) {
                     let name = crate::key_bytes::text_of(key.as_ref());
                     rdb_extensions::read_dragonfly_value(&mut r, Some(&name), type_id)?
@@ -4795,6 +4864,18 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
                     rdb_dialect::read_value(&mut r, type_id, dialect)?
                 };
                 last_key = None;
+                // The key's mark, if it is kept, as a later entry for the
+                // same key replaces the earlier one's.
+                if value.is_some() {
+                    if current_db >= blessed.len() {
+                        blessed.resize_with(current_db + 1, std::collections::HashSet::new);
+                    }
+                    if marked {
+                        blessed[current_db].insert(key.clone());
+                    } else {
+                        blessed[current_db].remove(&key);
+                    }
+                }
                 if let Some(val) = value {
                     match expiry_ms {
                         // Already past its expiry: dropped. Not by a replica,
@@ -4824,13 +4905,18 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
              such flag, and they load as any other key"
         );
     }
-    if no_evict > 0 {
-        log_warn!(
-            "RDB: {no_evict} keys were blessed NO-EVICT in Redis (BLESS, never evicted): KiviDB \
-             has no such flag, and they load as any other key"
-        );
-    }
-    Ok((result, expiries, redis_function_dump(&libraries)))
+    // Only the marked keys that were kept: not one dropped as past its
+    // time, or emptied of its members.
+    let blessed: BlessedKeys = blessed
+        .into_iter()
+        .enumerate()
+        .map(|(db, keys)| {
+            keys.into_iter()
+                .filter(|key| result.get(db).is_some_and(|map| map.contains_key(key)))
+                .collect()
+        })
+        .collect();
+    Ok(((result, expiries, redis_function_dump(&libraries)), blessed))
 }
 
 /// Whether an RDB file's checksum is checked as it is loaded: unless
@@ -7464,7 +7550,9 @@ fn capture_run(
                 // Eight bytes and a count: no copy of the key, nor of the
                 // bytes, nor of its time to live.
                 ValueRef::String(_) => strings.push(entry.hold()),
-                ValueRef::Sketch(sketch) => {
+                // A sketch kept out of eviction is written as the values
+                // below are, with its mark.
+                ValueRef::Sketch(sketch) if !entry.blessed() => {
                     let copy = sketch.read().clone();
                     sketches.push((Key::from(entry.key()), copy));
                     if let Some(at) = entry.expires() {
@@ -7487,6 +7575,7 @@ fn capture_run(
                             &mut encoded,
                             entry.key(),
                             other,
+                            entry.blessed(),
                             &mut series_links,
                         )?;
                     }
@@ -7657,6 +7746,9 @@ impl FrozenDataset {
                 let held = part.capacity() * std::mem::size_of::<store::EntryRef>();
                 for entry in part {
                     write_key(out, entry.key())?;
+                    if entry.blessed() {
+                        out.write_all(&[TAG_BLESSED])?;
+                    }
                     out.write_all(&[TAG_STRING])?;
                     write_bytes(out, frozen_string(&entry))?;
                     if let Some(at) = entry.expires() {
@@ -11984,6 +12076,74 @@ mod spill_tests {
             restore_into_store(vec![db], &store);
             assert_eq!(assert_same_capture(&store, &spill, 5), workers);
         }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    /// Sorted sets and hashes kept out of eviction (`BLESS`) are written with
+    /// their mark whether they are captured by range or whole (a packed hash,
+    /// a hash table, a sorted set below the split): the same bytes as a
+    /// serial capture, which writes the mark (`TAG_BLESSED` after the key,
+    /// before the type), and loaded back with it.
+    #[test]
+    fn split_collections_keep_the_bless_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        let store = store::new_store(1);
+        let mut table = crate::types::HashFields::table_with_capacity(0);
+        for i in 0..1_000u32 {
+            table.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+        }
+        assert!(table.table().is_some());
+        let marked: [(&[u8], KiviDBValue, u8); 5] = [
+            (b"zset:large", big_zset(131_072, false), TAG_SORTEDSET),
+            (b"zset:small", big_zset(20, false), TAG_SORTEDSET),
+            (b"hash:large", big_hash(131_072), TAG_HASH),
+            (
+                b"hash:table",
+                KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(table))),
+                TAG_HASH,
+            ),
+            (b"hash:packed", hash("k", "v"), TAG_HASH),
+        ];
+        let tags: Vec<_> = marked
+            .iter()
+            .map(|(k, _, tag)| (k.to_vec(), *tag))
+            .collect();
+        let mut db: HashMap<_, _> = marked
+            .into_iter()
+            .map(|(key, value, _)| (Key::from(key), value))
+            .collect();
+        db.insert(Key::from(&b"zset:plain"[..]), big_zset(131_072, true));
+        db.insert(Key::from(&b"hash:plain"[..]), big_hash(131_072));
+        restore_into_store(vec![db], &store);
+        let keys: Vec<_> = tags.iter().map(|(k, _)| Key::from(k.as_slice())).collect();
+        assert_eq!(restore_blessed_into_store(vec![keys], &store), 5);
+        assert!(assert_same_capture(&store, &spill, 5) > 1);
+        let image = freeze_with_threads(&store, None, true, Some(&spill), 5, true)
+            .unwrap()
+            .into_payload()
+            .unwrap();
+        for (key, tag) in &tags {
+            let mut written = (key.len() as u32).to_le_bytes().to_vec();
+            written.extend_from_slice(key);
+            written.extend_from_slice(&[TAG_BLESSED, *tag]);
+            assert!(
+                image.windows(written.len()).any(|w| w == written),
+                "{key:?} is written with its mark"
+            );
+        }
+        let loaded = load_snapshot_bytes(&image).unwrap();
+        let mut back: Vec<Vec<u8>> = loaded.blessed[0]
+            .iter()
+            .map(|k| k.as_ref().to_vec())
+            .collect();
+        back.sort();
+        let mut want: Vec<Vec<u8>> = tags.into_iter().map(|(k, _)| k).collect();
+        want.sort();
+        assert_eq!(back, want);
+        let fresh = store::new_store(1);
+        restore_into_store(loaded.dbs, &fresh);
+        assert_eq!(restore_blessed_into_store(loaded.blessed, &fresh), 5);
         assert_eq!(listing(dir.path()), 0);
     }
 

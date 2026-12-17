@@ -2180,6 +2180,8 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
     let is_kividb = crate::snapshot::blocks::is_kdb(payload);
     // What a KDB image says of its links; a Redis RDB has no compaction rules.
     let mut ts_links = crate::snapshot::TsLinks::AsWritten;
+    // The keys kept out of eviction (`BLESS`), by database.
+    let blessed;
     let (dbs, expiries, index_schemas, dictionaries, functions, document_orders) = if is_kividb {
         let loaded = crate::snapshot::load_snapshot_bytes(payload).map_err(|e| {
             payload_refusal(e, |e| {
@@ -2187,6 +2189,7 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
             })
         })?;
         ts_links = loaded.ts_links;
+        blessed = loaded.blessed;
         (
             loaded.dbs,
             loaded.expiries,
@@ -2196,8 +2199,8 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
             loaded.document_orders,
         )
     } else {
-        let (dbs, expiries, functions) =
-            crate::snapshot::load_redis_rdb_from(payload).map_err(|e| {
+        let ((dbs, expiries, functions), marked) = crate::snapshot::load_redis_rdb_marked(payload)
+            .map_err(|e| {
                 let what = format!("full-sync payload is not a valid RDB: {e}");
                 // Refused for what it holds (it would be refused again), not
                 // cut short or corrupt: see `SessionError::Unfollowable`.
@@ -2214,11 +2217,13 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
                     None => SessionError::Link(what),
                 }
             })?;
+        blessed = marked;
         (dbs, expiries, Vec::new(), Vec::new(), functions, Vec::new())
     };
 
     let keys = crate::snapshot::restore_into_store(dbs, &staging_store);
     let keys_with_ttl = crate::snapshot::restore_expiries_into_store(expiries, &staging_store);
+    crate::snapshot::restore_blessed_into_store(blessed, &staging_store);
     Ok(StagedSync {
         store: staging_store,
         index_schemas,

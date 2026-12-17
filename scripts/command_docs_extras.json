@@ -8962,5 +8962,83 @@
                 ]
             }
         ]
+    },
+    "BLESS": {
+        "summary": "Keeps keys out of eviction, and lists the keys kept. Use a subcommand.",
+        "complexity": "Depends on subcommand.",
+        "group": "generic",
+        "since": ""
+    },
+    "BLESS CLEAR": {
+        "summary": "Lets a key kept out of eviction be evicted again.",
+        "complexity": "O(1)",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "no-evict",
+                "type": "pure-token",
+                "token": "NO-EVICT"
+            }
+        ]
+    },
+    "BLESS GET": {
+        "summary": "Returns the flags that keep a key out of eviction.",
+        "complexity": "O(1)",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            }
+        ]
+    },
+    "BLESS SCAN": {
+        "summary": "Iterates over the keys of the database that are kept out of eviction.",
+        "complexity": "O(1) for every call. O(N) for a complete iteration, N being the number of keys kept out of eviction.",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "cursor",
+                "type": "integer"
+            },
+            {
+                "name": "no-evict",
+                "type": "pure-token",
+                "token": "NO-EVICT"
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "COUNT",
+                "optional": true
+            }
+        ]
+    },
+    "BLESS SET": {
+        "summary": "Keeps a key out of eviction.",
+        "complexity": "O(1)",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "no-evict",
+                "type": "pure-token",
+                "token": "NO-EVICT"
+            }
+        ]
     }
 }

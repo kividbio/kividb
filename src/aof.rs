@@ -1544,7 +1544,7 @@ pub fn may_log(cmd: &[&[u8]]) -> bool {
     // EVAL, EVALSHA, FCALL and EXEC may write from what they run.
     match cmd0.len() {
         4 => is("EVAL") || is("EXEC"),
-        5 => is("FCALL"),
+        5 => is("FCALL") || by_arguments("BLESS"),
         6 => by_arguments("SCRIPT"),
         7 => is("EVALSHA") || by_arguments("MIGRATE"),
         8 => by_arguments("FUNCTION"),
@@ -4616,11 +4616,13 @@ pub fn replay_aof(
             functions,
             document_orders,
             ts_links,
+            blessed,
         } = loaded;
         crate::snapshot::note_image_links(ts_links);
         crate::vector::restore_dictionaries(index_store, dictionaries);
         stats.preamble_keys = crate::snapshot::restore_into_store(dbs, store) as u64;
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         // Schemas and graphs travel inside the image, so the replay never has
         // to re-execute an `FT.CREATE` or rebuild a graph it already has.
         crate::vector::register_index_schemas(index_store, &index_schemas, &hnsw_graphs);
@@ -4821,6 +4823,7 @@ pub fn recover_local(
                     functions,
                     document_orders,
                     ts_links,
+                    blessed,
                 } = loaded;
                 crate::snapshot::note_image_links(ts_links);
                 if let Err(e) = crate::snapshot::restore_functions(functions) {
@@ -4830,6 +4833,7 @@ pub fn recover_local(
                 if !dbs.is_empty() {
                     let total = crate::snapshot::restore_into_store(dbs, store);
                     let with_ttl = crate::snapshot::restore_expiries_into_store(expiries, store);
+                    crate::snapshot::restore_blessed_into_store(blessed, store);
                     log_info!("Loaded {total} keys from snapshot ({with_ttl} with a TTL)");
                     dump_loaded = true;
                 }
@@ -4851,13 +4855,16 @@ pub fn recover_local(
         }
     } else if rdb_path.exists() {
         log_info!("Found dump.rdb — loading Redis RDB snapshot");
-        match crate::snapshot::load_redis_rdb_with_expiry("dump.rdb") {
-            Ok((dbs, expiries, functions)) if !dbs.is_empty() => {
+        let loaded = std::fs::File::open("dump.rdb")
+            .and_then(|file| crate::snapshot::load_redis_rdb_marked(std::io::BufReader::new(file)));
+        match loaded {
+            Ok(((dbs, expiries, functions), blessed)) if !dbs.is_empty() => {
                 if let Err(e) = crate::snapshot::restore_functions(functions) {
                     fatal_persistence(&format!("dump.rdb cannot be loaded: {e}"));
                 }
                 let total = crate::snapshot::restore_into_store(dbs, store);
                 let with_ttl = crate::snapshot::restore_expiries_into_store(expiries, store);
+                crate::snapshot::restore_blessed_into_store(blessed, store);
                 log_info!("Loaded {total} keys from snapshot ({with_ttl} with a TTL)");
                 dump_loaded = true;
             }
@@ -5208,7 +5215,9 @@ fn preload(
         .is_ok_and(|magic| crate::snapshot::is_rdb_header(&magic));
     let mut index_names = Vec::new();
     let keys = if is_redis_rdb {
-        let (dbs, expiries, functions) = crate::snapshot::load_redis_rdb_with_expiry(&base_str)?;
+        let ((dbs, expiries, functions), blessed) = crate::snapshot::load_redis_rdb_marked(
+            std::io::BufReader::new(std::fs::File::open(&base)?),
+        )?;
         // A Dragonfly file with no keys at all is what the summary file of a
         // snapshot in Dragonfly's own format is, renamed; up to Dragonfly
         // 1.31 nothing else tells them apart. Either way there is nothing to
@@ -5226,6 +5235,7 @@ fn preload(
         crate::snapshot::restore_functions(functions)?;
         let keys = crate::snapshot::restore_into_store(dbs, store);
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         keys
     } else {
         let crate::snapshot::LoadedSnapshot {
@@ -5237,12 +5247,14 @@ fn preload(
             functions,
             document_orders,
             ts_links,
+            blessed,
         } = crate::snapshot::load_snapshot(&base_str)?;
         crate::snapshot::note_image_links(ts_links);
         crate::snapshot::restore_functions(functions)?;
         crate::vector::restore_dictionaries(index_store, dictionaries);
         let keys = crate::snapshot::restore_into_store(dbs, store);
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         crate::vector::register_index_schemas(index_store, &index_schemas, &hnsw_graphs);
         crate::vector::restore_document_orders(index_store, document_orders);
         index_names = index_schemas.into_iter().map(|s| s.name).collect();

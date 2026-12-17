@@ -40,6 +40,7 @@ pub(super) fn sorted_set(
 ) -> io::Result<()> {
     if set.len() < 2 * MEMBERS_PER_WORKER || set.is_packed() {
         write_key(out, entry.key())?;
+        write_blessed(out, entry.blessed())?;
         out.write_all(&[TAG_SORTEDSET])?;
         return write_sorted_set(out, set);
     }
@@ -54,6 +55,7 @@ pub(super) fn hash(
 ) -> io::Result<()> {
     let Some(table) = fields.table() else {
         write_key(out, entry.key())?;
+        write_blessed(out, entry.blessed())?;
         out.write_all(&[TAG_HASH])?;
         return write_hash_fields(out, fields);
     };
@@ -61,6 +63,7 @@ pub(super) fn hash(
         return defer(entry, out, pending);
     }
     write_key(out, entry.key())?;
+    write_blessed(out, entry.blessed())?;
     out.write_all(&[TAG_HASH])?;
     out.write_all(&(fields.len() as u32).to_le_bytes())?;
     table.try_for_each_field_range(0..table.snapshot_groups(), |field, value| {
@@ -128,7 +131,7 @@ impl Guard<'_> {
     fn encode(
         &self,
         out: &mut SpillingBuf<'_>,
-        key: &[u8],
+        (key, blessed): (&[u8], bool),
         first: bool,
         range: Range<usize>,
         failed: &AtomicBool,
@@ -136,6 +139,7 @@ impl Guard<'_> {
         check(failed)?;
         if first {
             write_key(out, key)?;
+            write_blessed(out, blessed)?;
             let tag = match self {
                 Self::Hash(_) => TAG_HASH,
                 Self::SortedSet(_) => TAG_SORTEDSET,
@@ -197,7 +201,8 @@ pub(super) fn start_ready(
             continue;
         }
         let mut out = SpillingBuf::new(Some((spill, slot, stream)));
-        let n = guard.encode(&mut out, item.entry.key(), true, 0..guard.extent()?, failed)?;
+        let key = (item.entry.key(), item.entry.blessed());
+        let n = guard.encode(&mut out, key, true, 0..guard.extent()?, failed)?;
         if n != guard.len() {
             return Err(io::Error::other("incomplete collection capture"));
         }
@@ -262,7 +267,7 @@ fn batch(
             .enumerate()
             .map(|(slot, (stream, (i, first, range)))| {
                 let guard = &guards[i];
-                let key = items[i].entry.key();
+                let key = (items[i].entry.key(), items[i].entry.blessed());
                 scope.spawn_released(move || {
                     let started = Instant::now();
                     let mut out = SpillingBuf::new(Some((spill, slot, stream)));

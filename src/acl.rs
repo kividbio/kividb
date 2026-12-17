@@ -1255,8 +1255,9 @@ fn remove_password(user: &mut AclUser, hash: &str) -> Result<(), String> {
 /// Commands whose subcommands can be granted and denied one at a time, as
 /// `+config|get` or by a category that lists `CLUSTER|RESET`.
 const CONTAINER_COMMANDS: &[&str] = &[
-    "ACL", "BACKUP", "CLIENT", "CLUSTER", "COMMAND", "CONFIG", "FUNCTION", "HIMPORT", "HOTKEYS",
-    "LATENCY", "MEMORY", "MODULE", "OBJECT", "PUBSUB", "SCRIPT", "SLOWLOG", "XGROUP", "XINFO",
+    "ACL", "BACKUP", "BLESS", "CLIENT", "CLUSTER", "COMMAND", "CONFIG", "FUNCTION", "HIMPORT",
+    "HOTKEYS", "LATENCY", "MEMORY", "MODULE", "OBJECT", "PUBSUB", "SCRIPT", "SLOWLOG", "XGROUP",
+    "XINFO",
 ];
 
 /// Whether `name` (upper case) is a command with subcommands.
@@ -1271,6 +1272,7 @@ pub fn has_subcommands(name: &str) -> bool {
         name,
         "ACL"
             | "BACKUP"
+            | "BLESS"
             | "CLIENT"
             | "CLUSTER"
             | "COMMAND"
@@ -1529,6 +1531,10 @@ fn key_access(name: &str, cmd: &[&[u8]], nth: usize) -> (bool, bool) {
             };
         }
         "MIGRATE" => return (true, true),
+        // Neither reads nor writes the value, as Redis's key specs say
+        // (`RW` and `RO` with no `access`, `update`, `insert` or
+        // `delete`): any of the user's key patterns lets the key be named.
+        "BLESS" => return (false, false),
         _ => {}
     }
     if !crate::replication::is_write_command(name) {

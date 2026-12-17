@@ -117,6 +117,10 @@ checks respect lazy expiry — an expired key is treated as absent.
 | `MOVE` | `MOVE key db` | Move a key to another database; returns 1 if moved, 0 if key missing or already exists in target db |
 | `SWAPDB` | `SWAPDB db1 db2` | Atomically swap the contents of two databases; all keys and expiries are exchanged |
 | `RANDOMKEY` | `RANDOMKEY` | Return a random key from the current database; nil if the database is empty |
+| `BLESS SET` | `BLESS SET key NO-EVICT` | Keep the key out of eviction (Redis 8.12): no `maxmemory-policy` evicts it. Returns 1 if the key was not marked, 0 if it was; `ERR no such key` if it does not exist. The mark stays while the key is written over, renamed, copied (`COPY` gives the copy the source's mark), moved or swapped; it goes with the key. `DUMP` does not carry it. When only marked keys are left to evict, writes go on until memory use is a quarter over `maxmemory`, then are refused with `OOM` |
+| `BLESS CLEAR` | `BLESS CLEAR key NO-EVICT` | Let the key be evicted again; returns 1 if it was marked, 0 if not. Runs over `maxmemory`, as in Redis (`BLESS SET` is refused there with `OOM`) |
+| `BLESS GET` | `BLESS GET key` | The key's marks: `[]` or `[NO-EVICT]`; `ERR no such key` if it does not exist |
+| `BLESS SCAN` | `BLESS SCAN cursor NO-EVICT [COUNT count]` | The marked keys of the current database, `COUNT` (default 1024) at a time, as `SCAN` pages; a whole scan returns every key that is marked throughout it. In cluster mode, only the keys of the slots the node serves |
 
 ---
 

@@ -366,6 +366,8 @@ pub(crate) enum Shape {
     HimportSet,
     /// `MEMORY USAGE key`.
     MemoryUsage,
+    /// `BLESS SET | CLEAR | GET key ...`; `BLESS SCAN` names no key.
+    BlessKey,
 }
 
 const FIRST: &[&str] = &[
@@ -751,6 +753,9 @@ const SKETCHES: &[&str] = &[
 /// after [`SKETCHES`] for the same reason.
 const SKETCH_MERGES: &[&str] = &["CMS.MERGE", "TDIGEST.MERGE"];
 
+/// `BLESS` (Redis 8.12), last for the same reason.
+const BLESS_KEY: &[&str] = &["BLESS"];
+
 const COMMANDS: &[(&[&str], Shape)] = &[
     (FIRST, Shape::First),
     (SOURCE_AND_DESTINATION, Shape::SourceAndDestination),
@@ -772,6 +777,7 @@ const COMMANDS: &[(&[&str], Shape)] = &[
     (MEMORY_USAGE, Shape::MemoryUsage),
     (SKETCHES, Shape::First),
     (SKETCH_MERGES, Shape::DestinationAndCount),
+    (BLESS_KEY, Shape::BlessKey),
 ];
 
 /// [`COMMANDS`] by name: open addressing over [`SLOTS`] slots, built when
@@ -1059,6 +1065,14 @@ pub fn key_positions(name: &str, cmd: &[&[u8]]) -> Keys {
         }
         Shape::MemoryUsage => {
             if cmd.len() >= 3 && cmd[1].eq_ignore_ascii_case(b"USAGE") {
+                One(2)
+            } else {
+                None
+            }
+        }
+        Shape::BlessKey => {
+            let sub = |name: &[u8]| cmd[1].eq_ignore_ascii_case(name);
+            if cmd.len() >= 3 && (sub(b"SET") || sub(b"CLEAR") || sub(b"GET")) {
                 One(2)
             } else {
                 None
@@ -1366,6 +1380,15 @@ mod tests {
                     None
                 }
             }
+            // BLESS SET | CLEAR | GET key ...; BLESS SCAN names no key.
+            "BLESS" => {
+                let sub = |name: &[u8]| cmd[1].eq_ignore_ascii_case(name);
+                if cmd.len() >= 3 && (sub(b"SET") || sub(b"CLEAR") || sub(b"GET")) {
+                    One(2)
+                } else {
+                    None
+                }
+            }
 
             // Everything else — connection, server, pub/sub, cluster, index and
             // multi-series commands — names no keys.
@@ -1446,6 +1469,9 @@ mod tests {
             b"set",
             b"USAGE",
             b"usage",
+            b"CLEAR",
+            b"get",
+            b"SCAN",
             b"$",
         ];
         // A small generator of our own: the same lists on every run.
@@ -1535,6 +1561,10 @@ mod tests {
         assert_eq!(keys(&["OBJECT", "ENCODING", "k"]), ["k"]);
         assert_eq!(keys(&["JSON.DEBUG", "MEMORY", "k", "$"]), ["k"]);
         assert_eq!(keys(&["MEMORY", "USAGE", "k"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "SET", "k", "NO-EVICT"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "clear", "k", "NO-EVICT"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "GET", "k"]), ["k"]);
+        assert!(keys(&["BLESS", "SCAN", "0", "NO-EVICT"]).is_empty());
         assert!(keys(&["MEMORY", "STATS"]).is_empty());
         assert!(keys(&["XGROUP", "HELP"]).is_empty());
         assert_eq!(

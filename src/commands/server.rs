@@ -2953,6 +2953,7 @@ const ALL_COMMANDS: &[&str] = &[
     "BITOP",
     "BITPOS",
     "BITRANGEINTARRAY",
+    "BLESS",
     "BLMOVE",
     "BLMPOP",
     "BLPOP",
@@ -3670,6 +3671,10 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
             }
         }
     }
+    // `BLESS` is sorted into categories by its subcommands (`slow` has
+    // `BLESS|SCAN` alone), and `COMMAND` reports the container as Redis
+    // does: `@slow`.
+    categories.entry("BLESS").or_default().push("slow");
     let status = |words: Vec<String>| -> Vec<u8> {
         resp_array(words.iter().map(|word| resp_simple(word)).collect())
     };
@@ -3982,6 +3987,7 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "XIDMPRECORD",
         ],
         "generic" => vec![
+            "BLESS",
             "COPY",
             "DEL",
             "DUMP",
@@ -4115,6 +4121,10 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "TTL",
             "TYPE",
             "UNLINK",
+            // The subcommands of `BLESS` that ask, as Redis has them; `SET`
+            // and `CLEAR` are `@write @dangerous`.
+            "BLESS|GET",
+            "BLESS|SCAN",
         ],
         // The module families, taken from the command table by prefix so a new
         // command joins its category by being registered.
@@ -4172,15 +4182,23 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
                 "FLUSHALL", "FLUSHDB", "INFO", "KEYS", "MIGRATE", "RESTORE", "ROLE", "SORT",
                 "SWAPDB",
             ]);
+            // Keeping keys out of eviction can fill memory past the limit.
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR"]);
             cmds
         }
         // Redis sorts every command into one of these two; `fast` is the
-        // constant-time ones and `slow` is the rest.
-        "fast" => FAST_COMMANDS.to_vec(),
+        // constant-time ones and `slow` is the rest. `BLESS` is sorted by its
+        // subcommands: only `BLESS SCAN` is `slow`.
+        "fast" => {
+            let mut cmds = FAST_COMMANDS.to_vec();
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR", "BLESS|GET"]);
+            cmds
+        }
         "slow" => ALL_COMMANDS
             .iter()
             .copied()
-            .filter(|c| !FAST_COMMANDS.contains(c))
+            .filter(|c| !FAST_COMMANDS.contains(c) && *c != "BLESS")
+            .chain(["BLESS|SCAN"])
             .collect(),
         // Backed by the same authoritative write-command list already used to
         // gate replica read-only enforcement (`replication::is_write_command`)
@@ -4208,6 +4226,8 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
                 "FUNCTION|FLUSH",
                 "FUNCTION|RESTORE",
             ]);
+            // So are `BLESS SET` and `BLESS CLEAR`; `GET` and `SCAN` ask.
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR"]);
             cmds
         }
         // Union of the existing data-access categories, minus anything
@@ -4239,6 +4259,9 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             .iter()
             .flat_map(|cat| acl_cat_commands(cat).unwrap_or_default())
             .filter(|c| !crate::replication::is_write_command(c))
+            // No subcommand of `BLESS` reads a value: Redis has none of
+            // them in `@read`.
+            .filter(|c| *c != "BLESS" && !c.starts_with("BLESS|"))
             .collect();
             cmds.sort_unstable();
             cmds.dedup();
@@ -5146,6 +5169,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!(
                     "evicted_keys:{}\r\n",
                     crate::stats::EVICTED_KEYS.load(Ordering::Relaxed)
+                ));
+                // Keys kept out of eviction (`BLESS`), in every database.
+                out.push_str(&format!(
+                    "blessed_keys:{}\r\n",
+                    crate::commands::bless::blessed_keys(ctx.store)
                 ));
                 out.push_str(&format!(
                     "evicted_scripts:{}\r\n",

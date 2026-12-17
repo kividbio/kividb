@@ -115,7 +115,7 @@ What the RDB reader takes from Redis:
   same bits, so its `TYPE` is `string` on KiviDB; one longer than 512 MiB,
   the longest KiviDB string, is refused, naming the key. Template hashes
   (`HIMPORT`) come across as plain hashes, arrays as arrays, and keys
-  blessed `NO-EVICT` as plain keys, which eviction may pick.
+  blessed `NO-EVICT` with their mark, which eviction passes over.
   Size the KiviDB side for two of these: a roaring bitmap takes its whole
   length here (a sparse one of a few KB in Redis can be hundreds of MB),
   and a template hash stores the template's field names in each hash, not

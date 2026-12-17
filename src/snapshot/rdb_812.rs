@@ -9,8 +9,9 @@
 //!   with its names inline in a `DUMP` payload (types 29 and 31). `HIMPORT`
 //!   makes them, with Redis's default settings.
 //! - An array (type 28, the AR* commands).
-//! - A key blessed `NO-EVICT` (opcode 0xF1, `BLESS`): KiviDB has no such
-//!   flag, and the key loads as any other, as a sticky Dragonfly key does.
+//! - A key blessed `NO-EVICT` (opcode 0xF1, `BLESS`): read where the
+//!   file's opcodes are (`load_redis_rdb_marked`), the mark kept on the
+//!   next key.
 //!
 //! Every length in the data is checked against the bytes there before room
 //! is made for it, and a payload that does not read whole is refused.

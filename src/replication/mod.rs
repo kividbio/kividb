@@ -7444,6 +7444,8 @@ pub fn is_denied_on_readonly_replica(name: &str, cmd: &[&[u8]]) -> bool {
         "MIGRATE" => true,
         // Only HIMPORT SET writes; PREPARE / DISCARD are session state.
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        // `BLESS SET` and `CLEAR`; `GET` and `SCAN` read, on a replica too.
+        "BLESS" => crate::commands::bless::is_write(cmd),
         // The script cache is not the dataset, and a replica's is its own:
         // clients load their scripts on a replica before they run them there
         // by their SHA. Redis runs `SCRIPT LOAD` and `SCRIPT FLUSH` on a
@@ -7521,6 +7523,7 @@ pub fn command_mutates_for_replication(name: &str, cmd: &[&[u8]]) -> bool {
         // `script_feed::commands_for_propagation`.
         "MIGRATE" => true,
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        "BLESS" => crate::commands::bless::is_write(cmd),
         "SCRIPT" if cmd.len() >= 2 => {
             let sub = cmd[1];
             matches!(
@@ -7581,6 +7584,7 @@ pub fn inner_command_blocked_in_readonly_script(name: &str, cmd: &[&[u8]]) -> bo
         "PFDEBUG" => pfdebug_mutates(cmd),
         "MIGRATE" => true,
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        "BLESS" => crate::commands::bless::is_write(cmd),
         "SCRIPT" if cmd.len() >= 2 => {
             let sub = cmd[1];
             matches!(

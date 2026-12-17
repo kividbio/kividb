@@ -7110,6 +7110,91 @@ fn atomic_slot_migration_moves_vector_sets_and_series_whole() {
     check_moved(&mut d, &k);
 }
 
+/// An atomic slot migration carries the keys kept out of eviction (`BLESS`)
+/// with their mark, and the others without one.
+#[test]
+fn atomic_slot_migration_carries_the_bless_mark() {
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = key_in(0..=1000, "bless");
+    let k = |name: &str| format!("{{{tag}}}:{name}");
+    let mut s = src.conn();
+    for name in ["kept", "plain", "list"] {
+        if name == "list" {
+            assert_eq!(s.cmd(&["RPUSH", &k(name), "a", "b"]).int(), 2);
+        } else {
+            assert!(s.cmd(&["SET", &k(name), "v"]).is_ok());
+        }
+    }
+    assert_eq!(s.cmd(&["BLESS", "SET", &k("kept"), "NO-EVICT"]).int(), 1);
+    assert_eq!(s.cmd(&["BLESS", "SET", &k("list"), "NO-EVICT"]).int(), 1);
+
+    let task_id = dst
+        .conn()
+        .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "1000"])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_import_completed(dst, &task_id);
+
+    let mut d = dst.conn();
+    let flags = |d: &mut Conn, name: &str| -> Vec<String> {
+        d.cmd(&["BLESS", "GET", &k(name)])
+            .array()
+            .iter()
+            .map(Resp::text)
+            .collect()
+    };
+    assert_eq!(flags(&mut d, "kept"), ["NO-EVICT"]);
+    assert_eq!(flags(&mut d, "list"), ["NO-EVICT"]);
+    assert!(flags(&mut d, "plain").is_empty());
+    let stats = d.cmd(&["INFO", "stats"]).text();
+    assert_eq!(info_field(&stats, "blessed_keys").as_deref(), Some("2"));
+}
+
+/// `BLESS SCAN` returns the keys of the slots this node serves, as Redis
+/// does: a marked key a node holds in a slot it is importing is left out
+/// until the slot is its own.
+#[test]
+fn bless_scan_returns_the_keys_of_served_slots() {
+    let (nodes, ranges) = form_cluster(2);
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let (a_id, b_id) = (a.id(), b.id());
+    let tag = key_in(ranges[0].0..=ranges[0].1, "blessscan");
+    let slot = slot_of(&tag).to_string();
+    let key = format!("{{{tag}}}:k");
+    let mut ca = a.conn();
+    let mut cb = b.conn();
+    assert!(ca.cmd(&["SET", &key, "v"]).is_ok());
+    assert!(
+        cb.cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &a_id])
+            .is_ok()
+    );
+    assert!(
+        ca.cmd(&["CLUSTER", "SETSLOT", &slot, "MIGRATING", &b_id])
+            .is_ok()
+    );
+    let b_port = b.port.to_string();
+    assert!(
+        ca.cmd(&["MIGRATE", "127.0.0.1", &b_port, &key, "0", "5000"])
+            .is_ok()
+    );
+    assert!(cb.cmd(&["ASKING"]).is_ok());
+    assert_eq!(cb.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).int(), 1);
+    let scanned = |c: &mut Conn| -> Vec<String> {
+        let reply = c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "1000"]);
+        reply.array()[1].array().iter().map(Resp::text).collect()
+    };
+    assert!(scanned(&mut cb).is_empty(), "a slot being imported");
+    for node in [&mut ca, &mut cb] {
+        assert!(
+            node.cmd(&["CLUSTER", "SETSLOT", &slot, "NODE", &b_id])
+                .is_ok()
+        );
+    }
+    assert_eq!(scanned(&mut cb), std::slice::from_ref(&key));
+    assert!(scanned(&mut ca).is_empty());
+}
+
 /// A slot left open by a reshard that stopped part way, with keys on both
 /// sides, is closed by the commands `redis-cli --cluster fix` sends, and
 /// every key reads back (#295). Fix picks the node with the most keys as

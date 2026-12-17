@@ -23,7 +23,7 @@
 
 mod common;
 
-use kividb::snapshot::load_redis_rdb_from;
+use kividb::snapshot::{load_redis_rdb_from, load_redis_rdb_marked};
 use kividb::types::KiviDBValue;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -141,6 +141,10 @@ fn a_redis_8_12_2_file_loads_whole() {
         assert_eq!(got.next_insert, array["next"].as_u64().unwrap(), "{key}");
     }
     assert!(matches!(&db["blessed"], KiviDBValue::String(v) if &v[..] == b"v"));
+    // Kept out of eviction (0xF1): the mark is on that key alone.
+    let (_, blessed) = load_redis_rdb_marked(FILE).unwrap();
+    let marked: Vec<&[u8]> = blessed.iter().flatten().map(|k| k.as_ref()).collect();
+    assert_eq!(marked, [&b"blessed"[..]]);
 }
 
 // A file cut short anywhere is refused, and a `DUMP` payload with any byte
@@ -380,6 +384,17 @@ fn bit_commands_answer_on_loaded_8_12_bitmaps_as_redis_does() {
         );
     }
     assert_eq!(c.cmds(&["GET", "blessed"]).text(), "v");
+    assert_blessed(&mut c);
+}
+
+/// The fixture's key `blessed` (opcode 0xF1) is kept out of eviction, and
+/// no other key is.
+fn assert_blessed(c: &mut Conn) {
+    assert_eq!(
+        c.cmds(&["BLESS", "GET", "blessed"]),
+        Reply::Array(vec![Reply::Bulk(b"NO-EVICT".to_vec())])
+    );
+    assert_eq!(c.cmds(&["BLESS", "GET", "plain"]), Reply::Array(Vec::new()));
 }
 
 // `RESTORE` of what Redis 8.12.2 `DUMP`ed: each value as the file has it.
@@ -475,6 +490,7 @@ fn replica_follows_an_8_12_master(io_model: &str) {
         format!("{}3", "v".repeat(70))
     );
     assert_eq!(c.cmds(&["ARGET", "arr:mixed", "1"]).text(), "3.5");
+    assert_blessed(&mut c);
     // The stream: each key as the master had it.
     let keys = want["stream"].as_object().unwrap();
     assert!(keys.len() >= 15);

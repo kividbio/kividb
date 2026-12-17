@@ -2,8 +2,8 @@
 
 KiviDB 1.3.0 aims to behave like **Redis 8.10** for every command it
 implements; the commands Redis 8.12 adds are tracked in
-[#1108](https://github.com/kividbio/kividb/issues/1108); `ZMOVE`, `BZMOVE` and
-`ZMOVEMEMBER` are in.
+[#1108](https://github.com/kividbio/kividb/issues/1108); `ZMOVE`, `BZMOVE`,
+`ZMOVEMEMBER` and `BLESS` are in.
 This page sums up where it stands and where it differs. The details are in
 other files:
 
@@ -352,8 +352,8 @@ other files:
   naming the key. A hash made from a template (`HIMPORT`, or
   `hash-min-template-entries`) comes across as a plain hash, an array
   (`ARSET`) as an array with its next insert position, and a key Redis
-  keeps from eviction (`BLESS ... NO-EVICT`) as a plain key, with a warning
-  in the log that counts them. Both of the first two can take far more
+  keeps from eviction (`BLESS ... NO-EVICT`) with its mark, as KiviDB has
+  `BLESS` too. Both of the first two can take far more
   memory here than in Redis: a roaring bitmap takes its whole length as a
   string (one bit set at offset 4,000,000,000 is 500 MB), and each template
   hash keeps its own copy of the template's field names. A `RESTORE` of a

@@ -88,6 +88,15 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ("BITRANGEINTARRAY", false, &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
+    ("BLESS|CLEAR", false, &[
+        Spec { flags: "RW", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
+    ("BLESS|GET", false, &[
+        Spec { flags: "RO", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
+    ("BLESS|SET", false, &[
+        Spec { flags: "RW", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
     ("BLMOVE", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
         Spec { flags: "RW insert", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },

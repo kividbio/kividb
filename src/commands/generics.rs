@@ -988,25 +988,30 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // keep its place (`vector::renamed`).
             crate::vector::renaming(ctx.index_store, db, &src);
             // Read + remove from src, with its time to live
-            let (value, expiry) = {
+            let (value, expiry, blessed) = {
                 let shard = store::get_shard(db_ref, &src);
                 let mut map = write_lock!(shard);
                 match map.remove(src.as_slice()) {
                     Some(v) => {
                         let expiry = v.expires();
-                        (v.into_value(), expiry)
+                        let blessed = v.blessed();
+                        (v.into_value(), expiry, blessed)
                     }
                     None => return Some(resp_error("ERR no such key")),
                 }
             };
 
             // Write to dst, the time to live going with the value: the one
-            // dst had, if any, goes.
+            // dst had, if any, goes. So does whether it is kept out of
+            // eviction (`BLESS`): dst is as src was, as in Redis.
             let series = matches!(value, KiviDBValue::TimeSeries(_));
             {
                 let shard = store::get_shard(db_ref, &dst);
                 let mut map = write_lock!(shard);
                 map.insert_expiring(&*dst, value, expiry);
+                if map.is_blessed(&*dst).unwrap_or(false) != blessed {
+                    map.set_blessed(&*dst, blessed);
+                }
             }
             if series {
                 crate::commands::ts::renamed(ctx, &src, &dst);
@@ -1029,11 +1034,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let db_ref = &ctx.store[db];
 
             // Check src exists
-            let (src_value, expiry) = {
+            let (src_value, expiry, blessed) = {
                 let shard = store::get_shard(db_ref, &src);
                 let map = read_lock!(shard);
                 match map.get_expiring(src.as_slice()) {
-                    Some((v, expiry)) => (v.to_value(), expiry),
+                    Some((v, expiry)) => (
+                        v.to_value(),
+                        expiry,
+                        map.is_blessed(src.as_slice()).unwrap_or(false),
+                    ),
                     None => return Some(resp_error("ERR no such key")),
                 }
             };
@@ -1057,7 +1066,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let series = matches!(src_value, KiviDBValue::TimeSeries(_));
             {
                 let shard = store::get_shard(db_ref, &dst);
-                write_lock!(shard).insert_expiring(&*dst, src_value, expiry);
+                let mut map = write_lock!(shard);
+                map.insert_expiring(&*dst, src_value, expiry);
+                // Kept out of eviction if src was (`BLESS`), as in Redis.
+                if blessed {
+                    map.set_blessed(&*dst, true);
+                }
             }
             if series {
                 crate::commands::ts::renamed(ctx, &src, &dst);
@@ -1118,7 +1132,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
 
             // Read source value, and its time to live
-            let (value, expiry) = {
+            let (value, expiry, blessed) = {
                 let db_ref = &ctx.store[src_db];
                 let shard = store::get_shard(db_ref, &src_key);
                 let map = read_lock!(shard);
@@ -1127,7 +1141,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     // value. See `deep_clone`.
                     Some((v, expiry)) => {
                         crate::stats::record_hit();
-                        (v.deep_clone(), expiry)
+                        let blessed = map.is_blessed(src_key.as_slice()).unwrap_or(false);
+                        (v.deep_clone(), expiry, blessed)
                     }
                     None => {
                         crate::stats::record_miss();
@@ -1152,9 +1167,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Write to destination, with the source's time to live (the
             // key replaced may have had one: the copy has the source's, or
             // none).
+            // The copy is kept out of eviction if the source is (`BLESS`),
+            // and only then, as in Redis.
             {
                 let shard = store::get_shard(dst_db_ref, &dst_key);
-                write_lock!(shard).insert_expiring(&*dst_key, value, expiry);
+                let mut map = write_lock!(shard);
+                map.insert_expiring(&*dst_key, value, expiry);
+                if map.is_blessed(dst_key.as_slice()).unwrap_or(false) != blessed {
+                    map.set_blessed(dst_key.as_slice(), blessed);
+                }
             }
             notify(ctx.pubsub, dst_db, KS_GENERIC, "copy_to", &dst_key);
             Some(resp_integer(1))
