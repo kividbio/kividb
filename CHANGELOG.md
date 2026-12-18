@@ -116,6 +116,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   can take part of the other worker's remaining shards. Empty databases
   need no capture thread under the write gate. The snapshot format stays
   the same.
+- **Disk snapshots can capture a large packed list in parallel.** With
+  at least four capture workers, a packed list of 131,072 or more
+  elements can use multiple workers. Workers divide the elements as
+  evenly as whole chunks allow, including after removals. List order
+  and the snapshot format stay the same. With at least four slots all
+  scanning shards, each worker can hold the first four 1 MiB buffers
+  of ordinary packed lists while filling a fifth, within the existing
+  spill budget.
 - **Disk snapshots can capture one large sorted set in parallel.** With
   at least two capture workers, a sorted set of 131,072 or more members
   can use more than one worker. Ranges are written in rank order, including

@@ -953,6 +953,15 @@ pub fn write_kdb_entry(
     write_kdb_value(w, value)
 }
 
+fn write_list(out: &mut impl Write, list: &ListValues) -> io::Result<()> {
+    out.write_all(&[TAG_LIST])?;
+    out.write_all(&(list.len() as u32).to_le_bytes())?;
+    for item in list.iter() {
+        write_bytes(out, &item)?;
+    }
+    Ok(())
+}
+
 /// One value as an entry lays it out after its key: a type tag, then the
 /// value's own encoding.
 pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) -> io::Result<()> {
@@ -962,15 +971,7 @@ pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) ->
             write_bytes(w, &bytes)?;
         }
 
-        ValueRef::List(arc) => {
-            w.write_all(&[TAG_LIST])?;
-            let inner = arc.read();
-            // u32 element count
-            w.write_all(&(inner.len() as u32).to_le_bytes())?;
-            for item in inner.iter() {
-                write_bytes(w, &item)?;
-            }
-        }
+        ValueRef::List(arc) => write_list(w, &arc.read())?,
 
         ValueRef::Hash(arc) => {
             w.write_all(&[TAG_HASH])?;
@@ -6488,14 +6489,18 @@ impl Write for CapturedBuf {
 }
 
 /// The parts a capture for `dump.kdb` lays the values that are not strings
-/// out in (#825): each, once full, goes to a writer thread that writes it to
-/// a spill file, and is copied from there into the dump as it is written.
+/// out in (#825). A writer thread writes them in order to a spill file.
+/// The snapshot copies them into the dump as it is written.
 const SPILL_PART: usize = 1 << 20;
 
 /// How many full parts a capture thread may have waiting for its writer,
 /// besides the one it fills and the one being written: 8 MiB a capture
 /// thread while the disk keeps up, at most 64 MiB a save.
 const SPILL_QUEUE: usize = 6;
+
+/// Start the writer before the initial batch can occupy the entire queue.
+/// Ordinary packed lists can then reuse buffers while the scan continues.
+const LIST_FIRST_BATCH: usize = 5;
 
 /// Where and in what parts a capture for `dump.kdb` spills.
 #[derive(Clone)]
@@ -6584,6 +6589,7 @@ fn write_spill(
     cancel: Arc<std::sync::atomic::AtomicBool>,
     parts: std::sync::mpsc::Receiver<Vec<u8>>,
     back: std::sync::mpsc::Sender<Vec<u8>>,
+    yield_after_first: bool,
 ) -> io::Result<SpillFile> {
     use std::sync::atomic::Ordering;
     if let Some(stalled) = &spill.stalled {
@@ -6611,6 +6617,12 @@ fn write_spill(
         part.clear();
         // Once the capture is over nobody takes it: it is freed here.
         let _ = back.send(part);
+        // A batch of ordinary list buffers can start several writers
+        // while the shard workers still need CPU time. Return one buffer
+        // for reuse before giving runnable peers a chance to finish.
+        if yield_after_first && hashes.len() == 1 {
+            std::thread::yield_now();
+        }
     }
     Ok(SpillFile { file, hashes })
 }
@@ -6624,7 +6636,7 @@ struct SpillWriter {
 }
 
 impl SpillWriter {
-    fn start(spill: &Spill, index: usize) -> io::Result<Self> {
+    fn start(spill: &Spill, index: usize, yield_after_first: bool) -> io::Result<Self> {
         use crate::cpus::BuilderExt as _;
         let (parts, received) = std::sync::mpsc::sync_channel(spill.queue);
         let (back, returned) = std::sync::mpsc::channel();
@@ -6632,7 +6644,7 @@ impl SpillWriter {
         let (theirs, stop) = (spill.clone(), cancel.clone());
         let thread = std::thread::Builder::new()
             .name(format!("kividb-spill-{index}"))
-            .spawn_released(move || write_spill(theirs, stop, received, back))?;
+            .spawn_released(move || write_spill(theirs, stop, received, back, yield_after_first))?;
         Ok(Self {
             parts: Some(parts),
             back: returned,
@@ -6708,10 +6720,11 @@ impl SpillStream {
         spill: &Spill,
         index: usize,
         part: Vec<u8>,
+        yield_after_first: bool,
     ) -> io::Result<Result<Piece, Vec<u8>>> {
         use std::sync::mpsc::TrySendError;
         if self.writer.is_none() {
-            self.writer = Some(SpillWriter::start(spill, index)?);
+            self.writer = Some(SpillWriter::start(spill, index, yield_after_first)?);
         }
         let len = part.len();
         let to = self
@@ -6934,20 +6947,20 @@ fn give_back(file: &File, offset: u64, len: usize) {
 /// What a capture thread lays the values that are not strings out in.
 /// Without a [`Spill`] (a full sync's or a backup's image, made in memory
 /// anyway), one buffer that grows as a `Vec` does, counted as it grows, as
-/// a [`CapturedBuf`] is. With one, parts of [`Spill::part`], each sent to
-/// the thread's spill writer as it fills. It runs with writes held, so it
-/// never waits for the disk: when the writer is behind (the queue is full),
-/// a part is held in memory, as without a spill, and sent once there is
-/// room again.
+/// a [`CapturedBuf`] is. With one, send parts of [`Spill::part`] in order.
+/// Parts can wait in memory before the first send for packed lists or
+/// while the writer is behind. The capture need not wait for the disk.
 struct SpillingBuf<'a> {
     spill: Option<(&'a Spill, usize, &'a mut SpillStream)>,
     /// The part being filled: no buffer until the first byte. What a write
     /// that fits in it costs is a copy and a comparison, as a `Vec`'s.
     current: Vec<u8>,
     pieces: Vec<Piece>,
-    /// The pieces held because the writer was behind, oldest first.
+    /// Held pieces awaiting the first send or room in the queue, oldest first.
     waiting: VecDeque<usize>,
-    /// What those take (#848); without a spill, what `current` takes.
+    /// Batch the first ordinary list parts while the shard workers are busy.
+    batch_list: bool,
+    /// Bytes held in `waiting` (#848), or in `current` without a spill.
     counted: crate::memory_use::NotCounted,
 }
 
@@ -6958,25 +6971,31 @@ impl<'a> SpillingBuf<'a> {
             current: Vec::new(),
             pieces: Vec::new(),
             waiting: VecDeque::new(),
+            batch_list: false,
             counted: crate::memory_use::NotCounted::default(),
         }
     }
 
-    /// The full part is sent, after the parts held before it; it is held
-    /// too if the writer is behind.
-    fn ship(&mut self) -> io::Result<()> {
+    /// Send the oldest held part first. Keep the current part if gathering
+    /// the initial batch or if the queue is full.
+    fn ship(&mut self, batch_list: bool) -> io::Result<()> {
         let Some((spill, index, stream)) = &mut self.spill else {
             return Ok(());
         };
         let (spill, index) = (*spill, *index);
         let full = std::mem::take(&mut self.current);
-        while let Some(&at) = self.waiting.front() {
+        // Delay only the first send. Leave a slot for the current part.
+        // The normal held-piece accounting covers the buffered prefix.
+        let gather = batch_list
+            && stream.writer.is_none()
+            && self.waiting.len() + 1 < spill.queue.min(LIST_FIRST_BATCH);
+        while !gather && let Some(&at) = self.waiting.front() {
             let Piece::Held(bytes) =
                 std::mem::replace(&mut self.pieces[at], Piece::Held(Vec::new()))
             else {
                 unreachable!("only held pieces wait");
             };
-            match stream.send(spill, index, bytes)? {
+            match stream.send(spill, index, bytes, batch_list)? {
                 Ok(piece) => {
                     self.pieces[at] = piece;
                     self.waiting.pop_front();
@@ -6991,8 +7010,8 @@ impl<'a> SpillingBuf<'a> {
                 }
             }
         }
-        let sent = if self.waiting.is_empty() {
-            stream.send(spill, index, full)?
+        let sent = if !gather && self.waiting.is_empty() {
+            stream.send(spill, index, full, false)?
         } else {
             Err(full)
         };
@@ -7020,8 +7039,9 @@ impl<'a> SpillingBuf<'a> {
             if self.current.capacity() > 0 {
                 stream.spare = Some(std::mem::take(&mut self.current));
             }
-        } else if spilling {
-            self.ship()?;
+        } else if spilling || !self.waiting.is_empty() {
+            // A list may have filled several parts without starting a writer.
+            self.ship(false)?;
         } else {
             // Less than a part, and nothing spilled yet: kept in memory, as
             // without a spill, rather than a writer started for it.
@@ -7077,7 +7097,7 @@ impl SpillingBuf<'_> {
             let (now, rest) = data.split_at(room);
             self.current.extend_from_slice(now);
             data = rest;
-            self.ship()?;
+            self.ship(self.batch_list)?;
             if let Some((spill, _, stream)) = &mut self.spill {
                 self.current = stream.buffer(spill);
             }
@@ -7325,8 +7345,13 @@ fn freeze_with_threads(
                     let share = share.map(|share| (share, shards.as_slice()));
                     scope.spawn_released(move || {
                         let started = std::time::Instant::now();
-                        let captured =
-                            capture_slot(run, out, failed, split.then_some(scanning), share);
+                        let captured = capture_slot(
+                            run,
+                            out,
+                            failed,
+                            split.then_some((scanning, threads)),
+                            share,
+                        );
                         if captured.is_err() {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -7474,18 +7499,18 @@ fn capture_slot(
     run: &[&store::Shard],
     out: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
-    scanning: Option<&std::sync::atomic::AtomicUsize>,
+    team: Option<(&std::sync::atomic::AtomicUsize, usize)>,
     share: Option<(&ShardShare, &[&store::Shard])>,
 ) -> io::Result<(FrozenPart, Option<FrozenPart>)> {
-    let (scanning, spill, slot, stream) = match (scanning, out) {
-        (Some(scanning), Some((spill, slot, stream))) => (scanning, spill, slot, stream),
-        (_, out) => return capture_run(run, out, failed, false, None).map(|part| (part, None)),
+    let ((scanning, _), (spill, slot, stream)) = match (team, out) {
+        (Some(team), Some(out)) => (team, out),
+        (_, out) => return capture_run(run, out, failed, None, None).map(|part| (part, None)),
     };
     let mut part = capture_run(
         run,
         Some((spill, slot, stream)),
         failed,
-        true,
+        team,
         share.map(|(ranges, _)| &ranges.0[slot]),
     )?;
     scanning.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -7505,7 +7530,7 @@ fn capture_slot(
                 &shards[tail],
                 Some((spill, slot, stream)),
                 failed,
-                true,
+                team,
                 None,
             )?;
             return Ok((part, Some(suffix)));
@@ -7520,9 +7545,17 @@ fn capture_run(
     run: &[&store::Shard],
     spill: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
-    split: bool,
+    team: Option<(&std::sync::atomic::AtomicUsize, usize)>,
     remaining: Option<&parking_lot::Mutex<std::ops::Range<usize>>>,
 ) -> std::io::Result<FrozenPart> {
+    let slots = team.map_or(1, |(_, slots)| slots);
+    let split = slots > 1;
+    // Sample once per run. Rounding up the shards per run can leave
+    // fewer runs than slots. With a slot free, start the writer right
+    // away even if every actual run is still scanning.
+    let all_slots_scanning = team.is_some_and(|(scanning, slots)| {
+        slots >= 4 && scanning.load(std::sync::atomic::Ordering::Relaxed) == slots
+    });
     let mut deferred = Vec::new();
     let mut strings = Vec::new();
     let mut encoded = SpillingBuf::new(spill);
@@ -7568,6 +7601,18 @@ fn capture_run(
                             &mut encoded,
                             &mut deferred,
                         )?;
+                    } else if split && let ValueRef::List(list) = other {
+                        let guard = list.read();
+                        encoded.batch_list = all_slots_scanning && guard.is_packed();
+                        large_collection::list(
+                            &entry,
+                            &guard,
+                            &mut encoded,
+                            &mut deferred,
+                            slots,
+                            failed,
+                        )?;
+                        encoded.batch_list = false;
                     } else if split && let ValueRef::Hash(hash) = other {
                         large_collection::hash(&entry, &hash.read(), &mut encoded, &mut deferred)?;
                     } else {
@@ -11974,7 +12019,7 @@ mod spill_tests {
                     run,
                     Some((&config, slot, &mut stream)),
                     &failed,
-                    Some(&scanning),
+                    Some((&scanning, 2)),
                     Some((&ranges, &shards)),
                 )
                 .unwrap();
@@ -12065,6 +12110,355 @@ mod spill_tests {
         KiviDBValue::SortedSet(Arc::new(parking_lot::RwLock::new(set)))
     }
 
+    fn packed_sequence(n: usize, plain: bool) -> KiviDBValue {
+        let mut list = ListValues::new();
+        for i in 0..n {
+            match i % 509 {
+                0 => list.push_back(&[]),
+                1 => list.push_back(&[0xff; 128]),
+                2 => list.push_back(&[0; 127]),
+                _ => list.push_back(&i.to_le_bytes()),
+            }
+        }
+        if plain {
+            assert!(list.set(0, &[1; 2048]));
+            assert!(!list.is_packed());
+        } else if n > 1000 {
+            // Leave both edges and an interior chunk only partly full.
+            list.push_front(b"head");
+            assert!(list.insert(n / 2, b"middle"));
+            list.retain_range(0, n);
+            assert_eq!(list.len(), n);
+            assert!(list.is_packed());
+        }
+        KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)))
+    }
+
+    #[test]
+    fn list_ranges_match_serial_at_threshold_and_after_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        for (n, plain, expected) in [
+            (64, false, 1),
+            (131_071, false, 1),
+            (131_072, false, 2),
+            (196_609, false, 3),
+            (131_073, true, 1),
+        ] {
+            let store = store::new_store(1);
+            let db = HashMap::from([(Key::from(&b"q"[..]), packed_sequence(n, plain))]);
+            restore_into_store(vec![db], &store);
+            assert_eq!(assert_same_capture(&store, &spill, 5), expected);
+            if n == 131_072 {
+                assert_eq!(assert_same_capture(&store, &spill, 2), 1);
+                assert_eq!(assert_same_capture(&store, &spill, 3), 1);
+                assert_eq!(assert_same_capture(&store, &spill, 4), 2);
+            }
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn list_parts_start_the_writer_at_the_first_batch_or_a_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        for (queue, list, full, sent) in [
+            (SPILL_QUEUE, true, 4, 0),
+            (SPILL_QUEUE, true, 5, 5),
+            (SPILL_QUEUE, true, 6, 6),
+            (SPILL_QUEUE, true, 7, 7),
+            (SPILL_QUEUE, false, 1, 1),
+            (2, true, 2, 2),
+            (1, true, 1, 1),
+        ] {
+            let spill = Spill {
+                part: 257,
+                queue,
+                ..spill(dir.path())
+            };
+            let mut streams = [SpillStream::default()];
+            let mut out = SpillingBuf::new(Some((&spill, 0, &mut streams[0])));
+            out.batch_list = list;
+            let input: Vec<_> = (0..full * spill.part + 17).map(|n| n as u8).collect();
+            out.write_all(&input).unwrap();
+            assert_eq!(out.spill.as_ref().unwrap().2.sent, sent);
+            assert_eq!(out.waiting.len(), full - sent);
+            assert_eq!(out.counted.bytes(), out.waiting.len() * spill.part);
+            out.end_piece().unwrap();
+            assert!(out.waiting.is_empty());
+            assert!(out.spill.as_ref().unwrap().2.writer.is_some());
+            assert_eq!(out.counted.bytes(), 0);
+            out.write_all(b"tail").unwrap();
+            let (encoded, mut counted) = out.finish().unwrap();
+            streams[0].captured(&spill);
+            let mut bytes = Vec::new();
+            encoded
+                .write_to(&mut bytes, &mut streams, &mut counted, &mut Vec::new())
+                .unwrap();
+            assert_eq!(&bytes[..input.len()], input);
+            assert_eq!(&bytes[input.len()..], b"tail");
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn another_type_flushes_the_pending_list_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill {
+            part: 113,
+            queue: SPILL_QUEUE,
+            ..spill(dir.path())
+        };
+        for full in [1, LIST_FIRST_BATCH - 1] {
+            let mut streams = [SpillStream::default()];
+            let mut out = SpillingBuf::new(Some((&spill, 0, &mut streams[0])));
+            let prefix = vec![1; full * spill.part + 1];
+            out.batch_list = true;
+            out.write_all(&prefix).unwrap();
+            assert!(!out.waiting.is_empty());
+            out.batch_list = false;
+            let suffix = vec![2; spill.part];
+            out.write_all(&suffix).unwrap();
+            assert!(out.waiting.is_empty());
+            assert_eq!(out.counted.bytes(), 0);
+            let (encoded, mut counted) = out.finish().unwrap();
+            streams[0].captured(&spill);
+            let mut bytes = Vec::new();
+            encoded
+                .write_to(&mut bytes, &mut streams, &mut counted, &mut Vec::new())
+                .unwrap();
+            assert_eq!(bytes, [prefix, suffix].concat());
+            assert_eq!(counted.bytes(), 0);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_slow_writer_keeps_the_batched_list_tail_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let spill = Spill {
+            part: 113,
+            queue: SPILL_QUEUE,
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let mut streams = [SpillStream::default()];
+        let mut out = SpillingBuf::new(Some((&spill, 0, &mut streams[0])));
+        out.batch_list = true;
+        let data: Vec<_> = (0..spill.part * 11 + 5).map(|i| (i % 251) as u8).collect();
+        out.write_all(&data).unwrap();
+        let (encoded, mut counted) = out.finish().unwrap();
+        streams[0].captured(&spill);
+        assert_eq!(streams[0].sent, spill.queue);
+        assert_eq!(counted.bytes(), (12 - spill.queue) * spill.part);
+        stalled.store(false, Ordering::Release);
+        let mut bytes = Vec::new();
+        encoded
+            .write_to(&mut bytes, &mut streams, &mut counted, &mut Vec::new())
+            .unwrap();
+        assert_eq!(bytes, data);
+        assert_eq!(counted.bytes(), 0);
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn batched_lists_and_an_intervening_hash_match_serial_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Spill {
+            part: 257,
+            queue: SPILL_QUEUE,
+            ..spill(dir.path())
+        };
+        // One key per shard fixes their order. A short first list leaves
+        // parts for the hash to flush, a longer one fills the first batch.
+        for n in [32, 128] {
+            let store = store::new_store(1);
+            let values = [
+                packed_sequence(n, false),
+                hash("k", &"v".repeat(2 * config.part)),
+                packed_sequence(65, false),
+                packed_sequence(257, false),
+            ];
+            let db = values
+                .into_iter()
+                .enumerate()
+                .map(|(shard, value)| {
+                    let key = (0..)
+                        .map(|i| format!("key:{i}"))
+                        .find(|k| store::shard_index(store[0].len(), k) == shard)
+                        .unwrap();
+                    (Key::from(key.as_bytes()), value)
+                })
+                .collect();
+            restore_into_store(vec![db], &store);
+            let run: Vec<_> = store[0][..4].iter().collect();
+            let capture = |scanners, slots| {
+                let scanning = std::sync::atomic::AtomicUsize::new(scanners);
+                let mut stream = SpillStream::default();
+                let (mut part, suffix) = capture_slot(
+                    &run,
+                    Some((&config, 0, &mut stream)),
+                    &AtomicBool::new(false),
+                    (scanners > 0).then_some((&scanning, slots)),
+                    None,
+                )
+                .unwrap();
+                assert!(suffix.is_none() && part.deferred.is_empty());
+                assert!(stream.sent >= LIST_FIRST_BATCH);
+                stream.captured(&config);
+                let mut bytes = Vec::new();
+                part.encoded
+                    .write_to(
+                        &mut bytes,
+                        &mut [stream],
+                        &mut part.counted,
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
+                bytes
+            };
+            let serial = capture(0, 1);
+            assert_eq!(capture(4, 4), serial);
+            assert_eq!(capture(4, 5), serial);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn list_ranges_follow_item_counts_after_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let width = crate::packed_list::CHUNK_ENTRIES;
+        for sparse_head in [true, false] {
+            let mut list = ListValues::new();
+            // Leave just over half a chunk so adjacent chunks cannot merge.
+            for i in 0..(8192 * width) {
+                if (i < 4096 * width) == sparse_head && i % width > width / 2 {
+                    list.push_back(b"remove");
+                } else {
+                    list.push_back(&i.to_le_bytes());
+                }
+            }
+            assert_eq!(list.remove_matching(b"remove", 0), 4096 * (width / 2 - 1));
+            let packed = list.as_packed().unwrap();
+            assert_eq!(packed.chunk_count(), 8192);
+            for workers in 2..=4 {
+                for j in 1..workers {
+                    let at = list.len() * j / workers;
+                    let end = packed.nearest_chunk_boundary(at);
+                    let items: usize = (0..end).map(|k| packed.chunk_size(k).0).sum();
+                    assert!(items.abs_diff(at) <= width / 2);
+                }
+            }
+            let store = store::new_store(1);
+            let value = KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)));
+            restore_into_store(vec![HashMap::from([(Key::from("list"), value)])], &store);
+            assert_eq!(assert_same_capture(&store, &config, 8), 4);
+        }
+    }
+
+    #[test]
+    fn small_lists_cross_spill_boundaries_without_deferral() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let db = [1, 63, 64, 65, 8_192]
+            .into_iter()
+            .map(|n| {
+                (
+                    Key::from(format!("list:{n}").as_bytes()),
+                    packed_sequence(n, false),
+                )
+            })
+            .collect();
+        restore_into_store(vec![db], &store);
+        let config = Spill {
+            part: 257,
+            ..spill(dir.path())
+        };
+        for slots in [2, 3, 4] {
+            assert_eq!(assert_same_capture(&store, &config, slots), 1);
+        }
+        let bad = spill(&dir.path().join("missing"));
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 3, true)
+            .and_then(FrozenDataset::into_payload);
+        assert!(result.is_err());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn list_hash_and_rank_jobs_share_slots_across_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(2);
+        let key = Key::from(&b"sequence"[..]);
+        let mut first = HashMap::from([
+            (key.clone(), packed_sequence(131_073, false)),
+            (Key::from(&b"ranks"[..]), big_zset(131_072, true)),
+            (Key::from(&b"fields"[..]), big_hash(65_536)),
+            (Key::from(&b"short"[..]), packed_sequence(128, false)),
+        ]);
+        for i in 0..64 {
+            first.insert(Key::from(format!("small:{i}").as_bytes()), hash("f", "v"));
+        }
+        let second = HashMap::from([(key.clone(), packed_sequence(196_609, false))]);
+        restore_into_store(vec![first, second], &store);
+        restore_expiries_into_store(
+            vec![
+                HashMap::from([(key, unix_ms_now() + 3_600_000)]),
+                HashMap::new(),
+            ],
+            &store,
+        );
+        let spill = spill(dir.path());
+        assert_eq!(assert_same_capture(&store, &spill, 2), 2);
+        assert_eq!(assert_same_capture(&store, &spill, 4), 3);
+        let serial = freeze_with_threads(&store, None, true, None, 4, true).unwrap();
+        assert_eq!(serial.worker_times.len(), 1);
+        let nested = {
+            let _write = crate::write_gate::enter();
+            let cut = crate::write_gate::cut();
+            assert!(cut.is_none());
+            freeze_disk_at_cut(&store, None, cut.as_ref()).unwrap()
+        };
+        assert_eq!(nested.worker_times.len(), 1);
+        assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_list_survives_stalled_spill_and_releases_on_error() {
+        let store = store::new_store(1);
+        let db = HashMap::from([(Key::from(&b"one"[..]), packed_sequence(131_072, false))]);
+        restore_into_store(vec![db], &store);
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let slow = Spill {
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 4, true);
+        stalled.store(false, Ordering::Release);
+        let frozen = frozen.unwrap();
+        assert_eq!(frozen.worker_times.len(), 2);
+        assert!(pieces(&frozen, 0).any(|p| matches!(p, Piece::Held(_))));
+        for slot in 0..2 {
+            assert!(
+                pieces(&frozen, 0)
+                    .any(|p| matches!(p, Piece::Spilled { stream, .. } if *stream == slot))
+            );
+        }
+        assert!(frozen.into_payload().unwrap() == kept(&store));
+        let bad = spill(&dir.path().join("missing"));
+        assert!(
+            freeze_with_threads(&store, None, true, Some(&bad), 4, true)
+                .and_then(FrozenDataset::into_payload)
+                .is_err()
+        );
+        assert_eq!(assert_same_capture(&store, &spill(dir.path()), 4), 2);
+        assert_eq!(listing(dir.path()), 0);
+    }
+
     #[test]
     fn split_sorted_set_matches_serial_through_score_ties() {
         let dir = tempfile::tempdir().unwrap();
@@ -12094,7 +12488,10 @@ mod spill_tests {
             table.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
         }
         assert!(table.table().is_some());
-        let marked: [(&[u8], KiviDBValue, u8); 5] = [
+        let marked: [(&[u8], KiviDBValue, u8); 8] = [
+            (b"list:large", packed_sequence(131_072, false), TAG_LIST),
+            (b"list:small", packed_sequence(48, false), TAG_LIST),
+            (b"list:plain", packed_sequence(20, true), TAG_LIST),
             (b"zset:large", big_zset(131_072, false), TAG_SORTEDSET),
             (b"zset:small", big_zset(20, false), TAG_SORTEDSET),
             (b"hash:large", big_hash(131_072), TAG_HASH),
@@ -12117,7 +12514,7 @@ mod spill_tests {
         db.insert(Key::from(&b"hash:plain"[..]), big_hash(131_072));
         restore_into_store(vec![db], &store);
         let keys: Vec<_> = tags.iter().map(|(k, _)| Key::from(k.as_slice())).collect();
-        assert_eq!(restore_blessed_into_store(vec![keys], &store), 5);
+        assert_eq!(restore_blessed_into_store(vec![keys], &store), tags.len());
         assert!(assert_same_capture(&store, &spill, 5) > 1);
         let image = freeze_with_threads(&store, None, true, Some(&spill), 5, true)
             .unwrap()
@@ -12143,7 +12540,10 @@ mod spill_tests {
         assert_eq!(back, want);
         let fresh = store::new_store(1);
         restore_into_store(loaded.dbs, &fresh);
-        assert_eq!(restore_blessed_into_store(loaded.blessed, &fresh), 5);
+        assert_eq!(
+            restore_blessed_into_store(loaded.blessed, &fresh),
+            want.len()
+        );
         assert_eq!(listing(dir.path()), 0);
     }
 
@@ -12415,7 +12815,7 @@ mod spill_tests {
             &[&store[0][shard]],
             Some((&config, 0, &mut streams[0])),
             &failed,
-            Some(&scanning),
+            Some((&scanning, 2)),
             None,
         )
         .unwrap();
@@ -12465,13 +12865,14 @@ mod spill_tests {
         let mut names = (0u32..)
             .map(|i| format!("key:{i}"))
             .filter(|key| store::shard_index(store[0].len(), key) == 0);
-        for i in 0..5 {
+        for i in 0..6 {
             let key = Key::from(names.next().unwrap().as_bytes());
             db.insert(
                 key,
                 match i {
                     0 => big_hash(131_072),
                     2 => big_hash(65_537),
+                    3 => packed_sequence(131_073, false),
                     _ => big_zset(131_073, true),
                 },
             );
@@ -12486,20 +12887,21 @@ mod spill_tests {
         let run = [&store[0][0]];
         let failed = AtomicBool::new(false);
         // Simulate the last worker and a worker whose peer is still scanning.
-        let capture = |scanners| {
+        let capture = |scanners, slots| {
             let scanning = std::sync::atomic::AtomicUsize::new(scanners);
-            let mut streams = [SpillStream::default(), SpillStream::default()];
+            let mut streams: Vec<_> = (0..slots).map(|_| SpillStream::default()).collect();
             let (mut part, _) = capture_slot(
                 &run,
                 Some((&config, 0, &mut streams[0])),
                 &failed,
-                (scanners > 0).then_some(&scanning),
+                (scanners > 0).then_some((&scanning, slots)),
                 None,
             )
             .unwrap();
             let early = part.deferred.iter().filter(|item| item.is_ready()).count();
-            assert_eq!(early, if scanners == 2 { 4 } else { 0 });
-            assert_eq!(part.deferred.len(), if scanners == 0 { 0 } else { 5 });
+            let keys = if slots >= 4 { 6 } else { 5 };
+            assert_eq!(early, if scanners == 2 { keys - 1 } else { 0 });
+            assert_eq!(part.deferred.len(), if scanners == 0 { 0 } else { keys });
             let mut encoded = [part.encoded];
             if !part.deferred.is_empty() {
                 large_collection::finish(
@@ -12523,9 +12925,11 @@ mod spill_tests {
                 .unwrap();
             bytes
         };
-        let expected = capture(0);
-        assert!(capture(1) == expected);
-        assert!(capture(2) == expected);
+        let expected = capture(0, 1);
+        for slots in [2, 3, 4] {
+            assert!(capture(1, slots) == expected);
+            assert!(capture(2, slots) == expected);
+        }
         assert_eq!(listing(dir.path()), 0);
     }
 

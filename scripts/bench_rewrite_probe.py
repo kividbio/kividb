@@ -106,7 +106,7 @@ def load(client, kind, members, buckets):
             raise RuntimeError("failed loading background keys")
     if buckets == "skew":
         # Four large keys on one shard worker. The other has the same
-        # member count in 32 keys below either split threshold.
+        # member count in 32 keys below the split threshold.
         collections(client, kind, members, 4, 0)
         collections(client, kind, members, 32, 1)
     elif buckets in ("first", "second"):
@@ -118,11 +118,17 @@ def load(client, kind, members, buckets):
 
 
 def collections(client, kind, members, buckets, chunk=None):
-    command = "HSET" if kind == "hash" else "ZADD"
+    command = {"hash": "HSET", "zset": "ZADD", "list": "RPUSH"}[kind]
     for bucket in range(buckets):
         key = f"c{bucket}" if chunk is None else chunk_key(chunk, bucket)
         start, end = (members * i // buckets for i in (bucket, bucket + 1))
         for first in range(start, end, 512):
+            if kind == "list":
+                stop = min(first + 512, end)
+                items = [f"{i:064x}" for i in range(first, stop)]
+                if int(client.cmd(command, key, *items)) != stop - start:
+                    raise RuntimeError("incomplete RPUSH")
+                continue
             args = []
             for i in range(first, min(first + 512, end)):
                 name = f"m{i:016x}"
@@ -226,7 +232,9 @@ def trial(binary, kind, members, buckets, databases=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
-    parser.add_argument("--cores", type=int, choices=(2, 4, 8), default=4)
+    parser.add_argument("--cores", type=int, choices=(2, 3, 4, 8), default=4)
+    parser.add_argument("--kind", choices=("hash", "zset", "list"),
+                        help="run one collection type (default: hash and zset)")
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--skew", action="store_true",
                         help="four large keys opposite 32 smaller keys on two CPUs")
@@ -260,7 +268,8 @@ def main():
         layouts = ("skew",)
     elif args.one_sided:
         layouts = ("first", "second")
-    for kind in ("hash", "zset"):
+    kinds = (args.kind,) if args.kind else ("hash", "zset")
+    for kind in kinds:
         for buckets in layouts:
             members = args.members
             if args.skew:
