@@ -65,6 +65,18 @@ Docker images are on Docker Hub and the GitHub Container Registry (`ghcr.io/kivi
 tagged `v1.3.0`, `1.3` and `latest`; they are distroless (no shell). The data lives in
 `/home/kividb`: without a volume there, it is lost when the container is removed or recreated.
 
+**GitHub Actions**, to test against KiviDB in CI (a Linux runner with Docker):
+
+```yaml
+steps:
+  - uses: kividbio/kividb@master   # the latest release, on localhost:6379
+    with:
+      variant: full                # Lua scripting; leave out for the default image
+```
+
+From the next release on, each release tag carries the action too: `kividbio/kividb@v1.3.1`
+starts 1.3.1. The inputs (`version`, `variant`, `port`, `args`) are in [action.yml](action.yml).
+
 The apt and dnf repositories are signed with the key
 `6492 17DE 0F7F D7DB 3D7B  AC3A E21D 8F6E DDE5 F489`; check it before you install.
 [docs/INSTALL.md](docs/INSTALL.md) has how to check it, what the packages install, upgrades
