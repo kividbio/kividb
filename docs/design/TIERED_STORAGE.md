@@ -104,7 +104,11 @@ not change. Instead:
 3. When the handler returns, the runner looks at that field. Set: the
    reply is dropped, nothing is propagated, the command's keys (from its
    key specs, `src/keyspec.rs`) are promoted, and the command runs again
-   from the start. Not set: nothing else happens.
+   from the start. Not set: nothing else happens. The promoted keys stay
+   pinned in memory until that command has run again, so one more run
+   serves every key the first run met; a command that reaches further
+   keys through a value (`SORT … BY`, an undeclared key of a script) can
+   meet another one, and each round pins what it promoted.
 
 Step 3 relies on a rule the code already keeps: a command that finds a
 value of another type changes nothing before it says so. Replication
@@ -165,7 +169,9 @@ keys. Two refinements, both inside the same mechanism:
 - **`GET`, `MGET`, `GETRANGE`, `STRLEN` of a string on disk** may reply
   from the record and leave the key on disk when its access word says it
   is not coming into use (first read after demotion). A second read
-  within the policy's window promotes.
+  within the policy's window promotes. The bytes of such a reply count
+  against the client's output buffer limit before the read is admitted,
+  so replies from records are bounded like any other reply.
 - **Promotion is refused while memory is over the limit and nothing can be
   demoted in time**; the read is then served from the record (strings) or
   waits (collections).
