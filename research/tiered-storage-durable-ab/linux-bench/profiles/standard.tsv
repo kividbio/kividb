@@ -1,0 +1,63 @@
+# contract value producers depth group root_ms bg_flush_mib queue [rate]   (queue 0 = producers x depth; rate 0 or absent = closed loop)
+# Core grid: three contracts x value size x concurrency, group 64, a root every second.
+bsync1 128 1 1 1 1000 0 0
+bgroup 128 1 1 64 1000 0 0
+ab 128 1 1 64 1000 0 0
+bsync1 128 16 1 1 1000 0 0
+bgroup 128 16 1 64 1000 0 0
+ab 128 16 1 64 1000 0 0
+bsync1 128 64 1 1 1000 0 0
+bgroup 128 64 1 64 1000 0 0
+ab 128 64 1 64 1000 0 0
+bsync1 1024 1 1 1 1000 0 0
+bgroup 1024 1 1 64 1000 0 0
+ab 1024 1 1 64 1000 0 0
+bsync1 1024 16 1 1 1000 0 0
+bgroup 1024 16 1 64 1000 0 0
+ab 1024 16 1 64 1000 0 0
+bsync1 1024 64 1 1 1000 0 0
+bgroup 1024 64 1 64 1000 0 0
+ab 1024 64 1 64 1000 0 0
+bsync1 4096 1 1 1 1000 0 0
+bgroup 4096 1 1 64 1000 0 0
+ab 4096 1 1 64 1000 0 0
+bsync1 4096 16 1 1 1000 0 0
+bgroup 4096 16 1 64 1000 0 0
+ab 4096 16 1 64 1000 0 0
+bsync1 4096 64 1 1 1000 0 0
+bgroup 4096 64 1 64 1000 0 0
+ab 4096 64 1 64 1000 0 0
+# Large values.
+bsync1 16384 16 1 1 1000 0 0
+bgroup 16384 16 1 64 1000 0 0
+ab 16384 16 1 64 1000 0 0
+# A+B with a background flush bounding unsynced bytes.
+ab 1024 1 1 64 1000 64 0
+ab 1024 16 1 64 1000 64 0
+ab 1024 64 1 64 1000 64 0
+ab 4096 16 1 64 1000 64 0
+# Batch size.
+bgroup 1024 16 1 8 1000 0 0
+ab 1024 16 1 8 1000 0 0
+bgroup 1024 16 1 256 1000 0 0
+ab 1024 16 1 256 1000 0 0
+# Root (checkpoint) interval.
+bsync1 1024 16 1 1 100 0 0
+bgroup 1024 16 1 64 100 0 0
+ab 1024 16 1 64 100 0 0
+bsync1 1024 16 1 1 10000 0 0
+bgroup 1024 16 1 64 10000 0 0
+ab 1024 16 1 64 10000 0 0
+# Backpressure: 8 outstanding appends per producer, a queue of 32.
+bsync1 1024 16 8 1 1000 0 32
+bgroup 1024 16 8 64 1000 0 32
+ab 1024 16 8 64 1000 0 32
+# Equal offered load (open loop) at two rates, all four configurations.
+bsync1 1024 16 8 1 1000 0 0 1000
+bgroup 1024 16 8 64 1000 0 0 1000
+ab 1024 16 8 64 1000 0 0 1000
+ab 1024 16 8 64 1000 64 0 1000
+bsync1 1024 64 8 1 1000 0 0 20000
+bgroup 1024 64 8 64 1000 0 0 20000
+ab 1024 64 8 64 1000 0 0 20000
+ab 1024 64 8 64 1000 64 0 20000
