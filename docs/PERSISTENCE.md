@@ -95,6 +95,33 @@ If a checkpoint is stopped part way (a crash, a kill), the previous log is
 kept as `appendonly.aof.prev`. At the next start it is replayed, and then
 the new log, on top of the snapshot the checkpoint started from.
 
+The log is turned over in two renames, each on disk before the next step.
+Before writes are held, the checkpoint writes and syncs the new, empty log
+as `appendonly.aof.rewrite.tmp`, moves `appendonly.aof` to
+`appendonly.aof.prev` and syncs the directory; the server goes on appending
+to the same file under its new name. At the turn-over the new log takes the
+name `appendonly.aof`, the one rename made with the log locked, and the
+directory is synced again before any write in the new log is reported
+synced. However a checkpoint stops, a power failure included, every log the
+dataset on disk goes on from is under one of those three names.
+
+From the move to the turn-over, which takes as long as the capture of the
+dataset, the log is `appendonly.aof.prev` and there is no `appendonly.aof`:
+a copy of the data directory made then (a backup of the files, not a
+`BGSAVE` or `BACKUP`) must take `appendonly.aof.prev` with `dump.kdb`, or it
+holds the dump without the writes since. A checkpoint that fails before its
+turn-over gives the log its name back; should that rename fail, the server
+goes on writing to `appendonly.aof.prev` (`aof_current_size` in `INFO`
+gives its size), a start replays it as the old log of a checkpoint that did
+not finish, and the next checkpoint turns the log over from there.
+
+A start that finds `appendonly.aof` on a later save number than the one on
+disk, with no `appendonly.aof.prev` beside it, stops, and says what to do
+(see [ERRORS.md](ERRORS.md)). With no save number on disk (no
+`dump.kdb.gen`), it stops only when there is no dump either: `dump.kdb` and
+`appendonly.aof` copied without `dump.kdb.gen`, as a restore leaves them,
+load as they are.
+
 ### The old log is complete before the new one is replayed
 
 The old log's last writes and the new log's first ones reach the disk
