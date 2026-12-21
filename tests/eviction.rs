@@ -1718,15 +1718,26 @@ fn writes_during_an_aof_rewrite_evict_nothing_that_fits() {
 /// took, `used_memory - mem_not_counted_for_evict` (what `maxmemory` is
 /// measured against, and what monitoring and autoscalers read) was high by
 /// the size of the encoded collections. Here the capture is held once it
-/// has laid everything out (`snapshot-captured`), with a list of about
-/// 36 MB in the dataset: the two numbers have moved together, and once the
-/// snapshot is written nothing is left uncounted. A capture for `dump.kdb`
-/// hands the list to its spill writer 1 MiB at a time (#825), so what it
-/// holds is its 8 MiB of buffers, not the list over (`snapshot-spill-waits`:
-/// a full buffer waits for the writer rather than being held, so that the
-/// bound does not depend on the disk).
+/// has laid everything out (`snapshot-captured`). The two numbers move
+/// together and once the snapshot is written nothing stays uncounted.
+/// Each spill writer has an 8 MiB buffer budget (#825). Wait for room in
+/// its queue to make that bound independent of disk speed.
 #[test]
 fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
+    // Roughly 30 MB but below the split threshold, even on a large machine.
+    check_list_capture_memory(120, 250, 1);
+}
+
+#[test]
+fn a_split_list_stays_within_the_capture_workers_buffer_budget() {
+    // This one list can use up to four workers. Its 60 MB of payload
+    // exceeds even their combined budget, catching a full extra copy.
+    let slots = kividb::cpus::available_parallelism().map_or(1, |n| n.get().min(8));
+    let workers = if slots < 4 { 1 } else { slots.div_ceil(2) };
+    check_list_capture_memory(300, 200, workers as i64);
+}
+
+fn check_list_capture_memory(batches: i64, width: usize, workers: i64) {
     let dir = tempfile::tempdir().unwrap().keep();
     let server = Server::start_in_env(
         dir,
@@ -1737,8 +1748,8 @@ fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
         )],
     );
     let mut c = server.conn();
-    let element = "e".repeat(100);
-    for batch in 1..=300 {
+    let element = "e".repeat(width);
+    for batch in 1..=batches {
         let mut args = vec!["RPUSH", "big"];
         args.extend(std::iter::repeat_n(element.as_str(), 1000));
         assert_eq!(c.cmd(&args).i(), batch * 1000);
@@ -1757,10 +1768,10 @@ fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
     let not_counted = c.not_counted();
     let counted = used - not_counted;
     // What the capture holds is in `used_memory` and in the other number:
-    // its spill buffers, at most 8 MiB (#825).
+    // its spill buffers, at most 8 MiB per worker (#825).
     assert!(
-        (MB..=8 * MB + 64 * KB).contains(&not_counted),
-        "the capture holds up to 8 MiB of the list: {not_counted} bytes are not counted"
+        (MB..=workers * 8 * MB + 64 * KB).contains(&not_counted),
+        "{not_counted} bytes excluded from eviction for {workers} capture workers"
     );
     // What is counted is what it was: the list, once, and no more than a
     // little besides. Before, it read the encoded list over.
@@ -1781,7 +1792,7 @@ fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(c.cmd(&["LLEN", "big"]).i(), 300_000);
+    assert_eq!(c.cmd(&["LLEN", "big"]).i(), batches * 1000);
 }
 
 /// The document order section of a snapshot (an index's documents' keys,

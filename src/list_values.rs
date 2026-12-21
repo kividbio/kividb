@@ -84,6 +84,13 @@ impl ListValues {
         }
     }
 
+    pub(crate) fn as_packed(&self) -> Option<&packed_list::PackedList> {
+        match &self.repr {
+            Repr::Packed(packed) => Some(packed),
+            Repr::Plain(_) => None,
+        }
+    }
+
     /// Whether the elements are packed in chunks.
     #[inline]
     pub fn is_packed(&self) -> bool {

@@ -57,13 +57,23 @@ What a snapshot adds to memory while it is written: strings are only held
 (a string written over or deleted meanwhile is freed once it has been
 written), but the other values (lists, sets, sorted sets, hashes, streams)
 change in place, so they are laid out when the dataset is captured, with
-writes held. Each capture thread lays them out in 1 MiB buffers and hands
-each one, once full, to a writer thread that writes it to a spill file in
-the data directory; the snapshot copies them into `dump.kdb` as it is
-written. A capture thread does not wait for that writer: when the disk is
-behind, a full buffer stays in memory until the writer has room, so the
-disk's speed adds nothing to the time writes are held, and a save holds
-about 8 MiB a capture thread while the disk keeps up (#825). For 20,000
+writes held. Each capture thread lays them out in 1 MiB buffers. Its
+writer thread writes them to a spill file in the data directory. The
+snapshot copies them into `dump.kdb` as it is written. With at least four
+slots, a worker that starts while all slots are scanning shards can
+batch the first buffers of ordinary packed lists. If the shards form
+fewer runs than there are slots, the writer starts on the first spill.
+Once per slot per save, before its writer starts, a slot can hold up to
+four full 1 MiB buffers plus the one being filled. All five count in
+`mem_not_counted_for_evict`. If a full batch starts the writer, the
+writer returns one buffer for reuse and yields once to other runnable
+threads. It never waits for a scanner. An encoded run ending or a value
+of another type filling a buffer also flushes the pending parts.
+The same buffers then enter the existing six-buffer queue in order.
+
+A capture thread does not wait for its writer. When the disk falls behind,
+a full buffer stays in memory until the writer has room. A save holds
+about 8 MiB per capture thread while the disk keeps up (#825). For 20,000
 sorted sets of 800 members (a 480 MB dump), a save under a writer adds
 12 MiB to the server's `Pss` (1.2.2: 461 MiB; suite 47 of `benchmarks/1.3.0/regressions`). There
 is one spill file a capture
@@ -554,21 +564,29 @@ shards (rounded up). At most one such transfer takes place per database.
 The original shard order is preserved in the file.
 
 During disk capture with the write gate closed, a hash with at least
-65,536 fields or a sorted set with at least 131,072 members can use more
-than one slot. One read lock covers each collection. Workers encode
-disjoint ranges of hash table groups or sorted set ranks. The server
-assembles those ranges in their original order, preserving ties and the
-order of fields even during a hash table resize.
+65,536 fields, a sorted set with at least 131,072 members or a packed list
+with at least 131,072 elements can use more than one slot. One read lock
+covers each collection. Workers split hash tables by group, sorted sets
+by rank and lists at the chunk boundaries nearest to equal element
+counts. This keeps the element counts balanced when removals leave
+many partial chunks at one end. Each chunk stays with one worker.
+The server assembles the ranges in traversal order, preserving list
+order, score ties and even the field order of a resizing hash table.
 
 A shard worker with several large keys can encode whole keys while peers
 still scan their shards. It leaves keys large enough for three or more
 ranges to the shared batch. Each remaining collection in a batch gets
 one slot first. To leave CPU time for spill writers, the server normally
-adds ranges only up to half the slots (rounded up, at least two). A lone
-hash can use one extra slot if that still leaves a slot for I/O and at
-least 65,536 fields per range. Both passes share the same worker limit
-and spill files. Packed collections, in-memory captures and saves nested
-inside a write keep their original path.
+adds ranges only up to half the slots, rounded up. Splitting a list
+requires at least four slots, since each encoder can keep a spill
+writer busy. With two or three slots the shard workers encode their
+own lists directly. Lists on different workers can still run together.
+A single hash or sorted set can use both slots on two CPUs.
+On larger machines a lone hash can use one extra
+slot if that still leaves a slot for I/O and at least 65,536 fields
+per range. Both passes share the same worker limit and spill files.
+Plain lists, packed hashes and packed sorted sets keep their original
+path, as do in-memory captures and saves nested inside a write.
 
 To compare one large hash or sorted set with the same members spread across
 many keys, build with `cargo build --release` and run
@@ -581,11 +599,15 @@ through the first poll that observes completion. Peak RSS covers the server's
 whole lifetime, including loading. Each layout reports three trials and
 their per-column medians by default.
 
+Pass `--kind list` to compare one packed list with the same number of
+64-byte elements spread over many lists. Use `--kind hash` or
+`--kind zset` to run only one of the two default types.
+
 Use `--cores 2 --skew` to put four large keys on one shard worker and
 the same number of fields or members across 32 smaller keys on the other.
-Each side has 262,144 hash fields or 524,288 sorted set members. This
-layout measures how much of the work overlaps while the second worker
-is still scanning.
+Each side has 262,144 fields for hashes or 524,288 items for lists and
+sorted sets. This layout measures how much work overlaps while the
+second worker is still scanning.
 
 Use `--cores 2 --one-sided` to put all 32 collections (8,192 items each)
 in the first half of the shards, then repeat in the second half. Background

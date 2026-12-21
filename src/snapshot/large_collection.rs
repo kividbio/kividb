@@ -1,4 +1,4 @@
-//! One worker and spill budget for hashes and sorted sets. With the write
+//! One worker and spill budget for hashes, lists and sorted sets. With the write
 //! gate closed, a shard worker pins the entry and records its place in the
 //! image. One read guard covers the header and every range of that entry.
 
@@ -47,6 +47,68 @@ pub(super) fn sorted_set(
     defer(entry, out, pending)
 }
 
+pub(super) fn list(
+    entry: &store::EntryView<'_>,
+    list: &ListValues,
+    out: &mut SpillingBuf<'_>,
+    pending: &mut Vec<Pending>,
+    slots: usize,
+    failed: &AtomicBool,
+) -> io::Result<()> {
+    let Some(packed) = list.as_packed() else {
+        write_key(out, entry.key())?;
+        write_blessed(out, entry.blessed())?;
+        return write_list(out, list);
+    };
+    // A split starts two encoders and can keep two spill writers busy.
+    // On smaller teams let the shard worker finish the list in place.
+    if slots >= 4 && list.len() >= 2 * MEMBERS_PER_WORKER {
+        return defer(entry, out, pending);
+    }
+    write_key(out, entry.key())?;
+    write_blessed(out, entry.blessed())?;
+    out.write_all(&[TAG_LIST])?;
+    out.write_all(&(list.len() as u32).to_le_bytes())?;
+    let n = write_chunks(out, packed, 0..packed.chunk_count(), failed)?;
+    debug_assert_eq!(n, list.len());
+    Ok(())
+}
+
+/// Use the same packed walk for ordinary lists and deferred ranges.
+/// Stop the walk on the first spill error or cancellation.
+fn write_chunks(
+    out: &mut SpillingBuf<'_>,
+    list: &crate::packed_list::PackedList,
+    range: Range<usize>,
+    failed: &AtomicBool,
+) -> io::Result<usize> {
+    let mut n = 0usize;
+    for index in range {
+        check(failed)?;
+        let (count, bytes) = list.chunk_size(index);
+        // Frame bytes already cover every payload. Allow another four
+        // bytes per element for the on-disk lengths. If the whole chunk
+        // fits, no element in it can grow the buffer or trigger a spill.
+        let buf = &mut out.current;
+        if bytes + 4 * count <= buf.capacity() - buf.len() {
+            list.for_each_in_chunk(index, |item| {
+                buf.extend_from_slice(&(item.len() as u32).to_le_bytes());
+                buf.extend_from_slice(item);
+                true
+            });
+        } else {
+            let mut result = Ok(());
+            list.for_each_in_chunk(index, |item| {
+                result = write_bytes(out, item);
+                result.is_ok()
+            });
+            result?;
+        }
+        n += count;
+    }
+    Ok(n)
+}
+
 pub(super) fn hash(
     entry: &store::EntryView<'_>,
     fields: &HashFields,
@@ -73,6 +135,7 @@ pub(super) fn hash(
 
 enum Guard<'a> {
     Hash(RwLockReadGuard<'a, HashFields>),
+    List(RwLockReadGuard<'a, ListValues>),
     SortedSet(RwLockReadGuard<'a, SortedSetInner>),
 }
 
@@ -88,6 +151,7 @@ fn acquire(item: &Pending, wait: bool) -> io::Result<Option<Guard<'_>>> {
     }
     match item.entry.value() {
         ValueRef::Hash(hash) => Ok(read(hash, wait).map(Guard::Hash)),
+        ValueRef::List(list) => Ok(read(list, wait).map(Guard::List)),
         ValueRef::SortedSet(set) => Ok(read(set, wait).map(Guard::SortedSet)),
         _ => Err(io::Error::other("expected a held collection")),
     }
@@ -103,10 +167,16 @@ fn check(failed: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
+fn packed(list: &ListValues) -> io::Result<&crate::packed_list::PackedList> {
+    list.as_packed()
+        .ok_or_else(|| io::Error::other("expected a held packed list"))
+}
+
 impl Guard<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Hash(h) => h.len(),
+            Self::List(list) => list.len(),
             Self::SortedSet(z) => z.len(),
         }
     }
@@ -114,7 +184,7 @@ impl Guard<'_> {
     fn min_per_worker(&self) -> usize {
         match self {
             Self::Hash(_) => FIELDS_PER_WORKER,
-            Self::SortedSet(_) => MEMBERS_PER_WORKER,
+            Self::List(_) | Self::SortedSet(_) => MEMBERS_PER_WORKER,
         }
     }
 
@@ -124,6 +194,8 @@ impl Guard<'_> {
                 .table()
                 .map(|t| t.snapshot_groups())
                 .ok_or_else(|| io::Error::other("expected a held hash table")),
+            // Split only between chunks, even after edits leave partial ones.
+            Self::List(list) => Ok(packed(list)?.chunk_count()),
             Self::SortedSet(z) => Ok(z.len()),
         }
     }
@@ -142,6 +214,7 @@ impl Guard<'_> {
             write_blessed(out, blessed)?;
             let tag = match self {
                 Self::Hash(_) => TAG_HASH,
+                Self::List(_) => TAG_LIST,
                 Self::SortedSet(_) => TAG_SORTEDSET,
             };
             out.write_all(&[tag])?;
@@ -162,6 +235,7 @@ impl Guard<'_> {
                     Ok::<_, io::Error>(())
                 })?;
             }
+            Self::List(list) => return write_chunks(out, packed(list)?, range, failed),
             Self::SortedSet(set) => {
                 // Seek once per range, preserving the member order of ties.
                 for (member, score) in set.ranks(range.start, range.end) {
@@ -251,10 +325,22 @@ fn batch(
     }
     let mut jobs = Vec::with_capacity(streams.len());
     for (i, &workers) in widths.iter().enumerate() {
-        let extent = guards[i].extent()?;
-        let edge = |j| extent / workers * j + extent % workers * j / workers;
-        for j in 0..workers {
-            jobs.push((i, j == 0, edge(j)..edge(j + 1)));
+        let guard = &guards[i];
+        let extent = guard.extent()?;
+        let mut start = 0;
+        for j in 1..=workers {
+            let edge = |n: usize| n / workers * j + n % workers * j / workers;
+            // Edits can leave many partial chunks at one end. Aim for
+            // equal item counts, rounding each cut to a whole chunk.
+            let end = if j == workers {
+                extent
+            } else if let Guard::List(list) = guard {
+                packed(list)?.nearest_chunk_boundary(edge(list.len()))
+            } else {
+                edge(extent)
+            };
+            jobs.push((i, j == 1, start..end));
+            start = end;
         }
     }
     if times.len() < jobs.len() {
