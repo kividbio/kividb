@@ -6304,8 +6304,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             // Synchronous role change: on return this node is a read-only
             // replica of `host:port`, whether or not that master answers.
-            crate::replication::replica_client::ReplicaStarter::from_ctx(ctx)
-                .start(host.to_string(), port);
+            // Inside `EXEC`, refused while a full sync is putting a dataset
+            // in place (see `ReplicaStarter::start_from_command`).
+            if let Err(why) = crate::replication::replica_client::ReplicaStarter::from_ctx(ctx)
+                .start_from_command(host.to_string(), port)
+            {
+                return Some(resp_error(&format!("ERR {why}")));
+            }
 
             Some(resp_simple("OK"))
         }

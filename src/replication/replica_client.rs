@@ -145,6 +145,29 @@ impl ReplicaStarter {
     /// started from places that have no runtime at all.
     pub fn start(&self, host: String, port: u16) {
         let generation = self.repl_state.begin_replication_epoch();
+        self.start_from(generation, host, port);
+    }
+
+    /// [`Self::start`] for `REPLICAOF host port`. Inside a write of this
+    /// thread (`EXEC`) the epoch is claimed only if `dataset_commit` is free
+    /// within a moment (`ReplState::dataset_commit_for_command`): a full
+    /// sync putting a dataset in place holds it while it cuts through the
+    /// write gate, and that cut waits for this write to end. `Err` then,
+    /// nothing changed.
+    pub fn start_from_command(&self, host: String, port: u16) -> Result<(), String> {
+        let commit = self.repl_state.dataset_commit_for_command()?;
+        self.start_holding(commit, host, port);
+        Ok(())
+    }
+
+    /// [`Self::start`] with `dataset_commit` already held by the caller
+    /// (`commit`, from `ReplState::dataset_commit_for_command`).
+    pub fn start_holding(&self, commit: parking_lot::MutexGuard<'_, ()>, host: String, port: u16) {
+        let generation = self.repl_state.begin_replication_epoch_holding(commit);
+        self.start_from(generation, host, port);
+    }
+
+    fn start_from(&self, generation: u64, host: String, port: u16) {
         self.repl_state.set_master_addr(&host, port);
         self.repl_state.become_slave();
         self.repl_state.set_link_state(LinkState::Connect);
@@ -1217,6 +1240,7 @@ async fn run_replication_session(
         if let Some(why) = repl_state.cluster_promoting() {
             return Err(SessionError::TakingOver(why.to_string()));
         }
+        crate::aof::failpoint("full-sync-commit");
         let local_keys = count_keys(store);
         let is_kdb = crate::snapshot::blocks::is_kdb(&rdb_bytes);
         if crate::snapshot::blocks::is_compressed(&rdb_bytes) {

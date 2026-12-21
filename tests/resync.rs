@@ -6094,3 +6094,419 @@ fn a_replica_continued_while_its_aof_is_turned_on_stays_connected() {
         assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
     }
 }
+
+// ── Role changes inside EXEC while a full sync or a save holds its locks ────
+
+/// Sends Sentinel's promotion, `MULTI`, `REPLICAOF NO ONE`, `CONFIG REWRITE`,
+/// `CLIENT KILL TYPE normal`, `EXEC`, up to `EXEC`, whose reply is left to
+/// be read. Each reply is waited for 15 seconds at most.
+fn send_promotion_in_exec(replica: &Server) -> Conn {
+    let mut tx = replica.conn();
+    tx.writer
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    assert!(tx.cmd(&["MULTI"]).ok());
+    assert_eq!(tx.cmd(&["REPLICAOF", "NO", "ONE"]).s(), "QUEUED");
+    assert_eq!(tx.cmd(&["CONFIG", "REWRITE"]).s(), "QUEUED");
+    assert_eq!(tx.cmd(&["CLIENT", "KILL", "TYPE", "normal"]).s(), "QUEUED");
+    send(&mut tx, &["EXEC"]);
+    tx
+}
+
+/// `MULTI`, `args`, `EXEC` on `node`: the replies of `EXEC`, each waited for
+/// 15 seconds at most.
+fn in_exec(node: &Server, args: &[&str]) -> V {
+    let mut tx = node.conn();
+    tx.writer
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    assert!(tx.cmd(&["MULTI"]).ok());
+    assert_eq!(tx.cmd(args).s(), "QUEUED");
+    tx.cmd(&["EXEC"])
+}
+
+/// While a promotion asked for inside `EXEC` waits for a full sync or a
+/// save: the node reports itself a master, and refuses writes and `WAIT`.
+fn promotion_waits(replica: &Server, io: &str) {
+    let mut r = replica.conn();
+    assert_eq!(r.info("replication", "role"), "master", "{io}");
+    assert_eq!(r.cmd(&["ROLE"]).arr()[0].s(), "master", "{io}");
+    let set = r.cmd(&["SET", "early", "1"]);
+    assert!(
+        matches!(&set, V::Err(e) if e.starts_with("READONLY")),
+        "{io}: {set:?}"
+    );
+    assert!(
+        matches!(r.cmd(&["WAIT", "0", "0"]), V::Err(_)),
+        "{io}: WAIT on a node that is not a master yet"
+    );
+}
+
+/// After a promotion asked for inside `EXEC`: the node answers, becomes a
+/// master that takes writes, and its config file names no master.
+fn promoted_and_serving(replica: &Server, io: &str) {
+    let mut r = replica.conn();
+    assert_eq!(r.cmd(&["PING"]).s(), "PONG", "{io}");
+    wait_until("the promotion to complete", || {
+        r.info("replication", "role") == "master" && r.cmd(&["SET", "after", "1"]).ok()
+    });
+    let conf = std::fs::read_to_string(replica.dir.join("kividb.conf")).unwrap_or_default();
+    assert!(
+        !conf
+            .lines()
+            .any(|l| l.starts_with("replicaof ") || l.starts_with("slaveof ")),
+        "{io}: the rewritten config names a master:\n{conf}"
+    );
+}
+
+/// A promotion inside `EXEC` (as Sentinel sends it) while a full sync holds
+/// `dataset_commit`, which it holds as it cuts through the write gate: `EXEC`
+/// answers while the full sync still holds it, the full sync completes, and
+/// the promotion completes after it, as a promotion outside `EXEC` waits for
+/// it. Nothing the old master is sent after `EXEC` reaches the node.
+#[test]
+fn a_promotion_in_exec_during_a_full_sync_completes_after_it() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+        let replica = Server::start_with_env(
+            &["--io-model", io],
+            &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")],
+        );
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        let held = replica.dir.join("failpoint.full-sync-commit.1");
+        wait_until("the full sync to hold dataset_commit", || held.exists());
+        let mut tx = send_promotion_in_exec(&replica);
+        let replies = tx.read();
+        assert!(replies.arr()[0].ok(), "{io}: {replies:?}");
+        assert!(held.exists(), "{io}: EXEC answered with the full sync held");
+        promotion_waits(&replica, io);
+        assert!(m.cmd(&["SET", "late", "1"]).ok());
+        std::fs::remove_file(&held).unwrap();
+        promoted_and_serving(&replica, io);
+        // The full sync went first: its dataset, then the write above.
+        let mut r = replica.conn();
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 1001, "{io}");
+        assert_eq!(r.cmd(&["GET", "late"]), V::Nil, "{io}");
+    }
+}
+
+/// `REPLICAOF host port` inside `EXEC` while a full sync holds
+/// `dataset_commit`: refused, the node left as it was, and `EXEC` answers.
+#[test]
+fn replicaof_in_exec_during_a_full_sync_is_refused() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let other = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+        let replica = Server::start_with_env(
+            &["--io-model", io],
+            &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")],
+        );
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        let held = replica.dir.join("failpoint.full-sync-commit.1");
+        wait_until("the full sync to hold dataset_commit", || held.exists());
+        let replies = in_exec(
+            &replica,
+            &["REPLICAOF", "127.0.0.1", &other.port.to_string()],
+        );
+        assert!(
+            matches!(&replies.arr()[0], V::Err(e) if e.contains("full sync")),
+            "{io}: {replies:?}"
+        );
+        std::fs::remove_file(&held).unwrap();
+        wait_link_up(&mut r);
+        assert_eq!(
+            r.info("replication", "master_port"),
+            master.port.to_string(),
+            "{io}"
+        );
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 1000, "{io}");
+    }
+}
+
+/// A promotion inside `EXEC` (as Sentinel sends it) while a save on the
+/// replica holds the applier's lock, which it holds as it cuts through the
+/// write gate: `EXEC` answers while the save still holds it, the save
+/// completes, and so does the promotion. Nothing the old master is sent
+/// after `EXEC` reaches the node.
+#[test]
+fn a_promotion_in_exec_during_a_save_completes_after_it() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+        let master_port = master.port.to_string();
+        let replica = Server::start_with_env(
+            &["--io-model", io, "--replicaof", "127.0.0.1", &master_port],
+            &[("KIVIDB_TEST_FAILPOINTS", "save-applying")],
+        );
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert!(m.cmd(&["SET", "streamed", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let held = replica.dir.join("failpoint.save-applying.1");
+        assert!(!held.exists(), "{io}");
+        assert!(!matches!(r.cmd(&["BGSAVE"]), V::Err(_)), "{io}");
+        wait_until("the save to hold the applier's lock", || held.exists());
+        let mut tx = send_promotion_in_exec(&replica);
+        let replies = tx.read();
+        assert!(replies.arr()[0].ok(), "{io}: {replies:?}");
+        assert!(held.exists(), "{io}: EXEC answered with the save held");
+        promotion_waits(&replica, io);
+        assert!(m.cmd(&["SET", "late", "1"]).ok());
+        std::fs::remove_file(&held).unwrap();
+        promoted_and_serving(&replica, io);
+        let mut r = replica.conn();
+        assert_eq!(r.cmd(&["GET", "streamed"]).s(), "1", "{io}");
+        assert_eq!(r.cmd(&["GET", "late"]), V::Nil, "{io}");
+    }
+}
+
+// ── The same in cluster mode ─────────────────────────────────────────────────
+
+impl Server {
+    /// A node with `cluster-enabled yes`, on a port whose cluster bus port
+    /// (`+10000`) is free too.
+    fn start_cluster_node(io: &str, env: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let args: Vec<String> = ["--io-model", io, "--cluster-enabled", "yes"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let port = loop {
+            let port = free_port();
+            if port < 20_000 && port_is_free(port + 10_000) {
+                break port;
+            }
+        };
+        let (child, mut c, port) =
+            start_verified(|port| kividb_with(&dir, port, &args, &env), port);
+        assert_eq!(c.cmd(&["PING"]).s(), "PONG");
+        Server {
+            port,
+            dir,
+            child,
+            args,
+            env,
+        }
+    }
+}
+
+/// A cluster of a master that holds every slot and 1000 keys, and a node
+/// started with `env` that is made its replica (`CLUSTER REPLICATE`). The
+/// master's node id comes third.
+fn cluster_master_and_replica(io: &str, env: &[(&str, &str)]) -> (Server, Server, String) {
+    let master = Server::start_cluster_node(io, &[]);
+    let mut m = master.conn();
+    assert!(m.cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]).ok());
+    assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+    let master_id = m.cmd(&["CLUSTER", "MYID"]).s().to_string();
+    let replica = Server::start_cluster_node(io, env);
+    let mut r = replica.conn();
+    assert!(
+        r.cmd(&["CLUSTER", "MEET", "127.0.0.1", &master.port.to_string()])
+            .ok()
+    );
+    wait_until("the replica to know its master", || {
+        matches!(r.cmd(&["CLUSTER", "NODES"]), V::Str(nodes)
+            if nodes.lines().any(|l| l.starts_with(&master_id)))
+    });
+    let replicate = r.cmd(&["CLUSTER", "REPLICATE", &master_id]);
+    assert!(replicate.ok(), "{io}: {replicate:?}");
+    (master, replica, master_id)
+}
+
+/// Whether `node`'s own row in `CLUSTER NODES` has it a replica.
+fn cluster_replica(node: &Server) -> bool {
+    match node.conn().cmd(&["CLUSTER", "NODES"]) {
+        V::Str(nodes) => nodes
+            .lines()
+            .find(|l| l.contains("myself"))
+            .is_some_and(|l| l.split(' ').nth(2).is_some_and(|f| f.contains("slave"))),
+        other => panic!("CLUSTER NODES: {other:?}"),
+    }
+}
+
+/// `cluster_current_epoch` of `CLUSTER INFO` on `node`.
+fn cluster_epoch(node: &Server) -> String {
+    match node.conn().cmd(&["CLUSTER", "INFO"]) {
+        V::Str(info) => info
+            .lines()
+            .find_map(|l| l.strip_prefix("cluster_current_epoch:"))
+            .unwrap_or_else(|| panic!("no cluster_current_epoch in {info}"))
+            .trim()
+            .to_string(),
+        other => panic!("CLUSTER INFO: {other:?}"),
+    }
+}
+
+/// `CLUSTER FAILOVER TAKEOVER` inside `EXEC` while a full sync holds
+/// `dataset_commit`, which it holds as it cuts through the write gate:
+/// refused, with nothing changed (no epoch, no slot), and `EXEC` answers.
+/// Once the full sync is done, the same transaction takes over.
+#[test]
+fn a_cluster_takeover_in_exec_during_a_full_sync_is_refused() {
+    for io in io_models() {
+        let (_master, replica, _) =
+            cluster_master_and_replica(io, &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")]);
+        let held = replica.dir.join("failpoint.full-sync-commit.1");
+        wait_until("the full sync to hold dataset_commit", || held.exists());
+        let epoch = cluster_epoch(&replica);
+        let replies = in_exec(&replica, &["CLUSTER", "FAILOVER", "TAKEOVER"]);
+        assert!(
+            matches!(&replies.arr()[0], V::Err(e)
+                if e.contains("not taking over") && e.contains("full sync")),
+            "{io}: {replies:?}"
+        );
+        assert!(held.exists(), "{io}: EXEC answered with the full sync held");
+        let mut r = replica.conn();
+        assert_eq!(cluster_epoch(&replica), epoch, "{io}");
+        assert!(cluster_replica(&replica), "{io}");
+        std::fs::remove_file(&held).unwrap();
+        wait_link_up(&mut r);
+        assert_eq!(r.info("replication", "role"), "slave", "{io}");
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 1000, "{io}");
+
+        // As soon as the replica has streamed since the full sync.
+        wait_until("the takeover in EXEC to be taken", || {
+            in_exec(&replica, &["CLUSTER", "FAILOVER", "TAKEOVER"]).arr()[0].ok()
+        });
+        assert_eq!(r.info("replication", "role"), "master", "{io}");
+        assert!(!cluster_replica(&replica), "{io}");
+        wait_until("the new master to take writes", || {
+            r.cmd(&["SET", "after", "1"]).ok()
+        });
+    }
+}
+
+/// `CLUSTER FAILOVER TAKEOVER` inside `EXEC` while a save on the replica
+/// holds the applier's lock, which it holds as it cuts through the write
+/// gate: refused, with nothing changed, and `EXEC` answers. Once the save
+/// is done, the same transaction takes over.
+#[test]
+fn a_cluster_takeover_in_exec_during_a_save_is_refused() {
+    for io in io_models() {
+        let (master, replica, _) =
+            cluster_master_and_replica(io, &[("KIVIDB_TEST_FAILPOINTS", "save-applying")]);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        // The stream applied up to here: a command of it that arrives while
+        // the save holds the applier's lock waits there inside the command
+        // gate, and the `EXEC` below waits for the gate behind it.
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "streamed", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let held = replica.dir.join("failpoint.save-applying.1");
+        assert!(!held.exists(), "{io}");
+        assert!(!matches!(r.cmd(&["BGSAVE"]), V::Err(_)), "{io}");
+        wait_until("the save to hold the applier's lock", || held.exists());
+        let epoch = cluster_epoch(&replica);
+        let replies = in_exec(&replica, &["CLUSTER", "FAILOVER", "TAKEOVER"]);
+        assert!(
+            matches!(&replies.arr()[0], V::Err(e)
+                if e.contains("not taking over") && e.contains("save")),
+            "{io}: {replies:?}"
+        );
+        assert!(held.exists(), "{io}: EXEC answered with the save held");
+        assert_eq!(cluster_epoch(&replica), epoch, "{io}");
+        assert_eq!(r.info("replication", "role"), "slave", "{io}");
+        assert!(cluster_replica(&replica), "{io}");
+        std::fs::remove_file(&held).unwrap();
+        wait_until("the save to end", || {
+            r.info("persistence", "rdb_bgsave_in_progress") == "0"
+        });
+
+        // As soon as the replica has streamed since the full sync.
+        wait_until("the takeover in EXEC to be taken", || {
+            in_exec(&replica, &["CLUSTER", "FAILOVER", "TAKEOVER"]).arr()[0].ok()
+        });
+        assert_eq!(r.info("replication", "role"), "master", "{io}");
+        assert!(!cluster_replica(&replica), "{io}");
+        wait_until("the new master to take writes", || {
+            r.cmd(&["SET", "after", "1"]).ok()
+        });
+    }
+}
+
+/// `CLUSTER REPLICATE` inside `EXEC` while a full sync holds
+/// `dataset_commit`: refused, with nothing changed, and `EXEC` answers.
+#[test]
+fn a_cluster_replicate_in_exec_during_a_full_sync_is_refused() {
+    for io in io_models() {
+        let (_master, replica, master_id) =
+            cluster_master_and_replica(io, &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")]);
+        let held = replica.dir.join("failpoint.full-sync-commit.1");
+        wait_until("the full sync to hold dataset_commit", || held.exists());
+        let replies = in_exec(&replica, &["CLUSTER", "REPLICATE", &master_id]);
+        assert!(
+            matches!(&replies.arr()[0], V::Err(e) if e.contains("full sync")),
+            "{io}: {replies:?}"
+        );
+        assert!(held.exists(), "{io}: EXEC answered with the full sync held");
+        std::fs::remove_file(&held).unwrap();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 1000, "{io}");
+        assert!(cluster_replica(&replica), "{io}");
+    }
+}
+
+/// `CLUSTER RESET` of a replica inside `EXEC` while a save holds the
+/// applier's lock: `EXEC` answers while the save still holds it, and the
+/// promotion it makes completes once the save is done.
+#[test]
+fn a_cluster_reset_in_exec_during_a_save_completes_after_it() {
+    for io in io_models() {
+        let (master, replica, _) =
+            cluster_master_and_replica(io, &[("KIVIDB_TEST_FAILPOINTS", "save-applying")]);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        // The stream applied up to here: a command of it that arrives while
+        // the save holds the applier's lock waits there inside the command
+        // gate, and the `EXEC` below waits for the gate behind it.
+        let mut m = master.conn();
+        assert!(m.cmd(&["SET", "streamed", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        let held = replica.dir.join("failpoint.save-applying.1");
+        assert!(!held.exists(), "{io}");
+        assert!(!matches!(r.cmd(&["BGSAVE"]), V::Err(_)), "{io}");
+        wait_until("the save to hold the applier's lock", || held.exists());
+        let replies = in_exec(&replica, &["CLUSTER", "RESET", "SOFT"]);
+        assert!(replies.arr()[0].ok(), "{io}: {replies:?}");
+        assert!(held.exists(), "{io}: EXEC answered with the save held");
+        assert_eq!(r.info("replication", "role"), "master", "{io}");
+        // Alone now, it serves every slot once it takes them; until the
+        // promotion completes it refuses writes.
+        assert!(
+            r.cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]).ok(),
+            "{io}"
+        );
+        assert!(!r.cmd(&["SET", "early", "1"]).ok(), "{io}");
+        std::fs::remove_file(&held).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !r.cmd(&["SET", "after", "1"]).ok() {
+            assert!(
+                Instant::now() < deadline,
+                "{io}: the promotion did not complete:\n{}",
+                replica.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(r.info("replication", "role"), "master", "{io}");
+    }
+}

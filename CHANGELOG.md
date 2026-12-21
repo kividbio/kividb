@@ -41,6 +41,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to another database or swapped with `SWAPDB` after the rules were read is
   linked on its source as it is then: with writes still held, the rules are
   read again and those not read before are linked.
+- **Replication: role changes inside `MULTI`/`EXEC` and a full sync or a
+  save on the same node.** A promotion inside a transaction (`REPLICAOF NO
+  ONE`, as Sentinel promotes, or `CLUSTER RESET`) waits at most a moment
+  for a full sync putting a dataset in place, or a save, both of which cut
+  through the write gate the transaction holds. If either is under way,
+  `EXEC` answers at once: the node reports itself a master (`ROLE`,
+  `INFO`, `CONFIG REWRITE`), applies nothing more from its old master,
+  refuses writes and `WAIT`, and a thread of its own completes the
+  promotion once the full sync or the save is done, as a promotion outside
+  a transaction waits for them; a replica that connects meanwhile is
+  refused and tries again. A later `REPLICAOF host port` supersedes it.
+  Inside a transaction, `REPLICAOF host port` and `CLUSTER REPLICATE` are
+  refused while a full sync is putting a dataset in place, and `CLUSTER
+  FAILOVER TAKEOVER` while a full sync or a save is under way, each with
+  the node left as it was (no epoch is claimed). Outside a transaction
+  each of them waits for the full sync or the save, as it does today.
+  `CLUSTER REPLICATE` and the cluster bus, which starts a session when the
+  cluster view names a master the node does not follow yet, do not each
+  start one for the same change of master.
 
 ### Fixed
 

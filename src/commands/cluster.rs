@@ -1395,6 +1395,19 @@ fn cmd_replicate(ctx: &mut Ctx) -> Vec<u8> {
         None => return resp_error("ERR Invalid node id"),
     };
 
+    // `dataset_commit` is taken first and held until the replication epoch
+    // is claimed below: the bus, which starts a session when the cluster
+    // view names a master this node does not follow yet, looks again under
+    // it (`reconcile_replication`), so that the two do not each start one.
+    // Inside `EXEC`, only if it is free within a moment: a full sync putting
+    // a dataset in place holds it while it cuts through the write gate this
+    // thread holds. Busy, nothing is changed.
+    let repl = Arc::clone(ctx.repl_state);
+    let commit = match repl.dataset_commit_for_command() {
+        Ok(commit) => commit,
+        Err(why) => return resp_error(&format!("ERR {why}")),
+    };
+
     // Update cluster topology — returns the master's address so we can
     // hand it to the replication client.
     let (master_ip, master_port) = match ctx.cluster.set_replica_of(master_id) {
@@ -1412,7 +1425,8 @@ fn cmd_replicate(ctx: &mut Ctx) -> Vec<u8> {
     // Start (or restart) the replication client — same path REPLICAOF uses.
     // It flips the ReplState role synchronously, so INFO replication agrees
     // with the cluster view before this command returns.
-    crate::replication::replica_client::ReplicaStarter::from_ctx(ctx).start(master_ip, master_port);
+    let starter = crate::replication::replica_client::ReplicaStarter::from_ctx(ctx);
+    starter.start_holding(commit, master_ip, master_port);
 
     resp_simple("OK")
 }
@@ -1462,22 +1476,51 @@ fn cmd_failover(ctx: &mut Ctx) -> Vec<u8> {
 
     match mode {
         "takeover" => {
+            // Inside `EXEC`, the locks a promotion takes are taken first,
+            // and only if they are free within a moment: a full sync putting
+            // a dataset in place and a save hold them while they cut through
+            // the write gate this thread holds. Busy, nothing is changed.
+            // Held until the replication layer is a master too.
+            let repl = Arc::clone(ctx.repl_state);
+            let held = if crate::write_gate::held_by_this_thread() {
+                match repl.promotion_locks_in_write() {
+                    Some(locks) => Some(locks),
+                    None => {
+                        return resp_error(&format!(
+                            "ERR not taking over: {}",
+                            crate::replication::SYNC_OR_SAVE_IN_PROGRESS
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
             // Bypass quorum entirely: bump epoch, claim slots, broadcast.
             let epoch = ctx.cluster.bump_epoch();
-            let repl_state = Some(ctx.repl_state.as_ref());
+            let repl_state = Some(repl.as_ref());
             // With the guard off the operator has accepted that a dataset
             // only partly loaded is what this node serves.
-            let accept_partial =
-                ctx.repl_state.full_sync_guard() == crate::replication::FullSyncGuard::Off;
-            let claimed =
-                match ctx
+            let accept_partial = repl.full_sync_guard() == crate::replication::FullSyncGuard::Off;
+            let promoted = match &held {
+                Some(locks) => ctx.cluster.promote_self_holding(
+                    master_id,
+                    epoch,
+                    repl_state,
+                    Some(locks.commit()),
+                    accept_partial,
+                ),
+                None => ctx
                     .cluster
-                    .promote_self(master_id, epoch, repl_state, accept_partial)
-                {
-                    Ok(claimed) => claimed,
-                    Err(why) => return resp_error(&format!("ERR not taking over: {why}")),
-                };
-            ctx.repl_state.become_master();
+                    .promote_self(master_id, epoch, repl_state, accept_partial),
+            };
+            let claimed = match promoted {
+                Ok(claimed) => claimed,
+                Err(why) => return resp_error(&format!("ERR not taking over: {why}")),
+            };
+            match held {
+                Some(locks) => repl.become_master_holding(locks),
+                None => repl.become_master(),
+            }
             ctx.cluster.drop_slots_lost_while_promoting(&claimed);
             log_info!("Cluster: Manual TAKEOVER promoted us to master at epoch {epoch}");
             // On disk before it is announced and answered, unless the save

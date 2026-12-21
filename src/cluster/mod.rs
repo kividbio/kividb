@@ -2919,8 +2919,14 @@ impl ClusterState {
                     return;
                 }
                 if !repl_state.is_already_following(&ip, port) {
-                    log_info!("Cluster: Replication target is now {ip}:{port} — re-pointing");
-                    hooks.replica_starter.start(ip, port);
+                    // Looked at again under `dataset_commit`: `CLUSTER
+                    // REPLICATE` holds it from its change of the cluster view
+                    // to the session it starts.
+                    let commit = repl_state.dataset_commit.lock();
+                    if !repl_state.is_already_following(&ip, port) {
+                        log_info!("Cluster: Replication target is now {ip}:{port} — re-pointing");
+                        hooks.replica_starter.start_holding(commit, ip, port);
+                    }
                 }
             }
             None => {
@@ -2929,7 +2935,15 @@ impl ClusterState {
                     .read()
                     .get(&me)
                     .is_some_and(|n| n.flags.contains(NodeFlags::MASTER));
-                if i_am_master && repl_state.is_slave() && !self.promoting.load(Ordering::SeqCst) {
+                // Not while a promotion waits for its own thread (a
+                // `CLUSTER RESET` inside `EXEC` during a full sync or a
+                // save): that thread completes it, and the bus is not held
+                // waiting for the same locks.
+                if i_am_master
+                    && repl_state.is_slave()
+                    && !self.promoting.load(Ordering::SeqCst)
+                    && !repl_state.promotion_deferred()
+                {
                     log_info!("Cluster: Cluster view says master — leaving replica mode");
                     repl_state.become_master();
                 }
@@ -3933,6 +3947,32 @@ impl ClusterState {
             return Ok(Vec::new());
         }
         let commit = repl_state.map(|rs| rs.dataset_commit.lock());
+        self.promote_self_holding(
+            failed_master_id,
+            election_epoch,
+            repl_state,
+            commit.as_ref(),
+            accept_partial,
+        )
+    }
+
+    /// [`Self::promote_self`] with `repl_state`'s `dataset_commit` already
+    /// held by the caller (`_commit`; none without `repl_state`), who lets
+    /// go of it: `CLUSTER FAILOVER TAKEOVER` inside `EXEC`, which takes it
+    /// only if it is free within a moment and holds it until the
+    /// replication layer is a master too
+    /// (`ReplState::promotion_locks_in_write`).
+    pub fn promote_self_holding(
+        &self,
+        failed_master_id: NodeId,
+        election_epoch: u64,
+        repl_state: Option<&crate::replication::ReplState>,
+        _commit: Option<&parking_lot::MutexGuard<'_, ()>>,
+        accept_partial: bool,
+    ) -> Result<Vec<u16>, String> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
         if let Some(rs) = repl_state {
             Self::fit_to_take_over(rs, accept_partial)?;
         }
@@ -3992,7 +4032,7 @@ impl ClusterState {
         followed_imports::forget_not_held(self);
         // From here on the replication client takes no full sync: the
         // cluster view has this node a master (`ReplState::cluster_promoting`).
-        drop(commit);
+        // `dataset_commit` is let go of by the caller.
 
         // Phase 3: persist, by the caller: see `save_promotion`. The election
         // is won and the cluster has agreed to it: the promotion holds,
