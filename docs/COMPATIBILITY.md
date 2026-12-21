@@ -1,15 +1,18 @@
 # Compatibility with Redis
 
-KiviDB 1.3.0 aims to behave like **Redis 8.10** for every command it
-implements; the commands Redis 8.12 adds are tracked in
-[#1108](https://github.com/kividbio/kividb/issues/1108); `ZMOVE`, `BZMOVE`,
-`ZMOVEMEMBER` and `BLESS` are in.
+KiviDB aims to behave like **Redis 8.12** for every command it implements.
+The commands Redis 8.12 adds are in the next release:
+see [REDIS_8_12_PARITY.md](REDIS_8_12_PARITY.md).
+The compatibility, client smoke and Sentinel workflows compare KiviDB with
+Redis 8.12.2.
 This page sums up where it stands and where it differs. The details are in
 other files:
 
 - [COMMANDS.md](../COMMANDS.md): every command, with its syntax.
 - [REDIS_8_4_TO_8_10_PARITY.md](REDIS_8_4_TO_8_10_PARITY.md): each Redis
   8.4–8.10 addition, and what isn't implemented.
+- [REDIS_8_12_PARITY.md](REDIS_8_12_PARITY.md): each Redis 8.12 addition, its
+  status, and how KiviDB differs from Redis 8.12.2.
 - [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md): Redis's own test suite run
   against KiviDB, unit by unit, with what still fails and why.
 - [MIGRATING_FROM_REDIS.md](MIGRATING_FROM_REDIS.md): moving an application
@@ -34,7 +37,7 @@ other files:
 
 - Redis's own test suite: [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md).
 - Nine client libraries, over RESP2 and RESP3: redis-py, valkey-glide, ioredis, node-redis, Jedis,
-  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 99 commands to Redis 8.10 and to
+  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 103 commands to Redis 8.12.2 and to
   KiviDB, and must get the same replies back, of the same kinds (a map, a set, a double), except for
   the cases listed in `scripts/client_smoke/reported.json`: valkey-glide 2.6 cannot read Redis 8's
   RESP3 search replies, and reads KiviDB's (`search-resp3-reply auto`). The Client smoke suite
@@ -707,6 +710,15 @@ other files:
   write stream (a replica, the replication backlog, a backup): about 210,000
   writes a second against 1.1 million without, on 8 CPUs. Writes spread over
   many keys aren't affected.
+
+## Commands not implemented
+
+KiviDB answers these as unknown commands. Redis 8.12.2 has them:
+
+- `TRIMSLOTS` and `RESTORE-ASKING`
+- `JSON.NUMPOWBY`
+- the older search commands `FT.ADD`, `FT.DEL`, `FT.DROP`, `FT.GET`,
+  `FT.MGET`, `FT.SAFEADD`, `FT.SUG*` and `FT.SYNADD`
 
 [COMMANDS.md](../COMMANDS.md#not-yet-supported) lists the rest, down to
 single options. If something you rely on behaves differently from Redis and

@@ -103,6 +103,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The compatibility, client smoke and Sentinel workflows compare with Redis 8.12.2.**
+  The three workflows pin `redis:8.12.2` by digest in place of 8.10.3. The nine client
+  libraries get the same replies from both servers, Sentinel fails KiviDB nodes over,
+  and no check of the compatibility harnesses passes on Redis 8.12.2 and fails on
+  KiviDB, so the lists of allowed differences stay as they are. Redis's own test
+  suite in `ci.yml` stays at 8.10.2.
 - **Disk snapshots can capture one large hash in parallel.** Hashes with
   at least 65,536 fields share the capture workers and spill files with
   large sorted sets. Workers can start on whole collections while others

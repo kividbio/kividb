@@ -67,7 +67,7 @@ localhost only, and Grafana lets anyone in as a viewer.
 ## What the exporter reports
 
 From 1.3.0, the exporter reports 130 of the 164 metrics it reports for
-Redis 8.10.3. The other 34 have no `INFO` field in KiviDB yet and are listed
+Redis 8.12.2. The other 34 have no `INFO` field in KiviDB yet and are listed
 in [`known-gaps.txt`](../benchmarks/redis-exporter-compat/known-gaps.txt):
 among them pub/sub channel and pattern counts, watched keys, the allocator's
 fragmentation figures, Lua memory and the I/O thread figures. The dashboard
@@ -90,7 +90,7 @@ The fields added for the exporter, and what each reports:
 `CONFIG RESETSTAT` clears the counters.
 
 Every release, the compat workflow runs redis_exporter v1.66.0 against
-KiviDB and Redis 8.10.3 under the same workload
+KiviDB and Redis 8.12.2 under the same workload
 ([`benchmarks/redis-exporter-compat`](../benchmarks/redis-exporter-compat))
 and checks:
 
