@@ -109,6 +109,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A start with the AOF on stops on a checkpoint's new log without its old log.**
+  `appendonly.aof` on a later save number than the one on disk, with no
+  `appendonly.aof.prev` beside it, stops the start also when no checkpoint has
+  finished in the data directory yet (no `dump.kdb.gen`), as it does after one has.
+  The message names the files found, the length the new log records for the old log,
+  and the two ways on: put `appendonly.aof.prev` back and start again, or move
+  `appendonly.aof` out of the data directory and start from `dump.kdb`. The files are
+  left as they are.
 - **The compatibility, client smoke and Sentinel workflows compare with Redis 8.12.2.**
   The three workflows pin `redis:8.12.2` by digest in place of 8.10.3. The nine client
   libraries get the same replies from both servers, Sentinel fails KiviDB nodes over,

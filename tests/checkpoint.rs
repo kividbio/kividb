@@ -826,6 +826,95 @@ fn a_crash_while_the_log_is_turned_over_loses_nothing() {
     }
 }
 
+/// A checkpoint's turn-over leaves its new log under the log's name and the
+/// old log as `appendonly.aof.prev`. A data directory with the new log and
+/// without the old log (taken away here) holds the old log's writes in no
+/// file: the start is refused, whether a checkpoint finished before (the
+/// dump has a save number) or this is the first one (there is none). The
+/// message names the files and what to do, the log is left as it is, and
+/// with the old log put back the start loads everything.
+#[test]
+fn a_new_log_without_its_old_log_stops_the_start_saying_what_to_do() {
+    for &io in io_models() {
+        for earlier in [false, true] {
+            let what = format!("{io}, a checkpoint finished before: {earlier}");
+            let mut server = Server::start(io, "turn-over-syncing");
+            let mut c = server.conn();
+            let mut held = 1;
+            if earlier {
+                fill(&mut c, "dumped", 100);
+                send(&mut c, &["SAVE"]);
+                server.pass("turn-over-syncing.1");
+                assert!(c.read().ok(), "{what}");
+                held = 2;
+            }
+            fill(&mut c, "k", 300);
+            durable(&mut c);
+            assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED, "{what}");
+            assert!(
+                server.reached(&format!("turn-over-syncing.{held}"), LONG),
+                "{what}"
+            );
+            drop(c);
+            server.kill();
+            server.release(&format!("turn-over-syncing.{held}"));
+            server.failpoints.clear();
+            let prev = server.dir.join("appendonly.aof.prev");
+            let old = std::fs::read(&prev).unwrap();
+            std::fs::remove_file(&prev).unwrap();
+            let log = std::fs::read(server.dir.join("appendonly.aof")).unwrap();
+
+            // Not `restart`: it waits for the server to answer.
+            server.child = launch(&server.dir, server.port, server.io, "", true);
+            server.wait_exit();
+            let status = server.child.wait().unwrap();
+            assert!(!status.success(), "{what}: {status:?}");
+            let said = std::fs::read_to_string(server.dir.join("server.log")).unwrap();
+            let found = if earlier {
+                "appendonly.aof continues from save number 2, but dump.kdb is save number 1: the \
+                 two files do not belong together"
+            } else {
+                "appendonly.aof continues from save number 1, but there is no save number on disk \
+                 (no dump.kdb.gen: no checkpoint has finished in this data directory)"
+            };
+            assert!(said.contains(found), "{what}: {said}");
+            assert!(
+                said.contains(&format!(
+                    "appendonly.aof was started by a checkpoint after appendonly.aof.prev, which \
+                     was {} bytes long then",
+                    old.len()
+                )),
+                "{what}: {said}"
+            );
+            assert!(
+                said.contains(
+                    "To load those writes, put appendonly.aof.prev back (or the dump.kdb and \
+                     dump.kdb.gen of save number"
+                ),
+                "{what}: {said}"
+            );
+            assert!(
+                said.contains(
+                    "To start without them, move appendonly.aof out of the data directory"
+                ),
+                "{what}: {said}"
+            );
+            assert_eq!(
+                std::fs::read(server.dir.join("appendonly.aof")).unwrap(),
+                log,
+                "{what}: the log was changed"
+            );
+
+            // The old log put back: everything loads, the checkpoint's old
+            // log and then its new one.
+            std::fs::write(&prev, &old).unwrap();
+            let mut c = server.restart();
+            let dumped = if earlier { 100 } else { 0 };
+            assert_eq!(c.cmd(&["DBSIZE"]).i(), 300 + dumped, "{what}");
+        }
+    }
+}
+
 /// What a crash in that window left before 1.1.3 — `appendonly.aof.prev`,
 /// and no log or an empty one (the writer creates it at start) — is
 /// recovered from too.

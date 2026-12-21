@@ -599,6 +599,58 @@ fn old_log_end_on_disk(log: &[u8]) -> std::io::Result<OldLogEnd> {
     old_log_end(log, prev_len, |len| hash_of_end_of(&prev, len))
 }
 
+/// The length the record at the start of `log` gives the old log it goes on
+/// from (see [`old_log_end_record`]); `None` if it has no such record.
+fn recorded_old_log_len(log: &[u8]) -> Option<u64> {
+    aof_delta_generation(log)?;
+    let (cmd, _) = parse_one_command(&log[AOF_DELTA_HEADER_LEN..])?;
+    as_old_log_end(&cmd).map(|(len, _)| len)
+}
+
+/// Stop a start whose log, `log`, goes on from save number `aof_generation`,
+/// past `dump_generation`, the save number on disk (0: none), with no old log
+/// beside it: the dump it goes on from is not here, nor, for the new log of a
+/// checkpoint that did not finish, the old log. Its writes would be applied
+/// over a dataset without the ones before them. Nothing is changed on disk,
+/// and the message says which files were found and what can be done.
+fn refuse_log_after_another_save(log: &[u8], aof_generation: u64, dump_generation: u64) -> ! {
+    let found = if dump_generation == 0 {
+        format!(
+            "{AOF_PATH} continues from save number {aof_generation}, but there is no save number \
+             on disk (no {AOF_GEN_PATH}: no checkpoint has finished in this data directory): the \
+             log and the dataset on disk do not belong together, and the writes made before \
+             save number {aof_generation} are in neither"
+        )
+    } else {
+        format!(
+            "{AOF_PATH} continues from save number {aof_generation}, but dump.kdb is save number \
+             {dump_generation}: the two files do not belong together, and the writes made \
+             between those saves are in neither"
+        )
+    };
+    let started = match recorded_old_log_len(log) {
+        Some(len) => format!(
+            " {AOF_PATH} was started by a checkpoint after {AOF_PREV_PATH}, which was {len} bytes \
+             long then and holds the writes made since the dump that checkpoint started from; \
+             there is no {AOF_PREV_PATH} in the data directory."
+        ),
+        None => format!(
+            " Neither the dump of save number {aof_generation} nor an {AOF_PREV_PATH} that \
+             {AOF_PATH} goes on from is in the data directory."
+        ),
+    };
+    log_fatal!(
+        "{found}.{started} To load those writes, put {AOF_PREV_PATH} back (or the dump.kdb and \
+         {AOF_GEN_PATH} of save number {aof_generation}) and start again: {AOF_PATH} is left \
+         as it is. To start without them, move {AOF_PATH} out of the data directory: the \
+         server then starts from what dump.kdb holds (empty if there is none), and the writes \
+         in the file moved can be sent to it (`tail -c +17 <file> | redis-cli --pipe`; a first \
+         record KIVIDB.AOF-OLD-LOG-END is refused as an unknown command and changes nothing), \
+         knowing that the writes before them are not in the dataset"
+    );
+    std::process::exit(1);
+}
+
 /// Say, at a start, that the old log of a checkpoint that did not finish
 /// stops short of where the new log goes on from, and what is done.
 fn warn_of_short_old_log(why: &str) {
@@ -5035,20 +5087,19 @@ pub fn recover_local(
         }
         // A delta written on top of a *later* dump than the one here: the two
         // files are not from the same moment — copied separately, with a save
-        // in between. What was written between the two dumps is in neither.
+        // in between, or the new log of a checkpoint without the old log it
+        // goes on from. What was written before the log was started is in
+        // neither. With no save number on disk (no checkpoint has finished in
+        // this data directory), a log on save number 1 or later is the new log
+        // of a checkpoint too: refused the same.
         if let (Some(aof_generation), dump_generation) =
             (aof_delta_generation(&buf), read_generation())
             && !resumed_checkpoint
             && !left_out
             && added.is_none()
-            && dump_generation > 0
             && aof_generation > dump_generation
         {
-            fatal_persistence(&format!(
-                "{AOF_PATH} continues from save number {aof_generation}, but dump.kdb is save \
-                 number {dump_generation}: the two files do not belong together, and the writes \
-                 made between those saves are in neither"
-            ));
+            refuse_log_after_another_save(&buf, aof_generation, dump_generation);
         }
         if !left_out && !resumed_checkpoint && added.is_none() {
             match on_disk.age_of(AOF_PATH) {
