@@ -9,6 +9,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A GitHub Action, in this repository.** `uses: kividbio/kividb@<ref>` starts
+  KiviDB in a Docker container on a Linux runner and waits until it answers, for
+  testing against KiviDB in CI (port 6379 by default). At a release tag it starts that
+  release; from a branch, the latest release. The inputs (`version`, `variant`, `port`,
+  `args`) are in `action.yml`.
+
 - **Redis 8.12's RDB files, full syncs and `DUMP` payloads are read whole.**
   A roaring bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring`
   is `yes`) loads as a string holding the same bits, so `GETBIT`,
