@@ -696,6 +696,95 @@ fn a_crash_while_the_log_is_turned_over_loses_nothing() {
     }
 }
 
+/// A checkpoint's turn-over leaves its new log under the log's name and the
+/// old log as `appendonly.aof.prev`. A data directory with the new log and
+/// without the old log (taken away here) holds the old log's writes in no
+/// file: the start is refused, whether a checkpoint finished before (the
+/// dump has a save number) or this is the first one (there is none). The
+/// message names the files and what to do, the log is left as it is, and
+/// with the old log put back the start loads everything.
+#[test]
+fn a_new_log_without_its_old_log_stops_the_start_saying_what_to_do() {
+    for &io in io_models() {
+        for earlier in [false, true] {
+            let what = format!("{io}, a checkpoint finished before: {earlier}");
+            let mut server = Server::start(io, "turn-over-syncing");
+            let mut c = server.conn();
+            let mut held = 1;
+            if earlier {
+                fill(&mut c, "dumped", 100);
+                send(&mut c, &["SAVE"]);
+                server.pass("turn-over-syncing.1");
+                assert!(c.read().ok(), "{what}");
+                held = 2;
+            }
+            fill(&mut c, "k", 300);
+            durable(&mut c);
+            assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED, "{what}");
+            assert!(
+                server.reached(&format!("turn-over-syncing.{held}"), LONG),
+                "{what}"
+            );
+            drop(c);
+            server.kill();
+            server.release(&format!("turn-over-syncing.{held}"));
+            server.failpoints.clear();
+            let prev = server.dir.join("appendonly.aof.prev");
+            let old = std::fs::read(&prev).unwrap();
+            std::fs::remove_file(&prev).unwrap();
+            let log = std::fs::read(server.dir.join("appendonly.aof")).unwrap();
+
+            // Not `restart`: it waits for the server to answer.
+            server.child = launch(&server.dir, server.port, server.io, "", true);
+            server.wait_exit();
+            let status = server.child.wait().unwrap();
+            assert!(!status.success(), "{what}: {status:?}");
+            let said = std::fs::read_to_string(server.dir.join("server.log")).unwrap();
+            let found = if earlier {
+                "appendonly.aof continues from save number 2, but dump.kdb is save number 1: the \
+                 two files do not belong together"
+            } else {
+                "appendonly.aof continues from save number 1, but there is no save number on disk \
+                 (no dump.kdb.gen: no checkpoint has finished in this data directory)"
+            };
+            assert!(said.contains(found), "{what}: {said}");
+            assert!(
+                said.contains(&format!(
+                    "appendonly.aof was started by a checkpoint after appendonly.aof.prev, which \
+                     was {} bytes long then",
+                    old.len()
+                )),
+                "{what}: {said}"
+            );
+            assert!(
+                said.contains(
+                    "To load those writes, put appendonly.aof.prev back (or the dump.kdb and \
+                     dump.kdb.gen of save number"
+                ),
+                "{what}: {said}"
+            );
+            assert!(
+                said.contains(
+                    "To start without them, move appendonly.aof out of the data directory"
+                ),
+                "{what}: {said}"
+            );
+            assert_eq!(
+                std::fs::read(server.dir.join("appendonly.aof")).unwrap(),
+                log,
+                "{what}: the log was changed"
+            );
+
+            // The old log put back: everything loads, the checkpoint's old
+            // log and then its new one.
+            std::fs::write(&prev, &old).unwrap();
+            let mut c = server.restart();
+            let dumped = if earlier { 100 } else { 0 };
+            assert_eq!(c.cmd(&["DBSIZE"]).i(), 300 + dumped, "{what}");
+        }
+    }
+}
+
 /// What a crash in that window left before 1.1.3 — `appendonly.aof.prev`,
 /// and no log or an empty one (the writer creates it at start) — is
 /// recovered from too.
@@ -2660,6 +2749,13 @@ struct Synced {
     lengths: std::collections::HashMap<u64, u64>,
     /// The directory was synced after the last turn-over.
     dir_since_turn_over: bool,
+    /// The last turn-over's log was moved aside, and the directory synced,
+    /// before the turn-over: of its renames, the first was on disk before
+    /// the second was made.
+    moved_aside_ahead: bool,
+    /// The log was moved aside, and nothing since: not the directory synced,
+    /// not the turn-over made.
+    move_pending: bool,
 }
 
 #[cfg(unix)]
@@ -2668,19 +2764,33 @@ impl Synced {
         let notes = std::fs::read_to_string(dir.join("synced-lengths.test")).unwrap_or_default();
         let mut lengths = std::collections::HashMap::new();
         let mut dir_since_turn_over = true;
+        // The log moved aside, and not yet followed by a sync of the
+        // directory; then followed by one.
+        let (mut moved, mut moved_synced) = (false, false);
+        let mut moved_aside_ahead = false;
         for line in notes.lines() {
             match line.split(' ').collect::<Vec<_>>().as_slice() {
                 ["file", inode, len] => {
                     lengths.insert(inode.parse().unwrap(), len.parse().unwrap());
                 }
-                ["dir"] => dir_since_turn_over = true,
-                ["turned-over"] => dir_since_turn_over = false,
+                ["dir"] => {
+                    dir_since_turn_over = true;
+                    moved_synced |= std::mem::take(&mut moved);
+                }
+                ["moved-aside"] => (moved, moved_synced) = (true, false),
+                ["turned-over"] => {
+                    dir_since_turn_over = false;
+                    moved_aside_ahead = std::mem::take(&mut moved_synced);
+                    moved = false;
+                }
                 other => panic!("a sync noted as {other:?}"),
             }
         }
         Synced {
             lengths,
             dir_since_turn_over,
+            moved_aside_ahead,
+            move_pending: moved,
         }
     }
 
@@ -2722,16 +2832,36 @@ enum Loss {
     /// under the name it was written under, with all that was written to it
     /// (written back), and the old log what was synced of it.
     NewLogsName,
+    /// Of the turn-over's renames, only the new log's on disk: the new log
+    /// under the log's name, with what was synced of it, and the old log
+    /// under no name at all.
+    OldLogsName,
+    /// The log moved aside, and the directory not synced since: neither the
+    /// move nor the new log's name on disk (each log what was synced of
+    /// it). An old log of a checkpoint that finished, which the move
+    /// replaced, is not put back: a start removes it, the dump holding its
+    /// records.
+    MoveUnsynced,
+    /// As [`Loss::MoveUnsynced`], with the move on disk and the new log's
+    /// name not.
+    MoveOnDisk,
+    /// As [`Loss::MoveUnsynced`], with the new log's name on disk and the
+    /// move not.
+    NewNameOnDisk,
 }
 
 impl Loss {
-    const ALL: [Loss; 6] = [
+    const ALL: [Loss; 10] = [
         Loss::Unsynced,
         Loss::OldLogsEnd,
         Loss::OldLogsEndAsZeros,
         Loss::NewLogsStart,
         Loss::Renames,
         Loss::NewLogsName,
+        Loss::OldLogsName,
+        Loss::MoveUnsynced,
+        Loss::MoveOnDisk,
+        Loss::NewNameOnDisk,
     ];
 }
 
@@ -2742,12 +2872,22 @@ const NEW_LOG: &str = "appendonly.aof.rewrite.tmp";
 /// A copy of the data directory `dir` of a killed server, as the power
 /// failure `loss` would have left it; `None` for one that cannot happen
 /// there, or that this test does not cover (renames lost after the
-/// directory was synced; a hole inside a log).
+/// directory was synced; a hole inside a log). A rename followed by a sync
+/// of the directory is on disk; of the renames after the last such sync,
+/// any may be on disk and any not, in any combination.
 #[cfg(unix)]
 fn after_power_failure(dir: &Path, loss: Loss, renamed: bool) -> Option<PathBuf> {
     let synced = Synced::read(dir);
-    if matches!(loss, Loss::Renames | Loss::NewLogsName) && (!renamed || synced.dir_since_turn_over)
-    {
+    let renames_unsynced = renamed && !synced.dir_since_turn_over;
+    let possible = match loss {
+        Loss::NewLogsName => renames_unsynced,
+        // The old log's rename not on disk: not once the directory was
+        // synced after it, before the new log's.
+        Loss::Renames | Loss::OldLogsName => renames_unsynced && !synced.moved_aside_ahead,
+        Loss::MoveUnsynced | Loss::MoveOnDisk | Loss::NewNameOnDisk => synced.move_pending,
+        _ => true,
+    };
+    if !possible {
         return None;
     }
     let image = tempfile::tempdir().unwrap().keep();
@@ -2823,21 +2963,352 @@ fn after_power_failure(dir: &Path, loss: Loss, renamed: bool) -> Option<PathBuf>
             cut(OLD_LOG);
             std::fs::rename(image.join(LOG), image.join(NEW_LOG)).unwrap();
         }
+        Loss::OldLogsName => {
+            if !image.join(OLD_LOG).exists() || !image.join(LOG).exists() {
+                return None;
+            }
+            cut(LOG);
+            std::fs::remove_file(image.join(OLD_LOG)).unwrap();
+        }
+        Loss::MoveUnsynced | Loss::MoveOnDisk | Loss::NewNameOnDisk => {
+            if !image.join(OLD_LOG).exists() || image.join(LOG).exists() {
+                return None;
+            }
+            for name in [OLD_LOG, NEW_LOG] {
+                cut(name);
+            }
+            if !matches!(loss, Loss::NewNameOnDisk) {
+                let _ = std::fs::remove_file(image.join(NEW_LOG));
+            }
+            if !matches!(loss, Loss::MoveOnDisk) {
+                std::fs::rename(image.join(OLD_LOG), image.join(LOG)).unwrap();
+            }
+        }
     }
     Some(image)
 }
 
 /// Checkpoint steps, in order, and whether the log has been turned over at
-/// each (its renames made).
-const CHECKPOINT_STEPS: [(&str, bool); 7] = [
+/// each (the new log has the log's name).
+const CHECKPOINT_STEPS: [(&str, bool); 10] = [
     ("checkpoint-cutting", false),
+    ("turn-over-moving", false),
+    ("turn-over-moved-aside", false),
     ("turn-over-prepared", false),
-    ("turn-over-moved-aside", true),
+    ("turn-over-marked", false),
+    ("turn-over-renamed", true),
     ("turn-over-syncing", true),
     ("checkpoint-turned-over", true),
     ("dump-installing", true),
     ("checkpoint-finished", true),
 ];
+
+/// The steps of a turn-over, from the log moved aside to the sync of the
+/// directory after the new log took the log's name, in order, and whether
+/// the new log has the log's name at each.
+const TURN_OVER_STEPS: [(&str, bool); 7] = [
+    ("turn-over-moving", false),
+    ("turn-over-moved-aside", false),
+    ("turn-over-prepared", false),
+    ("turn-over-marked", false),
+    ("turn-over-renamed", true),
+    ("turn-over-syncing", true),
+    ("checkpoint-turned-over", true),
+];
+
+/// The steps of a turn-over over an old log still needed (a checkpoint
+/// before it did not finish), which adds the log's records to that old log,
+/// in order, and whether the new log has the log's name at each.
+const TURN_OVER_ONTO_AN_OLD_LOG_STEPS: [(&str, bool); 4] = [
+    ("turn-over-prepared", false),
+    ("turn-over-marked", false),
+    ("turn-over-appended", false),
+    ("checkpoint-turned-over", true),
+];
+
+/// What comes before the checkpoint a test stops.
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    /// Nothing: the first checkpoint in the data directory.
+    Nothing,
+    /// A checkpoint that finished.
+    Finished,
+    /// A checkpoint stopped before its snapshot was in place: its old log
+    /// is still needed.
+    Unfinished,
+}
+
+/// A power failure at each step of a turn-over, with `appendfsync`
+/// `everysec` and `always`, as the first checkpoint in the data directory,
+/// after one that finished, and after one that did not, a client writing
+/// all along: whatever was not synced dropped or written back, and of the
+/// renames not followed by a sync of the directory any on disk and any not,
+/// every log the dataset on disk goes on from is under a name a start
+/// reads. The start loads every write made durable before the checkpoint,
+/// every one acknowledged under `always`, and a beginning of the writes
+/// sent.
+#[cfg(unix)]
+#[test]
+fn a_power_failure_at_any_step_of_a_turn_over_leaves_every_log_under_a_name_a_start_reads() {
+    for &io in io_models() {
+        for fsync in ["everysec", "always"] {
+            for before in [Before::Nothing, Before::Finished, Before::Unfinished] {
+                let steps: &[(&str, bool)] = match before {
+                    Before::Unfinished => &TURN_OVER_ONTO_AN_OLD_LOG_STEPS,
+                    _ => &TURN_OVER_STEPS,
+                };
+                for &(step, renamed) in steps {
+                    let what = format!(
+                        "{io}, appendfsync {fsync}, {before:?} before, a power failure at {step}"
+                    );
+                    let failpoints = format!("note-syncs,{step}");
+                    let mut server = match before {
+                        Before::Unfinished => Server::start(io, "note-syncs,dump-installing"),
+                        _ => Server::start(io, &failpoints),
+                    };
+                    let mut c = server.conn();
+                    assert!(c.cmd(&["CONFIG", "SET", "appendfsync", fsync]).ok());
+                    fill(&mut c, "base", 400);
+                    let mut held = 1;
+                    match before {
+                        Before::Nothing => {}
+                        Before::Finished => {
+                            send(&mut c, &["SAVE"]);
+                            server.pass(&format!("{step}.1"));
+                            assert!(c.read().ok(), "{what}");
+                            held = 2;
+                        }
+                        Before::Unfinished => {
+                            durable(&mut c);
+                            assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED, "{what}");
+                            assert!(server.reached("dump-installing.1", LONG), "{what}");
+                            drop(c);
+                            server.kill();
+                            server.release("dump-installing.1");
+                            server.failpoints = failpoints.clone();
+                            c = server.restart();
+                            assert!(server.dir.join(OLD_LOG).exists(), "{what}");
+                            assert!(c.cmd(&["CONFIG", "SET", "appendfsync", fsync]).ok());
+                        }
+                    }
+                    let logged = !matches!(before, Before::Nothing);
+                    if logged {
+                        fill(&mut c, "logged", 200);
+                    }
+                    durable(&mut c);
+                    let writer = Writer::start(server.port);
+                    let deadline = Instant::now() + LONG;
+                    while writer.acked() < 200 {
+                        assert!(Instant::now() < deadline, "{what}: no writes acknowledged");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED, "{what}");
+                    assert!(
+                        server.reached(&format!("{step}.{held}"), LONG),
+                        "{what}: not reached"
+                    );
+                    // Writes go on, where the step lets them.
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(c);
+                    server.kill();
+                    let (acked, sent) = writer.stop();
+
+                    let mut images = 0;
+                    for loss in Loss::ALL {
+                        let Some(image) = after_power_failure(&server.dir, loss, renamed) else {
+                            continue;
+                        };
+                        images += 1;
+                        let what = format!("{what}, {loss:?}");
+                        let restarted = Server::start_in(image, io, "");
+                        let mut c = restarted.conn();
+                        assert_eq!(loaded_of(&mut c, "base", 400, &what), 400, "{what}");
+                        if logged {
+                            assert_eq!(loaded_of(&mut c, "logged", 200, &what), 200, "{what}");
+                        }
+                        let loaded = loaded_of(&mut c, "w", sent, &what);
+                        if fsync == "always" {
+                            assert!(
+                                loaded >= acked,
+                                "{what}: {acked} writes acknowledged, {loaded} loaded"
+                            );
+                        }
+                    }
+                    assert!(images > 0, "{what}: no power failure applies");
+                }
+            }
+        }
+    }
+}
+
+/// A restore keeps `dump.kdb` and `appendonly.aof` only, without
+/// `dump.kdb.gen` (the operator's restore removes it, and copies by hand
+/// leave it out): the log, on a save number past 0, goes on from the dump,
+/// and the two load whole, as they do in 1.3.0, and the server goes on from
+/// them.
+#[test]
+fn a_dump_and_its_log_copied_without_the_save_number_load_whole() {
+    for &io in io_models() {
+        let mut server = Server::start(io, "");
+        let mut c = server.conn();
+        fill(&mut c, "dumped", 300);
+        assert!(c.cmd(&["SAVE"]).ok(), "{io}");
+        assert!(c.cmd(&["SAVE"]).ok(), "{io}");
+        fill(&mut c, "logged", 200);
+        assert_eq!(c.cmd(&["INCR", "counter"]).i(), 1, "{io}");
+        durable(&mut c);
+        drop(c);
+        server.kill();
+        let log = std::fs::read(server.dir.join(LOG)).unwrap();
+        let number = u64::from_le_bytes(log[8..16].try_into().unwrap());
+        assert!(number >= 1, "{io}: the log is on save number {number}");
+
+        let dir = tempfile::tempdir().unwrap().keep();
+        for name in ["dump.kdb", LOG] {
+            std::fs::copy(server.dir.join(name), dir.join(name)).unwrap();
+        }
+        let mut restored = Server::start_in(dir, io, "");
+        let mut c = restored.conn();
+        assert_eq!(c.cmd(&["DBSIZE"]).i(), 501, "{io}");
+        assert_eq!(c.cmd(&["GET", "counter"]).s(), "1", "{io}");
+        assert!(c.cmd(&["SET", "after", "1"]).ok(), "{io}");
+        durable(&mut c);
+        assert!(c.cmd(&["SAVE"]).ok(), "{io}");
+        assert_eq!(c.cmd(&["INCR", "counter"]).i(), 2, "{io}");
+        durable(&mut c);
+        drop(c);
+        restored.kill();
+        let mut c = restored.restart();
+        assert_eq!(c.cmd(&["DBSIZE"]).i(), 502, "{io}");
+        assert_eq!(c.cmd(&["GET", "counter"]).s(), "2", "{io}");
+    }
+}
+
+/// `n` sorted sets `z:<i>` of 800 members each: more than one buffer of a
+/// snapshot's capture, which spills them.
+fn fill_zsets(c: &mut Conn, n: usize) {
+    for z in 0..n {
+        let key = format!("z:{z}");
+        let members: Vec<String> = (0..800).map(|m| format!("member-{m:06}")).collect();
+        let mut args = vec!["ZADD", key.as_str()];
+        for m in &members {
+            args.push("1");
+            args.push(m);
+        }
+        assert_eq!(c.cmd(&args).i(), 800);
+    }
+}
+
+/// The files of a log in `dir`: `appendonly.aof`, the old log, the new log.
+fn log_files(dir: &Path) -> [bool; 3] {
+    [LOG, OLD_LOG, NEW_LOG].map(|name| dir.join(name).exists())
+}
+
+/// A checkpoint that fails before its turn-over (its capture's spill cannot
+/// be made), with the log moved aside for it: the log has its name back,
+/// the new log is removed, `INFO` gives the log's size, and every write is
+/// in it, made before or after.
+#[test]
+fn a_checkpoint_that_fails_before_its_turn_over_leaves_the_log_under_its_name() {
+    for &io in io_models() {
+        let mut server = Server::start(io, "snapshot-spill-open-fails");
+        let mut c = server.conn();
+        fill(&mut c, "k", 200);
+        fill_zsets(&mut c, 300);
+        durable(&mut c);
+        assert!(
+            matches!(c.cmd(&["SAVE"]), V::Err(_)),
+            "{io}: the save did not fail"
+        );
+        assert_eq!(log_files(&server.dir), [true, false, false], "{io}");
+        let len = std::fs::metadata(server.dir.join(LOG)).unwrap().len();
+        assert_eq!(
+            info_field(&mut c, "aof_current_size"),
+            len.to_string(),
+            "{io}"
+        );
+        assert!(c.cmd(&["SET", "after", "1"]).ok(), "{io}");
+        durable(&mut c);
+        drop(c);
+        server.kill();
+        server.failpoints.clear();
+        let mut c = server.restart();
+        assert_eq!(c.cmd(&["DBSIZE"]).i(), 501, "{io}");
+        assert_eq!(c.cmd(&["ZCARD", "z:299"]).i(), 800, "{io}");
+        assert_eq!(c.cmd(&["GET", "after"]).s(), "1", "{io}");
+    }
+}
+
+/// The same, with the log's name not given back (the rename fails, as a
+/// test makes it): writes go on to `appendonly.aof.prev`, and `INFO` gives
+/// its size. A restart replays it whole; or the next checkpoint turns the
+/// log over from there, and `appendonly.aof` is the log again.
+#[test]
+fn a_log_whose_name_cannot_be_given_back_is_written_to_and_turned_over_from_where_it_is() {
+    for &io in io_models() {
+        for then in ["restart", "checkpoint"] {
+            let what = format!("{io}, then {then}");
+            let mut server = Server::start(io, "snapshot-spill-open-fails,log-put-back-fails");
+            std::fs::write(server.dir.join("inject.log-put-back-fails"), b"").unwrap();
+            let mut c = server.conn();
+            fill(&mut c, "k", 200);
+            fill_zsets(&mut c, 300);
+            durable(&mut c);
+            assert!(
+                matches!(c.cmd(&["SAVE"]), V::Err(_)),
+                "{what}: the save did not fail"
+            );
+            assert_eq!(log_files(&server.dir), [false, true, false], "{what}");
+            let said = std::fs::read_to_string(server.dir.join("server.log")).unwrap();
+            assert!(
+                said.contains("could not take the name appendonly.aof again"),
+                "{what}: {said}"
+            );
+            let before = std::fs::metadata(server.dir.join(OLD_LOG)).unwrap().len();
+            assert_eq!(
+                info_field(&mut c, "aof_current_size"),
+                before.to_string(),
+                "{what}"
+            );
+            assert!(c.cmd(&["SET", "after", "1"]).ok(), "{what}");
+            durable(&mut c);
+            let after = std::fs::metadata(server.dir.join(OLD_LOG)).unwrap().len();
+            assert!(after > before, "{what}: the write did not reach the log");
+            assert_eq!(
+                info_field(&mut c, "aof_current_size"),
+                after.to_string(),
+                "{what}"
+            );
+            let keys = if then == "restart" {
+                501
+            } else {
+                // Nothing left to spill: the checkpoint finishes, from the
+                // log where it is.
+                std::fs::remove_file(server.dir.join("inject.log-put-back-fails")).unwrap();
+                for z in 0..300 {
+                    assert_eq!(c.cmd(&["DEL", &format!("z:{z}")]).i(), 1, "{what}");
+                }
+                assert!(c.cmd(&["SAVE"]).ok(), "{what}");
+                assert_eq!(log_files(&server.dir), [true, false, false], "{what}");
+                assert!(c.cmd(&["SET", "last", "1"]).ok(), "{what}");
+                durable(&mut c);
+                let len = std::fs::metadata(server.dir.join(LOG)).unwrap().len();
+                assert_eq!(
+                    info_field(&mut c, "aof_current_size"),
+                    len.to_string(),
+                    "{what}"
+                );
+                202
+            };
+            drop(c);
+            server.kill();
+            server.failpoints.clear();
+            let mut c = server.restart();
+            assert_eq!(c.cmd(&["DBSIZE"]).i(), keys, "{what}");
+            assert_eq!(c.cmd(&["GET", "after"]).s(), "1", "{what}");
+        }
+    }
+}
 
 /// The gap of #277, as it was made: records the old log had not synced at
 /// the turn-over (the second's sync held, as a slow disk holds it), and
