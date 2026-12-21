@@ -383,7 +383,7 @@ made since that snapshot, is replayed on top of it; see
 ```yaml
 services:
   kividb:
-    image: kividb/kividb:v1.3.0
+    image: kividb/kividb:v1.3.1
     command: ["--aof", "--requirepass", "${KIVIDB_PASSWORD:?set KIVIDB_PASSWORD}"]
     environment:
       # Turns off the startup update check: the image tag is what you upgrade.
@@ -525,7 +525,7 @@ checksum proves a download arrived whole; the attestation proves who built it. W
 
 ```bash
 gh attestation verify kividb-linux-x86_64.tar.gz --repo kividbio/kividb
-gh attestation verify oci://ghcr.io/kividbio/kividb:v1.3.0 --repo kividbio/kividb
+gh attestation verify oci://ghcr.io/kividbio/kividb:v1.3.1 --repo kividbio/kividb
 ```
 
 ## Maintainers: how the repositories are published
