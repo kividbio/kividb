@@ -8,6 +8,7 @@
 
 - [Bare metal](#bare-metal)
 - [1.3.0 on Azure VMs](#130-on-azure-vms)
+- [What 1.3.0 changed](#what-130-changed)
 - [The 1.2.0 suite, on Azure VMs](#the-120-suite-on-azure-vms)
 - [Memory of small sets](#memory-of-small-sets)
 - [Memory of small hashes](#memory-of-small-hashes)
@@ -127,6 +128,62 @@ such row. These are cloud VMs, so absolute numbers are lower than on the
   <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmarks/1.3.0/migration-write-hold-dark.png">
   <img src="../assets/benchmarks/1.3.0/migration-write-hold-light.png" alt="Slot migration: longest hold of client writes" width="720">
 </picture>
+
+## What 1.3.0 changed
+
+Every gain in 1.3.0 that has a regression suite, with the values the suite recorded:
+[benchmarks/1.3.0/regressions/](../benchmarks/1.3.0/regressions/README.md) runs the 1.2.2
+release binary, the build under test and Redis 8.10.2 on the same VM, one server at a time,
+and `baseline.json` there holds every value below with its date, VM size and commit. The
+"suite" column is the folder that measures the row again (`run-all.sh`, in that README). All
+rows are from an Azure D4s_v5, except the three of `04-long-commands`, from a D8s_v5.
+
+| What was measured | 1.2.2 | 1.3.0 | Redis 8.10.2 | Suite |
+|---|---:|---:|---:|---|
+| `redis-cli` 7.0.15 `--cluster reshard` of 1,000 slots (183,100 keys; 3 masters, 3M keys) | 381.8 s | 25.3 s | 7.1 s | `13-cluster-reshard` (#294) |
+| Connections each other master received for 2,000 `FT.SEARCH` calls (3-master cluster) | 2,000 | 1 | n/a | `12-search-fanout` (#723) |
+| Connections the target received for 2,000 `MIGRATE`s | 2,000 | 1 | 1 | `11-migrate-conns` (#726) |
+| Stream memory, one field, 1M entries (`used_memory` an entry) | 158.4 B | 6.2 B | 13.1 B | `05-stream-memory` (#683) |
+| Stream memory, five fields with shared names, 200,000 entries | 478.4 B | 14.7 B | 26.2 B | `05-stream-memory` |
+| Stream memory, five fields with unique names | 478.4 B | 54.0 B | 75.4 B | `05-stream-memory` |
+| Stream memory, one field with a 200-byte value | 350.9 B | 216.5 B | 216.3 B | `05-stream-memory` |
+| Process RSS, 1M one-field stream entries | 195.8 MiB | 20.7 MiB | 25.4 MiB | `05-stream-memory` |
+| `XINFO CONSUMERS`, 200,000 pending over 50 consumers | 65.2 ms | 0.40 ms | 0.36 ms | `06-stream-consumers` (#637) |
+| `XADD` to a stream whose `XINFO CONSUMERS` is polled every 50 ms | 42,800/s | 117,400/s | 144,100/s | `06-stream-consumers` |
+| Full `SCAN 0 MATCH schedule:* COUNT 1000`, 2,002,000 keys | 1,672 ms | 406 ms | 571 ms | `01-scan-match` (#751) |
+| Full `SCAN 0 COUNT 1000`, same keys | 3,616 ms | 2,180 ms | 2,213 ms | `01-scan-match` |
+| Longest `PING` on another connection while 8M keys are loaded (Tokio) | 112.1 ms | 9.7 ms | 8.2 ms | `02-growth-ping` (#752) |
+| Longest `PING` while 17.5M keys with `EX` are loaded | 160.5 ms | 17.0 ms | 12.2 ms | `02-growth-ping`, `FULL=1` |
+| Longest `PING` on another connection during `KEYS` over 2M keys (Tokio) | 129.3 ms | 0.4 ms | 210.6 ms | `04-long-commands` (#754) |
+| Longest `PING` during `SCAN … COUNT 2000000` (Tokio) | 269.9 ms | 0.5 ms | 468.6 ms | `04-long-commands` |
+| Longest `PING` during `DEL` of a 3M-field hash (Tokio) | 130.6 ms | 0.8 ms | 340.4 ms | `04-long-commands` |
+| Another client's `PING` during a `SAVE` of 1.5M keys (Tokio, `--threads 1`) | 333.3 ms | 1.5 ms | 501.4 ms | `07-save-ping` (#605) |
+| RSS 1.5 s after `DEL` of a 3M-field hash | 196.4 MiB | 13.6 MiB | 75.8 MiB (19.5 after 15 s) | `03-give-back` (#753) |
+| RSS 1.5 s after `HDEL` of 1M fields | 74.1 MiB | 13.6 MiB | 39.3 MiB (13.6 after 15 s) | `03-give-back` |
+| `FT.INFO` of a 1,000-document index beside 5.4M other keys | 116.3 ms | 0.12 ms | not measured | `08-ft-info` (#590) |
+| `SET`s a second beside 4 clients polling `FT.INFO` | 113 | 47,430 | not measured | `08-ft-info` |
+| Vector set memory, 768 dimensions, 50,000 vectors, `Q8` (bytes a vector, with the HNSW graph) | 3,168 (stored f32) | 1,255 | 1,526 | `09-vector-sets` (#697, #710) |
+| The same, `BIN` | 3,168 (stored f32) | 551.9 | 854.2 | `09-vector-sets` |
+| `VSIM` queries a second, 768 dimensions, 10,000 vectors, `Q8` | 921 | 11,880 | 7,461 | `09-vector-sets` |
+| RedisVL 0.32.0 checks passed | 59 of 67 | 67 of 67 | 67 of 67 (8.10.3, [REPORT.md](../benchmarks/redisvl-compat/REPORT.md)) | `10-redisvl` (#767) |
+
+"n/a": Redis has no cluster-wide search to compare with. "Not measured": the suite does not
+run Redis for that row.
+
+What these gains cost, as the same suites and the pull requests recorded it:
+
+| Cost | 1.2.2 | 1.3.0 | Where |
+|---|---:|---:|---|
+| `XRANGE … COUNT 10` over five-field entries, requests a second | 89,960 | 86,380 | `05-stream-memory`, D4s_v5 |
+| `XRANGE` of one ID, requests a second | 485,400 | 443,300 | `05-stream-memory`, D4s_v5 |
+| Stream reads, instructions a command (callgrind): `XDEL`, `XRANGE … COUNT 1`, `XRANGE … COUNT 10` with one and five fields, `XREAD COUNT 10` | | +3.7%, +3.4%, +5.7%, +7.4%, +5.8% | [#683](https://github.com/kividbio/kividb/pull/683), Linux aarch64 |
+| Load of 3.2 million out-of-order stream entries (a crafted payload) | 0.82 s | 2.0 s | #683, Apple Silicon laptop |
+| `used_memory` per pending stream entry | 115.9 B | 122.3 B | `06-stream-consumers`, D4s_v5 |
+| Instructions per `string.format` call in a script | | +201 to +368 | [#768](https://github.com/kividbio/kividb/pull/768), D4s_v5 |
+| `EVALSHA` of a script of 20 `string.format` calls (`redis-benchmark -c 50`) | 60.0k/s | 57.4k/s | #768, D4s_v5 |
+| Bytes per document of an index of vectors alone | 474.5 | 494.1 | `08-ft-info`, D4s_v5 |
+| `HSET` of a new document into an index of vectors alone, requests a second | 110,900 | 107,800 | `08-ft-info`, D4s_v5 |
+| `GET`/`SET` instructions a command on a standalone server (callgrind) | | within 0.1% | [#724](https://github.com/kividbio/kividb/pull/724), D4s_v5 |
 
 ## The 1.2.0 suite, on Azure VMs
 
