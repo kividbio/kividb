@@ -1,9 +1,9 @@
 use crate::commands::ctx::Ctx;
 use crate::commands::helpers::{
     ERR_INVALID_EXPIRE_EXPIREAT_CMD, ERR_INVALID_EXPIRE_PEXPIRE_CMD,
-    ERR_INVALID_EXPIRE_PEXPIREAT_CMD, ExpireModifierFlags, TimeArg, applying_stream, delete_key,
-    delete_key_if_expired, expire_deadline, expire_modifier_allows_set, expire_on_read,
-    from_unix_ms, get_expiry, is_expired, lazy_expire_on_read, ms_to_nearest_secs,
+    ERR_INVALID_EXPIRE_PEXPIREAT_CMD, ExpireModifierFlags, TimeArg, applying_stream, db_index_arg,
+    delete_key, delete_key_if_expired, expire_deadline, expire_modifier_allows_set, expire_on_read,
+    from_unix_ms, get_expiry, integer_arg, is_expired, lazy_expire_on_read, ms_to_nearest_secs,
     parse_expire_modifier_flags, parse_utf8, set_expiry, take_key, ttl_remaining_ms,
 };
 use crate::keyspace_events::{KS_GENERIC, notify};
@@ -15,6 +15,160 @@ use crate::{read_lock, write_lock};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// How many buckets of a shard's table `KEYS` goes through before it looks
+/// whether a write waits for the shard ([`keys_of_shard`]): about 2,000 to
+/// 3,500 keys, a few hundred microseconds with keys of 2 KB.
+const KEYS_PART: usize = 4096;
+
+/// What a `KEYS` has found so far ([`keys_of_shard`]).
+#[derive(Default)]
+pub(crate) struct KeysFound {
+    /// The keys that match, each written as a bulk string of the reply.
+    pub(crate) reply: Vec<u8>,
+    /// How many are in `reply`.
+    pub(crate) returned: usize,
+    /// Keys that match but are past their time: not listed, expired once
+    /// the walk is over.
+    pub(crate) past: Vec<store::Key>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called by the walk, with the shard held, just before it looks whether
+    /// a writer waits for the shard (tests).
+    static BEFORE_LOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The keys of one shard that match `glob`, added to `found`: `KEYS`'s walk.
+///
+/// The shard is gone through [`KEYS_PART`] buckets at a time. Between two
+/// parts the walk looks whether a writer waits for the shard (the lock
+/// cannot be taken again for reading at once); if one does, the walk lets
+/// go, and takes the lock again after it. Held for the whole shard, every
+/// write to it waited for the walk of the shard: 5 ms a shard for 500,000
+/// keys of 2 KB over 32 shards, and ten times that for ten times the keys.
+/// With nobody waiting the walk keeps the lock, and costs one look a part.
+///
+/// A key moves between buckets only when the table grows, rehashes in
+/// place, shrinks or takes a step of a growth, and each of those changes
+/// `ShardMap::layout`: found changed once the lock is back, the shard is
+/// gone through again from its start, what it had found taken back (after
+/// two such tries, in one hold). While a table grows, every write changes the
+/// layout, so the walk starts that shard again, and after two retries holds
+/// it for one pass. Otherwise a key there, unchanged, the whole
+/// time is found once, in its bucket. A key deleted and written again
+/// while the lock was let go of can come back in a bucket not yet gone
+/// through, so a shard whose walk let go of the lock is listed with each
+/// key once ([`dedupe_keys`]).
+///
+/// `always_let_go` lets go between every two parts, and `between` is
+/// called with no lock held each time (for tests).
+pub(crate) fn keys_of_shard(
+    shard: &store::Shard,
+    glob: &super::glob_redis::Glob,
+    found: &mut KeysFound,
+    always_let_go: bool,
+    between: &mut dyn FnMut(),
+) {
+    let (reply_at, returned_at, past_at) = (found.reply.len(), found.returned, found.past.len());
+    let mut tries = 0;
+    'shard: loop {
+        let mut let_go = false;
+        let mut map = read_lock!(shard);
+        let layout = (map.buckets(), map.layout());
+        let part = if tries < 2 { KEYS_PART } else { usize::MAX };
+        let mut at = 0usize;
+        loop {
+            let end = layout.0.min(at.saturating_add(part));
+            map.visit_buckets(at, end, &mut |entry| {
+                let key = entry.key();
+                if !glob.matches(key) {
+                    return;
+                }
+                if entry
+                    .expires()
+                    .is_some_and(crate::commands::helpers::is_past)
+                {
+                    found.past.push(store::Key::new(key));
+                    return;
+                }
+                write_bulk(&mut found.reply, key);
+                found.returned += 1;
+            });
+            at = end;
+            if at >= layout.0 {
+                break;
+            }
+            #[cfg(test)]
+            BEFORE_LOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
+            if always_let_go || shard.try_read().is_none() {
+                drop(map);
+                between();
+                let_go = true;
+                map = read_lock!(shard);
+                if (map.buckets(), map.layout()) != layout {
+                    drop(map);
+                    found.reply.truncate(reply_at);
+                    found.returned = returned_at;
+                    found.past.truncate(past_at);
+                    tries += 1;
+                    continue 'shard;
+                }
+            }
+        }
+        drop(map);
+        if let_go {
+            dedupe_keys(found, reply_at, returned_at);
+        }
+        return;
+    }
+}
+
+/// The keys `found` has listed since `reply_at` (`returned_at` of them
+/// before), each once: in the order first listed.
+#[cold]
+#[inline(never)]
+fn dedupe_keys(found: &mut KeysFound, reply_at: usize, returned_at: usize) {
+    // Each is `$<len>\r\n<key>\r\n`, as `write_bulk` wrote it.
+    let mut keys: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = reply_at;
+    let reply = &found.reply;
+    while at < reply.len() {
+        let digits = at + 1;
+        let mut end = digits;
+        while reply[end] != b'\r' {
+            end += 1;
+        }
+        let len: usize = std::str::from_utf8(&reply[digits..end])
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0);
+        keys.push(end + 2..end + 2 + len);
+        at = end + 2 + len + 2;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    if keys.iter().all(|key| seen.insert(&reply[key.clone()])) {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    let mut once = Vec::with_capacity(reply.len() - reply_at);
+    let mut returned = returned_at;
+    for key in &keys {
+        if seen.insert(&reply[key.clone()]) {
+            write_bulk(&mut once, &reply[key.clone()]);
+            returned += 1;
+        }
+    }
+    found.reply.truncate(reply_at);
+    found.reply.extend_from_slice(&once);
+    found.returned = returned;
+}
+
 /// What `OBJECT ENCODING` says of a value.
 ///
 /// Redis keeps a small value in a compact form and a large one in a general
@@ -22,18 +176,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// integer from a string, or to check that a structure is still in its
 /// small form. Values here are not kept in those forms; the answer is the
 /// form Redis would be keeping this value in, by Redis's default limits.
-/// Whether Redis would keep `value` in a compact encoding (`intset`,
-/// `listpack`). Redis scans those whole: `SSCAN`, `HSCAN` and `ZSCAN` of one
-/// reply with every element and cursor 0, whatever the cursor and `COUNT`
-/// say. Clients rely on it — BullMQ's dependency pagination expects a small
-/// set in one page.
-pub(crate) fn scans_whole(value: ValueRef<'_>) -> bool {
-    matches!(encoding_of(value), "intset" | "listpack" | "listpackex")
-}
-
 pub(crate) fn encoding_of(value: ValueRef<'_>) -> &'static str {
-    // An entry of a compact structure is at most this long.
-    const SMALL: usize = 64;
     match value {
         ValueRef::String(bytes) => {
             let integer = bytes.len() <= 20
@@ -49,57 +192,28 @@ pub(crate) fn encoding_of(value: ValueRef<'_>) -> &'static str {
                 "raw"
             }
         }
-        ValueRef::List(list) => {
-            let list = list.read();
-            // One node of a quicklist holds 8 kB.
-            if list.iter().map(|element| element.len() + 11).sum::<usize>() <= 8192 {
-                "listpack"
-            } else {
-                "quicklist"
-            }
-        }
-        ValueRef::Set(set) => {
-            let set = set.read();
-            let integers = set.iter().all(|member| {
-                std::str::from_utf8(member)
-                    .ok()
-                    .and_then(|text| text.parse::<i64>().ok())
-                    .is_some_and(|n| n.to_string().as_bytes() == &member[..])
-            });
-            if integers && set.len() <= 512 {
-                "intset"
-            } else if set.len() <= 128 && set.iter().all(|member| member.len() <= SMALL) {
-                "listpack"
-            } else {
-                "hashtable"
-            }
-        }
-        ValueRef::SortedSet(zset) => {
-            let zset = zset.read();
-            if zset.members.len() <= 128 && zset.members.keys().all(|member| member.len() <= SMALL)
-            {
-                "listpack"
-            } else {
-                "skiplist"
-            }
-        }
-        ValueRef::Hash(hash) => {
-            let hash = hash.read();
-            let small = hash.len() <= 512
-                && hash
-                    .iter()
-                    .all(|(field, value)| field.len() <= SMALL && value.len() <= SMALL);
-            if small { "listpack" } else { "hashtable" }
-        }
-        ValueRef::HashEx(hash) => {
-            let hash = hash.read();
-            let small = hash.fields.len() <= 512
-                && hash
-                    .fields
-                    .iter()
-                    .all(|(field, value)| field.len() <= SMALL && value.len() <= SMALL);
-            if small { "listpackex" } else { "hashtable" }
-        }
+        // The form it is really kept in: one chunk, or more.
+        ValueRef::List(list) => list.read().encoding().name(),
+        // The form it is really kept in (#297).
+        ValueRef::Set(set) => set.read().encoding().name(),
+        // With member TTLs, an array or a block is a `listpackex`, as Redis
+        // 8.12 names it.
+        ValueRef::SetEx(set) => match set.read().members.encoding() {
+            crate::member_set::Encoding::Hashtable => "hashtable",
+            _ => "listpackex",
+        },
+        // The form it is really kept in: a block, or a table and a tree.
+        ValueRef::SortedSet(zset) => zset.read().encoding().name(),
+        // The form it is really kept in: a block, or a table. With a field
+        // TTL a block is a `listpackex`, as Redis names it.
+        ValueRef::Hash(hash) => match hash.read().encoding() {
+            crate::hash_fields::Encoding::Listpack => "listpack",
+            crate::hash_fields::Encoding::Hashtable => "hashtable",
+        },
+        ValueRef::HashEx(hash) => match hash.read().fields.encoding() {
+            crate::hash_fields::Encoding::Listpack => "listpackex",
+            crate::hash_fields::Encoding::Hashtable => "hashtable",
+        },
         ValueRef::Stream(_) => "stream",
         ValueRef::Array(_) => "sliced-array",
         _ => "raw",
@@ -232,6 +346,12 @@ fn sort_patterns<'a>(cmd: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> + 'a
     })
 }
 
+/// Whether `SORT` or `SORT_RO` `cmd` reads keys it does not name: it has a
+/// `BY` or `GET` pattern with a `*` (`tag_locks::walks`).
+pub(crate) fn sort_reads_keys_it_does_not_name(cmd: &[&[u8]]) -> bool {
+    sort_pattern_outside(cmd, |_| false).is_some()
+}
+
 /// For `SORT` or `SORT_RO` `cmd` called by a script held to a hash tag
 /// (`lua-parallel-scripts`): the first `BY` or `GET` pattern that can name
 /// a key outside the tag, which `may_touch` tells (`tag_locks`). Such a key
@@ -279,12 +399,14 @@ fn sort_pattern_value(ctx: &Ctx, pat: &[u8], elem: &[u8]) -> Option<Vec<u8>> {
     let mut tried = false;
     loop {
         let map = read_lock!(shard);
-        return match (map.peek(&key), field) {
+        let found = map.peek(&key);
+        if !tried {
+            // A key a pattern names is a read, counted as Redis counts it.
+            crate::stats::record_lookup(found.is_some());
+        }
+        return match (found, field) {
             (Some(ValueRef::String(s)), None) => Some(s.to_vec()),
-            (Some(ValueRef::Hash(h)), Some(field)) => {
-                let name = crate::key_bytes::text_of(field);
-                h.read().get(&*name).map(|v| v.to_vec())
-            }
+            (Some(ValueRef::Hash(h)), Some(field)) => h.read().get_bytes(field).map(|v| v.to_vec()),
             // A field past its deadline is what a hash command makes of it
             // (#415): removed first where this node removes fields, its
             // `HDEL` sent ahead of this `SORT`; kept where the stream or the
@@ -292,12 +414,11 @@ fn sort_pattern_value(ctx: &Ctx, pat: &[u8], elem: &[u8]) -> Option<Vec<u8>> {
             // out there as it did on the master; hidden from a reader
             // otherwise.
             (Some(ValueRef::HashEx(h)), Some(field)) => {
-                let name = crate::key_bytes::text_of(field);
                 let inner = h.read();
-                let value = inner.fields.get(&*name)?;
+                let value = inner.fields.get_bytes(field)?;
                 if inner
                     .expiries
-                    .get(&*name)
+                    .get(field)
                     .is_none_or(|at| !crate::types::field_due(*at, now))
                 {
                     return Some(value.to_vec());
@@ -430,6 +551,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             } else {
                 options.count
             };
+            // On an io_uring worker, long work is run again on a thread of
+            // its own, while this one serves its other connections (#762).
+            if crate::deferred::run_elsewhere(&mut ctx.blocking, cmd, units) {
+                return Some(crate::pause::HELD_IN_GATE.to_vec());
+            }
             let (found, returned, next_cursor) = crate::commands::helpers::long_work(units, walk);
 
             let cursor = next_cursor.to_string();
@@ -451,39 +577,48 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Any bytes, as Redis's `stringmatchlen` matches them.
             let pattern = cmd[1];
 
-            let db = &ctx.store[*ctx.selected_db];
-            // A shard at a time, each let go of before the next is taken:
-            // nothing waits for the whole walk, only for the shard it is
-            // looking at (#754). Unlike Redis's, which runs alone, the
-            // answer is not the keyspace at one instant: a key written,
-            // meanwhile, to a shard already gone through is not in it. Only
-            // the keys that match are copied. Copying every key, and
-            // matching the copies, was most of what a `KEYS` over millions
-            // of keys cost.
-            let walk = || {
-                let mut matching: Vec<crate::store::Key> = Vec::new();
-                for shard in db.iter() {
-                    let map = read_lock!(shard);
-                    matching.extend(
-                        map.keys()
-                            .filter(|key| crate::commands::helpers::glob_match_bytes(pattern, key))
-                            .map(crate::store::Key::new),
-                    );
-                }
-                // A key past its time is not listed, and goes.
-                matching.retain(|key| !lazy_expire_on_read(ctx.store, *ctx.selected_db, key));
-                matching
-            };
-            let matching =
-                crate::commands::helpers::long_work(crate::commands::helpers::db_len(db), walk);
-
-            let mut buf = Vec::with_capacity(16 + matching.len() * 24);
-            buf.push(b'*');
-            buf.extend_from_slice(matching.len().to_string().as_bytes());
-            buf.extend_from_slice(b"\r\n");
-            for k in &matching {
-                write_bulk(&mut buf, k.as_bytes());
+            // On an io_uring worker, long work is run again on a thread of
+            // its own, while this one serves its other connections (#762).
+            let units = crate::commands::helpers::db_len(&ctx.store[*ctx.selected_db]);
+            if crate::deferred::run_elsewhere(&mut ctx.blocking, cmd, units) {
+                return Some(crate::pause::HELD_IN_GATE.to_vec());
             }
+            let db = &ctx.store[*ctx.selected_db];
+            // A shard at a time, and within a shard a part at a time
+            // (`keys_of_shard`): nothing waits for the whole walk (#754),
+            // and a write waits for no more than a part of a shard's
+            // (#1018). Unlike Redis's, which runs alone, the answer is not
+            // the keyspace at one instant: a key written or deleted
+            // meanwhile may be in it or not. A key there, unchanged, for
+            // the whole walk is in it, and no key is in it twice. Only the
+            // keys that match are copied.
+            //
+            // As `SCAN` does: the pattern is made ready once (`schedule:*`
+            // is a comparison of bytes, `*/api/*` a search for them, not the
+            // matcher's walk through the pattern for each key), a key that
+            // matches is told whether it is past its time from its own
+            // entry, and is written straight into the reply (#789).
+            let glob = super::glob_redis::Glob::new(pattern);
+            let walk = || {
+                let mut found = KeysFound::default();
+                for shard in db.iter() {
+                    keys_of_shard(shard, &glob, &mut found, false, &mut || {});
+                }
+                // A key past its time is not listed, and goes. (A key
+                // written again since its shard was let go of is not: it was
+                // not there all along.)
+                for key in &found.past {
+                    lazy_expire_on_read(ctx.store, *ctx.selected_db, key);
+                }
+                (found.reply, found.returned)
+            };
+            let (found, returned) = crate::commands::helpers::long_work(units, walk);
+
+            let mut buf = Vec::with_capacity(found.len() + 16);
+            buf.push(b'*');
+            buf.extend_from_slice(returned.to_string().as_bytes());
+            buf.extend_from_slice(b"\r\n");
+            buf.extend_from_slice(&found);
             Some(buf)
         }
 
@@ -508,8 +643,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     let gone = lazy_expire_on_read(ctx.store, db, key);
                     let map = read_lock!(store::get_shard(&ctx.store[db], key));
                     Some(match map.get(key).filter(|_| !gone) {
-                        Some(value) => resp_bulk_str(encoding_of(value)),
-                        None => resp_null_bulk(),
+                        Some(value) => {
+                            crate::stats::record_hit();
+                            resp_bulk_str(encoding_of(value))
+                        }
+                        None => {
+                            crate::stats::record_miss();
+                            resp_null_bulk()
+                        }
                     })
                 }
                 // What is known of a key's use is known while an eviction
@@ -532,8 +673,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         read_lock!(store::get_shard(&ctx.store[db], key)).access(key)
                     };
                     let Some(word) = word else {
+                        crate::stats::record_miss();
                         return Some(resp_null_bulk());
                     };
+                    crate::stats::record_hit();
                     let lfu = crate::eviction::policy().is_lfu();
                     let recording = crate::eviction::recording();
                     Some(match (subcommand.as_str(), lfu) {
@@ -590,12 +733,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     let key: &[u8] = cmd[2];
                     if is_expired(ctx.store, *ctx.selected_db, key) {
                         expire_on_read(ctx.store, *ctx.selected_db, key);
+                        crate::stats::record_miss();
                         return Some(resp_null_bulk());
                     }
                     let db = &ctx.store[*ctx.selected_db];
                     let shard = store::get_shard(db, key);
                     let map = read_lock!(shard);
-                    if map.contains_key(key) {
+                    let found = map.contains_key(key);
+                    crate::stats::record_lookup(found);
+                    if found {
                         Some(resp_integer(1))
                     } else {
                         Some(resp_null_bulk())
@@ -615,14 +761,21 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             if is_expired(ctx.store, *ctx.selected_db, key) {
                 expire_on_read(ctx.store, *ctx.selected_db, key);
+                crate::stats::record_miss();
                 return Some(resp_integer(-2));
             }
 
             let db_ref = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db_ref, key);
             let expires = match read_lock!(shard).get_expiring(key) {
-                None => return Some(resp_integer(-2)), // key does not exist
-                Some((_, expires)) => expires,
+                None => {
+                    crate::stats::record_miss();
+                    return Some(resp_integer(-2)); // key does not exist
+                }
+                Some((_, expires)) => {
+                    crate::stats::record_hit();
+                    expires
+                }
             };
             match expires {
                 None => Some(resp_integer(-1)), // key exists but no TTL
@@ -657,6 +810,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Expired keys are invisible — report as "none"
             if is_expired(ctx.store, *ctx.selected_db, key) {
                 expire_on_read(ctx.store, *ctx.selected_db, key);
+                crate::stats::record_miss();
                 return Some(resp_simple("none"));
             }
 
@@ -664,8 +818,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let shard = store::get_shard(db, key);
             let map = read_lock!(shard);
             match map.get(key) {
-                Some(v) => Some(resp_simple(v.type_name())),
-                None => Some(resp_simple("none")),
+                Some(v) => {
+                    crate::stats::record_hit();
+                    Some(resp_simple(v.type_name()))
+                }
+                None => {
+                    crate::stats::record_miss();
+                    Some(resp_simple("none"))
+                }
             }
         }
 
@@ -776,14 +936,21 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             if is_expired(ctx.store, *ctx.selected_db, key) {
                 expire_on_read(ctx.store, *ctx.selected_db, key);
+                crate::stats::record_miss();
                 return Some(resp_integer(-2));
             }
 
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
             let expires = match read_lock!(shard).get_expiring(key) {
-                None => return Some(resp_integer(-2)),
-                Some((_, expires)) => expires,
+                None => {
+                    crate::stats::record_miss();
+                    return Some(resp_integer(-2));
+                }
+                Some((_, expires)) => {
+                    crate::stats::record_hit();
+                    expires
+                }
             };
             match expires {
                 None => Some(resp_integer(-1)),
@@ -817,26 +984,34 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 });
             }
 
+            // The number src's document has in each index, for dst's to
+            // keep its place (`vector::renamed`).
+            crate::vector::renaming(ctx.index_store, db, &src);
             // Read + remove from src, with its time to live
-            let (value, expiry) = {
+            let (value, expiry, blessed) = {
                 let shard = store::get_shard(db_ref, &src);
                 let mut map = write_lock!(shard);
                 match map.remove(src.as_slice()) {
                     Some(v) => {
                         let expiry = v.expires();
-                        (v.into_value(), expiry)
+                        let blessed = v.blessed();
+                        (v.into_value(), expiry, blessed)
                     }
                     None => return Some(resp_error("ERR no such key")),
                 }
             };
 
             // Write to dst, the time to live going with the value: the one
-            // dst had, if any, goes.
+            // dst had, if any, goes. So does whether it is kept out of
+            // eviction (`BLESS`): dst is as src was, as in Redis.
             let series = matches!(value, KiviDBValue::TimeSeries(_));
             {
                 let shard = store::get_shard(db_ref, &dst);
                 let mut map = write_lock!(shard);
                 map.insert_expiring(&*dst, value, expiry);
+                if map.is_blessed(&*dst).unwrap_or(false) != blessed {
+                    map.set_blessed(&*dst, blessed);
+                }
             }
             if series {
                 crate::commands::ts::renamed(ctx, &src, &dst);
@@ -859,11 +1034,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let db_ref = &ctx.store[db];
 
             // Check src exists
-            let (src_value, expiry) = {
+            let (src_value, expiry, blessed) = {
                 let shard = store::get_shard(db_ref, &src);
                 let map = read_lock!(shard);
                 match map.get_expiring(src.as_slice()) {
-                    Some((v, expiry)) => (v.to_value(), expiry),
+                    Some((v, expiry)) => (
+                        v.to_value(),
+                        expiry,
+                        map.is_blessed(src.as_slice()).unwrap_or(false),
+                    ),
                     None => return Some(resp_error("ERR no such key")),
                 }
             };
@@ -877,7 +1056,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 }
             }
 
-            // Remove src, write dst
+            // Remove src, write dst; the number src's document has in each
+            // index goes to dst's (`vector::renamed`).
+            crate::vector::renaming(ctx.index_store, db, &src);
             {
                 let shard = store::get_shard(db_ref, &src);
                 write_lock!(shard).remove(src.as_slice());
@@ -885,7 +1066,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let series = matches!(src_value, KiviDBValue::TimeSeries(_));
             {
                 let shard = store::get_shard(db_ref, &dst);
-                write_lock!(shard).insert_expiring(&*dst, src_value, expiry);
+                let mut map = write_lock!(shard);
+                map.insert_expiring(&*dst, src_value, expiry);
+                // Kept out of eviction if src was (`BLESS`), as in Redis.
+                if blessed {
+                    map.set_blessed(&*dst, true);
+                }
             }
             if series {
                 crate::commands::ts::renamed(ctx, &src, &dst);
@@ -918,17 +1104,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         // A cluster node has database 0 alone (#484): any
                         // other is out of range, as in Redis 8, where it is
                         // the one database a cluster node has.
+                        let stream = applying_stream(ctx);
                         if ctx.cluster.enabled
-                            && parse_utf8(cmd.get(i).copied().unwrap_or(b""))
-                                .and_then(|s| s.parse::<i64>().ok())
+                            && db_index_arg(cmd.get(i).copied().unwrap_or(b""), stream)
                                 .is_some_and(|n| n != 0)
                         {
                             return Some(resp_error("ERR DB index is out of range"));
                         }
-                        dst_db = match parse_utf8(cmd.get(i).copied().unwrap_or(b""))
-                            .and_then(|s| s.parse().ok())
-                        {
-                            Some(n) => n,
+                        dst_db = match db_index_arg(cmd.get(i).copied().unwrap_or(b""), stream) {
+                            Some(n) if n >= 0 => n as usize,
+                            Some(_) => return Some(resp_error("ERR DB index is out of range")),
                             None => {
                                 return Some(resp_error(
                                     "ERR value is not an integer or out of range",
@@ -947,15 +1132,22 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
 
             // Read source value, and its time to live
-            let (value, expiry) = {
+            let (value, expiry, blessed) = {
                 let db_ref = &ctx.store[src_db];
                 let shard = store::get_shard(db_ref, &src_key);
                 let map = read_lock!(shard);
                 match map.get_expiring(src_key.as_slice()) {
                     // A copy of its own, not another name for the same
                     // value. See `deep_clone`.
-                    Some((v, expiry)) => (v.deep_clone(), expiry),
-                    None => return Some(resp_integer(0)),
+                    Some((v, expiry)) => {
+                        crate::stats::record_hit();
+                        let blessed = map.is_blessed(src_key.as_slice()).unwrap_or(false);
+                        (v.deep_clone(), expiry, blessed)
+                    }
+                    None => {
+                        crate::stats::record_miss();
+                        return Some(resp_integer(0));
+                    }
                 }
             };
 
@@ -975,9 +1167,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Write to destination, with the source's time to live (the
             // key replaced may have had one: the copy has the source's, or
             // none).
+            // The copy is kept out of eviction if the source is (`BLESS`),
+            // and only then, as in Redis.
             {
                 let shard = store::get_shard(dst_db_ref, &dst_key);
-                write_lock!(shard).insert_expiring(&*dst_key, value, expiry);
+                let mut map = write_lock!(shard);
+                map.insert_expiring(&*dst_key, value, expiry);
+                if map.is_blessed(dst_key.as_slice()).unwrap_or(false) != blessed {
+                    map.set_blessed(dst_key.as_slice(), blessed);
+                }
             }
             notify(ctx.pubsub, dst_db, KS_GENERIC, "copy_to", &dst_key);
             Some(resp_integer(1))
@@ -1022,7 +1220,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         } else if !matches!(value, KiviDBValue::String(_)) {
                             // A string is one allocation: freed here, as
                             // it is dropped, with nothing to weigh.
-                            crate::lazyfree::release_deleted(value)
+                            crate::lazyfree::release_deleted(&mut ctx.blocking, value)
                         }
                     })
                     .is_some();
@@ -1068,9 +1266,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(resp_error("ERR MOVE is not allowed in cluster mode"));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let target_db: usize = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid DB index")),
+            let target_db: usize = match db_index_arg(cmd[2], applying_stream(ctx)) {
+                Some(n) if n >= 0 => n as usize,
+                Some(_) => return Some(resp_error("ERR DB index is out of range")),
+                None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
 
             let src_db = *ctx.selected_db;
@@ -1126,13 +1325,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             if ctx.cluster.enabled {
                 return Some(resp_error("ERR SWAPDB is not allowed in cluster mode"));
             }
-            let db1: usize = match parse_utf8(cmd[1]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid DB index")),
+            let stream = applying_stream(ctx);
+            let db1: usize = match db_index_arg(cmd[1], stream) {
+                Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                None => return Some(resp_error("ERR invalid first DB index")),
             };
-            let db2: usize = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid DB index")),
+            let db2: usize = match db_index_arg(cmd[2], stream) {
+                Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                None => return Some(resp_error("ERR invalid second DB index")),
             };
 
             if db1 >= ctx.store.len() || db2 >= ctx.store.len() {
@@ -1226,11 +1426,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 let key: &[u8] = raw_key;
                 if is_expired(ctx.store, *ctx.selected_db, key) {
                     expire_on_read(ctx.store, *ctx.selected_db, key);
+                    crate::stats::record_miss();
                     continue;
                 }
                 let shard = store::get_shard(db, key);
                 if read_lock!(shard).contains_key(key) {
+                    crate::stats::record_hit();
                     count += 1;
+                } else {
+                    crate::stats::record_miss();
                 }
             }
             Some(resp_integer(count))
@@ -1249,14 +1453,21 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let key: &[u8] = cmd[1];
             if is_expired(ctx.store, *ctx.selected_db, key) {
                 expire_on_read(ctx.store, *ctx.selected_db, key);
+                crate::stats::record_miss();
                 return Some(resp_null_bulk());
             }
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
             let map = read_lock!(shard);
             let value = match map.get(key) {
-                Some(v) => v.to_value(),
-                None => return Some(resp_null_bulk()),
+                Some(v) => {
+                    crate::stats::record_hit();
+                    v.to_value()
+                }
+                None => {
+                    crate::stats::record_miss();
+                    return Some(resp_null_bulk());
+                }
             };
             drop(map);
 
@@ -1277,9 +1488,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
             }
             let key: Vec<u8> = cmd[1].to_vec();
-            let ttl_ms: u64 = match parse_utf8(cmd[2]).and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => return Some(resp_error("ERR invalid TTL value")),
+            let stream = applying_stream(ctx);
+            let ttl_ms: u64 = match integer_arg(cmd[2], stream) {
+                Some(n) if n >= 0 => n as u64,
+                Some(_) => return Some(resp_error("ERR Invalid TTL value, must be >= 0")),
+                None => return Some(resp_error("ERR value is not an integer or out of range")),
             };
             let payload = &cmd[3];
 
@@ -1296,22 +1509,32 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     Some("REPLACE") => replace = true,
                     Some("ABSTTL") => absttl = true,
                     Some("IDLETIME") if value.is_some() && freq.is_none() => {
-                        match value.and_then(|v| v.parse::<i64>().ok()) {
+                        match integer_arg(cmd[i + 1], stream) {
                             Some(seconds) if seconds >= 0 => idle = Some(seconds as u64),
-                            _ => {
+                            Some(_) => {
                                 return Some(resp_error(
                                     "ERR Invalid IDLETIME value, must be >= 0",
+                                ));
+                            }
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
                                 ));
                             }
                         }
                         i += 1;
                     }
                     Some("FREQ") if value.is_some() && idle.is_none() => {
-                        match value.and_then(|v| v.parse::<i64>().ok()) {
+                        match integer_arg(cmd[i + 1], stream) {
                             Some(count @ 0..=255) => freq = Some(count as u8),
-                            _ => {
+                            Some(_) => {
                                 return Some(resp_error(
                                     "ERR Invalid FREQ value, must be >= 0 and <= 255",
+                                ));
+                            }
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
                                 ));
                             }
                         }
@@ -1339,10 +1562,22 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 }
             }
 
-            // Verify the trailer (version + checksum) and decode.
-            let value = match crate::snapshot::restore_payload_checked(payload) {
+            // Verify the trailer (version + checksum) and decode. A
+            // probabilistic value is held to `maxmemory` for a client by
+            // the size its payload declares, before that is allocated
+            // (room for it was made before the command took its key:
+            // `sketch::room`).
+            let (value, no_room) = crate::sketch::room::loading_for_client(ctx, || {
+                crate::snapshot::restore_payload_checked(payload)
+            });
+            let value = match value {
                 Ok(v) => v,
-                Err(e) => return Some(resp_error(e.message())),
+                Err(_) if no_room => {
+                    return Some(resp_error(
+                        "OOM command not allowed when used memory > 'maxmemory'.",
+                    ));
+                }
+                Err(e) => return Some(resp_error(&e.message())),
             };
 
             // A series restored has no links to other series, as in
@@ -1453,25 +1688,23 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                             return Some(resp_error("ERR syntax error"));
                         }
                         // Before the first element is the first element.
-                        limit_offset =
-                            match parse_utf8(cmd[i + 1]).and_then(|s| s.parse::<i64>().ok()) {
-                                Some(n) => n.max(0) as usize,
-                                None => {
-                                    return Some(resp_error(
-                                        "ERR value is not an integer or out of range",
-                                    ));
-                                }
-                            };
-                        limit_count =
-                            match parse_utf8(cmd[i + 2]).and_then(|s| s.parse::<i64>().ok()) {
-                                Some(n) if n >= 0 => Some(n as usize),
-                                Some(_) => None, // -1 means all
-                                None => {
-                                    return Some(resp_error(
-                                        "ERR value is not an integer or out of range",
-                                    ));
-                                }
-                            };
+                        limit_offset = match integer_arg(cmd[i + 1], applying_stream(ctx)) {
+                            Some(n) => n.max(0) as usize,
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
+                                ));
+                            }
+                        };
+                        limit_count = match integer_arg(cmd[i + 2], applying_stream(ctx)) {
+                            Some(n) if n >= 0 => Some(n as usize),
+                            Some(_) => None, // -1 means all
+                            None => {
+                                return Some(resp_error(
+                                    "ERR value is not an integer or out of range",
+                                ));
+                            }
+                        };
                         i += 2;
                     }
                     "STORE" => {
@@ -1525,15 +1758,60 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // ── Collect elements ───────────────────────────────────────────────
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
+            // A set with member TTLs whose members are due is settled first
+            // where this node removes them: the members removed, and their
+            // `SREM` sent, ahead of this command.
+            let due = matches!(
+                read_lock!(shard).get(key),
+                Some(ValueRef::SetEx(s)) if super::set_card::due_first(ctx, s)
+            );
+            if due {
+                super::set_card::expire_members(ctx, &[key]);
+            }
             let map = read_lock!(shard);
             let missing = !map.contains_key(key);
 
+            // Millions of elements, on an io_uring worker: run again on a
+            // thread of its own, while this one serves its other
+            // connections (#762). Not with `STORE`, which writes; nor in
+            // cluster mode, where it would be routed again (`deferred`).
+            if store_dst.is_none() && !ctx.cluster.enabled {
+                let len = match map.get(key) {
+                    Some(ValueRef::List(l)) => l.read().len(),
+                    Some(ValueRef::Set(s)) => s.read().len(),
+                    Some(ValueRef::SetEx(s)) => s.read().len(),
+                    Some(ValueRef::SortedSet(z)) => z.read().len(),
+                    _ => 0,
+                };
+                if len >= crate::commands::helpers::LONG_WORK
+                    && crate::deferred::run_elsewhere(&mut ctx.blocking, cmd, len)
+                {
+                    return Some(crate::pause::HELD_IN_GATE.to_vec());
+                }
+            }
+
+            // Counted here, after the move to a thread of its own, which runs
+            // the command again.
+            crate::stats::record_lookup(!missing);
             let mut elements: Vec<Arc<[u8]>> = match map.get(key) {
                 None => vec![], // ← don't return, just give empty vec
-                Some(ValueRef::List(l)) => l.read().iter().cloned().collect(),
-                Some(ValueRef::Set(s)) => s.read().iter().cloned().collect(),
+                Some(ValueRef::List(l)) => l.read().iter().map(|e| e.to_shared()).collect(),
+                Some(ValueRef::Set(s)) => s.read().iter().map(|m| m.to_shared()).collect(),
+                // A reply leaves out the members due that this node does
+                // not show, as in Redis 8.12. `STORE` takes every member, as
+                // a replica or an AOF replay applying it finds the set.
+                Some(ValueRef::SetEx(s)) => {
+                    let inner = s.read();
+                    let now = crate::types::field_now();
+                    inner
+                        .members
+                        .iter()
+                        .filter(|m| store_dst.is_some() || !inner.hides(m, now))
+                        .map(|m| m.to_shared())
+                        .collect()
+                }
                 Some(ValueRef::SortedSet(z)) => {
-                    z.read().by_score.keys().map(|(_, m)| m.clone()).collect()
+                    z.read().iter().map(|(m, _)| m.to_shared()).collect()
                 }
                 Some(_) => {
                     return Some(resp_error(
@@ -1598,74 +1876,83 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 .map(|p| p.eq_ignore_ascii_case(b"nosort"))
                 .unwrap_or(false);
 
-            if is_nosort && in_score_order && descending {
-                elements.reverse();
-            } else if constant_by_lex {
-                if descending {
-                    elements.sort_unstable_by(|a, b| b.cmp(a));
-                } else {
-                    elements.sort_unstable();
-                }
-            } else if !is_nosort {
-                // Zip elements with their resolved sort keys, sort the pairs, unzip.
-                // This is the idiomatic Rust way to sort with external keys while
-                // keeping indices aligned — no unsafe, no index juggling.
-                let has_external_keys = sort_keys.iter().any(|k| k.is_some());
-
-                if has_external_keys {
-                    // External BY pattern — sort by resolved numeric keys.
-                    // Missing keys (None) sort as 0.0 matching Redis behaviour.
-                    let mut paired: Vec<(f64, Arc<[u8]>)> = sort_keys
-                        .into_iter()
-                        .zip(elements)
-                        .map(|(k, e)| (k.unwrap_or(0.0), e))
-                        .collect();
-
-                    if descending {
-                        paired.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-                    } else {
-                        paired.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    }
-                    elements = paired.into_iter().map(|(_, e)| e).collect();
-                } else if alpha {
-                    // ALPHA sort by element value
+            // On Tokio, the sort of millions of elements is long work: run
+            // as such (`long_work`). `false` for a value that is no number.
+            let units = elements.len();
+            let sorted = crate::commands::helpers::long_work(units, || {
+                if is_nosort && in_score_order && descending {
+                    elements.reverse();
+                } else if constant_by_lex {
                     if descending {
                         elements.sort_unstable_by(|a, b| b.cmp(a));
                     } else {
                         elements.sort_unstable();
                     }
-                } else {
-                    // Numeric sort by element value (default)
-                    // Use a Cell to signal parse failure from inside the closure —
-                    // sort_unstable_by requires Ord so we can't return a Result.
-                    let sort_err = std::cell::Cell::new(false);
-                    elements.sort_unstable_by(|a, b| {
-                        let na = std::str::from_utf8(a)
-                            .ok()
-                            .and_then(|s| s.parse::<f64>().ok());
-                        let nb = std::str::from_utf8(b)
-                            .ok()
-                            .and_then(|s| s.parse::<f64>().ok());
-                        match (na, nb) {
-                            (Some(x), Some(y)) => {
-                                if descending {
-                                    y.total_cmp(&x)
-                                } else {
-                                    x.total_cmp(&y)
+                } else if !is_nosort {
+                    // Zip elements with their resolved sort keys, sort the pairs, unzip.
+                    // This is the idiomatic Rust way to sort with external keys while
+                    // keeping indices aligned — no unsafe, no index juggling.
+                    let has_external_keys = sort_keys.iter().any(|k| k.is_some());
+
+                    if has_external_keys {
+                        // External BY pattern — sort by resolved numeric keys.
+                        // Missing keys (None) sort as 0.0 matching Redis behaviour.
+                        let mut paired: Vec<(f64, Arc<[u8]>)> = sort_keys
+                            .into_iter()
+                            .zip(std::mem::take(&mut elements))
+                            .map(|(k, e)| (k.unwrap_or(0.0), e))
+                            .collect();
+
+                        if descending {
+                            paired.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                        } else {
+                            paired.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        }
+                        elements = paired.into_iter().map(|(_, e)| e).collect();
+                    } else if alpha {
+                        // ALPHA sort by element value
+                        if descending {
+                            elements.sort_unstable_by(|a, b| b.cmp(a));
+                        } else {
+                            elements.sort_unstable();
+                        }
+                    } else {
+                        // Numeric sort by element value (default)
+                        // Use a Cell to signal parse failure from inside the closure —
+                        // sort_unstable_by requires Ord so we can't return a Result.
+                        let sort_err = std::cell::Cell::new(false);
+                        elements.sort_unstable_by(|a, b| {
+                            let na = std::str::from_utf8(a)
+                                .ok()
+                                .and_then(|s| s.parse::<f64>().ok());
+                            let nb = std::str::from_utf8(b)
+                                .ok()
+                                .and_then(|s| s.parse::<f64>().ok());
+                            match (na, nb) {
+                                (Some(x), Some(y)) => {
+                                    if descending {
+                                        y.total_cmp(&x)
+                                    } else {
+                                        x.total_cmp(&y)
+                                    }
+                                }
+                                _ => {
+                                    sort_err.set(true);
+                                    std::cmp::Ordering::Equal
                                 }
                             }
-                            _ => {
-                                sort_err.set(true);
-                                std::cmp::Ordering::Equal
-                            }
+                        });
+                        if sort_err.get() {
+                            return false;
                         }
-                    });
-                    if sort_err.get() {
-                        return Some(resp_error(
-                            "ERR One or more scores can't be converted into double",
-                        ));
                     }
                 }
+                true
+            });
+            if !sorted {
+                return Some(resp_error(
+                    "ERR One or more scores can't be converted into double",
+                ));
             }
 
             // ── Apply LIMIT ────────────────────────────────────────────────────
@@ -1699,9 +1986,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             // ── STORE → write result as List, return count ─────────────────────
             if let Some(ref dst) = store_dst {
-                let new_list: std::collections::VecDeque<Arc<[u8]>> = raw_output
+                let new_list: crate::types::ListValues = raw_output
                     .iter()
-                    .map(|v| Arc::from(v.as_deref().unwrap_or_default()))
+                    .map(|v| v.as_deref().unwrap_or_default())
                     .collect();
                 let count = new_list.len() as i64;
                 let db_idx = *ctx.selected_db;
@@ -1748,15 +2035,25 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Lazy-evict expired keys, same as TTL/PTTL do.
             if is_expired(ctx.store, *ctx.selected_db, key) {
                 expire_on_read(ctx.store, *ctx.selected_db, key);
+                crate::stats::record_miss();
                 return Some(resp_integer(-2));
             }
 
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
             let exp = match read_lock!(shard).get_expiring(key) {
-                None => return Some(resp_integer(-2)),
-                Some((_, None)) => return Some(resp_integer(-1)),
-                Some((_, Some(at))) => from_unix_ms(at),
+                None => {
+                    crate::stats::record_miss();
+                    return Some(resp_integer(-2));
+                }
+                Some((_, None)) => {
+                    crate::stats::record_hit();
+                    return Some(resp_integer(-1));
+                }
+                Some((_, Some(at))) => {
+                    crate::stats::record_hit();
+                    from_unix_ms(at)
+                }
             };
 
             Some(resp_integer(system_time_to_unix(exp, TimeUnit::Secs)))
@@ -1774,15 +2071,25 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             if is_expired(ctx.store, *ctx.selected_db, key) {
                 expire_on_read(ctx.store, *ctx.selected_db, key);
+                crate::stats::record_miss();
                 return Some(resp_integer(-2));
             }
 
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
             let exp = match read_lock!(shard).get_expiring(key) {
-                None => return Some(resp_integer(-2)),
-                Some((_, None)) => return Some(resp_integer(-1)),
-                Some((_, Some(at))) => from_unix_ms(at),
+                None => {
+                    crate::stats::record_miss();
+                    return Some(resp_integer(-2));
+                }
+                Some((_, None)) => {
+                    crate::stats::record_hit();
+                    return Some(resp_integer(-1));
+                }
+                Some((_, Some(at))) => {
+                    crate::stats::record_hit();
+                    from_unix_ms(at)
+                }
             };
 
             Some(resp_integer(system_time_to_unix(exp, TimeUnit::Millis)))
@@ -1807,6 +2114,31 @@ fn system_time_to_unix(exp: SystemTime, unit: TimeUnit) -> i64 {
         // To the nearest second, as `TTL` (Redis's `(ms + 500) / 1000`).
         TimeUnit::Secs => ms_to_nearest_secs(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
         TimeUnit::Millis => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+    }
+}
+
+/// `RESTORE`, only asked what it wants (`sketch::room`): a payload that may
+/// hold a probabilistic value is decoded as far as the size the value
+/// declares, which its reader then says (`sketch::room::declared`), and no
+/// further; any other payload is not decoded, and wants nothing beyond
+/// what every write is given room for.
+pub(crate) fn restore_wanted(ctx: &Ctx) {
+    let Some(payload) = ctx.cmd.get(3) else {
+        return;
+    };
+    // Refused `BUSYKEY` when it runs: it wants nothing.
+    let replace = ctx.cmd[4..]
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(b"REPLACE"));
+    if !replace {
+        let key = ctx.cmd[1];
+        let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
+        if read_lock!(shard).contains_key(key) {
+            return;
+        }
+    }
+    if crate::snapshot::payload_may_hold_sketch(payload) {
+        let _ = crate::snapshot::restore_payload_checked(payload);
     }
 }
 
@@ -1887,5 +2219,222 @@ mod sort_gate_tests {
             ]),
             "o*"
         );
+    }
+}
+
+#[cfg(test)]
+mod keys_walk_tests {
+    use super::{BEFORE_LOOK, KEYS_PART, KeysFound, keys_of_shard};
+    use crate::commands::glob_redis::Glob;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn shard_of(keys: impl Iterator<Item = String>) -> crate::store::Shard {
+        let shard: crate::store::Shard = Arc::new(crate::store::ShardLock::default());
+        {
+            let mut map = shard.write();
+            for key in keys {
+                let _ = map.set_str(key, "v");
+            }
+        }
+        shard
+    }
+
+    /// The keys a reply lists, each with how many times.
+    fn listed(found: &KeysFound) -> HashMap<String, usize> {
+        let mut out = HashMap::new();
+        let mut at = 0;
+        let reply = &found.reply;
+        while at < reply.len() {
+            let end = at + reply[at..].iter().position(|&b| b == b'\r').unwrap();
+            let len: usize = std::str::from_utf8(&reply[at + 1..end])
+                .unwrap()
+                .parse()
+                .unwrap();
+            let key = String::from_utf8(reply[end + 2..end + 2 + len].to_vec()).unwrap();
+            *out.entry(key).or_insert(0) += 1;
+            at = end + 2 + len + 2;
+        }
+        assert_eq!(out.values().sum::<usize>(), found.returned);
+        out
+    }
+
+    fn walk(shard: &crate::store::Shard, pattern: &str, between: &mut dyn FnMut()) -> KeysFound {
+        let mut found = KeysFound::default();
+        keys_of_shard(
+            shard,
+            &Glob::new(pattern.as_bytes()),
+            &mut found,
+            true,
+            between,
+        );
+        found
+    }
+
+    /// In parts, with nothing written between them: what one hold finds.
+    #[test]
+    fn the_walk_in_parts_finds_what_one_hold_finds() {
+        let shard = shard_of((0..20_000).map(|i| format!("k:{i}:{}", i % 7)));
+        assert!(shard.read().buckets() > 2 * KEYS_PART);
+        let mut parts = 0;
+        let found = walk(&shard, "*:3", &mut || parts += 1);
+        assert!(parts >= 2);
+        let mut one = KeysFound::default();
+        keys_of_shard(&shard, &Glob::new(b"*:3"), &mut one, false, &mut || {});
+        assert_eq!(found.reply, one.reply, "the same keys in the same order");
+        let keys = listed(&found);
+        let want = (0..20_000).filter(|i| i % 7 == 3).count();
+        assert_eq!(keys.len(), want);
+        let map = shard.read();
+        let mut all = Vec::new();
+        map.visit_buckets(0, usize::MAX, &mut |e| all.push(e.key().to_vec()));
+        let mut entries: Vec<Vec<u8>> = map.entries().map(|e| e.key().to_vec()).collect();
+        assert_eq!(all, entries, "the buckets in the order of the table's walk");
+        entries.sort();
+        assert_eq!(entries.len(), 20_000);
+    }
+
+    /// Keys written and deleted between the parts, with room in the table,
+    /// and every key that was deleted written again at once: each key
+    /// there all along is listed once, and no key twice.
+    #[test]
+    fn keys_there_all_along_are_listed_once_under_writes() {
+        let shard = shard_of(
+            (0..8_000)
+                .map(|i| format!("stay{i}"))
+                .chain((0..400).map(|i| format!("back{i}"))),
+        );
+        let (buckets, room) = {
+            let map = shard.read();
+            (map.buckets(), map.capacity() - map.len())
+        };
+        let parts = buckets.div_ceil(KEYS_PART);
+        let per_part = (room / parts).min(50);
+        assert!(parts >= 2 && per_part > 0);
+        let mut call = 0;
+        let found = walk(&shard, "*", &mut || {
+            let mut map = shard.write();
+            for i in 0..per_part {
+                let _ = map.set_str(format!("new{call}-{i}"), "x");
+            }
+            // Out and in again: it may come back in a bucket not yet
+            // gone through.
+            for i in 0..400 {
+                drop(map.remove(&format!("back{i}")));
+                let _ = map.set_str(format!("back{i}"), "again");
+            }
+            call += 1;
+        });
+        assert_eq!(
+            shard.read().buckets(),
+            buckets,
+            "no resize: the case under test"
+        );
+        let keys = listed(&found);
+        assert!(keys.values().all(|&n| n == 1), "a key listed twice");
+        assert!((0..8_000).all(|i| keys.contains_key(&format!("stay{i}"))));
+    }
+
+    /// The table grown between two parts: the shard is gone through again,
+    /// and what it lists is the shard as it is.
+    #[test]
+    fn a_shard_resized_between_parts_is_gone_through_again() {
+        let shard = shard_of((0..8_000).map(|i| format!("stay{i}")));
+        let before = shard.read().buckets();
+        let mut calls = 0;
+        let found = walk(&shard, "*", &mut || {
+            calls += 1;
+            if calls == 1 {
+                let mut map = shard.write();
+                for i in 0..40_000 {
+                    let _ = map.set_str(format!("new{i}"), "x");
+                }
+            }
+        });
+        assert!(shard.read().buckets() > before);
+        let keys = listed(&found);
+        assert!(keys.values().all(|&n| n == 1));
+        assert_eq!(keys.len(), 48_000);
+    }
+
+    /// Heavy churn between every two parts, which can resize or rehash the
+    /// table each time: the walk ends (in one hold after two tries), and
+    /// lists each key at most once and every key there all along.
+    #[test]
+    fn the_walk_ends_under_churn() {
+        let shard = shard_of((0..8_000).map(|i| format!("stay{i}")));
+        let mut call = 0;
+        let found = walk(&shard, "stay*", &mut || {
+            let mut map = shard.write();
+            for i in 0..6_000 {
+                let _ = map.set_str(format!("churn{call}-{i}"), "x");
+            }
+            for i in 0..6_000 {
+                drop(map.remove(&format!("churn{call}-{i}")));
+            }
+            call += 1;
+        });
+        let keys = listed(&found);
+        assert_eq!(keys.len(), 8_000);
+        assert!(keys.values().all(|&n| n == 1));
+    }
+
+    /// A writer that comes while the walk holds the shard gets it between
+    /// two parts. The walk is held between the first two parts, with the
+    /// shard, until the writer waits for it: then it lets go, and the writer
+    /// writes before the walk ends.
+    #[test]
+    fn a_waiting_writer_gets_the_shard_between_parts() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let shard = shard_of((0..200_000).map(|i| format!("k{i}")));
+        let walking = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let (held, flag) = (Arc::clone(&shard), Arc::clone(&walking));
+        let mut first = true;
+        BEFORE_LOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !std::mem::take(&mut first) {
+                    return;
+                }
+                flag.store(true, SeqCst);
+                // A reader is refused once a writer waits.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while held.try_read().is_some() {
+                    assert!(std::time::Instant::now() < until, "the writer never waited");
+                    std::thread::yield_now();
+                }
+            }));
+        });
+        let mut let_go = 0;
+        let mut found = KeysFound::default();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                while !walking.load(SeqCst) {
+                    std::hint::spin_loop();
+                }
+                let _ = shard.write().set_str("late", "x");
+                wrote.store(true, SeqCst);
+            });
+            keys_of_shard(&shard, &Glob::new(b"k*"), &mut found, false, &mut || {
+                let_go += 1;
+                // With no lock held: the writer, which was waiting, has the
+                // shard and writes before the walk goes on.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !wrote.load(SeqCst) {
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "the writer was not served"
+                    );
+                    std::thread::yield_now();
+                }
+            });
+            writer.join().unwrap();
+        });
+        BEFORE_LOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(let_go > 0);
+        assert!(shard.read().contains_key("late"));
+        let keys = listed(&found);
+        assert!(keys.values().all(|&n| n == 1));
+        assert!((0..200_000).all(|i| keys.contains_key(&format!("k{i}"))));
     }
 }

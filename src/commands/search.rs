@@ -153,10 +153,20 @@ pub(crate) fn parse_schema_fields(
             "TAG" => FieldType::Tag,
             "NUMERIC" => FieldType::Numeric,
             "VECTOR" => parse_vector_spec(&name, cmd, i)?,
-            "GEO" | "GEOSHAPE" => {
-                return Err(format!(
-                    "Field `{name}`: {type_word} fields are not supported"
-                ));
+            "GEO" => FieldType::Geo,
+            // `GEOSHAPE [FLAT | SPHERICAL]`, SPHERICAL if neither is given.
+            "GEOSHAPE" => {
+                let flat = match cmd.get(*i).map(|a| text(a).to_ascii_uppercase()).as_deref() {
+                    Some("FLAT") => Some(true),
+                    Some("SPHERICAL") => Some(false),
+                    _ => None,
+                };
+                if flat.is_some() {
+                    *i += 1;
+                }
+                FieldType::GeoShape {
+                    flat: flat.unwrap_or(false),
+                }
             }
             other => {
                 // The usual cause: an option that the previous field's type
@@ -196,7 +206,12 @@ fn misplaced_option(option: &str, owner: &str, previous: Option<&SchemaField>) -
 }
 
 /// A field as `FT.INFO` describes it, and as `FT.CREATE` would be given it.
-fn describe_field(field: &SchemaField) -> Vec<Vec<u8>> {
+///
+/// `valkey`: valkey-search's layout of a vector field, which keeps what the
+/// index holds in an `index` list (`dimensions`, `distance_metric`,
+/// `data_type` and `algorithm`) where Redis lists them one after another.
+/// valkey-glide's callers (Open WebUI) read the dimensions from there.
+fn describe_field(field: &SchemaField, valkey: bool) -> Vec<Vec<u8>> {
     let mut out = vec![
         resp_bulk_str("identifier"),
         resp_bulk_str(&field.name),
@@ -205,7 +220,51 @@ fn describe_field(field: &SchemaField) -> Vec<Vec<u8>> {
         resp_bulk_str("type"),
         resp_bulk_str(field.type_name()),
     ];
-    if let FieldType::Vector {
+    if let FieldType::GeoShape { flat } = field.field_type {
+        out.push(resp_bulk_str("coord_system"));
+        out.push(resp_bulk_str(if flat { "FLAT" } else { "SPHERICAL" }));
+    }
+    if valkey
+        && let FieldType::Vector {
+            algo,
+            dim,
+            metric,
+            data_type,
+        } = &field.field_type
+    {
+        let algorithm = match algo {
+            VectorAlgo::Flat => vec![resp_simple("name"), resp_simple("FLAT")],
+            VectorAlgo::Hnsw {
+                m,
+                ef_construction,
+                ef_runtime,
+            } => vec![
+                resp_simple("name"),
+                resp_simple("HNSW"),
+                resp_simple("m"),
+                resp_integer(*m as i64),
+                resp_simple("ef_construction"),
+                resp_integer(*ef_construction as i64),
+                resp_simple("ef_runtime"),
+                resp_integer(*ef_runtime as i64),
+            ],
+        };
+        out.push(resp_simple("index"));
+        out.push(resp_array(vec![
+            resp_simple("dimensions"),
+            resp_integer(*dim as i64),
+            resp_simple("distance_metric"),
+            resp_simple(match metric {
+                DistanceMetric::L2 => "L2",
+                DistanceMetric::Cosine => "COSINE",
+                DistanceMetric::InnerProduct => "IP",
+            }),
+            resp_simple("data_type"),
+            resp_simple(data_type.name()),
+            resp_simple("algorithm"),
+            resp_array(algorithm),
+        ]));
+    } else if let FieldType::Vector {
         algo,
         dim,
         metric,
@@ -250,7 +309,14 @@ fn describe_field(field: &SchemaField) -> Vec<Vec<u8>> {
             out.push(resp_integer(*ef_construction as i64));
         }
     }
-    for word in field.options.words(&field.field_type) {
+    // Redis does not report `PHONETIC` in `FT.INFO`'s attributes (it is kept,
+    // and saved: see `IndexDef::create_args`).
+    let mut words = field.options.words(&field.field_type).into_iter();
+    while let Some(word) = words.next() {
+        if word == "PHONETIC" {
+            words.next();
+            continue;
+        }
         out.push(resp_bulk_str(&word));
     }
     out
@@ -280,6 +346,8 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
     let mut language = crate::vector::stem::LanguageOptions::default();
     let mut default_score = 1.0;
     let mut score_field = None;
+    let mut nofreqs = false;
+    let mut filter: Option<String> = None;
     let mut skip_initial_scan = false;
     let mut schema_found = false;
     let mut i = 2usize;
@@ -362,6 +430,9 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
                     .trim_matches(|c: char| c.is_ascii_whitespace())
                     .parse::<f64>()
                     .map_err(|_| "Invalid score".to_string())?;
+                // Not `!(0.0..=1.0).contains(&score)`: that refuses NaN,
+                // which Redis 8.10 takes (`SCORE nan` is `OK` there).
+                #[allow(clippy::manual_range_contains)]
                 if score > 1.0 || score < 0.0 {
                     return Err("Invalid score".into());
                 }
@@ -387,11 +458,20 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
                 }
                 i += 2;
             }
-            "MAXTEXTFIELDS" | "NOOFFSETS" | "NOHL" | "NOFIELDS" | "NOFREQS" => i += 1,
-            // This one would change results: an index of only the documents
-            // an expression accepts. Accepting it and indexing everything
-            // would be wrong.
-            "FILTER" => return Err("FILTER is not supported by FT.CREATE".into()),
+            "NOFREQS" => {
+                nofreqs = true;
+                i += 1;
+            }
+            "MAXTEXTFIELDS" | "NOOFFSETS" | "NOHL" | "NOFIELDS" => i += 1,
+            "FILTER" => {
+                let raw = cmd
+                    .get(i + 1)
+                    .map(|a| text(a))
+                    .ok_or_else(|| "Bad arguments for FILTER: expected a value".to_string())?;
+                crate::commands::expr::parse_strict(raw)?;
+                filter = Some(raw.to_string());
+                i += 2;
+            }
             _ => {
                 return Err(format!(
                     "Unknown argument `{}` at position {i} for <main>",
@@ -420,6 +500,8 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
         language,
         default_score,
         score_field,
+        nofreqs,
+        filter,
     }
     .into_def();
 
@@ -480,8 +562,10 @@ pub(crate) fn count_docs(def: &IndexDef, cluster: Option<&crate::cluster::Cluste
 
 /// Whether the index covers the document named `key` (a name: see
 /// `key_bytes::text_of`).
+/// Whether the document at `key` is one of `def`'s: its key is covered,
+/// and the index did not leave it out (a GEO field that holds no point).
 fn covers(def: &IndexDef, key: &str) -> bool {
-    def.covers(&crate::key_bytes::bytes_of(key))
+    def.covers(&crate::key_bytes::bytes_of(key)) && !def.refusals.refused(key)
 }
 
 pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
@@ -496,10 +580,12 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
         return Some(resp_error(&no_such_index(name)));
     };
     let def = &def;
-    let resp = ctx.resp;
+    let (resp, valkey) = search_shape(ctx);
     let cluster = ctx.cluster.enabled.then_some(&**ctx.cluster);
     // The index's own database, whichever the client has selected.
     let mut num_docs = count_docs(def, cluster);
+    // The other masters' indexing failures (#1004), as their documents.
+    let mut other_failures = 0u64;
     // In a cluster, the documents of every master.
     if crate::cluster::search::coordinates(ctx) {
         let owned: Vec<Vec<u8>> = ctx.cmd.iter().map(|a| a.to_vec()).collect();
@@ -515,6 +601,14 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
                         {
                             num_docs += (*n).max(0) as usize;
                         }
+                        let at = items.iter().position(|item| {
+                            item.text().as_deref() == Some("hash_indexing_failures")
+                        });
+                        if let Some(crate::cluster::search::Reply::Int(n)) =
+                            at.and_then(|at| items.get(at + 1))
+                        {
+                            other_failures += (*n).max(0) as u64;
+                        }
                     }
                 }
             }
@@ -524,20 +618,31 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut put = |key: &str, value: Vec<u8>| {
-        out.push(resp_bulk_str(key));
+        out.push(reply_name(key, valkey));
         out.push(value);
     };
     put("index_name", resp_bulk_str(&def.name));
-    put("index_options", resp_array(vec![]));
+    put(
+        "index_options",
+        resp_array(if def.nofreqs {
+            vec![resp_bulk_str("NOFREQS")]
+        } else {
+            vec![]
+        }),
+    );
     let mut definition = vec![
-        resp_bulk_str("key_type"),
+        reply_name("key_type", valkey),
         resp_bulk_str(match def.on {
             IndexOn::Hash => "HASH",
             IndexOn::Json => "JSON",
         }),
-        resp_bulk_str("prefixes"),
+        reply_name("prefixes", valkey),
         resp_array(def.prefixes.iter().map(|p| resp_bulk_str(p)).collect()),
     ];
+    if let Some(filter) = &def.filter {
+        definition.push(resp_bulk_str("filter"));
+        definition.push(resp_bulk_str(filter));
+    }
     definition.extend(language_definition(&def.language));
     if def.default_score != 0.0 {
         definition.push(resp_bulk_str("default_score"));
@@ -547,13 +652,16 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
         definition.push(resp_bulk_str("score_field"));
         definition.push(resp_bulk_str(field));
     }
-    put("index_definition", resp_map_for(resp, definition));
+    put(
+        "index_definition",
+        resp_map_for(resp, simple_names(definition, valkey)),
+    );
     put(
         "attributes",
         resp_array(
             def.fields
                 .iter()
-                .map(|field| resp_array(describe_field(field)))
+                .map(|field| resp_array(simple_names(describe_field(field, valkey), valkey)))
                 .collect(),
         ),
     );
@@ -581,10 +689,46 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
         put("postings_ids_bytes", resp_integer(bytes.ids as i64));
         put("postings_tag_bytes", resp_integer(bytes.tags as i64));
         put("postings_numeric_bytes", resp_integer(bytes.numbers as i64));
+        // The GEOSHAPE fields' parsed shapes, as Redis names their size.
+        if def.has_shape {
+            put("postings_shape_bytes", resp_integer(bytes.shapes as i64));
+            put(
+                "geoshapes_sz_mb",
+                resp_bulk_str(&(bytes.shapes as f64 / (1024.0 * 1024.0)).to_string()),
+            );
+        }
+    }
+    // The documents left out (a GEO field holding no point), and what
+    // keeping their keys costs. A GEO field's postings are counted in
+    // `postings_numeric_bytes`.
+    if def.refuses() {
+        put("refused_docs", resp_integer(def.refusals.len() as i64));
+        put(
+            "refused_docs_bytes",
+            resp_integer(def.refusals.bytes() as i64),
+        );
     }
     put("indexing", resp_integer(0));
     put("percent_indexed", resp_bulk_str("1"));
-    put("hash_indexing_failures", resp_integer(0));
+    // As Redis 8.10 counts them: a document's write that was refused (a GEO
+    // field holding no point) is a failure, and it is left out of the index.
+    let (failures, last) = def.refusals.report();
+    let failures = failures + other_failures;
+    put("hash_indexing_failures", resp_integer(failures as i64));
+    let (last_error, last_key) = last.unwrap_or_else(|| ("N/A".into(), "N/A".into()));
+    put(
+        "Index Errors",
+        resp_array(vec![
+            resp_bulk_str("indexing failures"),
+            resp_integer(failures as i64),
+            resp_bulk_str("last indexing error"),
+            resp_bulk_str(&last_error),
+            resp_bulk_str("last indexing error key"),
+            resp_bulk_str(&last_key),
+            resp_bulk_str("background indexing status"),
+            resp_bulk_str("OK"),
+        ]),
+    );
     if let Some(words) = &def.stopwords {
         put(
             "stopwords_list",
@@ -593,55 +737,60 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
     }
 
     // What this reply had before it was given Redis's shape. Kept, for
-    // anything that reads it.
-    put("index_on", {
-        resp_bulk_str(match def.on {
-            IndexOn::Hash => "hash",
-            IndexOn::Json => "json",
-        })
-    });
-    put(
-        "prefixes",
-        resp_array(def.prefixes.iter().map(|p| resp_bulk_str(p)).collect()),
-    );
-    put("num_fields", resp_bulk_str(&def.fields.len().to_string()));
-    put(
-        "fields",
-        resp_array(
-            def.fields
-                .iter()
-                .map(|f| {
-                    let label = match &f.field_type {
-                        FieldType::Vector {
-                            algo,
-                            dim,
-                            metric,
-                            data_type,
-                        } => {
-                            let algo = match algo {
-                                VectorAlgo::Flat => "FLAT".to_string(),
-                                VectorAlgo::Hnsw {
-                                    m, ef_construction, ..
-                                } => format!("HNSW(M={m},ef={ef_construction})"),
-                            };
-                            let metric = match metric {
-                                DistanceMetric::L2 => "L2",
-                                DistanceMetric::Cosine => "COSINE",
-                                DistanceMetric::InnerProduct => "IP",
-                            };
-                            // As it was for FLOAT32, which was all there was.
-                            match data_type {
-                                VectorType::Float32 => format!("VECTOR {algo} DIM={dim} {metric}"),
-                                ty => format!("VECTOR {algo} {} DIM={dim} {metric}", ty.name()),
+    // anything that reads it. valkey-search's reply has none of it, and
+    // valkey-glide reads a `fields` that holds strings as an error.
+    if !valkey {
+        put("index_on", {
+            resp_bulk_str(match def.on {
+                IndexOn::Hash => "hash",
+                IndexOn::Json => "json",
+            })
+        });
+        put(
+            "prefixes",
+            resp_array(def.prefixes.iter().map(|p| resp_bulk_str(p)).collect()),
+        );
+        put("num_fields", resp_bulk_str(&def.fields.len().to_string()));
+        put(
+            "fields",
+            resp_array(
+                def.fields
+                    .iter()
+                    .map(|f| {
+                        let label = match &f.field_type {
+                            FieldType::Vector {
+                                algo,
+                                dim,
+                                metric,
+                                data_type,
+                            } => {
+                                let algo = match algo {
+                                    VectorAlgo::Flat => "FLAT".to_string(),
+                                    VectorAlgo::Hnsw {
+                                        m, ef_construction, ..
+                                    } => format!("HNSW(M={m},ef={ef_construction})"),
+                                };
+                                let metric = match metric {
+                                    DistanceMetric::L2 => "L2",
+                                    DistanceMetric::Cosine => "COSINE",
+                                    DistanceMetric::InnerProduct => "IP",
+                                };
+                                // As it was for FLOAT32, which was all there was.
+                                match data_type {
+                                    VectorType::Float32 => {
+                                        format!("VECTOR {algo} DIM={dim} {metric}")
+                                    }
+                                    ty => format!("VECTOR {algo} {} DIM={dim} {metric}", ty.name()),
+                                }
                             }
-                        }
-                        _ => f.type_name().to_string(),
-                    };
-                    resp_bulk_str(&format!("{} ({})", f.name, label))
-                })
-                .collect(),
-        ),
-    );
+                            _ => f.type_name().to_string(),
+                        };
+                        resp_bulk_str(&format!("{} ({})", f.name, label))
+                    })
+                    .collect(),
+            ),
+        );
+    }
 
     // ── HNSW stats: one entry per HNSW field, and flat keys for the first.
     use std::sync::atomic::Ordering::Relaxed;
@@ -674,32 +823,83 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 "0"
             }),
         );
+        // Vectors written and not linked into the graph yet (searches find
+        // them all the same): see `vector::backlog`.
+        put(
+            "hnsw_backlog",
+            resp_bulk_str(&first.backlog.len().to_string()),
+        );
+        put(
+            "hnsw_backlog_bytes",
+            resp_bulk_str(&first.backlog.bytes().to_string()),
+        );
         put(
             "hnsw_indexes",
             resp_array(
                 graphs
                     .iter()
                     .map(|(field, graph)| {
-                        resp_array(vec![
-                            resp_bulk_str("field"),
-                            resp_bulk_str(field),
-                            resp_bulk_str("live_count"),
-                            resp_bulk_str(&graph.live_count.load(Relaxed).to_string()),
-                            resp_bulk_str("tombstone_count"),
-                            resp_bulk_str(&graph.tombstone_count.load(Relaxed).to_string()),
-                            resp_bulk_str("tombstone_ratio"),
-                            resp_bulk_str(&format!("{:.4}", graph.tombstone_ratio())),
-                            resp_bulk_str("compaction_in_progress"),
-                            resp_bulk_str(if graph.compaction_in_progress.load(Relaxed) {
-                                "1"
-                            } else {
-                                "0"
-                            }),
-                        ])
+                        resp_array(simple_names(
+                            vec![
+                                resp_bulk_str("field"),
+                                resp_bulk_str(field),
+                                resp_bulk_str("live_count"),
+                                resp_bulk_str(&graph.live_count.load(Relaxed).to_string()),
+                                resp_bulk_str("tombstone_count"),
+                                resp_bulk_str(&graph.tombstone_count.load(Relaxed).to_string()),
+                                resp_bulk_str("tombstone_ratio"),
+                                resp_bulk_str(&format!("{:.4}", graph.tombstone_ratio())),
+                                resp_bulk_str("compaction_in_progress"),
+                                resp_bulk_str(if graph.compaction_in_progress.load(Relaxed) {
+                                    "1"
+                                } else {
+                                    "0"
+                                }),
+                                resp_bulk_str("backlog"),
+                                resp_bulk_str(&graph.backlog.len().to_string()),
+                            ],
+                            valkey,
+                        ))
                     })
                     .collect(),
             ),
         );
+        // The helper threads that link them (server-wide), and how many of
+        // them take jobs now: `search-index-threads auto` changes that. After
+        // `hnsw_indexes`, so that the fields before keep their places.
+        let (threads, active) = crate::vector::backlog::threads();
+        put("hnsw_index_threads", resp_bulk_str(&threads.to_string()));
+        put(
+            "hnsw_index_threads_active",
+            resp_bulk_str(&active.to_string()),
+        );
+    }
+
+    let copies: Vec<Vec<u8>> = def
+        .fields
+        .iter()
+        .filter_map(|f| match def.indexes.get(&f.name) {
+            Some(LiveIndex::Flat(flat)) => flat.int8_copy().map(|c| (f.name.as_str(), c)),
+            _ => None,
+        })
+        .map(|(field, (bytes, skipped, rescored))| {
+            resp_array(simple_names(
+                vec![
+                    resp_bulk_str("field"),
+                    resp_bulk_str(field),
+                    resp_bulk_str("bytes"),
+                    resp_bulk_str(&bytes.to_string()),
+                    resp_bulk_str("skipped"),
+                    resp_bulk_str(&skipped.to_string()),
+                    resp_bulk_str("rescored"),
+                    resp_bulk_str(&rescored.to_string()),
+                ],
+                valkey,
+            ))
+        })
+        .collect();
+    if !copies.is_empty() {
+        put("flat_int8_indexes", resp_array(copies));
     }
 
     Some(resp_map_for(resp, out))
@@ -717,7 +917,63 @@ pub(crate) fn no_such_index(name: &str) -> String {
 /// before it.
 pub(crate) fn is_no_such_index(error: &str) -> bool {
     let error = error.trim_end();
-    error.starts_with("SEARCH_INDEX_NOT_FOUND ") || error.ends_with("no such index")
+    error.starts_with("SEARCH_INDEX_NOT_FOUND ")
+        || error.ends_with("no such index")
+        || (error.starts_with("Index with name '") && error.contains("' not found in database "))
+}
+
+/// Whether the error text for a missing index is valkey-search's for this
+/// connection: `search-resp3-reply valkey`, or `auto` and a connection that
+/// named itself a GLIDE client. Like the shape of a RESP3 reply, but on
+/// every protocol. Not for a node answering a coordinator of its cluster
+/// (a forwarded search or schema command), and not inside a script, which
+/// reads the Redis text whoever calls it.
+pub(crate) fn valkey_wording(ctx: &Ctx) -> bool {
+    let setting = RESP3_REPLY.load(std::sync::atomic::Ordering::Relaxed);
+    if setting == RESP3_REDIS {
+        return false;
+    }
+    let glide = setting == RESP3_AUTO && ctx.client_registry.get_glide(ctx.client_id);
+    let forwarded =
+        crate::cluster::search::is_forwarded(ctx) || crate::cluster::ddl::is_forwarded(ctx);
+    #[cfg(feature = "lua")]
+    let in_script = crate::commands::lua::script_eval_script_resp().is_some();
+    #[cfg(not(feature = "lua"))]
+    let in_script = false;
+    wording_is_valkey(setting, glide, forwarded, in_script)
+}
+
+/// The decision of [`valkey_wording`]: `setting` is the value of
+/// `search-resp3-reply`, `glide` whether an `auto` connection is a GLIDE
+/// client's.
+fn wording_is_valkey(setting: u8, glide: bool, forwarded: bool, in_script: bool) -> bool {
+    if forwarded || in_script {
+        return false;
+    }
+    match setting {
+        RESP3_REDIS => false,
+        RESP3_VALKEY => true,
+        _ => glide,
+    }
+}
+
+/// `reply`, if it is the error [`no_such_index`] makes, worded as
+/// valkey-search words it: `Index with name '<name>' not found in database
+/// <db>`. Any other reply is returned as it is.
+pub(crate) fn valkey_missing_index(reply: Vec<u8>, db: usize) -> Vec<u8> {
+    const HEAD: &[u8] = b"-SEARCH_INDEX_NOT_FOUND Index not found: ";
+    if let Some(name) = reply
+        .strip_prefix(HEAD)
+        .and_then(|rest| rest.strip_suffix(b"\r\n"))
+        && !name.contains(&b'\r')
+        && !name.contains(&b'\n')
+    {
+        let mut out = b"-Index with name '".to_vec();
+        out.extend_from_slice(name);
+        out.extend_from_slice(format!("' not found in database {db}\r\n").as_bytes());
+        return out;
+    }
+    reply
 }
 
 // ── Running a filter ──────────────────────────────────────────────────────────
@@ -845,8 +1101,7 @@ pub(crate) fn no_time_for(deadline: Option<Instant>, n: usize) -> bool {
     n >= DEADLINE_EVERY as usize && past_deadline(deadline)
 }
 
-/// `ON_TIMEOUT fail` and `return_strict` error instead of returning what
-/// was found.
+/// `ON_TIMEOUT fail` errors instead of returning what was found.
 pub(crate) fn on_timeout_fails() -> bool {
     crate::commands::search_tools::on_timeout_fails()
 }
@@ -856,7 +1111,7 @@ pub(crate) fn on_timeout_fails() -> bool {
 pub(crate) fn query_terms(filter: &Filter, out: &mut AHashSet<String>) {
     match filter {
         Filter::Text {
-            term: TextMatch::Exact(term) | TextMatch::Expanded(term),
+            term: TextMatch::Exact(term) | TextMatch::Expanded(term) | TextMatch::Phonetic(term),
             ..
         } => {
             out.insert(term.clone());
@@ -916,7 +1171,9 @@ fn candidates(filter: &Filter, def: &IndexDef) -> Option<(Bits, bool)> {
         Filter::MatchNone => Some((Bits::new(), true)),
         Filter::Text { fields, term } => Some(match term {
             // A stopword a synonym brings in is in no index.
-            TextMatch::Exact(t) | TextMatch::Expanded(t) => (word(fields, t), !def.is_stopword(t)),
+            TextMatch::Exact(t) | TextMatch::Expanded(t) | TextMatch::Phonetic(t) => {
+                (word(fields, t), !def.is_stopword(t))
+            }
             TextMatch::Stem(stem) => {
                 let term = format!("{}{}", crate::vector::stem::STEM_PREFIX, stem.stem);
                 (word(fields, &term), true)
@@ -1004,25 +1261,23 @@ fn resolve(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
             hi_exclusive,
         } => known(p.range(field, *lo, *lo_exclusive, *hi, *hi_exclusive)),
         Filter::NumericNot { field, value } => known(p.not_equal(field, *value)),
+        Filter::Geo {
+            field,
+            lon,
+            lat,
+            radius_m,
+            ..
+        } => known(p.geo_within(field, *lon, *lat, *radius_m)),
+        Filter::GeoShape {
+            field, verdicts, ..
+        } => known(p.shape_matching(field, verdicts)),
         Filter::Text { .. } | Filter::Phrase { .. } => match candidates(filter, def) {
             Some((ids, true)) => Cand::Exact(ids),
             Some((ids, false)) => Cand::Superset(ids),
             None => Cand::Unknown,
         },
         Filter::VectorRange { .. } => Cand::Unknown,
-        Filter::And(l, r) => match (resolve(l, def, p), resolve(r, def, p)) {
-            (Cand::Exact(mut a), Cand::Exact(b)) => {
-                a.and_with(&b);
-                Cand::Exact(a)
-            }
-            (Cand::Exact(mut a) | Cand::Superset(mut a), Cand::Exact(b) | Cand::Superset(b)) => {
-                a.and_with(&b);
-                Cand::Superset(a)
-            }
-            (Cand::Exact(a) | Cand::Superset(a), Cand::Unknown)
-            | (Cand::Unknown, Cand::Exact(a) | Cand::Superset(a)) => Cand::Superset(a),
-            (Cand::Unknown, Cand::Unknown) => Cand::Unknown,
-        },
+        Filter::And(..) => resolve_and(filter, def, p),
         Filter::Or(l, r) => match (resolve(l, def, p), resolve(r, def, p)) {
             (Cand::Exact(mut a), Cand::Exact(b)) => {
                 a.or_with(&b);
@@ -1045,6 +1300,165 @@ fn resolve(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
     }
 }
 
+/// The clauses of a chain of `AND`s, `a b c` being `And(And(a, b), c)` or
+/// `And(a, And(b, c))`, in their order.
+fn and_clauses<'f>(filter: &'f Filter, out: &mut Vec<&'f Filter>) {
+    match filter {
+        Filter::And(l, r) => {
+            and_clauses(l, out);
+            and_clauses(r, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// At most how many documents `clause` matches, if postings can also try it
+/// on one document at a time ([`keep`]): a TAG clause, a NUMERIC range or
+/// `!=`, of a field with postings. Read without reading any set: the sizes
+/// of the tags' sets, two binary searches of the sorted values.
+fn most(clause: &Filter, p: &Postings) -> Option<usize> {
+    match clause {
+        Filter::Tag {
+            field,
+            values,
+            prefixes,
+            separator,
+            case_sensitive,
+        } => p.tag_most(field, values, prefixes, *separator, *case_sensitive),
+        Filter::Numeric {
+            field,
+            lo,
+            lo_exclusive,
+            hi,
+            hi_exclusive,
+        } => p.range_most(field, *lo, *lo_exclusive, *hi, *hi_exclusive),
+        Filter::NumericNot { field, .. } => p.numbers(field).map(|_| p.len()),
+        _ => None,
+    }
+}
+
+/// Keep the documents of `ids` that `clause` (one [`most`] answers for)
+/// matches, each tried on its own: true if it could. False, `ids` as they
+/// were, where postings cannot try the clause that way; its set is read.
+fn keep(clause: &Filter, p: &Postings, ids: &mut Bits) -> bool {
+    match clause {
+        Filter::Tag {
+            field,
+            values,
+            prefixes,
+            separator,
+            case_sensitive,
+        } => p.keep_tag(field, values, prefixes, *separator, *case_sensitive, ids),
+        Filter::Numeric {
+            field,
+            lo,
+            lo_exclusive,
+            hi,
+            hi_exclusive,
+        } => p.keep_range(field, *lo, *lo_exclusive, *hi, *hi_exclusive, ids),
+        Filter::NumericNot { field, value } => p.keep_not_equal(field, *value, ids),
+        _ => false,
+    }
+}
+
+/// A set at most 1/`TRY_EACH` the size of the next clause's is narrowed by
+/// trying its documents on that clause one at a time, instead of reading
+/// the clause's whole set to intersect with it.
+const TRY_EACH: usize = 8;
+
+/// What postings say of an `AND` of clauses: the documents every clause
+/// matches, exactly if postings know each clause exactly.
+///
+/// The clauses postings can try one document at a time (TAG, NUMERIC) are
+/// taken from the one matching the fewest documents up, which [`most`] says
+/// without reading a set. The first one's set is read; each next one either
+/// has its set read and intersected, or, when the documents left are far
+/// fewer than its set (`@is_hidden:[0 0]`, which every document matches,
+/// beside `@subset:{u123}`, which 150 do), tries those documents one by one.
+/// Once none is left, the rest are not looked at: an `AND` with a tag no
+/// document holds costs that tag's lookup. The other clauses are read as
+/// [`resolve`] reads them, first. The documents, and whether they are
+/// exactly the matches, are those of intersecting every clause's set in
+/// any order.
+fn resolve_and(filter: &Filter, def: &IndexDef, p: &Postings) -> Cand {
+    let mut clauses = Vec::new();
+    and_clauses(filter, &mut clauses);
+    let mut tried: Vec<(usize, &Filter)> = Vec::new();
+    let mut known: Option<Bits> = None;
+    let mut exact = true;
+    let mut every_doc = false;
+    for clause in clauses {
+        if let Some(most) = most(clause, p) {
+            tried.push((most, clause));
+            continue;
+        }
+        let ids = match clause {
+            // Every document: the others' sets, or the whole of them.
+            Filter::MatchAll | Filter::Optional(_) => {
+                every_doc = true;
+                continue;
+            }
+            _ => match resolve(clause, def, p) {
+                Cand::Exact(ids) => ids,
+                Cand::Superset(ids) => {
+                    exact = false;
+                    ids
+                }
+                Cand::Unknown => {
+                    exact = false;
+                    continue;
+                }
+            },
+        };
+        match &mut known {
+            Some(all) => all.and_with(&ids),
+            None => known = Some(ids),
+        }
+    }
+    // Stable: clauses of equal size in the query's order.
+    tried.sort_by_key(|&(most, _)| most);
+    let mut left = known.as_ref().map(Bits::count);
+    for (most, clause) in tried {
+        if left == Some(0) {
+            break;
+        }
+        let one_by_one = left.is_some_and(|n| n.saturating_mul(TRY_EACH) <= most);
+        let kept = match &mut known {
+            Some(ids) if one_by_one => keep(clause, p, ids),
+            _ => false,
+        };
+        if !kept {
+            let set = match resolve(clause, def, p) {
+                Cand::Exact(set) => set,
+                Cand::Superset(set) => {
+                    exact = false;
+                    set
+                }
+                Cand::Unknown => {
+                    exact = false;
+                    continue;
+                }
+            };
+            match &mut known {
+                Some(ids) => ids.and_with(&set),
+                None => known = Some(set),
+            }
+        }
+        left = known.as_ref().map(Bits::count);
+    }
+    if every_doc {
+        match &mut known {
+            Some(ids) => ids.and_with(p.live()),
+            None => known = Some(p.live().clone()),
+        }
+    }
+    match known {
+        None => Cand::Unknown,
+        Some(ids) if exact => Cand::Exact(ids),
+        Some(ids) => Cand::Superset(ids),
+    }
+}
+
 /// The documents a query is to look at, read off the index's postings.
 pub(crate) struct Plan {
     pub ids: Bits,
@@ -1054,6 +1468,12 @@ pub(crate) struct Plan {
     /// their postings hold may be behind them (whether they match was tried
     /// on them).
     pub volatile: bool,
+    /// [`Postings::given_back`] as the ids were read. Once it has moved, an
+    /// id may have been given to another document since: its document is
+    /// tried against the filter, as where the ids are not exact.
+    ///
+    /// [`Postings::given_back`]: crate::vector::postings::Postings::given_back
+    pub given_back: u64,
 }
 
 /// The documents of `def` that `filter` may match, among `only` if given,
@@ -1064,8 +1484,9 @@ pub(crate) fn plan(
     def: &IndexDef,
     filter: &Filter,
     only: Option<&AHashSet<String>>,
+    now: &crate::types::QueryClock,
 ) -> Option<Plan> {
-    plan_in(ctx.store, *ctx.selected_db, def, filter, only)
+    plan_in(ctx.store, *ctx.selected_db, def, filter, only, now)
 }
 
 /// [`plan`], for database `db` of `store`.
@@ -1075,6 +1496,7 @@ fn plan_in(
     def: &IndexDef,
     filter: &Filter,
     only: Option<&AHashSet<String>>,
+    now: &crate::types::QueryClock,
 ) -> Option<Plan> {
     // The postings are of the index's own database's documents.
     if !def.keeps_postings() || def.db_index != db {
@@ -1093,11 +1515,12 @@ fn plan_in(
         .iter()
         .map(|key| crate::key_bytes::text_of(key).into_owned())
         .collect();
-    let (mut ids, exact, volatile) = {
+    let (mut ids, exact, volatile, given_back) = {
         let p = def.postings.read();
         if !p.enabled() || p.unused {
             return None;
         }
+        let given_back = p.given_back();
         let (mut ids, exact) = match resolve(filter, def, &p) {
             Cand::Exact(ids) => (ids, true),
             Cand::Superset(ids) => (ids, false),
@@ -1124,13 +1547,28 @@ fn plan_in(
             .filter(|key| only.is_none_or(|only| only.contains(key)))
             .filter_map(|key| p.id(&key).map(|id| (key, id)))
             .collect();
-        (ids, exact, volatile)
+        (ids, exact, volatile, given_back)
     };
     let store = &store[db];
     let any_volatile = !volatile.is_empty();
+    // Each of them is set or unset in `ids`: a list is made a bitmap first
+    // where that costs less than a binary search (and a move) each.
+    if ids.is_list() {
+        let below = volatile
+            .iter()
+            .map(|&(_, id)| id)
+            .chain(ids.last())
+            .max()
+            .map_or(0, |id| id as usize + 1);
+        if ids.bitmap_pays(volatile.len(), below) {
+            ids.make_bitmap(below);
+        }
+    }
     for (key, id) in volatile {
         if exact {
-            let matches = with_doc(store, def, &key, |fields, _| filter::eval(filter, fields));
+            let matches = with_doc(store, def, &key, now, |fields, _| {
+                filter::eval(filter, fields)
+            });
             if matches == Some(true) {
                 ids.set(id);
             } else {
@@ -1144,6 +1582,7 @@ fn plan_in(
         ids,
         exact,
         volatile: any_volatile,
+        given_back,
     })
 }
 
@@ -1153,6 +1592,48 @@ pub(crate) fn keys_of(def: &IndexDef, ids: &Bits) -> Vec<Arc<str>> {
     ids.iter().filter_map(|id| p.key(id).cloned()).collect()
 }
 
+/// The keys of `plan`'s ids, and whether they are exactly the matches: not
+/// once an id has been given back since the plan read them (see
+/// [`Plan::given_back`]), when each is to be tried against the filter.
+pub(crate) fn plan_keys(def: &IndexDef, plan: &Plan) -> (Vec<Arc<str>>, bool) {
+    let p = def.postings.peek();
+    let keys = plan
+        .ids
+        .iter()
+        .filter_map(|id| p.key(id).cloned())
+        .collect();
+    (keys, plan.exact && p.given_back() == plan.given_back)
+}
+
+/// [`plan_keys`], each with the number of its document's last write, with
+/// `in_order` in the order the documents were written
+/// (`Postings::first_written`), to `deadline`: cut short, the first of those
+/// found, and true last. Without, in id order, as [`plan_keys`].
+pub(crate) fn plan_keys_for(
+    def: &IndexDef,
+    plan: &Plan,
+    in_order: bool,
+    deadline: Option<Instant>,
+) -> (Vec<(Arc<str>, u64)>, bool, bool) {
+    let p = def.postings.peek();
+    let numbered = |id: u32| p.key(id).map(|key| (Arc::clone(key), p.written(id)));
+    if !in_order {
+        let keys = plan.ids.iter().filter_map(numbered).collect();
+        return (keys, plan.exact && p.given_back() == plan.given_back, false);
+    }
+    let all = plan.ids.count();
+    let mut clock = Clock::new(deadline);
+    let keys = first_written(&p, &plan.ids, all, all, false, &mut clock)
+        .into_iter()
+        .filter_map(numbered)
+        .collect();
+    (
+        keys,
+        plan.exact && p.given_back() == plan.given_back,
+        clock.out,
+    )
+}
+
 /// Relevance of the document at `key`, whose fields are `fields`, for the
 /// query `scoring` was made for: as Redis 8 scores it (see `vector::score`).
 pub(crate) fn relevance(
@@ -1160,7 +1641,7 @@ pub(crate) fn relevance(
     key: &str,
     fields: &Fields,
     scoring: &crate::vector::score::Scoring,
-    json: Option<&serde_json::Value>,
+    json: Option<&crate::json_tree::Value>,
 ) -> f64 {
     scoring.score(def, key, fields, json)
 }
@@ -1174,18 +1655,27 @@ pub(crate) fn filter_search_scored(
     filter: &Filter,
     only: Option<&AHashSet<String>>,
     deadline: Option<Instant>,
+    now: &crate::types::QueryClock,
     scorer: crate::vector::score::Scorer,
 ) -> FilterHits {
     let scoring = crate::vector::score::Scoring::new(def, filter, scorer);
     let range = filter.vector_range();
     let mut out: Vec<Match> = Vec::new();
-    let timed_out = filter_each(ctx, def, filter, only, deadline, |key, fields, json| {
-        out.push(Match {
-            key: key.to_string(),
-            score: relevance(def, key, fields, &scoring, json),
-            distance: range.and_then(|clause| filter::range_distance(clause, fields)),
-        });
-    });
+    let timed_out = filter_each(
+        ctx,
+        def,
+        filter,
+        only,
+        deadline,
+        now,
+        |key, fields, json| {
+            out.push(Match {
+                key: key.to_string(),
+                score: relevance(def, key, fields, &scoring, json),
+                distance: range.and_then(|clause| filter::range_distance(clause, fields)),
+            });
+        },
+    );
     FilterHits {
         matches: out,
         timed_out,
@@ -1202,21 +1692,23 @@ pub(crate) fn filter_each(
     filter: &Filter,
     only: Option<&AHashSet<String>>,
     deadline: Option<Instant>,
-    mut accept: impl FnMut(&str, &Fields, Option<&serde_json::Value>),
+    now: &crate::types::QueryClock,
+    mut accept: impl FnMut(&str, &Fields, Option<&crate::json_tree::Value>),
 ) -> bool {
     let db = &ctx.store[*ctx.selected_db];
     let mut timed_out = false;
 
     // From postings, if they narrow the filter: the documents they name, each
     // read only to hand it over, or to try it where they are not exact.
-    if let Some(plan) = plan(ctx, def, filter, only) {
+    if let Some(plan) = plan(ctx, def, filter, only, now) {
         let mut seen = 0u32;
-        for key in keys_of(def, &plan.ids) {
+        let (keys, exact) = plan_keys(def, &plan);
+        for key in keys {
             if deadline_due(deadline, &mut seen) {
                 return true;
             }
-            with_doc(db, def, &key, |fields, json| {
-                if plan.exact || filter::eval(filter, fields) {
+            with_doc(db, def, &key, now, |fields, json| {
+                if exact || filter::eval(filter, fields) {
                     accept(&key, fields, json);
                 }
             });
@@ -1224,7 +1716,7 @@ pub(crate) fn filter_each(
         return false;
     }
 
-    let mut consider = |key: &str, fields: &Fields, json: Option<&serde_json::Value>| {
+    let mut consider = |key: &str, fields: &Fields, json: Option<&crate::json_tree::Value>| {
         if filter::eval(filter, fields) {
             accept(key, fields, json);
         }
@@ -1297,7 +1789,7 @@ pub(crate) fn filter_each(
                 if !covers(def, key) {
                     continue;
                 }
-                with_doc(db, def, key, |fields, json| {
+                with_doc(db, def, key, now, |fields, json| {
                     if *matches || filter::eval(filter, fields) {
                         accept(key, fields, json);
                     }
@@ -1309,7 +1801,12 @@ pub(crate) fn filter_each(
                 if !covers(def, key) {
                     return;
                 }
-                if let Some(fields) = crate::vector::query_doc_fields(&def.on, &def.fields, value) {
+                if let Some(fields) =
+                    crate::vector::query_doc_fields(&def.on, &def.fields, value, now)
+                {
+                    if !crate::vector::matches_filter_doc(def, key, &fields) {
+                        return;
+                    }
                     let json = fields.json();
                     consider(key, &fields, json);
                 }
@@ -1321,13 +1818,37 @@ pub(crate) fn filter_each(
     timed_out
 }
 
-/// Whether `key` holds a document of the kind the index covers now.
-fn holds_document(db: &Db, def: &IndexDef, key: &str) -> bool {
+/// Whether a nearest-neighbour search leaves out its hit at `key`: the key
+/// holds no document of the kind the index covers now (it was deleted or
+/// written over, and its vector is still in the index until the write lets
+/// go of its shard), or the query is not to see the document's `field`
+/// ([`field_hidden`]). One read of the shard, let go before the hash is
+/// read.
+pub(crate) fn hit_left_out(
+    db: &Db,
+    on: &crate::vector::IndexOn,
+    key: &str,
+    field: &str,
+    now: &crate::types::QueryClock,
+) -> bool {
     let key = crate::key_bytes::bytes_of(key);
-    crate::store::get_shard(db, &*key)
-        .read()
-        .get(&*key)
-        .is_some_and(|value| crate::vector::is_document(&def.on, value))
+    let hash = {
+        let shard = crate::store::get_shard(db, &*key).read();
+        let Some(value) = shard.get(&*key) else {
+            return true;
+        };
+        if !crate::vector::is_document(on, value) {
+            return true;
+        }
+        if !crate::field_expiry::any_watched() {
+            return false;
+        }
+        match value {
+            ValueRef::HashEx(hash) => std::sync::Arc::clone(hash),
+            _ => return false,
+        }
+    };
+    hash.read().hides(field, now.get())
 }
 
 /// Whether a query is not to see `field` of the document at `key`: a hash
@@ -1335,7 +1856,12 @@ fn holds_document(db: &Db, def: &IndexDef, key: &str) -> bool {
 /// out. A vector index holds such a field's vector until the removal
 /// reindexes the hash, so a nearest-neighbour search asks this of its hits.
 /// The shard is let go before the hash is read, as in `with_doc`.
-pub(crate) fn field_hidden(db: &Db, key: &str, field: &str) -> bool {
+pub(crate) fn field_hidden(
+    db: &Db,
+    key: &str,
+    field: &str,
+    now: &crate::types::QueryClock,
+) -> bool {
     if !crate::field_expiry::any_watched() {
         return false;
     }
@@ -1347,16 +1873,19 @@ pub(crate) fn field_hidden(db: &Db, key: &str, field: &str) -> bool {
     let Some(KiviDBValue::HashEx(hash)) = value else {
         return false;
     };
-    hash.read().hides(field, crate::types::field_now())
+    hash.read().hides(field, now.get())
 }
 
 /// Run `f` on the document at `key`, if there is one of the kind the index
-/// covers: on its fields, and for a JSON document on the document too.
+/// covers: on its fields, and for a JSON document on the document too. `now`
+/// is the moment the query judges field deadlines by, read once per query
+/// (`types::field_now`), so that it sees every document at the same moment.
 pub(crate) fn with_doc<R>(
     db: &Db,
     def: &IndexDef,
     key: &str,
-    f: impl FnOnce(&Fields, Option<&serde_json::Value>) -> R,
+    now: &crate::types::QueryClock,
+    f: impl FnOnce(&Fields, Option<&crate::json_tree::Value>) -> R,
 ) -> Option<R> {
     // Out of the shard, so that its lock is not held while `f` runs. A key
     // whose time to live has ended is no document, though nothing has
@@ -1375,7 +1904,7 @@ pub(crate) fn with_doc<R>(
         (IndexOn::Hash, KiviDBValue::Hash(hash)) => Some(f(&hash.read(), None)),
         (IndexOn::Hash, KiviDBValue::HashEx(hash)) => {
             let hash = hash.read();
-            let shown = hash.shown(crate::types::field_now());
+            let shown = hash.shown(now.get());
             // Every field due: no document, as HGETALL shows it empty.
             if shown.is_empty() {
                 return None;
@@ -1429,9 +1958,11 @@ struct Posted {
 /// What a page picked from postings is in the order of.
 #[derive(Clone, Copy)]
 enum PageOrder<'a> {
-    /// The key: what relevance comes down to when every match scores the same.
-    Key,
-    /// The number in the NUMERIC field read from `field`, then the key.
+    /// The order the documents were written in (`Postings::first_written`):
+    /// what relevance comes down to when every match scores the same.
+    Written,
+    /// The number in the NUMERIC field read from `field`, then the order the
+    /// documents were written in; descending, the reverse of the two.
     Number { field: &'a str, ascending: bool },
 }
 
@@ -1463,7 +1994,8 @@ impl Clock {
 }
 
 /// Whether every document `filter` matches has the same relevance, so that
-/// without SORTBY the order is the key's alone (the full path's tie-break).
+/// without SORTBY the order is the one they were written in (the full
+/// path's, for matches that score the same).
 /// Scored as `vector::score` scores (Redis 8's way): a word by its
 /// frequency; a TAG value by how many documents hold it, against the
 /// document's TEXT length, and `*` against that length too; a NUMERIC
@@ -1481,6 +2013,7 @@ fn every_match_scores_the_same(
             Filter::MatchNone
             | Filter::Numeric { .. }
             | Filter::NumericNot { .. }
+            | Filter::GeoShape { .. }
             | Filter::Not(_) => true,
             Filter::MatchAll => !lengths,
             Filter::Tag {
@@ -1501,6 +2034,45 @@ fn every_match_scores_the_same(
     }
 }
 
+/// Each run of `items` that `level` finds level, in the order its documents
+/// were written in `def` (as Redis orders them, by its document ids), or the
+/// reverse with `descending`. `items` are in order otherwise, each run by
+/// key: documents numbered alike (put in by one walk), and those of an index
+/// that numbers none (of vectors alone), stay by key, or by key reversed.
+/// Nothing is looked up where no two are level.
+pub(crate) fn level_in_written_order<T>(
+    def: &IndexDef,
+    items: &mut [T],
+    key: impl Fn(&T) -> &str,
+    level: impl Fn(&T, &T) -> bool,
+    descending: bool,
+) {
+    let mut postings = None;
+    let mut start = 0;
+    while start < items.len() {
+        let mut end = start + 1;
+        while end < items.len() && level(&items[start], &items[end]) {
+            end += 1;
+        }
+        if end - start > 1 {
+            let run = &mut items[start..end];
+            if descending {
+                run.reverse();
+            }
+            if def.gives_ids() {
+                let p = postings.get_or_insert_with(|| def.postings.read());
+                let written = |item: &T| {
+                    let n = p.id(key(item)).map_or(u64::MAX, |id| p.written(id));
+                    if descending { !n } else { n }
+                };
+                // Stable: those numbered alike keep their keys' order.
+                run.sort_by_cached_key(written);
+            }
+        }
+        start = end;
+    }
+}
+
 /// FT.SEARCH's page and count from postings, reading only the documents of
 /// the page: see above. `None` where the full path is to answer.
 fn page_from_postings(
@@ -1509,6 +2081,7 @@ fn page_from_postings(
     filter: &Filter,
     args: &SearchArgs,
     deadline: Option<Instant>,
+    now: &crate::types::QueryClock,
 ) -> Option<Posted> {
     // A distance is no part of the postings.
     if filter.vector_range().is_some() {
@@ -1526,7 +2099,7 @@ fn page_from_postings(
     let (order, numeric) = match &args.sortby {
         // Only the count (LIMIT 0 0): no order to keep.
         None if args.count == 0 || every_match_scores_the_same(def, filter, scorer) => {
-            (PageOrder::Key, None)
+            (PageOrder::Written, None)
         }
         None => return None,
         Some((name, ascending)) => {
@@ -1543,7 +2116,7 @@ fn page_from_postings(
     if def.postings.peek().read_all {
         return None;
     }
-    let plan = plan(ctx, def, filter, args.inkeys.as_ref())?;
+    let plan = plan(ctx, def, filter, args.inkeys.as_ref(), now)?;
     // Exactly the matches. Ordered by a number, with the numbers the
     // documents hold, which a field's time to live may have taken away.
     if !plan.exact || (plan.volatile && numeric.is_some()) {
@@ -1552,19 +2125,26 @@ fn page_from_postings(
     let mut ids = plan.ids;
     let db = &ctx.store[*ctx.selected_db];
 
-    // Keys whose time to live has ended, which nothing has deleted yet.
-    let ttls: usize = db.iter().map(|shard| shard.ttl_count()).sum();
+    // Keys whose time to live has ended, which nothing has deleted yet. The
+    // lists are gone through only as far as a key may be due (`ttl_list`):
+    // keys set to live an hour, every document of the index among them, are
+    // not looked at. Where more would be looked at than there are matches,
+    // reading the documents costs less than going through the lists.
     let mut expired: Vec<crate::store::Key> = Vec::new();
-    if ttls > 0 {
-        // Reading the documents costs less than going through the lists.
-        if ttls > ids.count() {
-            return None;
-        }
+    if db.iter().any(|shard| !shard.holds_no_ttl()) {
         let now = crate::commands::helpers::now_ms();
+        let mut budget = ids.count();
         for shard in db.iter() {
-            if !shard.holds_no_ttl() {
-                expired.extend(shard.read().due(now, usize::MAX).0);
+            if shard.holds_no_ttl() {
+                continue;
             }
+            let map = shard.read();
+            let looks = map.due_looks(now);
+            if looks > budget {
+                return None;
+            }
+            budget -= looks;
+            expired.extend(map.due(now, usize::MAX).0);
         }
     }
     // And the keys an expiry has taken out of the store and not yet out of
@@ -1618,7 +2198,7 @@ fn page_from_postings(
         let need = need.min(total);
         let mut clock = Clock::new(deadline);
         let first: Vec<(u32, Option<f64>)> = match order {
-            PageOrder::Key => first_by_key(&p, &ids, need, total, &mut clock)
+            PageOrder::Written => first_written(&p, &ids, need, total, false, &mut clock)
                 .into_iter()
                 .map(|id| (id, None))
                 .collect(),
@@ -1638,11 +2218,15 @@ fn page_from_postings(
     // holds another number than the postings had was written after they
     // were read: then the full path answers. Scored as the full path scores
     // (a TEXT query, its words read off the TEXT index, comes here too when
-    // sorted by a number).
-    let scoring = crate::vector::score::Scoring::new(def, filter, scorer);
+    // sorted by a number). Only where the reply shows the scores or a
+    // coordinator reads them: otherwise no part of the reply is the score,
+    // and working it out cost a postings lookup by key a hit.
+    let scored =
+        args.withscores || SHARD.with(|s| s.get()) || crate::cluster::search::is_forwarded(ctx);
+    let scoring = scored.then(|| crate::vector::score::Scoring::new(def, filter, scorer));
     let mut page = Vec::with_capacity(picked.len());
     for (key, number) in picked {
-        let hit = with_doc(db, def, &key, |fields, json| {
+        let hit = with_doc(db, def, &key, now, |fields, json| {
             if !filter::eval(filter, fields) {
                 return None;
             }
@@ -1663,7 +2247,9 @@ fn page_from_postings(
             };
             Some(Hit {
                 key: key.to_string(),
-                score: relevance(def, &key, fields, &scoring, json),
+                score: scoring
+                    .as_ref()
+                    .map_or(0.0, |scoring| relevance(def, &key, fields, scoring, json)),
                 extras: Vec::new(),
                 sort_key,
             })
@@ -1684,18 +2270,28 @@ fn key_of(p: &Postings, id: u32) -> &str {
     p.key(id).map_or("", |key| &**key)
 }
 
-/// The first `need` of `ids` (`of` of them) in the order of their keys,
-/// from the postings' order of them (`Postings::first_by_key`). Cut short
-/// when `clock` runs out: then the first of those found.
-fn first_by_key(p: &Postings, ids: &Bits, need: usize, of: usize, clock: &mut Clock) -> Vec<u32> {
-    p.first_by_key(ids, need, of, &mut || clock.ran_out())
+/// The first `need` of `ids` (`of` of them) in the order their documents
+/// were written, or the last ones, last first, with `descending`
+/// (`Postings::first_written`). Cut short when `clock` runs out: then the
+/// first of those found.
+fn first_written(
+    p: &Postings,
+    ids: &Bits,
+    need: usize,
+    of: usize,
+    descending: bool,
+    clock: &mut Clock,
+) -> Vec<u32> {
+    p.first_written(ids, need, of, descending, &mut || clock.ran_out())
 }
 
 /// The first `need` of `ids` in the order SORTBY gives the NUMERIC field
-/// read from `field`: by the number (`f64::total_cmp`), ascending or not,
-/// then by key; those without a number last, by key. Each with its number.
-/// `None` if a document holds NaN, which has no place in the postings'
-/// order. Cut short when `clock` runs out.
+/// read from `field`: by the number (`f64::total_cmp`), then by the order
+/// the documents were written in (as Redis, by its document ids), and
+/// descending the reverse of both; those without a number last, in the
+/// order they were written in, or its reverse. Each with its number. `None`
+/// if a document holds NaN, which has no place in the postings' order. Cut
+/// short when `clock` runs out.
 fn first_by_number(
     p: &Postings,
     field: &str,
@@ -1716,9 +2312,11 @@ fn first_by_number(
     if want > 0 {
         let value = |id: u32| numbers.value(id).unwrap_or(0.0);
         let cmp = |a: &(f64, u32), b: &(f64, u32)| {
-            let order = a.0.total_cmp(&b.0);
-            let order = if ascending { order } else { order.reverse() };
-            order.then_with(|| key_of(p, a.1).cmp(key_of(p, b.1)))
+            let order =
+                a.0.total_cmp(&b.0)
+                    .then_with(|| p.written(a.1).cmp(&p.written(b.1)))
+                    .then_with(|| key_of(p, a.1).cmp(key_of(p, b.1)));
+            if ascending { order } else { order.reverse() }
         };
         // Going through the numbers in order meets the `want` first after
         // about want * ordered / with_number of them; taking the number of
@@ -1730,8 +2328,8 @@ fn first_by_number(
         let mut gave_up = false;
         if walked < with_number as u128 {
             let mut budget = (walked * 4).max(4096);
-            // Those equal to the last one wanted are taken too: their keys
-            // decide which of them are on the page.
+            // Those equal to the last one wanted are taken too: the order
+            // they were written in decides which of them are on the page.
             let mut last: Option<u64> = None;
             numbers.walk(ascending, |place, id| {
                 if clock.ran_out() || last.is_some_and(|last| last != place) {
@@ -1773,7 +2371,7 @@ fn first_by_number(
         let mut rest = ids.clone();
         rest.and_not(numbers.has());
         let of = rest.count();
-        let more = first_by_key(p, &rest, need - with_number, of, clock);
+        let more = first_written(p, &rest, need - with_number, of, !ascending, clock);
         first.extend(more.into_iter().map(|id| (id, None)));
     }
     Some(first)
@@ -1796,7 +2394,12 @@ struct SearchArgs {
     count: usize,
     /// `FILTER field min max`.
     numeric_filters: Vec<(String, String, String)>,
+    /// `GEOFILTER field lon lat radius unit` (#1004).
+    geo_filters: Vec<GeoFilterArg>,
     inkeys: Option<AHashSet<String>>,
+    /// `INFIELDS`: the fields (as the schema names them, `AS` if given) the
+    /// query's text clauses look in. `None`: every TEXT field.
+    infields: Option<Vec<String>>,
     /// `HIGHLIGHT`: the fields (empty: every TEXT field) and the two tags.
     highlight: Option<(Vec<String>, String, String)>,
     /// Command `TIMEOUT` in milliseconds. `None` uses `FT.CONFIG TIMEOUT`.
@@ -1805,6 +2408,23 @@ struct SearchArgs {
     query: filter::QueryOptions,
     /// `SCORER`; `FT.CONFIG DEFAULT_SCORER` if not given.
     scorer: Option<crate::vector::score::Scorer>,
+}
+
+/// The fields `INFIELDS` names among FT.SEARCH's arguments from `start`
+/// (the ones after the query), if it is given: for `FT.PROFILE`'s plan.
+pub(crate) fn infields_arg(cmd: &[&[u8]], start: usize) -> Option<Vec<String>> {
+    parse_search_args(cmd, start).ok()?.infields
+}
+
+/// A `GEOFILTER` of FT.SEARCH, as read.
+#[derive(Debug, Clone)]
+struct GeoFilterArg {
+    field: String,
+    /// `None`: a NaN, which no point is near.
+    centre: Option<(f64, f64)>,
+    radius_m: f64,
+    /// As given, lower case: for `FT.EXPLAIN`.
+    unit: String,
 }
 
 fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> {
@@ -1882,6 +2502,7 @@ fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> 
                 if !(1..=4).contains(&dialect) {
                     return Err("DIALECT requires a non negative integer >=1 and <= 4".to_string());
                 }
+                args.query.dialect = dialect as u8;
                 i += 2;
             }
             "PARAMS" => {
@@ -1972,6 +2593,21 @@ fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> 
                 );
                 i += 2 + n;
             }
+            "INFIELDS" => {
+                let n = number(i + 1, "INFIELDS")?;
+                if n > cmd.len().saturating_sub(i + 2) {
+                    return Err("Bad arguments for INFIELDS: not enough fields".into());
+                }
+                // As in Redis: the last `INFIELDS` given is the one that
+                // counts, and `INFIELDS 0` leaves every field.
+                args.infields = (n > 0).then(|| {
+                    cmd[i + 2..i + 2 + n]
+                        .iter()
+                        .map(|a| text(a).to_string())
+                        .collect()
+                });
+                i += 2 + n;
+            }
             "HIGHLIGHT" => {
                 i += 1;
                 let mut fields = Vec::new();
@@ -2003,7 +2639,12 @@ fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> 
                 i += 1;
                 loop {
                     if cmd.get(i).is_some_and(|a| is(a, "FIELDS")) {
-                        i += 2 + number(i + 1, "SUMMARIZE FIELDS")?;
+                        // No more fields than there are arguments left.
+                        let n = number(i + 1, "SUMMARIZE FIELDS")?;
+                        if n > cmd.len().saturating_sub(i + 2) {
+                            return Err("Bad arguments for SUMMARIZE".into());
+                        }
+                        i += 2 + n;
                     } else if cmd
                         .get(i)
                         .is_some_and(|a| is(a, "FRAGS") || is(a, "LEN") || is(a, "SEPARATOR"))
@@ -2017,7 +2658,42 @@ fn parse_search_args(cmd: &[&[u8]], start: usize) -> Result<SearchArgs, String> 
             }
             // These would change which documents match, and are not
             // implemented. Ignoring them would return the wrong documents.
-            "INFIELDS" | "GEOFILTER" | "EXPLAINSCORE" => {
+            "GEOFILTER" => {
+                if cmd.len() < i + 6 {
+                    return Err("GEOFILTER requires 5 arguments".into());
+                }
+                let field = arg(i + 1, "GEOFILTER")?.to_string();
+                let number = |at: usize, what: &str| -> Result<f64, String> {
+                    arg(at, "GEOFILTER")?.parse::<f64>().map_err(|_| {
+                        format!("Bad arguments for GEOFILTER {what}: expected a number")
+                    })
+                };
+                let (lon, lat) = (number(i + 2, "<lon>")?, number(i + 3, "<lat>")?);
+                let radius = number(i + 4, "<radius>")?;
+                // As Redis 8.10 reads it: an infinite radius is no number.
+                if !radius.is_finite() {
+                    return Err("Bad arguments for GEOFILTER <radius>: expected a number".into());
+                }
+                let unit = cmd.get(i + 5).map(|a| text(a)).unwrap_or_default();
+                let radius_m = crate::geohash::to_meters(radius, unit)
+                    .ok_or_else(|| format!("Unknown distance unit {unit}"))?;
+                if radius <= 0.0 {
+                    return Err("Invalid GeoFilter radius".into());
+                }
+                let centre = if lon.is_nan() || lat.is_nan() {
+                    None
+                } else {
+                    Some(filter::geo_lon_lat(lon, lat)?)
+                };
+                args.geo_filters.push(GeoFilterArg {
+                    field,
+                    centre,
+                    radius_m,
+                    unit: unit.to_ascii_lowercase(),
+                });
+                i += 6;
+            }
+            "EXPLAINSCORE" => {
                 return Err(format!("{word} is not supported"));
             }
             _ => {
@@ -2053,7 +2729,7 @@ enum SortKey {
 /// What SORTBY orders a document by: its field `source`, a number if the
 /// field is NUMERIC, folded to lower case unless the field is UNF.
 fn sort_key_of(fields: &Fields, source: &str, numeric: bool, unf: bool) -> Option<SortKey> {
-    let raw = std::str::from_utf8(fields.get(source)?).ok()?;
+    let raw = std::str::from_utf8(fields.get_bytes(source)?).ok()?;
     if numeric {
         raw.trim().parse::<f64>().ok().map(SortKey::Number)
     } else if unf {
@@ -2185,6 +2861,9 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
         std::str::from_utf8(cmd[2]).map_err(|_| "The query must be valid UTF-8".to_string())?;
     let args = parse_search_args(cmd, 3)?;
     let deadline = search_deadline(args.timeout_ms);
+    // One moment for the whole query to judge field deadlines by.
+    let clock = crate::types::QueryClock::new();
+    let now = &clock;
 
     let def = ctx
         .index_store
@@ -2192,10 +2871,32 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
         .get(index_name)
         .cloned()
         .ok_or_else(|| no_such_index(index_name))?;
-    let query = filter::parse_query_with(query_text, &args.params, &def, args.query)?;
-    // Ordered by distance rather than relevance.
+    let mut options = args.query;
+    options.dialect = crate::commands::search_tools::dialect_or_default(options.dialect);
+    // A GEOSHAPE clause measures the index's shapes as the query is read:
+    // by `TIMEOUT`, and not on a coordinator, which only hands it on.
+    options.deadline = deadline;
+    options.skip_shapes = !(SHARD.with(|s| s.get()) || crate::cluster::search::is_forwarded(ctx))
+        && crate::cluster::search::coordinates(ctx);
+    // Redis orders by a GEO field's geohash; not done here yet (#1004).
+    if let Some((name, _)) = &args.sortby
+        && def
+            .field_by_attribute(name)
+            .is_some_and(|f| matches!(f.field_type, FieldType::Geo))
+    {
+        return Err(format!("SORTBY on GEO field `{name}` is not supported"));
+    }
+    let mut query = filter::parse_query_with(query_text, &args.params, &def, options)?;
+    // Ordered by distance rather than relevance. Judged by the query as it
+    // is written: a text clause `INFIELDS` leaves no field to look in still
+    // orders by relevance, as in Redis 8.10.
     let by_distance =
         query.knn.is_some() || (query.filter.vector_range().is_some() && !query.filter.has_text());
+    if let Some(names) = &args.infields {
+        query.filter = query
+            .filter
+            .in_fields(&filter::text_fields_named(&def, names));
+    }
     // Asked by a coordinator, or answering this node's part for one.
     let shard = SHARD.with(|s| s.get()) || crate::cluster::search::is_forwarded(ctx);
     if !shard && crate::cluster::search::coordinates(ctx) {
@@ -2237,6 +2938,34 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
             other => Filter::And(Box::new(other), Box::new(clause)),
         };
     }
+    // Each `GEOFILTER` narrows the query further; on a field that is not
+    // GEO, or with a NaN centre, nothing is near (as in Redis, not an error).
+    for GeoFilterArg {
+        field: name,
+        centre,
+        radius_m,
+        unit,
+    } in &args.geo_filters
+    {
+        let field = def
+            .field_by_attribute(name)
+            .filter(|f| matches!(f.field_type, FieldType::Geo));
+        let clause = match (field, centre) {
+            (Some(field), Some((lon, lat))) => Filter::Geo {
+                field: field.name.clone(),
+                lon: *lon,
+                lat: *lat,
+                radius_m: *radius_m,
+                json: matches!(def.on, crate::vector::IndexOn::Json),
+                unit: unit.clone(),
+            },
+            _ => Filter::MatchNone,
+        };
+        filter = match filter {
+            Filter::MatchAll => clause,
+            other => Filter::And(Box::new(other), Box::new(clause)),
+        };
+    }
 
     let db = &ctx.store[*ctx.selected_db];
     let mut terms = AHashSet::new();
@@ -2245,7 +2974,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
     // ── The page, from postings, where they know it ─────────────────────────
     let posted = match &query.knn {
         Some(_) => None,
-        None => page_from_postings(ctx, &def, &filter, &args, deadline),
+        None => page_from_postings(ctx, &def, &filter, &args, deadline, now),
     };
 
     // ── Otherwise every match, in the query's own order ─────────────────────
@@ -2266,10 +2995,22 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 .get(&knn.field)
                 .ok_or_else(|| "The vector field has no index".to_string())?;
             let nearest = if matches!(filter, Filter::MatchAll) && args.inkeys.is_none() {
-                // The nearest `k` whose vector field the query sees: one
-                // past its deadline is left out, and more are asked for.
-                let nearest_of = |k: usize| {
-                    crate::commands::vector::nearest_shown(db, &knn.field, k, |k| match live {
+                // The nearest `k` documents whose vector field the query
+                // sees. A document leaves its indexes once its shard is let
+                // go of, so one just deleted or written over can still be
+                // among the nearest; it is left out as one past its
+                // deadline is, and more are asked for in its place.
+                let (nearest, cut) = crate::commands::vector::nearest_shown(
+                    db,
+                    &def.on,
+                    &knn.field,
+                    knn.k,
+                    now,
+                    deadline,
+                    live,
+                    &knn.vector,
+                    metric,
+                    |k| match live {
                         LiveIndex::Flat(index) => {
                             crate::vector::knn_flat(index, &knn.vector, k, metric)
                         }
@@ -2279,32 +3020,14 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                                     algo: VectorAlgo::Hnsw { ef_runtime, .. },
                                     ..
                                 } => *ef_runtime,
-                                _ => k * 2,
+                                _ => k.saturating_mul(2),
                             });
                             crate::vector::knn_hnsw(graph, &knn.vector, k, ef, metric)
                         }
-                    })
-                };
-                // A document leaves its indexes once its shard is let go
-                // of, so one just deleted or written over can still be
-                // among the nearest. It is left out, and as many more are
-                // asked for as were left out.
-                let mut live_ones = Vec::new();
-                let mut more = 0;
-                for _ in 0..4 {
-                    let found = nearest_of(knn.k + more);
-                    let asked = knn.k + more;
-                    let had = found.len();
-                    live_ones = found;
-                    live_ones.retain(|hit| holds_document(db, &def, &hit.key));
-                    let gone = had - live_ones.len();
-                    if gone == 0 || live_ones.len() >= knn.k || had < asked {
-                        break;
-                    }
-                    more = gone;
-                }
-                live_ones.truncate(knn.k);
-                live_ones
+                    },
+                );
+                timed_out = cut;
+                nearest
             } else if let Some((nearest, cut)) = crate::commands::vector::knn_planned(
                 ctx,
                 &def,
@@ -2313,6 +3036,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 knn,
                 field,
                 deadline,
+                now,
             ) {
                 // The documents the filter matches, from postings: see
                 // `knn_planned`.
@@ -2330,6 +3054,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                     &filter,
                     args.inkeys.as_ref(),
                     deadline,
+                    now,
                     // Measured only if the query sees the vector field: a
                     // hash's past its deadline is left out of `fields`.
                     |key, fields, json| {
@@ -2340,6 +3065,15 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 );
                 scorer.nearest()
             };
+            let mut nearest = nearest;
+            // As near, in the order they were written.
+            level_in_written_order(
+                &def,
+                &mut nearest,
+                |found| &found.key,
+                |a, b| a.score.to_bits() == b.score.to_bits(),
+                false,
+            );
             nearest
                 .into_iter()
                 .map(|found| Hit {
@@ -2355,12 +3089,19 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 Some(Filter::VectorRange { yield_as, .. }) => yield_as.clone(),
                 _ => None,
             };
-            let by_distance = filter.vector_range().is_some() && !filter.has_text();
+            // `by_distance` as judged before `INFIELDS` narrowed the query.
             let scorer = args
                 .scorer
                 .unwrap_or_else(crate::vector::score::Scorer::default_scorer);
-            let found =
-                filter_search_scored(ctx, &def, &filter, args.inkeys.as_ref(), deadline, scorer);
+            let found = filter_search_scored(
+                ctx,
+                &def,
+                &filter,
+                args.inkeys.as_ref(),
+                deadline,
+                now,
+                scorer,
+            );
             timed_out = found.timed_out;
             let mut matches = found.matches;
             // A sort cannot stop part-way. Past the deadline it is left
@@ -2368,16 +3109,31 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
             if no_time_for(deadline, matches.len()) {
                 timed_out = true;
             } else if by_distance {
-                // Nearest first.
+                // Nearest first; as near, in the order they were written.
+                let distance = |m: &Match| m.distance.unwrap_or(f32::MAX);
                 matches.sort_by(|a, b| {
-                    a.distance
-                        .unwrap_or(f32::MAX)
-                        .total_cmp(&b.distance.unwrap_or(f32::MAX))
+                    distance(a)
+                        .total_cmp(&distance(b))
                         .then_with(|| a.key.cmp(&b.key))
                 });
+                level_in_written_order(
+                    &def,
+                    &mut matches,
+                    |m| &m.key,
+                    |a, b| distance(a).to_bits() == distance(b).to_bits(),
+                    false,
+                );
             } else {
-                // Most relevant first.
+                // Most relevant first; as relevant, in the order they were
+                // written.
                 matches.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+                level_in_written_order(
+                    &def,
+                    &mut matches,
+                    |m| &m.key,
+                    |a, b| a.score.to_bits() == b.score.to_bits(),
+                    false,
+                );
             }
             matches
                 .into_iter()
@@ -2434,7 +3190,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
             // holds.
             hit.sort_key = match hit.extras.iter().find(|(alias, _)| alias == name) {
                 Some((_, value)) => value.parse::<f64>().ok().map(SortKey::Number),
-                None => with_doc(db, &def, &hit.key, |fields, _| {
+                None => with_doc(db, &def, &hit.key, now, |fields, _| {
                     sort_key_of(fields, source, numeric, unf)
                 })
                 .flatten(),
@@ -2460,6 +3216,20 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 let order = if *ascending { order } else { order.reverse() };
                 order.then_with(|| a.key.cmp(&b.key))
             });
+            // Level values (and those without one), in the order the
+            // documents were written, or its reverse.
+            level_in_written_order(
+                &def,
+                &mut hits,
+                |hit| &hit.key,
+                |a, b| match (&a.sort_key, &b.sort_key) {
+                    (Some(SortKey::Number(x)), Some(SortKey::Number(y))) => x.total_cmp(y).is_eq(),
+                    (Some(SortKey::Text(x)), Some(SortKey::Text(y))) => x == y,
+                    (None, None) => true,
+                    _ => false,
+                },
+                !*ascending,
+            );
         }
     }
     // ── The page ─────────────────────────────────────────────────────────────
@@ -2486,7 +3256,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
     let nocontent = args.nocontent || args.returns.as_ref().is_some_and(|r| r.is_empty());
 
     // The fields of one hit, as (name, value).
-    let fields_of = |hit: &Hit| -> Vec<(String, Vec<u8>)> {
+    let fields_of = |hit: &Hit| -> Vec<(Vec<u8>, Vec<u8>)> {
         let shown = |source: &str, value: &[u8]| -> Vec<u8> {
             let Some((only, open, close)) = &args.highlight else {
                 return value.to_vec();
@@ -2504,13 +3274,13 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 _ => value.to_vec(),
             }
         };
-        let extras = || -> Vec<(String, Vec<u8>)> {
+        let extras = || -> Vec<(Vec<u8>, Vec<u8>)> {
             hit.extras
                 .iter()
-                .map(|(alias, value)| (alias.clone(), value.clone().into_bytes()))
+                .map(|(alias, value)| (alias.clone().into_bytes(), value.clone().into_bytes()))
                 .collect()
         };
-        with_doc(db, &def, &hit.key, |fields, json| {
+        with_doc(db, &def, &hit.key, now, |fields, json| {
             match (&args.returns, json) {
                 (Some(returns), _) => returns
                     .iter()
@@ -2518,7 +3288,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                         if let Some((_, value)) =
                             hit.extras.iter().find(|(alias, _)| alias == source)
                         {
-                            return Some((name.clone(), value.clone().into_bytes()));
+                            return Some((name.clone().into_bytes(), value.clone().into_bytes()));
                         }
                         // By the name the schema gives it, or as the document
                         // has it: a hash field's name, a JSON path.
@@ -2529,26 +3299,32 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                             // From the document, not from what the index reads
                             // of it: a vector comes back as the array it is.
                             Some(doc) => crate::vector::json_return_value(doc, stored)
-                                .map(|value| (name.clone(), shown(stored, &value))),
+                                .map(|value| (name.clone().into_bytes(), shown(stored, &value))),
                             None => fields
-                                .get(stored)
-                                .map(|value| (name.clone(), shown(stored, value))),
+                                .get_bytes(stored)
+                                .map(|value| (name.clone().into_bytes(), shown(stored, value))),
                         }
                     })
                     .collect(),
                 // A JSON document is returned whole, under `$`.
                 (None, Some(doc)) => {
                     let mut out = extras();
-                    out.push(("$".to_string(), crate::commands::json::json_bytes(doc)));
+                    out.push((b"$".to_vec(), crate::commands::json::json_bytes(doc)));
                     out
                 }
                 (None, None) => {
                     let mut out = extras();
-                    let mut stored: Vec<(&String, &Arc<[u8]>)> = fields.iter().collect();
+                    let mut stored: Vec<(&[u8], crate::hash_fields::Value<'_>)> =
+                        fields.iter().collect();
                     stored.sort_by(|a, b| a.0.cmp(b.0));
                     for (name, value) in stored {
-                        if !hit.extras.iter().any(|(alias, _)| alias == name) {
-                            out.push((name.clone(), shown(name, value)));
+                        if !hit.extras.iter().any(|(alias, _)| alias.as_bytes() == name) {
+                            // Highlighted by the schema's name, which is text.
+                            let value = match std::str::from_utf8(name) {
+                                Ok(text) => shown(text, &value),
+                                Err(_) => value.to_vec(),
+                            };
+                            out.push((name.to_vec(), value));
                         }
                     }
                     out
@@ -2570,7 +3346,14 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
             },
         })
         .collect();
-    let page = encode_page(ctx.resp, &page, total, &args, nocontent, timed_out);
+    let page = encode_page(
+        search_shape(ctx).0,
+        &page,
+        total,
+        &args,
+        nocontent,
+        timed_out,
+    );
     // A coordinator that asks for it is told whether this part timed out;
     // one from before there was a timeout gets the page as it expects it.
     if shard && crate::cluster::search::wants_timeout_flag(&ctx.cmd) {
@@ -2585,7 +3368,8 @@ struct PageHit {
     key: String,
     score: f64,
     sort_key: Option<SortKey>,
-    fields: Vec<(String, Vec<u8>)>,
+    /// Names as bytes: a hash's field names are any bytes.
+    fields: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 fn resp3_score(value: f64) -> Vec<u8> {
@@ -2606,7 +3390,6 @@ fn encode_page(
     nocontent: bool,
     timed_out: bool,
 ) -> Vec<u8> {
-    let fields_of = |hit: &PageHit| hit.fields.clone();
     let sort_key_reply = |hit: &PageHit| match &hit.sort_key {
         Some(SortKey::Number(n)) => resp_bulk_str(&format!("#{}", number_text(*n))),
         Some(SortKey::Text(t)) => resp_bulk_str(&format!("${t}")),
@@ -2619,28 +3402,32 @@ fn encode_page(
             .iter()
             .map(|hit| {
                 let mut entry = vec![
-                    resp_bulk_str("id"),
+                    resp_simple("id"),
                     resp_bulk(&crate::key_bytes::bytes_of(&hit.key)),
                 ];
                 if args.withscores {
-                    entry.push(resp_bulk_str("score"));
+                    entry.push(resp_simple("score"));
                     entry.push(resp3_score(hit.score));
                 }
+                if args.withpayloads {
+                    entry.push(resp_simple("payload"));
+                    entry.push(resp_null_for(3));
+                }
                 if args.withsortkeys {
-                    entry.push(resp_bulk_str("sortkey"));
+                    entry.push(resp_simple("sortkey"));
                     entry.push(sort_key_reply(hit));
                 }
                 if !nocontent {
-                    entry.push(resp_bulk_str("extra_attributes"));
+                    entry.push(resp_simple("extra_attributes"));
                     entry.push(resp_map_for(
                         3,
-                        fields_of(hit)
-                            .into_iter()
-                            .flat_map(|(name, value)| [resp_bulk_str(&name), resp_bulk(&value)])
+                        hit.fields
+                            .iter()
+                            .flat_map(|(name, value)| [resp_bulk(name), resp_bulk(value)])
                             .collect(),
                     ));
                 }
-                entry.push(resp_bulk_str("values"));
+                entry.push(resp_simple("values"));
                 entry.push(resp_array(vec![]));
                 resp_map_for(3, entry)
             })
@@ -2648,17 +3435,17 @@ fn encode_page(
         return resp_map_for(
             3,
             vec![
-                resp_bulk_str("attributes"),
+                resp_simple("attributes"),
                 resp_array(vec![]),
-                resp_bulk_str("format"),
-                resp_bulk_str("STRING"),
-                resp_bulk_str("results"),
+                resp_simple("format"),
+                resp_simple("STRING"),
+                resp_simple("results"),
                 resp_array(results),
-                resp_bulk_str("total_results"),
+                resp_simple("total_results"),
                 resp_integer(total as i64),
-                resp_bulk_str("warning"),
+                resp_simple("warning"),
                 resp_array(if timed_out {
-                    vec![resp_bulk_str("Timeout limit was reached")]
+                    vec![resp_simple("Timeout limit was reached")]
                 } else {
                     vec![]
                 }),
@@ -2666,34 +3453,215 @@ fn encode_page(
         );
     }
 
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(1 + page.len() * 2);
-    out.push(resp_integer(total as i64));
+    // Written into one buffer as it goes, its size guessed from the page,
+    // with no buffer for each field's name and value nor for each
+    // document's array.
+    let per_hit = 1
+        + usize::from(args.withscores)
+        + usize::from(args.withpayloads)
+        + usize::from(args.withsortkeys)
+        + usize::from(!nocontent);
+    let size: usize = page
+        .iter()
+        .map(|hit| {
+            hit.key.len()
+                + 48
+                + hit
+                    .fields
+                    .iter()
+                    .map(|(name, value)| name.len() + value.len() + 32)
+                    .sum::<usize>()
+        })
+        .sum();
+    let mut out = Vec::with_capacity(size + 32);
+    push_header(&mut out, b'*', 1 + page.len() * per_hit);
+    out.extend_from_slice(&resp_integer(total as i64));
+    let bulk = |out: &mut Vec<u8>, data: &[u8]| {
+        push_header(out, b'$', data.len());
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+    };
     for hit in page {
-        out.push(resp_bulk(&crate::key_bytes::bytes_of(&hit.key)));
+        bulk(&mut out, &crate::key_bytes::bytes_of(&hit.key));
         if args.withscores {
-            out.push(resp_bulk_str(&score_text(hit.score)));
+            out.extend_from_slice(&resp_bulk_str(&score_text(hit.score)));
         }
         if args.withpayloads {
-            out.push(resp_null_bulk());
+            out.extend_from_slice(&resp_null_bulk());
         }
         if args.withsortkeys {
-            out.push(sort_key_reply(hit));
+            out.extend_from_slice(&sort_key_reply(hit));
         }
         if !nocontent {
-            out.push(resp_array(
-                fields_of(hit)
-                    .into_iter()
-                    .flat_map(|(name, value)| [resp_bulk_str(&name), resp_bulk(&value)])
-                    .collect(),
-            ));
+            push_header(&mut out, b'*', hit.fields.len() * 2);
+            for (name, value) in &hit.fields {
+                bulk(&mut out, name);
+                bulk(&mut out, value);
+            }
         }
     }
-    resp_array(out)
+    out
 }
 
 thread_local! {
     /// Set while a coordinator runs its own part of a search.
     static SHARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while `FT.PROFILE` runs the query it profiles for a connection that
+    /// gets the Redis shape, so that the reply inside the profile is Redis's
+    /// too. A connection that takes valkey-search's shape does not set it: its
+    /// profile is the array valkey-glide converts, with the search's reply in
+    /// that shape.
+    static PROFILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds `PROFILING` for as long as it lives, however the search ends.
+pub(crate) struct Profiling;
+
+impl Profiling {
+    pub(crate) fn start() -> Self {
+        PROFILING.with(|p| p.set(true));
+        Profiling
+    }
+}
+
+impl Drop for Profiling {
+    fn drop(&mut self) {
+        PROFILING.with(|p| p.set(false));
+    }
+}
+
+/// The protocol a reply is written in: a script's own (`redis.setresp`)
+/// inside one, the client's otherwise. A shard's part is always RESP2,
+/// whatever the script says: the coordinator parses it as such.
+#[inline]
+pub(crate) fn search_resp(ctx: &Ctx) -> u8 {
+    if SHARD.with(|s| s.get()) {
+        2
+    } else {
+        crate::commands::handler::effective_resp_for_reply(ctx)
+    }
+}
+
+// ── `search-resp3-reply` ─────────────────────────────────────────────────────
+//
+// Over RESP3 the search commands answer as Redis 8 does: a map. valkey-search
+// answers a RESP3 connection with the arrays it answers RESP2 with, and its
+// clients (valkey-glide) read nothing else. `auto`, the default, gives a
+// connection that named itself a GLIDE client (`CLIENT SETINFO LIB-NAME`) the
+// valkey-search shape and every other the Redis one; `redis` and `valkey`
+// give every connection that one. RESP2 is the same in each.
+
+const RESP3_AUTO: u8 = 0;
+const RESP3_REDIS: u8 = 1;
+const RESP3_VALKEY: u8 = 2;
+
+static RESP3_REPLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(RESP3_AUTO);
+
+/// `search-resp3-reply`: `auto`, `redis` or `valkey`. False for any other.
+pub(crate) fn set_resp3_reply(value: &str) -> bool {
+    let mode = match value.to_ascii_lowercase().as_str() {
+        "auto" => RESP3_AUTO,
+        "redis" => RESP3_REDIS,
+        "valkey" => RESP3_VALKEY,
+        _ => return false,
+    };
+    RESP3_REPLY.store(mode, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// The value of `search-resp3-reply`.
+pub(crate) fn resp3_reply() -> &'static str {
+    match RESP3_REPLY.load(std::sync::atomic::Ordering::Relaxed) {
+        RESP3_REDIS => "redis",
+        RESP3_VALKEY => "valkey",
+        _ => "auto",
+    }
+}
+
+/// Whether this reply takes valkey-search's shape: the connection speaks
+/// RESP3, outside a script (which has its own protocol) and not as a shard
+/// answering its coordinator, and the setting, or the client, asks for it.
+/// The one place the decision is made; a RESP2 connection stops at the first
+/// test.
+#[inline]
+pub(crate) fn valkey_shape(ctx: &Ctx) -> bool {
+    if ctx.resp & crate::commands::ctx::RESP_VERSION != 3
+        || SHARD.with(|s| s.get())
+        || PROFILING.with(|p| p.get())
+    {
+        return false;
+    }
+    #[cfg(feature = "lua")]
+    if crate::commands::lua::script_eval_script_resp().is_some() {
+        return false;
+    }
+    match RESP3_REPLY.load(std::sync::atomic::Ordering::Relaxed) {
+        RESP3_REDIS => false,
+        RESP3_VALKEY => true,
+        _ => ctx.client_registry.get_glide(ctx.client_id),
+    }
+}
+
+/// The protocol a search reply is written in, and whether it takes
+/// valkey-search's details on top of RESP2's layout (a name is a simple
+/// string).
+#[inline]
+pub(crate) fn search_shape(ctx: &Ctx) -> (u8, bool) {
+    if valkey_shape(ctx) {
+        (2, true)
+    } else {
+        (search_resp(ctx), false)
+    }
+}
+
+/// A flat list of names and values with each name, at the even places, a
+/// simple string, as valkey-search writes them (a name with a line break
+/// stays a bulk string). Unchanged for the Redis shape.
+pub(crate) fn simple_names(items: Vec<Vec<u8>>, valkey: bool) -> Vec<Vec<u8>> {
+    if !valkey {
+        return items;
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            if i % 2 == 0
+                && item.first() == Some(&b'$')
+                && let Some(at) = item.windows(2).position(|w| w == b"\r\n")
+            {
+                let name = &item[at + 2..item.len() - 2];
+                if !name.contains(&b'\r') && !name.contains(&b'\n') {
+                    let mut out = vec![b'+'];
+                    out.extend_from_slice(name);
+                    out.extend_from_slice(b"\r\n");
+                    return out;
+                }
+            }
+            item
+        })
+        .collect()
+}
+
+/// A name in a reply: a simple string in valkey-search's replies, a bulk
+/// string in Redis's.
+#[inline]
+pub(crate) fn reply_name(name: &str, valkey: bool) -> Vec<u8> {
+    if valkey && !name.contains(['\r', '\n']) {
+        resp_simple(name)
+    } else {
+        resp_bulk_str(name)
+    }
+}
+
+/// A fixed name in the map of a reply that Redis sends as a RESP3 map: a
+/// simple string over RESP3, as Redis writes it, a bulk string over RESP2.
+#[inline]
+pub(crate) fn map_name(resp: u8, name: &str) -> Vec<u8> {
+    if resp >= 3 {
+        resp_simple(name)
+    } else {
+        resp_bulk_str(name)
+    }
 }
 
 /// FT.SEARCH across the cluster: see `cluster::search`.
@@ -2725,11 +3693,26 @@ fn coordinate(
     }
     shard_cmd.push(b"LIMIT".to_vec());
     shard_cmd.push(b"0".to_vec());
-    shard_cmd.push((args.offset + args.count).to_string().into_bytes());
+    shard_cmd.push(
+        args.offset
+            .saturating_add(args.count)
+            .to_string()
+            .into_bytes(),
+    );
     crate::cluster::search::ask_for_scores_matter(
         &mut shard_cmd,
         args.withscores || (args.sortby.is_none() && args.count > 0),
     );
+    // A query that names no dialect is read in this node's default: every
+    // master is told which, so that they all read it the same way.
+    if args.query.dialect == 0 {
+        shard_cmd.push(b"DIALECT".to_vec());
+        shard_cmd.push(
+            crate::commands::search_tools::dialect_or_default(0)
+                .to_string()
+                .into_bytes(),
+        );
+    }
     crate::cluster::search::ask_for_timeout_flag(&mut shard_cmd);
 
     // This node's part, then the others'.
@@ -2739,7 +3722,8 @@ fn coordinate(
         // it is dropped.
         let parts: Vec<&'static [u8]> = unsafe { std::mem::transmute(parts) };
         let saved_cmd = std::mem::replace(&mut ctx.cmd, parts);
-        let saved_resp = std::mem::replace(&mut ctx.resp, 2);
+        let saved_resp = ctx.resp;
+        ctx.resp = (saved_resp & crate::commands::ctx::RESP_NO_TOUCH) | 2;
         /// Clears `SHARD` however the search ends: left set by a panic, it
         /// would make every later search on this thread answer as a shard.
         struct NotAShard;
@@ -2763,6 +3747,11 @@ fn coordinate(
     use crate::cluster::search::Reply;
     let mut total = 0usize;
     let mut hits: Vec<PageHit> = Vec::new();
+    // Each hit's place in its master's order: of hits that are level, the
+    // one earlier in its master's order first, and of two at the same place,
+    // the one whose key sorts first. So each master's order of its own is
+    // kept, and the order is the same whichever node coordinates.
+    let mut places: Vec<usize> = Vec::new();
     let mut timed_out = false;
     for reply in replies {
         let (reply, shard_timed_out) = crate::cluster::search::decode_search(reply)?;
@@ -2774,6 +3763,7 @@ fn coordinate(
         if let Some(Reply::Int(n)) = items.next() {
             total += n.max(0) as usize;
         }
+        let mut place = 0;
         while let Some(key) = items.next() {
             // A master sends the key's bytes (`bytes_of` of its name): it is
             // a name again by `text_of`, as `encode_page` expects. It was
@@ -2811,7 +3801,11 @@ fn coordinate(
                     Some(Reply::Array(cells)) => cells
                         .chunks(2)
                         .filter_map(|pair| {
-                            let name = pair.first()?.text()?;
+                            // A field's name is its bytes, as the master sent it.
+                            let name = match pair.first()? {
+                                Reply::Bulk(Some(raw)) => raw.clone(),
+                                other => other.text()?.into_bytes(),
+                            };
                             match pair.get(1)? {
                                 Reply::Bulk(Some(value)) => Some((name, value.clone())),
                                 other => Some((name, other.text()?.into_bytes())),
@@ -2827,13 +3821,19 @@ fn coordinate(
                 sort_key,
                 fields,
             });
+            places.push(place);
+            place += 1;
         }
     }
 
     // One order over all of them, as one node orders its own.
     use std::cmp::Ordering;
+    let mut placed: Vec<(usize, PageHit)> = places.into_iter().zip(hits).collect();
+    let level = |a: &(usize, PageHit), b: &(usize, PageHit)| {
+        a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key))
+    };
     match &args.sortby {
-        Some((_, ascending)) => hits.sort_by(|a, b| {
+        Some((_, ascending)) => placed.sort_by(|(pa, a), (pb, b)| {
             let order = match (&a.sort_key, &b.sort_key) {
                 (Some(SortKey::Number(x)), Some(SortKey::Number(y))) => x.total_cmp(y),
                 (Some(SortKey::Text(x)), Some(SortKey::Text(y))) => x.cmp(y),
@@ -2844,13 +3844,16 @@ fn coordinate(
                 (None, None) => Ordering::Equal,
             };
             let order = if *ascending { order } else { order.reverse() };
-            order.then_with(|| a.key.cmp(&b.key))
+            order
+                .then_with(|| pa.cmp(pb))
+                .then_with(|| a.key.cmp(&b.key))
         }),
         None if by_distance => {
-            hits.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.key.cmp(&b.key)))
+            placed.sort_by(|a, b| a.1.score.total_cmp(&b.1.score).then_with(|| level(a, b)))
         }
-        None => hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key))),
+        None => placed.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| level(a, b))),
     }
+    let mut hits: Vec<PageHit> = placed.into_iter().map(|(_, hit)| hit).collect();
     // KNN k: the k nearest of the cluster, not k from each master.
     if let Some(k) = nearest {
         hits.truncate(k);
@@ -2865,7 +3868,12 @@ fn coordinate(
         return Err("Timeout limit was reached".into());
     }
     Ok(encode_page(
-        ctx.resp, &page, total, args, nocontent, timed_out,
+        search_shape(ctx).0,
+        &page,
+        total,
+        args,
+        nocontent,
+        timed_out,
     ))
 }
 
@@ -2900,6 +3908,8 @@ mod tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         }
         .into_def();
         index_store.write().insert("i347".into(), def.clone());
@@ -2911,12 +3921,10 @@ mod tests {
             ];
             let mut inner = HashInner::new();
             for (name, value) in &fields {
-                inner.fields.insert(name.clone(), Arc::clone(value));
+                inner.fields.insert(name, value);
             }
             if key == "d347:b" {
-                inner
-                    .expiries
-                    .insert("n".into(), crate::types::field_now() + 1);
+                inner.expiries.insert("n", crate::types::field_now() + 1);
             }
             crate::store::get_shard(&store[0], key).write().insert(
                 key,
@@ -2948,7 +3956,15 @@ mod tests {
                 .map(|key| key.to_string())
                 .collect()
         };
-        let plan = plan_in(&store, 0, &def, &filter, None).unwrap();
+        let plan = plan_in(
+            &store,
+            0,
+            &def,
+            &filter,
+            None,
+            &crate::types::QueryClock::new(),
+        )
+        .unwrap();
         assert!(plan.exact);
         assert_eq!(matches(&plan), ["d347:a"], "a watched hash is tried");
 
@@ -2957,7 +3973,15 @@ mod tests {
         crate::test_hooks::set("plan: postings read", move || {
             crate::field_expiry::sweep(&s, &i)
         });
-        let plan = plan_in(&store, 0, &def, &filter, None).unwrap();
+        let plan = plan_in(
+            &store,
+            0,
+            &def,
+            &filter,
+            None,
+            &crate::types::QueryClock::new(),
+        )
+        .unwrap();
         assert!(
             crate::field_expiry::watched_keys(&store, 0).is_empty(),
             "the sweep ran, and the hash is no longer watched"
@@ -3134,7 +4158,20 @@ mod tests {
                 .unwrap_err()
                 .contains("single")
         );
-        assert!(words(&["f", "GEO"]).unwrap_err().contains("not supported"));
+        // `GEOSHAPE [FLAT | SPHERICAL]`, SPHERICAL by default (#1096).
+        let system = |w: &[&str]| match words(w).unwrap()[0].field_type {
+            FieldType::GeoShape { flat } => flat,
+            ref other => panic!("{other:?}"),
+        };
+        assert!(!system(&["f", "GEOSHAPE"]));
+        assert!(!system(&["f", "GEOSHAPE", "SPHERICAL"]));
+        assert!(system(&["f", "GEOSHAPE", "flat", "SORTABLE"]));
+        assert!(
+            words(&["f", "GEOSHAPE", "FLAT", "SPHERICAL"])
+                .unwrap_err()
+                .contains("SPHERICAL")
+        );
+        assert!(words(&["f", "GEO"]).is_ok());
     }
 
     #[test]
@@ -3229,6 +4266,15 @@ mod tests {
         assert_eq!(parse(&["TIMEOUT", "50"]).unwrap().timeout_ms, Some(50));
         assert_eq!(parse(&["TIMEOUT", "0"]).unwrap().timeout_ms, Some(0));
         assert!(parse(&["TIMEOUT", "soon"]).is_err());
+        // `INFIELDS`: the last one counts, and 0 is every field.
+        let fields = |words: &[&str]| parse(words).unwrap().infields;
+        assert_eq!(fields(&["INFIELDS", "1", "t"]), Some(vec!["t".to_string()]));
+        assert_eq!(
+            fields(&["INFIELDS", "1", "t", "INFIELDS", "2", "a", "b"]),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(fields(&["INFIELDS", "0"]), None);
+        assert_eq!(fields(&["INFIELDS", "1", "t", "INFIELDS", "0"]), None);
 
         for bad in [
             &["BOGUS"][..],
@@ -3238,7 +4284,10 @@ mod tests {
             &["PARAMS", "4", "a", "b"],
             &["RETURN", "2", "a"],
             &["DIALECT", "9"],
-            &["INFIELDS", "1", "f"],
+            &["INFIELDS", "2", "f"],
+            &["INFIELDS", "x", "f"],
+            &["INFIELDS", "-1", "f"],
+            &["INFIELDS"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} was accepted");
         }
@@ -3267,20 +4316,20 @@ mod tests {
         p
     }
 
-    /// `ids` in the full path's SORTBY order: every one sorted.
+    /// `ids` in the full path's SORTBY order: every one sorted. By the
+    /// number, then the order written, both reversed descending; those
+    /// without a number last, in the order written or its reverse.
     fn sorted_whole(p: &Postings, ids: &Bits, ascending: bool) -> Vec<u32> {
         use std::cmp::Ordering;
         let numbers = p.numbers("n").unwrap();
+        let written = |id: u32| (p.written(id), key_of(p, id));
+        let way = |order: Ordering| if ascending { order } else { order.reverse() };
         let mut all: Vec<u32> = ids.iter().collect();
-        all.sort_by(|&a, &b| {
-            let order = match (numbers.value(a), numbers.value(b)) {
-                (Some(x), Some(y)) if ascending => x.total_cmp(&y),
-                (Some(x), Some(y)) => y.total_cmp(&x),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            };
-            order.then_with(|| key_of(p, a).cmp(key_of(p, b)))
+        all.sort_by(|&a, &b| match (numbers.value(a), numbers.value(b)) {
+            (Some(x), Some(y)) => way(x.total_cmp(&y).then_with(|| written(a).cmp(&written(b)))),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => way(written(a).cmp(&written(b))),
         });
         all
     }
@@ -3329,14 +4378,18 @@ mod tests {
                     assert!(!clock.out);
                 }
             }
-            let mut by_key: Vec<u32> = ids.iter().collect();
-            by_key.sort_by(|&a, &b| key_of(&p, a).cmp(key_of(&p, b)));
+            let mut written: Vec<u32> = ids.iter().collect();
+            written.sort_by_key(|&id| (p.written(id), key_of(&p, id)));
+            let mut last_first = written.clone();
+            last_first.reverse();
             for need in [0, 1, 3, of / 5, of / 3, of]
                 .into_iter()
                 .filter(|&n| n <= of)
             {
-                let first = first_by_key(&p, &ids, need, of, &mut Clock::new(None));
-                assert_eq!(first.as_slice(), &by_key[..need], "round {round}");
+                let first = first_written(&p, &ids, need, of, false, &mut Clock::new(None));
+                assert_eq!(first.as_slice(), &written[..need], "round {round}");
+                let last = first_written(&p, &ids, need, of, true, &mut Clock::new(None));
+                assert_eq!(last.as_slice(), &last_first[..need], "round {round}");
             }
         }
         // A NaN anywhere in the field: no order from the postings.
@@ -3352,7 +4405,7 @@ mod tests {
         };
         // The clock is read after 1024 documents: the first of those.
         let mut clock = Clock::new(Some(past));
-        let first = first_by_key(&p, p.live(), 3000, 5000, &mut clock);
+        let first = first_written(&p, p.live(), 3000, 5000, false, &mut clock);
         assert!(clock.out);
         assert!(first.len() < 3000, "{}", first.len());
         let mut clock = Clock::new(Some(past));
@@ -3392,5 +4445,62 @@ mod tests {
         assert!(!no_time_for(None, usize::MAX));
         let later = Some(Instant::now() + Duration::from_secs(60));
         assert!(!no_time_for(later, usize::MAX));
+    }
+
+    #[test]
+    fn a_missing_index_is_worded_as_valkey_search_words_it() {
+        let redis = format!("-{}\r\n", no_such_index("idx:a b"));
+        assert_eq!(
+            redis,
+            "-SEARCH_INDEX_NOT_FOUND Index not found: idx:a b\r\n"
+        );
+        assert_eq!(
+            valkey_missing_index(redis.into_bytes(), 3),
+            b"-Index with name 'idx:a b' not found in database 3\r\n"
+        );
+        // Another reply is returned as it is.
+        for other in [
+            "-ERR wrong number of arguments for 'FT.INFO' command\r\n",
+            "+OK\r\n",
+            "-SEARCH_INDEX_NOT_FOUND Index not found: a\r\nb\r\n",
+        ] {
+            assert_eq!(
+                valkey_missing_index(other.as_bytes().to_vec(), 0),
+                other.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn the_wording_follows_the_setting_except_for_a_forwarded_command_or_a_script() {
+        // (setting, glide, forwarded, in a script) -> valkey's words
+        for (setting, glide, forwarded, script, want) in [
+            (RESP3_AUTO, false, false, false, false),
+            (RESP3_AUTO, true, false, false, true),
+            (RESP3_REDIS, true, false, false, false),
+            (RESP3_VALKEY, false, false, false, true),
+            // A node answering its cluster's coordinator speaks Redis's words.
+            (RESP3_VALKEY, false, true, false, false),
+            (RESP3_AUTO, true, true, false, false),
+            // A script reads the Redis text whoever runs it.
+            (RESP3_VALKEY, false, false, true, false),
+            (RESP3_AUTO, true, false, true, false),
+        ] {
+            assert_eq!(
+                wording_is_valkey(setting, glide, forwarded, script),
+                want,
+                "{setting} {glide} {forwarded} {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_wordings_of_a_missing_index_are_known_to_a_coordinator() {
+        assert!(is_no_such_index(&no_such_index("idx")));
+        assert!(is_no_such_index(
+            "Index with name 'idx' not found in database 0\r\n"
+        ));
+        assert!(is_no_such_index("ERR no such index"));
+        assert!(!is_no_such_index("ERR wrong number of arguments"));
     }
 }

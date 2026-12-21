@@ -1,6 +1,6 @@
-# Redis 8.8 command support (KiviDB v1.0.4)
+# Redis 8.8 command support (KiviDB 1.3.0)
 
-KiviDB v1.0.4 implements the command set introduced in Redis 8.8: the 18-command
+KiviDB 1.3.0 implements the command set introduced in Redis 8.8: the 18-command
 **array** type, plus `INCREX` and `XNACK`.
 
 | Group  | Commands | Status |
@@ -116,8 +116,8 @@ sparse space, so there is no element for `-1` to name.
 ### `ARGREP RE`
 
 The `RE` predicate is backed by the `regex` crate — a linear-time engine with no
-backtracking, so a client-supplied pattern cannot be turned into a CPU
-denial-of-service the way a backtracking engine allows. `NOCASE` is applied by
+backtracking, so a client-supplied pattern cannot be made to cost
+unbounded CPU time the way a backtracking engine allows. `NOCASE` is applied by
 compiling the pattern with the engine's own `(?i)` flag rather than by
 lowercasing the pattern text, which would corrupt character classes.
 
@@ -154,6 +154,11 @@ is kept.
   to restore the cursor.
 - **DUMP / RESTORE:** supported. Unlike `TimeSeries` and `VectorSet`, an array
   has no instance-local state, so it round-trips.
+- **Keyspace events:** `ARSET`, `ARMSET`, `ARINSERT`, `ARRING`, `ARSEEK`,
+  `ARDEL` and `ARDELRANGE` publish their events for a key of any bytes.
+- **Replies:** `ARLASTITEMS` replies `_` for an empty slot to a RESP3 client,
+  as Redis 8.10 does, and `ARINFO` follows the protocol of the client or, in
+  a script, of `redis.setresp`.
 - **ACL:** new `@array` category. Members split into `@read`/`@write`
   automatically via `replication::is_write_command`, so `+@read`, `-@write` and
   the `readonly` keyword all cover array commands correctly.
@@ -194,8 +199,12 @@ Notes:
 
 Releases pending entries back to the group PEL without acknowledging them, so
 another consumer can claim them immediately instead of waiting out a
-`min-idle-time`. Released entries are marked unowned (empty consumer) and given a
-delivery time of 0; `XPENDING` reports their idle time as `-1`.
+`min-idle-time`. Released entries belong to no consumer and are given a
+delivery time of 0; `XPENDING` reports their idle time as `-1`, with an empty
+owner, as Redis does. They are not the entries of a consumer named `""`, which
+can exist too: `XPENDING key group - + n ""`, `XINFO CONSUMERS` and
+`XGROUP DELCONSUMER` of that consumer count and remove only its own, and
+`XINFO STREAM FULL` counts the released ones as `nacked-count`.
 
 - `SILENT` decrements the delivery counter, `FAIL` leaves it, `FATAL` pins it to
   `LLONG_MAX`. `RETRYCOUNT` overrides all three.
@@ -214,8 +223,8 @@ already-idle entries is not.
 ## Verifying
 
 ```sh
-cargo test --test array          # 29 tests, incl. every redis.io worked example
-cargo test --test string-json    # includes 13 INCREX tests
+cargo test --test array          # 35 tests, incl. every redis.io worked example
+cargo test --test string-json    # includes the INCREX tests
 cargo test --test streams        # includes 9 XNACK tests
 ```
 

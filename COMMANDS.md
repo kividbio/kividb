@@ -66,8 +66,8 @@ checks respect lazy expiry — an expired key is treated as absent.
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `DUMP` | `DUMP key` | Serialize the value at key to a binary string in KiviDB's snapshot format with a 10-byte CRC64 envelope; returns nil if key missing or expired; TimeSeries and VectorSet keys are not portable |
-| `RESTORE` | `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]` | Deserialize a value from a `DUMP` payload and store it at key; ttl is in milliseconds (0 = no expiry); `REPLACE` overwrites an existing key; `ABSTTL` treats ttl as a Unix timestamp in milliseconds; returns `BUSYKEY` error if key exists without `REPLACE` |
+| `DUMP` | `DUMP key` | Serialize the value at key to a binary string in KiviDB's snapshot format with a 10-byte CRC64 envelope; returns nil if the key does not exist or has expired; TimeSeries, VectorSet and t-digest payloads are KiviDB's own: they restore on KiviDB nodes, not on Redis; Bloom filters, Cuckoo filters, Count-min sketches and Top-K sketches are written in Redis's format, which Redis restores |
+| `RESTORE` | `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]` | Deserialize a value from a `DUMP` payload and store it at key; ttl is in milliseconds (0 = no expiry); `REPLACE` overwrites an existing key; `ABSTTL` treats ttl as a Unix timestamp in milliseconds; returns `BUSYKEY` error if key exists without `REPLACE`. Takes payloads written by Redis up to 8.12 (RDB version 17), each encoding included: a set keeps each member's time to live, a roaring bitmap becomes a string with the same bits (refused, no key made, when longer than 512 MiB), a template hash a plain hash. A Count-min sketch made with 8.12's `CELL_SIZE` is read when its counters are 4 bytes (the default). A payload of a newer RDB version is refused, naming its version. `MIGRATE` takes the same payloads |
 
 ### Sorting
 
@@ -94,14 +94,14 @@ checks respect lazy expiry — an expired key is treated as absent.
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `KEYS` | `KEYS pattern` | Return all keys matching a glob pattern; O(N) over the full keyspace — avoid in production hot paths |
+| `KEYS` | `KEYS pattern` | Return all keys matching a glob pattern; O(N) over the full keyspace — avoid in production hot paths. Other commands do not wait for it: past 65,536 keys it runs on a thread of its own, and it lets a write that waits for a shard in between parts of the shard. So unlike Redis's it is not the keyspace at one instant: a key there, unchanged, for the whole command is listed, no key is listed twice, and a key written or deleted meanwhile may be listed or not. Inside `MULTI`/`EXEC` or a script it runs where it is called, on the thread of the connection or script. A write to a shard being walked waits at most for one part of 4,096 buckets of it, or for the whole shard when its table is resized during the walk |
 | `SCAN` | `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]` | Cursor-based incremental key iteration; cursor `0` starts and ends a full cycle; `MATCH` filters by glob pattern (Redis's matching rules); `COUNT` is a hint for page size (default 10); `TYPE` returns only keys of that type; returns `[next-cursor, [keys...]]`. A cursor is a position in a stable order of key hashes, so a key present for the whole scan is returned whatever is added or removed meanwhile. Cursors from 1.0.4 or earlier are not valid |
 
 ### Key introspection
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `OBJECT ENCODING` | `OBJECT ENCODING key` | The encoding Redis would use for the value, from its size and the `*-max-listpack-*` / `set-max-intset-entries` settings: `int`, `embstr` or `raw` for strings; `listpack` or `quicklist` for lists; `listpack`, `intset` or `hashtable` for sets; `listpack` or `hashtable` for hashes; `listpack` or `skiplist` for sorted sets; `stream`. KiviDB stores each type one way internally; the name is for clients and tests that look at it |
+| `OBJECT ENCODING` | `OBJECT ENCODING key` | The encoding Redis would use for the value, from its size and the `*-max-listpack-*` / `set-max-intset-entries` settings: `int`, `embstr` or `raw` for strings; `listpack` or `quicklist` for lists; `listpack`, `intset` or `hashtable` for sets; `listpack` or `hashtable` for hashes; `listpack` or `skiplist` for sorted sets; `stream`. For a set it is the form KiviDB keeps it in: `intset` for a sorted array of integers (up to `set-max-intset-entries` members, all canonical integers), `listpack` for one block of members (up to `set-max-listpack-entries` members of up to `set-max-listpack-value` bytes), `hashtable` for a table; a set goes from one to the next as members come and never back, as in Redis. For a hash too: `listpack` for one block of fields and values (up to `hash-max-listpack-entries` fields, no field or value longer than `hash-max-listpack-value` bytes), `listpackex` for such a block when a field has a TTL, `hashtable` for a table; never back. For a list too: `listpack` while its elements fit one chunk (up to 64 elements, none longer than 1,024 bytes), `quicklist` for several chunks or once an element longer than 1,024 bytes has made the list keep its elements apart; Redis decides by `list-max-listpack-size` (8 kB) instead, see [COMPATIBILITY](docs/COMPATIBILITY.md). For a sorted set too: `listpack` for one block of members and scores (up to `zset-max-listpack-entries` members of up to `zset-max-listpack-value` bytes), `skiplist` for a table and a tree; never back. KiviDB keeps every other type one way internally; for those the name is for clients and tests that look at it |
 | `OBJECT IDLETIME` | `OBJECT IDLETIME key` | Seconds since the key was last read or written, while an LRU or LRM `maxmemory-policy` is selected; an error under an LFU policy, as in Redis. `0` under the policies that do not go by use (`noeviction`, the random ones, `volatile-ttl`): keys are not watched then |
 | `OBJECT FREQ` | `OBJECT FREQ key` | The key's logarithmic use count (Redis's LFU counter, with `lfu-log-factor` and `lfu-decay-time`) while an LFU `maxmemory-policy` is selected; an error otherwise, as in Redis |
 | `OBJECT REFCOUNT` | `OBJECT REFCOUNT key` | Returns `1` — semantically correct since every value is behind a single `Arc`; returns nil for missing or expired keys |
@@ -117,6 +117,10 @@ checks respect lazy expiry — an expired key is treated as absent.
 | `MOVE` | `MOVE key db` | Move a key to another database; returns 1 if moved, 0 if key missing or already exists in target db |
 | `SWAPDB` | `SWAPDB db1 db2` | Atomically swap the contents of two databases; all keys and expiries are exchanged |
 | `RANDOMKEY` | `RANDOMKEY` | Return a random key from the current database; nil if the database is empty |
+| `BLESS SET` | `BLESS SET key NO-EVICT` | Keep the key out of eviction (Redis 8.12): no `maxmemory-policy` evicts it. Returns 1 if the key was not marked, 0 if it was; `ERR no such key` if it does not exist. The mark stays while the key is written over, renamed, copied (`COPY` gives the copy the source's mark), moved or swapped; it goes with the key. `DUMP` does not carry it. When only marked keys are left to evict, writes go on until memory use is a quarter over `maxmemory`, then are refused with `OOM` |
+| `BLESS CLEAR` | `BLESS CLEAR key NO-EVICT` | Let the key be evicted again; returns 1 if it was marked, 0 if not. Runs over `maxmemory`, as in Redis (`BLESS SET` is refused there with `OOM`) |
+| `BLESS GET` | `BLESS GET key` | The key's marks: `[]` or `[NO-EVICT]`; `ERR no such key` if it does not exist |
+| `BLESS SCAN` | `BLESS SCAN cursor NO-EVICT [COUNT count]` | The marked keys of the current database, `COUNT` (default 1024) at a time, as `SCAN` pages; a whole scan returns every key that is marked throughout it. In cluster mode, only the keys of the slots the node serves |
 
 ---
 
@@ -213,9 +217,21 @@ Set values are unordered collections of unique byte strings, reported as type `s
 | `SINTERCARD` | `SINTERCARD numkeys key [key ...] [LIMIT limit]` | Return the cardinality of the intersection; LIMIT caps the count |
 | `SUNION` | `SUNION key [key ...]` | Return all members from all given sets combined |
 | `SUNIONSTORE` | `SUNIONSTORE destination key [key ...]` | Store the union in destination; returns count of members stored |
-| `SSCAN` | `SSCAN key cursor [MATCH pattern] [COUNT count]` | Incrementally iterate members; cursor 0 begins and ends a full iteration. Cursors are stable positions, as for `SCAN` |
+| `SSCAN` | `SSCAN key cursor [MATCH pattern] [COUNT count]` | Incrementally iterate members; cursor 0 begins and ends a full iteration. Cursors are stable positions, as for `SCAN`. A set kept as an `intset` or a `listpack` (see `OBJECT ENCODING`) comes back whole in one reply, with cursor 0, whatever `COUNT` says, as in Redis |
 | `SUNIONCARD` | `SUNIONCARD numkeys key [key ...] [APPROX] [LIMIT limit]` | Return the cardinality of the union without building it for the client (Redis 8.10); `LIMIT` stops counting once it is reached. `APPROX` is accepted; the count returned is exact |
 | `SDIFFCARD` | `SDIFFCARD numkeys key [key ...] [LIMIT limit]` | Return the cardinality of the difference between the first set and the others (Redis 8.10) |
+| `SEXPIRE` | `SEXPIRE key seconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | Set a TTL on each member (Redis 8.12); per-member returns: `-2`=no such member, `0`=condition not met, `1`=TTL set, `2`=member removed (a TTL of 0, or a time already past) |
+| `SPEXPIRE` | `SPEXPIRE key milliseconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | As `SEXPIRE`, in milliseconds |
+| `SEXPIREAT` | `SEXPIREAT key unix-time-seconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | As `SEXPIRE`, at an absolute Unix time in seconds |
+| `SPEXPIREAT` | `SPEXPIREAT key unix-time-milliseconds [NX \| XX \| GT \| LT] MEMBERS nummembers member [member ...]` | As `SEXPIRE`, at an absolute Unix time in milliseconds |
+| `STTL` | `STTL key MEMBERS nummembers member [member ...]` | Remaining TTL of each member in seconds (Redis 8.12); `-2`=no such member, `-1`=no TTL |
+| `SPTTL` | `SPTTL key MEMBERS nummembers member [member ...]` | As `STTL`, in milliseconds |
+| `SEXPIRETIME` | `SEXPIRETIME key MEMBERS nummembers member [member ...]` | Absolute Unix time in seconds at which each member expires; `-2`=no such member, `-1`=no TTL |
+| `SPEXPIRETIME` | `SPEXPIRETIME key MEMBERS nummembers member [member ...]` | As `SEXPIRETIME`, in milliseconds |
+| `SPERSIST` | `SPERSIST key MEMBERS nummembers member [member ...]` | Remove each member's TTL; `-2`=no such member, `-1`=no TTL, `1`=TTL removed |
+| `SADDEX` | `SADDEX key [MNX \| MXX] [EX seconds \| PX milliseconds \| EXAT unix-time-seconds \| PXAT unix-time-milliseconds \| KEEPTTL] MEMBERS nummembers member [member ...]` | Add members and set, keep (`KEEPTTL`) or remove (no option) their TTLs (Redis 8.12). `MNX` adds only if no member is present, `MXX` only if every one is. Returns 1 if the set changed, else 0 |
+
+Set members can have their own TTLs (Redis 8.12). A member past its time is gone for every read; a master removes it, with a `sexpired` keyspace event, and the set with its last member (`del`). `SUNIONSTORE` keeps the latest TTL of a member, `SINTERSTORE` the earliest, `SDIFFSTORE` the first set's, and `SMOVE` takes the member's TTL along. `OBJECT ENCODING` says `listpackex` for a small set with member TTLs.
 
 ---
 
@@ -236,8 +252,8 @@ Set values are unordered collections of unique byte strings, reported as type `s
 | `HINCRBY` | `HINCRBY key field increment` | Increment an integer field; initialises to 0 if absent |
 | `HINCRBYFLOAT` | `HINCRBYFLOAT key field increment` | Increment a float field; initialises to 0 if absent |
 | `HSETNX` | `HSETNX key field value` | Set a field only if it does not already exist; returns 1 if set |
-| `HRANDFIELD` | `HRANDFIELD key [count [WITHVALUES]]` | Return random field(s); negative count allows repeats |
-| `HSCAN` | `HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]` | Incrementally iterate fields and values; `NOVALUES` returns field names only. Cursors are stable positions, as for `SCAN` |
+| `HRANDFIELD` | `HRANDFIELD key [count [WITHVALUES]]` | Return random field(s); negative count allows repeats; a count of the size or more returns all fields, in `HGETALL` order. Reads the fields it picks: O(count) |
+| `HSCAN` | `HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]` | Incrementally iterate fields and values; `NOVALUES` returns field names only. Cursors are stable positions, as for `SCAN`. A hash kept as a `listpack` or `listpackex` (see `OBJECT ENCODING`) comes back whole in one reply, in the order its fields were set, with cursor 0, whatever `COUNT` says, as in Redis |
 | `HEXPIRE` | `HEXPIRE key seconds [NX \| XX \| GT \| LT] FIELDS numfields field [field ...]` | Set per-field TTLs in seconds; per-field returns: `-2`=no such field, `0`=condition not met, `1`=TTL set, `2`=field deleted (past time) |
 | `HPEXPIRE` | `HPEXPIRE key milliseconds [NX \| XX \| GT \| LT] FIELDS numfields field [field ...]` | Same as `HEXPIRE` but TTL in milliseconds |
 | `HEXPIREAT` | `HEXPIREAT key unix-time-seconds [NX \| XX \| GT \| LT] FIELDS numfields field [field ...]` | Set per-field expiry as an absolute Unix timestamp in seconds; a past timestamp deletes the field immediately and returns `2` |
@@ -364,7 +380,7 @@ KiviDB implements the RediSearch RESP command surface for vector similarity sear
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `FT.CREATE` | `FT.CREATE index ON HASH\|JSON PREFIX n prefix [...] [LANGUAGE lang] [LANGUAGE_FIELD field] [STOPWORDS n word …] SCHEMA field [AS name] type [options ...]` | Create a search index; supported field types: `TEXT`, `TAG`, `NUMERIC`, `VECTOR`; backfills existing keys on creation. TEXT words are indexed with their stems, as in Redis, in the index's `LANGUAGE` (English by default) or the one a document names in its `LANGUAGE_FIELD` (hashes); `NOSTEM` turns that off for a field, and words shorter than `MINSTEMLEN` (`search-min-stem-len`, 4) are not stemmed. Snowball stemmers for Arabic, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil and Turkish; Redis's other languages are accepted and not stemmed. `ON HASH` indexes hashes (including ones with field TTLs) by field name. `ON JSON` indexes JSON documents by JSONPath (`$.title AS title TEXT`): a string is a TEXT or TAG value, an array of strings is several tags or words, a boolean is the tag `true` / `false`, a number a NUMERIC value, an array of numbers a vector. `FT.SEARCH` returns a JSON document whole under `$`, and `RETURN` takes schema names or paths |
+| `FT.CREATE` | `FT.CREATE index ON HASH\|JSON PREFIX n prefix [...] [LANGUAGE lang] [LANGUAGE_FIELD field] [STOPWORDS n word …] [NOFREQS] [FILTER expr] SCHEMA field [AS name] type [options ...]` | Create a search index; supported field types: `TEXT`, `TAG`, `NUMERIC`, `GEO`, `GEOSHAPE`, `VECTOR`; backfills existing keys on creation. `FILTER expr` restricts the index (`ON HASH` and `ON JSON`) to the documents the expression accepts, through the first scan, live writes, `FT.ALTER`, `RENAME`, `COPY`, `RESTORE`, expiry, snapshots and AOF rewrites; `FT.INFO` shows it as `filter` under `index_definition`. `NOFREQS` counts a word once in a document however often it is in it (an index made before 1.3.0 with it keeps counting frequencies until it is made again). A `PHONETIC dm:en`, `dm:fr`, `dm:pt` or `dm:es` TEXT field also indexes each word's Double Metaphone code, so that `jon` finds `John`. A `GEO` field holds `"lon,lat"` (a JSON one that string or an array of them); a document whose `GEO` field holds no point is left out of the index. A `GEOSHAPE FLAT` or `GEOSHAPE SPHERICAL` field holds a WKT `POINT` or `POLYGON` (see [docs/SEARCH.md](docs/SEARCH.md#geoshape-fields)). TEXT words are indexed with their stems, as in Redis, in the index's `LANGUAGE` (English by default) or the one a document names in its `LANGUAGE_FIELD` (hashes); `NOSTEM` turns that off for a field, and words shorter than `MINSTEMLEN` (`search-min-stem-len`, 4) are not stemmed. Snowball stemmers for Arabic, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil and Turkish; Redis's other languages are accepted and not stemmed. `ON HASH` indexes hashes (including ones with field TTLs) by field name. `ON JSON` indexes JSON documents by JSONPath (`$.title AS title TEXT`): a string is a TEXT or TAG value, an array of strings is several tags or words, a boolean is the tag `true` / `false`, a number a NUMERIC value, an array of numbers a vector. `FT.SEARCH` returns a JSON document whole under `$`, and `RETURN` takes schema names or paths |
 | `FT.DROPINDEX` | `FT.DROPINDEX index` | Delete an index definition; does not delete the underlying data keys |
 | `FT.ALTER` | `FT.ALTER index [SKIPINITIALSCAN] SCHEMA ADD field type [options ...]` | Add new fields to an existing index schema. TEXT/TAG/NUMERIC fields take effect immediately. VECTOR fields have a fresh live index provisioned and are backfilled from existing keys unless SKIPINITIALSCAN is given. Multiple VECTOR fields per index are supported; each is queryable by `@field_name` in KNN clauses |
 | `FT.INFO` | `FT.INFO index` | Return index metadata: name, type, prefixes, field schemas, field count. For indexes with HNSW fields, additionally returns `hnsw_live_count` / `hnsw_tombstone_count` / `hnsw_tombstone_ratio` / `hnsw_compaction_in_progress` (mirroring the first HNSW field for backwards compatibility) plus an `hnsw_indexes` nested array with per-field stats. With a TEXT field, `num_terms` (words seen), `num_records` (word, field and document triples) and what the TEXT index holds in bytes: `text_terms_bytes`, `text_postings_bytes`, `text_docs_bytes`. `num_docs` is the documents the index holds (in a cluster, those in the slots the node serves). An index created with `SKIPINITIALSCAN` holds the documents written since it was created; `SKIPINITIALSCAN` is not saved with the index, so after a restart, and on a replica after a full resync, it holds every document under its prefixes, and `num_docs` there can be higher than on the master |
@@ -378,9 +394,25 @@ KiviDB implements the RediSearch RESP command surface for vector similarity sear
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `FT.SEARCH` | `FT.SEARCH index query [VERBATIM] [LANGUAGE lang] [SCORER name] [PARAMS n k v ...] [RETURN n field ...] [LIMIT offset count] [TIMEOUT ms] [DIALECT 2]` | Search an index; supports pure KNN (`*=>[KNN k @field $param AS alias]`), pure text/filter queries (`@field:token`, `@field:{tag}`, `@field:[lo hi]`, `*`), and hybrid pre-filter KNN. A word also finds its stem (`VERBATIM`: not; `LANGUAGE`: stemmed in that language). Scores are Redis 8.10's: `SCORER` `BM25STD` (default), `BM25STD.TANH`, `BM25`, `TFIDF`, `TFIDF.DOCNORM`, `DISMAX`, `DOCSCORE`, `HAMMING` (no payloads: 0). `TIMEOUT` is milliseconds, `0` no limit; omitted, `search-timeout` (`FT.CONFIG TIMEOUT`) is used, which is `0` unless set. The scan, the order of the matches (and `SORTBY`), and a filtered KNN's nearest-neighbour step are held to it. A query cut short: `search-on-timeout` (`FT.CONFIG ON_TIMEOUT`) `return` replies with what was found, `total_results` being that partial count (RESP3 puts `Timeout limit was reached` in `warning`; over RESP2 the client gets no signal); `fail` and `return_strict` reply with that as an error. A query that finishes, however late, is not reported as timed out. In a cluster, each master reports whether its part timed out and the coordinator applies `ON_TIMEOUT` |
-| `FT.AGGREGATE` | `FT.AGGREGATE index query [LOAD n @field … \| LOAD *] [ADDSCORES] [GROUPBY n @prop ... REDUCE fn n arg ... [AS name] …] [APPLY expr AS name] [FILTER expr] [SORTBY n @prop [ASC\|DESC] … [MAX n]] [LIMIT offset count] [TIMEOUT ms] [WITHCURSOR [COUNT n] [MAXIDLE ms]] [PARAMS …]` | Aggregate the documents a query matches. Reducers: `COUNT`, `COUNT_DISTINCT`, `COUNT_DISTINCTISH`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, `QUANTILE`, `TOLIST` (a list of the distinct values), `FIRST_VALUE [BY @prop [ASC\|DESC]]`, `RANDOM_SAMPLE`, and `COLLECT` (Redis 8.8: the group's documents — `FIELDS * \| n @field …`, with `SORTBY`, `LIMIT` and `DISTINCT` inside the group). Groups come out in the order they first appear. `ADDSCORES` gives each row `@__score`. `WITHCURSOR` returns the first `COUNT` rows and a cursor for `FT.CURSOR READ`. On an `ON JSON` index, fields go by the names the schema gives their paths. `TIMEOUT` is the same as on `FT.SEARCH`, and holds the scan, a `KNN` step, and `GROUPBY`, `APPLY`, `FILTER` and `SORTBY` to it; a step cut short keeps what it finished, and `LIMIT` still applies. Each `FT.CURSOR READ` page of a timed-out aggregation carries the warning |
+| `FT.SEARCH` | `FT.SEARCH index query [VERBATIM] [LANGUAGE lang] [SCORER name] [PARAMS n k v ...] [RETURN n field ...] [LIMIT offset count] [TIMEOUT ms] [INFIELDS n field ...] [GEOFILTER field lon lat radius unit] [DIALECT n]` | Search an index; supports pure KNN (`*=>[KNN k @field $param AS alias]`), pure text/filter queries (`@field:token`, `@field:{tag}`, `@field:[lo hi]`, `*`), and hybrid pre-filter KNN. A word also finds its stem (`VERBATIM`: not; `LANGUAGE`: stemmed in that language). Scores are Redis 8.10's: `SCORER` `BM25STD` (default), `BM25STD.TANH`, `BM25`, `TFIDF`, `TFIDF.DOCNORM`, `DISMAX`, `DOCSCORE`, `HAMMING` (no payloads: 0). `TIMEOUT` is milliseconds, `0` no limit; omitted, `search-timeout` (`FT.CONFIG TIMEOUT`) is used, which is `0` unless set. The scan, the order of the matches (and `SORTBY`), and a filtered KNN's nearest-neighbour step are held to it. A query cut short: `search-on-timeout` (`FT.CONFIG ON_TIMEOUT`) `return` and `return-strict` (`return_strict` is the same) reply with what was found, `total_results` being that partial count (RESP3 puts `Timeout limit was reached` in `warning`; over RESP2 the client gets no signal); `fail` replies with that as an error. A query that finishes, however late, is not reported as timed out. In a cluster, each master reports whether its part timed out and the coordinator applies `ON_TIMEOUT`. Documents with equal `SORTBY` values come in the order they were written, as in Redis: `ASC` first written first, `DESC` the reverse, documents without the value last; without `SORTBY`, matches that score the same come in the order they were written, and so do vectors as near in an index with TAG, NUMERIC or TEXT fields. A write that names a field of the index makes its document the last written (see docs/SEARCH.md for the limits). A query that names no `DIALECT` is read in the default dialect, 1 unless `search-default-dialect` (or `FT.CONFIG SET DEFAULT_DIALECT`) says otherwise, as in Redis. `INFIELDS n field ...` limits the text clauses to the fields named; `GEOFILTER` is the same as an `@field:[lon lat radius unit]` clause. A hash field past its deadline is not found, matched or returned |
+| `FT.AGGREGATE` | `FT.AGGREGATE index query [LOAD n @field … \| LOAD *] [ADDSCORES] [GROUPBY n @prop ... REDUCE fn n arg ... [AS name] …] [APPLY expr AS name] [FILTER expr] [SORTBY n @prop [ASC\|DESC] … [MAX n]] [LIMIT offset count] [TIMEOUT ms] [WITHCURSOR [COUNT n] [MAXIDLE ms]] [PARAMS …]` | Aggregate the documents a query matches. Reducers: `COUNT`, `COUNT_DISTINCT`, `COUNT_DISTINCTISH`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, `QUANTILE`, `TOLIST` (a list of the distinct values), `FIRST_VALUE [BY @prop [ASC\|DESC]]`, `RANDOM_SAMPLE`, and `COLLECT` (Redis 8.8: the group's documents — `FIELDS * \| n @field …`, with `SORTBY`, `LIMIT` and `DISTINCT` inside the group). Groups come out in the order they first appear. `ADDSCORES` gives each row `@__score`. `WITHCURSOR` returns the first `COUNT` rows and a cursor for `FT.CURSOR READ`. On an `ON JSON` index, fields go by the names the schema gives their paths. `TIMEOUT` is the same as on `FT.SEARCH`, and holds the scan, a `KNN` step, and `GROUPBY`, `APPLY`, `FILTER` and `SORTBY` to it; a step cut short keeps what it finished, and `LIMIT` still applies. Each `FT.CURSOR READ` page of a timed-out aggregation carries the warning. Rows come in the order their documents were written, as in Redis; rows level on every `SORTBY` key keep that order, or its reverse when the last key is `DESC` |
 | `FT.HYBRID` | `FT.HYBRID index SEARCH query [SCORER name] [YIELD_SCORE_AS name] VSIM @field $param [KNN count K k [EF_RUNTIME n] [SHARD_K_RATIO r] \| RANGE count RADIUS r [EPSILON e]] [FILTER filter] [YIELD_SCORE_AS name] [COMBINE RRF count [CONSTANT c] [WINDOW w] [YIELD_SCORE_AS name] \| COMBINE LINEAR count [ALPHA a BETA b] [WINDOW w] [YIELD_SCORE_AS name]] [LIMIT offset num] [SORTBY nargs @field [ASC\|DESC] ... \| NOSORT] [PARAMS n k v ...] [TIMEOUT ms] [FORMAT fmt] [LOAD count @field [AS name] ... \| LOAD *] [GROUPBY ... [REDUCE ...]] [APPLY expr AS name] [FILTER expr]` | Combined text + vector search with score fusion, as Redis 8.10 runs it. The text query is scored by `SCORER` as `FT.SEARCH` scores it (default `BM25STD`; the name in capitals, else `No such scorer`); the vector query takes the nearest `K` (default 10), or those within `RADIUS`, of the documents its own `FILTER` accepts. Each list is cut to `WINDOW` (default 20), then fused: `RRF` (default, `CONSTANT` 60) sums 1 / (constant + rank); `LINEAR` sums `ALPHA` x the text score and `BETA` x the vector similarity (defaults 0.3 and 0.7), the similarity being 1 / (1 + d) for L2, 1 - d/2 for COSINE and (1 + d)/2 for IP, as Redis yields it. Results are by fused score, best first. The reply is `total_results`, `results`, `warnings`, `execution_time` (a map under RESP3), a row being `__key` and `__score`, or the fields `LOAD`ed; `YIELD_SCORE_AS` adds the text, vector or fused score under that name (the fused one in place of `__score`). The steps after the clauses (`LOAD`, `APPLY`, a `FILTER` after the `VSIM` clause, `GROUPBY`, `SORTBY`) run on the fused rows, and `total_results` counts what they leave, before `LIMIT`. `TIMEOUT` (or `search-timeout`) bounds both queries and the steps. A query cut short: `ON_TIMEOUT` `return` and `return_strict` reply with what was found and a warning for each part cut short (`Timeout limit was reached (SEARCH)`, `(VSIM)`), as Redis does; `fail` replies with `SEARCH_TIMEOUT Timeout limit was reached`. `CONSTANT`, `ALPHA` and `BETA` must be finite. Not taken: `EXPLAINSCORE`, `WITHCURSOR`, and JSON paths (`$.x`) in `LOAD`; `DIALECT` and the vector side's `POLICY` are refused, as in Redis. In a cluster of more than one master it is refused (`FT.HYBRID is not supported across a cluster's masters yet`): it is not yet answered from every master |
+
+Over RESP3, `FT.SEARCH`, `FT.AGGREGATE` (and `FT.CURSOR READ`), `FT.HYBRID`, `FT.INFO` and `FT._LIST`
+reply as Redis 8 does, a map, unless `search-resp3-reply` or the client says valkey-search's. That is
+the RESP2 layout on a RESP3 connection for `FT.SEARCH` (the count, then each key and its fields as a
+flat array), `FT.AGGREGATE`, `FT.CURSOR READ`, `FT._LIST` and `FT.INFO`; `FT.HYBRID` is the count, then
+each row as a flat array, with no `warnings` or `execution_time`. The `ON_TIMEOUT` warning is not in
+it, and a KNN `WITHSCORES` gives the distance where valkey-search gives 0. `FT.INFO` keeps a vector
+field's dimensions, metric, data type and algorithm in an `index` list there, and `FT.PROFILE` is
+the array valkey-glide converts (the search's reply, then a flat list of names and numbers).
+`FT.SPELLCHECK`, `FT.CONFIG GET`, `FT.TAGVALS` and the alias list keep the Redis shape in every mode.
+An index that does not exist is `SEARCH_INDEX_NOT_FOUND Index not found: <name>`, as Redis 8.10 says,
+and `Index with name '<name>' not found in database <n>` in that shape, as valkey-search says.
+valkey-glide, which reads nothing else, is answered in valkey-search's when it has named itself with
+`CLIENT SETINFO LIB-NAME`. The setting is per node (in a cluster, set every node alike); see
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md#search-reply-shape-over-resp3). RESP2 is the same in
+every case.
 
 ### Hybrid search filter syntax
 
@@ -391,6 +423,7 @@ Pre-filters run before KNN (in `FT.SEARCH`) or before aggregation (in `FT.AGGREG
 | TAG match | `@category:{electronics}` | Exact match, case-insensitive |
 | TAG union | `@category:{electronics\|furniture}` | Match any of the listed values |
 | NUMERIC range | `@price:[0 200]` | Inclusive range; use `-inf` and `+inf` for open bounds |
+| GEO radius | `@loc:[2.35 48.85 5 km]` | Documents with a point within the radius (`m`, `km`, `mi`, `ft`), as `GEOSEARCH … BYRADIUS` finds a member; `GEOFILTER loc 2.35 48.85 5 km` in `FT.SEARCH` is the same. A `GEO` field holds `"lon,lat"` on a hash, that string or an array of them on JSON; a document whose `GEO` field holds no point is left out of the index and counted in `FT.INFO`'s `hash_indexing_failures` |
 | TEXT word | `@name:cable` | A whole word of the field, case-insensitive, as RediSearch matches it: `@name:cab` does not find `cable`; `cab*` (prefix), `*ble` (suffix), `*abl*` (infix) and `%cabel%` (fuzzy) do |
 | AND | `(@category:{electronics} @price:[0 100])` | Both conditions must pass |
 | OR | `(@category:{electronics} \| @category:{furniture})` | Either condition passes |
@@ -454,7 +487,7 @@ Vector Sets are a standalone data structure (Redis 8+) — vectors stored direct
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `VADD` | `VADD key [REDUCE dim] [DISTANCE L2\|COSINE\|INNERPRODUCT] (FP32 \| VALUES num) vector element [SETATTR json] [NOQUANT\|Q8\|BIN] [EF n] [M n]` | Add or update an element with its vector; `FP32` accepts raw little-endian bytes, `VALUES n` accepts space-separated floats; returns 1 if new, 0 if updated; AOF-logged. `NOQUANT`, `Q8` (int8 with a norm and range, as Redis) or `BIN` (one bit per component) is chosen when the set is made; a set made without one keeps f32 (Redis's default is `Q8`) and accepts any of them later, as 1.2 did; a set made with one refuses another with Redis's `asked quantization mismatch` error; a `VADD` without one is accepted into any set, in its quantization (Redis accepts it only into a `Q8` set) |
+| `VADD` | `VADD key [REDUCE dim] [DISTANCE L2\|COSINE\|INNERPRODUCT] (FP32 \| VALUES num) vector element [SETATTR json] [NOQUANT\|Q8\|BIN] [EF n] [M n]` | Add or update an element with its vector; `FP32` accepts raw little-endian bytes, `VALUES n` accepts space-separated floats; returns 1 if new, 0 if updated; AOF-logged. `NOQUANT`, `Q8` (int8 with a norm and range, as Redis) or `BIN` (one bit per component) is chosen when the set is made; a set made without one keeps f32 (Redis's default is `Q8`) and accepts any of them later, as 1.2 did; a set made with one refuses another with Redis's `asked quantization mismatch` error; a `VADD` without one is accepted into any set, in its quantization (Redis accepts it only into a `Q8` set). `M` (4 to 4096, default 16) and `EF` (1 to 1,000,000, default 200) set the graph's links per node and the candidates an insert explores, for the set the `VADD` makes; another `M` than the set's (16 when none is given) is refused with Redis's `asked M value mismatch with existing vector set`. They are not saved: a set loaded from a snapshot, restored or copied has 16 and 200, and takes any `M` (replicated and replayed writes take any too). `CAS` is accepted and changes nothing (see [How VSIM searches](#how-vsim-searches) for how the graph is linked) |
 | `VREM` | `VREM key element [element ...]` | Remove one or more elements; returns count removed; AOF-logged |
 | `VCARD` | `VCARD key` | Return the number of elements in the set; 0 if key does not exist |
 | `VDIM` | `VDIM key` | Return the vector dimension; nil if key does not exist |
@@ -472,14 +505,53 @@ Vector Sets are a standalone data structure (Redis 8+) — vectors stored direct
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `VSIM` | `VSIM key (ELE \| FP32 \| VALUES num) vector [WITHSCORES] [WITHATTRIBS] [COUNT num] [EF n] [FILTER expr] [FILTER-EF n] [NOTHREAD] [TRUTH]` | Return elements ordered by cosine similarity to the query vector; `FILTER` keeps the elements whose JSON attributes pass Redis's expression (`.color == "red" and .size > 3`, `"a" in .tags`, `.year in [2024, 2025]`, arithmetic, `not`, `**`); an element without a field it asks for does not pass. The search is exact, so `EF` and `FILTER-EF` change nothing; `ELE` queries by an existing element's vector; `WITHSCORES` gives each a similarity from the set's metric: for cosine, the default and Redis's only one, `(1 + cosine) / 2` as in Redis (1 the same direction, 0.5 at right angles, 0 opposite); for `IP` the dot product; for `L2` `1 / (1 + distance)`. A `Q8` or `BIN` set quantizes the query as Redis does, so scores are Redis's to within 1e-6 (KiviDB computes the norm in f64, Redis in f32). Equal scores are ordered by element name. A query of another dimension than the set's is an error, as in Redis |
+| `VSIM` | `VSIM key (ELE \| FP32 \| VALUES num) vector [WITHSCORES] [WITHATTRIBS] [COUNT num] [EPSILON delta] [EF n] [FILTER expr] [FILTER-EF n] [NOTHREAD] [TRUTH]` | Return elements ordered by cosine similarity to the query vector; `FILTER` keeps the elements whose JSON attributes pass Redis's expression (`.color == "red" and .size > 3`, `"a" in .tags`, `.year in [2024, 2025]`, arithmetic, `not`, `**`); an element without a field it asks for does not pass. A set of 4,096 elements or more is searched in its HNSW graph (see [How VSIM searches](#how-vsim-searches)): `EF` (1 to 1,000,000, default 100, and never less than `COUNT`) is how many candidates the search explores, which are then scored from the set's own vectors; `TRUTH` scans every element instead (exact), and so does every `VSIM` of a smaller set. `EPSILON` (more than 0) keeps the results whose distance, one less the score, is at most it, as in Redis. With `FILTER`, the graph search keeps only elements that pass, and after `FILTER-EF` (default `COUNT * 100`) nodes' worth of work it stops and the set is scanned instead, so a filter that passes few elements gets the exact answer. Options are checked as Redis checks them (`ERR invalid COUNT`, `ERR invalid EF`, `ERR invalid EPSILON`, `ERR invalid FILTER-EF`, `ERR syntax error in VSIM command`); `NOTHREAD` is accepted. `ELE` queries by an existing element's vector; `WITHSCORES` gives each a similarity from the set's metric: for cosine, the default and Redis's only one, `(1 + cosine) / 2` as in Redis (1 the same direction, 0.5 at right angles, 0 opposite); for `IP` the dot product; for `L2` `1 / (1 + distance)`. A `Q8` or `BIN` set quantizes the query as Redis does, so scores are Redis's to within 1e-6 (KiviDB computes the norm in f64, Redis in f32). Equal scores are ordered by element name. A query of another dimension than the set's is an error, as in Redis; `ELE` of an element the set does not hold is `ERR element not found in set` |
+
+#### How VSIM searches
+
+A vector set of 4,096 elements or more has an HNSW graph over its elements: the graph `FT.SEARCH`'s vector fields use, one per set, with the set's `M` (default 16) and build `EF` (default 200). `VSIM` walks it for `EF` candidates (default 100, at least `COUNT`) and scores them from the set's own stored vectors (`Q8`, `BIN` or f32), so an element's score is the same whether a graph search or a `TRUTH` scan found it. A smaller set is scanned: at 4,096 elements of 128 dimensions a scan and a graph search take about the same time (about 0.15 ms on a D8s_v5), and the scan is exact.
+
+- **Writes.** `VADD` and `VREM` change the graph under the set's own lock, in the same order as the elements. A new or changed vector waits in the graph's backlog, where every `VSIM` measures it, until a helper thread links it (`search-index-threads`, as for `FT.SEARCH`); a removed element leaves the graph before `VREM` replies. So an element `VADD` has answered for is found by the next `VSIM`, and one `VREM` removed is never found again. With no helper threads under `auto` (fewer than 8 CPUs, or a CPU quota) the set's own linker threads take its vectors: half the CPUs, one to four, started on the first such write. Otherwise, when no helper can take a vector (the backlog is full, or `search-index-threads 0`), the `VADD` links it itself after letting go of the set; the writes of one key run one after another, so those are linked one at a time.
+- **Loading.** The graph is not saved. After a snapshot load, `RESTORE`, `COPY` or a replica's full sync it is made again from the vectors in the background, and until then `VSIM` scans the set (`VINFO` `index-type FLAT`, then `HNSW`). AOF replay and the replication stream make it as the writes come. Measured with `benchmarks/vector-sets/load_time.py` (D8s_v5, `Q8`): 1,000,000 SIFT vectors (`Q8`) load in 0.8 s and are searched by graph again 89 s later, `VSIM` scanning meanwhile at about 109 ms a query (0.53 ms once the graph is made, one client); in f32, 2.2 s and 131 s; 100,000 LAION vectors load in 0.4 s, graph 13 s later (19 ms a scan, 0.47 ms after). An AOF of 1,000,000 `VADD`s (604 MB) replays in 4.2 s (3.6 s with no graph to make) and the graph is made 88 s after (`benchmarks/vector-sets/aof_replay.py`). Redis 8.10.2, which saves its graph, loads the same sets in 9.2 s and 1.7 s, answering nothing until then. Saving the graph would change the snapshot format, which 1.2 could then no longer read.
+- **Memory.** A set's graph holds each vector as the set stores it: the `Q8` or `BIN` bytes, or an f32 set's (`NOQUANT`, or no option) floats as given, bit for bit, with the inverse of its norm beside them. Once the graph has linked an element the set lets go of its own copy, so a vector is kept once. `VEMB`, snapshots, `DUMP`, the AOF rewrite and `COPY` read it from the graph and write exactly what was stored. A graph search scores a `Q8` or `BIN` element by the scan's own arithmetic; an f32 hit is measured again on its floats, as a scan measures it. `MEMORY USAGE` and `used_memory` count the graph. A set that shrinks under 2,048 elements lets go of its graph (its vectors go back to the set first), and gets a new one if it grows to 4,096 again.
+- **AOF replay** writes no graph: each set's graph is made after the replay, in the background, as after a snapshot load, and `VSIM` scans until it is. The live replication stream links as writes do.
+
+Measured on one Standard_D8s_v5 (server `--threads 4`, clients on the same VM), `Q8`, `VSIM ... COUNT 10` at the defaults, against Redis 8.10.2 in the same session (regression suite `44-vector-sets-hnsw`, script `benchmarks/1.3.0/regressions/suites/44-vector-sets-hnsw.py`):
+
+| Set | Server | VSIM/s, 1 / 8 / 50 connections | p99 ms at 50 | recall@10 | bytes a vector | VADD/s |
+|---|---|---:|---:|---:|---:|---:|
+| SIFT 128-d, 10,000 | KiviDB | 4,188 / 20,119 / 23,241 | 2.71 | 0.982 | 712 | 30,537 |
+| | Redis 8.10.2 | 3,034 / 10,086 / 10,547 | 8.00 | 0.981 | 886 | 8,355 |
+| | KiviDB, exact scan (before) | 2,065 / 7,941 / 8,945 | 6.74 | 0.982 | 249 | 168,064 |
+| SIFT 128-d, 100,000 | KiviDB | 3,256 / 13,921 / 16,506 | 3.65 | 0.975 | 612 | 18,924 |
+| | Redis 8.10.2 | 2,262 / 8,086 / 8,842 | 9.79 | 0.973 | 885 | 4,263 |
+| | KiviDB, exact scan (before) | 148 / 589 / 550 | 111.79 | 0.977 | 224 | 248,544 |
+| SIFT 128-d, 1,000,000 | KiviDB | 2,362 / 9,921 / 11,748 | 5.14 | 0.959 | 754 | 12,554 |
+| | Redis 8.10.2 | 1,697 / 6,532 / 7,245 | 11.79 | 0.953 | 885 | 2,069 |
+| | KiviDB, exact scan (before) | 9 / 35 / 35 | 2,690 | 0.968 | 281 | 287,811 |
+| glove-100, 100,000 | KiviDB | 2,906 / 13,015 / 14,290 | 4.26 | 0.896 | 548 | 13,791 |
+| | Redis 8.10.2 | 1,772 / 6,908 / 7,671 | 11.32 | 0.874 | 869 | 2,524 |
+| | KiviDB, exact scan (before) | 218 / 872 / 769 | 81.55 | 0.985 | 196 | 302,285 |
+| LAION 768-d, 100,000 | KiviDB | 2,132 / 8,805 / 9,956 | 6.18 | 0.969 | 1,254 | 10,816 |
+| | Redis 8.10.2 | 1,597 / 6,015 / 6,626 | 13.14 | 0.967 | 1,525 | 2,006 |
+| | KiviDB, exact scan (before) | 54 / 229 / 227 | 267.67 | 0.975 | 864 | 108,498 |
+| SIFT 128-d, 100,000, `NOQUANT` | KiviDB | 2,552 / 11,472 / 12,606 | 4.73 | 0.999 | 997 | 15,400 |
+| | Redis 8.10.2 | 2,080 / 7,519 / 8,235 | 10.49 | 0.994 | 1,269 | 3,368 |
+| | KiviDB, exact scan (before) | 83 / 310 / 309 | 171.65 | 1.000 | 608 | 278,320 |
+| LAION 768-d, 100,000, `NOQUANT` | KiviDB | 1,306 / 5,017 / 5,439 | 10.88 | 0.991 | 3,564 | 4,878 |
+| | Redis 8.10.2 | 1,160 / 4,505 / 4,848 | 18.08 | 0.991 | 3,829 | 971 |
+| | KiviDB, exact scan (before) | 25 / 95 / 96 | 986.49 | 0.998 | 3,168 | 139,354 |
+| SIFT 128-d, 100,000, no option (each server's default) | KiviDB (f32) | 2,531 / 10,282 / 12,282 | 5.07 | 0.999 | 997 | 14,676 |
+| | Redis 8.10.2 (`Q8`) | 2,191 / 8,188 / 8,887 | 9.64 | 0.973 | 885 | 4,289 |
+
+Recall is against the exact top 10 of the f32 vectors; a scan of the `Q8` vectors gives what `Q8` leaves (0.97-0.99), a graph search somewhat less, and `EF` above 100 brings it back (`VSIM ... EF 200`). A vector costs 0.63-0.93x the memory it costs in Redis stored alike (`Q8` or `NOQUANT`): its bytes once, in the graph, with the graph's links. With no option, a set is f32 on KiviDB and `Q8` on Redis: 1.13x Redis's bytes at 128 dimensions, with recall 0.999 against 0.973.
 
 ### Inspection and traversal
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `VINFO` | `VINFO key` | Return metadata: `vector-dim`, `vector-count`, `quant-type` (`f32`, `int8` or `bin`, as the set stores its vectors), `index-type`, `max-level` |
-| `VLINKS` | `VLINKS key element [WITHSCORES]` | Return nearest neighbours of an element (up to 16) as a single-layer array; approximated via brute-force cosine similarity |
+| `VINFO` | `VINFO key` | Redis's fields, in its order (a map in RESP3): `quant-type` (`f32`, `int8` or `bin`, as the set stores its vectors), `hnsw-m`, `vector-dim`, `projection-input-dim` (always 0), `size`, `max-level` (the graph's top layer; 0 with no graph), `attributes-count`, `vset-uid`, `hnsw-max-node-uid` (graph node slots used so far); then KiviDB's `vector-count` (the size again), `index-type` (`HNSW` when a `VSIM` at the default `EF` searches the set's graph, `FLAT` when it scans: a set under 4,096 elements, one whose graph is being made, or one too small for `EF` 100) and `graph-state` (`none`, `building`, `ready`, or `failed` when the graph's build failed three times: `VSIM` then scans the set) |
+| `VLINKS` | `VLINKS key element [WITHSCORES]` | The element's links in the set's graph, one array per layer, the top layer first, as Redis replies; with `WITHSCORES` each neighbour's similarity beside it (a map in RESP3). A set with no graph (under 4,096 elements, or one being made), or an element not linked yet, gives one layer: its nearest `2 * M` elements, what layer 0 holds. Anything after `WITHSCORES` is a wrong number of arguments, as in Redis |
 | `VRANDMEMBER` | `VRANDMEMBER key [count]` | Return random elements; positive count returns distinct elements up to set size; negative count returns `\|count\|` elements with repetition allowed |
 | `VRANGE` | `VRANGE key start end [count]` | Return elements in lexicographical range of element names; bounds follow ZRANGEBYLEX syntax: `[inclusive`, `(exclusive`, `-` for start, `+` for end |
 
@@ -518,7 +590,10 @@ Sorted set commands operate on sets of unique strings ordered by a floating-poin
 | `BZPOPMAX` | `BZPOPMAX key [key ...] timeout` | Blocking ZPOPMAX; blocks until a member is available |
 | `ZMPOP` | `ZMPOP numkeys key [key ...] MIN\|MAX [COUNT count]` | Pop from first non-empty sorted set |
 | `BZMPOP` | `BZMPOP timeout numkeys key [key ...] MIN\|MAX [COUNT count]` | Blocking ZMPOP |
-| `ZRANDMEMBER` | `ZRANDMEMBER key [count [WITHSCORES]]` | Return random members; positive count = distinct, negative = with repetition |
+| `ZMOVE` | `ZMOVE source destination <MIN \| MAX \| BYSCORE min max> [COUNT count]` | Move members from one sorted set to another in one atomic step (Redis 8.12). `MIN` takes the lowest scores first and `MAX` the highest, one member unless `COUNT` says more; `BYSCORE` takes the members in a score range, in ascending order. A member the destination already holds gets the source's score. Returns an array of `[member, score]` pairs, or a null array when nothing moved |
+| `BZMOVE` | `BZMOVE source destination <MIN \| MAX> timeout [COUNT count]` | Blocking `ZMOVE`: waits until the source has a member. Reaches replicas and the AOF as the `ZMOVE` that served it |
+| `ZMOVEMEMBER` | `ZMOVEMEMBER source destination [NX \| XX] MEMBERS numMembers member [member ...]` | Move the named members, in argument order, each once, those the source holds. `NX` leaves members the destination holds where they are; `XX` moves only members the destination holds |
+| `ZRANDMEMBER` | `ZRANDMEMBER key [count [WITHSCORES]]` | Return random members; positive count = distinct, negative = with repetition; a count of the size or more returns all members, highest score first. Walks the member table up to the last member it picks (no index by position yet), so it costs more the bigger the set |
 | `ZSCAN` | `ZSCAN key cursor [MATCH pattern] [COUNT count] [NOSCORES]` | Cursor-based iteration over members and scores; `NOSCORES` returns members only. Cursors are stable positions, as for `SCAN` |
 | `ZDIFF` | `ZDIFF numkeys key [key ...] [WITHSCORES]` | Return members in first set not in subsequent sets |
 | `ZDIFFSTORE` | `ZDIFFSTORE destination numkeys key [key ...]` | Store ZDIFF result |
@@ -543,6 +618,7 @@ Bitmap commands operate on strings as arrays of bits. Bitmaps are not a separate
 | `SETBIT` | `SETBIT key offset value` | Set or clear the bit at `offset`; auto-extends the string with zero bytes if needed; returns the old bit value; AOF-logged |
 | `BITCOUNT` | `BITCOUNT key [start end [BYTE \| BIT]]` | Count the number of set bits; without range counts the whole string; `BYTE` mode (default) treats start/end as byte indices; `BIT` mode treats them as bit indices; negative indices count from the end |
 | `BITPOS` | `BITPOS key bit [start [end [BYTE \| BIT]]]` | Find the position of the first set (1) or clear (0) bit; returns -1 if not found; for clear-bit search with no explicit end, returns the first bit past the string |
+| `BITRANGEINTARRAY` | `BITRANGEINTARRAY key start end [BYTE \| BIT] [LIMIT count] [ZEROS]` | The offsets of the set bits in the range, or of the clear bits with `ZEROS` (Redis 8.12); the range is read as `BITPOS` reads one with an explicit end and cut to the string, so an empty string or a range past its end gives none; `LIMIT` stops after that many offsets, in `BYTE` units at the end of the byte, and `LIMIT 0` gives none |
 | `BITOP` | `BITOP <AND \| OR \| XOR \| NOT> destkey key [key ...]` | Perform a bitwise operation across one or more source keys and store the result at `destkey`; shorter strings are zero-padded; `NOT` requires exactly one source key; returns the length of the destination string in bytes; AOF-logged |
 | `BITFIELD` | `BITFIELD key [GET encoding offset] [OVERFLOW <WRAP \| SAT \| FAIL>] [SET encoding offset value] [INCRBY encoding offset increment] [...]` | Perform arbitrary bitfield integer operations in a single call; encoding is `u<n>` for unsigned or `i<n>` for signed where n is the bit width (1–63 for unsigned, 1–64 for signed); `SET` returns the old value; `INCRBY` returns the new value; `OVERFLOW` controls wrap-around behaviour for the subsequent operations; multiple subcommands return an array of results; AOF-logged |
 | `BITFIELD_RO` | `BITFIELD_RO key [GET encoding offset [GET encoding offset ...]]` | Read-only variant of `BITFIELD`; only `GET` subcommands are accepted |
@@ -659,16 +735,16 @@ KiviDB implements the RedisTimeSeries command surface. Time series are stored na
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `TS.CREATE` | `TS.CREATE key [RETENTION ms] [ENCODING COMPRESSED\|UNCOMPRESSED] [CHUNK_SIZE size] [DUPLICATE_POLICY BLOCK\|FIRST\|LAST\|MIN\|MAX\|SUM] [LABELS label value ...]` | Create a new time series. ENCODING is accepted but ignored — storage is always BTreeMap. `CHUNK_SIZE` is a multiple of 8 from 48 to 1048576; it is reported by `TS.INFO`. Without `DUPLICATE_POLICY`, a series (made here or by `TS.ADD`) takes `ts-duplicate-policy`: `last` unless set; RedisTimeSeries's default is `block`. See [Time series options](#time-series-options) |
-| `TS.ALTER` | `TS.ALTER key [RETENTION ms] [CHUNK_SIZE size] [DUPLICATE_POLICY policy] [LABELS label value ...]` | Update retention, chunk size, duplicate policy, or labels; what is given is set, `RETENTION 0` and `LABELS` with no pairs too. Updating labels atomically rebuilds the label index |
+| `TS.CREATE` | `TS.CREATE key [RETENTION ms] [ENCODING COMPRESSED\|UNCOMPRESSED] [CHUNK_SIZE size] [DUPLICATE_POLICY BLOCK\|FIRST\|LAST\|MIN\|MAX\|SUM] [IGNORE maxTimeDiff maxValDiff] [LABELS label value ...]` | Create a new time series. ENCODING is accepted but ignored — storage is always BTreeMap. `CHUNK_SIZE` is a multiple of 8 from 48 to 1048576; it is reported by `TS.INFO`. Without `DUPLICATE_POLICY`, a series (made here or by `TS.ADD`) takes `ts-duplicate-policy`: `last` unless set; RedisTimeSeries's default is `block`. `IGNORE` suppresses duplicate/near-duplicate samples within the given time and value thresholds. See [Time series options](#time-series-options) |
+| `TS.ALTER` | `TS.ALTER key [RETENTION ms] [CHUNK_SIZE size] [DUPLICATE_POLICY policy] [IGNORE maxTimeDiff maxValDiff] [LABELS label value ...]` | Update retention, chunk size, duplicate policy, ignore thresholds, or labels; what is given is set, `RETENTION 0` and `LABELS` with no pairs too. Updating labels atomically rebuilds the label index |
 | `TS.DEL` | `TS.DEL key fromTimestamp toTimestamp` | Delete all samples in the inclusive timestamp range. Returns the count of deleted samples |
 
 ### Adding samples
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `TS.ADD` | `TS.ADD key timestamp value [RETENTION ms] [ENCODING ...] [CHUNK_SIZE size] [DUPLICATE_POLICY policy] [ON_DUPLICATE policy] [LABELS label value ...]` | Append a sample. Use `*` for current time. Auto-creates the key if absent, with the options given. `ON_DUPLICATE` is the policy for this sample alone; KiviDB's older `ON DUPLICATE policy`, and `DUPLICATE_POLICY`, make it the series' own. A sample the policy refuses changes nothing. Returns the stored timestamp |
-| `TS.MADD` | `TS.MADD key timestamp value [key timestamp value ...]` | Append samples to one or more series in a single call. Auto-creates missing series. Returns an array of stored timestamps |
+| `TS.ADD` | `TS.ADD key timestamp value [RETENTION ms] [ENCODING ...] [CHUNK_SIZE size] [DUPLICATE_POLICY policy] [ON_DUPLICATE policy] [IGNORE maxTimeDiff maxValDiff] [LABELS label value ...]` | Append a sample. Use `*` for current time. Auto-creates the key if absent, with the options given. `ON_DUPLICATE` is the policy for this sample alone; KiviDB's older `ON DUPLICATE policy`, and `DUPLICATE_POLICY`, make it the series' own. `IGNORE` suppresses duplicate/near-duplicate samples within the thresholds; an ignored sample is not stored, replies with the series' last timestamp, and changes nothing. A sample the policy refuses changes nothing. Returns the stored timestamp |
+| `TS.MADD` | `TS.MADD key timestamp value [key timestamp value ...]` | Append samples to one or more series in a single call. Auto-creates missing series. Applies each series' duplicate policy and IGNORE settings. Returns an array of stored timestamps |
 | `TS.INCRBY` | `TS.INCRBY key value [TIMESTAMP timestamp] [RETENTION ms] [CHUNK_SIZE size] [DUPLICATE_POLICY policy] [LABELS label value ...]` | Add a new sample equal to the last sample's value plus the given increment, at or after the last one, replacing its value at the same timestamp. Creates the series at 0 if absent, with the options given; an existing series keeps its own. Trims to the retention |
 | `TS.DECRBY` | `TS.DECRBY key value [TIMESTAMP timestamp] [RETENTION ms] [CHUNK_SIZE size] [DUPLICATE_POLICY policy] [LABELS label value ...]` | Add a new sample equal to the last sample's value minus the given decrement; as `TS.INCRBY` |
 
@@ -676,7 +752,9 @@ KiviDB implements the RedisTimeSeries command surface. Time series are stored na
 
 - `CHUNK SIZE size`, `ON DUPLICATE policy` and `DUPLICATE POLICY policy`, KiviDB's spellings before 1.2.1, are still accepted.
 - A word that is no option is passed over, and the options after it are read, as in RedisTimeSeries.
-- `IGNORE` is refused: KiviDB does not support it.
+- A sample time of `-0` is refused by `TS.ADD`, `TS.MADD`, `TS.INCRBY` and `TS.DECRBY`, as RedisTimeSeries refuses it.
+- A series keeps its labels in the order they were given; `TS.INFO`, `TS.MGET`, `TS.MRANGE` and `TS.MREVRANGE` list them so. Over RESP2 `TS.GET`, `TS.RANGE`, `TS.MGET`, `TS.MRANGE` and their `REV` forms write a value as RedisTimeSeries writes it (`1E-1` for a value below 1, `Infinity` for an infinite sum); RESP3 replies are not affected.
+- `IGNORE maxTimeDiff maxValDiff` suppresses samples within `maxTimeDiff` (ms) and `maxValDiff` of the last sample when duplicate policy is `LAST` (or when `ON_DUPLICATE LAST` is specified). An ignored sample is not stored, does not feed replicas or the AOF, and replies with the series' last timestamp. Only a timestamp at or after the last stored sample qualifies for ignore filtering (an older timestamp is never ignored). `TS.ADD` to an existing series does not override the series' configured `IGNORE` settings. `TS.MADD` applies each series' own `IGNORE` settings. `TS.INCRBY` / `TS.DECRBY` do not run the filter. `ts-ignore-max-time-diff` and `ts-ignore-max-val-diff` are accepted and do nothing yet: a series made without `IGNORE` has none (both 0), where RedisTimeSeries gives it these settings.
 - A `LABELS` list ends at the next option's name (`ON`, `CHUNK` and `DUPLICATE` only when followed by their second word). RedisTimeSeries takes every word after `LABELS` as a label, and finds options anywhere: its `LABELS a b RETENTION 5` has the labels `a=b` and `RETENTION=5` and a retention of 5; KiviDB's has the label `a=b` and a retention of 5.
 
 ### Querying
@@ -794,6 +872,239 @@ make or grow may take; replication, the AOF and loads are not held to it.
 
 ---
 
+## Count-min sketch commands (CMS.*)
+
+Count-min sketches, as Redis 8 has them built in (formerly RedisBloom). A
+sketch is `depth` rows of `width` 32-bit counters; an item's count is the
+least of its counter in each row, never below what was added to it. Replies
+and errors are Redis 8.10's, in RESP2 and RESP3, and so are the counts: items
+are placed as Redis places them, so even counters items share agree with
+Redis's. A sketch moved from Redis (an RDB file, a full sync from a Redis
+master, `RESTORE`/`MIGRATE`) answers as it did there, and `DUMP` gives what
+Redis can `RESTORE`. `TYPE` is `CMSk-TYPE`; the ACL category is `@cms`.
+
+| Command | Syntax | Notes |
+|---------|--------|-------|
+| `CMS.INITBYDIM` | `CMS.INITBYDIM key width depth` | Make an empty sketch. `CMS: key already exists` for a key of any type |
+| `CMS.INITBYPROB` | `CMS.INITBYPROB key error probability` | Width `ceil(2 / error)`, depth `ceil(log10(probability) / log10(0.5))`, as Redis sizes them; both in (0, 1) |
+| `CMS.INCRBY` | `CMS.INCRBY key item increment [item increment ...]` | One reply per item: its count after the increment. A counter stops at 2^32 − 1; an item whose count reaches it is answered `CMS: INCRBY overflow` |
+| `CMS.QUERY` | `CMS.QUERY key item [item ...]` | One count per item |
+| `CMS.MERGE` | `CMS.MERGE destination numKeys source [source ...] [WEIGHTS weight [weight ...]]` | The destination (which must exist, and have the sources' width and depth) becomes the weighted sum of the sources; `CMS: MERGE overflow`, changing nothing, if a counter would be below 0 or above 2^32 − 1 |
+| `CMS.INFO` | `CMS.INFO key` | `width`, `depth` and `count` (the total added, which wraps as Redis's does); a map in RESP3 |
+
+### Differences from Redis
+
+- `COPY` copies a sketch; Redis refuses it.
+- Size limits: a sketch has at most 134,217,728 counters (512 MiB) and 65,536
+  rows. `CMS.INITBYDIM` and `CMS.INITBYPROB` over them answer `CMS: sketch is
+  too large (at most 134217728 counters and 65536 rows)`; a snapshot, RDB
+  file or `RESTORE` payload with a larger sketch is refused. Redis has no
+  limit. The limits are fixed, so a replica or a restart never refuses what
+  a master made.
+- Per-command limits: `CMS.INCRBY` and `CMS.QUERY` may visit at most 250,000
+  counters (items × depth: some 35,000 items in a sketch of depth 7), and
+  `CMS.MERGE` read at most 8,388,608 (sources × width × depth: two sources of
+  4,194,304 counters), so that no command takes more than some tens of
+  milliseconds. A command over its limit is refused before it starts, with
+  `CMS: command reached the per-command limit; send fewer items per
+  command`, and changes nothing. Replication and the AOF are not held to
+  them.
+- Under `maxmemory`, a client's `CMS.INITBYDIM`, `CMS.INITBYPROB`,
+  `CMS.MERGE` or `CMS.INCRBY` (which copies counters a snapshot or a copy
+  shares) that would allocate more than is left evicts first under the
+  policy, before it takes its keys, and is refused with `OOM ...` only if
+  that is not enough.
+- `CMS.MERGE` names its sources as keys (as `ZUNIONSTORE` does), so ACL key
+  patterns cover them and, in cluster mode, they must be in the
+  destination's slot. Redis's `COMMAND INFO` names only the destination.
+  It needs read permission on its sources and write permission on its
+  destination; Redis checks only the destination, and lets read or write
+  permission do.
+- `DUMP` payloads carry RDB version 9, so every Redis since 6.0 can
+  `RESTORE` them; the value is as Redis 8.10 writes it.
+
+---
+
+## Top-K commands (TOPK.*)
+
+Top-K sketches, as Redis 8 has them built in (formerly RedisBloom): the `k`
+items seen most often, kept by a HeavyKeeper sketch (`depth` rows of `width`
+buckets, each a fingerprint and a count, a bucket of another item decaying
+with probability `decay^count`) and a heap of the `k` largest. Replies and
+errors are Redis 8.10's, in RESP2 and RESP3. With a decay of 1 nothing is left
+to chance and every answer is Redis's; with a decay below 1, chance decides
+which bucket decays, and KiviDB draws it from a generator each sketch keeps,
+so answers are as good as Redis's (the same heavy hitters, within the same
+error) but not bit for bit the same. A sketch moved from Redis (an RDB file, a
+full sync from a Redis master, `RESTORE`/`MIGRATE`) answers as it did there,
+and `DUMP` gives what Redis can `RESTORE`. `TYPE` is `TopK-TYPE`; the ACL
+category is `@topk`.
+
+| `TOPK.RESERVE` | `TOPK.RESERVE key topk [width depth decay]` | Width 8, depth 7, decay 0.9 unless given; decay in (0, 1]. `TopK: key already exists` for a key of any type |
+| `TOPK.ADD` | `TOPK.ADD key item [item ...]` | For each item, the item it pushed out of the top k, or nil |
+| `TOPK.INCRBY` | `TOPK.INCRBY key item increment [item increment ...]` | Increments 0 to 100,000. Items are taken in order; one with a bad increment, and every one after it, is answered with the error |
+| `TOPK.QUERY` | `TOPK.QUERY key item [item ...]` | Whether each item is among the k kept (`#t`/`#f` in RESP3) |
+| `TOPK.COUNT` | `TOPK.COUNT key item [item ...]` | Each item's count in its buckets; 0, as in Redis, for an item kept whose buckets count less than the least kept |
+| `TOPK.LIST` | `TOPK.LIST key [WITHCOUNT]` | The items kept, the largest count first (those counted 0 left out) |
+| `TOPK.INFO` | `TOPK.INFO key` | `k`, `width`, `depth` and `decay`; a map in RESP3 |
+
+The commands go to replicas and the AOF as they came: each sketch draws its
+chances from its own generator, saved with it, so a replica (one that attaches
+late too: a full sync carries the generator), an AOF replay and a restart make
+the master's choices and end with its sketch. `DUMP` writes Redis's format,
+which has no place for the generator: a sketch restored from a `DUMP` payload
+(`RESTORE`, and so `MIGRATE` and the move of a slot in cluster mode) starts
+its generator afresh, as a new sketch's starts. From then on, below a decay of
+1, it does not make the choices the original would have made, only choices as
+good; its replicas still end with its sketch. `COPY` keeps the generator. A
+count past 2^32 − 1 wraps, in the buckets and the heap, as Redis's does.
+
+
+- With a decay below 1, the chances are KiviDB's (see above), not Redis's.
+- Items are binary-safe: Redis cuts an item at its first zero byte when it
+  names it in a reply.
+- A `TOPK.INCRBY` with a bad increment before its last item is answered in
+  full (that item and those after it with the error); Redis stops its reply
+  part way, and the client waits for the rest.
+- Size limits: `k` at most 65,536, at most 67,108,864 buckets (512 MiB) and
+  65,536 rows. `TOPK.RESERVE` over them answers `TopK: sketch is too large
+  (at most k 65536, 67108864 buckets and 65536 rows)`; a snapshot, RDB file
+  or `RESTORE` payload with a larger sketch is refused. Redis has no limit.
+- Per-command limit: a `TOPK.ADD` or `TOPK.INCRBY` may cost at most
+  8,000,000 steps, an item costing its rows times 64 more than its
+  increment, plus a sixteenth of `k` (some 17,000 items of `TOPK.ADD` at the
+  default size, or eleven increments of 100,000 at depth 7), so that no
+  command takes more than some tens of milliseconds; `TOPK.QUERY` and
+  `TOPK.COUNT` likewise (an item costing one plus a sixteenth of `k`). A
+  command over it is refused before it starts, with `TopK: command reached
+  the per-command limit; send fewer items per command`. Replication and the
+  AOF are not held to it.
+- Under `maxmemory`, a client's `TOPK.RESERVE` that would allocate more than is
+  left, or `TOPK.ADD` or `TOPK.INCRBY` that would copy what a snapshot or a
+  copy shares, evicts first under the policy, before it takes its key, and is
+  refused with `OOM ...` only if that is not enough.
+
+
+## Cuckoo filter commands (CF.*)
+
+Cuckoo filters, as Redis 8 has them built in (formerly RedisBloom): set
+membership with deletes. A filter is a chain of sub-filters of buckets of
+one-byte fingerprints; an item that finds no room is kicked about up to
+`MAXITERATIONS` times, and then a sub-filter `EXPANSION` times larger is added.
+Filters are laid out byte for byte as Redis lays them out, so replies are Redis
+8.10's in RESP2 and RESP3, `CF.SCANDUMP` and `DUMP` give what Redis can load,
+and a filter moved from Redis (an RDB file, a full sync from a Redis master,
+`RESTORE`/`MIGRATE`, `CF.LOADCHUNK`) answers as it did there. `TYPE` is
+`MBbloomCF`; the ACL category is `@cuckoo`.
+
+| `CF.RESERVE` | `CF.RESERVE key capacity [BUCKETSIZE bucketsize] [MAXITERATIONS maxiterations] [EXPANSION expansion]` | Buckets `capacity / bucketsize` rounded up to a power of two; capacity at least twice the bucket size; expansion rounded up to a power of two, 0 for a filter that does not grow. Defaults from the `cf-*` settings |
+| `CF.ADD` | `CF.ADD key item` | Makes the filter with the `cf-*` settings if the key is missing. `Filter is full` when it cannot grow |
+| `CF.ADDNX` | `CF.ADDNX key item` | `0` if the item may be there already |
+| `CF.INSERT` | `CF.INSERT key [CAPACITY capacity] [NOCREATE] ITEMS item [item ...]` | One reply per item: `1`, or `-1` for one there was no room for. Keywords are taken by their first letter, as Redis takes them |
+| `CF.INSERTNX` | `CF.INSERTNX key [CAPACITY capacity] [NOCREATE] ITEMS item [item ...]` | `0` for an item that may be there |
+| `CF.EXISTS` | `CF.EXISTS key item` | `0` for a missing key, and for a key of another type, as in Redis |
+| `CF.MEXISTS` | `CF.MEXISTS key item [item ...]` | One reply per item |
+| `CF.COUNT` | `CF.COUNT key item` | How many times its fingerprint is in its buckets |
+| `CF.DEL` | `CF.DEL key item` | Deletes one copy; once deletes are over a tenth of the items, newer sub-filters' fingerprints are moved into older ones |
+| `CF.COMPACT` | `CF.COMPACT key` | Moves fingerprints down into older sub-filters and frees the emptied newest ones |
+| `CF.SCANDUMP` | `CF.SCANDUMP key iterator` | Iterator 0 gives the header, then chunks of at most 16 MiB; `[0, nil]` is the end, and the whole answer for a filter with no items |
+| `CF.LOADCHUNK` | `CF.LOADCHUNK key iterator data` | Restore, in order, the chunks `CF.SCANDUMP` gave (from KiviDB or Redis) |
+| `CF.INFO` | `CF.INFO key` | Redis's fields; a map in RESP3 |
+| `CF.DEBUG` | `CF.DEBUG key` | One line of the filter's parameters |
+
+Settings (`CONFIG SET`, the config file), with Redis's ranges: `cf-bucket-size`
+(2), `cf-initial-size` (1024), `cf-expansion-factor` (1), `cf-max-iterations`
+(20) and `cf-max-expansions` (32). A filter a command makes for want of one, or
+a `CF.RESERVE` that took a setting, is sent to replicas and the AOF as a
+`CF.RESERVE` naming every parameter, so a replica or a replay with other
+settings makes the same filter. As in Redis, a client's add to a filter of
+`cf-max-expansions` sub-filters or more is refused with `Maximum expansions
+reached`, and `BUCKETSIZE` is bounded by half of `cf-initial-size`.
+
+
+- `COPY` copies a filter; Redis refuses it.
+- Size limits: at most 1 GiB in all a filter's sub-filters, and 99 of them,
+  made, grown or loaded (`ERR filter is too large`). Redis has no limit on the
+  bytes.
+- Per-command limit: a `CF.INSERT`, `CF.INSERTNX` or `CF.MEXISTS` of many items
+  may cost at most 8,000,000 steps (each item: its buckets in every
+  sub-filter, and the kicks an add may take), reckoned before it starts; over
+  it, `ERR command reached the per-command limit for Cuckoo filters; send fewer
+  items per command`, and nothing is done. Replication and the AOF are not
+  held to it.
+- With `cf-max-expansions` 1, Redis makes a missing filter, refuses the add and
+  keeps the filter; KiviDB refuses it without making the filter.
+- `CF.SCANDUMP` of a sub-filter over 16 MiB gives it in 16 MiB pieces, each
+  from where the last ended (and `CF.LOADCHUNK` puts each back there); Redis
+  gives the same first 16 MiB for every piece. Chunks of smaller sub-filters
+  are Redis's.
+- A compaction (`CF.COMPACT`, or the one a `CF.DEL` starts when deletes pass a
+  tenth of the items) does at most 15,000,000 steps, some 25 ms: a slot of a
+  newer sub-filter is one, and a fingerprint in it the older sub-filters'
+  slots it may look at. One that would go further stops where it is, keeping
+  its newest sub-filter, and `CF.COMPACT` answers `OK`; it is the same on a
+  replica and in a replay. Filters of some hundreds of thousands of
+  fingerprints compact whole, as in Redis; Redis's compaction has no limit.
+- Under `maxmemory`, a client's command that would allocate more than is left
+  evicts first under the policy, before it takes its key, and is refused with
+  `OOM ...` only if that is not enough.
+- `DUMP` payloads carry RDB version 9, so every Redis since 6.0 can `RESTORE`
+  them; the value is as Redis 8.10 writes it.
+
+
+## t-digest commands (TDIGEST.*)
+
+t-digests, as Redis 8 has them built in (formerly RedisBloom): quantiles,
+ranks and CDFs of a stream of numbers in bounded space. Replies and errors are
+Redis 8.10's in RESP2 and RESP3 (doubles as bulk strings in RESP2; `nan`, `inf`
+and `-inf` as Redis spells them). The numbers are approximations within the
+same bounds as Redis's, not bit for bit the same: KiviDB's digest is the
+published merging digest (Dunning and Ertl), written from the paper. Where
+nothing is approximated (few enough values that each is its own centroid) the
+answers are Redis's. `TYPE` is `TDIS-TYPE`; the ACL category is `@tdigest`.
+
+| `TDIGEST.CREATE` | `TDIGEST.CREATE key [COMPRESSION compression]` | Compression 100 unless given; capacity `6 × compression + 10` centroids, as in Redis |
+| `TDIGEST.ADD` | `TDIGEST.ADD key value [value ...]` | Every value is read before any is added; finite values only |
+| `TDIGEST.MERGE` | `TDIGEST.MERGE destination numkeys source [source ...] [COMPRESSION compression] [OVERRIDE]` | The destination becomes a digest of the compression given (else its own, else the largest of the sources') holding its values (unless `OVERRIDE`) and the sources' |
+| `TDIGEST.RESET` | `TDIGEST.RESET key` | Empties it, keeping its compression |
+| `TDIGEST.QUANTILE` | `TDIGEST.QUANTILE key quantile [quantile ...]` | `nan` for an empty digest |
+| `TDIGEST.CDF` | `TDIGEST.CDF key value [value ...]` | |
+| `TDIGEST.RANK` / `TDIGEST.REVRANK` | `TDIGEST.RANK key value [value ...]` | `-1` past the low (high) end, the count past the other, `-2` for an empty digest |
+| `TDIGEST.BYRANK` / `TDIGEST.BYREVRANK` | `TDIGEST.BYRANK key rank [rank ...]` | `inf` (`-inf`) past the last rank |
+| `TDIGEST.MIN` / `TDIGEST.MAX` | `TDIGEST.MIN key` | Exact |
+| `TDIGEST.TRIMMED_MEAN` | `TDIGEST.TRIMMED_MEAN key low_cut_quantile high_cut_quantile` | The mean of the values from `floor(low · n)` to `ceil(high · n)`, as Redis takes them |
+| `TDIGEST.INFO` | `TDIGEST.INFO key` | Redis's fields; a map in RESP3 |
+
+
+- Answers are approximations within the same bounds as Redis's, not bit for
+  bit the same: on streams of 200,000 values at compression 100, KiviDB's
+  quantiles were closer to the true ones than Redis's at every quantile from
+  0.1 to 0.9 measured (1.4 to 80 times), Redis's closer at 0.001 and 0.999 (see
+  `scripts/checks/sketch/tdigest/README.md`).
+- A query never changes a digest (Redis merges its unmerged centroids first),
+  so that a replica, which sees no queries, keeps the master's digest byte for
+  byte. `TDIGEST.INFO`'s merged and unmerged node counts, their weights and
+  its count of compressions can differ from Redis's for that.
+- A compression below 5 sizes centroids as 5 does.
+- Size limit: a compression of at most 100,000 (`ERR T-Digest: compression
+  parameter is too large (at most 100000)`); Redis takes more.
+- Per-command limits, so that no command takes more than some tens of
+  milliseconds: a query of many values may cost at most 4,000,000 steps
+  (values times centroids: some 11,000 quantiles of a digest of compression
+  100), and a merge may read at most 600,010 centroids (one full digest of
+  the largest compression, or a thousand of compression 100), checked before
+  it starts: `ERR T-Digest: command reached the per-command limit; send fewer
+  values per command`. Replication and the AOF are not held to them.
+- `TDIGEST.MERGE` needs read permission on its sources and write permission
+  on its destination; Redis lets read permission on the destination do.
+- Under `maxmemory`, a client's `TDIGEST.CREATE` or `TDIGEST.MERGE` that would
+  allocate more than is left evicts first under the policy, before it takes
+  its keys, and is refused with `OOM ...` only if that is not enough.
+- `DUMP`, `RESTORE` and `MIGRATE` use KiviDB's own payload: Redis's payloads
+  and RDB values of t-digests are refused, and Redis cannot restore KiviDB's.
+- `COPY` copies a digest; Redis refuses it.
+
+
 ## Pub/Sub commands
 
 KiviDB implements the full Redis Pub/Sub command surface including regular channels, glob-pattern subscriptions, and Redis 7.0 shard channels. Every subscribed connection has one queue: a publish appends to the queue of each subscriber, and the connection's own task writes it out. A subscriber therefore sees messages in the order they were published, across all of its channels and patterns, and none is ever dropped from the middle — a subscriber that falls more than 32 MB behind, or stays more than 8 MB behind for 60 seconds, is disconnected instead (Redis's `client-output-buffer-limit pubsub 32mb 8mb 60`). A publish with no subscribers takes no lock.
@@ -879,12 +1190,12 @@ Shard channel message (SSUBSCRIBE / SPUBLISH):
 | `TIME` | `TIME` | Return `[unix_seconds, microseconds_within_second]` as two bulk strings; uses real wall clock |
 | `HELLO` | `HELLO [protover [AUTH username password] [SETNAME clientname]]` | Switch the connection to RESP2 or RESP3 and return the server's details (`server`, `version`, `proto`, `id`, `mode`, `role`, `modules`) — a map under RESP3. `server` and `version` are the Redis release KiviDB follows (`redis`, `8.10.0`), as `INFO`'s `redis_version`; KiviDB's own release follows them as `kividb_version`, as in `INFO`. `AUTH` and `SETNAME` apply before the reply. Unauthenticated, when a password is required, it is `NOAUTH` |
 | `LOLWUT` | `LOLWUT [VERSION version]` | Return ASCII art and the server version |
-| `INFO` | `INFO [section [section ...]]` | Return server info; sections include `server`, `keyspace`, `replication`, `errorstats` (per-error reply counters), `all`, etc. `INFO commandstats` has, for each command that has been called, `calls`, `usec`, `usec_per_call`, `rejected_calls` and `failed_calls`, and the Redis 8.8 slowlog fields `slowlog_count`, `slowlog_time_ms_sum` and `slowlog_time_ms_max`. `INFO memory` reports `used_memory` (allocated bytes — what `maxmemory` is compared with), `used_memory_rss`, `maxmemory_policy`, the slabs of string values (`value_slab_bytes`, and `value_slab_live_bytes` in them), `allocator_trims` (times free memory was given back to the system after a large delete, once the server was idle; `allocator-give-back no` turns that off) and `allocator_trims_skipped_busy` (times it was put off because the server was busy), and active defrag's `active_defrag_running`, `active_defrag_hits` (values moved), `active_defrag_misses` (left, being held), `active_defrag_panics` (passes that panicked: each panic is caught and logged at `ERROR` with its file and line, the slabs the pass was emptying are put back in use, and the next pass comes 1, 2, 4, then 8 seconds later) and `active_defrag_disabled_by_panics` (1 once 5 passes in a row have panicked with none ending between them: active defrag has then turned itself off, `CONFIG GET activedefrag` says `no`, and `CONFIG SET activedefrag yes` sent while it is off turns it back on and sets this to 0; sent while it is on, it changes nothing. It is not kept across a restart: after a `CONFIG REWRITE`, which writes `activedefrag no` then, the server starts with active defrag off and this at 0, and the `ERROR` line "active defrag turned itself off" in the log says why); `INFO stats` reports `evicted_keys` |
+| `INFO` | `INFO [section [section ...]]` | Return server info; sections include `server`, `keyspace`, `replication`, `errorstats` (per-error reply counters), `all`, etc. `INFO memory` has `value_slab_full_free_bytes` (the free blocks of the slabs too full to be used for blocks again) and `active_defrag_passes`, `active_defrag_slabs_emptied`, `active_defrag_last_pass_ms` beside the other `active_defrag_*` fields (see docs/CONFIGURATION.md, "Active defrag"). `INFO commandstats` has, for each command that has been called, `calls`, `usec`, `usec_per_call`, `rejected_calls` and `failed_calls`, and the Redis 8.8 slowlog fields `slowlog_count`, `slowlog_time_ms_sum` and `slowlog_time_ms_max`. `INFO memory` reports `used_memory` (allocated bytes — what `maxmemory` is compared with), `used_memory_rss`, `maxmemory_policy`, the slabs of string values (`value_slab_bytes`, and `value_slab_live_bytes` in them), `allocator_trims` (times free memory was given back to the system, once the server was idle, after a large delete or once RSS had grown far above `used_memory`, as on a replica that has applied a heavy stream; `allocator-give-back no` turns that off) and `allocator_trims_skipped_busy` (times it was put off because the server was busy), and active defrag's `active_defrag_running`, `active_defrag_hits` (values moved), `active_defrag_misses` (left, being held), `active_defrag_panics` (passes that panicked: each panic is caught and logged at `ERROR` with its file and line, the slabs the pass was emptying are put back in use, and the next pass comes 1, 2, 4, then 8 seconds later) and `active_defrag_disabled_by_panics` (1 once 5 passes in a row have panicked with none ending between them: active defrag has then turned itself off, `CONFIG GET activedefrag` says `no`, and `CONFIG SET activedefrag yes` sent while it is off turns it back on and sets this to 0; sent while it is on, it changes nothing. It is not kept across a restart: after a `CONFIG REWRITE`, which writes `activedefrag no` then, the server starts with active defrag off and this at 0, and the `ERROR` line "active defrag turned itself off" in the log says why); `INFO stats` reports `evicted_keys`, and, in a build with Lua, how scripts were run: `scripts_run_beside_others`, `scripts_run_alone_*` by reason, `scripts_handed_to_runner`, `scripts_offloaded_to_pool`, and `scripts_alone_runs` and `scripts_in_alone_runs` for the runs of quick scripts that run alone and the takes of the gate in them (see [docs/SCRIPTS.md](docs/SCRIPTS.md#seeing-how-scripts-run)) |
 | `CONFIG GET` | `CONFIG GET parameter [parameter ...]` | Get a configuration parameter; supports `*` for all |
-| `CONFIG SET` | `CONFIG SET param value [param value ...]` | All or nothing: an unknown parameter, a value out of range, a parameter that cannot change at run time or one named twice is an error naming it, and none of the pairs is applied. `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len`, `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `lfu-log-factor`, `lfu-decay-time`, `activedefrag`, `allocator-give-back`, `active-defrag-ignore-bytes`, `active-defrag-threshold-lower`, `active-defrag-cycle-max`, `appendonly`, `loglevel`, `repl-backlog-size`, `repl-backlog-ttl`, `repl-diskless-load`, `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes`, `shutdown-timeout` all apply immediately at runtime without restart |
-| `CONFIG REWRITE` | `CONFIG REWRITE` | Persist the current runtime config to the file the server was started with (default `/etc/kividb/kividb.conf`). A server started without one (the file was not there at startup) replies `ERR The server is running without a config file` and writes nothing, as Redis does. A server that read `/etc/kividb/kividb.conf` only because it is the default path, without `--configfile` naming it, refuses too, and says to start it with `--configfile`. Atomic write via tmpfile-rename. Keeps the file's mode, and its owner when run as root; a new file is `0600`. Redis resets the mode to `0644` less the umask instead |
-| `CONFIG RESETSTAT` | `CONFIG RESETSTAT` | Reset the statistics INFO reports, among them `active_defrag_hits`, `active_defrag_misses` and `active_defrag_panics` (not `active_defrag_disabled_by_panics`, which is a state). Returns OK |
-| `OBJECT ENCODING` | `OBJECT ENCODING key` | The encoding Redis would use for the value, from its size and the `*-max-listpack-*` / `set-max-intset-entries` settings: `int`, `embstr` or `raw` for strings; `listpack` or `quicklist` for lists; `listpack`, `intset` or `hashtable` for sets; `listpack` or `hashtable` for hashes; `listpack` or `skiplist` for sorted sets; `stream`. KiviDB stores each type one way internally; the name is for clients and tests that look at it |
+| `CONFIG SET` | `CONFIG SET param value [param value ...]` | All or nothing: an unknown parameter, a value out of range, a parameter that cannot change at run time or one named twice is an error naming it, and none of the pairs is applied. `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len`, `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `lfu-log-factor`, `lfu-decay-time`, `activedefrag`, `allocator-give-back`, `active-defrag-ignore-bytes`, `active-defrag-threshold-lower`, `active-defrag-cycle-max`, `active-defrag-slab-waste-percent`, `active-defrag-slab-waste-bytes`, `active-defrag-full-slab-free-percent`, `appendonly`, `loglevel`, `repl-backlog-size`, `repl-backlog-ttl`, `repl-diskless-load`, `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes`, `set-max-intset-entries`, `set-max-listpack-entries`, `set-max-listpack-value`, `hash-max-listpack-entries`, `hash-max-listpack-value` (and their `ziplist` names), `shutdown-timeout` all apply immediately at runtime without restart |
+| `CONFIG REWRITE` | `CONFIG REWRITE` | Persist the current runtime config to the file the server was started with (default `/etc/kividb/kividb.conf`). A server started without one (the file was not there at startup) replies `ERR The server is running without a config file` and writes nothing, as Redis does. A server that read `/etc/kividb/kividb.conf` only because it is the default path, without `--configfile` naming it, refuses too, and says to start it with `--configfile`. Atomic write via tmpfile-rename: the new file is synced before it replaces the old one, and the directory after; when the new file cannot be made, the old one is left as it is and the command replies with an error. Writes the current `requirepass`, `masterauth` and `masteruser`, quoted as Redis quotes them (`CONFIG GET` shows the passwords as `**redacted**`), and, when no `aclfile` is set, the ACL users as `user` lines (`default` first, passwords as `#<sha256>`), as Redis does; every value is written quoted where it needs it. Keeps the file's mode, and its owner when run as root; a new file is `0600`. Redis resets the mode to `0644` less the umask instead |
+| `CONFIG RESETSTAT` | `CONFIG RESETSTAT` | Reset the statistics INFO reports, among them `active_defrag_hits`, `active_defrag_misses`, `active_defrag_panics`, `active_defrag_passes` and `active_defrag_slabs_emptied` (not `active_defrag_disabled_by_panics`, which is a state), and the `scripts_*` counts of how scripts were run. Returns OK |
+| `OBJECT ENCODING` | `OBJECT ENCODING key` | The encoding Redis would use for the value, from its size and the `*-max-listpack-*` / `set-max-intset-entries` settings: `int`, `embstr` or `raw` for strings; `listpack` or `quicklist` for lists; `listpack`, `intset` or `hashtable` for sets; `listpack` or `hashtable` for hashes; `listpack` or `skiplist` for sorted sets; `stream`. For a set it is the form KiviDB keeps it in: `intset` for a sorted array of integers (up to `set-max-intset-entries` members, all canonical integers), `listpack` for one block of members (up to `set-max-listpack-entries` members of up to `set-max-listpack-value` bytes), `hashtable` for a table; a set goes from one to the next as members come and never back, as in Redis. For a hash too: `listpack` for one block of fields and values (up to `hash-max-listpack-entries` fields, no field or value longer than `hash-max-listpack-value` bytes), `listpackex` for such a block when a field has a TTL, `hashtable` for a table; never back. For a list too: `listpack` while its elements fit one chunk (up to 64 elements, none longer than 1,024 bytes), `quicklist` for several chunks or once an element longer than 1,024 bytes has made the list keep its elements apart; Redis decides by `list-max-listpack-size` (8 kB) instead, see [COMPATIBILITY](docs/COMPATIBILITY.md). For a sorted set too: `listpack` for one block of members and scores (up to `zset-max-listpack-entries` members of up to `zset-max-listpack-value` bytes), `skiplist` for a table and a tree; never back. KiviDB keeps every other type one way internally; for those the name is for clients and tests that look at it |
 | `OBJECT IDLETIME` | `OBJECT IDLETIME key` | Seconds since the key was last read or written, while an LRU or LRM `maxmemory-policy` is selected; an error under an LFU policy, as in Redis. `0` under the policies that do not go by use (`noeviction`, the random ones, `volatile-ttl`): keys are not watched then |
 | `OBJECT FREQ` | `OBJECT FREQ key` | The key's logarithmic use count (Redis's LFU counter, with `lfu-log-factor` and `lfu-decay-time`) while an LFU `maxmemory-policy` is selected; an error otherwise, as in Redis |
 | `OBJECT REFCOUNT` | `OBJECT REFCOUNT key` | Returns `1` for existing keys; nil for missing |
@@ -894,7 +1205,8 @@ Shard channel message (SSUBSCRIBE / SPUBLISH):
 | `MEMORY MALLOC-STATS` | `MEMORY MALLOC-STATS` | Allocator statistics (minimal) |
 | `MEMORY PURGE` | `MEMORY PURGE` | Ask the allocator to return free memory; replies `OK` |
 | `MEMORY HELP` | `MEMORY HELP` | List the `MEMORY` subcommands |
-| `DEBUG OBJECT` | `DEBUG OBJECT key` | The key's encoding, serialized length and last use, in Redis's order of fields. A key past its time is shown while it is still there, and looking is not a use. `Value at` is `0x0` and `refcount` `1`; `serializedlength` is the length in a `DUMP`, not Redis's RDB; `lru` and `lru_seconds_idle` are 0 unless an LRU or LFU policy (or `key-access-tracking`) is on. `ERR no such key` for a missing key |
+| `DEBUG` access | `--enable-debug-command no\|yes\|local` | `DEBUG` is refused to every client by default (`no`), with Redis's `ERR DEBUG command not allowed. ...`; `yes` allows it; `local` allows it to clients on loopback only. Set at startup, on the command line or in the config file; `CONFIG GET` reports it and `CONFIG SET` refuses it, as in Redis. The ACL is checked first. Start the server with `--enable-debug-command yes` for tools and tests that use the subcommands below |
+| `DEBUG OBJECT` | `DEBUG OBJECT key` | The key's encoding, serialized length and last use, in Redis's order of fields. A key past its time is shown while it is still there, and looking is not a use. `Value at` is `0x0` and `refcount` `1`; `serializedlength` is the length in a `DUMP`, not Redis's RDB; `lru` and `lru_seconds_idle` are 0 unless an LRU or LFU policy (or `key-access-tracking yes`) is on. `ERR no such key` for a missing key |
 | `DEBUG SET-ACTIVE-EXPIRE` | `DEBUG SET-ACTIVE-EXPIRE 0\|1` | Stop or restart the background expiry of keys and hash fields. Keys past their time still go when read. Process-wide, and on again after a restart |
 | `DEBUG PAUSE-CRON` | `DEBUG PAUSE-CRON 0\|1` | Pause or resume the background expiry, as in Redis, where it runs inside the cron |
 | `DEBUG SLEEP` | `DEBUG SLEEP seconds` | Block this connection's worker thread for `seconds` |
@@ -929,7 +1241,7 @@ Shard channel message (SSUBSCRIBE / SPUBLISH):
 | `CLIENT LIST` | `CLIENT LIST [TYPE normal\|master\|replica\|pubsub] [ID id [id ...]] [USER username] [ADDR ip:port] [LADDR ip:port] [SKIPME yes\|no] [MAXAGE seconds]` | Return one line per connection, in Redis's layout (`id`, `addr`, `laddr`, `name`, `age`, `idle`, `flags`, `db`, `sub`, `psub`, `ssub`, `multi`, `watch`, `cmd`, `user`, `redir`, `resp`, `lib-name`, `lib-ver`, …), filtered as asked |
 | `CLIENT KILL` | `CLIENT KILL ip:port \| CLIENT KILL [ID id] [TYPE type] [USER username] [ADDR ip:port] [LADDR ip:port] [SKIPME yes\|no] [MAXAGE seconds]` | Close the matching connections. The old form (`ip:port`) replies `OK` or `ERR No such client`; the filter form replies with the number killed. `SKIPME` defaults to `yes`; with `no` the caller is killed too, after it has been sent the reply. Killed connections get no reply |
 | `CLIENT NO-EVICT` | `CLIENT NO-EVICT ON\|OFF` | Mark or unmark the connection as non-evictable |
-| `CLIENT NO-TOUCH` | `CLIENT NO-TOUCH ON\|OFF` | Accepted; has no effect — key access times are recorded only while an LRU/LFU `maxmemory-policy` is selected, and not per client |
+| `CLIENT NO-TOUCH` | `CLIENT NO-TOUCH ON\|OFF` | This connection's reads record no use of the keys they find, so a key's access time or count does not move for them — except `TOUCH`, which still touches, as in Redis. Its writes count as uses: a key it makes is born used, and, unlike Redis, a key it writes over or changes in place is marked used too; so does a script it runs with `EVAL`, `EVALSHA` or `FCALL` for the keys the script declares (`EVAL_RO`, `EVALSHA_RO` and `FCALL_RO` do not). Shown as the `T` flag in `CLIENT LIST` and `CLIENT INFO`. `RESET` turns it off |
 | `CLIENT PAUSE` | `CLIENT PAUSE timeout [WRITE \| ALL]` | Pause clients for `timeout` milliseconds, until it expires or `CLIENT UNPAUSE`. `ALL` (the default) holds every command but `CLIENT UNPAUSE`; `WRITE` holds anything that may write — writes, `PFCOUNT`, `PUBLISH`, scripts not declared `no-writes`, and an `EXEC` containing any of them. A pause given during another keeps the more restrictive of the two. While writes are paused nothing expires, as in Redis: a read takes a key whose time has passed as gone, but it is deleted, counted in `expired_keys` and announced only once the pause is over, and `RANDOMKEY` may name it rather than answer nil. The same holds during a slot handoff and a manual failover |
 | `CLIENT UNPAUSE` | `CLIENT UNPAUSE` | Release all connections blocked by `CLIENT PAUSE` immediately |
 | `CLIENT CACHING` | `CLIENT CACHING yes\|no` | `yes` is accepted only in `OPTIN` mode and `no` only in `OPTOUT` mode, with Redis's errors otherwise. Set a single-shot opt-in or opt-out flag for the next data read command. In OPTIN mode: `yes` registers the next read for invalidation tracking. In OPTOUT mode: `no` suppresses registration for the next read. The flag is consumed by exactly one data command then cleared. Has no effect outside OPTIN/OPTOUT mode |
@@ -1069,7 +1381,7 @@ in force when `EXEC` runs them.
 - Nesting `MULTI` inside an active transaction returns `ERR MULTI calls can not be nested`
 - `WATCH` inside an active `MULTI` returns an error
 - A write dirties a `WATCH` on any of the keys it names — both keys of `RENAME`, every key of `MSET` — as do `FLUSHDB`, `FLUSHALL`, `SWAPDB` and writes made from scripts
-- In cluster mode a command is routed when it is queued: one for another node's slot is answered with `-MOVED` there and then and the transaction is aborted (`EXEC` replies `-EXECABORT`). At `EXEC` the queued commands are routed again and must all address one slot (`-CROSSSLOT` otherwise). A transaction therefore never runs in part
+- In cluster mode a command is routed when it is queued: one for another node's slot is answered with `-MOVED` there and then and the transaction is aborted (`EXEC` replies `-EXECABORT`). At `EXEC` the whole queue is routed again, once, as one command, with its keys as they are before any of it runs: they must all be in one slot (`-CROSSSLOT` otherwise), and a slot that has moved or is moving answers the `EXEC` itself with `-MOVED`, `-ASK` or `-TRYAGAIN`, and nothing in it runs. Its commands are not routed again as they run, so a transaction never runs in part
 - `EXEC` does not isolate its commands from other clients' reads — see [`docs/EXEC_ATOMICITY.md`](docs/EXEC_ATOMICITY.md)
 
 ---
@@ -1102,16 +1414,25 @@ in the clear, as in Redis: keep the bus on a private network, or turn on
 `tls-cluster` (builds with TLS). A `nodes.conf` that exists but cannot be read is
 fatal at startup rather than silently replaced by a new identity.
 
+Beside `nodes.conf`, a node keeps, in the same directory and named after it:
+`<cluster-config-file>.handovers` (a slot handover from this node under
+way), `.followed-imports` (the imports into its master it knew of),
+`.not-held` (a replica: the slots of its master it does not hold yet, and
+the epoch of the newest claim of its master it read) and `.came-at` (when
+each slot came to its owner, which votes are decided on). Each is written,
+synced, before the `nodes.conf` save it belongs with (`.came-at`: see "When a
+slot came to its master").
+
 A cluster node has one keyspace: `SELECT` of any database but 0 is refused.
 
 | Command | Syntax | Notes |
 |---|---|---|
 | `CLUSTER INFO` | `CLUSTER INFO` | Cluster state, slot counts, known nodes, current/my epoch, gossip stats. |
 | `CLUSTER MYID` | `CLUSTER MYID` | Returns this node's 40-hex ID. Stable across restarts. Refused on a server that is not a cluster node (`ERR This instance has cluster support disabled`), as in Redis. |
-| `CLUSTER MYSHARDID` | `CLUSTER MYSHARDID` | Returns the shard ID — own ID for masters, master's ID for replicas. So it changes when a replica takes over; in Redis a shard has an ID of its own that stays the same across failovers. |
+| `CLUSTER MYSHARDID` | `CLUSTER MYSHARDID` | Returns this node's shard ID, as Redis keeps it: a replica has its master's, and a replica that takes over keeps it, so a shard's ID stays the same across failovers. |
 | `CLUSTER NODES` | `CLUSTER NODES` | Full node table as a bulk string. Format matches Redis. |
 | `CLUSTER SLOTS` | `CLUSTER SLOTS` | Slot-to-node mapping. Each entry: `[start, end, [master_ip, port, id], ...replicas]`. |
-| `CLUSTER SHARDS` | `CLUSTER SHARDS` | Per-shard summary including slots and node descriptions. |
+| `CLUSTER SHARDS` | `CLUSTER SHARDS` | Per-shard summary including slots and node descriptions. Every master that owns slots has an entry of its own; a failed master without slots is shown in the entry of the master of its shard that took over, as in Redis. |
 | `CLUSTER KEYSLOT` | `CLUSTER KEYSLOT key` | CRC16/XMODEM mod 16384 with `{tag}` extraction. |
 | `CLUSTER COUNTKEYSINSLOT` | `CLUSTER COUNTKEYSINSLOT slot` | Walks the current DB to count keys hashing to `slot`. Refused on a server that is not a cluster node (`ERR This instance has cluster support disabled`), as in Redis. |
 | `CLUSTER GETKEYSINSLOT` | `CLUSTER GETKEYSINSLOT slot count` | Returns up to `count` keys in `slot`; a `count` of 0 returns an empty array, a negative one is `ERR Invalid slot or number of keys`. Refused on a server that is not a cluster node (`ERR This instance has cluster support disabled`), as in Redis. |
@@ -1148,7 +1469,7 @@ convergence, so even a recovering old master will accept its replacement.
 | Command | Syntax | Notes |
 |---|---|---|
 | `CLUSTER REPLICATE` | `CLUSTER REPLICATE master-id` | Configure this node as a replica. Refuses if the candidate owns slots — `DELSLOTS` first. |
-| `CLUSTER FAILOVER` | `CLUSTER FAILOVER [FORCE \| TAKEOVER]` | Manually promote this replica. By default the master pauses writes and the replica catches up before it stands for election, so nothing acknowledged is lost. `FORCE` skips that handshake (the master may be unreachable) but still wins an election; `TAKEOVER` skips the election too (dangerous). |
+| `CLUSTER FAILOVER` | `CLUSTER FAILOVER [FORCE \| TAKEOVER]` | Manually promote this replica. By default the master pauses writes and the replica catches up before it stands for election, so nothing acknowledged is lost. `FORCE` skips that handshake (the master may be unreachable) but still wins an election; `TAKEOVER` skips the election too (dangerous: see below). |
 
 Automatic failover triggers when a master is `FAIL`-flagged via the failure
 detection algorithm: `node-timeout` (default 15000ms, configurable via
@@ -1170,6 +1491,98 @@ either: its data is too old to take over with
 (`cluster-replica-validity-factor 0` lets it stand anyway). The log says why
 a replica does not stand. `CLUSTER FAILOVER` is not subject to either.
 
+**What a vote checks.** A replica standing for election, automatic or by
+`CLUSTER FAILOVER` (with or without `FORCE`), says in its request which slots
+it would take over: those its master owns in its view that it holds, each at
+the epoch it holds it as of: the config epoch of the newest claim of its
+master it read in its replication stream (`KIVIDB.IMPORTS TAKEN`), or of an
+import whose data it read (`ARRIVED`) at a newer one. A master that knows a newer owner of one of them refuses its
+vote, as in Redis, and answers with that owner and the slots it last claimed
+in its own heartbeat to that master, at the epochs it gave (Redis's
+`UPDATE`). The replica takes that in as if the owner had told it itself, and
+asks again for the slots its master still has; so a replica that cannot
+reach the new owner (down, or cut off from it) is still elected within its
+first election, provided the masters it asks have heard that owner directly
+since they last started, and never takes the slots that moved. If its
+master has no slots left, it follows their new owner instead. A request whose
+claims are not valid claims is refused. Masters of 1.2 decide votes as
+before: a manual failover's request reaches them without claims, in the form
+they read.
+
+**When a slot came to its master.** Each master keeps, per slot, the config
+epoch of the claim that gave the slot to its current owner in its table (a
+peer's claim it took in, or its own takeover: an import, `CLUSTER SETSLOT
+<slot> NODE` to itself, `CLUSTER ADDSLOTS`, a promotion). It refuses its vote
+to a replica that claims a slot of its master at an older epoch than the
+one the slot came to the master at (the slot went away and came back since
+the replica's stream last told it), and says which slots and when each came
+(`UPDATE`), each as the master knows it: from a claim it took in or a
+slot it gave to its owner, or from the owner's config epoch when it has no
+entry for the slot (below). The replica gives a slot up at a refusal of the
+first kind; at refusals of the second kind, once they leave too few masters,
+of those not marked failing, for a quorum. It then holds the slot only if
+its stream confirms it (a `TAKEN` at that epoch or later that lists it, or
+an `ARRIVED` at that very epoch), and asks again for the others. A slot it
+does not claim stays with its master, which keeps it on disk. A master that
+first hears a claim of a slot from its owner after the owner's config epoch
+rose (a `CLUSTER BUMPEPOCH` or a collision on the owner) notes the slot at
+that later epoch: a replica that has not read its master's claim at that
+epoch is not elected for the slot.
+
+A master writes these epochs down, synced, with each slot's owner, in
+`<cluster-config-file>.came-at` before its saves put `nodes.conf` in place (not the
+save that takes slots over at the end of an import, which the source's
+writes wait for), and reads them back when it starts. The file holds two
+copies of the same size, each behind a line `came-at <number> <size>
+<length> <sum>`: a save writes the older copy over, in place, synced, and a
+copy a crash cut short does not pass its sum, so the other one is read. A
+file written by a version that kept the text alone is read too, and written
+in copies at its next save. A slot the file does not have with the owner `nodes.conf` has (no file; a file that does not
+read; one written before the save that moved the slot) is taken to have
+come at its owner's config epoch in `nodes.conf`, until the owner's next
+claim of it says when: such a master refuses only a replica whose newest
+claim read is older than its master's epoch, and votes for one that read
+its master's newest claim. A slot given here to another node (`CLUSTER
+SETSLOT <slot> NODE <other>`, the end of a handover from this node) is
+noted above its previous owner's epoch until its new owner's claim says
+when; the note is written down and read back as such.
+A replica writes the epoch of the newest claim of its master it read in
+`<cluster-config-file>.not-held`, so that it claims at that epoch after a
+restart. Before it has read any claim of a master that sends them (one it
+has just begun to follow), it claims at epoch 0, which every master that
+knows when the slots came refuses; a replica started without the file claims
+at its master's config epoch in `nodes.conf`, and one of a master whose
+stream carries no claims at its master's config epoch.
+
+**What each kind of failover guarantees.** The default `CLUSTER FAILOVER`
+loses nothing the old master acknowledged: the master stops taking writes
+and gives the replica the offset its stream ends at, and the replica stands
+only once it has read that far. If the election is not won in time, the old
+master keeps the slots and serves on, once it has made sure no replica took
+them; the failover either completes or leaves the old master serving.
+`FORCE` does not wait for the master: what the master acknowledged and the
+replica had not received is lost, as in an automatic failover. `TAKEOVER`
+skips the election as well: the replica picks a new epoch on its own and
+claims its master's slots, as it sees them, without asking anyone. It gives
+no guarantee about the old master's writes, and does not check whether its
+master gave slots away that it has not heard of, nor when the slots came to
+its master: it takes its master's slots without asking the other masters,
+whatever this replica holds of them. Use `FORCE` where the vote should
+decide; `TAKEOVER` only when no majority of masters can vote.
+
+**Config epoch collisions.** Two masters at one config epoch are resolved as
+in Redis: the one with the lower node id moves to a new epoch. A `TAKEOVER`
+can pick the epoch its master had just taken without telling anyone (at the
+end of a slot import, or by `CLUSTER BUMPEPOCH`) before it went down. When
+that master comes back, its replica's claim of its slots at its own epoch is
+taken as the later of the two: the old master gives the slots up and follows
+it, and so does every node that knew the replica as its replica; on the
+collision, it is the replica that moves to a new epoch, whatever the ids, so
+its claim wins on every other node too. Which node took over from which is
+kept across restarts of either: nodes.conf's `vars` line then carries
+`tookOverFrom <id>` and `yieldedTo <id>,...` (an earlier version skips
+them), until the collision is over.
+
 A master that comes back after it has been replaced finds its slots claimed at
 a higher epoch and becomes a replica of the node that took them. While a slot
 is uncovered, or this node cannot see a majority of masters, keyed commands
@@ -1186,7 +1599,7 @@ run on the node that is to receive them:
 | Command | Syntax | Notes |
 |---|---|---|
 | `CLUSTER MIGRATION IMPORT` | `CLUSTER MIGRATION IMPORT start-slot end-slot [start-slot end-slot ...]` | Import the ranges from the node that owns them (one source per command). Returns a task ID at once; the migration runs in the background. |
-| `CLUSTER MIGRATION STATUS` | `CLUSTER MIGRATION STATUS [ID task-id \| ALL]` | The tasks this node knows of, as source or destination: `id`, `slots`, `source`, `dest`, `operation` (`import` / `migrate`), `state` (`in_progress`, `completed`, `failed`, `canceled`), `last_error`, `retries`, the three timestamps and `write_pause_ms`. |
+| `CLUSTER MIGRATION STATUS` | `CLUSTER MIGRATION STATUS [ID task-id \| ALL]` | The tasks this node knows of, as source or destination: `id`, `slots`, `source`, `dest`, `operation` (`import` / `migrate`), `state` (`in_progress`, `completed`, `failed`, `canceled`), `last_error`, `retries`, the three timestamps, `write_pause_ms` (how long client writes were held on the source, all told) and `capture_pause_ms` (the longest single hold while the source captured the slots). The source holds writes first while it lists the slots' key names (this hold grows with the number of keys), then for rounds of at most 1,024 keys or 4 ms of copying; one large key, or a time series with the series its compaction rules link it to, is copied in one hold, and each hold waits for the writes in flight, a long script included. When writes keep naming keys copied and keys not copied yet, one last hold copies every key left. |
 | `CLUSTER MIGRATION CANCEL` | `CLUSTER MIGRATION CANCEL <ID task-id \| ALL>` | Cancel; returns the number of tasks cancelled. The source keeps the slots and the destination drops what it had received. |
 
 The source sends a snapshot of the slots' keys and then the writes that arrive
@@ -1200,10 +1613,22 @@ destination has not answered the takeover within
 `--cluster-slot-migration-write-pause-timeout` (default 10000 ms), the source
 asks it, every 200 ms, whether it took the slots, and keeps writes paused until
 it knows: taken, and they are handed over; not taken, and the attempt is
-abandoned and retried. A destination the cluster has marked FAIL is taken not
-to have them, and the source claims them again at a newer epoch. `CLIENT
+abandoned and retried. A destination the cluster has marked FAIL may have
+taken them and told its replicas, so the source first waits for its failover
+(as long as a replica of it is up, for the time an election can take): a
+replica elected with the slots keeps them, and the source gives them up.
+Otherwise the destination is taken not to have them, and the source claims
+them again at a newer epoch. `CLIENT
 UNPAUSE` ends the pause early. During the pause all client
-writes to the source wait, not only those for the moving slots.
+writes to the source wait, not only those for the moving slots. A source
+that stops during the handover finds it in
+`<cluster-config-file>.handovers` when it starts again, and holds writes
+until it knows where the slots went, in the same way. A node whose
+`.handovers` file cannot be read whole (cut short, a line that does not
+read, not text, a read error) does not start: it logs `cluster handovers
+file '...' is unreadable: ...` and leaves the file as it is. Check the
+slots it lists (`CLUSTER SHARDS` on another node), then remove the file by
+hand to start the node.
 
 Until the takeover, what the destination has received is a copy: the source
 still owns and serves the slots. If the destination goes down before taking
@@ -1298,6 +1723,56 @@ the node reports them, and an operator deletes them:
   these keys it has. Keys it does not have are kept, counted, and still
   listed by `CLUSTER ORPHANSLOTS`; they are not this command's to delete.
 
+One case is cleaned up on its own, because the node knows exactly which
+keys are stale: a replica promoted after its master died part way through
+a `CLUSTER MIGRATION IMPORT` (#741). A master tells the replicas that ask
+for it (`REPLCONF capa slot-imports`) which imports it has under way, and
+of which of their slots it held keys before each began. That message
+(`KIVIDB.IMPORTS LIVE|SYNC [<task-id> <slots> <kept>] ...`) is not part of
+the replication stream: no offset counts it, and no backlog, AOF or
+snapshot holds it, and a replica of an earlier release never asks for it
+and is never sent it. The replica notes its own keys of the slots at the
+moment its master looked at its own, and writes the slots down beside the
+cluster config (`<cluster-config-file>.followed-imports`; slots only, no
+key names). Promoted with an import still listed:
+
+- It deletes what the import brought: every key of a slot of which nothing
+  was held before, and in the others the keys not held before. Never a
+  key that was there before the import, and never one of a slot it owns.
+- Only once nothing on this node is importing, migrating or deleting the
+  slot, the slot's owner is a master it sees as up, and that owner, asked
+  directly (`CLUSTER SYNCSLOTS ORPHANCHECK`), owns the slot and is not
+  moving it. The owner is asked again before each batch of keys is
+  deleted (`ORPHANKEYS`). The deletes go through the write path, so they
+  reach its replicas and AOF; a replica never deletes on its own.
+- It stops if the node becomes a replica, and tries again every second
+  otherwise. A replica of it promoted next carries it on. The log says
+  why it waits, and `INFO cluster` reports how many slots are left
+  (`cluster_import_cleanup_slots`). Meanwhile a `CLUSTER MIGRATION IMPORT`
+  of those slots is refused: kept beside what it brings, keys the source
+  deleted since would be served again.
+- A replica that did not see the import begin (attached part way, sent the
+  dataset in full, or restarted) knows only which slots had keys before,
+  and keeps every key of those.
+- An import its master completed is not cleaned up once the replica has
+  heard it end (the master's next marker no longer lists it), whatever the
+  promoted node's slot table says: its keys may be the slots' only copy. If
+  the master died after taking the slots but before that marker reached the
+  replica, the owner check protects them: the source, told the slots were
+  taken, no longer owns them and says so, and nothing is deleted; if it was
+  never told, it still has them all.
+- A slot that comes to the promoted node (`CLUSTER ADDSLOTS`, `SETSLOT
+  IMPORTING` or `NODE`, an import, a failover) is left out of the cleanup
+  for good, even once it leaves again: keys written to it meanwhile are
+  acknowledged writes. After a restart, whether a slot was the node's
+  before it is not known, so of an import read back from disk only the
+  keys the owner has are deleted.
+- `CLUSTER RESET` forgets the imports: the node is no longer that master's
+  replica, nor in that cluster, and their keys are left as they are.
+- If the owner runs an earlier release, which cannot be asked, or the
+  replica or its master does, the keys are left as an earlier release
+  left them, for `CLUSTER DROPORPHANS`.
+
 | Command | Syntax | Notes |
 |---|---|---|
 | `CLUSTER ORPHANSLOTS` | `CLUSTER ORPHANSLOTS` | KiviDB's own. An array with one entry per run of consecutive slots this master holds keys of, does not serve, and that have the same owner: `[start-slot, end-slot, key-count, owner-id]`, the owner `nil` for an unassigned slot (the owner as this node's slot table names it: `CLUSTER DROPORPHANS` asks the owner itself). Slots whose keys are already being deleted (a slot that left this node, an atomic migration's handover) are not listed. Empty on a replica. O(N) in the node's keys: the slots a master does not serve have keys in every shard; it walks them a few thousand buckets per hold of a shard's lock. In `@admin`, `@dangerous` and `@slow`; refused in scripts. |
@@ -1390,7 +1865,7 @@ Full resync sends a KDB snapshot followed by a live command stream.
 | Option | Default | Purpose |
 |---|---|---|
 | `--masterauth <password>` / `--masteruser <user>` | | Credentials the replica presents to a master with `requirepass` or ACLs |
-| `--repl-timeout <seconds>` | `60` | A replica declares the link dead after this long without a byte from the master; also bounds each handshake step |
+| `--repl-timeout <seconds>` | `60` | A replica declares the link dead after this long without a byte from the master; also bounds each handshake step. A master drops a streaming replica after this long without a `REPLCONF ACK`, and a replica receiving a full sync after this long without taking any part of the payload (a replica that takes it slowly but steadily is kept) |
 | `--repl-ping-replica-period <seconds>` | `10` | How often the master puts a `PING` on an idle replication stream |
 | `--repl-replica-max-backlog-bytes <bytes>` | `256mb` | The most a master queues for a streaming replica that does not keep up; past it the replica is dropped and must full-sync. Settable at runtime |
 | `--repl-replica-sync-max-backlog-bytes <bytes>` | `1gb` | The most a master queues for a replica during its full sync, from the cut until the replica has loaded the dataset and drained its queue to a quarter of `repl-replica-max-backlog-bytes`. The replica reads nothing of the stream while it loads, so it has to hold everything written meanwhile. The larger of the two applies. Settable at runtime |
@@ -1406,7 +1881,9 @@ cluster master that came back without its dataset waits for its replica
 (see below). On a replica it reports
 `master_link_status` — `up` only when the replica is synced and receiving —
 `master_last_io_seconds_ago`, `master_link_down_since_seconds` while the link
-is down, `master_sync_in_progress`, `slave_repl_offset`, and the guard's state
+is down, `master_sync_in_progress`, `slave_repl_offset`, `master_replid` (the
+id of the stream the offset counts in; all zeros before a master has answered
+a PSYNC), and the guard's state
 (`replica_full_sync_guard`, `replica_full_syncs_refused`,
 `replica_last_sync_refusal`).
 
@@ -1416,9 +1893,52 @@ may be behind them: they hold the data it lost. It serves none of its slots
 (`CLUSTERDOWN`) and answers a replica's `PSYNC` with `+LOSTDATA <node id>`. A
 replica that holds the data takes over (an election, as `CLUSTER FAILOVER
 FORCE`) and the old master becomes its replica; one that holds nothing says
-so, and once every replica has, the master serves what it has. It also serves
-once every replica has failed, or after `max(30 s, 6 × cluster-node-timeout)`
-if no replica that knows `+LOSTDATA` has asked. A clean stop (`SHUTDOWN`,
+so, and once every replica has, the master serves what it has: no sooner than
+`cluster-node-timeout` after it started, and not while a replica it told
+`+LOSTDATA` within `max(30 s, 6 × cluster-node-timeout)` has not answered so,
+nor while one has only just failed (either may be taking over). It also serves
+once every replica has failed and the last of them to fail has been failed for
+`max(30 s, 6 × cluster-node-timeout)`, counted from when this master saw it fail
+(a replica that has just failed may be the one taking over, its promotion not
+yet heard of), or after the same time if no replica that knows
+`+LOSTDATA` has asked. A replica takes no full sync from its master while it
+stands in an election to replace it, nor once the cluster has it a master.
+
+A cluster replica offered a full sync by the master its dataset came from
+(the one it followed, or for a replica restarted from its AOF the one its
+`nodes.conf` names), under a replication id other than the one its own dataset
+is a position in, holds that master to `--replica-full-sync-guard-ratio` even
+in `empty` mode, however long it was cut off: a dataset with far fewer keys
+than its own is refused, and `replica_last_sync_refusal` says why. The guard
+compares key counts only, the replica's counted without its keys past their
+time: a master that holds at least that share of the keys, however old they
+are, is followed. When this replica was streaming from that master within
+`repl-timeout`, and the master has been up for less than 30 s (the shortest
+time a master back without its dataset serves none of its slots), it takes
+over from it instead. A master that was fenced has served nothing by then; one
+that was not (its AOF on but lost or cut short, or a preload file) serves from
+its start, and what it acknowledged in its first seconds is given up by the
+takeover. Otherwise the master may have served writes of its own, and an
+operator decides: `CLUSTER FAILOVER TAKEOVER` on the replica
+keeps the replica's dataset and gives up what the master took since its
+restart; `CONFIG SET replica-full-sync-guard off` on the replica takes the
+master's dataset (the guard stays off until it is set back). A master flushed
+on purpose (`FLUSHALL`) keeps its replication id, and the replica goes on
+following it, as long as it has not restarted since.
+
+A replica that has loaded a full sync holds the master's snapshot and can be
+promoted by hand (`CLUSTER FAILOVER`, `TAKEOVER`) even if the master is lost
+before it streams, once the snapshot's search indexes are rebuilt (they answer
+`LOADING` until then, and a promotion meanwhile is refused); it stands in an
+automatic election only once it has streamed (the age rule). With
+`repl-diskless-load` dropping the old dataset first, a load that does not
+complete leaves the replica with part of the dataset or none, and every
+promotion is refused ("it has not finished loading its last full sync"). Bring
+the master back; or, to serve what the replica holds and accept that the rest
+is gone, run `CONFIG SET replica-full-sync-guard off` and then `CLUSTER
+FAILOVER TAKEOVER` on it: only `TAKEOVER` with the guard off promotes such a
+replica (set the guard back afterwards). A
+clean stop (`SHUTDOWN`,
 SIGTERM) leaves `dump.kdb.clean` beside the final snapshot to say it is whole.
 
 A replica loads its own `dump.kdb` and AOF at startup before it contacts its
@@ -1576,7 +2096,6 @@ names; with no session running the cost to a command is one atomic load.
 ### MEMORY
 
 - **`MEMORY USAGE` estimates are approximate.** Usage is computed by sampling up to `SAMPLES` elements (default 5) and extrapolating — it does not walk every element for large collections. Results will differ from Redis's estimates because Redis tracks allocator-level overhead per object (jemalloc metadata, sds header, dictEntry, etc.) which KiviDB does not model. Treat the output as an order-of-magnitude guide, not an exact byte count.
-- **`MEMORY USAGE` is not supported for `TimeSeries` and `VectorSet` keys via `DUMP`/`RESTORE`.** Usage estimation for these types is implemented but the underlying values cannot be serialised portably, so tools relying on DUMP+MEMORY USAGE combinations will not work for these types.
 - **`MEMORY STATS`: `used_memory` is what the process has allocated**, counted by the allocator on every platform. The resident-set figures come from `/proc/self/status` on Linux and the process counters on Windows. The allocator's own fragmentation fields are always `1.0`/`0`: KiviDB does not read them from the allocator (the system allocator, or mimalloc on Linux in the builds with Lua).
 - **`MEMORY PURGE` calls `malloc_trim(0)` on Linux only.** On other platforms it is a no-op that returns `OK`. Even on Linux, `malloc_trim` only works with glibc's allocator, so it has no effect on what the builds with Lua allocate through mimalloc.
 - **`MEMORY MALLOC-STATS` returns a minimal stub XML.** Full `malloc_info` output is not implemented. Tools that parse the detailed allocator statistics from Redis will receive an empty placeholder.
@@ -1586,12 +2105,11 @@ names; with no session running the cost to a command is one atomic load.
 
 | Command / Feature | Notes |
 |-------------------|-------|
-| `DUMP` / `RESTORE` for TimeSeries and VectorSet | Format not portable; returns ERR by design |
 | `XIDMPRECORD` | Redis 8.8 internal command for setting IDMP metadata on an existing stream message. Documented as internal, with no client-facing contract to implement against — omitted deliberately rather than guessed at. Every other Redis 8.8 command is supported; see [`docs/REDIS_8_8_COMMANDS.md`](docs/REDIS_8_8_COMMANDS.md). |
 
 | Compact hash encoding (Redis 8.10) | `HIMPORT` is implemented and creates ordinary hashes; there is no separate memory-saving encoding for hashes that share field names |
-| Stemming in Armenian, Basque, Catalan, Chinese, Hindi, Indonesian, Irish, Lithuanian, Malay, Nepali, Serbian, Tagalog and Yiddish; phonetic matching | These languages are accepted and their words are not stemmed (the other 18 Redis languages are stemmed); `PHONETIC` is accepted in a schema and changes nothing. `LANGUAGE_FIELD` is read from hashes, not JSON documents |
-| `GEO` and `GEOSHAPE` fields, `GEOFILTER`, `INFIELDS`, `EXPLAINSCORE` | Refused with an error — ignoring them would return the wrong documents. `SUMMARIZE` is accepted and returns fields whole |
+| Stemming in Armenian, Basque, Catalan, Chinese, Hindi, Indonesian, Irish, Lithuanian, Malay, Nepali, Serbian, Tagalog and Yiddish | These languages are accepted and their words are not stemmed (the other 18 Redis languages are stemmed). `LANGUAGE_FIELD` is read from hashes, not JSON documents |
+| `SORTBY` on a `GEO` field, `EXPLAINSCORE` | Refused with an error — ignoring them would return documents the query does not ask for. `SUMMARIZE` is accepted and returns fields whole |
 | `search-global-timeout` (Redis 8.10) | Not implemented. Query `TIMEOUT`, `search-timeout` and `search-on-timeout` cut a query short; `search-timeout` is `0`, no limit, by default (Redis: 500) |
 | `FT.HYBRID` `EXPLAINSCORE` and `WITHCURSOR` (Redis 8.10) | Refused with an error. `SHARD_K_RATIO` is accepted and changes nothing on one node |
 | Per-client and server parse-batch metrics in `CLIENT LIST` / `INFO` (Redis 8.8) | Not reported |
@@ -1611,7 +2129,7 @@ Scripting (`EVAL`, `SCRIPT`, `FUNCTION`, `FCALL`, …) is **supported when built
 
 | Command | Reason |
 |---------|--------|
-| `MODULE LOAD/LOADEX/UNLOAD` | Requires `dlopen`, ABI versioning, and runtime command-table mutation. The Redis Modules C ABI is incompatible with KiviDB's safety model. `MODULE LIST` names the built-in families clients check for (`search`, `ReJSON`, `timeseries`, `vectorset`) with Redis 8.10's versions and an empty path, as Redis lists its built-in `vectorset`. |
+| `MODULE LOAD/LOADEX/UNLOAD` | Requires `dlopen`, ABI versioning, and runtime command-table mutation. The Redis Modules C ABI is incompatible with KiviDB's safety model. `MODULE LIST` names the built-in families clients check for (`search`, `ReJSON`, `timeseries`, `vectorset`, and `bf`, Redis 8's name for the Bloom, Cuckoo, Count-min, Top-K and t-digest commands) with Redis 8.10's versions and an empty path, as Redis lists its built-in `vectorset`. |
 | `FAILOVER` | Only meaningful in a Sentinel topology, which KiviDB does not implement. |
 | `CLUSTER SLAVES` | Deprecated by Redis in favour of `CLUSTER REPLICAS`. Use `CLUSTER REPLICAS` instead. |
 
@@ -1624,7 +2142,7 @@ Scripting (`EVAL`, `SCRIPT`, `FUNCTION`, `FCALL`, …) is **supported when built
 | `OBJECT REFCOUNT` | Always returns 1; does not reflect actual Arc strong_count |
 | `CONFIG SET` | All documented parameters apply immediately at runtime. `loglevel` updates the global level but does not suppress existing log call sites — log filtering is best-effort |
 | `OBJECT IDLETIME` under `noeviction` | `0`: when and how often keys are used is recorded only while a `maxmemory-policy` that goes by it is selected, so that the default costs a command nothing |
-| RDB import from `dump.rdb` | Every core Redis type, streams and hash fields with their own TTLs included, LZF-compressed strings, RedisJSON documents and function libraries. Search index definitions and dictionaries are left out (run `FT.CREATE` again); a file with other module data (TimeSeries, VectorSet, Bloom) is refused. HyperLogLogs are not in Redis's layout yet ([#62](https://github.com/kividbio/kividb/issues/62)). See [docs/MIGRATING_FROM_REDIS.md](docs/MIGRATING_FROM_REDIS.md) |
+| RDB import from `dump.rdb` | Every core Redis type, streams and hash fields with their own TTLs included, LZF-compressed strings, RedisJSON documents and function libraries. Search index definitions and dictionaries are left out (run `FT.CREATE` again); Bloom and Cuckoo filters, Count-min sketches and Top-K sketches load; a file with other module data (TimeSeries, VectorSet, t-digest) is refused. HyperLogLogs are not in Redis's layout yet ([#62](https://github.com/kividbio/kividb/issues/62)). See [docs/MIGRATING_FROM_REDIS.md](docs/MIGRATING_FROM_REDIS.md) |
 | `WAIT` | Blocks using async polling with 1ms sleep intervals via `tokio::time::sleep`; does not use kernel wakeup. Accuracy is sufficient for production but not sub-millisecond |
 | `WAITAOF` | Local AOF fsync is triggered immediately on `WAITAOF` via a flush request channel; fsync granularity depends on how fast the AOF writer task is scheduled. Replica AOF ack tracking is not implemented — `replica_fsynced` always returns 0 |
 | `maxmemory` enforcement | Measured against allocated memory, and checked on every write (the figure a thread compares with is refreshed every 32 commands). Every Redis policy is implemented, including the 8.6 `allkeys-lrm` / `volatile-lrm`. A replica does not enforce it on what its master sends, and `EXEC` and scripts are checked once, when they start |

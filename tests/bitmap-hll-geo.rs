@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // Integration tests for Bitmap, HyperLogLog, and Geo commands.
 // Each test gets its own server on a fresh random port — fully isolated,
 // runs in parallel with other test files.
@@ -354,6 +355,416 @@ fn test_bitpos_find_clear_bit() {
     assert_eq!(c.cmds(&["BITPOS", "nosuch", "1"]).as_int(), -1);
 }
 
+#[test]
+fn test_bitpos_empty_and_outside_range() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SET", "empty", ""]);
+    assert_eq!(c.cmds(&["BITPOS", "empty", "0"]).as_int(), -1);
+    assert_eq!(c.cmds(&["BITPOS", "empty", "1", "0", "0"]).as_int(), -1);
+    assert_eq!(
+        c.cmds(&["BITPOS", "empty", "0", "0", "0", "BIT"]).as_int(),
+        -1
+    );
+
+    for i in 0..8 {
+        c.cmds(&["SETBIT", "bm", &i.to_string(), "1"]);
+    }
+    assert_eq!(c.cmds(&["BITPOS", "bm", "0", "0"]).as_int(), 8);
+    assert_eq!(c.cmds(&["BITPOS", "bm", "0", "0", "0"]).as_int(), -1);
+    assert_eq!(c.cmds(&["BITPOS", "bm", "0", "1"]).as_int(), -1);
+    assert_eq!(c.cmds(&["BITPOS", "bm", "1", "1"]).as_int(), -1);
+}
+
+#[test]
+fn test_bitmap_numbers_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SETBIT", "bm", "0", "1"]);
+
+    let bit_offset = "ERR bit offset is not an integer or out of range";
+    for args in [
+        &["GETBIT", "bm", "01"][..],
+        &["GETBIT", "bm", "+1"][..],
+        &["SETBIT", "bm", "01", "1"][..],
+        &["BITFIELD", "bm", "GET", "u8", "01"][..],
+        &["BITFIELD", "bm", "GET", "u8", "#01"][..],
+        &["GETBIT", "bm", "4294967296"][..],
+    ] {
+        assert_eq!(c.cmds(args).error_str(), bit_offset, "{args:?}");
+    }
+    assert_eq!(c.cmds(&["GETBIT", "bm", "4294967295"]).as_int(), 0);
+
+    assert_eq!(
+        c.cmds(&["SETBIT", "bm", "0", "00"]).error_str(),
+        "ERR bit is not an integer or out of range"
+    );
+    assert_eq!(
+        c.cmds(&["BITFIELD", "bm", "GET", "u08", "0"]).error_str(),
+        "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."
+    );
+
+    let value = "ERR value is not an integer or out of range";
+    for args in [
+        &["BITCOUNT", "bm", "0", "01"][..],
+        &["BITPOS", "bm", "1", "01"][..],
+        &["BITPOS", "bm", "-0"][..],
+        &["BITFIELD", "bm", "SET", "u8", "0", "01"][..],
+        &["BITFIELD", "bm", "SET", "u8", "0", "x"][..],
+        &["BITFIELD", "bm", "INCRBY", "u8", "0", "+1"][..],
+    ] {
+        assert_eq!(c.cmds(args).error_str(), value, "{args:?}");
+    }
+}
+
+// BITRANGEINTARRAY (Redis 8.12): the offsets of the set bits in a range, or of the clear ones with
+// ZEROS. Every expected reply below was recorded from a running redis:8.12.0, including where it
+// differs from BITPOS: an empty string and a range past the end give no offsets (nothing past the
+// end, even with ZEROS), LIMIT 0 gives none, and in BYTE units LIMIT finishes the byte it stops in.
+#[test]
+fn test_bitrangeintarray_matches_redis_8_12() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    // b: bits 0, 5 and 17 set (3 bytes). w: mixed bytes. num: the integer-encoded string "12".
+    for bit in ["0", "5", "17"] {
+        c.cmds(&["SETBIT", "b", bit, "1"]);
+    }
+    c.cmd(&[b"SET", b"w", b"\xc3\xbf\x00\xc3\xbf\x00\x81"]);
+    c.cmds(&["SET", "num", "12"]);
+    c.cmds(&["SET", "empty", ""]);
+
+    let cases: &[(&[&str], &[i64])] = &[
+        (&["b", "0", "-1"], &[0, 5, 17]),
+        (&["b", "0", "3"], &[0, 5, 17]),
+        (&["b", "0", "-1", "BIT"], &[0, 5, 17]),
+        (&["b", "0", "3", "BIT"], &[0]),
+        (&["b", "5", "17", "BIT"], &[5, 17]),
+        (&["b", "6", "16", "BIT"], &[]),
+        (&["b", "1", "1"], &[]),
+        (&["b", "-1", "-1"], &[17]),
+        (&["b", "-3", "-1", "BIT"], &[]),
+        (&["b", "-100", "0"], &[0, 5]),
+        (&["b", "0", "-100"], &[0, 5]),
+        (&["b", "-100", "-100"], &[0, 5]),
+        (&["b", "2", "1"], &[]),
+        (&["b", "0", "10"], &[0, 5, 17]),
+        (&["b", "5", "10"], &[]),
+        (&["b", "0", "100", "BIT"], &[0, 5, 17]),
+        (
+            &["b", "0", "-1", "ZEROS"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (
+            &["b", "0", "-1", "BIT", "ZEROS"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (
+            &["b", "0", "10", "ZEROS"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (&["b", "5", "10", "ZEROS"], &[]),
+        (
+            &["b", "0", "100", "BIT", "ZEROS"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (&["b", "3", "9", "BIT", "ZEROS"], &[3, 4, 6, 7, 8, 9]),
+        (&["b", "1", "1", "ZEROS"], &[8, 9, 10, 11, 12, 13, 14, 15]),
+        (&["b", "0", "0", "BYTE", "LIMIT", "1"], &[0, 5]),
+        (&["b", "0", "-1", "BIT", "LIMIT", "2"], &[0, 5]),
+        (&["b", "0", "-1", "LIMIT", "2"], &[0, 5]),
+        (&["b", "0", "-1", "LIMIT", "1", "BIT"], &[0]),
+        (
+            &["b", "0", "2", "BYTE", "ZEROS", "LIMIT", "3"],
+            &[1, 2, 3, 4, 6, 7],
+        ),
+        (&["b", "0", "-1", "LIMIT", "2", "ZEROS", "BIT"], &[1, 2]),
+        (&["b", "0", "-1", "LIMIT", "100"], &[0, 5, 17]),
+        (&["b", "0", "-1", "LIMIT", "0"], &[]),
+        (&["b", "0", "-1", "BIT", "LIMIT", "0"], &[]),
+        (&["b", "0", "-1", "ZEROS", "LIMIT", "0"], &[]),
+        (
+            &["b", "0", "-1", "ZEROS", "BIT"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (&["b", "0", "-1", "BIT", "BYTE"], &[0, 5, 17]),
+        (&["b", "0", "-1", "LIMIT", "1", "LIMIT", "2"], &[0, 5]),
+        (
+            &["b", "0", "-1", "ZEROS", "ZEROS"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (&["b", "0", "-1", "bit", "zeros", "limit", "3"], &[1, 2, 3]),
+        (
+            &["w", "0", "-1"],
+            &[
+                0, 1, 6, 7, 8, 10, 11, 12, 13, 14, 15, 24, 25, 30, 31, 32, 34, 35, 36, 37, 38, 39,
+                48, 55,
+            ],
+        ),
+        (
+            &["w", "0", "-1", "ZEROS"],
+            &[
+                2, 3, 4, 5, 9, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 29, 33, 40, 41, 42, 43,
+                44, 45, 46, 47, 49, 50, 51, 52, 53, 54,
+            ],
+        ),
+        (&["w", "1", "3", "BIT"], &[1]),
+        (&["w", "4", "35", "BIT", "LIMIT", "5"], &[6, 7, 8, 10, 11]),
+        (
+            &["w", "1", "4", "ZEROS", "LIMIT", "9"],
+            &[9, 16, 17, 18, 19, 20, 21, 22, 23],
+        ),
+        (&["num", "0", "-1"], &[2, 3, 7, 10, 11, 14]),
+        (
+            &["num", "0", "-1", "ZEROS"],
+            &[0, 1, 4, 5, 6, 8, 9, 12, 13, 15],
+        ),
+        (&["empty", "0", "-1"], &[]),
+        (&["empty", "0", "-1", "ZEROS"], &[]),
+        (&["empty", "0", "-1", "BIT", "ZEROS"], &[]),
+        (&["missing", "0", "-1"], &[]),
+        (&["missing", "0", "-1", "ZEROS"], &[]),
+        (
+            &["b", "-9223372036854775808", "9223372036854775807"],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "-9223372036854775808", "9223372036854775807", "BIT"],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "0", "-1", "LIMIT", "9223372036854775807"],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "-9223372036854775808", "9223372036854775807", "ZEROS"],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (
+            &[
+                "b",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "BIT",
+                "ZEROS",
+            ],
+            &[
+                1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23,
+            ],
+        ),
+        (
+            &[
+                "b",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "BIT",
+                "LIMIT",
+                "9223372036854775807",
+            ],
+            &[0, 5, 17],
+        ),
+        (
+            &["b", "0", "-1", "BIT", "LIMIT", "9223372036854775807"],
+            &[0, 5, 17],
+        ),
+        (&["b", "9223372036854775807", "9223372036854775807"], &[]),
+        (
+            &["b", "9223372036854775807", "9223372036854775807", "BIT"],
+            &[],
+        ),
+        (
+            &["b", "-9223372036854775808", "-9223372036854775808"],
+            &[0, 5],
+        ),
+        (
+            &["b", "-9223372036854775808", "-9223372036854775808", "BIT"],
+            &[0],
+        ),
+        (&["b", "-9223372036854775808", "-1"], &[0, 5, 17]),
+        (&["b", "0", "9223372036854775807", "BIT"], &[0, 5, 17]),
+        (
+            &[
+                "empty",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "ZEROS",
+            ],
+            &[],
+        ),
+    ];
+    for (args, want) in cases {
+        let mut cmd = vec!["BITRANGEINTARRAY"];
+        cmd.extend_from_slice(args);
+        let got: Vec<i64> = c.cmds(&cmd).as_array().iter().map(|v| v.as_int()).collect();
+        assert_eq!(got, *want, "{args:?}");
+    }
+}
+
+// BITRANGEINTARRAY's errors, recorded from redis:8.12.0: options are read before the key, so a
+// bad option beats WRONGTYPE, and WRONGTYPE beats LIMIT 0.
+#[test]
+fn test_bitrangeintarray_errors_match_redis_8_12() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SETBIT", "b", "0", "1"]);
+    c.cmds(&["LPUSH", "l", "a"]);
+
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["b", "0", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["b", "abc", "-1"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["b", "0", "-1", "LIMIT", "abc"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["b", "0", "-1", "LIMIT", "9999999999999999999"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["b", "0", "-1", "LIMIT", "-1"],
+            "ERR LIMIT can't be negative",
+        ),
+        (&["b", "0", "-1", "FOO"], "ERR syntax error"),
+        (&["b", "0", "-1", "LIMIT"], "ERR syntax error"),
+        (
+            &["b", "0"],
+            "ERR wrong number of arguments for 'bitrangeintarray' command",
+        ),
+        (
+            &["l", "0", "-1"],
+            "WRONGTYPE Operation against a key holding the wrong kind of value",
+        ),
+        (
+            &["l", "0", "-1", "LIMIT", "0"],
+            "WRONGTYPE Operation against a key holding the wrong kind of value",
+        ),
+        (&["l", "0", "-1", "FOO"], "ERR syntax error"),
+        (&["missing", "0", "-1", "FOO"], "ERR syntax error"),
+        (
+            &["missing", "x", "-1"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["b", "-9223372036854775809", "0"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["b", "0", "9223372036854775808"],
+            "ERR value is not an integer or out of range",
+        ),
+    ];
+    for (args, want) in cases {
+        let mut cmd = vec!["BITRANGEINTARRAY"];
+        cmd.extend_from_slice(args);
+        assert_eq!(c.cmds(&cmd).error_str(), *want, "{args:?}");
+    }
+}
+
+// An expired key reads as a missing one: no offsets.
+#[test]
+fn test_bitrangeintarray_expired_key_is_empty() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SETBIT", "gone", "3", "1"]);
+    c.cmds(&["PEXPIRE", "gone", "1"]);
+    thread::sleep(Duration::from_millis(20));
+    assert!(
+        c.cmds(&["BITRANGEINTARRAY", "gone", "0", "-1"])
+            .as_array()
+            .is_empty()
+    );
+    assert!(
+        c.cmds(&["BITRANGEINTARRAY", "gone", "0", "-1", "ZEROS"])
+            .as_array()
+            .is_empty()
+    );
+}
+
+// Long replies, for the array header in front of the offsets. Each reply here was checked against
+// redis:8.12.0, where every one is a run of consecutive offsets.
+#[test]
+fn test_bitrangeintarray_long_replies_match_redis_8_12() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    // zero: 4096 clear bytes. ones: 4096 bytes of 0xFF.
+    c.cmds(&["SETBIT", "zero", "32767", "0"]);
+    c.cmd(&[b"SET", b"ones", &[0xFF; 4096]]);
+
+    let cases: &[(&[&str], std::ops::Range<i64>)] = &[
+        (&["zero", "0", "-1", "ZEROS"], 0..32768),
+        (&["zero", "0", "-1"], 0..0),
+        (&["zero", "0", "-1", "ZEROS", "LIMIT", "1001"], 0..1008),
+        (
+            &["zero", "0", "-1", "BIT", "ZEROS", "LIMIT", "1001"],
+            0..1001,
+        ),
+        (&["zero", "100", "-1", "BIT", "ZEROS"], 100..32768),
+        (&["ones", "0", "-1"], 0..32768),
+        (&["ones", "0", "-1", "ZEROS"], 0..0),
+        (&["ones", "1", "1000"], 8..8008),
+    ];
+    for (args, want) in cases {
+        let mut cmd = vec!["BITRANGEINTARRAY"];
+        cmd.extend_from_slice(args);
+        let got: Vec<i64> = c.cmds(&cmd).as_array().iter().map(|v| v.as_int()).collect();
+        assert_eq!(got, want.clone().collect::<Vec<i64>>(), "{args:?}");
+    }
+}
+
+// COMMAND INFO describes BITRANGEINTARRAY as redis:8.12.0 does: arity -4, read-only, one key in
+// the first argument, and the categories @read @bitmap @slow.
+#[test]
+fn test_bitrangeintarray_command_info_matches_redis_8_12() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    let info = c.cmds(&["COMMAND", "INFO", "BITRANGEINTARRAY"]);
+    let entry = info.as_array()[0].as_array();
+    assert_eq!(entry[0].as_str(), "bitrangeintarray");
+    assert_eq!(entry[1].as_int(), -4);
+    let flags: Vec<&str> = entry[2].as_array().iter().map(|f| f.as_str()).collect();
+    assert_eq!(flags, ["readonly"]);
+    let keys = (entry[3].as_int(), entry[4].as_int(), entry[5].as_int());
+    assert_eq!(keys, (1, 1, 1));
+    // KiviDB lists every command's categories in alphabetical order, where redis:8.12.0 gives
+    // @read @bitmap @slow, so they are compared as a set.
+    let mut categories: Vec<&str> = entry[6].as_array().iter().map(|f| f.as_str()).collect();
+    categories.sort_unstable();
+    assert_eq!(categories, ["@bitmap", "@read", "@slow"]);
+}
+
 // BITOP AND / OR / XOR / NOT
 #[test]
 fn test_bitop_and_or_xor() {
@@ -551,6 +962,114 @@ fn test_bitmap_wrongtype() {
     assert!(c.cmds(&["SETBIT", "mylist", "0", "1"]).is_error());
     assert!(c.cmds(&["BITCOUNT", "mylist"]).is_error());
     assert!(c.cmds(&["BITPOS", "mylist", "1"]).is_error());
+    for cmd in [
+        &["SETBIT", "mylist", "0", "0"][..],
+        &["BITFIELD", "mylist", "GET", "u8", "0"],
+        &[
+            "BITFIELD", "mylist", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "1",
+        ],
+        &["BITFIELD_RO", "mylist", "GET", "u8", "0"],
+    ] {
+        assert!(c.cmds(cmd).error_str().starts_with("WRONGTYPE"), "{cmd:?}");
+    }
+    assert_eq!(c.cmds(&["LRANGE", "mylist", "0", "-1"]).as_array().len(), 1);
+}
+
+// A watched key is left alone by the bitmap commands that write nothing, on
+// strings in an entry, in a slab and on their own, and is changed by the ones
+// that write.
+#[test]
+fn test_bitmap_watch_breaks_only_on_a_write() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let mut other = Conn::connect(port);
+
+    for len in [100usize, 16 << 10, 64 << 10] {
+        // 0x55: the first bit of each byte clear, the second set.
+        let value = vec![0x55u8; len];
+        assert!(c.cmd(&[b"SET", b"bm", &value]).is_ok());
+        let last = ((len - 1) * 8).to_string();
+        let second = ((len - 1) * 8 + 1).to_string();
+        let watched = |c: &mut Conn, other: &mut Conn, cmd: &[&str]| {
+            assert!(c.cmds(&["WATCH", "bm"]).is_ok());
+            let reply = other.cmds(cmd);
+            assert!(c.cmds(&["MULTI"]).is_ok());
+            c.cmds(&["PING"]);
+            (reply, !c.cmds(&["EXEC"]).is_nil())
+        };
+        let nothing: [&[&str]; 6] = [
+            &["SETBIT", "bm", &last, "0"],
+            &["SETBIT", "bm", &second, "1"],
+            &["BITFIELD", "bm", "GET", "u8", "0", "GET", "u8", &last],
+            &["BITFIELD_RO", "bm", "GET", "u8", &last],
+            &[
+                "BITFIELD", "bm", "OVERFLOW", "FAIL", "INCRBY", "u8", &last, "200",
+            ],
+            &["BITFIELD", "bm", "SET", "u8", "0", "1", "GET"],
+        ];
+        for cmd in nothing {
+            let (_, kept) = watched(&mut c, &mut other, cmd);
+            assert!(kept, "{len}: {cmd:?} broke the watch");
+        }
+        assert_eq!(c.cmds(&["GET", "bm"]), RespValue::Bulk(value), "{len}");
+
+        let writes: [&[&str]; 3] = [
+            &["SETBIT", "bm", &last, "1"],
+            &[
+                "BITFIELD", "bm", "SET", "u8", "0", "1", "OVERFLOW", "FAIL", "INCRBY", "u8", "0",
+                "255",
+            ],
+            &[
+                "BITFIELD", "bm", "OVERFLOW", "FAIL", "INCRBY", "u8", "8", "255", "SET", "u8", "8",
+                "2",
+            ],
+        ];
+        for cmd in writes {
+            let (reply, kept) = watched(&mut c, &mut other, cmd);
+            assert!(!reply.is_error(), "{len}: {cmd:?}");
+            assert!(!kept, "{len}: {cmd:?} kept the watch");
+        }
+        let RespValue::Bulk(now) = c.cmds(&["GET", "bm"]) else {
+            panic!("GET bm");
+        };
+        assert_eq!((now[0], now[1], now[len - 1]), (1, 2, 0xD5), "{len}");
+    }
+}
+
+// Bitmap commands that write nothing, queued in a transaction, answer as
+// they do outside one.
+#[test]
+fn test_bitmap_reads_in_a_transaction() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    assert!(c.cmd(&[b"SET", b"bm", &vec![0x55u8; 64 << 10]]).is_ok());
+    assert!(c.cmds(&["MULTI"]).is_ok());
+    for cmd in [
+        &["SETBIT", "bm", "1", "1"][..],
+        &["BITFIELD", "bm", "GET", "u8", "0"],
+        &["BITFIELD_RO", "bm", "GET", "u4", "4"],
+        &[
+            "BITFIELD", "bm", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "200",
+        ],
+        &["BITFIELD", "bm", "SET", "u8", "0", "1", "GET", "u8", "0"],
+    ] {
+        assert_eq!(
+            c.cmds(cmd),
+            RespValue::SimpleStr("QUEUED".into()),
+            "{cmd:?}"
+        );
+    }
+    let reply = c.cmds(&["EXEC"]);
+    let replies = reply.as_array();
+    assert_eq!(replies[0].as_int(), 1);
+    assert_eq!(replies[1].as_array()[0].as_int(), 0x55);
+    assert_eq!(replies[2].as_array()[0].as_int(), 5);
+    assert!(replies[3].as_array()[0].is_nil());
+    let last: Vec<i64> = replies[4].as_array().iter().map(|r| r.as_int()).collect();
+    assert_eq!(last, [0x55, 1]);
 }
 
 // Real-world scenario: daily active user tracking with bitmaps

@@ -1,0 +1,103 @@
+name: KiviDB
+description: Start a KiviDB server (Redis-protocol compatible) in a Docker container for your workflow's tests.
+author: KiviDB
+branding:
+  icon: database
+  color: yellow
+inputs:
+  version:
+    description: >-
+      KiviDB version, e.g. "1.3.0", or "latest". Empty (the default) uses the release this action
+      was referenced at (`kividbio/kividb@v1.3.1` starts 1.3.1); from a branch, the latest release.
+    required: false
+    default: ""
+  variant:
+    description: 'Image variant: "" (default image), "full" (Lua scripting and every module), "lua" or "tls".'
+    required: false
+    default: ""
+  port:
+    description: Host port to publish KiviDB on. Clients connect to localhost:<port>.
+    required: false
+    default: "6379"
+  args:
+    description: Extra command-line arguments passed to the kividb server.
+    required: false
+    default: ""
+  container-name:
+    description: Name of the Docker container.
+    required: false
+    default: "kividb"
+  timeout:
+    description: Seconds to wait for the server to answer PING.
+    required: false
+    default: "60"
+outputs:
+  image:
+    description: The image that was started.
+    value: ${{ steps.start.outputs.image }}
+  version:
+    description: The KiviDB version that was started.
+    value: ${{ steps.start.outputs.version }}
+  port:
+    description: The host port KiviDB is published on.
+    value: ${{ inputs.port }}
+runs:
+  using: composite
+  steps:
+    - id: start
+      shell: bash
+      env:
+        KV_VERSION: ${{ inputs.version }}
+        KV_VARIANT: ${{ inputs.variant }}
+        KV_PORT: ${{ inputs.port }}
+        KV_ARGS: ${{ inputs.args }}
+        KV_NAME: ${{ inputs.container-name }}
+        KV_TIMEOUT: ${{ inputs.timeout }}
+        KV_ACTION_REF: ${{ github.action_ref }}
+        KV_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" != "Linux" ]; then
+          echo "::error::the KiviDB action needs Docker on a Linux runner (got $RUNNER_OS)."
+          exit 1
+        fi
+        case "$KV_VARIANT" in ""|full|lua|tls) ;; *) echo "::error::unknown variant '$KV_VARIANT' (use full, lua, tls or leave empty)"; exit 1;; esac
+        version="${KV_VERSION#v}"
+        if [ -z "$version" ]; then
+          # referenced at a release tag: start that release
+          if [[ "$KV_ACTION_REF" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          else
+            # a branch or a commit: the latest release
+            version=$(curl -fsSL -H "Authorization: Bearer $KV_TOKEN" \
+              https://api.github.com/repos/kividbio/kividb/releases/latest 2>/dev/null \
+              | sed -n 's/.*"tag_name": *"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' | head -1) || true
+            if [ -z "$version" ]; then
+              echo "::error::could not look up the latest KiviDB release; set the 'version' input"
+              exit 1
+            fi
+          fi
+        fi
+        if [ "$version" = "latest" ]; then
+          if [ -n "$KV_VARIANT" ]; then echo "::error::'latest' has no variant tags; pin a version such as 1.3.0"; exit 1; fi
+          tag="latest"
+        else
+          tag="v$version"
+          [ -n "$KV_VARIANT" ] && tag="$tag-$KV_VARIANT"
+        fi
+        image="kividb/kividb:$tag"
+        echo "image=$image" >> "$GITHUB_OUTPUT"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        # the image runs `kividb --protected-mode no` by default; keep that when args are added
+        # shellcheck disable=SC2086
+        docker run -d --name "$KV_NAME" -p "$KV_PORT:6380" "$image" --protected-mode no $KV_ARGS > /dev/null
+        for _ in $(seq 1 "$KV_TIMEOUT"); do
+          if docker exec "$KV_NAME" kividb --ping >/dev/null 2>&1; then
+            echo "KiviDB ($image) is ready on localhost:$KV_PORT"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "::error::KiviDB did not answer PING within ${KV_TIMEOUT}s"
+        docker logs "$KV_NAME" || true
+        exit 1

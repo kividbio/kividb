@@ -168,7 +168,11 @@ fn keydb_hash_field_ttls_load_as_field_ttls() {
     };
     {
         let h = h.read();
-        let mut fields: Vec<&str> = h.fields.keys().map(String::as_str).collect();
+        let mut fields: Vec<&str> = h
+            .fields
+            .keys()
+            .map(|f| std::str::from_utf8(f).unwrap())
+            .collect();
         fields.sort_unstable();
         assert_eq!(fields, ["a", "b", "c"]);
         assert_eq!(h.expiries.len(), 2);
@@ -179,19 +183,35 @@ fn keydb_hash_field_ttls_load_as_field_ttls() {
     assert!(at.abs_diff(later) <= 2, "a expires at {at}, not {later}");
 }
 
-// A set or sorted-set member KeyDB gave a TTL has nowhere to keep it: the
-// file is refused, naming the key, rather than loaded with the member kept
-// for ever.
+/// The deadline of `member` of the set `value`, if it has one.
+fn member_ttl_ms(value: &KiviDBValue, member: &str) -> Option<u64> {
+    let KiviDBValue::SetEx(s) = value else {
+        return None;
+    };
+    let s = s.read();
+    s.expiries.get(member.as_bytes()).copied()
+}
+
+// The TTL KeyDB gives a set member loads as the member's TTL, to the
+// millisecond. A sorted-set member KeyDB gave a TTL has nowhere to keep it:
+// the file is refused, naming the key, rather than loaded with the member
+// kept for ever.
 #[test]
-fn keydb_set_and_sorted_set_member_ttls_are_refused() {
+fn keydb_set_member_ttls_load_and_sorted_set_member_ttls_are_refused() {
     let later = now_ms() + 3_600_000;
     let mut body = set_key("s", &["m1", "m2"]);
     body.extend(keydb_member_ttl("m1", later));
-    let refused = refusal(&file(&body));
-    assert!(
-        refused.contains("the set s has a member with its own TTL"),
-        "{refused}"
-    );
+    body.extend(keydb_member_ttl("zz", later));
+    let (dbs, _, _) = load_redis_rdb_from(&file(&body)[..]).unwrap();
+    let dbs = texted_all(dbs);
+    let s = &dbs[0]["s"];
+    assert!(member_ttl_ms(s, "m1").unwrap().abs_diff(later) <= 2);
+    assert_eq!(member_ttl_ms(s, "m2"), None);
+    let KiviDBValue::SetEx(set) = s else {
+        panic!("s has no member TTLs");
+    };
+    assert_eq!(set.read().members.len(), 2);
+    assert_eq!(set.read().expiries.len(), 1);
 
     // RDB_TYPE_ZSET_2: member, binary score.
     let mut body = vec![5];
@@ -291,26 +311,37 @@ fn dragonfly_field_ttls_json_and_flags_load() {
     assert!(matches!(&db["s"], KiviDBValue::Set(s) if s.read().len() == 2));
 }
 
-// What Dragonfly has and KiviDB does not is refused by what it is: a set
-// whose members have TTLs (SADDEX), its probabilistic types, a key with
-// memcached flags, and its compressed blocks (with the flag that turns
-// them off).
+// A set whose members have TTLs (Dragonfly's SADDEX) loads with them, to
+// the second Dragonfly keeps; one already past its time is kept with it,
+// for member expiry to remove.
 #[test]
-fn what_dragonfly_has_and_kividb_does_not_is_refused() {
-    let later = now_ms() + 3_600_000;
+fn dragonfly_set_member_ttls_load() {
+    let later = (now_ms() + 3_600_000) / 1000 * 1000;
+    let past = (now_ms() - 10_000) / 1000 * 1000;
     let mut body = vec![32];
     body.extend(rdb_str(b"s:ttl"));
-    body.extend(rdb_len(2));
-    body.extend(rdb_str(b"m1"));
-    body.extend(rdb_str(dragonfly_member_seconds(later).as_bytes()));
-    body.extend(rdb_str(b"m2"));
-    body.extend(rdb_str(b"-1"));
-    let refused = refusal(&file(&body));
-    assert!(
-        refused.contains("the set s:ttl has members with their own TTLs"),
-        "{refused}"
-    );
+    body.extend(rdb_len(3));
+    for (m, ttl) in [
+        ("m1", dragonfly_member_seconds(later)),
+        ("m2", "-1".to_string()),
+        ("m3", dragonfly_member_seconds(past)),
+    ] {
+        body.extend(rdb_str(m.as_bytes()));
+        body.extend(rdb_str(ttl.as_bytes()));
+    }
+    let (dbs, _, _) = load_redis_rdb_from(&file(&body)[..]).unwrap();
+    let dbs = texted_all(dbs);
+    let s = &dbs[0]["s:ttl"];
+    assert_eq!(member_ttl_ms(s, "m1"), Some(later));
+    assert_eq!(member_ttl_ms(s, "m2"), None);
+    assert_eq!(member_ttl_ms(s, "m3"), Some(past));
+}
 
+// What Dragonfly has and KiviDB does not is refused by what it is: its
+// probabilistic types, a key with memcached flags, and its compressed
+// blocks (with the flag that turns them off).
+#[test]
+fn what_dragonfly_has_and_kividb_does_not_is_refused() {
     for (type_id, what) in [
         (33u8, "a Bloom filter"),
         (35, "a count-min sketch"),
@@ -379,14 +410,15 @@ fn keydb_and_dragonfly_dump_payloads_restore() {
 // Files saved by real servers: dragonflydb/dragonfly v2.1 (`SAVE RDB`) and
 // eqalpha/keydb 6.3.4 (`SAVE`). Dragonfly's: a hash from HSETEX with a
 // plain field added, one with a FIELDEXPIRE, JSON, a sticky key, a list, a
-// sorted set and a stream; then the same with a SADDEX set. Dragonfly takes
+// sorted set and a stream; then the same with a SADDEX set, which loads
+// with its member TTLs. Dragonfly takes
 // member TTLs of at most 100,000,000 s, so the captures' member TTLs were
 // rewritten to 2100-01-01 (4102444800000), in place, in the encodings
 // Dragonfly wrote them in; its files carry no checksum. KeyDB's: a hash with
 // two fields given TTLs to 2100 (PEXPIREMEMBERAT, EXPIREMEMBERAT); then the
-// same with a set member given one.
+// same with a set member given one, which loads with it.
 #[test]
-fn rdb_files_saved_by_dragonfly_and_keydb_load_or_are_refused_whole() {
+fn rdb_files_saved_by_dragonfly_and_keydb_load() {
     const FAR: u64 = 4_102_444_800_000;
     let (dbs, _, _) =
         load_redis_rdb_from(&include_bytes!("fixtures/dragonfly-2.1-types.rdb")[..]).unwrap();
@@ -408,11 +440,19 @@ fn rdb_files_saved_by_dragonfly_and_keydb_load_or_are_refused_whole() {
         *doc.read(),
         serde_json::json!({"a": [1, 2, {"b": null}], "c": "d"})
     );
-    let refused = refusal(include_bytes!("fixtures/dragonfly-2.1-types-saddex.rdb"));
-    assert!(
-        refused.contains("the set s:ttl has members with their own TTLs"),
-        "{refused}"
-    );
+    let (dbs, _, _) =
+        load_redis_rdb_from(&include_bytes!("fixtures/dragonfly-2.1-types-saddex.rdb")[..])
+            .unwrap();
+    let dbs = texted_all(dbs);
+    let KiviDBValue::SetEx(set) = &dbs[0]["s:ttl"] else {
+        panic!("s:ttl has no member TTLs");
+    };
+    let set = set.read();
+    assert!(!set.expiries.is_empty());
+    for (member, at) in set.expiries.iter() {
+        assert!(at.abs_diff(FAR) <= 2, "s:ttl {member:?} expires at {at}");
+    }
+    drop(set);
 
     let (dbs, _, _) = load_redis_rdb_from(&include_bytes!("fixtures/keydb-6.3.4.rdb")[..]).unwrap();
     let dbs = texted_all(dbs);
@@ -425,11 +465,18 @@ fn rdb_files_saved_by_dragonfly_and_keydb_load_or_are_refused_whole() {
         assert!(at.abs_diff(FAR) <= 2, "h {field} expires at {at}");
     }
     assert_eq!(field_ttl_ms(&db["h"], "c"), None);
-    let refused = refusal(include_bytes!("fixtures/keydb-6.3.4-set-member-ttl.rdb"));
-    assert!(
-        refused.contains("the set set:ttl has a member with its own TTL"),
-        "{refused}"
-    );
+    let (dbs, _, _) =
+        load_redis_rdb_from(&include_bytes!("fixtures/keydb-6.3.4-set-member-ttl.rdb")[..])
+            .unwrap();
+    let dbs = texted_all(dbs);
+    let KiviDBValue::SetEx(set) = &dbs[0]["set:ttl"] else {
+        panic!("set:ttl has no member TTLs");
+    };
+    let set = set.read();
+    assert_eq!(set.expiries.len(), 1);
+    for (member, at) in set.expiries.iter() {
+        assert!(at.abs_diff(FAR) <= 2, "set:ttl {member:?} expires at {at}");
+    }
 }
 
 // A refusal of what the data holds is told apart from a file that does not
@@ -441,12 +488,14 @@ fn a_refusal_of_what_the_data_holds_is_told_apart_from_a_bad_file() {
         let e = load_redis_rdb_from(bytes).err().expect("refused");
         kividb::snapshot::is_unrepresentable(&e)
     };
-    assert!(content(include_bytes!(
-        "fixtures/dragonfly-2.1-types-saddex.rdb"
-    )));
-    assert!(content(include_bytes!(
-        "fixtures/keydb-6.3.4-set-member-ttl.rdb"
-    )));
+    // A sorted-set member KeyDB gave a TTL.
+    let mut zset = vec![5];
+    zset.extend(rdb_str(b"z"));
+    zset.extend(rdb_len(1));
+    zset.extend(rdb_str(b"a"));
+    zset.extend_from_slice(&1.0f64.to_le_bytes());
+    zset.extend(keydb_member_ttl("a", now_ms() + 3_600_000));
+    assert!(content(&file(&zset)));
     let mut bloom = vec![33];
     bloom.extend(rdb_str(b"p"));
     assert!(content(&file(&bloom)));

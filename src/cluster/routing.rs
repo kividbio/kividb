@@ -20,7 +20,11 @@ pub enum RouteDecision {
     /// The dispatcher should respond with -MOVED instead of executing.
     Moved {
         slot: u16,
+        /// The target's endpoint for a client connected over IPv4, and over
+        /// IPv6 (`ClusterState::endpoint_of`): they differ only where the
+        /// target announces a client address (#847).
         target_ip: String,
+        target_ip6: String,
         target_port: u16,
     },
     /// Slot is being migrated away from us. Key isn't here anymore — tell
@@ -28,6 +32,7 @@ pub enum RouteDecision {
     Ask {
         slot: u16,
         target_ip: String,
+        target_ip6: String,
         target_port: u16,
     },
     /// Multi-key command spanning slots — respond with -CROSSSLOT.
@@ -47,19 +52,28 @@ pub enum RouteDecision {
 
 impl RouteDecision {
     /// The reply that turns the command away, or `None` when it may run here.
-    pub fn refusal(&self) -> Option<Vec<u8>> {
+    /// `ipv6_client` says whether the client is connected over IPv6, for the
+    /// address a redirect gives it (#847).
+    pub fn refusal(&self, ipv6_client: bool) -> Option<Vec<u8>> {
+        let pick = |v4: &'_ str, v6: &'_ str| if ipv6_client { v6 } else { v4 }.to_string();
         match self {
             RouteDecision::Passthrough | RouteDecision::OwnedSlot(_) => None,
             RouteDecision::Moved {
                 slot,
                 target_ip,
+                target_ip6,
                 target_port,
-            } => Some(moved_error(*slot, target_ip, *target_port)),
+            } => Some(moved_error(
+                *slot,
+                &pick(target_ip, target_ip6),
+                *target_port,
+            )),
             RouteDecision::Ask {
                 slot,
                 target_ip,
+                target_ip6,
                 target_port,
-            } => Some(ask_error(*slot, target_ip, *target_port)),
+            } => Some(ask_error(*slot, &pick(target_ip, target_ip6), *target_port)),
             RouteDecision::CrossSlot => Some(crossslot_error()),
             RouteDecision::Unassigned { slot } => Some(clusterdown_error(*slot)),
             RouteDecision::ClusterDown => Some(clusterdown_state_error()),
@@ -110,6 +124,9 @@ pub struct Caller<'a> {
     pub client_id: u64,
     pub store: &'a crate::store::Store,
     pub db: usize,
+    /// Whether the client is connected over IPv6: which address a redirect
+    /// gives it (#847).
+    pub ipv6: bool,
 }
 
 impl Caller<'_> {
@@ -131,14 +148,24 @@ impl Caller<'_> {
         )
     }
 
-    /// The client's ASKING flag, cleared: it covers one command.
-    fn take_asking(&self) -> bool {
-        let asking = self.registry.get_asking(self.client_id);
-        if asking {
-            self.registry
-                .update(self.client_id, |info| info.asking = false);
-        }
-        asking
+    /// The client's ASKING flag. Inside a transaction it is kept until the
+    /// transaction ends ([`transaction_ended`]): it covers every command
+    /// queued after it and their `EXEC`, as in Redis (#698).
+    fn asking(&self) -> bool {
+        self.registry.get_asking(self.client_id)
+    }
+}
+
+/// `EXEC` or `DISCARD` ended the transaction, whatever came of it: the
+/// ASKING sent before it is used up, as Redis's `resetClient` clears it once
+/// the client is out of `MULTI`.
+pub fn transaction_ended(
+    cluster: &crate::cluster::ClusterState,
+    registry: &crate::client_registry::ClientRegistry,
+    client_id: u64,
+) {
+    if cluster.enabled && registry.get_asking(client_id) {
+        registry.update(client_id, |info| info.asking = false);
     }
 }
 
@@ -152,16 +179,17 @@ pub fn queue_refusal(caller: &Caller, cmd: &[&[u8]]) -> Option<Vec<u8>> {
     if !caller.cluster.enabled || cmd.is_empty() {
         return None;
     }
-    let asking = caller.take_asking();
-    caller.route(cmd, asking).refusal()
+    let asking = caller.asking();
+    caller.route(cmd, asking).refusal(caller.ipv6)
 }
 
 /// The reply that refuses to run a queued transaction, or `None` when EXEC
 /// may go ahead.
 ///
-/// Slots can change hands between a command being queued and EXEC, so every
-/// command is routed again; and the commands of one transaction must all
-/// address one slot, as the keys of one command must.
+/// Slots can change hands between a command being queued and EXEC, so the
+/// queue is routed again, once, as one command (`route_queue`): the
+/// commands of one transaction must all address one slot, as the keys of
+/// one command must, and are not routed again one by one as they run.
 ///
 /// `routed` is set to when it was routed: inside its gates, `EXEC` asks
 /// [`exec_refusal_in_gate`] whether its keys have moved since.
@@ -173,7 +201,7 @@ pub fn exec_refusal(
     if !caller.cluster.enabled {
         return None;
     }
-    let asking = caller.take_asking();
+    let asking = caller.asking();
     *routed = Routed::now(asking);
     if let Some(refusal) = route_queue(caller, queue, asking) {
         return Some(refusal);
@@ -244,31 +272,45 @@ fn exec_refusal_again(caller: &Caller, queue: &[Vec<Vec<u8>>], routed: Routed) -
     None
 }
 
-/// Route every command of `queue`, for a client that had sent `ASKING` or
-/// not: the refusal of the first that may not run here, or of commands that
-/// address more than one slot.
+/// Route `queue` as one command, for a client that had sent `ASKING` or
+/// not: the refusal for the transaction, or `None` when it may run here.
+///
+/// Its keys are taken together, as they are before any of it runs, as
+/// Redis's `getNodeByQuery` takes them for `EXEC`: on a slot being migrated
+/// away it runs here when all of them are here, gets `-ASK` when none of
+/// them is, and `-TRYAGAIN` when some are; on a slot being imported, with
+/// `ASKING`, `-TRYAGAIN` when some have arrived and others not. Its
+/// commands are not routed again as they run (#339): a key an earlier one
+/// deletes or makes must not send a later one away, half way through.
 fn route_queue(caller: &Caller, queue: &[Vec<Vec<u8>>], asking: bool) -> Option<Vec<u8>> {
-    let mut slot: Option<u16> = None;
+    let mut keys: Vec<&[u8]> = Vec::new();
+    let mut writes = false;
     for queued in queue {
         let cmd: Vec<&[u8]> = queued.iter().map(|arg| arg.as_slice()).collect();
         if cmd.is_empty() {
             continue;
         }
-        match caller.route(&cmd, asking) {
-            RouteDecision::OwnedSlot(this) => {
-                if slot.is_some_and(|seen| seen != this) {
-                    return Some(crossslot_error());
-                }
-                slot = Some(this);
-            }
-            other => {
-                if let Some(refusal) = other.refusal() {
-                    return Some(refusal);
-                }
-            }
-        }
+        let name_upper = cmd[0].to_ascii_uppercase();
+        let name = std::str::from_utf8(&name_upper).unwrap_or("");
+        keys.extend(
+            key_positions(name, &cmd)
+                .iter()
+                .map(|pos| queued[pos].as_slice()),
+        );
+        writes = writes || crate::replication::is_denied_on_readonly_replica(name, &cmd);
     }
-    None
+    route_keys(
+        false,
+        || keys.iter().copied(),
+        caller.cluster,
+        asking,
+        || !writes && caller.registry.get_readonly(caller.client_id),
+        |key| {
+            let shard = crate::store::get_shard(&caller.store[caller.db], key);
+            crate::read_lock!(shard).contains_key(key)
+        },
+    )
+    .refusal(caller.ipv6)
 }
 
 // ── For the tests of a command routed before its keys moved (#331) ──────────
@@ -286,6 +328,27 @@ pub fn stall_for_test(name: &str, cmd: &[&[u8]]) {
     if let Some(keys) = test_stall_keys() {
         stall_if_named(keys, name, cmd);
     }
+}
+
+thread_local! {
+    /// Set while a write that waited out a handoff or a move of its keys
+    /// outside its gates is dispatched again (`handler`): it was held at
+    /// `routed` already, and is not held there again.
+    static DISPATCHED_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `dispatch`, as the dispatch again of a write that waited outside its
+/// gates (see [`DISPATCHED_AGAIN`]).
+pub fn dispatched_again<T>(dispatch: impl FnOnce() -> T) -> T {
+    let before = DISPATCHED_AGAIN.with(|again| again.replace(true));
+    let reply = dispatch();
+    DISPATCHED_AGAIN.with(|again| again.set(before));
+    reply
+}
+
+/// Whether the test hook `routed` is set up (`KIVIDB_TEST_STALL_KEYS`).
+pub fn test_stalls_on() -> bool {
+    test_stall_keys().is_some()
 }
 
 fn test_stall_keys() -> Option<&'static [Vec<u8>]> {
@@ -309,12 +372,18 @@ fn stall_if_named(keys: &[Vec<u8>], name: &str, cmd: &[&[u8]]) {
     let named = key_positions(name, cmd)
         .iter()
         .any(|pos| keys.iter().any(|key| key.as_slice() == cmd[pos]));
-    if name == "MIGRATE" || !named || crate::write_gate::held_by_this_thread() {
+    if name == "MIGRATE"
+        || !named
+        || crate::write_gate::held_by_this_thread()
+        || DISPATCHED_AGAIN.with(|again| again.get())
+    {
         return;
     }
     // Leaving the worker's other tasks to another thread of the
     // multi-threaded runtime, as `pause::wait_out_handoff` does: the test's
-    // `MIGRATE` comes on a connection of its own.
+    // `MIGRATE` comes on a connection of its own. Before the gate, so with
+    // it open, in a run of scripts too (`command_gate::for_a_run`).
+    crate::command_gate::reopen_for_a_wait();
     let stall = || crate::aof::failpoint("routed");
     let on_multi_thread_runtime = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
         runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -363,15 +432,40 @@ pub fn route_named(
     }
 
     let keys = key_positions(name, cmd);
-    let mut positions = keys.iter();
-    let Some(first) = positions.next() else {
+    route_keys(
+        name == "MIGRATE",
+        || keys.iter().map(|pos| cmd[pos]),
+        cluster,
+        asking_flag,
+        || !crate::replication::is_denied_on_readonly_replica(name, cmd) && readonly_client(),
+        has_key_locally,
+    )
+}
+
+/// The decision for keys that must all be served together: one command's
+/// (`route_named`), or a whole transaction's (`route_queue`), as Redis's
+/// `getNodeByQuery` takes the keys of every command `EXEC` runs at once.
+///
+/// `migrate` says the keys are a `MIGRATE`'s. `reads_on_replica` says
+/// whether a client may read them here when this node replicates their
+/// owner: asked only then.
+fn route_keys<'k, I: Iterator<Item = &'k [u8]>>(
+    migrate: bool,
+    keys: impl Fn() -> I,
+    cluster: &crate::cluster::ClusterState,
+    asking_flag: bool,
+    reads_on_replica: impl Fn() -> bool,
+    has_key_locally: impl Fn(&[u8]) -> bool,
+) -> RouteDecision {
+    let mut all = keys();
+    let Some(first) = all.next() else {
         return RouteDecision::Passthrough;
     };
 
     // Every key must hash to the same slot.
-    let first_slot = key_hash_slot(cmd[first]);
-    for pos in positions {
-        if key_hash_slot(cmd[pos]) != first_slot {
+    let first_slot = key_hash_slot(first);
+    for key in all {
+        if key_hash_slot(key) != first_slot {
             return RouteDecision::CrossSlot;
         }
     }
@@ -390,16 +484,19 @@ pub fn route_named(
 
     let me = cluster.myself();
     let node_addr = |id: &crate::cluster::NodeId| {
-        cluster
-            .nodes
-            .read()
-            .get(id)
-            .map(|n| (cluster.endpoint_of(n), n.client_facing_port()))
+        cluster.nodes.read().get(id).map(|n| {
+            (
+                cluster.endpoint_of(n, false),
+                cluster.endpoint_of(n, true),
+                n.client_facing_port(),
+            )
+        })
     };
     let moved_to = |id: &crate::cluster::NodeId| match node_addr(id) {
-        Some((ip, port)) => RouteDecision::Moved {
+        Some((ip, ip6, port)) => RouteDecision::Moved {
             slot: first_slot,
             target_ip: ip,
+            target_ip6: ip6,
             target_port: port,
         },
         None => RouteDecision::Unassigned { slot: first_slot },
@@ -407,9 +504,9 @@ pub fn route_named(
     // How many of the command's keys this node holds, and how many it names.
     let local_keys = || {
         let (mut present, mut total) = (0usize, 0usize);
-        for pos in keys.iter() {
+        for key in keys() {
             total += 1;
-            if has_key_locally(cmd[pos]) {
+            if has_key_locally(key) {
                 present += 1;
             }
         }
@@ -423,7 +520,7 @@ pub fn route_named(
             // MIGRATE runs here too, as in Redis while a slot is open:
             // `redis-cli --cluster fix` moves the keys of a node it set
             // importing back to the slot's owner with it (#295).
-            if name == "MIGRATE" {
+            if migrate {
                 return RouteDecision::OwnedSlot(first_slot);
             }
             if !asking_flag {
@@ -443,7 +540,7 @@ pub fn route_named(
         (Some(owner_id), Some(MigrationState::Migrating { dest_id })) if owner_id == me => {
             // MIGRATE is how the keys leave: it always runs here, whichever
             // of its keys are still present (the missing ones are skipped).
-            if name == "MIGRATE" {
+            if migrate {
                 return RouteDecision::OwnedSlot(first_slot);
             }
             let (present, total) = local_keys();
@@ -453,9 +550,10 @@ pub fn route_named(
                 // None here: either all moved or never existed. The
                 // destination can answer either way.
                 match node_addr(&dest_id) {
-                    Some((ip, port)) => RouteDecision::Ask {
+                    Some((ip, ip6, port)) => RouteDecision::Ask {
                         slot: first_slot,
                         target_ip: ip,
+                        target_ip6: ip6,
                         target_port: port,
                     },
                     None => RouteDecision::Unassigned { slot: first_slot },
@@ -477,10 +575,7 @@ pub fn route_named(
             let i_replicate_owner = cluster.nodes.read().get(&me).is_some_and(|n| {
                 n.flags.contains(NodeFlags::REPLICA) && n.master_id == Some(owner_id)
             });
-            if i_replicate_owner
-                && !crate::replication::is_denied_on_readonly_replica(name, cmd)
-                && readonly_client()
-            {
+            if i_replicate_owner && reads_on_replica() {
                 RouteDecision::OwnedSlot(first_slot)
             } else {
                 moved_to(&owner_id)

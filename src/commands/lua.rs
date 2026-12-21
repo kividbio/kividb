@@ -127,10 +127,65 @@ return struct
 
 /// Scripts by SHA1. A source is shared with whoever runs it: scripts are a
 /// few kilobytes each, and one was copied whole for every call.
-static SCRIPT_STORE: OnceLock<RwLock<HashMap<String, Arc<str>>>> = OnceLock::new();
+static SCRIPT_STORE: OnceLock<RwLock<ahash::AHashMap<String, Arc<str>>>> = OnceLock::new();
 
-fn script_store() -> &'static RwLock<HashMap<String, Arc<str>>> {
-    SCRIPT_STORE.get_or_init(|| RwLock::new(HashMap::new()))
+fn script_store() -> &'static RwLock<ahash::AHashMap<String, Arc<str>>> {
+    // Looked up by every EVALSHA: ahash, not SipHash (#901).
+    SCRIPT_STORE.get_or_init(|| RwLock::new(ahash::AHashMap::new()))
+}
+
+thread_local! {
+    /// Whether each script this thread has been asked about keeps to its
+    /// `KEYS` (`lua_keys_only`): by a 128-bit hash of the body for `EVAL`,
+    /// and of the digest for `EVALSHA`, so that nothing of the script is
+    /// copied. Read once a thread, and again only after
+    /// [`KEEPS_TO_KEYS_MAX`] others.
+    static KEEPS_TO_KEYS: RefCell<[ahash::AHashMap<u128, bool>; 2]> =
+        RefCell::new(Default::default());
+}
+
+/// Scripts written out anew for each call would grow [`KEEPS_TO_KEYS`]
+/// without end: past this it starts again.
+const KEEPS_TO_KEYS_MAX: usize = 1024;
+
+/// Whether the script of `cmd` (`EVAL`, `EVALSHA` or their `_RO` forms,
+/// with their arguments) keeps to its `KEYS`: names no key but `KEYS[n]`,
+/// and calls only commands whose keys are known (`lua_keys_only`). False
+/// for a digest of no script the server has.
+pub(crate) fn script_keeps_to_its_keys(cmd: &[&[u8]]) -> bool {
+    let (Some(name), Some(&named)) = (cmd.first(), cmd.get(1)) else {
+        return false;
+    };
+    let by_digest = name.len() >= 7 && name[..7].eq_ignore_ascii_case(b"EVALSHA");
+    let hash = xxhash_rust::xxh3::xxh3_128(named);
+    let known = KEEPS_TO_KEYS.with(|known| known.borrow()[by_digest as usize].get(&hash).copied());
+    if let Some(known) = known {
+        return known;
+    }
+    let keeps = if by_digest {
+        let Ok(sha) = std::str::from_utf8(named) else {
+            return false;
+        };
+        let Some(source) = script_store()
+            .read()
+            .get(&sha.to_ascii_lowercase())
+            .cloned()
+        else {
+            return false;
+        };
+        super::lua_keys_only::keeps_to_its_keys(&source)
+    } else {
+        std::str::from_utf8(named).is_ok_and(super::lua_keys_only::keeps_to_its_keys)
+    };
+    KEEPS_TO_KEYS.with(|known| {
+        let mut known = known.borrow_mut();
+        let known = &mut known[by_digest as usize];
+        if known.len() >= KEEPS_TO_KEYS_MAX {
+            known.clear();
+        }
+        known.insert(hash, keeps);
+    });
+    keeps
 }
 
 /// How many scripts sent only with `EVAL` the cache keeps, as Redis 7.4:
@@ -143,7 +198,7 @@ const EVAL_SCRIPTS_MAX: usize = 500;
 #[derive(Default)]
 struct EvalScripts {
     by_use: std::collections::BTreeMap<u64, String>,
-    last_used: HashMap<String, u64>,
+    last_used: ahash::AHashMap<String, u64>,
     clock: u64,
 }
 
@@ -174,14 +229,20 @@ fn eval_script_added(sha: &str) {
 /// recently used.
 fn eval_script_used(sha: &str) {
     let mut scripts = EVAL_SCRIPTS.lock();
-    let Some(was) = scripts.last_used.get(sha).copied() else {
+    let scripts = &mut *scripts;
+    let Some(last_used) = scripts.last_used.get_mut(sha) else {
         return;
     };
     scripts.clock += 1;
     let now = scripts.clock;
-    scripts.by_use.remove(&was);
-    scripts.by_use.insert(now, sha.to_string());
-    scripts.last_used.insert(sha.to_string(), now);
+    // Moved to its new place, not made again: a script sent with `EVAL` each
+    // time (Appwrite's) made two copies of its digest a call (#901).
+    let was = std::mem::replace(last_used, now);
+    let name = scripts
+        .by_use
+        .remove(&was)
+        .unwrap_or_else(|| sha.to_string());
+    scripts.by_use.insert(now, name);
 }
 
 /// `SCRIPT LOAD` of a script: kept from now on, whatever `EVAL` sent.
@@ -219,6 +280,60 @@ pub(crate) fn cached_script_declares_writes(sha: &[u8]) -> bool {
 }
 
 /// The same, of the cached script with this SHA1.
+/// Whether a script command, queued in a transaction, is one Redis refuses
+/// with memory over the limit (its `denyoom`, from the script's flags): a
+/// script with a first line that says neither `allow-oom` nor `no-writes`,
+/// a function registered with neither. One not known (no such script
+/// cached, no such function) is not: it is held to its flags when it runs.
+pub(crate) fn script_denies_oom(name: &str, cmd: &[&[u8]]) -> bool {
+    let Some(&first) = cmd.get(1) else {
+        return false;
+    };
+    match name {
+        "EVAL" => source_denies_oom(first),
+        "EVALSHA" => {
+            let sha = String::from_utf8_lossy(first).to_ascii_lowercase();
+            script_store()
+                .read()
+                .get(&sha)
+                .is_some_and(|source| source_denies_oom(source.as_bytes()))
+        }
+        "FCALL" => function_denies_oom(first),
+        _ => false,
+    }
+}
+
+fn source_denies_oom(source: &[u8]) -> bool {
+    let Ok(source) = std::str::from_utf8(source) else {
+        return false;
+    };
+    source.starts_with("#!")
+        && preprocess_eval_script(source)
+            .is_ok_and(|(_, flags)| !flags.allow_oom && !flags.no_writes)
+}
+
+fn function_denies_oom(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    let Ok(canon_name) = resolve_registered_function_name(name) else {
+        return false;
+    };
+    let Some(library) = fn_name_to_library().read().get(&canon_name).cloned() else {
+        return false;
+    };
+    let store = function_store().read();
+    store
+        .get(&library)
+        .and_then(|library| library.registered.iter().find(|f| f.name == canon_name))
+        .is_some_and(|function| {
+            !function
+                .flags
+                .iter()
+                .any(|flag| flag == "allow-oom" || flag == "no-writes")
+        })
+}
+
 pub(crate) fn cached_script_declares_no_writes(sha: &[u8]) -> bool {
     let sha = String::from_utf8_lossy(sha).to_ascii_lowercase();
     script_store()
@@ -362,8 +477,18 @@ thread_local! {
 }
 /// Nested `try_with_lua` / nested eval on the same OS thread.
 static LUA_HOLD_DEPTH: AtomicUsize = AtomicUsize::new(0);
-/// True while at least one thread holds `LUA_VM` (outermost acquisition).
-static LUA_SCRIPT_BUSY_OTHERS: AtomicBool = AtomicBool::new(false);
+/// Whether other clients wait for a script, or are told `BUSY`: [`VM_HELD`]
+/// while a thread holds `LUA_VM` (outermost acquisition), and
+/// [`BESIDE_OVER_LIMIT`] for each script running beside others that has run
+/// for longer than `lua-time-limit`. One word, so that the look every
+/// command takes at it (`lua_server_busy_for_command`) is one load.
+static SCRIPT_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// [`SCRIPT_BUSY`]: a thread holds `LUA_VM`.
+const VM_HELD: usize = 1;
+/// [`SCRIPT_BUSY`]: added by a script running beside others once it has run
+/// for longer than `lua-time-limit` (`beside_script_over_its_time_limit`),
+/// and taken away when it ends.
+const BESIDE_OVER_LIMIT: usize = 2;
 /// Unix ms at which the script now holding the VM took it.
 static LUA_SCRIPT_STARTED_MS: AtomicU64 = AtomicU64::new(0);
 /// Whether the script now holding the VM has written. `SCRIPT KILL` comes
@@ -387,24 +512,23 @@ pub(crate) fn functions_vm_bytes() -> u64 {
     FUNCTIONS_VM_BYTES.load(Ordering::Relaxed)
 }
 
-/// Whether the script that holds the VM has been running for longer than
-/// `lua-time-limit`: the point at which waiting for it stops and `BUSY`
+/// Whether a script has been running for longer than `lua-time-limit`: the
+/// script that holds the shared VM, or one running beside others on its
+/// thread's own, found so by its hook or here, by its start
+/// ([`BESIDE_STARTED`]). The point at which waiting for it stops and `BUSY`
 /// begins. Never, with the limit set to 0.
 pub(crate) fn running_script_is_over_its_time_limit() -> bool {
     let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
+    let busy = SCRIPT_BUSY.load(Ordering::Acquire);
     let over = limit > 0
-        && LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire)
-        && crate::replication::unix_ms()
-            .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed))
-            > limit;
+        && (busy >= BESIDE_OVER_LIMIT
+            || (busy & VM_HELD != 0
+                && crate::replication::unix_ms()
+                    .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed))
+                    > limit)
+            || beside_found_over(limit));
     if over {
-        log_throttled!(
-            10,
-            crate::loglevel::WARN,
-            "A script has run for more than lua-time-limit ({limit} ms): other clients now get \
-             BUSY. SCRIPT KILL (or FUNCTION KILL) stops it if it has not written yet; otherwise \
-             only SHUTDOWN NOSAVE does"
-        );
+        say_over_its_time_limit(limit);
     }
     over
 }
@@ -414,10 +538,182 @@ pub(crate) fn running_script_is_over_its_time_limit() -> bool {
 const VM_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
 /// Max script runtime in ms (0 = no limit). Default matches Redis.
 static LUA_TIME_LIMIT_MS: AtomicU64 = AtomicU64::new(5000);
+/// `SCRIPT KILL` (or `FUNCTION KILL`) of the script that holds the shared VM.
 static LUA_SCRIPT_KILL_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// After the first SCRIPT KILL hook fires, we escalate to `every_line` (Redis `script_lua.c`) so
-/// `pcall` cannot swallow the kill error and spin forever on an outer `while` loop.
-static LUA_KILL_HOOK_ESCALATED: AtomicBool = AtomicBool::new(false);
+/// `SCRIPT KILL`s of the scripts running beside others, ever: each such
+/// script is killed by one that comes after it started
+/// ([`BESIDE_KILL_FROM`]), however the others end meanwhile.
+static BESIDE_KILLS: AtomicU64 = AtomicU64::new(0);
+/// Scripts running beside others that have written, for `SCRIPT KILL`.
+static TAG_SCRIPTS_WROTE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// For the script running beside others on this thread: [`BESIDE_KILLS`]
+    /// as it started. `None` on a thread that runs no such script.
+    static BESIDE_KILL_FROM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The script running beside others on this thread, which has no entry
+    /// of [`BESIDE_STARTED`], has run for longer than `lua-time-limit`, and
+    /// is counted in [`SCRIPT_BUSY`].
+    static BESIDE_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The script running beside others on this thread has written, and is
+    /// counted in [`TAG_SCRIPTS_WROTE`].
+    static BESIDE_WROTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// After the first SCRIPT KILL hook fires, we escalate to `every_line` (Redis `script_lua.c`) so
+    /// `pcall` cannot swallow the kill error and spin forever on an outer `while` loop. Of the VM
+    /// this thread runs its script in: the shared one, or its own.
+    static KILL_HOOK_ESCALATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the script running on this thread is to be killed: by a `SCRIPT
+/// KILL` since it started, for one running beside others; by the request
+/// to the script holding the shared VM otherwise.
+fn kill_requested() -> bool {
+    match BESIDE_KILL_FROM.with(std::cell::Cell::get) {
+        Some(from) => BESIDE_KILLS.load(Ordering::SeqCst) != from,
+        None => LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst),
+    }
+}
+
+/// When each script running beside others started: one entry for each
+/// thread that runs them ([`MY_BESIDE_SLOT`]), in ms since
+/// [`BESIDE_EPOCH`] plus one, 0 while it runs none, and [`OVER_MARK`] added
+/// once the script is counted in [`SCRIPT_BUSY`]. A script is found past
+/// `lua-time-limit` by its hook, and by whoever waits for scripts
+/// ([`running_script_is_over_its_time_limit`]): one waiting in a long
+/// `redis.call` runs no Lua, and its hook does not run.
+const BESIDE_SLOTS: usize = 1024;
+static BESIDE_STARTED: [AtomicU64; BESIDE_SLOTS] = [const { AtomicU64::new(0) }; BESIDE_SLOTS];
+/// Which entries of [`BESIDE_STARTED`] a thread has.
+static BESIDE_SLOT_TAKEN: [AtomicBool; BESIDE_SLOTS] =
+    [const { AtomicBool::new(false) }; BESIDE_SLOTS];
+/// One past the highest entry ever given: the entries a look reads.
+static BESIDE_SLOTS_SEEN: AtomicUsize = AtomicUsize::new(0);
+const OVER_MARK: u64 = 1 << 63;
+/// A thread with no entry (more threads than [`BESIDE_SLOTS`] run such
+/// scripts at once): only its hook finds its script past the limit
+/// ([`BESIDE_OVER`]).
+const NO_SLOT: usize = usize::MAX;
+static BESIDE_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+/// A thread's entry of [`BESIDE_STARTED`], given back when the thread ends.
+struct BesideSlot(usize);
+
+impl Drop for BesideSlot {
+    fn drop(&mut self) {
+        if self.0 != NO_SLOT {
+            BESIDE_STARTED[self.0].store(0, Ordering::SeqCst);
+            BESIDE_SLOT_TAKEN[self.0].store(false, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static MY_BESIDE_SLOT: BesideSlot = BesideSlot(take_beside_slot());
+}
+
+fn take_beside_slot() -> usize {
+    for (at, taken) in BESIDE_SLOT_TAKEN.iter().enumerate() {
+        if taken
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            BESIDE_SLOTS_SEEN.fetch_max(at + 1, Ordering::SeqCst);
+            return at;
+        }
+    }
+    NO_SLOT
+}
+
+fn beside_ms(at: std::time::Instant) -> u64 {
+    at.saturating_duration_since(*BESIDE_EPOCH).as_millis() as u64
+}
+
+/// Whether the script in entry `slot` of [`BESIDE_STARTED`] has run for
+/// longer than `limit` ms at `now_ms`: counted in [`SCRIPT_BUSY`] the first
+/// time, once, by whoever finds it, until it ends.
+fn beside_entry_over(slot: usize, now_ms: u64, limit: u64) -> bool {
+    let entry = &BESIDE_STARTED[slot];
+    let started = entry.load(Ordering::Acquire);
+    if started == 0 {
+        return false;
+    }
+    if started & OVER_MARK != 0 {
+        return true;
+    }
+    if now_ms.saturating_sub(started - 1) <= limit {
+        return false;
+    }
+    match entry.compare_exchange(
+        started,
+        started | OVER_MARK,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+            true
+        }
+        // Ended meanwhile (0, or another script's start), or found by
+        // another.
+        Err(now) => now & OVER_MARK != 0,
+    }
+}
+
+/// Whether any script running beside others has run longer than `limit`
+/// ms: counted as such if so ([`beside_entry_over`]).
+fn beside_found_over(limit: u64) -> bool {
+    if TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let now = beside_ms(std::time::Instant::now());
+    (0..BESIDE_SLOTS_SEEN.load(Ordering::SeqCst)).any(|slot| beside_entry_over(slot, now, limit))
+}
+
+/// For the script running beside others on this thread, from its hook:
+/// whether it has run for longer than `lua-time-limit`. The first time it
+/// has, it is counted in [`SCRIPT_BUSY`] until it ends, and every other
+/// client's command is answered `BUSY` meanwhile, as for a script that runs
+/// alone ([`running_script_is_over_its_time_limit`]).
+fn beside_script_over_its_time_limit(now: std::time::Instant) -> bool {
+    let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
+    if limit == 0 {
+        return false;
+    }
+    let slot = MY_BESIDE_SLOT.with(|s| s.0);
+    let over = if slot != NO_SLOT {
+        beside_entry_over(slot, beside_ms(now), limit)
+    } else {
+        if BESIDE_OVER.with(std::cell::Cell::get) {
+            return true;
+        }
+        let over = VM_RUN_STARTED
+            .with(std::cell::Cell::get)
+            .is_some_and(|started| {
+                now.duration_since(started) > std::time::Duration::from_millis(limit)
+            });
+        if over {
+            BESIDE_OVER.with(|o| o.set(true));
+            SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+        }
+        over
+    };
+    if over {
+        say_over_its_time_limit(limit);
+    }
+    over
+}
+
+/// The log line of a script past `lua-time-limit`, at most every 10 s.
+fn say_over_its_time_limit(limit: u64) {
+    log_throttled!(
+        10,
+        crate::loglevel::WARN,
+        "A script has run for more than lua-time-limit ({limit} ms): other clients now get \
+         BUSY. SCRIPT KILL (or FUNCTION KILL) stops it if it has not written yet; otherwise \
+         only SHUTDOWN NOSAVE does"
+    );
+}
 
 thread_local! {
     /// Populated during `FUNCTION LOAD` via `redis.register_function`.
@@ -661,13 +957,16 @@ fn function_environment(lua: &Lua) -> LuaResult<(LuaTable, LuaTable, LuaTable)> 
     Ok((env, meta, loading))
 }
 
-/// Run a library's code (its shebang line removed).
+/// Run a library's code (its shebang line emptied). As in Redis, it is
+/// `user_function`, so that an error names `user_function:<line>`, counted
+/// from the shebang line (#1054).
 fn run_library_code(lua: &Lua, code: &str) -> LuaResult<()> {
     let (env, meta, loading) = function_environment(lua)?;
     meta.raw_set("__index", loading)?;
+    let code = &*super::lua_arg::with_implicit_arg(code);
     let result = table_errors(
         lua.load(code)
-            .set_name("=library")
+            .set_name("=user_function")
             .set_environment(env)
             .exec(),
     );
@@ -683,8 +982,14 @@ fn lua_error_message(error: &LuaError) -> String {
         LuaError::SyntaxError { message, .. } => message.clone(),
         other => other.to_string(),
     };
-    if let Some((_, msg)) = marked_table_error(&message) {
-        return msg.to_string();
+    // A table's `err`, or what `error` raised kept with its place
+    // (`remember_error_place`): its message. `error` is not there while a
+    // library loads, as in Redis, but nothing marked is let out if that
+    // changes.
+    for mark in [TABLE_ERROR_MARK, PLACE_ERROR_MARK] {
+        if let Some((_, _, msg)) = marked_error(&message, mark) {
+            return msg.to_string();
+        }
     }
     message
         .lines()
@@ -823,32 +1128,71 @@ thread_local! {
 /// Clears script evaluation context when leaving `EVAL` / `FCALL`.
 struct ClearScriptEval<'a> {
     lua: &'a Lua,
+    /// Whether the script's `KEYS` and `ARGV` are big enough to be worth
+    /// letting go of now ([`arguments_worth_releasing`]).
+    release_arguments: bool,
+}
+
+/// Arguments of more than this many bytes are let go of when their script
+/// ends; smaller ones stay in `KEYS` and `ARGV` until the next script
+/// replaces them, unseen by anyone (#901: replacing them after every script
+/// was a tenth of what `return 1` cost).
+const RELEASE_ARGUMENTS_BYTES: usize = 4096;
+
+fn arguments_worth_releasing<A: AsRef<[u8]>>(keys: &[A], argv: &[A]) -> bool {
+    keys.len() + argv.len() > 64
+        || keys
+            .iter()
+            .chain(argv)
+            .map(|a| a.as_ref().len())
+            .sum::<usize>()
+            > RELEASE_ARGUMENTS_BYTES
 }
 
 impl Drop for ClearScriptEval<'_> {
     fn drop(&mut self) {
+        REFUSES_WRITES.with(|refuses| refuses.set(false));
         SCRIPT_EVAL.with(|c| {
             *c.borrow_mut() = None;
         });
-        // The arguments are let go of. What stands in for them until the
-        // next script sets its own is one empty table kept with the VM: no
-        // script sees it, each being given new tables before it runs.
-        let empty = match self.lua.app_data_ref::<EmptyArguments>() {
-            Some(empty) => Some(empty.0.clone()),
-            None => self.lua.create_table().ok().inspect(|table| {
-                self.lua.set_app_data(EmptyArguments(table.clone()));
-            }),
-        };
-        if let Some(empty) = empty {
-            let globals = self.lua.globals();
-            let _ = globals.raw_set("KEYS", empty.clone());
-            let _ = globals.raw_set("ARGV", empty);
+        if !self.release_arguments {
+            return;
         }
+        // The arguments are let go of. What stands in for them until the
+        // next script sets its own is one empty table kept with the VM (in
+        // its registry): no script sees it, each being given new tables
+        // before it runs. On Lua's stack, in one protected call: through
+        // mlua's tables it was a twentieth of what a short script cost.
+        //
+        // SAFETY: the closure leaves the stack empty, and runs protected.
+        let _ = unsafe {
+            self.lua.exec_raw::<()>((), |state| {
+                use mlua::ffi;
+                ffi::lua_checkstack(state, 4);
+                ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, ffi::LUA_RIDX_GLOBALS);
+                if ffi::lua_getfield(state, ffi::LUA_REGISTRYINDEX, NO_ARGUMENTS.as_ptr())
+                    != ffi::LUA_TTABLE
+                {
+                    ffi::lua_pop(state, 1);
+                    ffi::lua_createtable(state, 0, 0);
+                    ffi::lua_pushvalue(state, -1);
+                    ffi::lua_setfield(state, ffi::LUA_REGISTRYINDEX, NO_ARGUMENTS.as_ptr());
+                }
+                for name in [c"KEYS", c"ARGV"] {
+                    ffi::lua_pushstring(state, name.as_ptr());
+                    ffi::lua_pushvalue(state, -2);
+                    // Raw: past the `__newindex` that protects the globals.
+                    ffi::lua_rawset(state, -4);
+                }
+                ffi::lua_settop(state, 0);
+            })
+        };
     }
 }
 
-/// See [`ClearScriptEval`]'s `drop`.
-struct EmptyArguments(LuaTable);
+/// Where in a VM's registry the empty table stands in for `KEYS` and `ARGV`
+/// between scripts (see [`ClearScriptEval`]'s `drop`).
+const NO_ARGUMENTS: &std::ffi::CStr = c"__kividb_no_arguments";
 
 struct ScriptEval {
     /// Opaque `*mut Ctx` — stored as integer to avoid naming `Ctx`'s lifetime on this struct.
@@ -870,6 +1214,44 @@ struct ScriptEval {
     /// In a cluster, the slot the script works in: its first key's, from
     /// `KEYS`, or else the first key a `redis.call` used.
     slot: Option<u16>,
+    /// The script's `KEYS`, routed with the command that runs it.
+    declared: DeclaredKeys,
+}
+
+/// Where a running script's `KEYS` are: the arguments of the command that
+/// runs it, which outlive its [`ScriptEval`] (cleared by
+/// [`ClearScriptEval`] before they go). Kept as a pointer and a length, as
+/// `ScriptEval::ctx_addr` is, so that a script pays nothing to keep them;
+/// read only by [`script_declares`].
+#[derive(Clone, Copy)]
+enum DeclaredKeys {
+    /// `EVAL`'s and `EVALSHA`'s.
+    Borrowed(*const &'static [u8], usize),
+    /// `FCALL`'s.
+    Owned(*const Vec<u8>, usize),
+}
+
+impl DeclaredKeys {
+    fn of_eval(keys: &[&[u8]]) -> Self {
+        Self::Borrowed(keys.as_ptr().cast(), keys.len())
+    }
+
+    fn of_function(keys: &[Vec<u8>]) -> Self {
+        Self::Owned(keys.as_ptr(), keys.len())
+    }
+
+    fn contains(self, key: &[u8]) -> bool {
+        // SAFETY: the keys are alive while the `ScriptEval` that holds this
+        // is (see the type).
+        match self {
+            Self::Borrowed(ptr, len) => {
+                unsafe { std::slice::from_raw_parts::<&[u8]>(ptr.cast(), len) }.contains(&key)
+            }
+            Self::Owned(ptr, len) => unsafe { std::slice::from_raw_parts(ptr, len) }
+                .iter()
+                .any(|declared| declared.as_slice() == key),
+        }
+    }
 }
 
 thread_local! {
@@ -928,6 +1310,16 @@ pub(crate) fn script_allow_oom() -> bool {
 /// (see [`ScriptEval::slot`]); `None` outside a script.
 pub(crate) fn script_slot() -> Option<(Option<u16>, bool)> {
     SCRIPT_EVAL.with(|c| c.borrow().as_ref().map(|s| (s.slot, s.allow_cross_slot)))
+}
+
+/// Whether `key` is one of the running script's `KEYS`; `false` outside a
+/// script.
+pub(crate) fn script_declares(key: &[u8]) -> bool {
+    SCRIPT_EVAL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|s| s.declared.contains(key))
+    })
 }
 
 /// Make `slot` the running script's slot, if it has none yet.
@@ -998,7 +1390,7 @@ where
         impl Drop for NestedDepth {
             fn drop(&mut self) {
                 LUA_HOLD_DEPTH.fetch_sub(1, Ordering::SeqCst);
-                // Do not touch [`LUA_SCRIPT_BUSY_OTHERS`] here — only the outermost guard in this
+                // Do not touch [`SCRIPT_BUSY`] here — only the outermost guard in this
                 // thread drops it when the Lua VM is truly released (Redis CMD_ALLOW_BUSY relies on
                 // other connections still seeing `-BUSY` while nested `redis.call` unwinds).
             }
@@ -1028,14 +1420,14 @@ where
     if prev == 0 {
         LUA_SCRIPT_STARTED_MS.store(crate::replication::unix_ms(), Ordering::Relaxed);
         LUA_HOLDER_WROTE.store(false, Ordering::SeqCst);
-        LUA_SCRIPT_BUSY_OTHERS.store(true, Ordering::SeqCst);
+        SCRIPT_BUSY.fetch_or(VM_HELD, Ordering::SeqCst);
     }
     struct OuterDepth;
     impl Drop for OuterDepth {
         fn drop(&mut self) {
             let p = LUA_HOLD_DEPTH.fetch_sub(1, Ordering::SeqCst);
             if p == 1 {
-                LUA_SCRIPT_BUSY_OTHERS.store(false, Ordering::SeqCst);
+                SCRIPT_BUSY.fetch_and(!VM_HELD, Ordering::SeqCst);
             }
         }
     }
@@ -1079,11 +1471,26 @@ fn with_this_threads_vm<F, R>(vm: Vm, f: F) -> R
 where
     F: FnOnce(&Lua) -> R,
 {
+    // Read before it is counted: a `SCRIPT KILL` that counts it comes after.
+    BESIDE_KILL_FROM.with(|from| from.set(Some(BESIDE_KILLS.load(Ordering::SeqCst))));
     TAG_SCRIPTS_RUNNING.fetch_add(1, Ordering::SeqCst);
     struct Running;
     impl Drop for Running {
         fn drop(&mut self) {
+            if BESIDE_WROTE.with(|w| w.replace(false)) {
+                TAG_SCRIPTS_WROTE.fetch_sub(1, Ordering::SeqCst);
+            }
+            let slot = MY_BESIDE_SLOT.with(|s| s.0);
+            let counted = if slot != NO_SLOT {
+                BESIDE_STARTED[slot].swap(0, Ordering::SeqCst) & OVER_MARK != 0
+            } else {
+                BESIDE_OVER.with(|o| o.replace(false))
+            };
+            if counted {
+                SCRIPT_BUSY.fetch_sub(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+            }
             TAG_SCRIPTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            BESIDE_KILL_FROM.with(|from| from.set(None));
         }
     }
     let _running = Running;
@@ -1117,6 +1524,12 @@ where
         let _clear_exec = ClearExecLua;
 
         let started = std::time::Instant::now();
+        // For whoever waits for scripts to find it past its time limit
+        // without its hook.
+        let slot = MY_BESIDE_SLOT.with(|s| s.0);
+        if slot != NO_SLOT {
+            BESIDE_STARTED[slot].store(beside_ms(started) + 1, Ordering::SeqCst);
+        }
         VM_RUN_STARTED.with(|c| c.set(Some(started)));
         let out = f(lua);
         VM_RUN_STARTED.with(|c| c.set(None));
@@ -1167,7 +1580,7 @@ fn keep_the_runtime_listening() {
         && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
     {
         let remote = handle.clone();
-        handle.spawn_blocking(move || {
+        crate::cpus::spawn_blocking_on(&handle, move || {
             remote.spawn(async {});
         });
     }
@@ -1188,6 +1601,45 @@ pub(crate) fn lua_time_limit_ms_set(ms: u64) {
     LUA_TIME_LIMIT_MS.store(ms, Ordering::Relaxed);
 }
 
+/// Whether the running script's writes are refused for memory: it started
+/// with memory over the limit and has had none let through yet.
+#[inline]
+pub(crate) fn script_refuses_writes() -> bool {
+    REFUSES_WRITES.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The running script's writes are refused for memory: memory was over
+    /// the limit, room made, when it started (`eviction::oom_at_start`), and
+    /// no write of it has been let through yet (Redis's `SCRIPT_WRITE_DIRTY`
+    /// unset). Set as the script starts, cleared at its first write let
+    /// through and when it ends.
+    static REFUSES_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The running script's write was let through (see
+/// [`script_refuses_writes`]).
+#[inline]
+pub(crate) fn script_mark_write_dirty() {
+    REFUSES_WRITES.with(|refuses| refuses.set(false));
+}
+
+/// The refusal of a script that may write, started with memory over the
+/// limit (`eviction::oom_at_start`). As Redis answers it: with the plain
+/// OOM error where the script is the command, refused before it runs; with
+/// the flag named inside a transaction, where it is not.
+fn refused_for_memory() -> String {
+    crate::eviction::refused_in_script(
+        crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    if !crate::lazyfree::in_exec() {
+        "OOM command not allowed when used memory > 'maxmemory'.".into()
+    } else {
+        "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
+            .into()
+    }
+}
+
 /// Called after a successful mutating command executed from `redis.call`.
 pub(crate) fn script_note_successful_write() {
     SCRIPT_EVAL.with(|c| {
@@ -1195,9 +1647,16 @@ pub(crate) fn script_note_successful_write() {
             se.wrote = true;
         }
     });
-    // The script holding the shared VM: for `SCRIPT KILL`, from elsewhere.
+    // For `SCRIPT KILL`, from elsewhere: the script holding the shared VM,
+    // or one running beside others on its thread's own.
     if EXEC_LUA.with(|c| c.borrow().is_some()) {
-        LUA_HOLDER_WROTE.store(true, Ordering::SeqCst);
+        if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_some() {
+            if !BESIDE_WROTE.with(|w| w.replace(true)) {
+                TAG_SCRIPTS_WROTE.fetch_add(1, Ordering::SeqCst);
+            }
+        } else {
+            LUA_HOLDER_WROTE.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1222,20 +1681,30 @@ pub(crate) fn lua_command_runs_long_sync_vm(cmd: &[&[u8]]) -> bool {
     name.eq_ignore_ascii_case(b"FUNCTION") && cmd.len() >= 2 && cmd[1].eq_ignore_ascii_case(b"LOAD")
 }
 
-/// Called before every command. While another client's script is running,
-/// this waits for it to finish — a script is one step, as far as everybody
-/// else is concerned — and returns false. It returns true, meaning "reply
-/// `-BUSY`", only if that script has been running for longer than
-/// `lua-time-limit`.
+/// Called before every command. While another client's script holds the
+/// shared VM, this waits for it to finish — a script is one step, as far as
+/// everybody else is concerned — and returns false. It returns true,
+/// meaning "reply `-BUSY`", once a script has been running for longer than
+/// `lua-time-limit`: that one, or one running beside others (which nothing
+/// waits for here: a command waits for it only if it needs its keys, or the
+/// gate alone).
 ///
-/// With no script running — nearly always — it is one atomic load.
+/// With no script running past its limit or holding the shared VM —
+/// nearly always — it is one atomic load.
 pub(crate) fn lua_server_busy_for_command(cmd: &[&[u8]]) -> bool {
     // Pair with SeqCst stores in `try_with_lua`: Relaxed loads could miss the busy transition on weak memory models.
-    if !LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) {
+    if SCRIPT_BUSY.load(Ordering::Acquire) == 0 {
         return false;
     }
     // The script's own `redis.call`s, on the thread that is running it.
     if SCRIPT_EVAL.with(|c| c.borrow().is_some()) || EXEC_LUA.with(|c| c.borrow().is_some()) {
+        return false;
+    }
+    // A command on a thread that holds the command gate already is part of
+    // what holds it: a transaction's, or a turn of the master's stream on a
+    // replica, which applies its writes beside the read-only scripts of the
+    // replica's clients that run beside others, whatever their time.
+    if !crate::command_gate::closes_here() {
         return false;
     }
     if lua_command_allowed_while_busy(cmd) {
@@ -1244,11 +1713,11 @@ pub(crate) fn lua_server_busy_for_command(cmd: &[&[u8]]) -> bool {
     // The VM's lock is released exactly when the script ends, so waiting for
     // it — and letting go of it at once — is waiting for the script.
     loop {
-        if !LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) {
-            return false;
-        }
         if running_script_is_over_its_time_limit() {
             return true;
+        }
+        if SCRIPT_BUSY.load(Ordering::Acquire) & VM_HELD == 0 {
+            return false;
         }
         if LUA_VM.try_lock_for(VM_WAIT_SLICE).is_some() {
             return false;
@@ -1292,6 +1761,9 @@ const BUSY_WITH_FUNCTION: &str =
     "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 /// `SCRIPT KILL` or `FUNCTION KILL` with nothing running.
 const NOT_BUSY: &str = "NOTBUSY No scripts in execution right now.";
+/// `SCRIPT KILL` of a script that has written.
+const UNKILLABLE: &str =
+    "UNKILLABLE Sorry the script already executed write commands against the dataset.";
 
 /// The `BUSY` reply to a command refused while a script runs: it names the
 /// command that stops what is running, `FUNCTION KILL` for a function and
@@ -1310,6 +1782,7 @@ pub(crate) fn busy_reply() -> Vec<u8> {
 /// waited for. As `EVAL` runs it: an expression (`1 + 1`) is taken too.
 fn script_compiles(source: &str) -> Result<(), String> {
     let (body, _) = preprocess_eval_script(source).map_err(|e| format!("ERR {e}"))?;
+    let body = &*super::lua_arg::with_implicit_arg(body);
     let lua = Lua::new();
     if lua
         .load(format!("return {body}"))
@@ -1333,12 +1806,16 @@ fn script_compiles(source: &str) -> Result<(), String> {
 fn kill_running(function: bool) -> Vec<u8> {
     // Scripts running under a tag's lock, each on its thread's VM, are all
     // told: there is no saying which of them the caller means. Those that
-    // have written carry on, as ever.
+    // have written carry on, as ever; if every one has, nothing is killed,
+    // and the answer says so, as for a script that runs alone.
     if !function
         && LUA_HOLD_DEPTH.load(Ordering::SeqCst) == 0
         && TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) > 0
     {
-        LUA_SCRIPT_KILL_REQUESTED.store(true, Ordering::SeqCst);
+        if TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) <= TAG_SCRIPTS_WROTE.load(Ordering::SeqCst) {
+            return resp_error(UNKILLABLE);
+        }
+        BESIDE_KILLS.fetch_add(1, Ordering::SeqCst);
         return resp_simple("OK");
     }
     if LUA_HOLD_DEPTH.load(Ordering::SeqCst) == 0 {
@@ -1356,9 +1833,7 @@ fn dispatch_lua_script_kill() -> Vec<u8> {
         return resp_error(NOT_BUSY);
     }
     if LUA_HOLDER_WROTE.load(Ordering::SeqCst) {
-        return resp_error(
-            "UNKILLABLE Sorry the script already executed write commands against the dataset.",
-        );
+        return resp_error(UNKILLABLE);
     }
     LUA_SCRIPT_KILL_REQUESTED.store(true, Ordering::SeqCst);
     resp_simple("OK")
@@ -2271,8 +2746,15 @@ end
     // Redis's scripting environment re-exports it as a global, so scripts can use either form.
     lua.load("unpack = table.unpack").exec().unwrap();
 
+    // Lua 5.1's `table.getn`, `math.mod`, `gcinfo` and the rest Redis keeps (#898),
+    // made when a script first names one. The globals' `__index` asks for
+    // `gcinfo` through `__kividb_compat51`, which the final setup below takes.
+    let compat51 = super::lua_compat51::prepare(&lua).unwrap();
+    lua.globals().set("__kividb_compat51", compat51).unwrap();
+
     // `string.format` with Lua 5.1's integer conversions, as Redis's
-    // scripts have them (#747): see [`super::lua_format`].
+    // scripts have them (#747): a patched copy of the library's own
+    // `str_format` (#771), see [`super::lua_format`].
     // SAFETY: the state has the `string` library, and the closure leaves
     // the stack as it found it.
     unsafe {
@@ -2302,6 +2784,10 @@ end
     // globals, and globals protection. Must run LAST.
     lua.load(
         r#"
+-- The function that makes the Lua 5.1 library functions (see lua_compat51.rs).
+local _compat51 = __kividb_compat51
+__kividb_compat51 = nil
+
 -- cjson state globals and the array metatable.
 local _guard = {}
 _guard.__is_cjson_array = true
@@ -2432,6 +2918,9 @@ local function env_index(t, k)
     if v ~= nil then
         return v
     end
+    if k == "gcinfo" then
+        return _compat51()
+    end
     error("Script attempted to access nonexistent global variable '" .. k .. "'", 2)
 end
 
@@ -2522,6 +3011,18 @@ end
     }
 
     lua
+}
+
+/// A map key or set member must be something Lua accepts as a table index:
+/// anything but nil (a double arrives as the table `{double=...}`, so there
+/// is no NaN). It is Lua's own error, here as a clean one.
+fn table_key_check(key: &LuaValue, what: &str) -> LuaResult<()> {
+    if matches!(key, LuaValue::Nil) {
+        return Err(LuaError::RuntimeError(format!(
+            "RESP parse: {what} must not be nil"
+        )));
+    }
+    Ok(())
 }
 
 /// Find `\r\n` starting from `start`; returns index of `\r`.
@@ -2631,15 +3132,10 @@ fn parse_resp_value(lua: &Lua, buf: &[u8], pos: usize) -> LuaResult<(LuaValue, u
             for _ in 0..count {
                 let (k, next_k) = parse_resp_value(lua, buf, cur)?;
                 let (v, next_v) = parse_resp_value(lua, buf, next_k)?;
-                match k {
-                    LuaValue::String(ks) => inner.set(ks, v)?,
-                    LuaValue::Integer(i) => inner.set(i, v)?,
-                    _ => {
-                        return Err(LuaError::RuntimeError(
-                            "RESP parse: map key must be string or integer".into(),
-                        ));
-                    }
-                }
+                // Any converted value is a key, as in Redis (`lua_settable`): a
+                // status reply is the table `{ok=...}`, used by identity.
+                table_key_check(&k, "map key")?;
+                inner.set(k, v)?;
                 cur = next_v;
             }
             let outer = lua.create_table()?;
@@ -2741,15 +3237,8 @@ fn parse_resp_value(lua: &Lua, buf: &[u8], pos: usize) -> LuaResult<(LuaValue, u
             let mut cur = end + 2;
             for _ in 0..count {
                 let (elem, next) = parse_resp_value(lua, buf, cur)?;
-                match elem {
-                    LuaValue::String(s) => inner.set(s, true)?,
-                    LuaValue::Integer(i) => inner.set(i, true)?,
-                    _ => {
-                        return Err(LuaError::RuntimeError(
-                            "RESP parse: set member must be string or integer".into(),
-                        ));
-                    }
-                }
+                table_key_check(&elem, "set member")?;
+                inner.set(elem, true)?;
                 cur = next;
             }
             let outer = lua.create_table()?;
@@ -3034,7 +3523,215 @@ fn json_to_lua(
 }
 
 fn lua_value_to_resp(lua: &Lua, val: LuaValue) -> LuaResult<Vec<u8>> {
-    lua_to_resp_inner(lua, val, 0, ReplyProtocol::current())
+    reply_to_resp(lua, val, ReplyProtocol::current())
+}
+
+/// [`lua_value_to_resp`] for `protocol`.
+fn reply_to_resp(lua: &Lua, val: LuaValue, protocol: ReplyProtocol) -> LuaResult<Vec<u8>> {
+    // A table, which is what most scripts return, is written where it lies,
+    // on Lua's stack, into one buffer (#901). What `write_reply` does not
+    // write itself it leaves, and the whole reply is written as before.
+    if let LuaValue::Table(table) = &val
+        && let Some(out) = fast_table_reply(lua, table, protocol)
+    {
+        return Ok(out);
+    }
+    lua_to_resp_inner(lua, val, 0, protocol)
+}
+
+/// What `write_reply` writes for `table`, or `None` for a reply it leaves
+/// to `lua_to_resp_inner`.
+fn fast_table_reply(lua: &Lua, table: &LuaTable, protocol: ReplyProtocol) -> Option<Vec<u8>> {
+    // Room for a short reply, which most are, without growing.
+    let mut out = Vec::with_capacity(128);
+    let mut written = false;
+    // SAFETY: `write_reply` keeps to the stack it is given and raises no
+    // Lua error (see there); the closure leaves the stack empty.
+    let ran = unsafe {
+        lua.exec_raw::<()>(table, |state| {
+            written = write_reply(state, 1, &mut out, 0, protocol);
+            mlua::ffi::lua_settop(state, 0);
+        })
+    };
+    (ran.is_ok() && written).then_some(out)
+}
+
+/// How deep `write_reply` goes before it leaves a reply to
+/// `lua_to_resp_inner`, which knows the limits a deeper one runs into
+/// (`LUA_SCRIPT_RESP_ENCODE_MAX_DEPTH`, the chains of one-element tables).
+const FAST_REPLY_MAX_DEPTH: u32 = 32;
+
+/// Write the value at `idx` of Lua's stack as `lua_to_resp_inner` writes it,
+/// for the shapes nearly every script returns: nil, booleans, numbers,
+/// strings, `{ok = ...}`, `{err = ...}` (as the whole reply) and arrays of
+/// those. False, with what was written to be thrown away, for anything else:
+/// a table with `double`, `big_number`, `verbatim_string`, `set` or `map`,
+/// an error inside an array, a reply deeper than [`FAST_REPLY_MAX_DEPTH`].
+///
+/// Nothing here raises a Lua error, so nothing here can be jumped over: the
+/// table lookups are raw, the keys are C strings Lua keeps cached, and no
+/// value is converted in place (`lua_tolstring` only of strings).
+unsafe fn write_reply(
+    state: *mut mlua::ffi::lua_State,
+    idx: std::ffi::c_int,
+    out: &mut Vec<u8>,
+    depth: u32,
+    protocol: ReplyProtocol,
+) -> bool {
+    use crate::resp::write::push_decimal;
+    use mlua::ffi;
+    let null = |out: &mut Vec<u8>| {
+        out.extend_from_slice(if protocol.client >= 3 {
+            b"_\r\n"
+        } else {
+            b"$-1\r\n"
+        })
+    };
+    let integer = |out: &mut Vec<u8>, n: i64| {
+        out.push(b':');
+        if n < 0 {
+            out.push(b'-');
+        }
+        push_decimal(out, n.unsigned_abs());
+        out.extend_from_slice(b"\r\n");
+    };
+    unsafe {
+        match ffi::lua_type(state, idx) {
+            ffi::LUA_TBOOLEAN => {
+                let b = ffi::lua_toboolean(state, idx) != 0;
+                if protocol.script >= 3 {
+                    if protocol.client >= 3 {
+                        out.extend_from_slice(if b { b"#t\r\n" } else { b"#f\r\n" });
+                    } else {
+                        integer(out, i64::from(b));
+                    }
+                } else if b {
+                    integer(out, 1);
+                } else {
+                    null(out);
+                }
+            }
+            ffi::LUA_TNUMBER => {
+                if ffi::lua_isinteger(state, idx) != 0 {
+                    integer(out, ffi::lua_tointeger(state, idx));
+                } else {
+                    integer(out, lua_number_reply(ffi::lua_tonumber(state, idx)));
+                }
+            }
+            ffi::LUA_TSTRING => {
+                let mut len = 0usize;
+                let ptr = ffi::lua_tolstring(state, idx, &mut len);
+                crate::resp::write::push_header(out, b'$', len);
+                out.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>(), len));
+                out.extend_from_slice(b"\r\n");
+            }
+            ffi::LUA_TTABLE => {
+                if depth >= FAST_REPLY_MAX_DEPTH || ffi::lua_checkstack(state, 3) == 0 {
+                    return false;
+                }
+                // An array is written up to its first nil.
+                let mut count: ffi::lua_Integer = 0;
+                while ffi::lua_rawgeti(state, idx, count + 1) != ffi::LUA_TNIL {
+                    ffi::lua_pop(state, 1);
+                    count += 1;
+                }
+                ffi::lua_pop(state, 1);
+                // A short table holding nothing but those has none of the
+                // keys looked for below: walked, it is known to have no other
+                // key at all, which costs less than asking for seven.
+                if count > PLAIN_ARRAY_WALK || !holds_only(state, idx, count) {
+                    ffi::lua_pushstring(state, c"ok".as_ptr());
+                    if ffi::lua_rawget(state, idx) == ffi::LUA_TSTRING {
+                        let mut len = 0usize;
+                        let ptr = ffi::lua_tolstring(state, -1, &mut len);
+                        let start = out.len();
+                        out.push(b'+');
+                        out.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>(), len));
+                        ffi::lua_pop(state, 1);
+                        for byte in &mut out[start + 1..] {
+                            if matches!(*byte, b'\r' | b'\n') {
+                                *byte = b' ';
+                            }
+                        }
+                        out.extend_from_slice(b"\r\n");
+                        return true;
+                    }
+                    ffi::lua_pop(state, 1);
+                    // `{err = ...}`, as the whole reply only: an error reply is
+                    // counted (`INFO errorstats`) as it is written, and one
+                    // inside an array would be counted again if the rest of the
+                    // array were then left to `lua_to_resp_inner`.
+                    ffi::lua_pushstring(state, c"err".as_ptr());
+                    if ffi::lua_rawget(state, idx) == ffi::LUA_TSTRING {
+                        if depth > 0 {
+                            ffi::lua_pop(state, 1);
+                            return false;
+                        }
+                        let mut len = 0usize;
+                        let ptr = ffi::lua_tolstring(state, -1, &mut len);
+                        let text = String::from_utf8_lossy(std::slice::from_raw_parts(
+                            ptr.cast::<u8>(),
+                            len,
+                        ))
+                        .into_owned();
+                        ffi::lua_pop(state, 1);
+                        out.extend_from_slice(&resp_error(&text));
+                        return true;
+                    }
+                    ffi::lua_pop(state, 1);
+                    for key in [c"double", c"big_number", c"verbatim_string", c"set", c"map"] {
+                        ffi::lua_pushstring(state, key.as_ptr());
+                        let kind = ffi::lua_rawget(state, idx);
+                        ffi::lua_pop(state, 1);
+                        if kind != ffi::LUA_TNIL {
+                            return false;
+                        }
+                    }
+                }
+                crate::resp::write::push_header(out, b'*', count as usize);
+                for at in 1..=count {
+                    ffi::lua_rawgeti(state, idx, at);
+                    let item = ffi::lua_gettop(state);
+                    let written = write_reply(state, item, out, depth + 1, protocol);
+                    ffi::lua_pop(state, 1);
+                    if !written {
+                        return false;
+                    }
+                }
+            }
+            // Nil; and functions, coroutines and userdata: a null, as in Redis.
+            _ => null(out),
+        }
+    }
+    true
+}
+
+/// The longest array `write_reply` walks to see whether it holds anything
+/// else: past this, asking for the seven keys is the cheaper.
+const PLAIN_ARRAY_WALK: mlua::ffi::lua_Integer = 16;
+
+/// Whether the table at `idx` holds exactly `count` entries (which are then
+/// its keys 1 to `count`): walked with `lua_next`, which raises no error for
+/// keys it gave itself.
+unsafe fn holds_only(
+    state: *mut mlua::ffi::lua_State,
+    idx: std::ffi::c_int,
+    count: mlua::ffi::lua_Integer,
+) -> bool {
+    use mlua::ffi;
+    let mut entries: mlua::ffi::lua_Integer = 0;
+    unsafe {
+        ffi::lua_pushnil(state);
+        while ffi::lua_next(state, idx) != 0 {
+            ffi::lua_pop(state, 1);
+            entries += 1;
+            if entries > count {
+                ffi::lua_pop(state, 1);
+                return false;
+            }
+        }
+    }
+    entries == count
 }
 
 /// The protocols a script's reply is written in, as Redis's
@@ -3066,6 +3763,7 @@ impl ReplyProtocol {
                         // which outlives the script and the conversion of
                         // its reply.
                         unsafe { &*(se.ctx_addr as *const Ctx<'_>) }.resp
+                            & crate::commands::ctx::RESP_VERSION
                     };
                     Self {
                         client,
@@ -3341,8 +4039,10 @@ fn parse_shebang(body: &str) -> Result<(String, String), String> {
 fn strip_shebang_for_lua(body: &str) -> String {
     let t = body.trim_start();
     if t.starts_with("#!") {
+        // From the line break on, as Redis gives Lua a library: the lines
+        // keep their numbers, the shebang being line 1 (#1054).
         if let Some(nl) = body.find('\n') {
-            body[nl + 1..].to_string()
+            body[nl..].to_string()
         } else {
             String::new()
         }
@@ -3518,19 +4218,19 @@ unsafe fn run_and_push(state: *mut mlua::ffi::lua_State) -> bool {
         ));
         return false;
     }
-    // A string is used where Lua has it; a number is written out.
-    enum Arg {
-        Lua(*const u8, usize),
-        Written(usize),
-    }
+    // A string is used where Lua has it; a number is written out, into
+    // `written`, and used where it was written: the bytes of each stay where
+    // they are as `written` grows (#901: one list of arguments, not two).
     let mut written: Vec<Vec<u8>> = Vec::new();
-    let mut args: Vec<Arg> = Vec::with_capacity(count as usize);
+    let mut cmd: Vec<&[u8]> = Vec::with_capacity(count as usize);
     for index in 1..=count {
         let bytes = match unsafe { ffi::lua_type(state, index) } {
             ffi::LUA_TSTRING => {
                 let mut len = 0usize;
                 let ptr = unsafe { ffi::lua_tolstring(state, index, &mut len) };
-                args.push(Arg::Lua(ptr.cast(), len));
+                // SAFETY: Lua keeps a string that is on its stack, and these
+                // stay on it until this function returns.
+                cmd.push(unsafe { std::slice::from_raw_parts(ptr.cast(), len) });
                 continue;
             }
             ffi::LUA_TNUMBER => {
@@ -3556,18 +4256,11 @@ unsafe fn run_and_push(state: *mut mlua::ffi::lua_State) -> bool {
                 return false;
             }
         };
+        // SAFETY: the bytes are on the heap, held by `written`, which keeps
+        // them, unchanged and in place, until this function returns.
+        cmd.push(unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) });
         written.push(bytes);
-        args.push(Arg::Written(written.len() - 1));
     }
-    let cmd: Vec<&[u8]> = args
-        .iter()
-        .map(|arg| match arg {
-            // SAFETY: Lua keeps a string that is on its stack, and these
-            // stay on it until this function returns.
-            Arg::Lua(ptr, len) => unsafe { std::slice::from_raw_parts(*ptr, *len) },
-            Arg::Written(at) => written[*at].as_slice(),
-        })
-        .collect();
 
     let ctx = unsafe { &mut *(addr as *mut Ctx<'_>) };
     let reply = execute_command_from_script(ctx, cmd, read_only);
@@ -3724,8 +4417,63 @@ fn install_redis_eval_handlers(lua: &Lua) -> Result<(), String> {
     redis_table
         .set("pcall", fast_pcall)
         .map_err(|e| e.to_string())?;
+    install_global_lookup(lua)?;
     lua.set_app_data(RedisHandlersInstalled);
     Ok(())
+}
+
+/// What a global missing from `_G` is, made a table (#901). The globals'
+/// `__index` is `env_index`, a Lua function, so every `redis.call(...)`
+/// began with a call of it to find `redis`. In its place goes a table that
+/// holds what `env_index` gives for `_G`, `redis`, `cjson`, `cmsgpack` and
+/// `bit`, and whose own `__index` hands any other name to `env_index` (by a
+/// tail call: its error names the script's line, as before).
+/// `getmetatable(_G).__index` still gives `env_index`: the table is not
+/// reachable from a script, which could otherwise change it with `rawset`.
+///
+/// Done once a VM, when it runs its first script, and not when it is made:
+/// what a new VM allocates moves what the functions VM holds after a run of
+/// `FUNCTION LOAD`s (`test_function_loads_are_collected`). Nothing a script
+/// sent has run in the VM before this.
+const GLOBAL_LOOKUP: &str = r#"
+local G, globals_mt, view_mt = ...
+local env_index = rawget(globals_mt, "__index")
+local lookup = { _G = G }
+for _, name in ipairs({ "redis", "cjson", "cmsgpack", "bit" }) do
+    lookup[name] = env_index(G, name)
+end
+setmetatable(lookup, {
+    __index = function(_, k)
+        return env_index(G, k)
+    end,
+    __newindex = rawget(globals_mt, "__newindex"),
+})
+rawset(globals_mt, "__index", lookup)
+rawset(view_mt, "__index", function(_, k)
+    if k == "__index" then
+        return env_index
+    end
+    return globals_mt[k]
+end)
+"#;
+
+fn install_global_lookup(lua: &Lua) -> Result<(), String> {
+    let globals = lua.globals();
+    let Some(globals_mt) = globals.metatable() else {
+        return Ok(());
+    };
+    // The view of the globals' metatable that `getmetatable(_G)` gives.
+    let getmetatable: LuaFunction = globals.raw_get("getmetatable").map_err(|e| e.to_string())?;
+    let view: LuaTable = getmetatable
+        .call(globals.clone())
+        .map_err(|e| e.to_string())?;
+    let Some(view_mt) = view.metatable() else {
+        return Ok(());
+    };
+    lua.load(GLOBAL_LOOKUP)
+        .set_name("=kividb_globals")
+        .call::<()>((globals, globals_mt, view_mt))
+        .map_err(|e| e.to_string())
 }
 
 fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Result<(), String> {
@@ -3741,6 +4489,15 @@ fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Re
             use mlua::ffi;
             ffi::lua_checkstack(state, 6);
             ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, ffi::LUA_RIDX_GLOBALS);
+            // KEYS and ARGV are unset before the next call's are built: what
+            // runs while they are (a collection can) does not see the last
+            // call's. Both keys are in the table already, so this allocates
+            // nothing.
+            for name in [c"KEYS", c"ARGV"] {
+                ffi::lua_pushstring(state, name.as_ptr());
+                ffi::lua_pushnil(state);
+                ffi::lua_rawset(state, -3);
+            }
             for (name, items) in [(c"KEYS", keys), (c"ARGV", argv)] {
                 ffi::lua_pushstring(state, name.as_ptr());
                 ffi::lua_createtable(state, items.len() as std::ffi::c_int, 0);
@@ -3828,10 +4585,10 @@ fn eval(ctx: &mut Ctx, use_sha: bool, read_only: bool) -> Vec<u8> {
         }
     };
 
-    let numkeys_raw: i64 = match std::str::from_utf8(ctx.cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let numkeys_raw: i64 = match crate::commands::helpers::integer_arg(
+        ctx.cmd[2],
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Some(n) => n,
         None => return resp_error("ERR value is not an integer or out of range"),
     };
@@ -3844,12 +4601,27 @@ fn eval(ctx: &mut Ctx, use_sha: bool, read_only: bool) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'eval' command");
     }
 
+    // A script that keeps to its keys, none of them with a hash tag, here
+    // with the command gate alone: from now on a command locks keys without
+    // a tag too, and the next such script runs beside others under its keys'
+    // locks (`tag_locks::lock_untagged_keys_for`). With the gate alone, no
+    // command is between its look at whether to lock its keys and its end.
+    // Any other script run alone: if none such has run for a while, they
+    // stop being locked (`tag_locks::maybe_clear_untagged`).
+    if !ctx.apply_replication && crate::command_gate::alone_on_this_thread() {
+        if crate::tag_locks::untagged_keys_locked() {
+            crate::tag_locks::maybe_clear_untagged();
+        } else if crate::tag_locks::parallel_scripts() {
+            crate::tag_locks::lock_untagged_keys_for(&ctx.cmd);
+        }
+    }
+
     // The arguments where they are, not copies: they are copied once, into
     // the Lua strings the script sees. (What they point at is the caller's
     // and outlives the script; `ctx.cmd` itself is swapped by each
-    // `redis.call`, which is why these are taken out of it first.)
-    let keys: Vec<&[u8]> = ctx.cmd[3..3 + numkeys].to_vec();
-    let argv: Vec<&[u8]> = ctx.cmd[3 + numkeys..].to_vec();
+    // `redis.call`, which is why these are taken out of it first.) One
+    // list, the keys first.
+    let args: Vec<&[u8]> = ctx.cmd[3..].to_vec();
 
     let ctx_ptr: *mut Ctx = ctx;
 
@@ -3857,7 +4629,7 @@ fn eval(ctx: &mut Ctx, use_sha: bool, read_only: bool) -> Vec<u8> {
     let client_id = ctx.client_id;
     count_script_commands(registry, client_id, || {
         match try_with_lua(Vm::Eval, |lua| {
-            eval_script(lua, ctx_ptr, &source, keys, argv, read_only)
+            eval_script(lua, ctx_ptr, &source, &args, numkeys, read_only)
         }) {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => script_error_to_resp(&e, &sha1_hex(&source)),
@@ -3898,6 +4670,75 @@ fn normalize_redis_eval_nil_index_error(s: String) -> String {
     s
 }
 
+/// How Redis words an `EVAL`'d script that does not compile, before Lua's
+/// message: as `SCRIPT LOAD` says it ([`script_compiles`]).
+const SCRIPT_COMPILE_ERROR: &str = "ERR Error compiling script (new function): ";
+
+/// The place Lua puts before a message from a script's code
+/// (`user_script:3: `, `user_function:7: `): the chunk, the line and what
+/// follows.
+fn place_prefix(message: &str) -> Option<(&'static str, &str, &str)> {
+    ["user_script", "user_function"]
+        .into_iter()
+        .find_map(|chunk| {
+            let rest = message.strip_prefix(chunk)?.strip_prefix(':')?;
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            Some((chunk, &rest[..digits], rest[digits..].strip_prefix(": ")?))
+        })
+}
+
+/// `attempt to index a nil value`, behind whatever places come before it,
+/// without what Lua 5.4 adds after it (`(local 't')`, `(field 'x')`), as
+/// [`normalize_redis_eval_nil_index_error`] has it: Redis's suite matches
+/// `*attempt to index a nil value script*`. The same error reads the same,
+/// raised where it happened or caught and raised again (#1055 review). Only
+/// Lua's note is taken off ([`is_lua_variable_note`]): a message a script
+/// wrote itself, `attempt to index a nil value: bad key x`, stays whole, as
+/// Redis replies it (#1058 review).
+fn index_nil_trimmed(message: &str) -> &str {
+    const NIL_INDEX: &str = "attempt to index a nil value";
+    let mut rest = message;
+    while let Some((_, _, after)) = place_prefix(rest) {
+        rest = after;
+    }
+    match rest.strip_prefix(NIL_INDEX) {
+        Some(note) if note.is_empty() || is_lua_variable_note(note) => {
+            &message[..message.len() - note.len()]
+        }
+        _ => message,
+    }
+}
+
+/// What Lua 5.4 puts after a type error to name what it was used as, and
+/// all that follows: ` (local 't')`, ` (global 'x')`, ` (field 'k')`,
+/// ` (upvalue 'u')`, ` (method 'm')`, ` (constant 'c')`.
+fn is_lua_variable_note(note: &str) -> bool {
+    let Some(inner) = note.strip_prefix(" (").and_then(|n| n.strip_suffix("')")) else {
+        return false;
+    };
+    ["local", "global", "field", "upvalue", "method", "constant"]
+        .into_iter()
+        .any(|kind| {
+            inner
+                .strip_prefix(kind)
+                .is_some_and(|r| r.starts_with(" '"))
+        })
+}
+
+/// A Lua error that says where in the script it happened (`user_script:3:
+/// …`, `user_function:7: …`), kept with that place for the reply's tail,
+/// the message as Lua gives it ([`index_nil_trimmed`]) (#1054).
+fn placed_error(message: &str) -> Option<String> {
+    let (chunk, line, _) = place_prefix(message)?;
+    Some(format!(
+        "{PLACE_ERROR_MARK}@{chunk}\u{1}{line}\u{1}{}",
+        index_nil_trimmed(message)
+    ))
+}
+
 /// Remove `[chunk]:line:` / `library:line:` prefixes so Tcl `assert_match ERR ...` matches.
 fn strip_lua_chunk_prefix(mut s: &str) -> &str {
     loop {
@@ -3923,8 +4764,10 @@ fn redis_simple_error_has_category_prefix(s: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c == '_' || c == '-')
 }
 
-/// What [`remember_error_table`] puts before a table's `err`, then the line
-/// and a `\u{1}`. Not NUL: mlua reads an error's message as a C string.
+/// What [`remember_error_table`] puts before a table's `err`, then the
+/// source as Redis names it (`@user_script`, `@user_function`, `=[C]`) and
+/// the line, each followed by a `\u{1}`. Not NUL: mlua reads an error's
+/// message as a C string.
 const TABLE_ERROR_MARK: &str = "\u{1}kividb-error\u{1}";
 
 thread_local! {
@@ -3935,18 +4778,27 @@ thread_local! {
     /// string with the place before it. A finalizer's raise is not
     /// kept ([`in_finalizer`]).
     static RAISED_TABLE: RefCell<Option<Box<str>>> = const { RefCell::new(None) };
-    /// Whether [`RAISED_TABLE`] holds anything: a call that succeeds reads
-    /// this, which is one load, and not that.
-    static TABLE_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What [`remember_error_place`] kept of the string a script raised last
+    /// on this thread with `error`, and where it left the script from. It
+    /// lasts as [`RAISED_TABLE`] does.
+    static RAISED_PLACE: RefCell<Option<Box<str>>> = const { RefCell::new(None) };
+    /// Whether [`RAISED_TABLE`] or [`RAISED_PLACE`] may hold anything: a call
+    /// that succeeds reads this, which is one load, and not those.
+    static ERROR_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The line and the message of a table [`remember_error_table`] kept, from a
-/// Lua error's text.
-fn marked_table_error(s: &str) -> Option<(&str, &str)> {
-    let at = s.find(TABLE_ERROR_MARK)?;
-    let rest = &s[at + TABLE_ERROR_MARK.len()..];
+/// The source, the line and the message a mark (`TABLE_ERROR_MARK`,
+/// `PLACE_ERROR_MARK`) puts in a Lua error's text, up to the traceback
+/// after it.
+fn marked_error<'s>(s: &'s str, mark: &str) -> Option<(&'s str, &'s str, &'s str)> {
+    let at = s.find(mark)?;
+    let rest = &s[at + mark.len()..];
     let rest = &rest[..rest.find('\n').unwrap_or(rest.len())];
-    Some(rest.split_once('\u{1}').unwrap_or(("1", rest)))
+    let mut parts = rest.splitn(3, '\u{1}');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(source), Some(line), Some(message)) => Some((source, line, message)),
+        _ => Some(("@user_script", "1", rest)),
+    }
 }
 
 /// `error` in scripts: Lua's own (`luaB_error`), but a table it raises is
@@ -4084,19 +4936,169 @@ unsafe fn caught_as_redis(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
     }
 }
 
-/// Raise the value at 1 as `luaB_error` does, for `error`: a string with the
-/// place at `level` before it, a table kept.
+/// Raise the value at 1 as Lua 5.1's `luaB_error` does, for `error`: a
+/// string or a number with the place at `level` before it (5.1 reads a
+/// number as a string here, as Redis's Lua does; 5.4 would not), a table
+/// kept. Anything else is kept with the place it leaves the script from.
 unsafe fn raise_script_error(state: *mut mlua::ffi::lua_State, level: std::ffi::c_int) -> ! {
     use mlua::ffi;
     unsafe {
-        if ffi::lua_type(state, 1) == ffi::LUA_TSTRING && level > 0 {
+        let kind = ffi::lua_type(state, 1);
+        if kind == ffi::LUA_TSTRING && level > 0 {
             ffi::luaL_where(state, level);
             ffi::lua_pushvalue(state, 1);
+            ffi::lua_concat(state, 2);
+        } else if kind == ffi::LUA_TNUMBER && level > 0 {
+            // Written as 5.1 writes it (`error(10/2)` is `…: 5`), in a
+            // buffer that needs no drop if a Lua call here fails.
+            let mut buf = [0u8; LUA51_NUMBER_BUF];
+            let written = lua51_number(ffi::lua_tonumber(state, 1), &mut buf);
+            ffi::luaL_where(state, level);
+            ffi::lua_pushlstring(state, written.as_ptr().cast(), written.len());
             ffi::lua_concat(state, 2);
         } else {
             remember_error_table(state);
         }
+        remember_error_place(state);
         ffi::lua_error(state)
+    }
+}
+
+/// Room for any number [`lua51_number`] writes, and its NUL.
+const LUA51_NUMBER_BUF: usize = 64;
+
+/// A number as Lua 5.1, and so Redis's Lua, writes it: `%.14g` of its
+/// double (`10/2` is `5`, not 5.4's `5.0`; `-0.0` is `-0`).
+fn lua51_number(n: f64, buf: &mut [u8; LUA51_NUMBER_BUF]) -> &[u8] {
+    // SAFETY: `buf` is as long as said, and `%.14g` of a double needs far
+    // less than it; what does not fit is cut, as `snprintf` cuts it.
+    let written = unsafe {
+        libc::snprintf(
+            buf.as_mut_ptr().cast(),
+            LUA51_NUMBER_BUF,
+            c"%.14g".as_ptr(),
+            n,
+        )
+    };
+    &buf[..usize::try_from(written)
+        .unwrap_or(0)
+        .min(LUA51_NUMBER_BUF - 1)]
+}
+
+/// Where the `error` running was called from, as Redis's message handler
+/// finds it: one frame past `error`, a C function, and no further. A Lua
+/// chunk of the script gives `@user_script` or `@user_function` and its
+/// line; a C function, as with `string.gsub(s, p, error)`, gives `=[C]` and
+/// -1, as Redis's reply has it. A chunk of KiviDB's own gives `None`.
+unsafe fn error_called_from(
+    state: *mut mlua::ffi::lua_State,
+) -> Option<(&'static str, std::ffi::c_int)> {
+    use mlua::ffi;
+    unsafe {
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        if ffi::lua_getstack(state, 1, &mut ar) == 0
+            || ffi::lua_getinfo(state, c"Sl".as_ptr(), &mut ar) == 0
+        {
+            return None;
+        }
+        if std::ffi::CStr::from_ptr(ar.what).to_bytes() == b"C" {
+            return Some(("=[C]", ar.currentline));
+        }
+        match std::ffi::CStr::from_ptr(ar.source).to_bytes() {
+            b"=user_script" => Some(("@user_script", ar.currentline)),
+            b"=user_function" => Some(("@user_function", ar.currentline)),
+            _ => None,
+        }
+    }
+}
+
+/// What [`remember_error_place`] puts before where what `error` raised left
+/// the script from: the source as Redis names it (`@user_script`,
+/// `@user_function`, `=[C]`), the line and the message, each after a
+/// `\u{1}`.
+const PLACE_ERROR_MARK: &str = "\u{1}kividb-place\u{1}";
+
+/// Keep what `error` is about to raise, the value at the top of the stack,
+/// with where it leaves the script from (#1054): [`error_called_from`], the
+/// place Redis puts in the reply's tail (`on @user_script:N.`). It is not
+/// always the one in the message: `error(e, 0)` raises a message made
+/// elsewhere, with no place of its own. [`table_errors`] puts it in place of
+/// the message if the call fails with it; like a table, it costs nothing
+/// until a script raises one.
+///
+/// A string is said as it is; a number as Lua 5.1 writes it, from a copy, so
+/// that the number raised stays one (`pcall(error, 42, 0)`); `nil`, `true`
+/// and `false` as Redis's `tostring` says them. Anything else (a userdata
+/// or a function, whose `tostring` could run a script's `__tostring`) is
+/// left to mlua, as before.
+///
+/// As in [`remember_error_table`], what can fail comes before any Rust value
+/// is made.
+unsafe fn remember_error_place(state: *mut mlua::ffi::lua_State) {
+    use mlua::ffi;
+    unsafe {
+        // A finalizer runs in whatever call collects its value, another
+        // script's too: what it raises is not that call's, and the place
+        // that call kept stays (as in `remember_error_table`).
+        if in_finalizer(state) {
+            return;
+        }
+        let kind = ffi::lua_type(state, -1);
+        let fixed: Option<&str> = match kind {
+            ffi::LUA_TSTRING | ffi::LUA_TNUMBER => None,
+            ffi::LUA_TNIL => Some("nil"),
+            ffi::LUA_TBOOLEAN if ffi::lua_toboolean(state, -1) != 0 => Some("true"),
+            ffi::LUA_TBOOLEAN => Some("false"),
+            _ => {
+                forget_raised_place();
+                return;
+            }
+        };
+        let Some((source, line)) = error_called_from(state) else {
+            forget_raised_place();
+            return;
+        };
+        // What mlua's message will start with (5.4's `tostring` of the
+        // value) and what the reply says of it.
+        let mut buf = [0u8; LUA51_NUMBER_BUF];
+        let (message, said) = if let Some(fixed) = fixed {
+            (std::borrow::Cow::Borrowed(fixed), fixed.to_string())
+        } else {
+            let number = kind == ffi::LUA_TNUMBER;
+            if number {
+                if ffi::lua_checkstack(state, 1) == 0 {
+                    forget_raised_place();
+                    return;
+                }
+                ffi::lua_pushvalue(state, -1);
+            }
+            let mut len = 0;
+            let p = ffi::lua_tolstring(state, -1, &mut len);
+            let message = String::from_utf8_lossy(std::slice::from_raw_parts(p.cast::<u8>(), len))
+                .into_owned();
+            let said = if number {
+                ffi::lua_pop(state, 1);
+                String::from_utf8_lossy(lua51_number(ffi::lua_tonumber(state, -1), &mut buf))
+                    .into_owned()
+            } else {
+                index_nil_trimmed(&message).replace(['\r', '\n'], " ")
+            };
+            (std::borrow::Cow::Owned(message), said)
+        };
+        let kept = format!("{message}{PLACE_ERROR_MARK}{source}\u{1}{line}\u{1}{said}");
+        if RAISED_PLACE
+            .try_with(|cell| *cell.borrow_mut() = Some(kept.into()))
+            .is_ok()
+        {
+            let _ = ERROR_KEPT.try_with(|kept| kept.set(true));
+        }
+    }
+}
+
+/// Forget what [`remember_error_place`] kept, if anything.
+fn forget_raised_place() {
+    if ERROR_KEPT.try_with(|kept| kept.get()).unwrap_or(false) {
+        let _ = RAISED_PLACE.try_with(|kept| kept.take());
     }
 }
 
@@ -4132,18 +5134,10 @@ unsafe fn remember_error_table(state: *mut mlua::ffi::lua_State) {
             forget_raised_table();
             return;
         }
-        // The frame that raised it: past `error` itself.
-        let mut line = 1;
-        let mut ar: ffi::lua_Debug = std::mem::zeroed();
-        for level in 1..=3 {
-            if ffi::lua_getstack(state, level, &mut ar) != 0
-                && ffi::lua_getinfo(state, c"Sl".as_ptr(), &mut ar) != 0
-                && std::ffi::CStr::from_ptr(ar.what).to_bytes() != b"C"
-            {
-                line = ar.currentline;
-                break;
-            }
-        }
+        // Where `error` was called from, as Redis's message handler finds
+        // it ([`error_called_from`]): `@user_function` in a library (#1055
+        // review). Called from a chunk of KiviDB's own, the script's line 1.
+        let (source, line) = error_called_from(state).unwrap_or(("@user_script", 1));
         // As mlua will, with a `__tostring` of the table's own too. If that
         // fails, mlua's message is what it failed with.
         ffi::lua_pushcfunction(state, value_tostring);
@@ -4159,13 +5153,12 @@ unsafe fn remember_error_table(state: *mut mlua::ffi::lua_State) {
         match ffi::lua_rawget(state, 1) {
             ffi::LUA_TSTRING => {}
             ffi::LUA_TNUMBER => {
-                let mut integer = 0;
-                let n = ffi::lua_tointegerx(state, -1, &mut integer);
-                if integer != 0 {
-                    ffi::lua_pushfstring(state, c"%I".as_ptr(), n);
-                } else {
-                    ffi::lua_pushfstring(state, c"%f".as_ptr(), ffi::lua_tonumber(state, -1));
-                }
+                // As Lua 5.1 writes it, and so Redis (`lua51_number`): `-0`,
+                // `1e+15`, `1.2345678901234e+14`, in a buffer that needs no
+                // drop if the push fails (#1058 review).
+                let mut buf = [0u8; LUA51_NUMBER_BUF];
+                let written = lua51_number(ffi::lua_tonumber(state, -1), &mut buf);
+                ffi::lua_pushlstring(state, written.as_ptr().cast(), written.len());
                 ffi::lua_replace(state, -2);
             }
             _ => {
@@ -4183,7 +5176,7 @@ unsafe fn remember_error_table(state: *mut mlua::ffi::lua_State) {
         let msg = bytes(-1);
         let msg = msg.split('\0').next().unwrap_or_default();
         let kept = format!(
-            "{}{TABLE_ERROR_MARK}{line}\u{1}{}",
+            "{}{TABLE_ERROR_MARK}{source}\u{1}{line}\u{1}{}",
             bytes(-2),
             msg.replace(['\r', '\n'], " ")
         );
@@ -4191,39 +5184,28 @@ unsafe fn remember_error_table(state: *mut mlua::ffi::lua_State) {
             .try_with(|cell| *cell.borrow_mut() = Some(kept.into()))
             .is_ok()
         {
-            let _ = TABLE_KEPT.try_with(|kept| kept.set(true));
+            let _ = ERROR_KEPT.try_with(|kept| kept.set(true));
         }
         ffi::lua_settop(state, 1);
     }
 }
 
-/// Forget what [`remember_error_table`] kept, if anything.
+/// Forget what [`remember_error_table`] kept, if anything. [`ERROR_KEPT`]
+/// stays set for what [`remember_error_place`] may have kept; the call's end
+/// clears both ([`with_kept_message`]).
 fn forget_raised_table() {
-    if TABLE_KEPT
-        .try_with(|kept| kept.replace(false))
-        .unwrap_or(false)
-    {
+    if ERROR_KEPT.try_with(|kept| kept.get()).unwrap_or(false) {
         let _ = RAISED_TABLE.try_with(|kept| kept.take());
     }
 }
 
-/// Whether a `__gc` metamethod is on the stack.
+/// Whether a finalizer is running, on this thread or on a coroutine it
+/// started (#1058 review). Lua 5.4 stops its collector while it runs one
+/// (`GCSTPGC`, in lgc.c's `GCTM`), and `lua_gc` answers -1 to anything
+/// then. A coroutine a finalizer made and a script calls after it is not
+/// in it.
 unsafe fn in_finalizer(state: *mut mlua::ffi::lua_State) -> bool {
-    use mlua::ffi;
-    unsafe {
-        let mut ar: ffi::lua_Debug = std::mem::zeroed();
-        let mut level = 0;
-        while ffi::lua_getstack(state, level, &mut ar) != 0 {
-            if ffi::lua_getinfo(state, c"n".as_ptr(), &mut ar) != 0
-                && !ar.name.is_null()
-                && std::ffi::CStr::from_ptr(ar.name).to_bytes() == b"__gc"
-            {
-                return true;
-            }
-            level += 1;
-        }
-        false
-    }
+    unsafe { mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCISRUNNING) < 0 }
 }
 
 /// `tostring` of the value at 1, for [`remember_error_table`] to call protected.
@@ -4240,7 +5222,7 @@ unsafe extern "C-unwind" fn value_tostring(state: *mut mlua::ffi::lua_State) -> 
 /// What was kept goes either way: it does not outlive the call.
 #[inline]
 fn table_errors<T>(result: LuaResult<T>) -> LuaResult<T> {
-    if !TABLE_KEPT.with(|kept| kept.get()) {
+    if !ERROR_KEPT.with(|kept| kept.get()) {
         return result;
     }
     with_kept_message(result)
@@ -4249,21 +5231,28 @@ fn table_errors<T>(result: LuaResult<T>) -> LuaResult<T> {
 /// [`table_errors`], with something kept.
 #[cold]
 fn with_kept_message<T>(result: LuaResult<T>) -> LuaResult<T> {
-    TABLE_KEPT.with(|kept| kept.set(false));
-    let kept = RAISED_TABLE.with(|kept| kept.take());
-    let (Err(LuaError::RuntimeError(text)), Some(kept)) = (&result, kept) else {
+    ERROR_KEPT.with(|kept| kept.set(false));
+    let table = RAISED_TABLE.with(|kept| kept.take());
+    let place = RAISED_PLACE.with(|kept| kept.take());
+    let Err(LuaError::RuntimeError(text)) = &result else {
         return result;
     };
-    let Some(at) = kept.find(TABLE_ERROR_MARK) else {
-        return result;
-    };
-    // mlua's message is that `tostring`, then its traceback on a new line.
-    match text.strip_prefix(&kept[..at]) {
-        Some(rest) if rest.is_empty() || rest.starts_with('\n') => {
-            Err(LuaError::RuntimeError(format!("{}{rest}", &kept[at..])))
+    // mlua's message is that `tostring` (or the string raised), then its
+    // traceback on a new line.
+    for (kept, mark) in [(table, TABLE_ERROR_MARK), (place, PLACE_ERROR_MARK)] {
+        let Some(kept) = kept else {
+            continue;
+        };
+        let Some(at) = kept.find(mark) else {
+            continue;
+        };
+        if let Some(rest) = text.strip_prefix(&kept[..at])
+            && (rest.is_empty() || rest.starts_with('\n'))
+        {
+            return Err(LuaError::RuntimeError(format!("{}{rest}", &kept[at..])));
         }
-        _ => result,
     }
+    result
 }
 
 /// Shape Lua `error()` / runtime abort strings into Redis-style `user_script:… script:` messages.
@@ -4311,9 +5300,21 @@ fn redis_lua_runtime_abort_shape(stripped: &str) -> String {
 
 /// `name` is the script's SHA1, or the function's name.
 fn script_error_to_resp(cleaned: &str, name: &str) -> Vec<u8> {
-    if let Some(rest) = cleaned.strip_prefix(TABLE_ERROR_MARK) {
-        let (line, msg) = rest.split_once('\u{1}').unwrap_or(("1", rest));
-        return resp_error(&format!("{msg} script: {name}, on @user_script:{line}."));
+    if cleaned.starts_with(TABLE_ERROR_MARK)
+        && let Some((source, line, msg)) = marked_error(cleaned, TABLE_ERROR_MARK)
+    {
+        return resp_error(&format!("{msg} script: {name}, on {source}:{line}."));
+    }
+    // An error that says where it happened ([`placed_error`]) or was raised
+    // ([`remember_error_place`]): Redis's message handler's form, `ERR`
+    // before what Lua says, and the place it left the script from after.
+    if cleaned.starts_with(PLACE_ERROR_MARK)
+        && let Some((source, line, msg)) = marked_error(cleaned, PLACE_ERROR_MARK)
+    {
+        return resp_error(&format!("ERR {msg} script: {name}, on {source}:{line}."));
+    }
+    if cleaned.starts_with(SCRIPT_COMPILE_ERROR) {
+        return resp_error(cleaned);
     }
     let stripped = strip_lua_chunk_prefix(cleaned.trim());
     let shaped = redis_lua_runtime_abort_shape(stripped);
@@ -4355,14 +5356,23 @@ fn clean_lua_error(e: &LuaError) -> String {
     let raw = match e {
         LuaError::RuntimeError(msg) => msg.clone(),
         LuaError::CallbackError { cause, .. } => return clean_lua_error(cause),
+        // The script did not compile: said as `SCRIPT LOAD` says it, with
+        // the line Lua gives (#1054).
+        LuaError::SyntaxError { message, .. } => {
+            let message = message.lines().next().unwrap_or_default().trim();
+            return format!("{SCRIPT_COMPILE_ERROR}{message}");
+        }
         _ => e.to_string(),
     };
     let s = raw.strip_prefix("runtime error: ").unwrap_or(raw.as_str());
-    // A table's `err` (see `remember_error_table`): already one line, up to the
-    // traceback mlua adds.
-    if let Some(at) = s.find(TABLE_ERROR_MARK) {
-        let marked = &s[at..];
-        return marked[..marked.find('\n').unwrap_or(marked.len())].to_string();
+    // A table's `err` (see `remember_error_table`), or a string `error`
+    // raised with where it was raised (`remember_error_place`): already one
+    // line, up to the traceback mlua adds.
+    for mark in [TABLE_ERROR_MARK, PLACE_ERROR_MARK] {
+        if let Some(at) = s.find(mark) {
+            let marked = &s[at..];
+            return marked[..marked.find('\n').unwrap_or(marked.len())].to_string();
+        }
     }
     // Truncate at the first newline so RESP framing is never broken by multi-line tracebacks.
     let one_line = if let Some(pos) = s.find('\n') {
@@ -4370,17 +5380,24 @@ fn clean_lua_error(e: &LuaError) -> String {
     } else {
         s.to_string()
     };
+    if let Some(placed) = placed_error(one_line.trim()) {
+        return placed;
+    }
     normalize_redis_eval_nil_index_error(strip_lua_chunk_prefix(one_line.trim()).to_string())
 }
 
 struct LuaHookGuard<'a>(&'a Lua);
 impl Drop for LuaHookGuard<'_> {
     fn drop(&mut self) {
-        LUA_SCRIPT_KILL_REQUESTED.store(false, Ordering::SeqCst);
+        // A kill of scripts beside others is no request to clear: each
+        // compares the kills since it started (`kill_requested`).
+        if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_none() {
+            LUA_SCRIPT_KILL_REQUESTED.store(false, Ordering::SeqCst);
+        }
         // The hook stays for the next script, which wants the same one —
         // unless a kill replaced it with the one that fires on every line:
         // that one goes, and the next script installs the ordinary one.
-        if LUA_KILL_HOOK_ESCALATED.swap(false, Ordering::SeqCst) {
+        if KILL_HOOK_ESCALATED.with(|e| e.replace(false)) {
             self.0.remove_hook();
             self.0.remove_app_data::<KillHookInstalled>();
         }
@@ -4391,7 +5408,7 @@ impl Drop for LuaHookGuard<'_> {
 struct KillHookInstalled;
 
 fn script_kill_hook_reply_if_requested() -> mlua::Result<VmState> {
-    if LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst) {
+    if kill_requested() {
         let may_kill = SCRIPT_EVAL.with(|c| c.borrow().as_ref().map(|s| !s.wrote).unwrap_or(true));
         if may_kill {
             return Err(LuaError::RuntimeError("Script killed by user".into()));
@@ -4410,13 +5427,13 @@ fn install_eval_timeout_hook(lua: &Lua) -> Result<(), String> {
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(2000),
         move |lua_vm, _dbg| {
-            if LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst) {
+            if kill_requested() {
                 let may_kill =
                     SCRIPT_EVAL.with(|c| c.borrow().as_ref().map(|s| !s.wrote).unwrap_or(true));
                 if may_kill {
                     // Redis `luaMaskCountHook`: reinstall so user code cannot catch with pcall and
                     // respin — clear kill only when eval unwinds (`LuaHookGuard::drop`).
-                    if !LUA_KILL_HOOK_ESCALATED.swap(true, Ordering::SeqCst) {
+                    if !KILL_HOOK_ESCALATED.with(|e| e.replace(true)) {
                         lua_vm.set_hook(HookTriggers::new().every_line(), move |_lua2, _dbg2| {
                             script_kill_hook_reply_if_requested()
                         });
@@ -4425,11 +5442,24 @@ fn install_eval_timeout_hook(lua: &Lua) -> Result<(), String> {
                 }
             }
             keep_the_runtime_listening();
-            // As Redis's `scriptInterrupt` refreshing its cached time:
-            // past the threshold `TIME` moves, so a script waiting for it
-            // can end (#676).
-            if running_script_is_over_its_time_limit() {
+            // This script past its time limit: the one holding the shared
+            // VM, or this thread's beside others.
+            let over = if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_some() {
+                beside_script_over_its_time_limit(std::time::Instant::now())
+            } else {
+                running_script_is_over_its_time_limit()
+            };
+            if over {
+                // As Redis's `scriptInterrupt` refreshing its cached time:
+                // past the threshold `TIME` moves, so a script waiting for
+                // it can end (#676).
                 crate::script_clock::let_time_move();
+                // And the scripts queued to run alone are answered `BUSY`,
+                // as every other client's command is now, rather than left
+                // waiting for the turn this script, or another, holds.
+                crate::lua_vm_blocking::answer_queued_scripts_busy();
+                // So are the scripts queued for a key's or a tag's turn.
+                crate::tag_locks::answer_turn_queues_busy();
             }
             // Redis: exceeding lua-time-limit makes the server BUSY for other clients; the script
             // keeps running until SCRIPT KILL (read-only) — do not abort here on time alone.
@@ -4496,11 +5526,12 @@ fn eval_script(
     lua: &Lua,
     ctx_ptr: *mut Ctx,
     source: &Arc<str>,
-    keys: Vec<&[u8]>,
-    argv: Vec<&[u8]>,
+    args: &[&[u8]],
+    numkeys: usize,
     read_only: bool,
 ) -> Result<Vec<u8>, String> {
     let ctx = unsafe { &mut *ctx_ptr };
+    let (keys, argv) = args.split_at(numkeys);
     let saved_db = *ctx.selected_db;
 
     let had_shebang = source.starts_with("#!");
@@ -4508,17 +5539,17 @@ fn eval_script(
     let effective_ro = read_only || sb.no_writes;
     let allow_oom = sb.allow_oom || sb.no_writes;
 
-    // Redis `script.c`: shebang (non-compat) scripts must set allow-oom or no-writes to run under maxmemory.
-    if had_shebang && !allow_oom && crate::commands::handler::check_memory_limit() {
-        return Err(
-            "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
-                .into(),
-        );
+    // Redis `script.c`: shebang (non-compat) scripts must set allow-oom or
+    // no-writes to run with memory over the limit when they start.
+    let oom_at_start = crate::eviction::oom_at_start(ctx);
+    if had_shebang && !allow_oom && oom_at_start {
+        return Err(refused_for_memory());
     }
 
     let _script_clock_guard = crate::script_clock::freeze();
 
     let slot = first_key_slot(ctx, keys.first().copied());
+    REFUSES_WRITES.with(|refuses| refuses.set(oom_at_start));
     SCRIPT_EVAL.with(|c| {
         *c.borrow_mut() = Some(ScriptEval {
             ctx_addr: ctx_ptr as usize,
@@ -4530,32 +5561,33 @@ fn eval_script(
             no_writes_flag: sb.no_writes,
             allow_cross_slot: sb.allow_cross_slot,
             slot,
+            declared: DeclaredKeys::of_eval(keys),
         });
     });
 
-    let _clear_eval = ClearScriptEval { lua };
+    let _clear_eval = ClearScriptEval {
+        lua,
+        release_arguments: arguments_worth_releasing(keys, argv),
+    };
     // What the script writes goes to replicas between a `MULTI` and an
     // `EXEC`, and to the AOF as one piece, when it ends (#172).
     let _propagation =
         crate::replication::PropagationGroup::begin(ctx.repl_state, ctx.hub_tx, ctx.aof_tx);
 
     install_redis_eval_handlers(lua)?;
-    set_global_keys_argv(lua, &keys, &argv)?;
+    set_global_keys_argv(lua, keys, argv)?;
 
     install_eval_timeout_hook(lua)?;
     let _hook_guard = LuaHookGuard(lua);
 
-    let result = match table_errors(
-        compiled_script(lua, source, lua_body).and_then(|f| f.call::<LuaValue>(())),
+    // The call and the reply made of it under one `table_errors`: nothing
+    // kept while the reply is made outlives the call, and a call that
+    // succeeds reads `ERROR_KEPT` once.
+    let resp = match table_errors(
+        compiled_script(lua, source, lua_body)
+            .and_then(|f| f.call::<LuaValue>(()))
+            .and_then(|v| lua_value_to_resp(lua, v)),
     ) {
-        Ok(v) => v,
-        Err(e) => {
-            *ctx.selected_db = saved_db;
-            return Err(clean_lua_error(&e));
-        }
-    };
-
-    let resp = match lua_value_to_resp(lua, result) {
         Ok(r) => r,
         Err(e) => {
             *ctx.selected_db = saved_db;
@@ -4596,6 +5628,9 @@ fn compiled_script(lua: &Lua, source: &Arc<str>, body: &str) -> LuaResult<LuaFun
     {
         return Ok(function.clone());
     }
+    // The implicit `arg` of Lua 5.1's vararg functions, added to the text
+    // (here, once, and not at each call: the function is kept).
+    let body = &*super::lua_arg::with_implicit_arg(body);
     // As `eval` does: an expression if it is one (`1 + 1`), else a chunk.
     //
     // `=user_script` avoids mlua's default `[string "path/to/rust.rs:LINE"]` chunk labels.
@@ -4634,6 +5669,7 @@ fn eval_function_call(
     let _script_clock_guard = crate::script_clock::freeze();
 
     let slot = first_key_slot(ctx, keys.first().map(|k| k.as_slice()));
+    REFUSES_WRITES.with(|refuses| refuses.set(run.oom_at_start));
     SCRIPT_EVAL.with(|c| {
         *c.borrow_mut() = Some(ScriptEval {
             ctx_addr: ctx_ptr as usize,
@@ -4646,10 +5682,14 @@ fn eval_function_call(
             no_writes_flag: run.no_writes,
             allow_cross_slot: run.allow_cross_slot,
             slot,
+            declared: DeclaredKeys::of_function(&keys),
         });
     });
 
-    let _clear_eval = ClearScriptEval { lua };
+    let _clear_eval = ClearScriptEval {
+        lua,
+        release_arguments: arguments_worth_releasing(&keys, &argv),
+    };
     // What the script writes goes to replicas between a `MULTI` and an
     // `EXEC`, and to the AOF as one piece, when it ends (#172).
     let _propagation =
@@ -4663,17 +5703,11 @@ fn eval_function_call(
 
     let keys_t: LuaTable = lua.globals().get("KEYS").map_err(|e| e.to_string())?;
     let argv_t: LuaTable = lua.globals().get("ARGV").map_err(|e| e.to_string())?;
-    let result = match table_errors(
-        func.call::<LuaValue>((LuaValue::Table(keys_t), LuaValue::Table(argv_t))),
+    // As in `eval_script`: the call and its reply under one `table_errors`.
+    let resp = match table_errors(
+        func.call::<LuaValue>((LuaValue::Table(keys_t), LuaValue::Table(argv_t)))
+            .and_then(|v| lua_value_to_resp(lua, v)),
     ) {
-        Ok(v) => v,
-        Err(e) => {
-            *ctx.selected_db = saved_db;
-            return Err(clean_lua_error(&e));
-        }
-    };
-
-    let resp = match lua_value_to_resp(lua, result) {
         Ok(r) => r,
         Err(e) => {
             *ctx.selected_db = saved_db;
@@ -4757,11 +5791,10 @@ fn fcall_inner(
         return Err("ERR Can not execute a script with write flag using *_ro command.".into());
     }
     let allow_oom = has("allow-oom") || no_writes;
-    if !allow_oom && crate::commands::handler::check_memory_limit() {
-        return Err(
-            "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
-                .into(),
-        );
+    // What memory was as it started (see `eval_script`).
+    let oom_at_start = crate::eviction::oom_at_start(unsafe { &*ctx_ptr });
+    if !allow_oom && oom_at_start {
+        return Err(refused_for_memory());
     }
 
     eval_function_call(
@@ -4773,6 +5806,7 @@ fn fcall_inner(
         FunctionRun {
             read_only: read_only || no_writes,
             allow_oom,
+            oom_at_start,
             no_writes,
             allow_cross_slot: has("allow-cross-slot-keys"),
         },
@@ -4783,6 +5817,9 @@ fn fcall_inner(
 struct FunctionRun {
     read_only: bool,
     allow_oom: bool,
+    /// Memory was over the limit when it was called
+    /// (`eviction::oom_at_start`).
+    oom_at_start: bool,
     no_writes: bool,
     allow_cross_slot: bool,
 }
@@ -4810,10 +5847,10 @@ fn fcall(ctx: &mut Ctx, read_only: bool) -> Vec<u8> {
     ));
     let _running = Running;
 
-    let numkeys_raw: i64 = match std::str::from_utf8(ctx.cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let numkeys_raw: i64 = match crate::commands::helpers::integer_arg(
+        ctx.cmd[2],
+        crate::commands::helpers::applying_stream(ctx),
+    ) {
         Some(n) => n,
         None => return resp_error("ERR Bad number of keys provided"),
     };
@@ -5161,7 +6198,7 @@ fn function_stats(ctx: &Ctx) -> Vec<u8> {
 
     // The function that is running, if one is, and for how long it has been.
     let running = match RUNNING_FUNCTION.lock().clone() {
-        Some((name, command)) if LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) => {
+        Some((name, command)) if SCRIPT_BUSY.load(Ordering::Acquire) & VM_HELD != 0 => {
             let duration = crate::replication::unix_ms()
                 .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed));
             Some((name, command, duration as i64))
@@ -5792,7 +6829,7 @@ mod lua_busy_allow_tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         for flusher in [true, false] {
             let done_tx = done_tx.clone();
-            std::thread::spawn(move || {
+            crate::cpus::spawn(move || {
                 for _ in 0..200_000 {
                     if flusher {
                         let _ = flush_functions(false);
@@ -5871,5 +6908,236 @@ mod function_stats_reply_tests {
               %2\r\n$15\r\nlibraries_count\r\n:1\r\n$15\r\nfunctions_count\r\n:3\r\n"
                 .to_vec()
         );
+    }
+}
+
+#[cfg(test)]
+mod resp_parse_key_tests {
+    use super::*;
+
+    /// A RESP3 map or set takes any converted value as its key, as in Redis:
+    /// a status reply (`+results`) becomes the table `{ok='results'}`.
+    #[test]
+    fn a_status_reply_is_a_map_key_or_set_member() {
+        let lua = Lua::new();
+        let (v, _) = parse_resp_value(&lua, b"%1\r\n+results\r\n:7\r\n", 0).unwrap();
+        let LuaValue::Table(outer) = v else { panic!() };
+        let map: mlua::Table = outer.get("map").unwrap();
+        let (k, n): (mlua::Table, i64) = map.pairs().next().unwrap().unwrap();
+        assert_eq!(k.get::<String>("ok").unwrap(), "results");
+        assert_eq!(n, 7);
+
+        let (v, _) = parse_resp_value(&lua, b"~1\r\n+x\r\n", 0).unwrap();
+        let LuaValue::Table(outer) = v else { panic!() };
+        let set: mlua::Table = outer.get("set").unwrap();
+        let (k, yes): (mlua::Table, bool) = set.pairs().next().unwrap().unwrap();
+        assert_eq!(k.get::<String>("ok").unwrap(), "x");
+        assert!(yes);
+    }
+
+    /// A null key, which Lua refuses, is a clean error, not a panic.
+    #[test]
+    fn a_null_key_is_an_error() {
+        let lua = Lua::new();
+        for buf in [&b"%1\r\n_\r\n:1\r\n"[..], b"~1\r\n_\r\n"] {
+            let err = parse_resp_value(&lua, buf, 0).unwrap_err().to_string();
+            assert!(err.contains("must not be nil"), "{err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod reply_writer_tests {
+    use super::*;
+
+    const PROTOCOLS: [ReplyProtocol; 4] = [
+        ReplyProtocol {
+            client: 2,
+            script: 2,
+        },
+        ReplyProtocol {
+            client: 3,
+            script: 2,
+        },
+        ReplyProtocol {
+            client: 2,
+            script: 3,
+        },
+        ReplyProtocol {
+            client: 3,
+            script: 3,
+        },
+    ];
+
+    /// The reply `src` evaluates to, written by the path scripts take and by
+    /// the one before #901 (`lua_to_resp_inner` alone), for every protocol:
+    /// the same bytes, or the same error. Where `write_reply` writes the
+    /// reply itself, that is checked as well. True if it did.
+    fn same_reply(lua: &Lua, src: &str) -> bool {
+        let value: LuaValue = lua
+            .load(src)
+            .eval()
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+        let mut fast = false;
+        for protocol in PROTOCOLS {
+            let old = lua_to_resp_inner(lua, value.clone(), 0, protocol).map_err(|e| e.to_string());
+            let new = reply_to_resp(lua, value.clone(), protocol).map_err(|e| e.to_string());
+            assert_eq!(
+                new, old,
+                "{src} (client {}, script {})",
+                protocol.client, protocol.script
+            );
+            if let LuaValue::Table(table) = &value
+                && let Some(out) = fast_table_reply(lua, table, protocol)
+            {
+                assert_eq!(Ok(out), old, "{src}: write_reply");
+                fast = true;
+            }
+        }
+        fast
+    }
+
+    #[test]
+    fn write_reply_writes_what_the_old_path_writes() {
+        let lua = new_lua_vm();
+        let fast = [
+            "return {}",
+            "return {1, 2, 3}",
+            "return {1, nil, 3}",
+            "return {nil, 2}",
+            "return {'a', 'b', {'c', {'d'}}}",
+            "return {ok = 'fine'}",
+            "return {ok = 'a\\r\\nb\\nc'}",
+            "return {ok = ''}",
+            "return {err = 'ERR bad'}",
+            "return {err = 'no prefix'}",
+            "return {err = '\\255\\254'}",
+            "return {ok = 5, 1}",
+            "return {ok = 5}",
+            "return {err = 5}",
+            "return {x = 1, 2}",
+            "return {'a\\0b', '', 'x'}",
+            "return {math.mininteger, math.maxinteger, -1, 0}",
+            "return {3.0, 3.7, -2.5, 0/0, 1/0, -1/0, -0.0, 2^63, -2^63, 1e300}",
+            "return {true, false, true}",
+            "return {1, {2, {3, {4, {5}}}}}",
+        ];
+        for src in fast {
+            assert!(same_reply(&lua, src), "{src}: write_reply did not write it");
+        }
+        let other = [
+            "return nil",
+            "return true",
+            "return false",
+            "return 1",
+            "return 1.5",
+            "return 'x\\0y'",
+            "return ''",
+            "return {1, {err = 'ERR nested'}}",
+            "return {{ok = 'nested'}, 2}",
+            "return {1, set = {}}",
+            "return {set = {a = true}}",
+            "return {map = {a = 1}}",
+            "return {map = {}}",
+            "return {double = 1.5}",
+            "return {double = 3}",
+            "return {double = 'x'}",
+            "return {big_number = '12345678901234567890'}",
+            "return {big_number = 5}",
+            "return {verbatim_string = {format = 'txt', string = 'hi'}}",
+            "return {verbatim_string = {format = 1, string = 'hi'}}",
+            "return {map = 1, 7}",
+            "return {set = 'x', 8}",
+            "return {ok = 'both', err = 'both'}",
+            "return function() end",
+            "return {function() end, coroutine.create(function() end)}",
+            "local t = {} t[1] = t return t",
+            "local t = {} t[1] = {t} return t",
+            "local t = {} local c = t for i = 1, 33 do c[1] = {} c = c[1] end return t",
+            "local t = {} local c = t for i = 1, 65 do c[1] = {} c = c[1] end return t",
+            "local t = {} local c = t for i = 1, 33 do c[1] = i c[2] = {} c = c[2] end return t",
+            "local t = {} local c = t for i = 1, 65 do c[1] = i c[2] = {} c = c[2] end return t",
+            "local t = {} local c = t for i = 1, 9000 do c[1] = {} c = c[1] end return t",
+        ];
+        for src in other {
+            same_reply(&lua, src);
+        }
+    }
+
+    /// Random nested values from a fixed seed: what a script returns, of
+    /// every shape the writer knows and some it leaves.
+    struct Gen(u64);
+
+    impl Gen {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.next() as usize % from.len()]
+        }
+
+        fn value(&mut self, depth: u32) -> String {
+            const SCALARS: [&str; 16] = [
+                "nil",
+                "true",
+                "false",
+                "0",
+                "-1",
+                "42",
+                "3.0",
+                "2.5",
+                "0/0",
+                "1/0",
+                "math.mininteger",
+                "'s'",
+                "''",
+                "'a\\0b'",
+                "'ERR x'",
+                "'\\r\\n'",
+            ];
+            let kind = if depth >= 4 { 0 } else { self.next() % 6 };
+            match kind {
+                0 | 1 => self.pick(&SCALARS).to_string(),
+                2 | 3 => {
+                    let n = self.next() % 6;
+                    let items: Vec<String> = (0..n).map(|_| self.value(depth + 1)).collect();
+                    format!("{{{}}}", items.join(", "))
+                }
+                4 => {
+                    let inner = self.value(depth + 1);
+                    match self.next() % 10 {
+                        0 => format!("{{ok = {}}}", self.pick(&["'fine'", "5", "'a\\nb'"])),
+                        1 => format!("{{err = {}}}", self.pick(&["'ERR e'", "'plain'", "7"])),
+                        2 => format!("{{double = {}}}", self.pick(&["1.5", "2", "'x'"])),
+                        3 => format!("{{set = {{a = true}}, {inner}}}"),
+                        4 => format!("{{map = {{k = {inner}}}}}"),
+                        5 => format!("{{big_number = '{}'}}", self.next()),
+                        6 => format!("{{x = 1, {inner}}}"),
+                        7 => format!("{{[2] = {inner}}}"),
+                        8 => format!("{{[1] = {{[1] = {inner}}}}}"),
+                        _ => format!("{{{inner}, nil, {inner}}}"),
+                    }
+                }
+                _ => format!("{{{}}}", self.value(depth + 1)),
+            }
+        }
+    }
+
+    #[test]
+    fn write_reply_writes_what_the_old_path_writes_for_random_values() {
+        let lua = new_lua_vm();
+        let mut generator = Gen(901);
+        let mut fast = 0;
+        for _ in 0..400 {
+            let src = format!("return {}", generator.value(0));
+            fast += usize::from(same_reply(&lua, &src));
+        }
+        // A good part of them is written the new way.
+        assert!(fast > 100, "{fast}");
     }
 }

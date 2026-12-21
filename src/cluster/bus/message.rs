@@ -9,16 +9,38 @@
 //   PING <sender_id> <sender_endpoint> <gossip_array>
 //     "I'm alive. Here are some peers I know about, in case you don't."
 //
-//   PONG <sender_id> <sender_endpoint> <gossip_array>
+//   PONG <sender_id> <sender_endpoint> <gossip_array> [... <held_as_owner>]
 //     "Reply to your PING/MEET. Same gossip payload as PING."
+//     A PONG to a node that the sender holds as the owner of slots, while
+//     that node's own heartbeats say it is a replica, has an eighth field:
+//     a 2-element array of the number of masters that own slots in the
+//     sender's view and those slots, at that node's config epoch in the
+//     sender's view, in the form of the slot claims (an [`OwnerReport`]). A
+//     node of an earlier version reads no further than the seventh field.
+//     See `ClusterState::promotion_to_complete`.
 //
 //   FAILOVER_AUTH_REQUEST <sender_id> <endpoint> <master_id> [force | <slot_claims>]
+//   FAILOVER_AUTH_REQUEST <sender_id> <endpoint> <master_id> force <slot_claims>
 //   FAILOVER_AUTH_ACK <sender_id> <epoch>
 //     Replica election. `force` marks a manual failover. An automatic one
 //     carries instead the slots the candidate's master owns in its view, at
 //     that master's config epoch, as a PING's are (#524). A node of an
 //     earlier version takes any fifth field that is not `force` for an
-//     automatic failover, and reads no further.
+//     automatic failover, and reads no further. A manual one carries them
+//     after `force`, in a sixth field (#742), only to a node that says it
+//     reads them (`vote-claims` in its own PING/PONG flags): a node of an
+//     earlier version refuses a request of six fields. A field that should
+//     be claims and does not read as valid ones has the vote refused.
+//
+//   UPDATE <sender_id> <owner_id> <owner_endpoint> <slot_claims> [<owner_id> ...]
+//     The answer of a voter that refused a candidate because it knows a
+//     newer owner of slots the candidate claimed: each such owner, its
+//     address and config epoch, and its slots at that epoch, as its own
+//     PING would claim them (Redis's UPDATE, #742). The candidate takes
+//     them in as it takes a PING's claims, and asks again. Sent only in
+//     answer to a request that carried claims, which no earlier version
+//     sends: a node of an earlier version, which drops a connection on a
+//     message type it does not know, is never sent one.
 //
 //   FAIL <sender_id> <failed_id>
 //     "A majority of masters agree this node is down."
@@ -44,13 +66,18 @@
 //
 // A node's hostname (`cluster-announce-hostname`) travels in its flags
 // string, as a `host=<name>` token: nodes that do not know it ignore an
-// unknown token, where a new field would have them drop the message. A
+// unknown token, where a new field would have them drop the message. The
+// sender's own `cluster-announce-client-ipv4` / `-ipv6` travel the same way
+// in its PING and PONG, as `cip4=<address>` and `cip6=<address>` (#847), and
+// never in gossip, as in Valkey: only a node's own word is taken. An IPv6
+// address has colons but no commas, and the flags string is split on commas
+// only. A
 // hostname has no commas (see `valid_hostname`). Decoders take at least the
 // fields they know and skip any after them, so that a later version can add
 // some.
 // Up to 3 entries per heartbeat; receiver merges them into its routing table.
 
-use crate::cluster::node::{NodeFlags, NodeId, parse_node_id};
+use crate::cluster::node::{ClientIps, NodeFlags, NodeId, parse_node_id};
 use crate::resp::write::{resp_array, resp_bulk, resp_bulk_str};
 
 /// One node's entry inside a gossip payload.
@@ -73,11 +100,63 @@ pub struct GossipEntry {
 /// One slot range the sender claims to own, with the epoch at which the
 /// claim was made. Receivers compare against their own ownership and
 /// keep the higher epoch's claim.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotClaim {
     pub start: u16,
     pub end: u16,
     pub epoch: u64,
+}
+
+/// What a PONG's sender says of the node it answers, when it holds that
+/// node as the owner of slots while that node says it is a replica: the
+/// eighth field of the PONG. See `ClusterState::promotion_to_complete`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerReport {
+    /// How many masters own slots in the sender's view.
+    pub masters: usize,
+    /// The slots it holds the node as the owner of, each range at that
+    /// node's config epoch in the sender's view.
+    pub claims: Vec<SlotClaim>,
+}
+
+impl OwnerReport {
+    /// A report as it may be taken in: at least one range and at most one
+    /// per slot, each within the slots and not reversed, and a count of
+    /// masters between 1 and the number of slots (each owns one at least).
+    /// Anything else is taken for no report.
+    pub fn valid(masters: usize, claims: Vec<SlotClaim>) -> Option<Self> {
+        let slots = crate::cluster::CLUSTER_SLOTS;
+        let ranges_fit = !claims.is_empty()
+            && claims.len() <= slots
+            && claims
+                .iter()
+                .all(|c| c.start <= c.end && (c.end as usize) < slots);
+        (ranges_fit && (1..=slots).contains(&masters)).then_some(Self { masters, claims })
+    }
+}
+
+/// One newer owner an `UPDATE` names: see [`BusMessage::Update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerUpdate {
+    pub id: NodeId,
+    pub ip: String,
+    pub client_port: u16,
+    pub cluster_port: u16,
+    /// Its config epoch in the sender's view.
+    pub config_epoch: u64,
+    /// Its slots in the sender's view, at that epoch.
+    pub claims: Vec<SlotClaim>,
+}
+
+/// Claims as a voter may decide on them: at most one range per slot, each
+/// within the slots and not reversed. A request whose claims are anything
+/// else has its vote refused (#742).
+pub fn valid_claims(claims: &[SlotClaim]) -> bool {
+    let slots = crate::cluster::CLUSTER_SLOTS;
+    claims.len() <= slots
+        && claims
+            .iter()
+            .all(|c| c.start <= c.end && (c.end as usize) < slots)
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +180,12 @@ pub enum BusMessage {
         sender_hostname: String,
         /// Its `cluster-announce-client-port`; 0 when it announces none.
         sender_announced_client_port: u16,
+        /// Its `cluster-announce-client-ipv4` / `-ipv6`; empty when it
+        /// announces none, or is of an earlier version (#847).
+        sender_client_ips: ClientIps,
+        /// Its shard id (`CLUSTER MYSHARDID`), as a `shard=` token of its
+        /// flags string; `None` from a node of an earlier version (#563).
+        sender_shard_id: Option<NodeId>,
         gossip: Vec<GossipEntry>,
         slot_claims: Vec<SlotClaim>,
     },
@@ -116,8 +201,21 @@ pub enum BusMessage {
         sender_hostname: String,
         /// Its `cluster-announce-client-port`; 0 when it announces none.
         sender_announced_client_port: u16,
+        /// Its `cluster-announce-client-ipv4` / `-ipv6`; empty when it
+        /// announces none, or is of an earlier version (#847).
+        sender_client_ips: ClientIps,
+        /// Its shard id (`CLUSTER MYSHARDID`), as a `shard=` token of its
+        /// flags string; `None` from a node of an earlier version (#563).
+        sender_shard_id: Option<NodeId>,
         gossip: Vec<GossipEntry>,
         slot_claims: Vec<SlotClaim>,
+        /// The slots the sender holds the node it answers as the owner of,
+        /// at that node's config epoch in the sender's view, and how many
+        /// masters own slots there, when that node says it is a replica;
+        /// `None` otherwise, from a node of an earlier version, and for a
+        /// field that is not a valid report ([`OwnerReport::valid`]). See
+        /// `ClusterState::promotion_to_complete`.
+        held_as_owner: Option<OwnerReport>,
     },
     /// "I'm a replica of a FAIL'd master, and I want your vote to take over."
     /// Sent by a replica during election. The receiver (a master) replies
@@ -135,9 +233,36 @@ pub enum BusMessage {
         force: bool,
         /// The slots the candidate would take over: its master's, in its
         /// view, at the master's config epoch. Sent with an automatic
-        /// failover only; `None` from a node of an earlier version, or
-        /// with `force`. See `ClusterState::cast_vote`.
+        /// failover, and with a manual one to a voter that says it reads
+        /// them (#742); `None` from a node of an earlier version, and with
+        /// `force` to a voter that does not say so. See
+        /// `ClusterState::cast_vote`.
         claims: Option<Vec<SlotClaim>>,
+        /// The field that should hold the claims holds something that does
+        /// not read as valid ones ([`valid_claims`]): the vote is refused,
+        /// rather than decided as if there were none (#742).
+        claims_unreadable: bool,
+    },
+
+    /// The newer owners of slots a candidate claimed, from a voter that
+    /// refused it for that reason: see the module comment.
+    Update {
+        sender_id: NodeId,
+        owners: Vec<OwnerUpdate>,
+    },
+
+    /// An [`BusMessage::Update`] that also says which of the slots the
+    /// candidate claimed for its master came to the master after the epoch
+    /// it claimed them at, each at the epoch it came at (`came_at`): those
+    /// the sender knows the coming of (`moved`), and those it takes to have
+    /// come at their owner's epoch (`fallback`). On the wire, `UPDATE` with
+    /// one field more after the owners (`moved`), or two when `fallback` has
+    /// any; a node that does not know them leaves them over.
+    UpdateMoved {
+        sender_id: NodeId,
+        owners: Vec<OwnerUpdate>,
+        moved: Vec<SlotClaim>,
+        fallback: Vec<SlotClaim>,
     },
 
     /// "Yes, you can take over." Sent by a master in response to a valid
@@ -191,6 +316,8 @@ impl BusMessage {
             | BusMessage::Ping { sender_id, .. }
             | BusMessage::Pong { sender_id, .. }
             | BusMessage::FailoverAuthRequest { sender_id, .. }
+            | BusMessage::Update { sender_id, .. }
+            | BusMessage::UpdateMoved { sender_id, .. }
             | BusMessage::FailoverAuthAck { sender_id, .. }
             | BusMessage::Fail { sender_id, .. }
             | BusMessage::Publish { sender_id, .. }
@@ -232,6 +359,8 @@ pub fn encode(msg: &BusMessage) -> Vec<u8> {
             sender_master_id,
             sender_hostname,
             sender_announced_client_port,
+            sender_client_ips,
+            sender_shard_id,
             gossip,
             slot_claims,
         } => resp_array(vec![
@@ -243,10 +372,14 @@ pub fn encode(msg: &BusMessage) -> Vec<u8> {
                 *sender_cluster_port,
                 *sender_config_epoch,
             )),
-            resp_bulk_str(&flags_with_host(
-                *sender_flags,
-                sender_hostname,
-                *sender_announced_client_port,
+            resp_bulk_str(&with_shard(
+                flags_with_host(
+                    *sender_flags,
+                    sender_hostname,
+                    *sender_announced_client_port,
+                    sender_client_ips,
+                ),
+                sender_shard_id.as_ref(),
             )),
             match sender_master_id {
                 Some(m) => resp_bulk(m),
@@ -265,29 +398,47 @@ pub fn encode(msg: &BusMessage) -> Vec<u8> {
             sender_master_id,
             sender_hostname,
             sender_announced_client_port,
+            sender_client_ips,
+            sender_shard_id,
             gossip,
             slot_claims,
-        } => resp_array(vec![
-            resp_bulk_str("PONG"),
-            resp_bulk(sender_id),
-            resp_bulk_str(&format_endpoint(
-                sender_ip,
-                *sender_client_port,
-                *sender_cluster_port,
-                *sender_config_epoch,
-            )),
-            resp_bulk_str(&flags_with_host(
-                *sender_flags,
-                sender_hostname,
-                *sender_announced_client_port,
-            )),
-            match sender_master_id {
-                Some(m) => resp_bulk(m),
-                None => resp_bulk(b""),
-            },
-            encode_gossip(gossip),
-            encode_slot_claims(slot_claims),
-        ]),
+            held_as_owner,
+        } => {
+            let mut fields = vec![
+                resp_bulk_str("PONG"),
+                resp_bulk(sender_id),
+                resp_bulk_str(&format_endpoint(
+                    sender_ip,
+                    *sender_client_port,
+                    *sender_cluster_port,
+                    *sender_config_epoch,
+                )),
+                resp_bulk_str(&with_shard(
+                    flags_with_host(
+                        *sender_flags,
+                        sender_hostname,
+                        *sender_announced_client_port,
+                        sender_client_ips,
+                    ),
+                    sender_shard_id.as_ref(),
+                )),
+                match sender_master_id {
+                    Some(m) => resp_bulk(m),
+                    None => resp_bulk(b""),
+                },
+                encode_gossip(gossip),
+                encode_slot_claims(slot_claims),
+            ];
+            // Only when there is something in it: every other PONG keeps
+            // the seven fields it had.
+            if let Some(report) = held_as_owner {
+                fields.push(resp_array(vec![
+                    resp_bulk_str(&report.masters.to_string()),
+                    encode_slot_claims(&report.claims),
+                ]));
+            }
+            resp_array(fields)
+        }
         BusMessage::FailoverAuthRequest {
             sender_id,
             sender_ip,
@@ -297,6 +448,7 @@ pub fn encode(msg: &BusMessage) -> Vec<u8> {
             master_id,
             force,
             claims,
+            claims_unreadable: _,
         } => {
             let mut fields = vec![
                 resp_bulk_str("FAILOVER_AUTH_REQUEST"),
@@ -310,11 +462,30 @@ pub fn encode(msg: &BusMessage) -> Vec<u8> {
                 resp_bulk(master_id),
             ];
             // Only present when set, so an ordinary request stays in the
-            // four-field form that nodes running an older build accept.
+            // four-field form that nodes running an older build accept. A
+            // manual failover's claims follow `force`: the sender gives
+            // them only to a voter that reads six fields (#742).
             if *force {
                 fields.push(resp_bulk_str("force"));
-            } else if let Some(claims) = claims {
+            }
+            if let Some(claims) = claims {
                 fields.push(encode_slot_claims(claims));
+            }
+            resp_array(fields)
+        }
+        // Flat, three fields an owner: the parser allows four levels of
+        // arrays, and the claims take two.
+        BusMessage::Update { sender_id, owners } => resp_array(update_fields(sender_id, owners)),
+        BusMessage::UpdateMoved {
+            sender_id,
+            owners,
+            moved,
+            fallback,
+        } => {
+            let mut fields = update_fields(sender_id, owners);
+            fields.push(encode_slot_claims(moved));
+            if !fallback.is_empty() {
+                fields.push(encode_slot_claims(fallback));
             }
             resp_array(fields)
         }
@@ -404,6 +575,7 @@ fn encode_gossip(gossip: &[GossipEntry]) -> Vec<u8> {
                     g.flags,
                     &g.hostname,
                     g.announced_client_port,
+                    &ClientIps::default(),
                 )),
                 match g.master_id {
                     Some(m) => resp_bulk(&m),
@@ -429,12 +601,21 @@ fn format_flags(f: NodeFlags) -> String {
     if f.contains(NodeFlags::FAIL) {
         parts.push("fail");
     }
+    // A token an earlier version skips, as it does `host=` (#742).
+    if f.contains(NodeFlags::VOTE_CLAIMS) {
+        parts.push("vote-claims");
+    }
     parts.join(",")
 }
 
-/// The flags string with the node's hostname and announced client port in
-/// it, where it has them.
-fn flags_with_host(flags: NodeFlags, hostname: &str, client_port: u16) -> String {
+/// The flags string with the node's hostname, announced client port and
+/// client addresses in it, where it has them.
+fn flags_with_host(
+    flags: NodeFlags,
+    hostname: &str,
+    client_port: u16,
+    client_ips: &ClientIps,
+) -> String {
     let mut s = format_flags(flags);
     if !hostname.is_empty() {
         if !s.is_empty() {
@@ -450,7 +631,56 @@ fn flags_with_host(flags: NodeFlags, hostname: &str, client_port: u16) -> String
         s.push_str("cport=");
         s.push_str(&client_port.to_string());
     }
+    for (token, ip) in [("cip4=", &client_ips.v4), ("cip6=", &client_ips.v6)] {
+        if !ip.is_empty() {
+            if !s.is_empty() {
+                s.push(',');
+            }
+            s.push_str(token);
+            s.push_str(ip);
+        }
+    }
     s
+}
+
+/// The client addresses in a flags string, each only if it is an address
+/// of its family (as Valkey loads them from its ping extensions); empty
+/// where there is none.
+fn client_ips_of(flags: &str) -> ClientIps {
+    let find = |token: &str, ipv6: bool| {
+        flags
+            .split(',')
+            .find_map(|tok| tok.strip_prefix(token))
+            .filter(|ip| !ip.is_empty() && crate::config::client_ip_error(ip, ipv6).is_none())
+            .unwrap_or("")
+            .to_string()
+    };
+    ClientIps {
+        v4: find("cip4=", false),
+        v6: find("cip6=", true),
+    }
+}
+
+/// `flags` with a `shard=<id>` token for the sender's shard id. A node of an
+/// earlier version ignores the token, as it does `host=` and `cport=`.
+fn with_shard(mut flags: String, shard_id: Option<&NodeId>) -> String {
+    if let Some(id) = shard_id {
+        if !flags.is_empty() {
+            flags.push(',');
+        }
+        flags.push_str("shard=");
+        flags.push_str(crate::cluster::node::node_id_str(id));
+    }
+    flags
+}
+
+/// The shard id in a flags string; `None` if there is none (a node of an
+/// earlier version), or it is not a node id.
+fn shard_of(flags: &str) -> Option<NodeId> {
+    flags
+        .split(',')
+        .find_map(|tok| tok.strip_prefix("shard="))
+        .and_then(|id| parse_node_id(id.as_bytes()))
 }
 
 /// The announced client port in a flags string; 0 if there is none.
@@ -479,6 +709,7 @@ fn parse_flags(s: &str) -> NodeFlags {
             "replica" | "slave" => f |= NodeFlags::REPLICA,
             "pfail" | "fail?" => f |= NodeFlags::PFAIL,
             "fail" => f |= NodeFlags::FAIL,
+            "vote-claims" => f |= NodeFlags::VOTE_CLAIMS,
             _ => {}
         }
     }
@@ -533,6 +764,8 @@ pub fn decode(buf: &[u8]) -> Result<Option<(BusMessage, usize)>, String> {
             let sender_flags = parse_flags(flags_str);
             let sender_hostname = host_of(flags_str);
             let sender_announced_client_port = cport_of(flags_str);
+            let sender_client_ips = client_ips_of(flags_str);
+            let sender_shard_id = shard_of(flags_str);
             let sender_master_id = if parts[4].is_empty() {
                 None
             } else {
@@ -551,10 +784,16 @@ pub fn decode(buf: &[u8]) -> Result<Option<(BusMessage, usize)>, String> {
                     sender_master_id,
                     sender_hostname,
                     sender_announced_client_port,
+                    sender_client_ips,
+                    sender_shard_id,
                     gossip,
                     slot_claims,
                 }
             } else {
+                // The eighth field, if there is one that reads as a valid
+                // report; one that does not is left out, as an earlier
+                // version leaves it.
+                let held_as_owner = parts.get(7).and_then(|f| parse_owner_report(f));
                 BusMessage::Pong {
                     sender_id,
                     sender_ip,
@@ -565,27 +804,42 @@ pub fn decode(buf: &[u8]) -> Result<Option<(BusMessage, usize)>, String> {
                     sender_master_id,
                     sender_hostname,
                     sender_announced_client_port,
+                    sender_client_ips,
+                    sender_shard_id,
                     gossip,
                     slot_claims,
+                    held_as_owner,
                 }
             };
             Ok(Some((msg, consumed)))
         }
         "FAILOVER_AUTH_REQUEST" => {
-            if parts.len() != 4 && parts.len() != 5 {
+            if !(4..=6).contains(&parts.len()) {
                 return Err(format!(
-                    "FAILOVER_AUTH_REQUEST expects 4 or 5 fields, got {}",
+                    "FAILOVER_AUTH_REQUEST expects 4 to 6 fields, got {}",
                     parts.len()
                 ));
             }
             let force = parts.get(4).is_some_and(|f| f.as_slice() == b"force");
-            // Anything else in the fifth field is the candidate's claims; a
-            // field that does not parse as them is left out, as a node of an
-            // earlier version leaves it.
-            let claims = match parts.get(4) {
-                Some(f) if !force && f.first() == Some(&b'*') => parse_slot_claims(f).ok(),
+            // Anything else in the fifth field is the candidate's claims, as
+            // is the sixth after `force` (#742). A field that should be them
+            // and does not read as valid ones has the vote refused: it used
+            // to be left out, and the vote decided with no check at all.
+            let claims_field = match (parts.len(), force) {
+                (5, false) => parts.get(4),
+                (6, true) => parts.get(5),
+                (6, false) => return Err("FAILOVER_AUTH_REQUEST: six fields without force".into()),
                 _ => None,
             };
+            let mut claims_unreadable = false;
+            let claims = claims_field.and_then(|f| {
+                let read = (f.first() == Some(&b'*'))
+                    .then(|| parse_slot_claims(f).ok())
+                    .flatten()
+                    .filter(|c| valid_claims(c));
+                claims_unreadable = read.is_none();
+                read
+            });
             let sender_id = parse_node_id(&parts[1]).ok_or("bad sender id")?;
             let endpoint = std::str::from_utf8(&parts[2]).map_err(|_| "bad endpoint utf8")?;
             let (ip, cp, busp, ep) = parse_endpoint(endpoint)?;
@@ -600,6 +854,49 @@ pub fn decode(buf: &[u8]) -> Result<Option<(BusMessage, usize)>, String> {
                     master_id,
                     force,
                     claims,
+                    claims_unreadable,
+                },
+                consumed,
+            )))
+        }
+        "UPDATE" => {
+            if parts.len() < 2 {
+                return Err(format!("UPDATE expects 2 fields, got {}", parts.len()));
+            }
+            let sender_id = parse_node_id(&parts[1]).ok_or("bad sender id")?;
+            // One or two fields more than three an owner: the slots that
+            // came to the candidate's master after its claim (`UpdateMoved`).
+            let rest = &parts[2..];
+            let extra = rest.len() % 3;
+            let claims_of = |field: &[u8]| {
+                (field.first() == Some(&b'*'))
+                    .then(|| parse_slot_claims(field).ok())
+                    .flatten()
+                    .filter(|c| valid_claims(c))
+            };
+            if extra >= 1
+                && let Some(moved) = claims_of(&rest[rest.len() - extra])
+                && let Some(fallback) = if extra == 2 {
+                    claims_of(&rest[rest.len() - 1])
+                } else {
+                    Some(Vec::new())
+                }
+                && !(moved.is_empty() && fallback.is_empty())
+            {
+                return Ok(Some((
+                    BusMessage::UpdateMoved {
+                        sender_id,
+                        owners: parse_owner_updates(&rest[..rest.len() - extra]),
+                        moved,
+                        fallback,
+                    },
+                    consumed,
+                )));
+            }
+            Ok(Some((
+                BusMessage::Update {
+                    sender_id,
+                    owners: parse_owner_updates(rest),
                 },
                 consumed,
             )))
@@ -711,13 +1008,14 @@ pub fn decode(buf: &[u8]) -> Result<Option<(BusMessage, usize)>, String> {
 }
 
 fn parse_endpoint(s: &str) -> Result<(String, u16, u16, u64), String> {
-    // Format: "ip:client_port:cluster_port:config_epoch"
-    // We use rsplitn so the IP can contain colons (it can't here since we're
-    // IPv4 only, but the code is structured to be safe).
-    let parts: Vec<&str> = s.splitn(4, ':').collect();
+    // Format: "ip:client_port:cluster_port:config_epoch", the IP as it is
+    // written bare (`::1` for IPv6): split from the right, as only the IP
+    // can hold a colon.
+    let mut parts: Vec<&str> = s.rsplitn(4, ':').collect();
     if parts.len() != 4 {
         return Err(format!("bad endpoint: {s}"));
     }
+    parts.reverse();
     let ip = parts[0].to_string();
     let cp: u16 = parts[1]
         .parse()
@@ -773,6 +1071,79 @@ fn parse_gossip(buf: &[u8]) -> Result<Vec<GossipEntry>, String> {
         });
     }
     Ok(out)
+}
+
+/// The eighth field of a PONG ([`OwnerReport`]): `[masters, claims]`.
+/// `None` for anything that is not that, or is not a valid report: more
+/// ranges than there are slots, a range reversed or past the last slot, a
+/// count of masters of 0 or above the number of slots.
+fn parse_owner_report(buf: &[u8]) -> Option<OwnerReport> {
+    if buf.first() != Some(&b'*') {
+        return None;
+    }
+    let (fields, _) = parse_resp_array(buf).ok()??;
+    let [masters, claims] = fields.as_slice() else {
+        return None;
+    };
+    let masters: usize = std::str::from_utf8(masters).ok()?.parse().ok()?;
+    if claims.first() != Some(&b'*') {
+        return None;
+    }
+    // The count of ranges, before any is read.
+    let (entries, _) = parse_resp_array(claims).ok()??;
+    if entries.is_empty() || entries.len() > crate::cluster::CLUSTER_SLOTS {
+        return None;
+    }
+    OwnerReport::valid(masters, parse_slot_claims(claims).ok()?)
+}
+
+/// The fields of an `UPDATE`: its name, the sender, and three an owner.
+/// Flat: the parser allows four levels of arrays, and the claims take two.
+fn update_fields(sender_id: &NodeId, owners: &[OwnerUpdate]) -> Vec<Vec<u8>> {
+    let mut fields = vec![resp_bulk_str("UPDATE"), resp_bulk(sender_id)];
+    for o in owners {
+        fields.push(resp_bulk(&o.id));
+        fields.push(resp_bulk_str(&format_endpoint(
+            &o.ip,
+            o.client_port,
+            o.cluster_port,
+            o.config_epoch,
+        )));
+        fields.push(encode_slot_claims(&o.claims));
+    }
+    fields
+}
+
+/// The owners of an `UPDATE`, from its fields after the sender's id: three
+/// for each owner, `owner_id endpoint claims`. One that is not that, or whose
+/// claims are not valid ([`valid_claims`], and at least one), is left out,
+/// as are fields left over.
+fn parse_owner_updates(fields: &[Vec<u8>]) -> Vec<OwnerUpdate> {
+    fields
+        .chunks(3)
+        .filter_map(|owner| {
+            let [id, endpoint, claims] = owner else {
+                return None;
+            };
+            let id = parse_node_id(id)?;
+            let (ip, client_port, cluster_port, config_epoch) =
+                parse_endpoint(std::str::from_utf8(endpoint).ok()?).ok()?;
+            if claims.first() != Some(&b'*') {
+                return None;
+            }
+            let claims = parse_slot_claims(claims)
+                .ok()
+                .filter(|c| !c.is_empty() && valid_claims(c))?;
+            Some(OwnerUpdate {
+                id,
+                ip,
+                client_port,
+                cluster_port,
+                config_epoch,
+                claims,
+            })
+        })
+        .collect()
 }
 
 fn parse_slot_claims(buf: &[u8]) -> Result<Vec<SlotClaim>, String> {
@@ -940,7 +1311,7 @@ pub fn exceeds_buffer_limit(buf: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::node::generate_node_id;
+    use crate::cluster::node::{generate_node_id, node_id_str};
 
     #[test]
     fn meet_round_trip() {
@@ -969,6 +1340,52 @@ mod tests {
         }
     }
 
+    /// An IPv6 address in an endpoint is written bare and read back whole.
+    #[test]
+    fn an_ipv6_endpoint_round_trips() {
+        let id = generate_node_id();
+        for ip in [
+            "::1",
+            "fe80::20d:3aff:fef0:9a66",
+            "2001:db8::7",
+            "10.0.0.1",
+            "",
+        ] {
+            let msg = BusMessage::Meet {
+                sender_id: id,
+                sender_ip: ip.into(),
+                sender_client_port: 6380,
+                sender_cluster_port: 16380,
+                sender_config_epoch: 9,
+            };
+            let (decoded, _) = decode(&encode(&msg)).unwrap().unwrap();
+            let BusMessage::Meet {
+                sender_ip,
+                sender_client_port,
+                sender_cluster_port,
+                sender_config_epoch,
+                ..
+            } = decoded
+            else {
+                panic!("expected Meet");
+            };
+            assert_eq!(
+                (
+                    sender_ip.as_str(),
+                    sender_client_port,
+                    sender_cluster_port,
+                    sender_config_epoch
+                ),
+                (ip, 6380, 16380, 9)
+            );
+        }
+        assert_eq!(
+            parse_endpoint("::1:7000:17000:3").unwrap(),
+            ("::1".to_string(), 7000, 17000, 3)
+        );
+        assert!(parse_endpoint("7000:17000:3").is_err());
+    }
+
     #[test]
     fn ping_with_empty_gossip() {
         let id = generate_node_id();
@@ -984,6 +1401,8 @@ mod tests {
             sender_master_id: None,
             sender_hostname: String::new(),
             sender_announced_client_port: 0,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id: None,
         };
         let bytes = encode(&msg);
         let (decoded, consumed) = decode(&bytes).unwrap().unwrap();
@@ -1020,6 +1439,8 @@ mod tests {
             sender_master_id: None,
             sender_hostname: String::new(),
             sender_announced_client_port: 0,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id: None,
         };
         let bytes = encode(&msg);
         let (decoded, _) = decode(&bytes).unwrap().unwrap();
@@ -1050,6 +1471,8 @@ mod tests {
             sender_master_id: None,
             sender_hostname: "a.example".into(),
             sender_announced_client_port: 30001,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id: None,
             gossip: vec![GossipEntry {
                 id: other,
                 ip: "10.0.0.2".into(),
@@ -1090,6 +1513,130 @@ mod tests {
         assert_eq!(cport_of("master,cport=nonsense"), 0);
     }
 
+    /// A node's client addresses go in its own flags string too (#847), as
+    /// `cip4=<address>` and `cip6=<address>`, and not in its gossip of other
+    /// nodes. An IPv6 address keeps its colons (the string is split on
+    /// commas). One that is not an address of its family is dropped, as
+    /// Valkey drops it. A node of an earlier version skips both tokens.
+    #[test]
+    fn client_addresses_travel_in_the_flags() {
+        let me = generate_node_id();
+        let other = generate_node_id();
+        let ips = |v4: &str, v6: &str| ClientIps {
+            v4: v4.into(),
+            v6: v6.into(),
+        };
+        let msg = BusMessage::Pong {
+            sender_id: me,
+            sender_ip: "10.0.0.1".into(),
+            sender_client_port: 6380,
+            sender_cluster_port: 16380,
+            sender_config_epoch: 3,
+            sender_flags: NodeFlags::MASTER,
+            sender_master_id: None,
+            sender_hostname: "a.example".into(),
+            sender_announced_client_port: 30001,
+            sender_client_ips: ips("203.0.113.7", "2001:db8::7"),
+            sender_shard_id: Some(me),
+            gossip: vec![GossipEntry {
+                id: other,
+                ip: "10.0.0.2".into(),
+                client_port: 6380,
+                cluster_port: 16380,
+                config_epoch: 2,
+                flags: NodeFlags::REPLICA,
+                master_id: Some(me),
+                hostname: String::new(),
+                announced_client_port: 0,
+            }],
+            slot_claims: vec![],
+            held_as_owner: None,
+        };
+        let (decoded, _) = decode(&encode(&msg)).unwrap().unwrap();
+        match decoded {
+            BusMessage::Pong {
+                sender_hostname,
+                sender_announced_client_port,
+                sender_client_ips,
+                sender_shard_id,
+                sender_flags,
+                gossip,
+                ..
+            } => {
+                assert_eq!(sender_client_ips, ips("203.0.113.7", "2001:db8::7"));
+                assert_eq!(sender_hostname, "a.example");
+                assert_eq!(sender_announced_client_port, 30001);
+                assert_eq!(sender_shard_id, Some(me));
+                assert_eq!(sender_flags, NodeFlags::MASTER);
+                assert_eq!(gossip[0].flags, NodeFlags::REPLICA);
+            }
+            other => panic!("expected Pong, got {:?}", other),
+        }
+        let flags = "master,host=a.example,cip4=203.0.113.7,cip6=2001:db8::7";
+        // What an older node's parser makes of it: the flags, and its hostname.
+        assert_eq!(parse_flags(flags), NodeFlags::MASTER);
+        assert_eq!(host_of(flags), "a.example");
+        // Of the wrong family, or no address: dropped.
+        assert_eq!(
+            client_ips_of("master,cip4=2001:db8::7,cip6=10.0.0.1"),
+            ClientIps::default()
+        );
+        assert_eq!(
+            client_ips_of("master,cip4=a.example,cip6="),
+            ClientIps::default()
+        );
+        assert_eq!(client_ips_of("master"), ClientIps::default());
+    }
+
+    /// The sender's shard id goes in its flags string, as `shard=<id>`
+    /// (#563): a node of an earlier version skips the token, and one sent
+    /// by such a node has none.
+    #[test]
+    fn shard_ids_travel_in_the_flags() {
+        let me = generate_node_id();
+        let shard = generate_node_id();
+        let pong = |sender_shard_id| BusMessage::Pong {
+            sender_id: me,
+            sender_ip: "10.0.0.1".into(),
+            sender_client_port: 6380,
+            sender_cluster_port: 16380,
+            sender_config_epoch: 3,
+            sender_flags: NodeFlags::REPLICA,
+            sender_master_id: Some(generate_node_id()),
+            sender_hostname: "a.example".into(),
+            sender_announced_client_port: 30001,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id,
+            gossip: vec![],
+            slot_claims: vec![],
+            held_as_owner: None,
+        };
+        for said in [Some(shard), None] {
+            let (decoded, _) = decode(&encode(&pong(said))).unwrap().unwrap();
+            match decoded {
+                BusMessage::Pong {
+                    sender_shard_id,
+                    sender_flags,
+                    sender_hostname,
+                    sender_announced_client_port,
+                    ..
+                } => {
+                    assert_eq!(sender_shard_id, said);
+                    assert_eq!(sender_flags, NodeFlags::REPLICA);
+                    assert_eq!(sender_hostname, "a.example");
+                    assert_eq!(sender_announced_client_port, 30001);
+                }
+                other => panic!("expected Pong, got {:?}", other),
+            }
+        }
+        // What an older node's parser makes of it: the flags, and nothing else.
+        let flags = format!("slave,host=a.example,shard={}", node_id_str(&shard));
+        assert_eq!(parse_flags(&flags), NodeFlags::REPLICA);
+        assert_eq!(host_of(&flags), "a.example");
+        assert_eq!(shard_of(&flags), Some(shard));
+        assert_eq!(shard_of("master,shard=nonsense"), None);
+    }
+
     /// Hostnames go in the flags strings, where a node that does not know
     /// them finds only a token it skips; and a field added after the ones a
     /// node knows does not make it drop the message.
@@ -1115,10 +1662,13 @@ mod tests {
                 announced_client_port: 0,
             }],
             slot_claims: vec![],
+            held_as_owner: None,
             sender_flags: NodeFlags::MASTER,
             sender_master_id: None,
             sender_hostname: "shard-1a.db.example".into(),
             sender_announced_client_port: 0,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id: None,
         };
         let bytes = encode(&msg);
         let (decoded, _) = decode(&bytes).unwrap().unwrap();
@@ -1157,6 +1707,160 @@ mod tests {
             decode(&longer),
             Ok(Some((BusMessage::Pong { .. }, _)))
         ));
+    }
+
+    fn report_pong(held_as_owner: Option<OwnerReport>) -> BusMessage {
+        let me = generate_node_id();
+        BusMessage::Pong {
+            sender_id: me,
+            sender_ip: "10.0.0.1".into(),
+            sender_client_port: 6380,
+            sender_cluster_port: 16380,
+            sender_config_epoch: 3,
+            sender_flags: NodeFlags::MASTER,
+            sender_master_id: None,
+            sender_hostname: String::new(),
+            sender_announced_client_port: 0,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id: Some(me),
+            gossip: vec![],
+            slot_claims: vec![SlotClaim {
+                start: 0,
+                end: 99,
+                epoch: 3,
+            }],
+            held_as_owner,
+        }
+    }
+
+    /// A PONG of seven fields, as `report_pong(None)` encodes it, with
+    /// `eighth` (raw RESP) as its eighth field.
+    fn pong_with_eighth(eighth: &[u8]) -> Vec<u8> {
+        let bytes = encode(&report_pong(None));
+        let (parts, _) = parse_resp_array(&bytes).unwrap().unwrap();
+        assert_eq!(parts.len(), 7);
+        let mut out = format!("*{}\r\n", parts.len() + 1).into_bytes();
+        for (i, part) in parts.iter().enumerate() {
+            if i == 5 || i == 6 {
+                out.extend_from_slice(part);
+            } else {
+                out.extend_from_slice(&resp_bulk(part));
+            }
+        }
+        out.extend_from_slice(eighth);
+        out
+    }
+
+    fn decoded_report(bytes: &[u8]) -> Option<OwnerReport> {
+        let (decoded, _) = decode(bytes).unwrap().unwrap();
+        let BusMessage::Pong { held_as_owner, .. } = decoded else {
+            panic!("expected Pong");
+        };
+        held_as_owner
+    }
+
+    /// The slots a PONG's sender holds its addressee as the owner of, and
+    /// how many masters own slots in its view, travel as an eighth field,
+    /// only when there are some: a PONG without them is the seven fields it
+    /// was, and a node that reads seven (an earlier version) reads the rest
+    /// of the PONG as before. A field that does not read as a report is
+    /// taken for none.
+    #[test]
+    fn slots_held_as_owner_travel_as_an_eighth_field() {
+        let report = OwnerReport {
+            masters: 3,
+            claims: vec![
+                SlotClaim {
+                    start: 100,
+                    end: 199,
+                    epoch: 7,
+                },
+                SlotClaim {
+                    start: 300,
+                    end: 300,
+                    epoch: 7,
+                },
+            ],
+        };
+        let bytes = encode(&report_pong(Some(report.clone())));
+        let (parts, _) = parse_resp_array(&bytes).unwrap().unwrap();
+        assert_eq!(parts.len(), 8);
+        let (decoded, _) = decode(&bytes).unwrap().unwrap();
+        let BusMessage::Pong {
+            held_as_owner,
+            slot_claims,
+            ..
+        } = decoded
+        else {
+            panic!("expected Pong");
+        };
+        assert_eq!(held_as_owner, Some(report));
+        assert_eq!(slot_claims.len(), 1);
+
+        let bytes = encode(&report_pong(None));
+        let (parts, _) = parse_resp_array(&bytes).unwrap().unwrap();
+        assert_eq!(parts.len(), 7);
+        assert_eq!(decoded_report(&bytes), None);
+
+        // An eighth field that is not a report: none.
+        assert_eq!(
+            decoded_report(&pong_with_eighth(&resp_bulk(b"later"))),
+            None
+        );
+    }
+
+    /// A report is taken in only as it can be: one that has no range, more
+    /// ranges than there are slots, a range reversed or past the last slot,
+    /// or a count of masters of 0 or above the number of slots, is taken for
+    /// none, and the rest of the PONG is read as usual.
+    #[test]
+    fn a_report_out_of_bounds_is_taken_for_none() {
+        let field = |masters: &str, ranges: &[(u32, u32)]| {
+            let claims: Vec<Vec<u8>> = ranges
+                .iter()
+                .map(|(s, e)| {
+                    resp_array(vec![
+                        resp_bulk_str(&s.to_string()),
+                        resp_bulk_str(&e.to_string()),
+                        resp_bulk_str("7"),
+                    ])
+                })
+                .collect();
+            resp_array(vec![resp_bulk_str(masters), resp_array(claims)])
+        };
+        let good = decoded_report(&pong_with_eighth(&field("3", &[(0, 99), (16383, 16383)])));
+        assert_eq!(good.map(|r| (r.masters, r.claims.len())), Some((3, 2)));
+
+        let too_many: Vec<(u32, u32)> = (0..=crate::cluster::CLUSTER_SLOTS as u32)
+            .map(|i| (i % 16384, i % 16384))
+            .collect();
+        for (masters, ranges) in [
+            ("3", vec![]),
+            ("3", too_many),
+            ("3", vec![(10, 9)]),
+            ("3", vec![(0, 16384)]),
+            ("3", vec![(16384, 16384)]),
+            ("3", vec![(0, 70000)]),
+            ("0", vec![(0, 99)]),
+            ("16385", vec![(0, 99)]),
+            ("18446744073709551616", vec![(0, 99)]),
+            ("-1", vec![(0, 99)]),
+            ("x", vec![(0, 99)]),
+        ] {
+            let bytes = pong_with_eighth(&field(masters, &ranges));
+            assert_eq!(
+                decoded_report(&bytes),
+                None,
+                "{masters} masters, {} ranges",
+                ranges.len()
+            );
+        }
+        // Not a pair, or the claims not an array.
+        let one = resp_array(vec![resp_bulk_str("3")]);
+        let flat = resp_array(vec![resp_bulk_str("3"), resp_bulk_str("0")]);
+        for eighth in [one, flat] {
+            assert_eq!(decoded_report(&pong_with_eighth(&eighth)), None);
+        }
     }
 
     #[test]
@@ -1232,6 +1936,8 @@ mod tests {
             sender_master_id: None,
             sender_hostname: String::new(),
             sender_announced_client_port: 0,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id: None,
         };
         let bytes = encode(&msg);
         let (decoded, consumed) = decode(&bytes).unwrap().unwrap();
@@ -1281,6 +1987,8 @@ mod tests {
             sender_master_id: None,
             sender_hostname: String::new(),
             sender_announced_client_port: 0,
+            sender_client_ips: ClientIps::default(),
+            sender_shard_id: None,
         };
         let bytes = encode(&msg);
         let (decoded, _) = decode(&bytes).unwrap().unwrap();
@@ -1309,6 +2017,7 @@ mod tests {
             master_id: master,
             force: false,
             claims: None,
+            claims_unreadable: false,
         };
         let bytes = encode(&msg);
         let (decoded, _) = decode(&bytes).unwrap().unwrap();
@@ -1329,9 +2038,12 @@ mod tests {
         }
     }
 
+    /// A manual failover's request without claims, as it is sent to a voter
+    /// that does not say it reads them, keeps the five fields with `force`
+    /// that 1.2 reads. With them (#742), they follow `force` in a sixth.
     #[test]
     fn forced_auth_request_round_trip() {
-        let msg = BusMessage::FailoverAuthRequest {
+        let forced = |claims: Option<Vec<SlotClaim>>| BusMessage::FailoverAuthRequest {
             sender_id: generate_node_id(),
             sender_ip: "127.0.0.1".into(),
             sender_client_port: 6390,
@@ -1339,14 +2051,10 @@ mod tests {
             request_epoch: 9,
             master_id: generate_node_id(),
             force: true,
-            // Not sent with `force`.
-            claims: Some(vec![SlotClaim {
-                start: 0,
-                end: 1,
-                epoch: 1,
-            }]),
+            claims,
+            claims_unreadable: false,
         };
-        let bytes = encode(&msg);
+        let bytes = encode(&forced(None));
         let (decoded, _) = decode(&bytes).unwrap().unwrap();
         assert!(matches!(
             decoded,
@@ -1354,11 +2062,234 @@ mod tests {
                 force: true,
                 request_epoch: 9,
                 claims: None,
+                claims_unreadable: false,
                 ..
             }
         ));
         let (parts, _) = parse_resp_array(&bytes).unwrap().unwrap();
         assert_eq!(parts.len(), 5);
+        assert_eq!(parts[4], b"force");
+
+        let bytes = encode(&forced(Some(vec![SlotClaim {
+            start: 0,
+            end: 1,
+            epoch: 1,
+        }])));
+        match decode(&bytes).unwrap().unwrap().0 {
+            BusMessage::FailoverAuthRequest {
+                force: true,
+                claims: Some(got),
+                claims_unreadable: false,
+                ..
+            } => assert_eq!(
+                got,
+                vec![SlotClaim {
+                    start: 0,
+                    end: 1,
+                    epoch: 1
+                }]
+            ),
+            other => panic!("expected a forced request with claims, got {other:?}"),
+        }
+        let (parts, _) = parse_resp_array(&bytes).unwrap().unwrap();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(parts[4], b"force");
+    }
+
+    /// A request whose claims field does not read as valid claims is marked
+    /// so, and its vote refused (`listener`), rather than read as a request
+    /// without claims and decided with no check (#742). The same for
+    /// the sixth field of a manual failover. Six fields without `force` is
+    /// no request.
+    #[test]
+    fn unreadable_claims_are_marked_not_dropped() {
+        let raw = |fields: &[&[u8]]| {
+            resp_array(
+                fields
+                    .iter()
+                    .map(|f| {
+                        if f.first() == Some(&b'*') {
+                            f.to_vec()
+                        } else {
+                            resp_bulk(f)
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let id = generate_node_id();
+        let master = generate_node_id();
+        let claim = |s: &str, e: &str| {
+            resp_array(vec![resp_array(vec![
+                resp_bulk_str(s),
+                resp_bulk_str(e),
+                resp_bulk_str("3"),
+            ])])
+        };
+        let reversed = claim("10", "5");
+        let past_end = claim("0", "16384");
+        let not_number = claim("x", "5");
+        let good = claim("0", "5");
+        let unreadable = |msg: Vec<u8>| match decode(&msg).unwrap().unwrap().0 {
+            BusMessage::FailoverAuthRequest {
+                claims,
+                claims_unreadable,
+                ..
+            } => claims.is_none() && claims_unreadable,
+            other => panic!("{other:?}"),
+        };
+        let head: [&[u8]; 4] = [
+            b"FAILOVER_AUTH_REQUEST",
+            &id,
+            b"127.0.0.1:6390:16390:9",
+            &master,
+        ];
+        for bad in [&reversed, &past_end, &not_number] {
+            let mut five = head.to_vec();
+            five.push(bad);
+            assert!(unreadable(raw(&five)));
+            let mut six = head.to_vec();
+            six.push(b"force");
+            six.push(bad);
+            assert!(unreadable(raw(&six)));
+        }
+        let mut text = head.to_vec();
+        text.push(b"claims");
+        assert!(unreadable(raw(&text)));
+        let mut six = head.to_vec();
+        six.push(b"force");
+        six.push(&good);
+        assert!(!unreadable(raw(&six)));
+        let mut wrong = head.to_vec();
+        wrong.push(&good);
+        wrong.push(&good);
+        assert!(decode(&raw(&wrong)).is_err());
+    }
+
+    /// An `UPDATE` round-trips; an entry that is not one, or has no valid
+    /// claims, is left out (#742).
+    #[test]
+    fn update_round_trip_leaves_bad_entries_out() {
+        let owner = OwnerUpdate {
+            id: generate_node_id(),
+            ip: "10.0.0.2".into(),
+            client_port: 7001,
+            cluster_port: 17001,
+            config_epoch: 12,
+            claims: vec![
+                SlotClaim {
+                    start: 0,
+                    end: 100,
+                    epoch: 12,
+                },
+                SlotClaim {
+                    start: 5000,
+                    end: 5460,
+                    epoch: 12,
+                },
+            ],
+        };
+        let sender = generate_node_id();
+        let bytes = encode(&BusMessage::Update {
+            sender_id: sender,
+            owners: vec![owner.clone()],
+        });
+        match decode(&bytes).unwrap().unwrap().0 {
+            BusMessage::Update { sender_id, owners } => {
+                assert_eq!(sender_id, sender);
+                assert_eq!(owners, vec![owner.clone()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut no_claims = owner.clone();
+        no_claims.claims.clear();
+        let mut reversed = owner.clone();
+        reversed.claims[0].start = 200;
+        let bytes = encode(&BusMessage::Update {
+            sender_id: sender,
+            owners: vec![no_claims, reversed, owner.clone()],
+        });
+        match decode(&bytes).unwrap().unwrap().0 {
+            BusMessage::Update { owners, .. } => assert_eq!(owners, vec![owner]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An `UPDATE` that says when the slots it refuses came round-trips,
+    /// with the slots whose coming the sender knows and those it takes to
+    /// have come at their owner's epoch apart (one field more, or two); one
+    /// with neither reads as a plain `UPDATE`.
+    #[test]
+    fn an_update_with_the_slots_that_came_round_trips() {
+        let owner = OwnerUpdate {
+            id: generate_node_id(),
+            ip: "10.0.0.2".into(),
+            client_port: 7001,
+            cluster_port: 17001,
+            config_epoch: 12,
+            claims: vec![SlotClaim {
+                start: 0,
+                end: 100,
+                epoch: 12,
+            }],
+        };
+        let sender = generate_node_id();
+        let claim = |start, end, epoch| SlotClaim { start, end, epoch };
+        for (moved, fallback) in [
+            (vec![claim(0, 10, 9)], vec![]),
+            (vec![claim(0, 10, 9)], vec![claim(20, 30, 7)]),
+            (vec![], vec![claim(20, 30, 7)]),
+        ] {
+            let bytes = encode(&BusMessage::UpdateMoved {
+                sender_id: sender,
+                owners: vec![owner.clone()],
+                moved: moved.clone(),
+                fallback: fallback.clone(),
+            });
+            match decode(&bytes).unwrap().unwrap().0 {
+                BusMessage::UpdateMoved {
+                    sender_id,
+                    owners,
+                    moved: m,
+                    fallback: f,
+                } => {
+                    assert_eq!(sender_id, sender);
+                    assert_eq!(owners, vec![owner.clone()]);
+                    assert_eq!((m, f), (moved, fallback));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let bytes = encode(&BusMessage::UpdateMoved {
+            sender_id: sender,
+            owners: vec![owner.clone()],
+            moved: vec![],
+            fallback: vec![],
+        });
+        assert!(matches!(
+            decode(&bytes).unwrap().unwrap().0,
+            BusMessage::Update { .. }
+        ));
+    }
+
+    /// The `vote-claims` token travels in a PING's flags and is skipped by
+    /// the parsers an earlier version has for the rest of the string, as
+    /// `host=` is (#742).
+    #[test]
+    fn the_vote_claims_token_travels_and_is_skipped() {
+        let s = flags_with_host(
+            NodeFlags::MASTER | NodeFlags::VOTE_CLAIMS,
+            "h",
+            7000,
+            &ClientIps::default(),
+        );
+        assert_eq!(parse_flags(&s), NodeFlags::MASTER | NodeFlags::VOTE_CLAIMS);
+        assert_eq!(host_of(&s), "h");
+        assert_eq!(cport_of(&s), 7000);
+        assert_eq!(
+            parse_flags("master,vote-claims") & !NodeFlags::VOTE_CLAIMS,
+            NodeFlags::MASTER
+        );
     }
 
     /// An automatic failover's request carries the candidate's claims in
@@ -1390,6 +2321,7 @@ mod tests {
             master_id: generate_node_id(),
             force: false,
             claims: Some(claims),
+            claims_unreadable: false,
         };
         let bytes = encode(&msg);
         match decode(&bytes).unwrap().unwrap().0 {
@@ -1420,6 +2352,7 @@ mod tests {
             master_id: generate_node_id(),
             force: false,
             claims: None,
+            claims_unreadable: false,
         };
         let bytes = encode(&without);
         assert_eq!(parse_resp_array(&bytes).unwrap().unwrap().0.len(), 4);

@@ -16,6 +16,7 @@ use crate::cluster::ClusterState;
 use crate::cluster::bus::BusMessage;
 use crate::cluster::bus::dialer;
 use crate::cluster::node::{NodeFlags, NodeId, node_id_str};
+use crate::cpus::BuilderExt as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -65,7 +66,7 @@ pub(crate) async fn send_one_round(state: &Arc<ClusterState>) {
 
     let pinged: Vec<String> = peers
         .iter()
-        .map(|(_, ip, port)| format!("{ip}:{port}"))
+        .map(|(_, ip, port)| crate::config::host_port(ip, *port))
         .collect();
     dialer::prune_ping_links(state, &pinged);
     for (peer_id, ip, bus_port) in peers {
@@ -104,7 +105,7 @@ const BUS_STALL_WARN: Duration = Duration::from_secs(10);
 pub(crate) fn spawn_bus_watchdog() {
     let spawned = std::thread::Builder::new()
         .name("kividb-bus-watch".into())
-        .spawn(|| {
+        .spawn_released(|| {
             let mut stalled = false;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
@@ -193,7 +194,7 @@ pub(crate) fn broadcast(
                 && n.cluster_port != 0
                 && wanted(n)
         })
-        .map(|n| format!("{}:{}", n.ip, n.cluster_port))
+        .map(|n| crate::config::host_port(&n.ip, n.cluster_port))
         .collect();
     if targets.is_empty() {
         return;
@@ -255,6 +256,12 @@ async fn check_election(
         Some(id) => id,
         None => return,
     };
+
+    // Elected before a restart that lost the save of the promotion: the
+    // masters say so, and it is completed.
+    if complete_unsaved_promotion(state, repl_state).await {
+        return;
+    }
 
     // Is our master FAIL'd?
     let master_failed = {
@@ -386,18 +393,9 @@ async fn check_election(
                 state.end_election();
                 return;
             }
-            if election.votes_received.len() >= quorum {
-                log_info!(
-                    "Cluster: Won election at epoch {} ({} votes, quorum {})",
-                    election.epoch,
-                    election.votes_received.len(),
-                    quorum
-                );
-                promote(state, repl_state, master_id, election.epoch).await;
-                return;
-            }
             // Election timeout: 10 seconds. After that, abandon and re-start
-            // next tick if master is still FAIL.
+            // next tick if master is still FAIL. Looked at before the votes:
+            // a node that answered no one for longer acts on none of them.
             let now = now_ms_local();
             if now.saturating_sub(election.started_at_ms)
                 > crate::cluster::ELECTION_LIFETIME.as_millis() as u64
@@ -409,6 +407,30 @@ async fn check_election(
                     quorum
                 );
                 state.end_election();
+                return;
+            }
+            if election.votes_received.len() >= quorum {
+                log_info!(
+                    "Cluster: Won election at epoch {} ({} votes, quorum {})",
+                    election.epoch,
+                    election.votes_received.len(),
+                    quorum
+                );
+                // Still fit to stand: a full sync may have begun since the
+                // election did. (Under the dataset's commit lock, the
+                // promotion looks again at the part of this that a full
+                // sync changes.)
+                if !election.manual
+                    && let Some(why) = too_stale_to_stand(state, repl_state)
+                {
+                    log_warn!(
+                        "Cluster: Not taking over from {} after all: {why}",
+                        node_id_str(&master_id)
+                    );
+                    state.end_election();
+                    return;
+                }
+                promote(state, repl_state, master_id, election.epoch, None).await;
             }
         }
     }
@@ -417,6 +439,86 @@ async fn check_election(
 /// When a too-stale replica last said it would not stand (logged at most
 /// every 10 s; the check runs every 100 ms).
 static LAST_STALE_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When this replica last said why it does not complete a promotion the
+/// masters hold it to (logged at most every 10 s).
+static LAST_NOT_COMPLETED_LOG_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Complete the promotion of this node, a replica, if a quorum of the
+/// masters holds it as the owner of its master's slots at a newer config
+/// epoch than any it knows for them (`ClusterState::promotion_to_complete`
+/// has the rule, and why it cannot make two owners). That is a node elected,
+/// its promotion announced, and stopped before it was saved, then started
+/// again from the nodes.conf of before. It is promoted as an election won at
+/// that epoch would promote it ([`promote`]): saved before it is announced,
+/// waiting at most `PROMOTION_SAVE_WAIT`; a save that fails or takes longer
+/// leaves the promotion in memory, serving, and saved again every second.
+/// Stopped again before a save is done, it does the same once restarted:
+/// the masters still hold it as the owner. True if it was promoted.
+async fn complete_unsaved_promotion(
+    state: &Arc<ClusterState>,
+    repl_state: &Arc<crate::replication::ReplState>,
+) -> bool {
+    let full_sync_unfinished = repl_state.full_sync_unfinished.load(Ordering::SeqCst);
+    match state.promotion_to_complete(full_sync_unfinished) {
+        crate::cluster::UnsavedPromotion::None => false,
+        crate::cluster::UnsavedPromotion::NotCompleted(why) => {
+            let now = now_ms_local();
+            if now.saturating_sub(LAST_NOT_COMPLETED_LOG_MS.swap(now, Ordering::Relaxed)) >= 10_000
+            {
+                // Seen for a moment in an ordinary failover too: the old
+                // master, a replica now, heard before the others did.
+                log_info!(
+                    "Cluster: Not taking over the slots the masters hold this node as the owner of: {why}"
+                );
+            }
+            false
+        }
+        crate::cluster::UnsavedPromotion::Complete {
+            master,
+            epoch,
+            slots,
+        } => {
+            log_warn!(
+                "Cluster: A majority of the masters hold this node as the owner of the slots of {} \
+                 at config epoch {epoch}, newer than any it knows for them: it was promoted, and \
+                 restarted before the promotion was saved. Completing the promotion",
+                node_id_str(&master)
+            );
+            test_hold("promotion-completing").await;
+            // A full sync loaded since the start: the dataset is a master's
+            // copy, not what was loaded then.
+            if repl_state.full_syncs_completed.load(Ordering::SeqCst) > 0 {
+                state.trust_dataset();
+            }
+            state.observe_epoch(epoch);
+            state.forget_held_as_owner();
+            promote(state, repl_state, master, epoch, Some(&slots)).await
+        }
+    }
+}
+
+/// For the tests of what comes in between two steps of the bus, and never
+/// set otherwise: a step named in `KIVIDB_TEST_FAILPOINTS` (as for
+/// `aof::failpoint`) creates `failpoint.<name>.<n>` in the data directory
+/// and waits, without holding up the bus, while the file is there: the bus
+/// takes in and answers what comes meanwhile.
+async fn test_hold(name: &'static str) {
+    if !crate::aof::injected(name) {
+        return;
+    }
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let hit = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    let path = format!("failpoint.{name}.{hit}");
+    if std::fs::write(&path, b"").is_err() {
+        return;
+    }
+    log_warn!("Test failpoint {path} reached — waiting for it to be removed");
+    while std::path::Path::new(&path).exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 /// Why this replica may not stand for election, if it may not; see
 /// [`stand_refusal`].
@@ -527,7 +629,7 @@ async fn replica_rank(
                     && !n.ip.is_empty()
                     && n.cluster_port != 0
             })
-            .map(|n| format!("{}:{}", n.ip, n.cluster_port))
+            .map(|n| crate::config::host_port(&n.ip, n.cluster_port))
             .collect()
     };
     let mut asked = tokio::task::JoinSet::new();
@@ -551,13 +653,65 @@ async fn replica_rank(
 
 /// Take over from `old_master` at `epoch`: claim its slots, switch role in
 /// both the cluster view and the replication layer, and tell everyone at once.
+///
+/// `completing`: a promotion completed after a restart
+/// ([`ClusterState::promotion_to_complete`]), of those slot ranges, taken
+/// only if this node still follows `old_master` and it still owns them
+/// ([`ClusterState::complete_promotion_self`]), and fenced, before any
+/// write is taken, if the node's dataset at startup was not known to be all
+/// it had (`ClusterState::fence_completion`, under the same locks as the
+/// slots are taken). False if nothing was taken.
+///
+/// Between the slots taken and the replication layer made master, the node
+/// owns them in its own view but is still a replica to the replication
+/// layer: a write routed to it then is refused (`READONLY`).
 async fn promote(
     state: &Arc<ClusterState>,
     repl_state: &Arc<crate::replication::ReplState>,
     old_master: NodeId,
     epoch: u64,
-) {
-    let claimed = state.promote_self(old_master, epoch);
+    completing: Option<&[(u16, u16)]>,
+) -> bool {
+    let claimed = match completing {
+        None => {
+            test_hold("promotion-claiming").await;
+            match state.promote_self(old_master, epoch, Some(repl_state), false) {
+                Ok(claimed) => claimed,
+                Err(why) => {
+                    log_warn!(
+                        "Cluster: Not taking over from {} after all: {why}",
+                        node_id_str(&old_master)
+                    );
+                    state.end_election();
+                    return false;
+                }
+            }
+        }
+        Some(ranges) => {
+            match state.complete_promotion_self(old_master, epoch, ranges, Some(repl_state)) {
+                Ok(claimed) => {
+                    test_hold("promotion-taken").await;
+                    claimed
+                }
+                Err(why) => {
+                    log_warn!("Cluster: The promotion is not completed: {why}");
+                    return false;
+                }
+            }
+        }
+    };
+    // A test holds the promotion here, its bus muted, as a node that
+    // answers no one: the cluster view has it a master, and its
+    // replication layer is still a replica's.
+    if let Some(delay) = crate::cluster::test_promotion_delay() {
+        log_info!(
+            "Cluster: Promotion held for a test delay of {} ms",
+            delay.as_millis()
+        );
+        set_test_bus_muted(true);
+        tokio::time::sleep(delay).await;
+        set_test_bus_muted(false);
+    }
     // Flip our INFO replication role too — the cluster sees us as master,
     // repl_state needs to agree.
     repl_state.become_master();
@@ -565,10 +719,16 @@ async fn promote(
     // this node was a replica still to the replication layer.
     state.drop_slots_lost_while_promoting(&claimed);
     state.end_election();
+    // On disk before it is announced, unless the save takes longer than
+    // `PROMOTION_SAVE_WAIT` or fails: then it is announced all the same,
+    // and saved in the background (see `ClusterState::save_promotion`).
+    let saving = Arc::clone(state);
+    let _ = crate::cpus::spawn_blocking(move || saving.save_promotion()).await;
     // Announce the new ownership now rather than on the next heartbeat tick:
     // until the others hear it they keep redirecting clients to the old
     // master, and its other replicas keep following a node that is gone.
     send_one_round(state).await;
+    true
 }
 
 /// Broadcast a FailoverAuthRequest to every known master.
@@ -602,64 +762,139 @@ pub(crate) async fn broadcast_auth_request(
         })
     };
 
-    // An automatic failover's request says which slots this node would
-    // take over, so that a master that knows a newer owner of one refuses
-    // its vote (#524). Not a manual one's, whose fifth field is `force`.
-    let claims =
-        (!force && !test_auth_request_without_claims()).then(|| state.slot_claims_of(master_id));
-    let msg = BusMessage::FailoverAuthRequest {
-        sender_id: state.myself(),
-        sender_ip: state.advertised_ip(&me.ip),
-        sender_client_port: me.client_port,
-        sender_cluster_port: me.cluster_port,
-        request_epoch: epoch,
-        master_id,
-        force,
-        claims,
+    // The request says which slots this node would take over, so that a
+    // master that knows a newer owner of one refuses its vote (#524), and
+    // says who that owner is (`UPDATE`). An automatic failover's in its
+    // fifth field; a manual one's after `force`, in a sixth, and only to a
+    // master that says it reads them: one of an earlier version refuses a
+    // request of six fields, and is asked as before (#742).
+    let request = |peer: &NodeId| {
+        let with_claims =
+            !test_auth_request_without_claims() && (!force || state.decides_on_claims(peer));
+        BusMessage::FailoverAuthRequest {
+            sender_id: state.myself(),
+            sender_ip: state.advertised_ip(&me.ip),
+            sender_client_port: me.client_port,
+            sender_cluster_port: me.cluster_port,
+            request_epoch: epoch,
+            master_id,
+            force,
+            claims: with_claims.then(|| state.held_claims_of_master(master_id)),
+            claims_unreadable: false,
+        }
     };
 
     for (peer_id, ip, bus_port) in masters {
-        let msg = msg.clone();
+        let mut msg = request(&peer_id);
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            let addr = format!("{ip}:{bus_port}");
-            // A master saves its vote, synced, before it answers: on a busy
-            // disk that took longer than the two seconds this used to wait,
-            // and the vote was lost though it had been given.
-            let wait = Duration::from_millis(state.node_timeout_ms.max(2_000));
-            match dialer::exchange(&state, &addr, &msg, wait).await {
-                Ok(Some(BusMessage::FailoverAuthAck {
-                    sender_id,
-                    request_epoch,
-                })) => {
-                    if let Some(delay) = test_vote_delay() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    let count = state.record_vote(sender_id, request_epoch);
-                    log_verbose!(
-                        "Cluster: Got vote from {} for epoch {} (total: {})",
-                        node_id_str(&sender_id),
+            let addr = crate::config::host_port(&ip, bus_port);
+            // A master saves its vote, synced, before it answers, which on a
+            // busy or slow disk takes seconds. The candidate waits for votes
+            // for the life of the election, so a vote saved slowly still
+            // counts; one that comes sooner counts as soon as it comes.
+            // Redis waits `max(2 x node timeout, 2 s)`.
+            let wait = crate::cluster::ELECTION_LIFETIME.max(Duration::from_millis(
+                state.node_timeout_ms.saturating_mul(2).max(2_000),
+            ));
+            // Asked again after each `UPDATE`, with the claims put right; a
+            // few times at most: each one moves slots to a newer owner here.
+            let mut asked = 0;
+            // Asked again once with its claims as they were, after an
+            // `UPDATE` that named its master: the master refused it for
+            // slots it left out, and this node knows a newer owner of them.
+            let mut asked_unchanged = false;
+            loop {
+                asked += 1;
+                match dialer::exchange(&state, &addr, &msg, wait).await {
+                    Ok(Some(BusMessage::FailoverAuthAck {
+                        sender_id,
                         request_epoch,
-                        count,
-                    );
-                }
-                // No reply is a declined vote, not a failure.
-                Ok(other) => log_info!(
-                    "Cluster: Election: {} gave no vote at epoch {epoch}: {}",
-                    node_id_str(&peer_id),
-                    match other {
-                        None => "no answer".to_string(),
-                        Some(m) => format!("answered {m:?}"),
+                    })) => {
+                        if let Some(delay) = test_vote_delay() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let count = state.record_vote(sender_id, request_epoch);
+                        log_verbose!(
+                            "Cluster: Got vote from {} for epoch {} (total: {})",
+                            node_id_str(&sender_id),
+                            request_epoch,
+                            count,
+                        );
                     }
-                ),
-                Err(e) => log_warn!(
-                    "Cluster: Election: failed to ask {} ({addr}) for vote: {e}",
-                    node_id_str(&peer_id)
-                ),
+                    Ok(Some(
+                        reply @ (BusMessage::Update { .. } | BusMessage::UpdateMoved { .. }),
+                    )) => {
+                        let (sender_id, owners, moved, fallback) = match reply {
+                            BusMessage::Update { sender_id, owners } => {
+                                (sender_id, owners, Vec::new(), Vec::new())
+                            }
+                            BusMessage::UpdateMoved {
+                                sender_id,
+                                owners,
+                                moved,
+                                fallback,
+                            } => (sender_id, owners, moved, fallback),
+                            _ => break,
+                        };
+                        // The slots that came to its master after its claim
+                        // name it as well.
+                        let names_master = !moved.is_empty()
+                            || !fallback.is_empty()
+                            || owners.iter().any(|o| o.id == master_id);
+                        crate::cluster::bus::listener::apply_update(&state, sender_id, owners);
+                        crate::cluster::bus::listener::apply_moved(
+                            &state, sender_id, &moved, &fallback,
+                        );
+                        // Still standing at this epoch, for the same master,
+                        // with something left to claim: ask again.
+                        let standing = state.election.lock().as_ref().is_some_and(|e| {
+                            e.epoch == epoch && e.failed_master_id == master_id && !e.completed
+                        }) && state.my_master_id() == Some(master_id);
+                        if !standing || asked >= MAX_ASKS_AFTER_UPDATE {
+                            break;
+                        }
+                        let BusMessage::FailoverAuthRequest { claims, .. } = &mut msg else {
+                            break;
+                        };
+                        let now = state.held_claims_of_master(master_id);
+                        if now.is_empty() {
+                            break;
+                        }
+                        if claims.as_ref() == Some(&now) {
+                            if !names_master || asked_unchanged {
+                                break;
+                            }
+                            asked_unchanged = true;
+                            continue;
+                        }
+                        *claims = Some(now);
+                        continue;
+                    }
+                    // No reply is a declined vote, not a failure.
+                    Ok(other) => log_info!(
+                        "Cluster: Election: {} gave no vote at epoch {epoch}: {}",
+                        node_id_str(&peer_id),
+                        match other {
+                            None => "no answer".to_string(),
+                            Some(m) => format!("answered {m:?}"),
+                        }
+                    ),
+                    Err(e) => log_warn!(
+                        "Cluster: Election: failed to ask {} ({addr}) for vote: {e}",
+                        node_id_str(&peer_id)
+                    ),
+                }
+                break;
             }
         });
     }
 }
+
+/// How many times a candidate asks one master for its vote in one election
+/// when each answer is an `UPDATE` (#742): each moves slots this node
+/// claimed to a newer owner, so a few at most are ever needed.
+const MAX_ASKS_AFTER_UPDATE: u32 = 4;
 
 /// For the tests of a cluster of mixed versions, and never set otherwise:
 /// `KIVIDB_TEST_AUTH_REQUEST_WITHOUT_CLAIMS`, set, has this node ask for
@@ -756,7 +991,7 @@ pub(crate) async fn answer_mfstart(
     // Let writes that were already in the gate finish and queue. One that is
     // past the pause check but not yet in the gate waits for the failover
     // there, and is redirected (`pause::HANDOFF`).
-    let _ = tokio::task::spawn_blocking(|| drop(crate::write_gate::cut())).await;
+    let _ = crate::cpus::spawn_blocking(|| drop(crate::write_gate::cut())).await;
     let (barrier_tx, barrier_rx) = tokio::sync::oneshot::channel();
     if starter
         .hub_tx
@@ -815,7 +1050,7 @@ pub async fn run_manual_failover(
         let m = nodes
             .get(&master_id)
             .ok_or("master is not in the node table")?;
-        format!("{}:{}", m.ip, m.cluster_port)
+        crate::config::host_port(&m.ip, m.cluster_port)
     };
 
     // From before the master is asked: it holds writes from a moment later,
@@ -996,7 +1231,8 @@ async fn ask_whether_still_owner(state: &Arc<ClusterState>) -> Result<(), String
     for (id, ip, port) in masters.into_iter().chain(replicas.iter().cloned()) {
         let (state, ping) = (Arc::clone(state), ping.clone());
         asked.spawn(async move {
-            let reply = dialer::exchange(&state, &format!("{ip}:{port}"), &ping, wait).await;
+            let reply =
+                dialer::exchange(&state, &crate::config::host_port(&ip, port), &ping, wait).await;
             (id, ip, reply)
         });
     }

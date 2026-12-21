@@ -20,6 +20,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod common;
+use common::{free_port, restart_verified};
+
 #[derive(Debug, Clone, PartialEq)]
 enum V {
     Simple(String),
@@ -113,30 +116,6 @@ impl Conn {
     }
 }
 
-fn port_is_free(port: u16) -> bool {
-    let Ok(probe) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None) else {
-        return false;
-    };
-    let _ = probe.set_reuse_address(true);
-    probe
-        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
-        .is_ok()
-}
-
-/// A port outside the range the system hands to outgoing connections.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let step = NEXT.fetch_add(1, Ordering::Relaxed);
-        let from = (std::process::id() as u16).wrapping_mul(43);
-        let port = 10_000 + from.wrapping_add(step) % 20_000;
-        if port_is_free(port) {
-            return port;
-        }
-    }
-}
-
 /// A server process in a directory of its own, which outlives it, for a
 /// restart to replay.
 struct Server {
@@ -174,38 +153,36 @@ impl Server {
 
     fn run(&mut self) {
         let io_model = std::env::var("KIVIDB_TEST_IO_MODEL").ok();
-        let child = Command::new(env!("CARGO_BIN_EXE_kividb"))
-            .current_dir(&self.dir)
-            .args([
-                "--port",
-                &self.port.to_string(),
-                "--bind",
-                "127.0.0.1",
-                "--threads",
-                "4",
-                "--configfile",
-                "kividb.conf",
-            ])
-            .args(io_model.iter().flat_map(|m| ["--io-model", m.as_str()]))
-            .args(&self.extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(self.dir.join("server.log")).unwrap())
-            .spawn()
-            .expect("could not start kividb");
+        let (dir, extra) = (self.dir.clone(), self.extra.clone());
+        // Accepted only when the server answering on the port is the process
+        // started (it can be another test's, started on the port while it was
+        // free); if not, started again on another port. See tests/common/mod.rs.
+        let (child, port, _) = restart_verified(
+            |port| {
+                Command::new(env!("CARGO_BIN_EXE_kividb"))
+                    .current_dir(&dir)
+                    .args([
+                        "--port",
+                        &port.to_string(),
+                        "--bind",
+                        "127.0.0.1",
+                        "--threads",
+                        "4",
+                        "--configfile",
+                        "kividb.conf",
+                    ])
+                    .args(io_model.iter().flat_map(|m| ["--io-model", m.as_str()]))
+                    .args(&extra)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(std::fs::File::create(dir.join("server.log")).unwrap())
+                    .spawn()
+                    .expect("could not start kividb")
+            },
+            self.port,
+        );
         self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            let exited = self.child.as_mut().unwrap().try_wait().unwrap();
-            if exited.is_some() || Instant::now() > deadline {
-                let log = std::fs::read_to_string(self.dir.join("server.log")).unwrap_or_default();
-                panic!(
-                    "the server on {} did not start ({exited:?}):\n{log}",
-                    self.port
-                );
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        self.port = port;
         assert_eq!(self.conn().cmd(&["PING"]), V::Simple("PONG".into()));
     }
 
@@ -322,7 +299,7 @@ fn failing_writes(c: &mut Conn) {
     let r = c.cmd(&["JSON.MSET", "a", "$.n", "10", "c", "$.x", "1"]);
     assert!(r.error().contains("created at the root"), "{r:?}");
     let r = c.cmd(&["JSON.MSET", "a", "$.n", "10", "s", "$", "1"]);
-    assert!(r.error().starts_with("WRONGTYPE"), "{r:?}");
+    assert_eq!(r.error(), "Existing key has wrong Redis type", "{r:?}");
     let r = c.cmd(&[
         "JSON.MSET",
         "a",
@@ -450,4 +427,128 @@ fn a_replay_of_the_aof_matches_after_writes_that_fail() {
     s.restart();
     let mut c = s.conn();
     assert_eq!(state(&mut c), before);
+}
+
+// ── Bitmap commands that write nothing ──────────────────────────────────────
+
+/// Strings kept in an entry, in a slab and in an allocation of their own.
+const BITMAPS: [(&str, usize); 3] = [("b-entry", 100), ("b-slab", 16 << 10), ("b-own", 64 << 10)];
+
+/// On each of `BITMAPS`, the bitmap commands that write nothing, a
+/// `BITFIELD` that fails after a `SET`, and three that write. Returns the
+/// writes, in order.
+fn bitmap_commands(c: &mut Conn) -> Vec<Vec<String>> {
+    let mut writes = Vec::new();
+    for (key, len) in BITMAPS {
+        // 'U' is 0x55: the first bit of each byte clear, the second set.
+        c.ok(&["SET", key, &"U".repeat(len)]);
+        let last = ((len - 1) * 8).to_string();
+        let second = ((len - 1) * 8 + 1).to_string();
+        let nothing: [&[&str]; 5] = [
+            &["SETBIT", key, &last, "0"],
+            &["SETBIT", key, &second, "1"],
+            &["BITFIELD", key, "GET", "u8", &last],
+            &["BITFIELD_RO", key, "GET", "u8", &last],
+            &[
+                "BITFIELD", key, "OVERFLOW", "FAIL", "INCRBY", "u8", &last, "200",
+            ],
+        ];
+        let before = changes(c);
+        for cmd in nothing {
+            assert!(!matches!(c.cmd(cmd), V::Error(_)), "{cmd:?}");
+        }
+        let r = c.cmd(&["BITFIELD", key, "SET", "u8", "0", "1", "GET"]);
+        assert_eq!(r.error(), "ERR syntax error");
+        assert_eq!(changes(c), before, "{key}: nothing written");
+        let write: [&[&str]; 3] = [
+            &["SETBIT", key, &last, "1"],
+            &[
+                "BITFIELD", key, "SET", "u8", "0", "1", "OVERFLOW", "FAIL", "INCRBY", "u8", "0",
+                "255",
+            ],
+            &[
+                "BITFIELD", key, "OVERFLOW", "FAIL", "INCRBY", "u8", "8", "255", "SET", "u8", "8",
+                "2",
+            ],
+        ];
+        for cmd in write {
+            assert!(!matches!(c.cmd(cmd), V::Error(_)), "{cmd:?}");
+            writes.push(cmd.iter().map(|s| s.to_string()).collect());
+        }
+        assert_eq!(changes(c), before + 3, "{key}: one change a write");
+    }
+    writes
+}
+
+/// `rdb_changes_since_last_save`: the writes counted as changes.
+fn changes(c: &mut Conn) -> u64 {
+    let info = c.cmd(&["INFO", "persistence"]).text().unwrap();
+    let line = info
+        .lines()
+        .find_map(|line| line.strip_prefix("rdb_changes_since_last_save:"))
+        .expect("rdb_changes_since_last_save");
+    line.trim().parse().unwrap()
+}
+
+/// `BITMAPS`' bytes, as `c`'s server has them.
+fn bitmaps(c: &mut Conn) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (key, len) in BITMAPS {
+        let V::Bulk(bytes) = c.cmd(&["GET", key]) else {
+            panic!("GET {key}");
+        };
+        assert_eq!(bytes.len(), len, "{key}");
+        out.push(bytes);
+    }
+    out
+}
+
+fn check_bitmaps(c: &mut Conn) {
+    for ((key, len), bytes) in BITMAPS.iter().zip(bitmaps(c)) {
+        assert_eq!((bytes[0], bytes[1], bytes[len - 1]), (1, 2, 0xD5), "{key}");
+        assert!(bytes[2..len - 1].iter().all(|&b| b == 0x55), "{key}");
+    }
+}
+
+#[test]
+fn a_replica_matches_its_master_after_bitmap_commands_that_write_nothing() {
+    let master = Server::start(&[]);
+    let replica = Server::replica_of(&master);
+    let mut m = master.conn();
+    let mut r = replica.conn();
+    bitmap_commands(&mut m);
+    let mark = now_ms().to_string();
+    m.ok(&["SET", "caught-up", &mark]);
+    wait_for("the replica to catch up", || {
+        r.cmd(&["GET", "caught-up"]).text().as_deref() == Some(mark.as_str())
+    });
+    check_bitmaps(&mut m);
+    assert_eq!(bitmaps(&mut r), bitmaps(&mut m));
+}
+
+#[test]
+fn the_aof_has_only_the_bitmap_commands_that_write() {
+    let mut s = Server::start(&["--aof"]);
+    let mut c = s.conn();
+    let writes = bitmap_commands(&mut c);
+    check_bitmaps(&mut c);
+    c.ok(&["SET", "logged", "1"]);
+    wait_for("the AOF", || {
+        s.aof()
+            .iter()
+            .any(|r| r.len() >= 2 && r[0] == "SET" && r[1] == "logged")
+    });
+    let logged: Vec<Vec<String>> = s
+        .aof()
+        .into_iter()
+        .filter(|r| {
+            r[0].to_ascii_uppercase().starts_with("BIT") || r[0].eq_ignore_ascii_case("SETBIT")
+        })
+        .collect();
+    assert_eq!(logged, writes);
+
+    let before = bitmaps(&mut c);
+    s.restart();
+    let mut c = s.conn();
+    assert_eq!(bitmaps(&mut c), before);
 }

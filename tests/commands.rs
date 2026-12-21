@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // tests/pr1_commands.rs
 //
 // Integration tests for all PR1 commands:
@@ -331,6 +332,7 @@ fn start_server(port: u16) {
             cluster_enabled: false,
             cluster_node_timeout: 15000,
             configfile: "./kividb.conf".to_string(),
+            enable_debug_command: kividb::config::DebugCommand::Yes,
             ..Default::default()
         };
         kividb::run_for_test(config);
@@ -1120,7 +1122,13 @@ fn test_command_list_filterby_module_built_in() {
     // Redis 8's `bf` module: the probabilistic types.
     let bf = names(&mut c, "bf");
     assert!(bf.contains(&"bf.add".to_string()), "{bf:?}");
-    assert!(bf.iter().all(|n| n.starts_with("bf.")), "{bf:?}");
+    assert!(
+        bf.iter()
+            .all(|n| ["bf.", "cf.", "cms.", "topk.", "tdigest."]
+                .iter()
+                .any(|p| n.starts_with(p))),
+        "{bf:?}"
+    );
 }
 
 // COMMAND LIST FILTERBY ACLCAT returns commands in that category.
@@ -1896,7 +1904,9 @@ fn test_sort_get_hash_self_unchanged() {
 // Captured from redis:6.2 (RDB 9), redis:7.0 (RDB 10), redis:7.4 (RDB 12)
 // and redis:8.10 (RDB 15), and from valkey:9.0 and valkey:9.1 (RDB 80, #449):
 // each type DUMPed in the encodings those versions write for a small value
-// and a large one, with what the value holds. One JSON object a line: redis
+// and a large one, with what the value holds. And from redis:8.12.0 (RDB
+// 17): each 8.10 value restored there and DUMPed again, in 8.12's encodings
+// (a large sorted set is a `btree` there, and DUMPs as RDB type 5). One JSON object a line: redis
 // (the server and its version), rdb, key, type, encoding, hex (the payload),
 // expect.
 fn redis_dump_fixtures() -> Vec<serde_json::Value> {
@@ -1927,8 +1937,8 @@ fn json_strings(v: &serde_json::Value) -> Vec<String> {
 }
 
 // Data moves in from Redis by DUMP/RESTORE (MIGRATE, redis-shake, RIOT): a
-// payload from Redis 6.2, 7.0, 7.4 or 8.10 restores to the same value, whatever
-// its type and encoding.
+// payload from Redis 6.2, 7.0, 7.4, 8.10 or 8.12 restores to the same value,
+// whatever its type and encoding.
 #[test]
 fn test_restore_reads_payloads_dumped_by_redis() {
     let port = free_port();
@@ -1938,8 +1948,8 @@ fn test_restore_reads_payloads_dumped_by_redis() {
     let fixtures = redis_dump_fixtures();
     assert_eq!(
         fixtures.len(),
-        84,
-        "4 Redis and 2 Valkey versions x 14 values"
+        98,
+        "5 Redis and 2 Valkey versions x 14 values"
     );
     for f in &fixtures {
         let field = |name: &str| f[name].as_str().unwrap().to_string();
@@ -2115,7 +2125,7 @@ fn test_restore_reads_valkey_9_payloads_and_refuses_newer_ones() {
         body
     };
     assert_eq!(with_version(80), good, "resealed as captured");
-    for version in [16u16, 79, 81, 200] {
+    for version in [18u16, 79, 81, 200] {
         let reply = c.cmd(&[b"RESTORE", b"v", b"0", &with_version(version)]);
         assert!(
             matches!(&reply, RespValue::Error(e) if e == REFUSED),
@@ -2137,6 +2147,144 @@ fn test_restore_reads_valkey_9_payloads_and_refuses_newer_ones() {
     assert_eq!(at, [4_102_444_800_000, 4_102_444_800_000, -1]);
 }
 
+// A Redis 8.12 roaring bitmap (RDB type 33) restores as the string of its
+// bits; one longer than a KiviDB string is refused saying so, and no key is
+// made or replaced. A set whose members have their own TTLs (`SPEXPIRE`; RDB
+// type 34 for the small encoding, 35 for the large one) is restored with
+// them, a member past its time removed as the deadline removes it. Captured
+// from redis:8.12.0 and 8.12.2. A damaged 8.12 payload is refused as any
+// other.
+#[test]
+fn test_restore_reads_redis_8_12_member_ttls_and_bitmaps() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    c.cmds(&["SET", "kept", "before"]);
+    // bitmap-default-roaring yes, SETBIT 7 1, SETBIT 100 1
+    let payload = from_hex(
+        "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
+    );
+    assert!(c.cmd(&[b"RESTORE", b"new", b"0", &payload]).is_ok());
+    assert_eq!(c.cmds(&["STRLEN", "new"]).as_int(), 13);
+    assert_eq!(c.cmds(&["BITCOUNT", "new"]).as_int(), 2);
+    assert_eq!(c.cmds(&["GETBIT", "new", "7"]).as_int(), 1);
+    assert_eq!(c.cmds(&["GETBIT", "new", "100"]).as_int(), 1);
+    // proto-max-bulk-len 4gb, SETBIT 4294967296 1, SETBIT 7 1: 512 MiB + 1
+    // bytes.
+    let huge = from_hex(
+        "218020000001c31c34010200e00100043a30000001a00e001020070007600de007150100001100cb5d6779db487bc2",
+    );
+    let reply = c.cmd(&[b"RESTORE", b"kept", b"0", &huge, b"REPLACE"]);
+    assert!(
+        matches!(&reply, RespValue::Error(e)
+            if e.starts_with("ERR Bad data format: ") && e.contains("longer than the 512 MiB")),
+        "{reply:?}"
+    );
+    assert_eq!(c.cmds(&["GET", "kept"]).as_str(), "before");
+
+    let members = |c: &mut Conn, key: &str| -> Vec<String> {
+        let mut out: Vec<String> = c
+            .cmds(&["SMEMBERS", key])
+            .as_array()
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect();
+        out.sort();
+        out
+    };
+    let deadlines = |c: &mut Conn, key: &str, asked: &[&str]| -> Vec<i64> {
+        let n = asked.len().to_string();
+        let mut args = vec!["SPEXPIRETIME", key, "MEMBERS", n.as_str()];
+        args.extend_from_slice(asked);
+        c.cmds(&args)
+            .as_array()
+            .iter()
+            .map(|v| v.as_int())
+            .collect()
+    };
+    const AT_2100: i64 = 4_102_444_800_000;
+
+    // SADD a b c, SPEXPIRE ... MEMBERS 1 a: its time (2026-12-01) has come,
+    // and `a` goes as the deadline removes it.
+    let small = from_hex(
+        "220248f832a20100001e1e0000000600816102f40248f832a20100000981620200018163020001ff11002df953a478e9afc1",
+    );
+    assert!(c.cmd(&[b"RESTORE", b"small", b"0", &small]).is_ok());
+    assert_eq!(members(&mut c, "small"), ["b", "c"]);
+    assert_eq!(deadlines(&mut c, "small", &["a", "b"]), [-2, -1]);
+
+    // SADD 1 2 3, SPEXPIREAT ... MEMBERS 1 2
+    let ints = from_hex(
+        "2200d8c32cbb0300001b1b00000006000201f400d8c32cbb030000090101000103010001ff1100b6716d46cef5aa40",
+    );
+    assert!(c.cmd(&[b"RESTORE", b"ints", b"0", &ints]).is_ok());
+    assert_eq!(members(&mut c, "ints"), ["1", "2", "3"]);
+    assert_eq!(
+        deadlines(&mut c, "ints", &["1", "2", "3"]),
+        [-1, AT_2100, -1]
+    );
+    assert_eq!(
+        c.cmds(&["OBJECT", "ENCODING", "ints"]).as_str(),
+        "listpackex"
+    );
+
+    // A member of 70 bytes (the large encoding), SPEXPIREAT on another
+    let large =
+        from_hex("2300d8c32cbb0300000201017900c3094046017878e0390001787811002521f015f24f22d9");
+    assert!(c.cmd(&[b"RESTORE", b"large", b"0", &large]).is_ok());
+    let long = "x".repeat(70);
+    assert_eq!(c.cmds(&["SCARD", "large"]).as_int(), 2);
+    assert_eq!(deadlines(&mut c, "large", &["y", &long]), [AT_2100, -1]);
+
+    // SPEXPIRE, then SPERSIST of the same member: no member has a TTL, and
+    // the set keeps the encoding, as in Redis.
+    let persisted =
+        from_hex("2200000000000000001111000000040081620200018161020001ff1100727236e3d4c62bc8");
+    assert!(c.cmd(&[b"RESTORE", b"persisted", b"0", &persisted]).is_ok());
+    assert_eq!(members(&mut c, "persisted"), ["a", "b"]);
+    assert_eq!(deadlines(&mut c, "persisted", &["a", "b"]), [-1, -1]);
+    assert_eq!(
+        c.cmds(&["OBJECT", "ENCODING", "persisted"]).as_str(),
+        "listpackex"
+    );
+
+    // What KiviDB dumps of one restores here as it was.
+    let dumped = c.cmds(&["DUMP", "ints"]);
+    let RespValue::Bulk(dumped) = dumped else {
+        panic!("{dumped:?}");
+    };
+    assert!(c.cmd(&[b"RESTORE", b"again", b"0", &dumped]).is_ok());
+    assert_eq!(members(&mut c, "again"), ["1", "2", "3"]);
+    assert_eq!(
+        deadlines(&mut c, "again", &["1", "2", "3"]),
+        [-1, AT_2100, -1]
+    );
+
+    // A string as Redis 8.12 DUMPs it: whole, damaged, and cut short.
+    let good = from_hex("000568656c6c6f1100f4c8c8e2893f62b6");
+    let mut flipped = good.clone();
+    flipped[3] ^= 0x01;
+    let reply = c.cmd(&[b"RESTORE", b"s", b"0", &flipped]);
+    assert!(
+        matches!(&reply, RespValue::Error(e) if e == "ERR DUMP payload version or checksum are wrong"),
+        "{reply:?}"
+    );
+    // Cut inside the value and sealed again: the checksum holds, the value
+    // does not read.
+    let mut cut = good[..4].to_vec();
+    cut.extend_from_slice(&17u16.to_le_bytes());
+    let crc = kividb::snapshot::redis_crc64(&cut);
+    cut.extend_from_slice(&crc.to_le_bytes());
+    let reply = c.cmd(&[b"RESTORE", b"s", b"0", &cut]);
+    assert!(
+        matches!(&reply, RespValue::Error(e) if e == "ERR Bad data format"),
+        "{reply:?}"
+    );
+    assert_eq!(c.cmds(&["EXISTS", "s"]).as_int(), 0);
+    assert!(c.cmd(&[b"RESTORE", b"s", b"0", &good]).is_ok());
+    assert_eq!(c.cmds(&["GET", "s"]).as_str(), "hello");
+}
+
 // Redis's checksum, by its published check value.
 #[test]
 fn test_redis_crc64_is_redis_crc64() {
@@ -2148,7 +2296,7 @@ fn test_redis_crc64_is_redis_crc64() {
 
 // A Redis payload is taken only whole and from an RDB version this reads:
 // one that fails its checksum or comes from a newer version than Redis
-// 8.10's is refused as Redis refuses it; one sealed right that holds a type
+// 8.12's is refused as Redis refuses it; one sealed right that holds a type
 // the loader does not know, or more than one value, is `Bad data format`.
 #[test]
 fn test_restore_refuses_redis_payloads_it_cannot_read() {
@@ -2185,7 +2333,7 @@ fn test_restore_refuses_redis_payloads_it_cannot_read() {
 
     let mut newer = good[..good.len() - 8].to_vec();
     let at = newer.len() - 2;
-    newer[at..].copy_from_slice(&16u16.to_le_bytes());
+    newer[at..].copy_from_slice(&18u16.to_le_bytes());
     refused(&mut c, "newer", &resealed(newer));
 
     let mut unknown_type = good[..good.len() - 8].to_vec();
@@ -2203,12 +2351,13 @@ fn test_restore_refuses_redis_payloads_it_cannot_read() {
     assert_eq!(c.cmds(&["GET", "good"]).as_str(), "hello");
 }
 
-// Streams (every RDB stream type from Redis 6.2 to 8.10: consumer groups,
+// Streams (every RDB stream type from Redis 6.2 to 8.12: consumer groups,
 // pending entries, an idle consumer, a deleted entry, entries with the first
 // entry's fields and with others, a released entry on 8.10, idempotent
 // production on 8.10), hashes whose fields have TTLs (Redis 7.4 and 8.10, in
 // both encodings) and a RedisJSON document (Redis 8.10), captured from real
-// servers with what each server answered about them. And from Valkey 9.0 and
+// servers with what each server answered about them; the 8.10 ones again as
+// Redis 8.12 DUMPs them (restored there, then DUMPed). And from Valkey 9.0 and
 // 9.1 (RDB 80, #449): a stream with two groups, pending entries and an idle
 // consumer, a large stream, hashes with field TTLs (Valkey's RDB type 22, set
 // with HPEXPIREAT and HSETEX), and a valkey-json document (valkey-bundle 9.0).
@@ -2243,7 +2392,7 @@ fn test_restore_reads_streams_field_ttl_hashes_and_json_dumped_by_redis() {
     let mut c = Conn::connect(port);
 
     let fixtures = redis_dump_complex_fixtures();
-    assert_eq!(fixtures.len(), 26);
+    assert_eq!(fixtures.len(), 33);
     for f in &fixtures {
         let field = |name: &str| f[name].as_str().unwrap().to_string();
         let label = format!(
@@ -2489,6 +2638,10 @@ fn cluster_commands_refuse_when_cluster_support_is_disabled() {
         &["CLUSTER", "GETKEYSINSLOT", "0", "1"],
         &["CLUSTER", "ORPHANSLOTS"],
         &["CLUSTER", "DROPORPHANS"],
+        // The replies a client would read as "a cluster" (#899).
+        &["CLUSTER", "NODES"],
+        &["CLUSTER", "SLOTS"],
+        &["CLUSTER", "SHARDS"],
         &["READONLY"],
         &["READWRITE"],
         &["ASKING"],
@@ -2500,8 +2653,13 @@ fn cluster_commands_refuse_when_cluster_support_is_disabled() {
             "{cmd:?}"
         );
     }
-    // KEYSLOT still answers.
+    // KEYSLOT still answers, and INFO reports `cluster_enabled:0`.
     assert_eq!(c.cmds(&["CLUSTER", "KEYSLOT", "foo"]).as_int(), 12182);
+    let info = c.cmds(&["CLUSTER", "INFO"]);
+    assert!(
+        String::from_utf8_lossy(info.as_bytes()).contains("cluster_enabled:0"),
+        "{info:?}"
+    );
 }
 
 // Without Lua, every script command says which build has it: BullMQ and
@@ -2527,4 +2685,248 @@ fn test_script_commands_without_lua_name_the_build() {
             "{cmd:?}: {reply:?}"
         );
     }
+}
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_server_and_client_integer_arguments_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["SET", "s", "v"]);
+    c.cmds(&[
+        "GEOADD",
+        "geo",
+        "13.361389",
+        "38.115556",
+        "Palermo",
+        "15.087269",
+        "37.502669",
+        "Catania",
+    ]);
+    let before = c.cmds(&["CONFIG", "GET", "maxmemory-samples"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["GEORADIUS", "geo", "15", "37", "200", "km", "COUNT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEORADIUS_RO",
+                    "geo",
+                    "15",
+                    "37",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEORADIUSBYMEMBER",
+                    "geo",
+                    "Palermo",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEORADIUSBYMEMBER_RO",
+                    "geo",
+                    "Palermo",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEOSEARCH",
+                    "geo",
+                    "FROMLONLAT",
+                    "15",
+                    "37",
+                    "BYRADIUS",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    "GEOSEARCHSTORE",
+                    "dst",
+                    "geo",
+                    "FROMLONLAT",
+                    "15",
+                    "37",
+                    "BYRADIUS",
+                    "200",
+                    "km",
+                    "COUNT",
+                    "{}",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MIGRATE", "127.0.0.1", "1", "k", "{}", "100"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["MIGRATE", "127.0.0.1", "1", "k", "0", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["WAIT", "0", "{}"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &["WAIT", "{}", "0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["WAITAOF", "{}", "0", "0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["WAITAOF", "0", "{}", "0"],
+                "ERR value is out of range, must be positive",
+            ),
+            (
+                &["WAITAOF", "0", "0", "{}"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &["CLIENT", "KILL", "ID", "{}"],
+                "ERR client-id should be greater than 0",
+            ),
+            (
+                &["CLIENT", "KILL", "MAXAGE", "{}"],
+                "ERR maxage is not an integer or out of range",
+            ),
+            (
+                &["CLIENT", "UNBLOCK", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["CLIENT", "PAUSE", "{}"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (&["CLIENT", "LIST", "ID", "{}"], "ERR Invalid client ID"),
+            (
+                &["CLIENT", "TRACKING", "ON", "REDIRECT", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["ACL", "GENPASS", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["LOLWUT", "VERSION", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (&["REPLICAOF", "127.0.0.1", "{}"], "ERR Invalid master port"),
+            (
+                &["SLOWLOG", "GET", "{}"],
+                "ERR count should be greater than or equal to -1",
+            ),
+            (
+                &["MEMORY", "USAGE", "s", "SAMPLES", "{}"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &["CONFIG", "SET", "maxmemory-samples", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "slowlog-max-len", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'slowlog-max-len') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "slowlog-log-slower-than", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'slowlog-log-slower-than') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "hz", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'hz') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "maxclients", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "timeout", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'timeout') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "tcp-keepalive", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'tcp-keepalive') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "lfu-log-factor", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'lfu-log-factor') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "latency-monitor-threshold", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'latency-monitor-threshold') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "min-replicas-to-write", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'min-replicas-to-write') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "repl-timeout", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'repl-timeout') - argument couldn't be parsed into an integer",
+            ),
+            (
+                &["CONFIG", "SET", "list-max-listpack-size", "{}"],
+                "ERR CONFIG SET failed (possibly related to argument 'list-max-listpack-size') - argument couldn't be parsed into an integer",
+            ),
+        ],
+    );
+    assert_eq!(c.cmds(&["CONFIG", "GET", "maxmemory-samples"]), before);
+    assert_eq!(c.cmds(&["EXISTS", "dst"]), RespValue::Int(0));
+    assert_eq!(c.cmds(&["ROLE"]).as_array()[0].as_str(), "master");
+
+    // `HOTKEYS START` numbers: none of the forms starts a session.
+    for form in ["+5", "05", "-0"] {
+        for args in [
+            &["HOTKEYS", "START", "METRICS", form, "CPU"][..],
+            &["HOTKEYS", "START", "METRICS", "1", "CPU", "COUNT", form][..],
+            &["HOTKEYS", "START", "METRICS", "1", "CPU", "DURATION", form][..],
+            &["HOTKEYS", "START", "METRICS", "1", "CPU", "SAMPLE", form][..],
+        ] {
+            assert!(c.cmds(args).is_error(), "{args:?}");
+        }
+    }
+    assert_eq!(
+        c.cmds(&["HOTKEYS", "START", "METRICS", "1", "CPU", "COUNT", "5"]),
+        RespValue::SimpleStr("OK".into())
+    );
+    c.cmds(&["HOTKEYS", "STOP"]);
 }

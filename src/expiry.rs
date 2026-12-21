@@ -146,14 +146,31 @@ impl Target {
         &self,
         db: usize,
         key: &[u8],
-        fields: impl IntoIterator<Item = &'a str>,
+        fields: impl IntoIterator<Item = &'a [u8]>,
     ) {
-        let mut parts = vec![b"HDEL".to_vec(), key.to_vec()];
-        parts.extend(
-            fields
-                .into_iter()
-                .map(|f| crate::commands::helpers::name_to_bytes(f).into_owned()),
-        );
+        self.propagate_removal(b"HDEL", db, key, fields);
+    }
+
+    /// Tell replicas and the AOF that the set members `members` of `key`
+    /// expired: one `SREM` of them all.
+    pub fn propagate_members<'a>(
+        &self,
+        db: usize,
+        key: &[u8],
+        members: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        self.propagate_removal(b"SREM", db, key, members);
+    }
+
+    fn propagate_removal<'a>(
+        &self,
+        command: &[u8],
+        db: usize,
+        key: &[u8],
+        parts_named: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        let mut parts = vec![command.to_vec(), key.to_vec()];
+        parts.extend(parts_named.into_iter().map(<[u8]>::to_vec));
         if parts.len() > 2 {
             crate::replication::replicate_expired(&self.repl_state, &self.hub_tx, db, &parts);
         }
@@ -449,7 +466,7 @@ mod tests {
         let outer = hold();
         let inner = hold();
         assert!(held());
-        std::thread::spawn(|| assert!(!held())).join().unwrap();
+        crate::cpus::spawn(|| assert!(!held())).join().unwrap();
         drop(inner);
         assert!(held());
         drop(outer);
@@ -462,7 +479,7 @@ mod tests {
         let outer = replay();
         let inner = replay();
         assert!(replaying());
-        std::thread::spawn(|| assert!(!replaying())).join().unwrap();
+        crate::cpus::spawn(|| assert!(!replaying())).join().unwrap();
         drop(inner);
         assert!(replaying());
         drop(outer);
@@ -476,7 +493,7 @@ mod tests {
     fn loading_nests_and_is_every_threads() {
         let outer = Loading::start();
         let inner = Loading::start();
-        assert!(std::thread::spawn(loading).join().unwrap());
+        assert!(crate::cpus::spawn(loading).join().unwrap());
         drop(inner);
         assert!(loading());
         drop(outer);
@@ -503,8 +520,6 @@ mod propagation_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use tokio::sync::mpsc;
-
     use crate::commands::helpers::{
         ExpireCursor, active_expire_cycle, delete_key_if_expired, expire_on_read, is_expired,
         now_ms,
@@ -524,7 +539,7 @@ mod propagation_tests {
     fn server() -> (
         Store,
         Arc<ReplState>,
-        mpsc::UnboundedReceiver<HubMsg>,
+        crate::replication::HubRx,
         super::Undisturbed,
     ) {
         let undisturbed = super::Undisturbed::here();
@@ -532,13 +547,13 @@ mod propagation_tests {
         std::mem::forget(Arc::clone(&store));
         let repl_state = Arc::new(ReplState::new_master());
         repl_state.backlog_active.store(true, Ordering::Relaxed);
-        let (hub_tx, hub_rx) = mpsc::unbounded_channel();
+        let (hub_tx, hub_rx) = crate::replication::HubTx::channel();
         super::register(&store, &repl_state, &hub_tx);
         (store, repl_state, hub_rx, undisturbed)
     }
 
     /// Everything in the stream so far, as one text.
-    fn stream(rx: &mut mpsc::UnboundedReceiver<HubMsg>) -> String {
+    fn stream(rx: &mut crate::replication::HubRx) -> String {
         let mut out = String::new();
         while let Ok(msg) = rx.try_recv() {
             if let HubMsg::Propagate(payload) = msg {
@@ -709,7 +724,7 @@ mod propagation_tests {
         let deleted = Arc::new(AtomicBool::new(false));
         let deleter = {
             let (store, deleted) = (Arc::clone(&store), Arc::clone(&deleted));
-            std::thread::spawn(move || {
+            crate::cpus::spawn(move || {
                 assert!(delete_key_if_expired(&store, 0, "k"));
                 deleted.store(true, Ordering::SeqCst);
             })

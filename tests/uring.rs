@@ -324,11 +324,11 @@ fn query_buffer_metrics_track_partial_and_completed_commands() {
         Some("10"),
         "{first_partial_line}"
     );
-    // The read buffer starts at `READ_BUFFER` (32 KiB); a freshly opened
-    // connection still holds that much spare capacity after a small batch.
+    // The read buffer starts at 4 KiB; a request cut inside a bulk string
+    // makes it private, and a private buffer holds at least 16 KiB.
     assert_eq!(
         client_metric(&first_partial_line, "qbuf-free="),
-        Some("32758"),
+        Some("16374"),
         "{first_partial_line}"
     );
 
@@ -350,7 +350,7 @@ fn query_buffer_metrics_track_partial_and_completed_commands() {
     );
     assert_eq!(
         client_metric(&partial_line, "qbuf-free="),
-        Some("32756"),
+        Some("16372"),
         "{partial_line}"
     );
 
@@ -371,16 +371,18 @@ fn query_buffer_metrics_track_partial_and_completed_commands() {
         Some("0"),
         "{completed_line}"
     );
+    // The buffer the request needed is kept: the turns that held a part of
+    // it needed it, and it is given back only after sixteen turns in a row
+    // have not (`UNUSED_TURNS`).
     assert_eq!(
         client_metric(&completed_line, "qbuf-free="),
-        Some("32768"),
+        Some("16384"),
         "{completed_line}"
     );
 
-    // io_uring reclaims an oversized private query buffer *between* reads, not
-    // while a read is in flight; but this buffer only reached the 32 KiB floor,
-    // which is never reclaimed. Wait past the idle threshold and confirm the
-    // floor is held, then send a command and confirm it is still held.
+    // io_uring reclaims an idle private buffer only past the 32 KiB resize
+    // threshold, as Redis does: a quiet spell and the read after it keep
+    // this one.
     std::thread::sleep(Duration::from_secs(3));
     let idle_line = {
         let list = observer.cmd(&["CLIENT", "LIST"]);
@@ -390,15 +392,10 @@ fn query_buffer_metrics_track_partial_and_completed_commands() {
     };
     assert_eq!(
         client_metric(&idle_line, "qbuf-free="),
-        Some("32768"),
-        "an idle io_uring client must retain its private query buffer until the next read: {idle_line}"
+        Some("16384"),
+        "an idle io_uring client keeps its 16 KiB private buffer: {idle_line}"
     );
 
-    // A private buffer that only ever reached the 32 KiB floor is never
-    // reclaimed: like Redis, io_uring keeps buffers at or below
-    // `PROTO_RESIZE_THRESHOLD` (32 KiB) untouched, so the floor survives an
-    // idle period and the read that follows it. (Reclaiming an *oversized*
-    // buffer is the next test's subject.)
     assert_eq!(partial.cmd(&["PING"]), s("PONG"));
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -417,8 +414,8 @@ fn query_buffer_metrics_track_partial_and_completed_commands() {
     );
     assert_eq!(
         client_metric(&floor_line, "qbuf-free="),
-        Some("32768"),
-        "the 32 KiB floor must be retained across reads: {floor_line}"
+        Some("16384"),
+        "the 16 KiB buffer is kept across a small read: {floor_line}"
     );
 
     let info = partial.cmd(&["CLIENT", "INFO"]);
@@ -426,6 +423,25 @@ fn query_buffer_metrics_track_partial_and_completed_commands() {
         panic!("CLIENT INFO did not return a string: {info:?}");
     };
     assert_eq!(client_metric(&info, "qbuf="), Some("0"), "{info}");
+
+    // Sixteen more small requests: the buffer goes back to 4 KiB, which is
+    // not a private one, and `qbuf-free` is reported for private buffers
+    // only.
+    for _ in 0..16 {
+        assert_eq!(partial.cmd(&["PING"]), s("PONG"));
+    }
+    let list = observer.cmd(&["CLIENT", "LIST"]);
+    let small_line = client_list_line(&list, "name=uring-qbuf").unwrap_or("");
+    assert_eq!(
+        client_metric(small_line, "qbuf="),
+        Some("0"),
+        "{small_line}"
+    );
+    assert_eq!(
+        client_metric(small_line, "qbuf-free="),
+        Some("0"),
+        "the buffer goes back once small requests have not needed it: {small_line}"
+    );
 }
 
 fn client_query_buffer_size(line: &str) -> Option<usize> {

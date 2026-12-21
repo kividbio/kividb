@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // tests/give_back.rs
 //
 // Freed memory goes back to the system without a MEMORY PURGE once a lot of
@@ -16,6 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
 
 struct Conn {
     reader: BufReader<TcpStream>,
@@ -116,23 +119,40 @@ fn rss() -> u64 {
 /// `HSET key` of `fields` fields, 1,000 to an HSET, pipelined a hundred
 /// HSETs at a time.
 fn load_hash(c: &mut Conn, key: &str, fields: usize) {
-    let per = 1000;
-    for batch in 0..fields / per / 100 {
-        for n in 0..100 {
-            let first = (batch * 100 + n) * per;
+    let per = 100;
+    let value = "v".repeat(VALUE);
+    for batch in 0..fields / per / 10 {
+        for n in 0..10 {
+            let first = (batch * 10 + n) * per;
             let names: Vec<String> = (first..first + per).map(|i| format!("f{i}")).collect();
             let mut args = vec!["HSET", key];
             for name in &names {
                 args.push(name);
-                args.push("v");
+                args.push(&value);
             }
             c.send(&args);
         }
-        for _ in 0..100 {
+        for _ in 0..10 {
             c.read();
         }
     }
     assert_eq!(c.cmd(&["HLEN", key]), fields.to_string());
+}
+
+/// Wait up to 30 s for `allocator_trims` to rise above `than`; what it is
+/// then. The counter is what the test is about, and it is bumped by the
+/// give-back thread when it trims, which it does on a tick of its own and
+/// only once the server was idle for a second. RSS can fall below the
+/// bound before that (glibc hands back large frees by itself), so the
+/// counter is waited for, not read the moment RSS looks right.
+fn trims_rise_above(c: &mut Conn, than: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut now = c.info("allocator_trims").unwrap_or(0);
+    while now <= than && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        now = c.info("allocator_trims").unwrap_or(0);
+    }
+    now
 }
 
 /// Wait up to 30 s for RSS to fall to `bound`; what it is then.
@@ -147,12 +167,19 @@ fn rss_falls_to(bound: u64) -> u64 {
 }
 
 /// Far more than the 32 MiB fall a trim waits for, so that a hash field
-/// that takes less memory one day does not make the test pass vacuously.
-const FIELDS: usize = 1_500_000;
+/// that takes less memory one day does not make the test pass vacuously:
+/// about 150 MB. Each value is past the largest block of the slab pool a
+/// large hash keeps its fields in (#764: 4 KiB), so the hash's memory is
+/// the allocator's to trim, as before the pool; a field of a few bytes now
+/// takes about 30, in slabs that go back as they empty.
+const FIELDS: usize = 30_000;
+const VALUE: usize = 5_000;
 
 #[test]
 fn memory_of_a_deleted_hash_goes_back_to_the_system() {
-    let port = 16_960;
+    // A free port: under nextest the other tests' servers run at once,
+    // on ports they draw from the same range.
+    let port = common::free_port();
     start_server(port);
     let mut c = Conn::connect(port);
     assert_eq!(
@@ -179,9 +206,11 @@ fn memory_of_a_deleted_hash_goes_back_to_the_system() {
         now <= before + grew / 3,
         "RSS {before} before the hash, {loaded} with it, still {now} 30 s after the DEL"
     );
-    let after = c
-        .info("allocator_trims")
-        .expect("allocator_trims in INFO memory");
+    assert!(
+        c.info("allocator_trims").is_some(),
+        "allocator_trims in INFO memory"
+    );
+    let after = trims_rise_above(&mut c, trims);
     assert!(after > trims, "no trim counted");
 
     // Busy: no trim while commands keep coming, and one once they stop.
@@ -231,8 +260,8 @@ fn memory_of_a_deleted_hash_goes_back_to_the_system() {
         "RSS {before} before the hash, {loaded} with it, still {now} 30 s after the load stopped"
     );
     assert!(
-        c.info("allocator_trims").unwrap() > trims,
-        "no trim counted"
+        trims_rise_above(&mut c, trims) > trims,
+        "no trim counted once the load stopped"
     );
 
     // The switch.

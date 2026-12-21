@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // tests/hash_field_expiry.rs
 //
 // A hash field's expiry, as the readers of the write stream see it: a
@@ -16,6 +17,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+mod common;
+use common::{free_port, restart_verified, start_verified};
 
 // ── RESP client ───────────────────────────────────────────────────────────────
 
@@ -127,34 +131,6 @@ impl Conn {
 
 // ── Server fixture ────────────────────────────────────────────────────────────
 
-/// Whether nothing has `port`: asked with a socket that is bound and never
-/// listens (see `tests/resync.rs`).
-fn port_is_free(port: u16) -> bool {
-    let Ok(probe) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None) else {
-        return false;
-    };
-    #[cfg(unix)]
-    let _ = probe.set_reuse_address(true);
-    probe
-        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
-        .is_ok()
-}
-
-/// A port nothing listens on, outside the range handed to outgoing
-/// connections.
-fn free_port() -> u16 {
-    use std::sync::atomic::AtomicU16;
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let step = NEXT.fetch_add(1, Ordering::Relaxed);
-        let from = (std::process::id() as u16).wrapping_mul(41);
-        let port = 10_000 + from.wrapping_add(step) % 20_000;
-        if port_is_free(port) {
-            return port;
-        }
-    }
-}
-
 fn kividb(dir: &Path, port: u16, extra: &[String], env: &[(String, String)]) -> Child {
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -171,6 +147,8 @@ fn kividb(dir: &Path, port: u16, extra: &[String], env: &[(String, String)]) -> 
         "4",
         "--configfile",
         "kividb.conf",
+        "--enable-debug-command",
+        "yes",
     ]);
     if let Ok(model) = std::env::var("KIVIDB_TEST_IO_MODEL") {
         command.args(["--io-model", &model]);
@@ -197,9 +175,9 @@ struct Server {
 impl Server {
     fn start(extra: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap().keep();
-        let port = free_port();
         let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-        let child = kividb(&dir, port, &args, &[]);
+        // Verified to be the process started: see tests/common/mod.rs.
+        let (child, port) = start_verified(|port| kividb(&dir, port, &args, &[]));
         let server = Server {
             port,
             dir,
@@ -233,7 +211,16 @@ impl Server {
     /// connection made the moment it comes up can be reset (master does the
     /// same): it is tried again.
     fn restart(&mut self) {
-        self.child = kividb(&self.dir, self.port, &self.args, &self.env);
+        // On the same port if it is still free, and on another if a test of
+        // another process has taken it in the gap (the data directory is what
+        // matters): `self.port` is the one it is on. Whoever was pointed at
+        // the old port has to be pointed at `self.port` again.
+        let (child, port, _) = restart_verified(
+            |port| kividb(&self.dir, port, &self.args, &self.env),
+            self.port,
+        );
+        self.child = child;
+        self.port = port;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let up = TcpStream::connect(("127.0.0.1", self.port)).and_then(|mut s| {
@@ -1300,6 +1287,69 @@ fn ft_knn_leaves_out_a_due_vector_as_its_removal_would() {
     }
 }
 
+/// The `n` of each row of an FT.AGGREGATE with a KNN `query` on `index` around
+/// the origin, nearest first.
+fn aggregate_knn(c: &mut Conn, index: &str, query: &str) -> Vec<String> {
+    let origin = vec2(0.0, 0.0);
+    let args: [&[u8]; 12] = [
+        b"FT.AGGREGATE",
+        index.as_bytes(),
+        query.as_bytes(),
+        b"PARAMS",
+        b"2",
+        b"q",
+        &origin,
+        b"LOAD",
+        b"1",
+        b"@n",
+        b"DIALECT",
+        b"2",
+    ];
+    let reply = cmd_bytes(c, &args);
+    reply.arr()[1..]
+        .iter()
+        .map(|row| {
+            let row = row.arr();
+            let at = row
+                .iter()
+                .position(|v| v.s() == "n")
+                .unwrap_or_else(|| panic!("a row with n: {reply:?}"));
+            row[at + 1].s().to_string()
+        })
+        .collect()
+}
+
+/// FT.AGGREGATE reads each hash once, and the KNN leaves out a due vector as
+/// its removal would: with the vector due and stored, as after the sweep.
+#[test]
+fn ft_aggregate_knn_leaves_out_a_due_vector_as_its_removal_would() {
+    let queries = [
+        "*=>[KNN 2 @vec $q AS d]",
+        "(@t:{red})=>[KNN 2 @vec $q AS d]",
+        "(@n:[0 10])=>[KNN 2 @vec $q AS d]",
+    ];
+    let removed = Server::start(&[]);
+    let mut r = removed.conn();
+    vectors(&mut r, "v", "FLAT", 4, 1, false, true);
+    wait_until("the sweep to remove the fields", 10, || {
+        r.cmd(&["HLEN", "v:0"]).i() == 3 && r.cmd(&["HLEN", "v:1"]).i() == 4
+    });
+    let want: Vec<_> = queries
+        .iter()
+        .map(|q| aggregate_knn(&mut r, "v", q))
+        .collect();
+    assert_eq!(want[0], ["1", "2"], "after removal");
+
+    let paused = Server::start(&[]);
+    let mut p = paused.conn();
+    vectors(&mut p, "v", "FLAT", 4, 1, false, false);
+    let got: Vec<_> = queries
+        .iter()
+        .map(|q| aggregate_knn(&mut p, "v", q))
+        .collect();
+    assert_eq!(got, want, "due and still stored");
+}
+
 #[test]
 fn ft_knn_on_a_replica_leaves_out_a_due_vector() {
     let master = Server::start(&[]);
@@ -1343,6 +1393,177 @@ fn ft_knn_with_few_or_no_vectors_to_show() {
             assert_eq!(knn(&mut c, "s", query), keys("s", 2..5), "{algo} {query}");
         }
     }
+}
+
+/// The keys an FT.HYBRID over `index` ranks by its vector side alone (a
+/// SEARCH no document matches), `k` nearest the origin, in order.
+fn hybrid_nearest(c: &mut Conn, index: &str, k: usize) -> Vec<String> {
+    let (origin, k) = (vec2(0.0, 0.0), k.to_string());
+    let args: [&[u8]; 18] = [
+        b"FT.HYBRID",
+        index.as_bytes(),
+        b"SEARCH",
+        b"nothingmatchesthis",
+        b"VSIM",
+        b"@vec",
+        b"$q",
+        b"KNN",
+        b"2",
+        b"K",
+        k.as_bytes(),
+        b"PARAMS",
+        b"2",
+        b"q",
+        &origin,
+        b"LOAD",
+        b"1",
+        b"@__key",
+    ];
+    cmd_bytes(c, &args).arr()[3]
+        .arr()
+        .iter()
+        .map(|row| {
+            let kv = row.arr();
+            let at = kv.chunks(2).position(|kv| kv[0].s() == "__key").unwrap();
+            kv[2 * at + 1].s().to_string()
+        })
+        .collect()
+}
+
+/// The thousand nearest vectors due, of 3,000: the index search stops
+/// asking for more (on HNSW at a 16th of the index, on FLAT after its first
+/// search) and every vector is measured. FT.SEARCH and FT.HYBRID's vector
+/// side both get the ten nearest the query sees. (With a hundred due the
+/// searches alone find them: `ft_knn_refills_past_many_due_nearest_vectors`.)
+#[test]
+fn ft_knn_past_most_due_nearest_vectors() {
+    for algo in ["FLAT", "HNSW"] {
+        let server = Server::start(&[]);
+        let mut c = server.conn();
+        vectors(&mut c, "e", algo, 3000, 1000, false, false);
+        let want = keys("e", 1000..1010);
+        assert_eq!(
+            knn(&mut c, "e", "*=>[KNN 10 @vec $q]"),
+            want,
+            "{algo}: FT.SEARCH"
+        );
+        assert_eq!(hybrid_nearest(&mut c, "e", 10), want, "{algo}: FT.HYBRID");
+        // Nothing due: the index, as before.
+        vectors(&mut c, "f", algo, 3000, 0, false, false);
+        assert_eq!(hybrid_nearest(&mut c, "f", 10), keys("f", 0..10), "{algo}");
+    }
+}
+
+/// The ten nearest of index `index` around the origin, nearest first, each
+/// key with its distance.
+fn knn_scored(c: &mut Conn, index: &str) -> Vec<(String, String)> {
+    let origin = vec2(0.0, 0.0);
+    let args: [&[u8]; 12] = [
+        b"FT.SEARCH",
+        index.as_bytes(),
+        b"*=>[KNN 10 @vec $q]",
+        b"PARAMS",
+        b"2",
+        b"q",
+        &origin,
+        b"RETURN",
+        b"1",
+        b"__vec_score",
+        b"DIALECT",
+        b"2",
+    ];
+    let reply = cmd_bytes(c, &args);
+    reply.arr()[1..]
+        .chunks(2)
+        .map(|row| {
+            let score = row[1].arr().get(1).map_or("?", |s| s.s()).to_string();
+            (row[0].s().to_string(), score)
+        })
+        .collect()
+}
+
+/// Queries that measure every vector of an HNSW graph while writers add,
+/// overwrite and delete documents in it: the server keeps answering (a
+/// measured pass that took the graph's locks in the other order than an
+/// insert hung it). Several writers, each on its own connection, so that
+/// inserts, overwrites and deletes run at once beside the queries; every
+/// connection gives up after 10 s without a reply, so a hang fails the test
+/// instead of holding it. Each query gets ten: `w:2900` to `w:2999` are
+/// written over but never deleted, and a fresh key (the nearest the query
+/// sees) deleted while the query measured it gives its place to the next
+/// nearest; queries came back one or two short.
+#[test]
+fn ft_knn_measuring_every_vector_beside_writers() {
+    let server = Server::start(&[]);
+    let conn = || {
+        let c = server.conn();
+        c.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        c
+    };
+    let mut c = conn();
+    vectors(&mut c, "w", "HNSW", 3000, 2900, false, false);
+    let stop = AtomicBool::new(false);
+    // How many fresh keys the inserting writer has written.
+    let inserted = std::sync::atomic::AtomicUsize::new(0);
+    let hset = |w: &mut Conn, key: &str, x: f32| {
+        let v = vec2(x, 1.0);
+        let args: [&[u8]; 6] = [b"HSET", key.as_bytes(), b"vec", &v, b"t", b"red"];
+        cmd_bytes(w, &args);
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let mut q = conn();
+                while !stop.load(Ordering::Relaxed) {
+                    let got = knn_scored(&mut q, "w");
+                    assert_eq!(got.len(), 10, "{got:?}");
+                }
+            });
+        }
+        // Inserts fresh keys and writes over existing ones.
+        scope.spawn(|| {
+            let mut w = conn();
+            let mut i = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                hset(&mut w, &format!("w:new{i}"), 5000.0 + i as f32);
+                hset(&mut w, &format!("w:{}", 2900 + i % 100), 7000.0 + i as f32);
+                i += 1;
+                inserted.store(i, Ordering::Relaxed);
+            }
+        });
+        // Deletes the fresh keys as they come.
+        scope.spawn(|| {
+            let mut w = conn();
+            let mut j = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                if j + 1 < inserted.load(Ordering::Relaxed) {
+                    w.cmd(&["DEL", &format!("w:new{j}")]);
+                    j += 1;
+                } else {
+                    w.cmd(&["PING"]);
+                }
+            }
+        });
+        // Writes over the old keys from the other end, and adds and deletes
+        // keys of its own.
+        scope.spawn(|| {
+            let mut w = conn();
+            let mut i = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                hset(&mut w, &format!("w:{}", 2999 - i % 100), 9000.0 + i as f32);
+                let own = format!("w:third{i}");
+                hset(&mut w, &own, 11000.0 + i as f32);
+                w.cmd(&["DEL", &own]);
+                i += 1;
+            }
+        });
+        std::thread::sleep(Duration::from_secs(5));
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(c.cmd(&["PING"]).s(), "PONG");
 }
 
 /// Each result of an FT.HYBRID over index `v`, by key, with its fields.
@@ -1429,4 +1650,102 @@ fn ft_hybrid_leaves_out_due_numeric_tag_and_vector_fields() {
             assert_eq!(field(v1, "text_score"), None, "{search}: {v1:?}");
         }
     }
+}
+
+#[test]
+fn hash_times_and_field_counts_use_redis_integer_form() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    c.cmd(&["HSET", "h", "f", "v", "g", "w"]);
+
+    let numfields = "ERR Parameter `numFields` should be greater than 0";
+    let positive = "ERR Number of fields must be a positive integer";
+    let rows: &[(&[&str], &str)] = &[
+        (
+            &["HEXPIRE", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HPEXPIRE", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HEXPIREAT", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HPEXPIREAT", "h", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (&["HEXPIRE", "h", "100", "FIELDS", "{}", "f"], numfields),
+        (&["HPEXPIRE", "h", "100000", "FIELDS", "{}", "f"], numfields),
+        (
+            &["HEXPIREAT", "h", "4000000000", "FIELDS", "{}", "f"],
+            numfields,
+        ),
+        (
+            &["HPEXPIREAT", "h", "4000000000000", "FIELDS", "{}", "f"],
+            numfields,
+        ),
+        (&["HTTL", "h", "FIELDS", "{}", "f"], positive),
+        (&["HPTTL", "h", "FIELDS", "{}", "f"], positive),
+        (&["HEXPIRETIME", "h", "FIELDS", "{}", "f"], positive),
+        (&["HPEXPIRETIME", "h", "FIELDS", "{}", "f"], positive),
+        (&["HPERSIST", "h", "FIELDS", "{}", "f"], positive),
+        (&["HGETDEL", "h", "FIELDS", "{}", "f"], positive),
+        (
+            &["HGETEX", "h", "EX", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "PX", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "EXAT", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "PXAT", "{}", "FIELDS", "1", "f"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HGETEX", "h", "FIELDS", "{}", "f"],
+            "ERR invalid number of fields",
+        ),
+        (
+            &["HSETEX", "h", "EX", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "PX", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "EXAT", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "PXAT", "{}", "FIELDS", "1", "f", "x"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["HSETEX", "h", "FIELDS", "{}", "f", "x"],
+            "ERR invalid number of fields",
+        ),
+    ];
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmd(&args), V::Err((*error).into()), "{args:?}");
+        }
+    }
+    // The fields are as they were: their values, and no time on either.
+    assert_eq!(c.cmd(&["HGET", "h", "f"]).s(), "v");
+    assert_eq!(c.cmd(&["HGET", "h", "g"]).s(), "w");
+    assert_eq!(
+        c.cmd(&["HTTL", "h", "FIELDS", "2", "f", "g"]),
+        V::Arr(vec![V::Int(-1), V::Int(-1)])
+    );
 }

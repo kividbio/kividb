@@ -4,7 +4,17 @@ KiviDB keeps its data on disk in two files in `dir`:
 
 * **`dump.kdb`**, a snapshot of the whole dataset in KiviDB's own format.
   A Redis `dump.rdb` in the same directory is read at startup if there is no
-  `dump.kdb`.
+  `dump.kdb`: Redis's files up to 8.12 (RDB version 17), and Valkey 9.0's and
+  9.1's. A file from a newer Redis is refused, naming its RDB version. A
+  roaring bitmap (Redis 8.12's `bitmap`) is read as a string with the same
+  bits, and refused, naming the key, when it is longer than 512 MiB, the
+  longest string KiviDB holds; the same holds for a `RESTORE` of such a
+  payload and for a full sync from such a master. Sets whose members have
+  their own TTLs (Redis 8.12's `SPEXPIRE`) are read with each member's TTL,
+  template hashes as plain hashes, and arrays as arrays. Keys Redis 8.12
+  keeps out of eviction (`BLESS`) are read with the mark. KiviDB's snapshot
+  keeps the mark as well; a snapshot with marked keys is one that KiviDB
+  releases without `BLESS` refuse, naming type tag 19.
 * **`appendonly.aof`**, the append-only file (AOF), with `appendonly yes`
   (or `--aof`). It holds the writes made since the last snapshot, as
   commands.
@@ -19,9 +29,10 @@ top of it.
 | `appendonly yes` / `--aof` | Turns the AOF on. `CONFIG SET appendonly yes` works at runtime (see below). |
 | `appendfsync` / `--appendfsync` | `everysec` (the default): the AOF is synced to disk once a second. `always`: each write is synced before it is acknowledged, as in Redis (see below). `no` is taken as `everysec`, with a warning. `CONFIG SET appendfsync` works at runtime. |
 | `save <points>` | Accepted with a warning that it has no effect: KiviDB does not snapshot on a schedule. Use `appendonly yes`, or `BGSAVE`. |
-| `dbfilename` | Always `dump.kdb` (`dump.rdb` is accepted). Any other name is refused. |
-| `appendfilename` | Always `appendonly.aof`. Any other name is refused. |
+| `dbfilename` | Always `dump.kdb` (`dump.rdb` is accepted). Any other name is refused. `CONFIG GET dbfilename` answers `dump.kdb`, and `CONFIG GET dir` the directory it is in, so a tool that runs `SAVE` finds the file. |
+| `appendfilename` | Always `appendonly.aof`, which `CONFIG GET appendfilename` answers. Any other name is refused. |
 | `auto-aof-rewrite-percentage`, `auto-aof-rewrite-min-size` | When the AOF has grown by this percentage (default 100) over its size after the last checkpoint, and is at least this size (default 64 MB), a checkpoint runs. Checked every 10 seconds. `0` turns it off. Both can be changed with `CONFIG SET`. |
+| `rdbcompression` | `no` (the default in 1.3): the plain image, which KiviDB 1.2 and earlier read. `yes`: snapshots are written compressed (see [Compressed snapshots](#compressed-snapshots)), which 1.2 cannot read. The default is planned to become `yes` in a later release. `CONFIG SET rdbcompression` works at runtime, from the next snapshot on. |
 | `hll-write-format` | `legacy` (the default) or `redis`. New HyperLogLog values use that format; existing values keep theirs. Per server, set in the config file or with `CONFIG SET`, and written by `CONFIG REWRITE`. See below before switching. |
 
 ## Checkpoints
@@ -42,15 +53,189 @@ over: with about 9 million keys, under 100 ms. The snapshot is written
 after, while writes continue. Because the cut between the two files is made
 with writes held, a write is in exactly one of them.
 
+What a snapshot adds to memory while it is written: strings are only held
+(a string written over or deleted meanwhile is freed once it has been
+written), but the other values (lists, sets, sorted sets, hashes, streams)
+change in place, so they are laid out when the dataset is captured, with
+writes held. Each capture thread lays them out in 1 MiB buffers. Its
+writer thread writes them to a spill file in the data directory. The
+snapshot copies them into `dump.kdb` as it is written. With at least four
+slots, a worker that starts while all slots are scanning shards can
+batch the first buffers of ordinary packed lists. If the shards form
+fewer runs than there are slots, the writer starts on the first spill.
+Once per slot per save, before its writer starts, a slot can hold up to
+four full 1 MiB buffers plus the one being filled. All five count in
+`mem_not_counted_for_evict`. If a full batch starts the writer, the
+writer returns one buffer for reuse and yields once to other runnable
+threads. It never waits for a scanner. An encoded run ending or a value
+of another type filling a buffer also flushes the pending parts.
+The same buffers then enter the existing six-buffer queue in order.
+
+A capture thread does not wait for its writer. When the disk falls behind,
+a full buffer stays in memory until the writer has room. A save holds
+about 8 MiB per capture thread while the disk keeps up (#825). For 20,000
+sorted sets of 800 members (a 480 MB dump), a save under a writer adds
+12 MiB to the server's `Pss` (1.2.2: 461 MiB; suite 47 of `benchmarks/1.3.0/regressions`). There
+is one spill file a capture
+thread, with no name (`O_TMPFILE` where
+the filesystem has it, otherwise a temporary file removed as soon as it is
+open), so nothing is left in the directory however the save ends (the
+fallback's file, should the process die before it is removed, is removed at
+the next start). Each part is checked against the xxh3 its writer took as it
+is read back, and its blocks are given back once copied
+(`FALLOC_FL_PUNCH_HOLE`, on Linux), so the spill files take what is still to
+be copied: a save needs room for about one dump beside the previous
+`dump.kdb` (on a filesystem without hole punching, the collections' part of
+the dump more, until the snapshot is written). A save whose spill fails (a full disk, bytes read back otherwise
+than they were written) fails, writes go on, and the previous `dump.kdb`
+stays. A replica's full sync and an online backup make their image in
+memory.
+
 If a checkpoint is stopped part way (a crash, a kill), the previous log is
 kept as `appendonly.aof.prev`. At the next start it is replayed, and then
 the new log, on top of the snapshot the checkpoint started from.
+
+### The old log is complete before the new one is replayed
+
+The old log's last writes and the new log's first ones reach the disk
+through separate syncs. The server never syncs the new log before the old
+one, but the operating system writes pages back to the disk on its own, in
+any order, so a power failure before the old log's sync can leave the new
+log's first writes on disk and lose the old log's last ones.
+
+So the new log opens, after its header, with a record of where the old log
+ended when the log was turned over: its length, and a hash of its last
+4 KiB (`KIVIDB.AOF-OLD-LOG-END`, 83 bytes, written with the log locked, at
+the cost of one small write). A restart replays the new log only when the
+old log matches that record (its length, and its last 4 KiB). If it does
+not (the power failed before the old log was synced), the restart:
+
+* replays the old log up to its last whole record, as it would a log cut
+  short, and not the new log: the dataset is what the writes up to there
+  made, never later writes without the earlier ones;
+* logs `[WARN] AOF: a checkpoint did not finish, and appendonly.aof.prev on
+  disk does not reach where appendonly.aof goes on from: ...`, and why;
+* keeps the new log as `superseded.<ms>.<n>.appendonly.aof` (see [Logs kept
+  aside](#logs-kept-aside)), with a warning that says how to apply its
+  writes by hand, knowing that the ones between the two logs are in neither;
+* starts `appendonly.aof` again after the old log, which it cuts after its
+  last whole record, so the next start loads the same dataset and the writes
+  made from then on follow it.
+
+None of the writes in such a new log was reported synced: under
+`appendfsync always` a reply, and `WAITAOF` under any setting, waits for a
+sync of the new log, and that sync first syncs the old log and the
+directory. What is at stake is writes that `everysec` (or `no`) allows a power
+failure to lose, and with `always`, writes not yet acknowledged.
+
+The same holds when the new log's start is not a whole record and more
+follows it, as when its first page never reached the disk while later
+pages did (zeros after its header, records after them): its records are
+not replayed, and it is kept aside. A new log whose name never reached the
+disk (`appendonly.aof.rewrite.tmp`, holding records, beside an
+`appendonly.aof.prev` and no log) is put in place and replayed when the old
+log matches its record, and kept aside otherwise.
+
+An old log that ends in a record cut short has that record left out of
+the replay, whatever the new log says, and cut off the file after its last
+whole record before anything else is written: a later checkpoint may add
+the log's records to the old log, and they must not follow half a record.
+When the new log records where the old log ended, that record is first
+rewritten in place to the new end, so a stop between the two still finds
+the old log matching it. A power failure that tears that rewrite (the
+record then holds digits of both ends) reads as a new log that does not
+match the old one: the new log is kept aside, on disk, and not loaded.
+
+To make that window short, the checkpoint syncs the log just
+before it turns it over, with nothing held: the old log's last sync then
+has only the writes made in between to write. Under `appendfsync always`
+it does not, since every reply's sync has already synced the log.
+
+As for any log cut short, `aof-load-truncated no` changes nothing (the
+server warns that it has no effect): the restart loads what is there, logs
+what it leaves out, and keeps it.
+
+A log written by 1.2.2 or earlier has no such record, and loads as it did
+there: the old log, then the new one. Going back to 1.2.x after this
+version has turned a log over: 1.2.x replays the record as an unknown
+command and passes over it (its start logs `[WARN] Replication: Replicated
+command error (non-fatal): -ERR unknown command 'KIVIDB.AOF-OLD-LOG-END',
+with args beginning with: ...`, with the record's two values), and loads every
+write. It does not count a log that holds nothing but the record as empty,
+so a node stopped cleanly does not go on from its saved replication point:
+a replica asks its master for a full sync, and a master's replicas are
+sent everything again. The log on disk is not a Redis AOF (it starts with
+`KIVIDLT1`), and nothing about Redis tools changes.
+
+### A write to the log that the disk takes only part of
+
+A write to `appendonly.aof` that fails part-way (a full disk) is taken
+back: the file is cut to where it was before the write, and synced, so it
+never holds half a record with more written after it. Its records, and all
+that is queued after them, are kept in memory and written first, in order,
+by the once-a-second sync, as soon as the disk takes them. Until then:
+
+* commands that would be logged are refused, as Redis refuses them:
+  `-MISCONF Errors writing to the AOF file: No space left on device` (the
+  system's message). That covers writes, `EVAL`, `EVALSHA` and `FCALL`, and
+  an `EXEC` whose transaction holds a write (`-EXECABORT Transaction
+  discarded because of: MISCONF ...`). Reads, `PING` and read-only scripts
+  are served. A script or transaction already running is not cut short.
+  `MIGRATE` and `FT.DROPINDEX ... DD`, which take their own locks, are not
+  refused: their deletes are held with the rest;
+* the replies to the writes already held wait, as for a disk that is behind
+  (at most 5 seconds, then sent without them and counted in
+  `aof_acks_before_write`), and `WAITAOF` counts none of them for this
+  node until they are in the file and synced;
+* a checkpoint fails rather than turn the log over; so do `CONFIG SET
+  appendonly yes` and a save with the AOF off, which record or replace the
+  log, each with an error that says why;
+* `INFO persistence` shows `aof_last_write_status:err`, and
+  `aof_buffer_length` the bytes held.
+
+Once the disk takes them, writes are accepted again.
+
+A replica keeps applying its master's stream, and holds those records
+with the rest. A full sync drops what is held, as it is of the dataset the
+sync replaces.
+
+What is held is bounded: at most 256 MiB (the batch that failed, the writes
+in flight when the refusal began, a replica's stream, and the deletes of
+keys that expire or are evicted). Past that, the server stops rather than
+hold more, or write the log with a hole in it. A write that cannot be taken
+back stops the server too, as does any failed write under `appendfsync
+always`.
+
+At a shutdown, records still held are in memory only. The final save of a
+`SHUTDOWN` fails (its checkpoint cannot turn the log over), the error says
+how many bytes of writes are in memory only, and the server keeps running,
+as for any final save that fails. `SHUTDOWN NOSAVE`, and a shutdown on a
+signal, log that error and exit with status 1.
 
 The snapshot such a checkpoint, or a save with the AOF off, was writing is
 left in `dir` as `dump.kdb.<pid>.<n>.tmp`, as big as `dump.kdb`. Nothing
 reads it. The next start removes those files, once it holds the data
 directory's lock (`kividb.lock`) and before it saves anything, and a
 `[WARN]` names each one. A start that could not take the lock leaves them.
+
+### A sync of the log that fails
+
+A sync of `appendonly.aof` that fails (`fsync` returning `EIO`), or of the
+old log a checkpoint moves aside, refuses the same commands with
+`-MISCONF Errors writing to the AOF file: Input/output error` (the
+system's message), shows `aof_last_write_status:err`, and has `WAITAOF`
+count no write to this node's AOF, until a checkpoint has put the dataset
+in a snapshot: after a sync fails, the operating system may have dropped
+what it held, and a later sync that succeeds does not say that it is on
+the disk. A switch to `appendfsync always` does not clear it. Run
+`BGREWRITEAOF` once the disk is healthy. With the AOF turned off, writes
+are accepted, as in Redis.
+
+Redis 8.10.2 is less strict here: it clears the refusal at the next
+`fsync` that succeeds, and its `WAITAOF` counts the local copy throughout.
+
+Under `appendfsync always`, a sync that fails stops the server, as in
+Redis.
 
 ## How recovery works
 
@@ -74,7 +259,7 @@ from its own files, then syncs with its master.
   then, with a hash of their first and last bytes. It leaves the AOF's files
   alone. A legacy log (no `KIVIDLT1` header) beside such a snapshot is left
   out only if it is still as it was at that save. One that has grown since
-  holds writes made after the save, on top of it: it is replayed, as before.
+  holds writes made after the save, on top of it: it is replayed.
   A delta with an older save number that has grown since that save is left
   out up to its length then, and what was added after is replayed: the log
   starts again on the snapshot with those records. Releases before 1.2.1
@@ -101,7 +286,7 @@ from its own files, then syncs with its master.
   the writes added to it. An `appendonly.aof.prev` the earlier release
   replayed at its start is not replayed again: it is unchanged since the
   save, its records are older than the snapshot, and nothing added to it
-  is lost by leaving it out.
+  is dropped by leaving it out.
 
   One case is left as it was: if an earlier release has since written
   `dump.kdb.gen` itself (a checkpoint of its own that stopped before its
@@ -196,7 +381,7 @@ bytes are its header), `redis-cli --pipe < <file>` for one that starts with
 `*`.
 Its records may include writes the snapshot already holds, and an `INCR` or
 `RPUSH` among those is applied again: read the file first (it is plain RESP
-after the header) and send only what is missing. Then remove the file. A
+after the header) and send only what the dataset does not hold. Then remove the file. A
 file you do not need can be removed at any time, with the server running:
 `rm <dir>/superseded.*` (in a debug container as above,
 `rm /proc/1/root/<dir>/superseded.*`).
@@ -243,7 +428,10 @@ sent to replicas, as their effect:
   was given.
 
 Replay over a snapshot also needs each record to be idempotent. That is why
-`INCRBYFLOAT`, deterministic as it is, is recorded as an absolute `SET`.
+`INCRBYFLOAT`, deterministic as it is, is recorded as an absolute `SET`, and
+`HINCRBYFLOAT` as the value it left, `HSETEX key KEEPTTL FIELDS 1 field
+value`, as Redis 8.10 sends it: the field keeps its time to live on a replica
+and after a replay.
 
 ### TTLs are recorded as moments, not durations
 
@@ -261,7 +449,7 @@ of expiry:
 | `SET k v EX n` / `PX n` | `SET k v PXAT <unix-ms>` |
 | `SETEX`, `PSETEX` | `SET k v PXAT <unix-ms>` |
 | `EXPIRE`, `PEXPIRE` | `PEXPIREAT k <unix-ms>` |
-| `GETEX k EX/PX/EXAT/PXAT n` | `PEXPIREAT k <unix-ms>`; `GETEX k PERSIST` as `PERSIST k`; a plain `GETEX`, or one on a missing key, is not recorded |
+| `GETEX k EX/PX/EXAT/PXAT n` | `PEXPIREAT k <unix-ms>`; `GETEX k PERSIST` as `PERSIST k`; a plain `GETEX`, or one on a key that does not exist, is not recorded |
 | `MSETEX … EX/PX n` | the same with `PXAT` |
 | `HEXPIRE`, `HPEXPIRE` | `HPEXPIREAT k <unix-ms> …` |
 | `HSETEX`, `HGETEX … EX/PX n` | the same with `PXAT` |
@@ -270,6 +458,15 @@ of expiry:
 
 `EXPIRE` / `PEXPIRE` with a time that is not in the future delete the key,
 and are recorded as `DEL k`.
+
+The moment comes from the command's one reading of the clock, as Redis's
+`commandTimeSnapshot`: a command reads the clock the first time it needs
+it and goes by that time to the end (a transaction by one time for its
+whole `EXEC`, a script by one for its whole run). Every key it looks at
+is live, or past its time, for the whole command. A write on a master
+deletes the keys it names that are past their time first, and records
+their `UNLINK` ahead of itself; what it then reads is what that look
+found, so the record replays to what the master stored.
 
 One form is left as typed: the older KiviDB `HSETEX key seconds … KEEPTTL`,
 whose "keep a field's TTL, or else use this one" has no absolute spelling.
@@ -296,6 +493,29 @@ empty.
 everything that already exists. Without it, a restart would see a log of
 only what happened next. Redis rewrites at this point for the same reason.
 
+## The replication point across a restart
+
+A save records where in its replication stream the dataset is, in
+`dump.kdb.repl` beside `dump.kdb`: the replication ID, the offset, and the
+fingerprint of the `dump.kdb` it was written for. A restart uses it only
+when that is the file it loaded and nothing was replayed on top of it.
+
+* A replica that restarts so asks its master to continue from that point
+  (a partial resync).
+* A master that stopped cleanly and restarts so resumes from its saved
+  offset. It takes a new replication ID, and keeps the saved one as
+  `master_replid2` up to the saved offset: a replica stopped at that point
+  continues, and one further along is sent the dataset. Without the AOF the
+  saved point is removed at startup, so that a start after a crash does not
+  resume from it a second time. Update kividb-operator to 0.7.2 before
+  upgrading masters to 1.3.0: it reads the old ID in `master_replid2` as the
+  same stream, where earlier operators take the restart for a new stream and
+  fail over.
+
+A replica's `INFO replication` shows `master_replid`, the ID of the stream
+`slave_repl_offset` counts in: all zeros until a master has answered a
+`PSYNC`.
+
 ## Observing durability
 
 `INFO persistence` carries:
@@ -307,13 +527,103 @@ only what happened next. Redis rewrites at this point for the same reason.
 | `aof_rewrite_in_progress` | A checkpoint is running. |
 | `aof_last_rewrite_time_sec` | Redis-compatible whole seconds, `-1` if none has run. |
 | `aof_last_rewrite_time_ms` | The same in milliseconds, because the seconds field shows a short checkpoint as `0`. |
+| `aof_last_rewrite_gate_us` | Time holding the write gate, excluding the wait to acquire it. `-1` if the caller was already inside a write and could not take an exclusive cut. |
+| `aof_last_rewrite_capture_us` | Time capturing the dataset, including starting and joining the capture workers. |
+| `aof_last_rewrite_handoff_us` | Time switching to the new log while holding writes. The subsequent sync runs outside the gate. |
+| `aof_last_rewrite_workers` | Number of capture worker slots used by nonempty databases. |
+| `aof_last_rewrite_worker_median_us` | Median capture time across those slots, zero for an empty dataset. |
+| `aof_last_rewrite_worker_max_us` | Longest capture time across those slots, zero for an empty dataset. |
+| `aof_current_rewrite_time_sec` | Whole seconds the checkpoint running now has taken, `-1` when none is. |
+| `rdb_current_bgsave_time_sec` | Whole seconds the `BGSAVE` running now has taken, `-1` when none is. |
+| `latest_fork_usec` | Always `0` (in `INFO stats`): a save and a checkpoint run in this process, and no fork is made. |
 | `aof_last_bgrewrite_status` | `err` if the last checkpoint failed. Durability is intact, but the log keeps growing. |
-| `aof_lost_records` | Non-zero means the log has a hole and can no longer reconstruct the dataset. |
+| `aof_lost_records` | Non-zero means the log has a hole and cannot reconstruct the dataset. |
+| `aof_last_write_status` | `err` while records are held that the disk would not take, or a sync of the log failed and no checkpoint has run since: write commands are refused meanwhile (see [A sync of the log that fails](#a-sync-of-the-log-that-fails)). |
+| `aof_buffer_length` | Bytes of records held because the disk would not take them; 0 while it takes the writes. |
 | `aof_acks_before_write` | Replies to writes sent after waiting 5 s for their records to reach the file, without them: the disk fell more than 5 s behind. A process killed then can lose those writes. 0 on a disk that keeps up (see [When a write is acknowledged](#when-a-write-is-acknowledged)). |
 | `aof_superseded_files` | Logs kept aside in `dir` (`superseded.*`), which the server never removes (see [Logs kept aside](#logs-kept-aside)). |
 | `aof_superseded_bytes` | Their size in bytes. |
+| `rdb_last_save_raw_size` | The last snapshot written to disk (`dump.kdb`, by a save, a checkpoint or the shutdown): the bytes of its image. 0 before the first. |
+| `rdb_last_save_stored_size` | The bytes it took on disk: fewer than the image with `rdbcompression yes`, the same with `no`. |
+
+The rewrite timings and worker count describe the last **successful** AOF
+checkpoint. They read `-1` until the first success. A failed attempt changes
+`aof_last_bgrewrite_status` and leaves the sample intact. Times ending in
+`_us` are in microseconds. The gate also covers work at the cut, so its
+duration can exceed capture plus handoff.
+
+Databases are captured in sequence. For each worker slot, the server adds
+the time spent on the shards and collection ranges it actually encodes.
+A small database uses only the first slot for its shards. A large gap
+between the longest and median times can indicate uneven work.
+
+With the write gate closed, disk capture keeps an empty database's end
+marker without starting a worker for it. With two shard workers, the
+first to finish can take the last half of the other worker's unclaimed
+shards (rounded up). At most one such transfer takes place per database.
+The original shard order is preserved in the file.
+
+During disk capture with the write gate closed, a hash with at least
+65,536 fields, a sorted set with at least 131,072 members or a packed list
+with at least 131,072 elements can use more than one slot. One read lock
+covers each collection. Workers split hash tables by group, sorted sets
+by rank and lists at the chunk boundaries nearest to equal element
+counts. This keeps the element counts balanced when removals leave
+many partial chunks at one end. Each chunk stays with one worker.
+The server assembles the ranges in traversal order, preserving list
+order, score ties and even the field order of a resizing hash table.
+
+A shard worker with several large keys can encode whole keys while peers
+still scan their shards. It leaves keys large enough for three or more
+ranges to the shared batch. Each remaining collection in a batch gets
+one slot first. To leave CPU time for spill writers, the server normally
+adds ranges only up to half the slots, rounded up. Splitting a list
+requires at least four slots, since each encoder can keep a spill
+writer busy. With two or three slots the shard workers encode their
+own lists directly. Lists on different workers can still run together.
+A single hash or sorted set can use both slots on two CPUs.
+On larger machines a lone hash can use one extra
+slot if that still leaves a slot for I/O and at least 65,536 fields
+per range. Both passes share the same worker limit and spill files.
+Plain lists, packed hashes and packed sorted sets keep their original
+path, as do in-memory captures and saves nested inside a write.
+
+To compare one large hash or sorted set with the same members spread across
+many keys, build with `cargo build --release` and run
+`python3 scripts/bench_rewrite_probe.py --cores 4` on Linux. It starts fresh
+loopback servers in temporary directories and pins the client and server to
+the same CPUs. Each trial measures a control window with no rewrite and the
+latency of individual `INCR` requests before, during and after
+`BGREWRITEAOF`. The during window includes requests overlapping the command
+through the first poll that observes completion. Peak RSS covers the server's
+whole lifetime, including loading. Each layout reports three trials and
+their per-column medians by default.
+
+Pass `--kind list` to compare one packed list with the same number of
+64-byte elements spread over many lists. Use `--kind hash` or
+`--kind zset` to run only one of the two default types.
+
+Use `--cores 2 --skew` to put four large keys on one shard worker and
+the same number of fields or members across 32 smaller keys on the other.
+Each side has 262,144 fields for hashes or 524,288 items for lists and
+sorted sets. This layout measures how much work overlaps while the
+second worker is still scanning.
+
+Use `--cores 2 --one-sided` to put all 32 collections (8,192 items each)
+in the first half of the shards, then repeat in the second half. Background
+strings span both halves. Add `--databases 1` to any layout to measure
+capture without the other, empty databases.
 
 `rdb_last_bgsave_status` and `LASTSAVE` report snapshots, as in Redis.
+
+`maxmemory` is measured without the records queued for the AOF writer
+(`mem_aof_buffer` in `INFO memory`) and without what is queued for replicas
+and the replication backlog, up to a cap of an eighth of `maxmemory` for the
+queues (64 MB at least; half of `maxmemory` under 128 MB). When more than
+that is queued, a write that finds memory over the limit is refused with OOM
+instead of evicting keys, until the AOF or the replicas catch up. The server
+logs the refusal naming the queues and the cap, and `oom_refused_queues_behind`
+in `INFO stats` counts these refusals.
 
 ## Online backup, and starting from one
 
@@ -348,7 +658,7 @@ kividb --preload-file rdb:/backups/n1/dump.kdb
 ```
 
 The target is loaded *instead of* the working directory's `dump.kdb` and
-`appendonly.aof`. A target that is missing or cannot be read is fatal: a
+`appendonly.aof`. A target that does not exist or cannot be read is fatal: a
 server asked to start from a backup does not start empty.
 
 Not in BASE: HNSW graphs (rebuilt in the background after loading). Search
@@ -359,21 +669,253 @@ and so are the function libraries.
 
 The snapshot reader accepts the older records; the writer emits these where
 there is something for them to carry (a stream with no idempotent producers
-is still written as before):
+is written in the form older releases read):
 
 | Record | Carries |
 |---|---|
-| stream, tag 13 | the stream as before, plus its idempotent-production state (`XADD … IDMP`): per producer, the remembered ids and the entries they map to, and the stream's `IDMP-DURATION` / `IDMP-MAXSIZE` |
-| time series, tag 14 | the series as before, plus its duplicate policy and its compaction rules |
-| probabilistic value, tag 40 | a kind (1: Bloom filter), the version of that kind's encoding, then the value: a Bloom filter's parameters and each layer's bytes |
+| stream, tag 13 | the stream, plus its idempotent-production state (`XADD … IDMP`): per producer, the remembered ids and the entries they map to, and the stream's `IDMP-DURATION` / `IDMP-MAXSIZE` |
+| time series, tag 14 | the series, plus its duplicate policy and its compaction rules |
+| time series, tag 17 | tag 14's series, then whether it is a compaction of another series (and which), then its `IGNORE` settings: the time and the value difference. Written only for a series with `IGNORE`; 1.2 refuses it |
+| probabilistic value, tag 40 | a kind (1: Bloom filter, 2: Count-min sketch, 3: Top-K, 4: Cuckoo filter, 5: t-digest), the version of that kind's encoding, then the value: a Bloom filter's parameters and each layer's bytes; a Count-min sketch's width, depth and count, then its counters; a Top-K sketch's k, width, depth, decay and generator, its buckets, then each kept item and its count; a Cuckoo filter's `CF.SCANDUMP` header, then each sub-filter's bytes; a t-digest's compression, counts and extremes, then its merged and unmerged centroids |
 | alias section (`KIVIAL1\0`) | `FT.ALIASADD` aliases, so that they survive a restart |
 | field options section (`KIVIFO1\0`) | each index's `STOPWORDS` and each field's options (`AS`, `SORTABLE`, `WEIGHT`, `SEPARATOR`, `CASESENSITIVE`, …), as the words `FT.CREATE` takes |
 | synonyms and dictionaries section (`KIVISD1\0`) | each index's synonym groups (`FT.SYNUPDATE`) and every dictionary (`FT.DICTADD`) |
 | function libraries section (`KIVIFN1\0`), written last | every library loaded with `FUNCTION LOAD`, as a `FUNCTION DUMP` payload, so that libraries survive a restart and reach a replica in a full sync. A build without Lua loads the rest of the snapshot and leaves them out |
+| document order section (`KIVIDO1\0`), after every other section | for each index with TAG, NUMERIC or TEXT fields, its documents' keys in the order they were written: the order `SORTBY` gives documents with equal values, and a query without `SORTBY` matches that score the same. A snapshot without it (1.2's) gives the documents the order of their keys; documents written after the snapshot, replayed from the AOF, come after those it lists, in the order of their writes |
 
 An older release stops reading at the first section it does not know, so
 these come after everything it does. A snapshot written by this version
-cannot be read by an older one once it contains any of these.
+cannot be read by an older one once it contains any of these, but for the
+document order section: an older release reads everything before it, and
+gives the documents its own order.
+
+## Compressed snapshots
+
+With `rdbcompression yes` (off by default in 1.3, so that a rollback to
+1.2 works), every snapshot is written
+compressed: `dump.kdb` (by `SAVE`, `BGSAVE`, a checkpoint of the AOF and the
+shutdown), the base of an online backup, and a full sync to a replica that
+reads it. The image is the plain one, byte for byte, cut into blocks of
+256 KiB, each compressed with zstd (level 1) or, if it does not shrink,
+stored as it is. Each block carries its length and a checksum (xxh3) of what
+it holds, and the file ends with a marker that gives the number of blocks
+and the length of the image. The file starts with `KIVIDBZ1`, the plain one
+with `KIVIDB01`.
+
+The blocks are compressed on up to two compression threads (the CPUs less
+one, started at the first compressed save and shared by every save), never
+on the threads that serve clients, and no more than a few blocks are in
+memory at once. The log line of each save gives the image's size, the
+size written and the ratio.
+
+Loading reads both forms, told apart by the first bytes, and a compressed
+one a block at a time. A compressed snapshot that is cut short anywhere,
+has no end marker, has a block whose checksum or length does not match, or
+has bytes after its end is refused as a whole, with the block named
+(`compressed snapshot: block 3 (at byte 524321) does not match its checksum:
+it is damaged`): it is never loaded in part. At startup that stops the
+server, and leaves its directory as it is, as for any snapshot that cannot be
+loaded.
+
+A full sync is compressed only for a replica that says it reads it (`REPLCONF
+capa kdb-blocks`, which this version's replicas send). A replica of 1.2 or
+earlier, or of Redis, is sent the plain image. A master with `rdbcompression
+no` sends the plain image to every replica.
+
+### Going back to 1.2
+
+With the default, `rdbcompression no`, there is nothing to do: 1.3 writes
+the plain snapshots 1.2 reads. After `rdbcompression yes`, KiviDB 1.2 and
+earlier refuse a compressed snapshot (`bad magic`) and do not start on it;
+nothing is changed on disk. To hand a snapshot to one:
+
+* `CONFIG SET rdbcompression no`, then `SAVE` (with the AOF on, this writes
+  the AOF's base plain too); or set `rdbcompression no` in the config file
+  before the last shutdown;
+* or convert the file, server running or not:
+
+```bash
+kividb kdb-decompress dump.kdb dump-plain.kdb   # what 1.2 reads
+kividb kdb-compress dump-plain.kdb dump.kdb     # and back
+```
+
+An online backup's BASE (`appendonly.aof.N.base.kdb`) is a snapshot like
+any other: taken by 1.3 with `rdbcompression yes`, 1.2 cannot
+restore it (`--preload-file aof:...` refuses it with `bad magic`). Convert
+the BASE with `kividb kdb-decompress` (and name the plain file in the
+manifest's place of the old one), or take the backup with `rdbcompression
+no` set.
+
+What the two tools check, before they write anything:
+
+* the input is read through as the server loads a snapshot: every key and
+  value parsed, every section after the databases, and for a compressed
+  one every block's length and checksum, its end marker and that nothing
+  follows it. An input the server would refuse is refused (exit 1, a
+  message saying why, no output file). The keys are not kept: memory stays
+  small whatever the file's size;
+* `kdb-compress` takes a plain snapshot only, `kdb-decompress` a compressed
+  one only; the other form is refused (a plain snapshot needs nothing to be
+  read by 1.2);
+* `kdb-compress` refuses a snapshot written by KiviDB 1.2.0 with the empty
+  key in a database before its last (#441): the server reads such a file
+  a second way to load it, which it does not do for a compressed snapshot.
+  Start a server on it and `SAVE`, then compress what it writes;
+* what is written is read through again the same way before it is put in
+  place.
+
+The output goes through a temporary file beside it, synced, renamed into
+place, and its directory synced. An output that exists is not replaced
+(exit 1) unless `--force` comes before the files (`kividb kdb-decompress
+--force <in> <out>`). The tools start no server and need no shell
+(`["kividb", "kdb-decompress", ...]`).
+
+## The cluster's nodes.conf
+
+In cluster mode a node keeps what it knows of the cluster in
+`cluster-config-file` (`nodes.conf` in `dir`): its own id, every member's id,
+address, hostname, role and shard, who owns which slots, and the epochs. The
+format is Redis's, one line a node and a last `vars` line.
+
+**When it is saved.** On every change of topology: a member learnt or
+forgotten, a role, an address, slots, an epoch, a vote. Changes a command
+makes (`ADDSLOTS`, `REPLICATE`, `FORGET`, `SAVECONFIG`, ...) are saved
+before the command is answered, and a vote before it is sent. Changes
+learnt from the bus are saved on a thread of their own as they are learnt
+(those of 100 ms in one save, so that a cluster being formed does not keep
+its disk busy), except a node met by `CLUSTER MEET`: both ends of the handshake save the
+other before they show it as a member, and the receiving end before it
+answers. So once the node you sent `CLUSTER MEET` to lists the new node in
+`CLUSTER NODES` without the `handshake` flag, both have it on disk. Nodes
+met at the same time are saved together, in one write. The other members
+learn it by gossip, within a few heartbeats, and save it then. A node also
+saves the file at the start of a shutdown.
+
+If the file cannot be saved (a full or read-only disk), the node logs it
+once, as an error, until a save works again. Meanwhile it makes no node
+met a member and does not answer its MEET (the end that sent it tries again,
+for up to two minutes, and again whenever the other end calls on it within
+the hour after), and it casts no vote. A replica that wins an election saves
+its promotion before it announces it, waiting for the save up to a second.
+One not saved by then (a slow disk, a failed save) takes over all the same
+(the cluster has agreed to it), and the promotion is saved in the
+background, made again every second until the save works.
+
+A node stopped before that save was done starts again from the file of
+before: a replica of the old master. It completes the promotion from what
+the masters report: a master that holds it as the owner of slots says so in
+its answers to its heartbeats, with the config epoch and the number of
+masters that own slots in its view. Once a majority of the masters that own
+slots (of the greater of that number and its own count) say it owns every
+slot of its old master at a config epoch newer than any it knows for those
+slots, it completes the promotion at that epoch, within a heartbeat or two
+of starting: it takes exactly those slots, saves the promotion as above, and
+serves them with the dataset it has. With the AOF on, that is everything it
+had acknowledged. Without it (and no snapshot from a clean shutdown), the
+node serves none of them until a replica that holds them takes over or its
+replicas answer that they hold nothing either, as a master back without its
+dataset does; with no replica, it serves what it has. A node that starts as
+a replica begins its first sync once enough of the masters have answered
+that it is not to complete a promotion (with three masters, two of them), or
+a node timeout after it started, and not at all when it is to complete one.
+It does not take the slots if another node owns them at a newer epoch (a
+replica elected since, a `CLUSTER FAILOVER TAKEOVER`): it follows that one.
+A master that voted for another replica to replace the node says nothing of
+it while that election may still be won. Nodes of 1.2 among the masters say
+nothing of it, so the majority has to be made of masters of a later release.
+
+A filesystem that cannot sync a directory at all (some FUSE, CIFS and 9p
+mounts answer `EINVAL` or `ENOTSUP`) does not fail the save: the node warns
+once, and the rename is as durable as that filesystem makes it.
+
+**A cluster stopped whole.** A member that at least one node has in its
+`nodes.conf` is a member again after the cluster restarts: that node tells
+the others of it by gossip, and the member, from the addresses in its own
+file, finds the rest. One that no node has (a node killed before it ever
+showed it) is not: a node that is not a member cannot join by sending
+heartbeats. It has to be met again with `CLUSTER MEET`, as in Redis. That
+rule keeps a process that can reach the bus port from making itself a
+member. A tool that adds nodes and then may restart the whole cluster
+(an operator, a script) should wait until the node it sent `CLUSTER MEET` to
+lists the new node without `handshake`; to have every member save it, wait
+until each one lists it, and send each `CLUSTER SAVECONFIG`.
+
+**How it is written.** To a temporary file beside it
+(`nodes.conf.tmp-<n>`), synced, put in place of it, and the directory
+synced: a crash at any moment leaves the old file or the new one, never
+part of one. nodes.conf itself is never written over in place. On Linux the
+file a save puts out of place is kept as a spare (`nodes.conf.spare-<n>`,
+two at most) once the directory is synced, when it is not nodes.conf
+on disk either, and a later save writes over it: renamed to that save's
+temporary file, written, its data synced (`fdatasync`), exchanged with
+nodes.conf (`renameat2` with `RENAME_EXCHANGE`, as atomic as a rename), and
+the directory synced. A spare's blocks are allocated already, so syncing
+its data needs no commit of the filesystem's journal: a save costs one
+commit (the directory's) where a new file costs two. A symbolic or hard
+link to nodes.conf is never written through: put out of place, it is
+removed. On a filesystem that cannot exchange two files or sync a
+directory, and on other systems, every save writes a new file. On Linux it
+is written past the page cache, padded with blank lines to a multiple of
+4 KiB. Temporary files and spares are removed at startup. The one
+exception is the takeover at the end of a slot
+migration's handover, which does not wait for the sync while client writes
+are paused: a power failure in the moment after it can leave the file
+incomplete.
+
+**Failover needs a disk that syncs it quickly.** A master saves its vote,
+synced, before it sends it, and a replica its promotion, so a failover
+waits on several saves, each two syncs of the disk (the file's data and
+the directory). A candidate counts a vote for as long as its election lives,
+10 seconds, and then stands again at a new epoch: a vote whose save takes
+longer than that is never counted, and the failover does not complete.
+Measured on an Azure D4s_v5, ext4 on a volume that delays every write:
+with writes taking 200 ms, a save took 2.1-2.3 s and a failover of a master
+4.5-6.0 s (the promotion announced after its 1 s wait, its save still under
+way); with writes taking 1 s, a save took 8-13 s and no failover completed
+in 330 s. On the VM's own disk a save takes about 20 ms and a failover
+3.5-4.1 s.
+A volume on which a save of nodes.conf takes more than a few seconds is too
+slow for a cluster to fail over: give the cluster file a disk that syncs a
+small file in well under a second.
+
+**A file cut short is refused.** A `nodes.conf` that does not end with its
+`vars` line stops the node at startup with `cluster config file
+'nodes.conf' is unreadable: nodes.conf is incomplete ...`, and the file is
+left as it is: such a file may lack members, slots and the epochs. Restore
+the file from a backup; if there is none, remove it and add the node to the
+cluster again as a new one.
+
+An empty `nodes.conf` (zero bytes) is refused too (`nodes.conf is empty`).
+Redis takes an empty file for a new node. To start a node
+afresh, with a new id, delete the file rather than emptying it.
+
+**The shard id.** Each node's line keeps its shard id after its address and
+hostname, as Redis writes it: `ip:port@cport,<hostname>,shard-id=<id>`
+(#563). A shard keeps its id across a failover. A release before 1.3.0 that
+reads the file takes `<hostname>,shard-id=<id>` for the hostname until each
+peer's next heartbeat says its own.
+
+**Files beside it.** Two more files sit next to `nodes.conf`, written, and
+synced, before each save puts `nodes.conf` in place:
+
+* `<cluster-config-file>.came-at` holds, for each slot, the epoch of the
+  claim that gave the slot to its owner. When a replica asks for a master's
+  vote, the master refuses it if the replica claims a slot of its master at
+  an older epoch than the slot came to that master at. A file is kept in two
+  copies, each save writing over the older one in place. A master that starts
+  without it takes each slot to have come at its owner's config epoch.
+* `<cluster-config-file>.not-held` holds the epoch at which a replica claims
+  the slots it does not hold, and is read back at startup.
+
+`CLUSTER FAILOVER TAKEOVER` takes the master's slots without asking the other
+masters; use `FORCE` where the vote should decide.
+
+**Keys outside database 0.** A cluster node that finds keys outside database
+0 in its snapshot, an RDB file or its AOF exits at startup with `can't have
+keys in a DB different than DB 0 when in Cluster mode`, as Redis does, and
+leaves its files as they are. Start it once without `cluster-enabled`, move
+those keys into database 0 (`MOVE key 0`) or `FLUSHDB` them, `SAVE` (or
+`BGREWRITEAOF` with the AOF on), and start it as a cluster node again.
 
 ## When a write is acknowledged
 
@@ -394,8 +936,8 @@ sync. A reply waits for its sync however long the disk takes (the 5-second
 limit below does not apply), `aof-ack-after-write no` has no effect, and a
 write or sync that fails stops the server, as in Redis. Before 1.2.1
 `always` was accepted and had no effect. A replica takes no writes of its
-own: it syncs its master's stream once a second, whatever `appendfsync`
-says.
+own: it syncs its master's stream once a second, and with `always` also
+before each acknowledgement it sends its master (see below).
 
 A reply waits at most 5 seconds for its records. Only if the disk falls
 more than 5 seconds behind (a disk slower than the writes it is given, or
@@ -410,15 +952,82 @@ rather than a small standard one), or write less to it.
 A checkpoint does not hold writes back while it waits for the disk: its
 snapshot goes to the disk a few megabytes at a time rather than all at once
 when it is synced, and the old log is synced after it is turned over, not
-with the log locked. Before 1.2.0 the checkpoint after a bulk load stalled
-writes for seconds at a time on a slow cloud disk (#243).
+with the log locked, so writes are not held back for seconds at a time by a
+slow cloud disk after a bulk load (#243).
 
 The wait costs writes: on a 16-core server, 20-28% of `SET`s a second with
 50 clients, with or without pipelining, and under 10% with one client.
 `aof-ack-after-write no` (in the config file, or `CONFIG SET` at run time)
-acknowledges a write once its record is queued, as before 1.2, at full
+acknowledges a write once its record is queued, as 1.1 does, at full
 speed, and a killed process can lose the last few acknowledged writes. The
 default is `yes`.
+
+### A replica's acknowledgement
+
+A replica acknowledges how far it has taken its master's stream with
+`REPLCONF ACK <offset>`: after each batch it applies, in answer to a
+`REPLCONF GETACK` in the stream, and once a second besides. The master's
+`WAIT`, and a shutdown that waits for its replicas, compare the offset with
+the one they wait for. A replica that comes back, by a partial resync or a
+full sync, counts for them only once an acknowledgement of its own reaches
+that offset: the master takes neither the offset it continues from nor the
+one a full sync announces as acknowledged. A replica is counted once, by
+the newest of its links (its run id, `REPLCONF run-id`, and its
+listening port tell its links apart from other replicas'). `min-replicas-to-write` counts a replica by
+the time
+of its last acknowledgement (`min-replicas-max-lag`), whatever offset it
+carries. What the offset means follows the replica's own settings:
+
+| Replica's settings | A replica acknowledges an offset once |
+| --- | --- |
+| AOF off | it has applied the stream up to it |
+| `appendfsync always` (whatever `aof-ack-after-write` says) | its AOF holds the records up to it, synced to disk |
+| `appendfsync everysec` or `no`, `aof-ack-after-write yes` (the default) | its AOF holds the records up to it, written to the file |
+| `appendfsync everysec` or `no`, `aof-ack-after-write no` | it has applied the stream up to it |
+
+A replica with `appendfsync always` or `aof-ack-after-write yes`
+acknowledges an offset once its AOF holds the records up to it. It goes on
+applying the stream while its AOF writer writes them, so what it
+acknowledges can be a few milliseconds behind what it has applied (and
+what it serves to reads). Its AOF writer is asked for one write (and, with
+`always`, one sync) at a time, which covers everything applied up to then.
+An acknowledgement waits for its records however long the disk takes: the
+5-second limit on a reply's wait does not apply to it, and while the disk
+is behind, the replica's heartbeat acknowledgements carry the last offset
+its AOF holds. The first acknowledgement after a full sync is sent once the
+AOF the replica rebased onto the dataset is written; after a partial
+resync, the replica first acknowledges the offset its AOF was known to hold
+when the link went down, if the master continues the same stream (its
+replication id) and, under `always`, that offset was proven by a sync. That
+offset is kept in memory only: after a restart the replica waits for its
+AOF. With nothing proven, a replica continued by a partial resync
+acknowledges offset 0 until it has more: it counts for no `WAIT`, and keeps
+the master from letting the replica go after `repl-timeout`. While its AOF
+does not describe its dataset, a replica acknowledges nothing new: from
+`CONFIG SET appendonly yes` until that command's rewrite is done, and, if
+the rebase onto a full sync fails, until a rewrite (`BGREWRITEAOF`, or an
+automatic one) succeeds; a replica in that state after a full sync is not
+online for its master until then. So with these
+settings, `WAIT 1` returning 1 means the replica's AOF has the write, and
+the replica keeps it if its process is killed (with `always`, if it loses
+power too).
+
+What it costs, measured on a 4-vCPU Azure VM (`Standard_D4s_v5`) with the
+master's AOF and the replica's each on a premium SSD of its own (P10), one
+replica, the same settings on both nodes, 50 connections writing 100-byte
+values (pipeline 4) and one more doing `SET` then `WAIT 1`:
+
+| Settings | Master `SET`s a second | `WAIT 1` p50 / p99 |
+| --- | --- | --- |
+| `appendfsync always` | about 26,000 | 12.0-12.1 / 18.3-18.9 ms |
+| `everysec`, `aof-ack-after-write yes` | about 270,000 | 1.65-1.74 / 5.0-5.5 ms |
+
+Under `always` a `WAIT 1` includes one sync of the replica's AOF, about
+5 ms of the 12 here; the master's own rate is set by its own syncs. A replica
+whose AOF shares a disk with its master's takes part of that disk's syncs a
+second from the master. Under `everysec` the acknowledgement trails what the
+replica has applied by about one write of its AOF (p99 of 135-141 KB of
+stream in this run).
 
 ## Verifying
 

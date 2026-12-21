@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // Quantized vector sets through restarts, AOF, replicas and old snapshots.
 
 // The ignored tests need `KIVIDB_1_2_BIN`: a KiviDB 1.2 release binary.
@@ -7,8 +8,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+mod common;
+use common::{restart_verified, start_verified};
 
 // ── RESP client ───────────────────────────────────────────────────────────────
 
@@ -79,7 +82,23 @@ impl Conn {
         }
     }
 
+    /// One command. A server that answers `LOADING` (its dataset or indexes
+    /// are still being loaded after a start or restart) did not run it, so it
+    /// is asked again, for at most 10 seconds.
     fn cmd<A: AsRef<str>>(&mut self, args: &[A]) -> V {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = self.cmd_once(args);
+            match &reply {
+                V::Err(e) if e.starts_with("LOADING") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => return reply,
+            }
+        }
+    }
+
+    fn cmd_once<A: AsRef<str>>(&mut self, args: &[A]) -> V {
         let mut buf = format!("*{}\r\n", args.len()).into_bytes();
         for a in args {
             let a = a.as_ref();
@@ -91,7 +110,21 @@ impl Conn {
         self.read()
     }
 
+    /// `cmd` for arguments that are not text.
     fn cmd_bytes(&mut self, args: &[&[u8]]) -> V {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = self.cmd_bytes_once(args);
+            match &reply {
+                V::Err(e) if e.starts_with("LOADING") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => return reply,
+            }
+        }
+    }
+
+    fn cmd_bytes_once(&mut self, args: &[&[u8]]) -> V {
         self.writer.write_all(&encode(args)).unwrap();
         self.read()
     }
@@ -150,30 +183,6 @@ impl Conn {
 }
 
 // ── Server fixture ────────────────────────────────────────────────────────────
-
-fn port_is_free(port: u16) -> bool {
-    let Ok(probe) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None) else {
-        return false;
-    };
-    #[cfg(unix)]
-    let _ = probe.set_reuse_address(true);
-    probe
-        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
-        .is_ok()
-}
-
-fn free_port() -> u16 {
-    use std::sync::atomic::AtomicU16;
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let step = NEXT.fetch_add(1, Ordering::Relaxed);
-        let from = (std::process::id() as u16).wrapping_mul(43);
-        let port = 10_000 + from.wrapping_add(step) % 20_000;
-        if port_is_free(port) {
-            return port;
-        }
-    }
-}
 
 fn spawn(bin: &Path, dir: &Path, port: u16, extra: &[String], env: &[(&str, &str)]) -> Child {
     let log = std::fs::OpenOptions::new()
@@ -261,11 +270,11 @@ impl Server {
     }
 
     fn start_with(bin: PathBuf, tmp: tempfile::TempDir, extra: &[&str], hides: bool) -> Self {
-        let port = free_port();
         let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
         let dir = tmp.path().to_path_buf();
         let env: &[(&str, &str)] = if hides { &HIDE } else { &[] };
-        let child = spawn(&bin, &dir, port, &args, env);
+        // Verified to be the process started: see tests/common/mod.rs.
+        let (child, port) = start_verified(|port| spawn(&bin, &dir, port, &args, env));
         let mut server = Server {
             port,
             dir,
@@ -310,7 +319,16 @@ impl Server {
     fn restart(&mut self) {
         // Else the new process cannot bind, and the old one answers.
         assert!(self.child.try_wait().unwrap().is_some(), "still running");
-        self.child = spawn(&self.bin, &self.dir, self.port, &self.args, self.env());
+        // On the same port if it is still free, and on another if a test of
+        // another process has taken it in the gap (the data directory is what
+        // matters): `self.port` is the one it is on.
+        let env = self.env();
+        let (child, port, _) = restart_verified(
+            |port| spawn(&self.bin, &self.dir, port, &self.args, env),
+            self.port,
+        );
+        self.child = child;
+        self.port = port;
         self.wait_up();
     }
 
@@ -396,10 +414,18 @@ fn wait_until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn wait_caught_up(master: &mut Conn, replica: &mut Conn) {
+/// The replica has finished its first sync. What the master wrote before
+/// that comes in its snapshot, which keeps a vector set as it is stored
+/// (`Q8` stays int8); only what is streamed after is stripped of options. A
+/// test of the stripping writes after this, never before.
+fn wait_linked(replica: &mut Conn) {
     wait_until("the replica's link to come up", 30, || {
         replica.info("replication", "master_link_status") == "up"
     });
+}
+
+fn wait_caught_up(master: &mut Conn, replica: &mut Conn) {
+    wait_linked(replica);
     wait_until("the replica to catch up", 60, || {
         let offset = master.info("replication", "master_repl_offset");
         replica.info("replication", "slave_repl_offset") == offset
@@ -481,7 +507,7 @@ fn capture(c: &mut Conn) -> Snapshot {
         usage: vec![],
     };
     for (key, _, _) in SETS {
-        s.info.push(c.cmd(&["VINFO", key]));
+        s.info.push(stable_vinfo(c, key));
         s.usage
             .push(c.cmd(&["MEMORY", "USAGE", key, "SAMPLES", "0"]).i());
         s.sim
@@ -516,12 +542,25 @@ fn assert_same(a: &Snapshot, b: &Snapshot, what: &str) {
     assert_eq!(a.usage, b.usage, "{what}: MEMORY USAGE");
 }
 
+/// `VINFO` less `vset-uid`, which numbers the sets a process has made: a
+/// restart or another node numbers them otherwise.
+fn stable_vinfo(c: &mut Conn, key: &str) -> V {
+    let info = c.cmd(&["VINFO", key]);
+    let V::Arr(items) = info else { return info };
+    let kept = items
+        .chunks(2)
+        .filter(|p| !matches!(&p[0], V::Str(s) if s == "vset-uid"))
+        .flat_map(|p| p.to_vec())
+        .collect();
+    V::Arr(kept)
+}
+
 fn quant_type(c: &mut Conn, key: &str) -> String {
     let info = c.cmd(&["VINFO", key]);
     let info = info.arr();
     let at = info
         .iter()
-        .position(|v| matches!(v, V::Bulk(b) if b == b"quant-type"))
+        .position(|v| matches!(v, V::Bulk(_) | V::Str(_)) && v.s() == "quant-type")
         .expect("quant-type");
     info[at + 1].s()
 }
@@ -795,7 +834,11 @@ fn aof_records(log: &[u8]) -> Vec<Vec<String>> {
             args.push(String::from_utf8_lossy(arg).into_owned());
             at += len + 2;
         }
-        out.push(args);
+        // Where the old log ended, at the start of a turn-over's new log:
+        // no write.
+        if args.first().map(String::as_str) != Some("KIVIDB.AOF-OLD-LOG-END") {
+            out.push(args);
+        }
     }
     out
 }
@@ -1074,7 +1117,8 @@ fn aof_rewrite_keeps_each_set_as_stored() {
     for round in 0..3 {
         rewrite(&mut c);
         assert!(aof_of(&server).is_empty(), "round {round}");
-        assert!(size(&server) <= 16, "round {round}: {}", size(&server));
+        // The header, and the record of where the old log ended.
+        assert!(size(&server) <= 16 + 83, "round {round}: {}", size(&server));
         server.kill();
         server.restart();
         c = server.conn();
@@ -1201,7 +1245,7 @@ fn assert_matches_old(old: &mut Conn, r: &mut Conn, prefixes: &[&str], what: &st
 /// Two 1.3 nodes keep the same bytes, scores and sizes.
 fn assert_same_sets(a: &mut Conn, b: &mut Conn, prefixes: &[&str], what: &str) {
     for key in keys(prefixes) {
-        assert_eq!(a.cmd(&["VINFO", &key]), b.cmd(&["VINFO", &key]), "{what}");
+        assert_eq!(stable_vinfo(a, &key), stable_vinfo(b, &key), "{what}");
         let usage = |c: &mut Conn| c.cmd(&["MEMORY", "USAGE", &key, "SAMPLES", "0"]);
         assert_eq!(usage(a), usage(b), "{what}: {key}");
         let mut names: Vec<String> = a
@@ -1270,7 +1314,6 @@ fn replicas_of_1_2_match_it_through_promotion() {
     assert_same_sets(&mut c1, &mut c2, &["s", "u", "w"], "R1 continued, R2");
 
     // KiviDB does not chain replicas: R2 under R1 is refused.
-    let r1port = r1.port.to_string();
     let mut probe = Conn::connect(r1.port);
     let refused = probe.cmd(&["PSYNC", "?", "-1"]);
     assert!(
@@ -1327,6 +1370,8 @@ fn replicas_of_1_2_match_it_through_promotion() {
         c1.info_opt("server", "kividb_vset_quantization").as_deref(),
         Some("1")
     );
+    // R1's port as it is now: a restart can have moved it.
+    let r1port = r1.port.to_string();
     let bin = r2.bin.clone();
     r2.restart_as(bin, &["--aof", "--replicaof", "127.0.0.1", &r1port]);
     let mut c2 = r2.conn();
@@ -1515,6 +1560,7 @@ fn a_backup_on_a_stripping_replica_is_f32() {
     let mut m = old.conn();
     let replica = Server::start(&["--replicaof", "127.0.0.1", &old.port.to_string()]);
     let mut r = replica.conn();
+    wait_linked(&mut r);
     write_to_old(&mut m, 0, "s");
     wait_caught_up(&mut m, &mut r);
     assert!(!r.cmd(&["BACKUP", "START"]).is_err());
@@ -1622,6 +1668,9 @@ fn promotion_does_not_pass_on_stripped_options() {
     let mut r2 = Server::start(&["--replicaof", "127.0.0.1", &mport]);
     let r3 = Server::start(&["--replicaof", "127.0.0.1", &mport]);
     let (mut c1, mut c2, mut c3) = (r1.conn(), r2.conn(), r3.conn());
+    for c in [&mut c1, &mut c2, &mut c3] {
+        wait_linked(c);
+    }
     write_to_old(&mut m, 0, "s");
     for c in [&mut c1, &mut c2, &mut c3] {
         wait_caught_up(&mut m, c);
@@ -1643,7 +1692,12 @@ fn promotion_does_not_pass_on_stripped_options() {
     let mut c2 = r2.conn();
     wait_caught_up(&mut c1, &mut c2);
     assert_eq!(c1.info("stats", "sync_full"), "1", "{}", r1.log());
-    assert!(r1.log().contains("syncing it in full"), "{}", r1.log());
+    assert!(
+        r1.log()
+            .contains("holds a VADD whose quantization an older master ignored"),
+        "{}",
+        r1.log()
+    );
     for c in [&mut c2, &mut c3] {
         assert_same_sets(&mut c1, c, &["s", "t"], "under the promoted R1");
         for n in 0..OPTIONS.len() {
@@ -2003,6 +2057,210 @@ fn migrate_reports_a_wrong_length_element() {
     assert_eq!(s.cmd(&["EXISTS", "good"]).i(), 0);
     assert_eq!(t.cmd(&["VCARD", "good"]).i(), 3);
     assert_eq!(floats(&t.cmd(&["VEMB", "good", "c"])), [7.0, 8.0, 9.0]);
+}
+
+fn dump(c: &mut Conn, key: &str) -> Vec<u8> {
+    match c.cmd(&["DUMP", key]) {
+        V::Bulk(payload) => payload,
+        other => panic!("DUMP {key}: {other:?}"),
+    }
+}
+
+/// `DUMP` and `RESTORE` keep every set whole: its quantization, metric,
+/// dimension, every element's stored vector and attributes (#722). A
+/// `NOQUANT` set's choice is not kept, as through a reload.
+#[test]
+fn dump_restore_keeps_each_quantization() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    populate(&mut c);
+    let before = capture(&mut c);
+    let payloads: Vec<Vec<u8>> = SETS.iter().map(|(key, _, _)| dump(&mut c, key)).collect();
+    for ((key, _, _), payload) in SETS.iter().zip(&payloads) {
+        assert_eq!(c.cmd(&["DEL", key]).i(), 1);
+        let r = c.cmd_bytes(&[b"RESTORE", key.as_bytes(), b"0", payload]);
+        assert_eq!(r, V::Str("OK".into()), "{key}");
+        assert_eq!(c.cmd(&["PTTL", key]).i(), -1, "{key}");
+    }
+    assert_same(&capture(&mut c), &before, "RESTORE");
+    check_types(&mut c);
+    check_rules_with(&mut c, false);
+
+    // With a time to live, relative and absolute.
+    let q8 = &payloads[0];
+    let r = c.cmd_bytes(&[b"RESTORE", b"ttl", b"100000", q8]);
+    assert_eq!(r, V::Str("OK".into()));
+    let pttl = c.cmd(&["PTTL", "ttl"]).i();
+    assert!((90_000..=100_000).contains(&pttl), "{pttl}");
+    let at = (std::time::SystemTime::now() + Duration::from_secs(300))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .to_string();
+    let r = c.cmd_bytes(&[b"RESTORE", b"abs", at.as_bytes(), q8, b"ABSTTL"]);
+    assert_eq!(r, V::Str("OK".into()));
+    assert_eq!(c.cmd(&["PEXPIRETIME", "abs"]).i().to_string(), at);
+    // An absolute time already past: nothing is left.
+    let r = c.cmd_bytes(&[b"RESTORE", b"past", b"1", q8, b"ABSTTL"]);
+    assert_eq!(r, V::Str("OK".into()));
+    assert_eq!(c.cmd(&["EXISTS", "past"]).i(), 0);
+    // IDLETIME and FREQ are taken.
+    for (option, value) in [("IDLETIME", "1000"), ("FREQ", "5")] {
+        let args: [&[u8]; 7] = [
+            b"RESTORE",
+            b"opt",
+            b"0",
+            q8,
+            b"REPLACE",
+            option.as_bytes(),
+            value.as_bytes(),
+        ];
+        let opts = (option, value);
+        assert_eq!(c.cmd_bytes(&args), V::Str("OK".into()), "{opts:?}");
+        assert_eq!(quant_type(&mut c, "opt"), "int8");
+    }
+
+    // Over another key: refused, then replaced with REPLACE.
+    c.cmd(&["SET", "taken", "x"]);
+    let bin = &payloads[1];
+    let r = c.cmd_bytes(&[b"RESTORE", b"taken", b"0", bin]);
+    assert!(r.s().starts_with("BUSYKEY"), "{r:?}");
+    assert_eq!(c.cmd(&["GET", "taken"]).s(), "x");
+    let r = c.cmd_bytes(&[b"RESTORE", b"taken", b"0", bin, b"REPLACE"]);
+    assert_eq!(r, V::Str("OK".into()));
+    assert_eq!(quant_type(&mut c, "taken"), "bin");
+    assert_eq!(
+        c.cmd(&["VEMB", "taken", "e5", "RAW"]),
+        c.cmd(&["VEMB", "vbin", "e5", "RAW"])
+    );
+}
+
+/// `MIGRATE` between two nodes moves each set whole, with its time to live,
+/// and the Q8 and BIN sets keep refusing other quantizations there (#722).
+#[test]
+fn migrate_keeps_each_quantization() {
+    let source = Server::start(&[]);
+    let target = Server::start(&[]);
+    let (mut s, mut t) = (source.conn(), target.conn());
+    populate(&mut s);
+    assert_eq!(s.cmd(&["PEXPIRE", "vq8", "500000"]).i(), 1);
+    let before = capture(&mut s);
+    let port = target.port.to_string();
+    let mut args = vec!["MIGRATE", "127.0.0.1", &port, "", "0", "5000", "KEYS"];
+    args.extend(SETS.iter().map(|(key, _, _)| *key));
+    assert_eq!(s.cmd(&args), V::Str("OK".into()));
+    for (key, _, _) in SETS {
+        assert_eq!(s.cmd(&["EXISTS", key]).i(), 0, "{key}");
+    }
+    assert_same(&capture(&mut t), &before, "MIGRATE");
+    let pttl = t.cmd(&["PTTL", "vq8"]).i();
+    assert!((400_000..=500_000).contains(&pttl), "{pttl}");
+    assert_eq!(t.cmd(&["PTTL", "vbin"]).i(), -1);
+    check_types(&mut t);
+    check_rules_with(&mut t, false);
+
+    // And back, with COPY and REPLACE: the same on both.
+    let port = source.port.to_string();
+    let mut args = vec![
+        "MIGRATE",
+        "127.0.0.1",
+        &port,
+        "",
+        "0",
+        "5000",
+        "COPY",
+        "REPLACE",
+        "KEYS",
+    ];
+    args.extend(SETS.iter().map(|(key, _, _)| *key));
+    assert_eq!(t.cmd(&args), V::Str("OK".into()));
+    assert_same(&capture(&mut s), &before, "MIGRATE back");
+    assert_same(&capture(&mut t), &before, "MIGRATE COPY");
+}
+
+/// A payload this version cannot read is refused whole, and leaves the key
+/// it was to replace as it was: a set of a quantization from a newer
+/// version, a value of a type from one, and a payload cut short.
+#[test]
+fn restore_refuses_what_it_cannot_read() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    populate(&mut c);
+    let payload = dump(&mut c, "vq8");
+    // The set's tag, dimension (768), metric and quantization.
+    let at = payload
+        .windows(7)
+        .position(|w| w == [16, 0, 3, 0, 0, 0, 1])
+        .expect("the Q8 set's header");
+    let reseal = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut data = payload[..payload.len() - 10].to_vec();
+        edit(&mut data);
+        let crc = kividb::snapshot::crc64_digest(&data);
+        data.extend_from_slice(&payload[payload.len() - 10..payload.len() - 8]);
+        data.extend_from_slice(&crc.to_le_bytes());
+        data
+    };
+    let bad_data = V::Err("ERR Bad data format".into());
+    let checksum = V::Err("ERR DUMP payload version or checksum are wrong".into());
+    let before = capture(&mut c);
+    for (what, bad, says) in [
+        ("quantization", reseal(&|d| d[at + 6] = 9), &bad_data),
+        ("type", reseal(&|d| d[at] = 0xee), &bad_data),
+        ("cut", reseal(&|d| d.truncate(d.len() / 2)), &bad_data),
+        ("trailer", payload[..payload.len() - 3].to_vec(), &checksum),
+    ] {
+        let r = c.cmd_bytes(&[b"RESTORE", b"new", b"0", &bad]);
+        assert_eq!(&r, says, "{what}");
+        assert_eq!(c.cmd(&["EXISTS", "new"]).i(), 0, "{what}");
+        let r = c.cmd_bytes(&[b"RESTORE", b"vq8", b"0", &bad, b"REPLACE"]);
+        assert_eq!(&r, says, "{what} over a set");
+    }
+    assert_same(&capture(&mut c), &before, "refused RESTOREs");
+}
+
+/// A 1.2 node restores a payload of an f32 set, `NOQUANT` too, so a slot
+/// migration in a rolling upgrade goes through; one of a Q8 or BIN set it
+/// refuses whole, with "Bad data format".
+#[test]
+#[ignore = "needs a 1.2 binary in KIVIDB_1_2_BIN"]
+fn a_1_2_node_restores_f32_sets_and_refuses_quantized_ones() {
+    let new = Server::start(&[]);
+    let old = Server::start_bin(old_bin(), tempfile::tempdir().unwrap(), &[]);
+    let (mut n, mut o) = (new.conn(), old.conn());
+    populate(&mut n);
+    for (key, opt, _) in SETS {
+        let payload = dump(&mut n, key);
+        let r = o.cmd_bytes(&[b"RESTORE", key.as_bytes(), b"0", &payload]);
+        if opt.is_empty() || opt == "NOQUANT" {
+            assert_eq!(r, V::Str("OK".into()), "{key}");
+            // 1.2 prints each component with fewer digits: the same f32.
+            let as_f32 =
+                |reply: &V| -> Vec<f32> { floats(reply).into_iter().map(|x| x as f32).collect() };
+            assert_eq!(
+                as_f32(&o.cmd(&["VEMB", key, "e4"])),
+                as_f32(&n.cmd(&["VEMB", key, "e4"]))
+            );
+            assert_eq!(o.cmd(&["VCARD", key]).i(), 20);
+        } else {
+            assert_eq!(r, V::Err("ERR Bad data format".into()), "{key}");
+            assert_eq!(o.cmd(&["EXISTS", key]).i(), 0, "{key}");
+        }
+    }
+    // MIGRATE to it moves a NOQUANT set; a Q8 one it refuses, and the set
+    // stays where it was.
+    let port = old.port.to_string();
+    assert_eq!(o.cmd(&["DEL", "vnoquant"]).i(), 1);
+    let r = n.cmd(&["MIGRATE", "127.0.0.1", &port, "vnoquant", "0", "5000"]);
+    assert_eq!(r, V::Str("OK".into()));
+    assert_eq!(n.cmd(&["EXISTS", "vnoquant"]).i(), 0);
+    assert_eq!(o.cmd(&["VCARD", "vnoquant"]).i(), 20);
+    let r = n.cmd(&["MIGRATE", "127.0.0.1", &port, "vq8", "0", "5000"]);
+    assert_eq!(
+        r,
+        V::Err("ERR Target instance replied with error: ERR Bad data format".into())
+    );
+    assert_eq!(n.cmd(&["VCARD", "vq8"]).i(), 20);
+    assert_eq!(o.cmd(&["EXISTS", "vq8"]).i(), 0);
 }
 
 /// 1.2 loads every f32 set, NOQUANT too, and refuses Q8 and BIN whole.
@@ -2465,4 +2723,513 @@ fn snapshot_reload_then_delete_releases_memory() {
     c.cmd(&["DEL", "k"]);
     let want = loaded - 2000 * 768;
     released(&mut c, want, 256 * 1024, "DEL after load");
+}
+
+/// Every file of `dir` and what it holds, but the log and the lock, which a
+/// start that is refused may touch.
+fn data_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().into_owned();
+            (e.path().is_file() && name != "server.log" && name != "kividb.lock")
+                .then(|| (name, std::fs::read(e.path()).unwrap()))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// `kividb kdb-decompress --force <in> <out>`.
+fn decompress(input: &Path, output: &Path) {
+    let out = Command::new(this_bin())
+        .args(["kdb-decompress", "--force"])
+        .arg(input)
+        .arg(output)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// With compression turned on (`rdbcompression yes`, opt-in in 1.3, #879):
+/// 1.2 refuses what this build writes, a rewritten log's base and a
+/// backup's BASE, cleanly (`bad magic`, a non-zero exit, the files as they
+/// were); after `rdbcompression no` and a rewrite, or converted with
+/// `kividb kdb-decompress`, 1.2 loads them.
+#[test]
+#[ignore = "needs a 1.2 binary in KIVIDB_1_2_BIN"]
+fn compressed_snapshots_are_refused_by_1_2_and_handed_back_plain() {
+    let old = old_bin();
+    let compressed = ["--aof", "--rdbcompression", "yes"];
+    let mut server = Server::start(&compressed);
+    let mut c = server.conn();
+    assert_eq!(vadd(&mut c, "f", &V3, "a", &["NOQUANT"]), V::Int(1));
+    rewrite(&mut c);
+    assert_eq!(vadd(&mut c, "g", &V3, "a", &["NOQUANT"]), V::Int(1));
+    server.kill();
+    let dump = server.dir.join("dump.kdb");
+    assert!(std::fs::read(&dump).unwrap().starts_with(b"KIVIDBZ1"));
+
+    // Refused, cleanly.
+    let before = data_files(&server.dir);
+    let status = server
+        .try_restart_as(old.clone(), &["--aof"])
+        .unwrap_or_else(|| panic!("1.2 started on a compressed base:\n{}", server.log()));
+    assert!(!status.success());
+    assert!(server.log().contains("bad magic"), "{}", server.log());
+    assert!(data_files(&server.dir) == before, "1.2 changed the files");
+
+    // Back on this build: plain again, and a rewrite. 1.2 loads it.
+    server.restart_as(this_bin(), &compressed);
+    let mut c = server.conn();
+    assert!(!c.cmd(&["CONFIG", "SET", "rdbcompression", "no"]).is_err());
+    rewrite(&mut c);
+    server.kill();
+    assert!(std::fs::read(&dump).unwrap().starts_with(b"KIVIDB01"));
+    server.restart_as(old.clone(), &["--aof"]);
+    let mut c = server.conn();
+    for key in ["f", "g"] {
+        assert_eq!(
+            floats(&c.cmd(&["VEMB", key, "a"])),
+            [3.0, -4.0, 0.5],
+            "1.2: {key}"
+        );
+    }
+    server.kill();
+
+    // A compressed dump.kdb, converted with kdb-decompress: 1.2 loads it.
+    let mut server = Server::start(&["--rdbcompression", "yes"]);
+    let mut c = server.conn();
+    assert_eq!(vadd(&mut c, "h", &V3, "a", &["NOQUANT"]), V::Int(1));
+    assert!(!c.cmd(&["SAVE"]).is_err());
+    server.kill();
+    let dump = server.dir.join("dump.kdb");
+    assert!(std::fs::read(&dump).unwrap().starts_with(b"KIVIDBZ1"));
+    let plain = server.dir.join("plain.kdb");
+    decompress(&dump, &plain);
+    std::fs::rename(&plain, &dump).unwrap();
+    server.restart_as(old.clone(), &[]);
+    let mut c = server.conn();
+    assert_eq!(floats(&c.cmd(&["VEMB", "h", "a"])), [3.0, -4.0, 0.5]);
+
+    // A backup taken compressed: 1.2 refuses its BASE; converted, restores.
+    let source = Server::start(&["--rdbcompression", "yes"]);
+    let mut c = source.conn();
+    assert_eq!(vadd(&mut c, "base", &V3, "a", &["NOQUANT"]), V::Int(1));
+    assert!(!c.cmd(&["BACKUP", "START"]).is_err());
+    wait_until("the increment", 20, || {
+        backup_state(&mut c) == "incrementing"
+    });
+    assert_eq!(vadd(&mut c, "incr", &V3, "a", &["NOQUANT"]), V::Int(1));
+    assert!(!c.cmd(&["BACKUP", "SEAL"]).is_err());
+    let files: Vec<String> = c.cmd(&["BACKUP", "LIST"]).arr().iter().map(V::s).collect();
+    let base = PathBuf::from(files.iter().find(|f| f.ends_with(".base.kdb")).unwrap());
+    let manifest = files.iter().find(|f| f.ends_with(".manifest")).unwrap();
+    assert!(std::fs::read(&base).unwrap().starts_with(b"KIVIDBZ1"));
+    let preload = format!("aof:{manifest}");
+    let tmp = tempfile::tempdir().unwrap();
+    let args = vec!["--preload-file".to_string(), preload.clone()];
+    let mut child = spawn(&old, tmp.path(), common::free_port(), &args, &[]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("1.2 restored a compressed BASE");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    let said = std::fs::read_to_string(tmp.path().join("server.log")).unwrap();
+    assert!(said.contains("bad magic"), "{said}");
+    let plain = base.with_extension("plain");
+    decompress(&base, &plain);
+    std::fs::rename(&plain, &base).unwrap();
+    let on_old = Server::start_bin(
+        old,
+        tempfile::tempdir().unwrap(),
+        &["--preload-file", &preload],
+    );
+    let mut o = on_old.conn();
+    for key in ["base", "incr"] {
+        assert_eq!(
+            floats(&o.cmd(&["VEMB", key, "a"])),
+            [3.0, -4.0, 0.5],
+            "1.2: {key}"
+        );
+    }
+}
+
+// â”€â”€ The graph (#710) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+//
+// A set of `vset_graph::EXACT_BELOW` (4,096) elements or more is searched in
+// its graph, which is never saved: it is made again from the elements on
+// every load, restore and copy. What the set answers must not change.
+
+const BIG: usize = 4096 + 500;
+const GDIM: usize = 16;
+
+/// Many commands in one write, their replies read after: a set of `BIG`
+/// elements in a few round trips.
+fn pipelined(c: &mut Conn, cmds: &[Vec<String>]) -> Vec<V> {
+    let mut out = Vec::with_capacity(cmds.len());
+    for chunk in cmds.chunks(500) {
+        let mut buf = Vec::new();
+        for cmd in chunk {
+            let args: Vec<&[u8]> = cmd.iter().map(|a| a.as_bytes()).collect();
+            buf.extend_from_slice(&encode(&args));
+        }
+        c.writer.write_all(&buf).unwrap();
+        out.extend(chunk.iter().map(|_| c.read()));
+    }
+    out
+}
+
+fn vadd_cmd(key: &str, v: &[f32], element: &str, opts: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "VADD".to_string(),
+        key.to_string(),
+        "VALUES".to_string(),
+        v.len().to_string(),
+    ];
+    args.extend(v.iter().map(|x| x.to_string()));
+    args.push(element.to_string());
+    args.extend(opts.iter().map(|s| s.to_string()));
+    args
+}
+
+/// Sets of `BIG` elements: f32 (the default), Q8 and BIN.
+const BIG_SETS: [(&str, &str); 3] = [("g32", ""), ("gq8", "Q8"), ("gbin", "BIN")];
+
+fn fill_big(c: &mut Conn) {
+    for (key, opt) in BIG_SETS {
+        let opts: Vec<&str> = if opt.is_empty() { vec![] } else { vec![opt] };
+        let cmds: Vec<Vec<String>> = (0..BIG as u64)
+            .map(|n| vadd_cmd(key, &vector(n, GDIM), &format!("e{n}"), &opts))
+            .collect();
+        for r in pipelined(c, &cmds) {
+            assert_eq!(r, V::Int(1), "{key}");
+        }
+    }
+}
+
+/// Overwrites and removals, the same on every server they are sent to.
+fn churn(c: &mut Conn, round: u64) {
+    for (key, opt) in BIG_SETS {
+        let opts: Vec<&str> = if opt.is_empty() { vec![] } else { vec![opt] };
+        let mut cmds = Vec::new();
+        for n in 0..300u64 {
+            let at = (n * 7 + round * 13) % BIG as u64;
+            if n % 3 == 0 {
+                cmds.push(vec!["VREM".to_string(), key.to_string(), format!("e{at}")]);
+            } else {
+                cmds.push(vadd_cmd(
+                    key,
+                    &vector(at + 1_000_000 * (round + 1), GDIM),
+                    &format!("e{at}"),
+                    &opts,
+                ));
+            }
+        }
+        pipelined(c, &cmds);
+    }
+}
+
+fn vinfo_of(c: &mut Conn, key: &str, field: &str) -> V {
+    let info = c.cmd(&["VINFO", key]);
+    let items = info.arr();
+    let at = items
+        .iter()
+        .step_by(2)
+        .position(|k| k.s() == field)
+        .unwrap_or_else(|| panic!("no {field}"));
+    items[at * 2 + 1].clone()
+}
+
+fn wait_graphs(c: &mut Conn) {
+    for (key, _) in BIG_SETS {
+        wait_until(&format!("{key}'s graph"), 120, || {
+            vinfo_of(c, key, "index-type").s() == "HNSW"
+        });
+    }
+}
+
+fn big_sim(c: &mut Conn, key: &str, q: u64, extra: &[&str]) -> Vec<V> {
+    let v = vector(q + 5_000_000, GDIM);
+    let mut args = vec![
+        "VSIM".to_string(),
+        key.to_string(),
+        "VALUES".to_string(),
+        GDIM.to_string(),
+    ];
+    args.extend(v.iter().map(|x| x.to_string()));
+    args.extend(["COUNT".to_string(), "10".to_string()]);
+    args.extend(extra.iter().map(|s| s.to_string()));
+    c.cmd(&args).arr().to_vec()
+}
+
+/// What the sets answer exactly (`TRUTH`, with scores), and their sizes.
+fn exact_answers(c: &mut Conn) -> Vec<Vec<V>> {
+    let mut out = Vec::new();
+    for (key, _) in BIG_SETS {
+        out.push(vec![c.cmd(&["VCARD", key])]);
+        for q in 0..20 {
+            out.push(big_sim(c, key, q, &["TRUTH", "WITHSCORES"]));
+        }
+    }
+    out
+}
+
+/// Recall@10 of the graph against `TRUTH`, over each set's first 20 queries.
+fn graph_recall(c: &mut Conn) -> f64 {
+    let mut hits = 0;
+    let mut want = 0;
+    for (key, _) in BIG_SETS {
+        for q in 0..20 {
+            let truth = big_sim(c, key, q, &["TRUTH", "WITHSCORES"]);
+            let bound: f64 = truth[truth.len() - 1].s().parse().unwrap();
+            let got = big_sim(c, key, q, &["WITHSCORES"]);
+            // By score, so that BIN's ties count as found.
+            hits += got
+                .chunks(2)
+                .filter(|p| p[1].s().parse::<f64>().unwrap() >= bound)
+                .count();
+            want += truth.len() / 2;
+        }
+    }
+    hits as f64 / want as f64
+}
+
+fn assert_graph_answers(c: &mut Conn, want: &[Vec<V>], what: &str) {
+    assert!(exact_answers(c) == want, "{what}: TRUTH differs");
+    wait_graphs(c);
+    let recall = graph_recall(c);
+    assert!(recall >= 0.9, "{what}: recall {recall}");
+    assert!(
+        exact_answers(c) == want,
+        "{what}: TRUTH differs once the graph is made"
+    );
+}
+
+#[test]
+fn graph_sets_through_save_restart_and_aof() {
+    let mut server = Server::start(&["--aof"]);
+    let mut c = server.conn();
+    fill_big(&mut c);
+    churn(&mut c, 0);
+    let want = exact_answers(&mut c);
+    assert_graph_answers(&mut c, &want, "as written");
+
+    // A snapshot, and a restart from it.
+    c.cmd(&["SAVE"]);
+    server.shutdown();
+    server.restart_as(this_bin(), &[]);
+    let mut c = server.conn();
+    assert_graph_answers(&mut c, &want, "loaded");
+
+    // The AOF (and its rewrite), after a kill.
+    server.shutdown();
+    server.restart_as(this_bin(), &["--aof"]);
+    let mut c = server.conn();
+    churn(&mut c, 1);
+    let want = exact_answers(&mut c);
+    server.kill();
+    server.restart();
+    let mut c = server.conn();
+    assert_graph_answers(&mut c, &want, "replayed");
+    rewrite(&mut c);
+    server.kill();
+    server.restart();
+    let mut c = server.conn();
+    assert_graph_answers(&mut c, &want, "replayed after a rewrite");
+}
+
+#[test]
+fn graph_sets_on_a_replica() {
+    let master = Server::start(&[]);
+    let mut m = master.conn();
+    fill_big(&mut m);
+    churn(&mut m, 0);
+    let port = master.port.to_string();
+    let replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+    let mut r = replica.conn();
+    wait_caught_up(&mut m, &mut r);
+    // Full sync, then the stream.
+    let want = exact_answers(&mut m);
+    assert_graph_answers(&mut r, &want, "replica after its full sync");
+    churn(&mut m, 1);
+    wait_caught_up(&mut m, &mut r);
+    let want = exact_answers(&mut m);
+    assert_graph_answers(&mut m, &want, "master");
+    assert_graph_answers(&mut r, &want, "replica after the stream");
+}
+
+#[test]
+fn graph_sets_through_dump_restore_copy_and_rename() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    fill_big(&mut c);
+    wait_graphs(&mut c);
+    let want = exact_answers(&mut c);
+    for (key, _) in BIG_SETS {
+        let V::Bulk(payload) = c.cmd(&["DUMP", key]) else {
+            panic!("DUMP {key}")
+        };
+        c.cmd(&["DEL", key]);
+        let r = c.cmd_bytes(&[b"RESTORE", key.as_bytes(), b"0", &payload]);
+        assert_eq!(r, V::Str("OK".into()), "RESTORE {key}");
+    }
+    assert_graph_answers(&mut c, &want, "restored");
+    for (key, _) in BIG_SETS {
+        assert_eq!(c.cmd(&["COPY", key, &format!("{key}-copy")]), V::Int(1));
+        c.cmd(&["DEL", key]);
+        assert_eq!(
+            c.cmd(&["RENAME", &format!("{key}-copy"), key]),
+            V::Str("OK".into())
+        );
+    }
+    assert_graph_answers(&mut c, &want, "copied and renamed");
+}
+
+/// The key deleted, flushed or expired while its graph is made and its
+/// vectors wait to be linked: gone at once, and a new set of the same name
+/// is whole.
+#[test]
+fn graph_sets_deleted_while_linking() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    for round in 0..3 {
+        fill_big(&mut c);
+        match round {
+            0 => {
+                c.cmd(&["FLUSHALL"]);
+            }
+            1 => {
+                for (key, _) in BIG_SETS {
+                    assert_eq!(c.cmd(&["PEXPIRE", key, "1"]), V::Int(1));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                for (key, _) in BIG_SETS {
+                    assert_eq!(c.cmd(&["DEL", key]), V::Int(1));
+                }
+            }
+        }
+        for (key, _) in BIG_SETS {
+            assert_eq!(c.cmd(&["EXISTS", key]), V::Int(0), "round {round}");
+        }
+    }
+    fill_big(&mut c);
+    churn(&mut c, 2);
+    let want = exact_answers(&mut c);
+    assert_graph_answers(&mut c, &want, "made again");
+}
+
+/// A snapshot 1.2.2 wrote of sets this large loads, answers as 1.2.2 did
+/// (an exact scan), and gets its graph; one this build writes loads in
+/// 1.2.2 as it was.
+#[test]
+#[ignore = "needs a 1.2 binary in KIVIDB_1_2_BIN"]
+fn graph_sets_and_1_2_snapshots() {
+    let old = old_bin();
+    let mut server = Server::start_bin(old.clone(), tempfile::tempdir().unwrap(), &[]);
+    let mut c = server.conn();
+    fill_big(&mut c);
+    churn(&mut c, 0);
+    // 1.2 scans: its answers are the exact ones.
+    let mut want = Vec::new();
+    for (key, _) in BIG_SETS {
+        want.push(vec![c.cmd(&["VCARD", key])]);
+        for q in 0..20 {
+            want.push(big_sim(&mut c, key, q, &["WITHSCORES"]));
+        }
+    }
+    c.cmd(&["SAVE"]);
+    server.shutdown();
+    server.restart_as(this_bin(), &[]);
+    let mut c = server.conn();
+    assert_graph_answers(&mut c, &want, "1.2.2's snapshot");
+
+    // Written by this build, read by 1.2.2.
+    churn(&mut c, 1);
+    let want = exact_answers(&mut c);
+    c.cmd(&["SAVE"]);
+    server.shutdown();
+    server.restart_as(old, &[]);
+    let mut c = server.conn();
+    let mut got = Vec::new();
+    for (key, _) in BIG_SETS {
+        got.push(vec![c.cmd(&["VCARD", key])]);
+        for q in 0..20 {
+            got.push(big_sim(&mut c, key, q, &["WITHSCORES"]));
+        }
+    }
+    assert!(got == want, "1.2.2 reads this build's snapshot otherwise");
+}
+
+/// An element whose vector the set's graph holds in its place reads back
+/// as it was stored (`VEMB RAW`, `DUMP`), after an overwrite too: as the
+/// same vector reads in a small set, which holds its vectors itself.
+#[test]
+fn vectors_kept_in_the_graph_read_back_as_stored() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    fill_big(&mut c);
+    wait_graphs(&mut c);
+    // The builder takes in what was linked once it is idle.
+    std::thread::sleep(Duration::from_secs(3));
+    for (key, opt) in BIG_SETS {
+        let opts: Vec<&str> = if opt.is_empty() { vec![] } else { vec![opt] };
+        let small = format!("{key}-small");
+        for (round, seed) in [(0, 1u64), (1, 9_000_001)] {
+            let v = vector(seed, GDIM);
+            if round == 1 {
+                assert_eq!(vadd(&mut c, key, &v, "e1", &opts), V::Int(0));
+            }
+            assert!(!vadd(&mut c, &small, &v, "e1", &opts).is_err());
+            let want = c.cmd(&["VEMB", &small, "e1", "RAW"]);
+            assert_eq!(
+                c.cmd(&["VEMB", key, "e1", "RAW"]),
+                want,
+                "{key} round {round}"
+            );
+            assert_eq!(c.cmd(&["VEMB", key, "e1"]), c.cmd(&["VEMB", &small, "e1"]));
+            let V::Bulk(payload) = c.cmd(&["DUMP", key]) else {
+                panic!("DUMP {key}")
+            };
+            let copy = format!("{key}-restored{round}");
+            let r = c.cmd_bytes(&[b"RESTORE", copy.as_bytes(), b"0", &payload]);
+            assert_eq!(r, V::Str("OK".into()));
+            assert_eq!(c.cmd(&["VEMB", &copy, "e1", "RAW"]), want, "{key} restored");
+            assert_eq!(c.cmd(&["VCARD", &copy]), c.cmd(&["VCARD", key]));
+        }
+    }
+}
+
+/// A snapshot taken while the graphs are made, with some vectors already
+/// in the graph in place of their entries, loads with every set as it was.
+#[test]
+fn a_snapshot_taken_during_the_build_loads_whole() {
+    let mut server = Server::start(&[]);
+    let mut c = server.conn();
+    fill_big(&mut c);
+    churn(&mut c, 0);
+    c.cmd(&["SAVE"]);
+    let want = exact_answers(&mut c);
+    server.shutdown();
+    server.restart();
+    let mut c = server.conn();
+    assert_graph_answers(
+        &mut c,
+        &want,
+        "loaded from a snapshot taken during the build",
+    );
 }

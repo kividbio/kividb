@@ -21,14 +21,15 @@ use super::{
 };
 use crate::types::KiviDBValue;
 use std::io::{self, Read};
-use std::sync::Arc;
 
 /// The RDB version Valkey 9.0 and 9.1 write (`RDB_VERSION` in Valkey's
 /// `rdb.h`). Valkey 9.2 writes 81, with a type this does not read yet.
 pub(super) const VALKEY_RDB_VERSION: u16 = 80;
 
-/// The newest Redis RDB version read: the one Redis 8.10 writes.
-pub(super) const REDIS_RDB_VERSION_MAX: u16 = 15;
+/// The newest Redis RDB version read: the one Redis 8.12 writes, all of
+/// it (see `rdb_812`). Only what is read is capped by it: nothing KiviDB
+/// writes carries it.
+pub(super) const REDIS_RDB_VERSION_MAX: u16 = 17;
 
 /// Whose numbering an RDB's type bytes and opcodes follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +79,7 @@ pub fn is_rdb_header(prefix: &[u8]) -> bool {
 }
 
 /// The dialect of a `DUMP` payload, by the RDB version in its trailer:
-/// Redis's up to 8.10's, or Valkey 9's. `None` for any other: Redis
+/// Redis's up to 8.12's, or Valkey 9's. `None` for any other: Redis
 /// releases newer than this knows, and Valkey's newer RDB versions, are
 /// refused, as each refuses a payload from a newer version than its own.
 pub(super) fn of_dump_version(version: u16) -> Option<Dialect> {
@@ -177,18 +178,18 @@ fn read_valkey_hash_2(r: &mut impl Read) -> io::Result<Option<KiviDBValue>> {
         fields.push((field, value, expires_at));
     }
 
-    let mut inner = crate::types::HashInner::new();
+    let mut inner =
+        crate::types::HashInner::from_fields(crate::types::HashFields::with_capacity(fields.len()));
     // One named twice is a corrupt file.
     let mut names = std::collections::HashSet::with_capacity(fields.len());
     for (field, value, expires_at) in fields {
-        let field = String::from_utf8_lossy(&field).into_owned();
         if !names.insert(field.clone()) {
             return Err(rdb_invalid("duplicate hash fields"));
         }
         if let Some(at) = expires_at {
-            inner.expiries.insert(field.clone(), field_deadline(at));
+            inner.expiries.insert(&field, field_deadline(at));
         }
-        inner.fields.insert(field, Arc::from(value.as_slice()));
+        inner.fields.insert_loaded(&field, &value)?;
     }
     // Nothing there: no key, as Valkey loads none.
     if inner.fields.is_empty() {
@@ -197,11 +198,11 @@ fn read_valkey_hash_2(r: &mut impl Read) -> io::Result<Option<KiviDBValue>> {
     if inner.expiries.is_empty() {
         // No field has a TTL left: a plain hash, as Valkey writes one
         // that never had any.
-        return Ok(Some(KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(
+        return Ok(Some(KiviDBValue::Hash(crate::hash_fields::shared(
             inner.fields,
-        )))));
+        ))));
     }
-    Ok(Some(KiviDBValue::HashEx(Arc::new(
-        parking_lot::RwLock::new(inner),
+    Ok(Some(KiviDBValue::HashEx(crate::hash_fields::shared_ex(
+        inner,
     ))))
 }

@@ -48,15 +48,27 @@ fn busy(cmd: &[&[u8]]) -> bool {
 }
 
 /// The reply to a command sent inside `MULTI` that cannot be queued: there
-/// is no such command, or it has the wrong number of arguments, or the
+/// is no such command, or it has the wrong number of arguments, or it is a
+/// `DEBUG` that `debug` does not allow the client at `peer_addr`, or the
 /// server is busy. The transaction it was meant for is then refused whole —
 /// `EXEC` answers `-EXECABORT` — rather than run without it.
-pub fn queue_refusal(name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
+pub fn queue_refusal(
+    name: &str,
+    cmd: &[&[u8]],
+    debug: crate::config::DebugCommand,
+    peer_addr: &str,
+    repl_state: &crate::replication::ReplState,
+) -> Option<Vec<u8>> {
     if !crate::commands::server::is_command(name) {
         return Some(crate::commands::handler::unknown_command(cmd));
     }
     if let Some(wrong_number) = crate::commands::arity::check(name, cmd) {
         return Some(wrong_number);
+    }
+    if name == "DEBUG" && !debug.allows(peer_addr) {
+        return Some(crate::resp::write::resp_error(
+            crate::commands::debug_cmd::NOT_ALLOWED,
+        ));
     }
     // What cannot be one step of several: it ends the process, or takes
     // the connection over. (`MONITOR` is queued, as in Redis, and refused
@@ -64,10 +76,15 @@ pub fn queue_refusal(name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
     if not_allowed_in_multi(name) {
         return Some(crate::resp::write::resp_error(NOT_IN_MULTI));
     }
+    // A replica that does not serve stale data, with its link down
+    // (`replica-serve-stale-data no`).
+    if let Some(refusal) = crate::replication::stale::refusal(repl_state, name, cmd) {
+        return Some(refusal);
+    }
     if busy(cmd) {
         return Some(crate::resp::write::resp_error(BUSY));
     }
-    no_room(name, cmd).then(|| crate::resp::write::resp_error(OOM))
+    no_room(name, cmd, repl_state).then(|| crate::resp::write::resp_error(OOM))
 }
 
 const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
@@ -129,7 +146,7 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
     }
     // Checked again when it runs, as every queued command is: the user's
     // rules may have changed since it was queued.
-    if crate::acl::RESTRICTED_CMD_CLIENTS.load(Ordering::Relaxed) > 0
+    if crate::acl::ACL_CMD_CLIENTS.load(Ordering::Relaxed) > 0
         || crate::acl::RESTRICTED_KEY_CLIENTS.load(Ordering::Relaxed) > 0
     {
         let denied = env
@@ -170,7 +187,11 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
             ),
         },
         _ => {
-            if !crate::aof::AOF_ENABLED.load(Ordering::Relaxed) {
+            if cmd.len() == 4
+                && let Err(refusal) = crate::replication::waitaof_args(cmd)
+            {
+                refusal
+            } else if !crate::aof::AOF_ENABLED.load(Ordering::Relaxed) {
                 if number(1) != 0 {
                     crate::resp::write::resp_error(
                         "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",
@@ -189,21 +210,26 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
     })
 }
 
-/// A write, with the server over `maxmemory` and no policy that could make
-/// room for it. (With a policy that evicts, room is made when the command
-/// runs, as it is for a command outside a transaction.)
-fn no_room(name: &str, cmd: &[&[u8]]) -> bool {
-    crate::commands::handler::check_memory_limit()
+/// A command that may add to memory (`eviction::denied_when_out_of_memory`),
+/// with the server over `maxmemory` and no policy that could make room for
+/// it. (With a policy that evicts, room is made when the `EXEC` starts,
+/// `eviction::exec_starts`.) Not on a replica, nor while writes are paused:
+/// a command outside a transaction is not refused for memory then either.
+fn no_room(name: &str, cmd: &[&[u8]], repl_state: &crate::replication::ReplState) -> bool {
+    !repl_state.is_slave()
+        && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
         && crate::eviction::policy() == crate::eviction::Policy::NoEviction
-        && crate::replication::command_mutates_for_replication(name, cmd)
-        && !crate::eviction::allowed_when_out_of_memory(name)
+        && crate::eviction::denied_when_out_of_memory(name, cmd)
 }
 
 /// The reply to an `EXEC` that cannot run its transaction: the server is
 /// busy with a script, out of memory with a write among the commands
-/// queued, or a master with too few good replicas (`min-replicas-to-write`)
-/// with a write among them. The transaction is discarded whole, as Redis
-/// discards it: none of it runs.
+/// queued, a master with too few good replicas (`min-replicas-to-write`)
+/// with a write among them, or a replica with its link down that does not
+/// serve stale data with a command among them that it does not answer then.
+/// The transaction is discarded whole, as Redis discards it: none of it
+/// runs.
 pub fn exec_refusal(
     cmd: &[&[u8]],
     queue: &[Vec<Vec<u8>>],
@@ -219,6 +245,17 @@ pub fn exec_refusal(
             crate::replication::refused_without_replicas(&name, &parts)
         })
     };
+    // While the AOF cannot be written, a transaction that would be logged
+    // is refused whole, as Redis refuses it (`MISCONF`). One load otherwise.
+    if !busy(cmd)
+        && let Some(misconf) = crate::aof::exec_refusal_while_failing(queue)
+    {
+        let why = String::from_utf8_lossy(&misconf);
+        return Some(crate::resp::write::resp_error(&format!(
+            "EXECABORT Transaction discarded because of: {}",
+            why.trim_start_matches('-').trim_end()
+        )));
+    }
     // `no_room` asks `check_memory_limit` first; asked here, before the
     // queue is looked at, an EXEC under the limit makes nothing per command.
     let why = if busy(cmd) {
@@ -229,14 +266,18 @@ pub fn exec_refusal(
                 return false;
             };
             let parts: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
-            no_room(&String::from_utf8_lossy(cmd0).to_ascii_uppercase(), &parts)
+            no_room(
+                &String::from_utf8_lossy(cmd0).to_ascii_uppercase(),
+                &parts,
+                repl_state,
+            )
         })
     {
         OOM
     } else if repl_state.lacks_good_replicas() && writes() {
         crate::replication::NOREPLICAS
     } else {
-        return None;
+        crate::replication::stale::exec_refusal(repl_state, queue)?
     };
     Some(crate::resp::write::resp_error(&format!(
         "EXECABORT Transaction discarded because of: {why}"

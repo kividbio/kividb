@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // tests/replication_transactions_generic.rs
 //
 // Integration tests for everything implemented in this session:
@@ -229,6 +230,7 @@ fn start_server_with(
             cluster_enabled: false,
             cluster_node_timeout: 15000,
             configfile: "./kividb.conf".to_string(),
+            enable_debug_command: kividb::config::DebugCommand::Yes,
             ..Default::default()
         };
         kividb::run_for_test(config);
@@ -2570,7 +2572,16 @@ fn test_setuser_takes_a_binary_password() {
         assert!(set(&mut admin, b"<\xff\x01").is_ok());
         let r = c.cmd(&[&b"AUTH"[..], &b"bu"[..], &b"\xff\x01"[..]]);
         assert!(r.error_msg().starts_with("WRONGPASS"), "{r:?}");
-        // Anything else that is not UTF-8 is still no rule.
-        assert_eq!(set(&mut admin, b"~\xff").error_msg(), "ERR invalid rule");
+        // A key pattern is bytes too (#510); a command rule is text.
+        assert!(
+            admin
+                .cmd(&[&b"ACL"[..], &b"SETUSER"[..], &b"bk"[..], &b"~\xff*"[..]])
+                .is_ok()
+        );
+        assert!(
+            set(&mut admin, b"+\xff")
+                .error_msg()
+                .starts_with("ERR Error in ACL SETUSER modifier")
+        );
     });
 }

@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // tests/bloom.rs
 //
 // Bloom filters (`BF.*`), against what Redis 8.10 does:
@@ -23,6 +24,9 @@ use std::net::TcpStream;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
+use common::start_verified;
 
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -353,25 +357,29 @@ struct Child {
 
 impl Child {
     fn start(dir: &std::path::Path, extra: &[&str]) -> Child {
-        let port = free_port();
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_kividb"))
-            .current_dir(dir)
-            .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
-            .args([
-                "--io-model",
-                "tokio",
-                "--threads",
-                "2",
-                "--loglevel",
-                "warning",
-            ])
-            .args(["--configfile", "kividb.conf", "--dir"])
-            .arg(dir)
-            .args(extra)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("could not start kividb");
+        // Verified to be the process started (a port picked a moment ago can
+        // be another test's by the time this one binds): see tests/common/mod.rs.
+        let (child, port) = start_verified(|port| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_kividb"))
+                .current_dir(dir)
+                .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+                .args([
+                    "--io-model",
+                    "tokio",
+                    "--threads",
+                    "2",
+                    "--loglevel",
+                    "warning",
+                ])
+                .args(["--enable-debug-command", "yes"])
+                .args(["--configfile", "kividb.conf", "--dir"])
+                .arg(dir)
+                .args(extra)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("could not start kividb")
+        });
         let child = Child { port, child };
         wait_until("kividb to answer", || {
             TcpStream::connect(("127.0.0.1", port)).is_ok_and(|mut c| {
@@ -686,6 +694,13 @@ fn the_aof_and_replicas_get_the_filter_the_master_made() {
         wait_until("the replica to have every filter", || {
             r.cmd(&["BF.CARD", "p:reserved"]) == m.cmd(&["BF.CARD", "p:reserved"])
         });
+        // The master is killed when this block ends, and its AOF is
+        // written a moment after the write: read below. A write after all
+        // the others is in the file only once they are.
+        assert_eq!(m.cmd(&["SET", "last", "1"]), b"+OK\r\n");
+        wait_until("the AOF to hold the last write", || {
+            aof_text(&dir).contains("\r\nlast\r\n")
+        });
         let on_replica: Vec<_> = keys.iter().map(|k| scandump(&mut r, k)).collect();
         assert_eq!(on_replica, on_master);
         on_master
@@ -813,6 +828,163 @@ fn maxmemory_holds_clients_not_replication() {
         b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
     );
     assert_eq!(c.cmd(&["EXISTS", "big2"]), b":0\r\n");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A field of `INFO section`.
+fn info_field(c: &mut Conn, section: &str, field: &str) -> String {
+    let prefix = format!("{field}:");
+    String::from_utf8_lossy(&c.cmd(&["INFO", section]))
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix).map(|v| v.trim().to_string()))
+        .unwrap_or_default()
+}
+
+/// The keys of the selected database, sorted.
+fn all_keys(c: &mut Conn) -> Vec<String> {
+    let reply = c.cmd(&["KEYS", "*"]);
+    let mut keys: Vec<String> = String::from_utf8_lossy(&reply)
+        .split("\r\n")
+        .skip(1)
+        .filter(|l| !l.is_empty() && !l.starts_with('$'))
+        .map(str::to_string)
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Room for a filter is made before the command takes its key, where it
+/// is made for every command: the keys evicted for it are deleted in the
+/// order of writes, so that a write to one of them by another client meets
+/// the master and its replica in the same order. With evictions forced by
+/// filters made and grown while other clients write the keys evicted, the
+/// replica ends with every key the master has, and nothing else, each
+/// alike.
+#[test]
+fn room_is_made_before_the_command_takes_its_keys() {
+    let (dir, replica_dir) = (tmp_dir("room-order"), tmp_dir("room-order-replica"));
+    let master = Child::start(&dir, &["--maxmemory-policy", "allkeys-lru"]);
+    let replica = Child::start(
+        &replica_dir,
+        &["--replicaof", "127.0.0.1", &master.port.to_string()],
+    );
+    let mut m = master.conn();
+    let mut r = replica.conn();
+    wait_until("the replica to sync", || {
+        info_field(&mut r, "replication", "master_link_status") == "up"
+    });
+    let used: u64 = info_field(&mut m, "memory", "used_memory").parse().unwrap();
+    let limit = (used + 4_000_000).to_string();
+    assert_eq!(m.cmd(&["CONFIG", "SET", "maxmemory", &limit]), b"+OK\r\n");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let value = "v".repeat(8_000);
+    thread::scope(|s| {
+        // Filters made and grown: each some 120 KB, and growing.
+        s.spawn(|| {
+            let mut c = master.conn();
+            let mut i = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let key = format!("f{}", i % 24);
+                c.cmd(&["DEL", &key]);
+                c.cmd(&["BF.RESERVE", &key, "0.01", "100000"]);
+                let items: Vec<String> = (0..50).map(|j| format!("{i}:{j}")).collect();
+                let mut args = vec!["BF.INSERT", "grown", "CAPACITY", "1000", "ITEMS"];
+                args.extend(items.iter().map(String::as_str));
+                c.cmd(&args);
+                i += 1;
+            }
+        });
+        // Writes to the keys being evicted.
+        for t in 0..2 {
+            let (value, stop) = (&value, &stop);
+            let master = &master;
+            s.spawn(move || {
+                let mut c = master.conn();
+                let mut i = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let key = format!("s{}", (i * 7 + t) % 300);
+                    if i.is_multiple_of(5) {
+                        c.cmd(&["DEL", &key]);
+                    } else {
+                        c.cmd(&["SET", &key, value]);
+                    }
+                    i += 1;
+                }
+            });
+        }
+        thread::sleep(Duration::from_secs(4));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let evicted: u64 = info_field(&mut m, "stats", "evicted_keys").parse().unwrap();
+    assert!(evicted > 0, "room was made by evicting");
+    // Room enough again, and a last write, after every other one.
+    assert_eq!(m.cmd(&["CONFIG", "SET", "maxmemory", "0"]), b"+OK\r\n");
+    assert_eq!(m.cmd(&["SET", "last", "1"]), b"+OK\r\n");
+    wait_until("the replica to have the last write", || {
+        r.cmd(&["GET", "last"]) == b"$1\r\n1\r\n"
+    });
+    let keys = all_keys(&mut m);
+    assert_eq!(all_keys(&mut r), keys);
+    for key in &keys {
+        let digest = m.cmd(&["DEBUG", "DIGEST-VALUE", key]);
+        assert!(!digest.starts_with(b"-"), "{key}: {}", shown(&digest));
+        assert_eq!(r.cmd(&["DEBUG", "DIGEST-VALUE", key]), digest, "{key}");
+    }
+    drop((master, replica));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&replica_dir);
+}
+
+/// A command that finds no room when it runs is refused with `OOM`: it
+/// evicts nothing itself, as room is made only before a command takes its
+/// keys. (Room for it is not asked for first here, by a hook of debug
+/// builds: as if what was made had been taken meanwhile.)
+#[test]
+#[cfg(debug_assertions)]
+fn a_command_that_finds_no_room_evicts_nothing() {
+    let dir = tmp_dir("room-none");
+    let (child, port) = start_verified(|port| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .current_dir(&dir)
+            .env("KIVIDB_TEST_NO_ROOM_BEFORE", "1")
+            .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+            .args([
+                "--io-model",
+                "tokio",
+                "--threads",
+                "2",
+                "--loglevel",
+                "warning",
+            ])
+            .args(["--configfile", "kividb.conf", "--dir"])
+            .arg(&dir)
+            .args(["--maxmemory-policy", "allkeys-lru"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("could not start kividb")
+    });
+    let server = Child { port, child };
+    wait_until("kividb to answer", || {
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    let mut c = server.conn();
+    let value = "v".repeat(10_000);
+    for i in 0..100 {
+        assert_eq!(c.cmd(&["SET", &format!("s{i}"), &value]), b"+OK\r\n");
+    }
+    let used: u64 = info_field(&mut c, "memory", "used_memory").parse().unwrap();
+    let limit = (used + 500_000).to_string();
+    assert_eq!(c.cmd(&["CONFIG", "SET", "maxmemory", &limit]), b"+OK\r\n");
+    // 1.2 MB, more than is left.
+    assert_eq!(
+        c.cmd(&["BF.RESERVE", "big", "0.01", "1000000"]),
+        b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
+    );
+    assert_eq!(c.cmd(&["EXISTS", "big"]), b":0\r\n");
+    assert_eq!(info_field(&mut c, "stats", "evicted_keys"), "0");
+    assert_eq!(c.cmd(&["DBSIZE"]), b":100\r\n");
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -989,6 +1161,15 @@ fn writes_past_an_item_reach_replicas_and_the_aof_with_what_they_took() {
         wait_until("the replica to have every filter", || {
             r.cmd(&["GET", "last"]) == b"$1\r\n1\r\n"
         });
+        // Both servers are killed when this block ends, and an AOF is
+        // written a moment after the dataset has the write: the files are
+        // read below. `last` is the last write of both, so once it is in a
+        // file, everything before it is.
+        for at in [&dir, &replica_dir] {
+            wait_until("the AOF to hold the last write", || {
+                aof_text(at).contains("\r\nlast\r\n")
+            });
+        }
         let on_master: Vec<_> = keys.iter().map(|k| scandump(&mut m, k)).collect();
         let on_replica: Vec<_> = keys.iter().map(|k| scandump(&mut r, k)).collect();
         assert_eq!(on_replica, on_master);
@@ -1116,6 +1297,15 @@ fn bloom_max_filter_bytes_holds_clients_not_replication() {
         wait_until("the replica to have every filter", || {
             r.cmd(&["GET", "last"]) == b"$1\r\n1\r\n"
         });
+        // Both servers are killed when this block ends, and an AOF is
+        // written a moment after the dataset has the write: the files are
+        // read below. `last` is the last write of both, so once it is in a
+        // file, everything before it is.
+        for at in [&dir, &replica_dir] {
+            wait_until("the AOF to hold the last write", || {
+                aof_text(at).contains("\r\nlast\r\n")
+            });
+        }
         let on_master: Vec<_> = keys.iter().map(|k| scandump(&mut m, k)).collect();
         let on_replica: Vec<_> = keys.iter().map(|k| scandump(&mut r, k)).collect();
         assert_eq!(on_replica, on_master);

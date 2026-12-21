@@ -33,6 +33,7 @@
 //! and on a replica as well as on a master.
 
 use crate::commands::ctx::Ctx;
+use crate::cpus::BuilderExt as _;
 use crate::replication::{ReplPayload, ReplState};
 use crate::resp::write::*;
 use parking_lot::Mutex;
@@ -238,10 +239,25 @@ fn run_backup(handles: Handles, seq: u64, dir: PathBuf, tap: u64) {
     // ── BASE ─────────────────────────────────────────────────────────────
     let base_path = dir.join(base_name(seq));
     // The image is not counted against `maxmemory` while it is written
-    // (#284).
+    // (#284). Compressed as `dump.kdb` is, with `rdbcompression yes` (#879).
+    let compressed = crate::snapshot::blocks::enabled();
     let written = frozen
-        .and_then(|frozen| frozen.into_image())
-        .and_then(|(image, _not_counted)| write_durably(&base_path, &image));
+        .and_then(|frozen| frozen.into_image_as(compressed))
+        .and_then(|(image, not_counted)| {
+            let written = write_durably(&base_path, &image);
+            // Freed first, and counted again after: an image of hundreds of
+            // megabytes takes the allocator tens of milliseconds to give
+            // back, and its bytes stay out of what `maxmemory` is measured
+            // against until it has.
+            if image.capacity() >= 1 << 20 && crate::aof::injected("snapshot-frees-slowly") {
+                // A large image, slow to give back: a test's other clients
+                // write meanwhile.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            drop(image);
+            drop(not_counted);
+            written
+        });
     if let Err(e) = written {
         close_tap(&handles.repl_state, tap);
         return fail(seq, format!("could not write the base snapshot: {e}"));
@@ -364,7 +380,7 @@ fn start(ctx: &Ctx) -> Vec<u8> {
     let tap = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("kividb-backup".into())
-        .spawn(move || run_backup(handles, seq, dir, tap));
+        .spawn_released(move || run_backup(handles, seq, dir, tap));
     if let Err(e) = spawned {
         fail(seq, format!("could not start the backup thread: {e}"));
         return resp_error(&format!("ERR could not start the backup: {e}"));
@@ -430,7 +446,7 @@ fn seal(ctx: &Ctx) -> Vec<u8> {
 fn remove_after(seq: u64, wait: std::time::Duration) {
     let _ = std::thread::Builder::new()
         .name("kividb-backup-ttl".into())
-        .spawn(move || {
+        .spawn_released(move || {
             std::thread::sleep(wait);
             let mut backup = BACKUP.lock();
             if backup.seq == seq && backup.phase == Phase::Sealed {

@@ -1,5 +1,13 @@
 {
     "_comment": "KiviDB's own arities, for scripts/gen_arity.py: commands Valkey does not have, and commands KiviDB takes in a different form from Valkey's. Each is the number of arguments KiviDB's handler takes, the command's name included; negative is a minimum. Each replaces Valkey's entry of the same name, if there is one.",
+    "CLUSTER|DROPORPHANS": {
+        "arity": -2,
+        "why": "Not in Valkey. CLUSTER DROPORPHANS [SLOT slot [slot ...] | SLOTSRANGE start end [...] | STATUS] (src/commands/cluster.rs cmd_droporphans, #517)."
+    },
+    "CLUSTER|ORPHANSLOTS": {
+        "arity": 2,
+        "why": "Not in Valkey. CLUSTER ORPHANSLOTS takes no arguments (src/commands/cluster.rs cmd_orphanslots, #517)."
+    },
     "CLUSTER|REPLICATE": {
         "arity": 3,
         "why": "KiviDB takes a node ID only (src/commands/cluster.rs cmd_replicate), not Valkey 9's NO ONE form."
@@ -11,5 +19,81 @@
     "XIDMPRECORD": {
         "arity": 5,
         "why": "Not in Valkey. XIDMPRECORD key producer-id idempotent-id entry-id (src/commands/streams.rs xidmprecord)."
+    },
+    "ZMOVE": {
+        "arity": -4,
+        "why": "Not in Valkey. ZMOVE source destination <MIN | MAX | BYSCORE min max> [COUNT count] (src/commands/zset.rs zmove), as Redis 8.12 takes it."
+    },
+    "BZMOVE": {
+        "arity": -5,
+        "why": "Not in Valkey. BZMOVE source destination <MIN | MAX> timeout [COUNT count] (src/commands/zset.rs bzmove), as Redis 8.12 takes it."
+    },
+    "ZMOVEMEMBER": {
+        "arity": -6,
+        "why": "Not in Valkey. ZMOVEMEMBER source destination [NX | XX] MEMBERS n member [member ...] (src/commands/zset.rs zmovemember), as Redis 8.12 takes it."
+    },
+    "BITRANGEINTARRAY": {
+        "arity": -4,
+        "why": "Not in Valkey. BITRANGEINTARRAY key start end [BYTE|BIT] [LIMIT count] [ZEROS] (src/commands/bitmap.rs cmd_bitrangeintarray), as in Redis 8.12."
+    },
+    "SEXPIRE": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SEXPIRE key seconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPEXPIRE": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPEXPIRE key milliseconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SEXPIREAT": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SEXPIREAT key unix-time-seconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPEXPIREAT": {
+        "arity": -6,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPEXPIREAT key unix-time-milliseconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "STTL": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. STTL key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPTTL": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPTTL key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SEXPIRETIME": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SEXPIRETIME key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPEXPIRETIME": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPEXPIRETIME key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SPERSIST": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SPERSIST key MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "SADDEX": {
+        "arity": -5,
+        "why": "Not in Valkey. Redis 8.12 set member expiry, arity as Redis 8.12 gives it. SADDEX key [MNX | MXX] [EX seconds | PX milliseconds | EXAT unix-time-seconds | PXAT unix-time-milliseconds | KEEPTTL] MEMBERS nummembers member [member ...] (src/commands/set_expiry.rs)."
+    },
+    "BLESS": {
+        "arity": -2,
+        "why": "Not in Valkey. BLESS <SET | CLEAR | GET | SCAN> ... (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|SET": {
+        "arity": 4,
+        "why": "Not in Valkey. BLESS SET key NO-EVICT (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|CLEAR": {
+        "arity": 4,
+        "why": "Not in Valkey. BLESS CLEAR key NO-EVICT (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|GET": {
+        "arity": 3,
+        "why": "Not in Valkey. BLESS GET key (src/commands/bless.rs), arity as Redis 8.12 gives it."
+    },
+    "BLESS|SCAN": {
+        "arity": -4,
+        "why": "Not in Valkey. BLESS SCAN cursor NO-EVICT [COUNT count] (src/commands/bless.rs), arity as Redis 8.12 gives it."
     }
 }

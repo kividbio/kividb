@@ -354,6 +354,11 @@ fn parse(cmd: &[&[u8]]) -> Result<HybridQuery, String> {
             }
         }
     }
+    // The steps after fusion, checked as FT.AGGREGATE checks its clauses
+    // before any of them runs: a count is a number of the size Redis takes.
+    let tail: Vec<&[u8]> = q.tail.iter().map(Vec::as_slice).collect();
+    crate::commands::aggregate_pipeline::check(&tail, 0)
+        .map_err(|e| format!("SEARCH_PARSE_ARGS {e}"))?;
 
     if !q.params.contains_key(&q.vsim_param) {
         return Err(format!(
@@ -580,6 +585,17 @@ fn linear_fuse(
 
 // ── The two queries ─────────────────────────────────────────────────────────
 
+/// How each of the two queries is read: by the command's `TIMEOUT`, their
+/// GEOSHAPE clauses given half of a query's allowance each, so that the two
+/// together spend what one query may.
+fn hybrid_options(deadline: Option<Instant>) -> crate::vector::filter::QueryOptions {
+    crate::vector::filter::QueryOptions {
+        deadline,
+        shape_allowance: crate::vector::shape::Allowance::default().half(),
+        ..Default::default()
+    }
+}
+
 /// The text query, scored by `scorer`: (key, score), best first.
 fn text_ranked(
     ctx: &Ctx,
@@ -588,14 +604,17 @@ fn text_ranked(
     params: &AHashMap<String, Vec<u8>>,
     scorer: Scorer,
     deadline: Option<Instant>,
+    now: &crate::types::QueryClock,
 ) -> Result<(Vec<(String, f64)>, bool), String> {
-    let parsed = crate::vector::filter::parse_query(query, params, def)?;
+    let parsed =
+        crate::vector::filter::parse_query_with(query, params, def, hybrid_options(deadline))?;
     let found = crate::commands::search::filter_search_scored(
         ctx,
         def,
         &parsed.filter,
         None,
         deadline,
+        now,
         scorer,
     );
     let mut out: Vec<(String, f64)> = found
@@ -618,6 +637,7 @@ fn vsim_ranked(
     filter: Option<&str>,
     params: &AHashMap<String, Vec<u8>>,
     deadline: Option<Instant>,
+    now: &crate::types::QueryClock,
 ) -> Result<(Vec<(String, f64)>, bool), String> {
     let FieldType::Vector { metric, algo, .. } = &field.field_type else {
         return Err(format!(
@@ -631,7 +651,10 @@ fn vsim_ranked(
         .ok_or_else(|| "The vector field has no index".to_string())?;
     let db = &ctx.store[*ctx.selected_db];
     let filter = match filter {
-        Some(text) => crate::vector::filter::parse_query(text, params, def)?.filter,
+        Some(text) => {
+            crate::vector::filter::parse_query_with(text, params, def, hybrid_options(deadline))?
+                .filter
+        }
         None => crate::vector::filter::Filter::MatchAll,
     };
     let unfiltered = matches!(filter, crate::vector::filter::Filter::MatchAll);
@@ -647,6 +670,7 @@ fn vsim_ranked(
             &filter,
             None,
             deadline,
+            now,
             |key, fields, json| {
                 if json.is_some() || fields.get(field.name.as_str()).is_some() {
                     scorer.offer(key);
@@ -662,12 +686,25 @@ fn vsim_ranked(
                 VectorAlgo::Hnsw { ef_runtime, .. } => *ef_runtime,
                 VectorAlgo::Flat => k.saturating_mul(2),
             });
-            crate::commands::vector::nearest_shown(db, &field.name, *k, |n| match live {
-                LiveIndex::Flat(idx) => crate::vector::knn_flat(idx, query_vec, n, metric),
-                LiveIndex::Hnsw(idx) => {
-                    crate::vector::knn_hnsw(idx, query_vec, n, ef.max(n).max(50), metric)
-                }
-            })
+            let (nearest, cut) = crate::commands::vector::nearest_shown(
+                db,
+                &def.on,
+                &field.name,
+                *k,
+                now,
+                deadline,
+                live,
+                query_vec,
+                metric,
+                |n| match live {
+                    LiveIndex::Flat(idx) => crate::vector::knn_flat(idx, query_vec, n, metric),
+                    LiveIndex::Hnsw(idx) => {
+                        crate::vector::knn_hnsw(idx, query_vec, n, ef.max(n).max(50), metric)
+                    }
+                },
+            );
+            timed_out = cut;
+            nearest
         }
         VectorMethod::Knn { k, ef_runtime } => {
             let knn = crate::vector::filter::Knn {
@@ -680,7 +717,7 @@ fn vsim_ranked(
                 batch_size: None,
             };
             match crate::commands::vector::knn_planned(
-                ctx, def, &filter, None, &knn, field, deadline,
+                ctx, def, &filter, None, &knn, field, deadline, now,
             ) {
                 Some((nearest, cut)) => {
                     timed_out = cut;
@@ -726,6 +763,17 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
     // would be a part of the cluster's, given as the whole.
     if crate::cluster::search::coordinates(ctx) {
         return Err("ERR FT.HYBRID is not supported across a cluster's masters yet".into());
+    }
+    // The index is looked for before the rest is read, as Redis does: a
+    // command for an index that is not there says so, whatever it says after.
+    // The name is looked up as it is written, so that bytes that are not text
+    // name no index.
+    let given = ctx.cmd.get(1).copied();
+    if let Some(given) = given {
+        let name = String::from_utf8_lossy(given);
+        if ctx.index_store.read().get(name.as_ref()).is_none() {
+            return Err(crate::commands::search::no_such_index(&name));
+        }
     }
     let q = parse(&ctx.cmd)?;
     let scorer = match &q.scorer {
@@ -774,10 +822,13 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
         )
     })?;
     let deadline = crate::commands::search::search_deadline(q.timeout_ms);
+    // One moment for the whole query to judge field deadlines by.
+    let clock = crate::types::QueryClock::new();
+    let now = &clock;
 
     // ── The two lists, each cut to the window ───────────────────────────────
     let (mut text, text_cut) =
-        text_ranked(ctx, &def, &q.search_query, &q.params, scorer, deadline)?;
+        text_ranked(ctx, &def, &q.search_query, &q.params, scorer, deadline, now)?;
     let (mut vsim, vsim_cut) = vsim_ranked(
         ctx,
         &def,
@@ -787,6 +838,7 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
         q.vsim_filter.as_deref(),
         &q.params,
         deadline,
+        now,
     )?;
     // Nearest first; at the same distance, by key.
     rank(&mut vsim, false);
@@ -826,18 +878,24 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
         // The document's fields, for the steps after fusion and for what
         // they show: only when there are any.
         if !q.tail.is_empty() {
-            crate::commands::search::with_doc(db, &def, &key, |fields, doc| {
+            crate::commands::search::with_doc(db, &def, &key, now, |fields, doc| {
                 for (name, value) in fields.iter() {
                     // Text only: a vector's bytes are not a value a row can
                     // show or a step can compute with.
-                    let Ok(value) = std::str::from_utf8(value) else {
+                    let Ok(value) = std::str::from_utf8(&value) else {
                         continue;
                     };
-                    let shown = match def.fields.iter().find(|f| json && &f.name == name) {
+                    // A row's names are text (`key_bytes::text_of`).
+                    let name = crate::key_bytes::text_of(name);
+                    let name: &str = &name;
+                    let shown = match def.fields.iter().find(|f| json && f.name == name) {
                         Some(f) => f.attribute().to_string(),
-                        None => name.clone(),
+                        None => name.to_string(),
                     };
-                    row.insert(shown, value.to_string());
+                    row.insert(
+                        shown,
+                        crate::commands::aggregate_pipeline::escaped(value).into_owned(),
+                    );
                 }
                 if load_all && let Some(doc) = doc {
                     row.insert("$".to_string(), doc.to_string());
@@ -854,7 +912,10 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
             row.insert(name.clone(), score_text(score));
         }
         row.insert("__score".to_string(), score_text(score));
-        row.insert("__key".to_string(), key);
+        row.insert(
+            "__key".to_string(),
+            crate::commands::aggregate_pipeline::escaped(&key).into_owned(),
+        );
         rows.push(row);
     }
 
@@ -881,32 +942,39 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
         return Err("SEARCH_TIMEOUT Timeout limit was reached".into());
     }
     let total = rows.len();
+    // valkey-search's reply: the count, then each row as RESP2 lays it out.
+    let (resp, valkey) = crate::commands::search::search_shape(ctx);
     let shown = shown_fields(&q);
     let grouped = q.tail.iter().any(|a| is(a, "GROUPBY"));
     let results: Vec<Vec<u8>> = rows
         .into_iter()
         .skip(q.limit_offset)
         .take(q.limit_count)
-        .map(|row| row_reply(&row, &shown, grouped, load_all, ctx.resp))
+        .map(|row| row_reply(&row, &shown, grouped, load_all, resp, valkey))
         .collect();
+    if valkey {
+        let mut reply = vec![resp_integer(total as i64)];
+        reply.extend(results);
+        return Ok(resp_array(reply));
+    }
 
-    let resp = ctx.resp;
     let millis = started.elapsed().as_secs_f64() * 1000.0;
     let execution_time = if resp == 3 {
         resp_double_resp3(millis)
     } else {
         resp_bulk_str(&format!("{millis:.6}"))
     };
+    let name = |n: &str| crate::commands::search::map_name(resp, n);
     Ok(resp_map_for(
         resp,
         vec![
-            resp_bulk_str("total_results"),
+            name("total_results"),
             resp_integer(total as i64),
-            resp_bulk_str("results"),
+            name("results"),
             resp_array(results),
-            resp_bulk_str("warnings"),
+            name("warnings"),
             resp_array(warnings),
-            resp_bulk_str("execution_time"),
+            name("execution_time"),
             execution_time,
         ],
     ))
@@ -985,6 +1053,7 @@ fn row_reply(
     grouped: bool,
     load_all: bool,
     resp: u8,
+    valkey: bool,
 ) -> Vec<u8> {
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     if grouped {
@@ -1017,7 +1086,7 @@ fn row_reply(
             } else {
                 crate::commands::aggregate_pipeline::value_reply(value, resp)
             };
-            [resp_bulk_str(name), value]
+            [crate::commands::search::reply_name(name, valkey), value]
         })
         .collect();
     resp_map_for(resp, encoded)

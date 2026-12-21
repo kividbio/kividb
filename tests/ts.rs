@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 //! Integration tests for all TS.* (Time Series) commands.
 //!
 //! Each test spins up an isolated server on a random port.
@@ -8,6 +9,8 @@ use std::net::TcpStream;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod common;
+
 // ── RESP client ───────────────────────────────────────────────────────────────
 
 struct Conn {
@@ -17,11 +20,17 @@ struct Conn {
 
 impl Conn {
     fn connect(port: u16) -> Self {
-        // Retry up to 40 times (2 seconds total) for the server to start
-        for _ in 0..40 {
-            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-                let reader = BufReader::new(s.try_clone().unwrap());
-                return Conn { stream: s, reader };
+        for _ in 0..100 {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
+                    let mut reader = BufReader::new(s.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() && line.starts_with("+PONG") {
+                        let _ = s.set_read_timeout(None);
+                        return Conn { stream: s, reader };
+                    }
+                }
             }
             thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -125,66 +134,68 @@ impl RespValue {
 
 // ── Server fixture ────────────────────────────────────────────────────────────
 
-/// Whether nothing has `port`. It is asked with a socket that is bound and
-/// never listens. One that listened, as this used to, could be given a
-/// connection: a server another test is starting holds, between its fork and
-/// its exec, a copy of every socket this process has open, and a client that
-/// dialled the port in that moment was connected to the copy and then reset
-/// ("Connection reset by peer", at the first command of a test).
-fn port_is_free(port: u16) -> bool {
-    let Ok(probe) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None) else {
-        return false;
-    };
-    // As the server's own socket, so that a copy of this one, while it
-    // lasts, does not keep the server from the port.
-    #[cfg(unix)]
-    let _ = probe.set_reuse_address(true);
-    probe
-        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
-        .is_ok()
-}
-
-/// A port nothing is listening on — and not one the system hands out to
-/// outgoing connections. A client that starts dialling before its server is
-/// listening can otherwise be given, as its own end, the very port it is
-/// dialling: it is then connected to itself and reads back what it writes.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let step = NEXT.fetch_add(1, Ordering::Relaxed);
-        let from = (std::process::id() as u16).wrapping_mul(31);
-        let port = 10_000 + from.wrapping_add(step) % 20_000;
-        if port_is_free(port) {
-            return port;
+/// Start a server on a port of its own and return the port. A port was free
+/// when it was picked; another test process can take it before the server
+/// binds, and the server (which panics on a failed bind) then does not run.
+/// A client that only connected would talk to that other process's server. So
+/// the start is accepted only when the server answering on the port reports
+/// this process's id (these servers run on threads of the test process), and if
+/// the thread ended or another process answers, the server is started again
+/// on another port.
+fn start_server() -> u16 {
+    for _ in 0..10 {
+        let port = common::free_port();
+        let handle = thread::spawn(move || {
+            let config = kividb::config::Config {
+                port,
+                bind: "127.0.0.1".to_string(),
+                threads: 2,
+                aof: false,
+                databases: 16,
+                maxmemory: 0,
+                loglevel: "error".to_string(),
+                io_model: kividb::config::IoModel::Tokio,
+                replicaof: None,
+                replica_announced_port: 0,
+                requirepass: "".to_string(),
+                aclfile: "".to_string(),
+                slowlog_log_slower_than: 10_000,
+                slowlog_max_len: 128,
+                cluster_enabled: false,
+                cluster_node_timeout: 15000,
+                configfile: "./kividb.conf".to_string(),
+                enable_debug_command: kividb::config::DebugCommand::Yes,
+                ..Default::default()
+            };
+            kividb::run_for_test(config);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if handle.is_finished() {
+                eprintln!("the server could not take port {port}");
+                break;
+            }
+            match common::answer(port) {
+                common::Answer::Pid(pid) if pid == std::process::id() => return port,
+                common::Answer::Pid(pid) => {
+                    eprintln!("port {port} is answered by process {pid}, not by this one");
+                    // The server started here cannot listen: let its thread end.
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !handle.is_finished() && std::time::Instant::now() < until {
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no server came up on {port}"
+            );
+            thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-}
-
-fn start_server(port: u16) {
-    thread::spawn(move || {
-        let config = kividb::config::Config {
-            port,
-            bind: "127.0.0.1".to_string(),
-            threads: 2,
-            aof: false,
-            databases: 16,
-            maxmemory: 0,
-            loglevel: "error".to_string(),
-            io_model: kividb::config::IoModel::Tokio,
-            replicaof: None,
-            replica_announced_port: 0,
-            requirepass: "".to_string(),
-            aclfile: "".to_string(),
-            slowlog_log_slower_than: 10_000,
-            slowlog_max_len: 128,
-            cluster_enabled: false,
-            cluster_node_timeout: 15000,
-            configfile: "./kividb.conf".to_string(),
-            ..Default::default()
-        };
-        kividb::run_for_test(config);
-    });
+    panic!("no port could be had for the server");
 }
 
 fn now_ms() -> u64 {
@@ -199,8 +210,7 @@ fn now_ms() -> u64 {
 /// TS.CREATE basic — key created, TS.INFO returns correct metadata
 #[test]
 fn test_ts_create_basic() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(c.cmds(&["TS.CREATE", "ts:basic"]).is_ok());
@@ -218,8 +228,7 @@ fn test_ts_create_basic() {
 /// TS.CREATE with all options
 #[test]
 fn test_ts_create_with_options() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(
@@ -261,8 +270,7 @@ fn test_ts_create_with_options() {
 /// TS.CREATE on existing key returns error
 #[test]
 fn test_ts_create_duplicate_key() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(c.cmds(&["TS.CREATE", "ts:dup"]).is_ok());
@@ -272,8 +280,7 @@ fn test_ts_create_duplicate_key() {
 /// TS.CREATE WRONGTYPE — key exists as string
 #[test]
 fn test_ts_create_wrongtype() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["SET", "ts:str", "hello"]);
@@ -286,8 +293,7 @@ fn test_ts_create_wrongtype() {
 /// TS.ALTER updates retention and duplicate policy
 #[test]
 fn test_ts_alter_retention_and_policy() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:alter"]);
@@ -321,8 +327,7 @@ fn test_ts_alter_retention_and_policy() {
 /// TS.ALTER updates labels — old label removed from index, new one added
 #[test]
 fn test_ts_alter_labels() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:alter:labels", "LABELS", "env", "prod"]);
@@ -357,8 +362,7 @@ fn test_ts_alter_labels() {
 /// TS.ALTER on non-existent key
 #[test]
 fn test_ts_alter_missing_key() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(
@@ -372,8 +376,7 @@ fn test_ts_alter_missing_key() {
 /// TS.ADD basic — returns stored timestamp, TS.GET returns it
 #[test]
 fn test_ts_add_basic() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:add"]);
@@ -391,8 +394,7 @@ fn test_ts_add_basic() {
 /// TS.ADD auto-creates the key if it doesn't exist
 #[test]
 fn test_ts_add_auto_create() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     // Key doesn't exist yet — ADD should create it
@@ -406,8 +408,7 @@ fn test_ts_add_auto_create() {
 /// TS.ADD with * timestamp (auto current time)
 #[test]
 fn test_ts_add_auto_timestamp() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     let before = now_ms();
@@ -425,8 +426,7 @@ fn test_ts_add_auto_timestamp() {
 /// TS.ADD duplicate policy: BLOCK
 #[test]
 fn test_ts_add_dup_block() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:dup:block", "DUPLICATE_POLICY", "BLOCK"]);
@@ -441,8 +441,7 @@ fn test_ts_add_dup_block() {
 /// TS.ADD duplicate policy: FIRST — keeps original value
 #[test]
 fn test_ts_add_dup_first() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:dup:first", "DUPLICATE_POLICY", "FIRST"]);
@@ -455,8 +454,7 @@ fn test_ts_add_dup_first() {
 /// TS.ADD duplicate policy: LAST — keeps latest value
 #[test]
 fn test_ts_add_dup_last() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:dup:last", "DUPLICATE_POLICY", "LAST"]);
@@ -469,8 +467,7 @@ fn test_ts_add_dup_last() {
 /// TS.ADD duplicate policy: MIN — keeps smaller value
 #[test]
 fn test_ts_add_dup_min() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:dup:min", "DUPLICATE_POLICY", "MIN"]);
@@ -484,8 +481,7 @@ fn test_ts_add_dup_min() {
 /// TS.ADD duplicate policy: MAX — keeps larger value
 #[test]
 fn test_ts_add_dup_max() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:dup:max", "DUPLICATE_POLICY", "MAX"]);
@@ -499,8 +495,7 @@ fn test_ts_add_dup_max() {
 /// TS.ADD duplicate policy: SUM — accumulates values
 #[test]
 fn test_ts_add_dup_sum() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:dup:sum", "DUPLICATE_POLICY", "SUM"]);
@@ -516,8 +511,7 @@ fn test_ts_add_dup_sum() {
 /// TS.MADD adds to multiple series in one call
 #[test]
 fn test_ts_madd_basic() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:madd:a"]);
@@ -551,8 +545,7 @@ fn test_ts_madd_basic() {
 /// for that sample, and the others are added.
 #[test]
 fn test_ts_madd_does_not_create_series() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
     c.cmds(&["TS.CREATE", "ts:madd:there"]);
 
@@ -582,8 +575,7 @@ fn test_ts_madd_does_not_create_series() {
 /// TS.INCRBY creates series, increments from 0
 #[test]
 fn test_ts_incrby_from_zero() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.INCRBY", "ts:inc", "5.0", "TIMESTAMP", "1000"]);
@@ -598,8 +590,7 @@ fn test_ts_incrby_from_zero() {
 /// TS.DECRBY decrements the running value
 #[test]
 fn test_ts_decrby() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.INCRBY", "ts:dec", "100.0", "TIMESTAMP", "1000"]);
@@ -615,8 +606,7 @@ fn test_ts_decrby() {
 /// TS.DEL removes samples in range, returns count
 #[test]
 fn test_ts_del_range() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:del"]);
@@ -639,8 +629,7 @@ fn test_ts_del_range() {
 /// TS.DEL on non-existent key returns error
 #[test]
 fn test_ts_del_missing_key() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(c.cmds(&["TS.DEL", "ts:nokey", "0", "9999"]).is_error());
@@ -651,8 +640,7 @@ fn test_ts_del_missing_key() {
 /// TS.GET on empty series returns empty array
 #[test]
 fn test_ts_get_empty_series() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:empty"]);
@@ -663,8 +651,7 @@ fn test_ts_get_empty_series() {
 /// TS.GET returns the latest sample even with many samples
 #[test]
 fn test_ts_get_returns_latest() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:getlatest"]);
@@ -682,8 +669,7 @@ fn test_ts_get_returns_latest() {
 /// TS.GET on non-existent key returns nil
 #[test]
 fn test_ts_get_missing_key() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(c.cmds(&["TS.GET", "ts:nokey"]).is_nil());
@@ -694,8 +680,7 @@ fn test_ts_get_missing_key() {
 /// TS.RANGE returns samples in forward order
 #[test]
 fn test_ts_range_forward() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:range"]);
@@ -720,8 +705,7 @@ fn test_ts_range_forward() {
 /// TS.REVRANGE returns samples in reverse order
 #[test]
 fn test_ts_revrange() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:revrange"]);
@@ -741,8 +725,7 @@ fn test_ts_revrange() {
 /// TS.RANGE with COUNT limits results
 #[test]
 fn test_ts_range_count() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:count"]);
@@ -757,8 +740,7 @@ fn test_ts_range_count() {
 /// TS.RANGE with FILTER_BY_VALUE
 #[test]
 fn test_ts_range_filter_by_value() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:filtval"]);
@@ -783,8 +765,7 @@ fn test_ts_range_filter_by_value() {
 /// TS.RANGE with AGGREGATION AVG
 #[test]
 fn test_ts_range_aggregation_avg() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:agg"]);
@@ -813,8 +794,7 @@ fn test_ts_range_aggregation_avg() {
 /// TS.RANGE with AGGREGATION SUM
 #[test]
 fn test_ts_range_aggregation_sum() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:agg:sum"]);
@@ -839,8 +819,7 @@ fn test_ts_range_aggregation_sum() {
 /// TS.RANGE with AGGREGATION COUNT
 #[test]
 fn test_ts_range_aggregation_count() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:agg:count"]);
@@ -865,8 +844,7 @@ fn test_ts_range_aggregation_count() {
 /// TS.RANGE with AGGREGATION MIN and MAX
 #[test]
 fn test_ts_range_aggregation_min_max() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:agg:minmax"]);
@@ -900,8 +878,7 @@ fn test_ts_range_aggregation_min_max() {
 /// TS.RANGE on non-existent key returns error
 #[test]
 fn test_ts_range_missing_key() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(
@@ -915,8 +892,7 @@ fn test_ts_range_missing_key() {
 /// TS.MGET returns latest sample from each matching series
 #[test]
 fn test_ts_mget_basic() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:mget:a", "LABELS", "type", "sensor"]);
@@ -941,8 +917,7 @@ fn test_ts_mget_basic() {
 /// TS.MGET WITHLABELS includes label pairs
 #[test]
 fn test_ts_mget_withlabels() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:mget:wl", "LABELS", "region", "eu"]);
@@ -965,8 +940,7 @@ fn test_ts_mget_withlabels() {
 /// TS.MGET without FILTER returns error
 #[test]
 fn test_ts_mget_no_filter() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(c.cmds(&["TS.MGET"]).is_error());
@@ -977,8 +951,7 @@ fn test_ts_mget_no_filter() {
 /// TS.MRANGE queries range across multiple series
 #[test]
 fn test_ts_mrange_basic() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:mr:a", "LABELS", "group", "x"]);
@@ -1007,8 +980,7 @@ fn test_ts_mrange_basic() {
 /// TS.MREVRANGE returns data in reverse order per series
 #[test]
 fn test_ts_mrevrange() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:mrr:a", "LABELS", "cat", "rev"]);
@@ -1027,8 +999,7 @@ fn test_ts_mrevrange() {
 /// TS.MRANGE with COUNT limits per-series results
 #[test]
 fn test_ts_mrange_count() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:mrc", "LABELS", "lim", "yes"]);
@@ -1044,8 +1015,7 @@ fn test_ts_mrange_count() {
 /// TS.MRANGE GROUPBY aggregates across series sharing a label value
 #[test]
 fn test_ts_mrange_groupby() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:gb:1", "LABELS", "zone", "east"]);
@@ -1084,8 +1054,7 @@ fn test_ts_mrange_groupby() {
 /// TS.INFO returns all expected fields
 #[test]
 fn test_ts_info_full() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&[
@@ -1139,8 +1108,7 @@ fn test_ts_info_full() {
 /// TS.INFO on missing key returns error
 #[test]
 fn test_ts_info_missing() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(c.cmds(&["TS.INFO", "ts:no"]).is_error());
@@ -1151,8 +1119,7 @@ fn test_ts_info_missing() {
 /// TS.QUERYINDEX finds keys by label equality
 #[test]
 fn test_ts_queryindex_eq() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:qi:1", "LABELS", "env", "prod", "dc", "us1"]);
@@ -1170,8 +1137,7 @@ fn test_ts_queryindex_eq() {
 /// TS.QUERYINDEX with inequality filter
 #[test]
 fn test_ts_queryindex_ne() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:qi:ne:1", "LABELS", "env", "prod"]);
@@ -1189,8 +1155,7 @@ fn test_ts_queryindex_ne() {
 /// TS.QUERYINDEX with set filter l=(v1,v2)
 #[test]
 fn test_ts_queryindex_in_set() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:qi:set:a", "LABELS", "dc", "us1"]);
@@ -1208,8 +1173,7 @@ fn test_ts_queryindex_in_set() {
 /// TS.QUERYINDEX without filter returns error
 #[test]
 fn test_ts_queryindex_no_filter() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(c.cmds(&["TS.QUERYINDEX"]).is_error());
@@ -1220,8 +1184,7 @@ fn test_ts_queryindex_no_filter() {
 /// TS.CREATERULE creates a compaction rule; TS.DELETERULE removes it
 #[test]
 fn test_ts_createrule_deleterule() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:src"]);
@@ -1272,8 +1235,7 @@ fn test_ts_createrule_deleterule() {
 /// its source (`sourceKey`), across a `DUMP` and `RESTORE` too.
 #[test]
 fn test_ts_compaction_writes_closed_buckets_and_latest_adds_the_open_one() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
     c.cmds(&["TS.CREATE", "ob:src"]);
     c.cmds(&["TS.CREATE", "ob:dst"]);
@@ -1364,8 +1326,7 @@ fn test_ts_compaction_writes_closed_buckets_and_latest_adds_the_open_one() {
 /// TS.CREATERULE duplicate rule rejected
 #[test]
 fn test_ts_createrule_duplicate() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:cr:src"]);
@@ -1394,8 +1355,7 @@ fn test_ts_createrule_duplicate() {
 /// TS.CREATERULE propagates samples to destination on TS.ADD
 #[test]
 fn test_ts_createrule_propagation() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:prop:src"]);
@@ -1423,8 +1383,7 @@ fn test_ts_createrule_propagation() {
 /// TS.DELETERULE on missing rule returns error
 #[test]
 fn test_ts_deleterule_missing() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:dr:src"]);
@@ -1440,8 +1399,7 @@ fn test_ts_deleterule_missing() {
 /// Retention trims old samples — after retention period they should not be returned
 #[test]
 fn test_ts_retention_trims_old_samples() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     // Retention = 1000ms
@@ -1469,8 +1427,7 @@ fn test_ts_retention_trims_old_samples() {
 /// RANGE — FIRST aggregation returns first sample in each bucket
 #[test]
 fn test_ts_range_agg_first_last() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:fl"]);
@@ -1504,8 +1461,7 @@ fn test_ts_range_agg_first_last() {
 /// RANGE — RANGE aggregation returns max - min in each bucket
 #[test]
 fn test_ts_range_agg_range() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:rng"]);
@@ -1529,8 +1485,7 @@ fn test_ts_range_agg_range() {
 /// RANGE — STD.P aggregation (population std dev)
 #[test]
 fn test_ts_range_agg_std() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "ts:std"]);
@@ -1595,8 +1550,7 @@ fn query_index(c: &mut Conn, filter: &str) -> Vec<String> {
 /// were passed over, and the series made with the defaults (#555).
 #[test]
 fn test_ts_incrby_creates_the_series_with_its_options() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     let r = c.cmds(&[
@@ -1644,8 +1598,7 @@ fn test_ts_incrby_creates_the_series_with_its_options() {
 /// `TS.INCRBY` trims the series to its retention, as `TS.ADD` does (#555).
 #[test]
 fn test_ts_incrby_trims_to_the_retention() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(
@@ -1667,8 +1620,7 @@ fn test_ts_incrby_trims_to_the_retention() {
 /// it too: it used to end the parse, silently (#565).
 #[test]
 fn test_ts_chunk_size_keyword() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(
@@ -1731,8 +1683,7 @@ fn test_ts_chunk_size_keyword() {
 /// the options after it were dropped (#565).
 #[test]
 fn test_ts_unknown_option_is_passed_over() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     assert!(
@@ -1777,7 +1728,7 @@ fn test_ts_unknown_option_is_passed_over() {
     let refused: &[&[&str]] = &[
         &["TS.ALTER", "opt:u", "RETENTION"],
         &["TS.ALTER", "opt:u", "RETENTION", "0", "ENCODING", "FOO"],
-        &["TS.CREATE", "opt:new", "IGNORE", "5", "0.5"],
+        &["TS.CREATE", "opt:new", "IGNORE", "5"],
         &["TS.DECRBY", "opt:new", "1", "TIMESTAMP"],
     ];
     for cmd in refused {
@@ -1791,8 +1742,7 @@ fn test_ts_unknown_option_is_passed_over() {
 /// `CHUNK_SIZE 4096`, and `LABELS` with no pairs (#565).
 #[test]
 fn test_ts_alter_sets_default_values() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&[
@@ -1824,8 +1774,7 @@ fn test_ts_alter_sets_default_values() {
 /// keeps its own, as in RedisTimeSeries. It used to be passed over.
 #[test]
 fn test_ts_add_on_duplicate_is_for_the_sample() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "opt:d", "DUPLICATE_POLICY", "BLOCK"]);
@@ -1846,8 +1795,7 @@ fn test_ts_add_on_duplicate_is_for_the_sample() {
 /// behind was the master's alone.
 #[test]
 fn test_ts_add_refused_changes_nothing() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&["TS.CREATE", "opt:b", "DUPLICATE_POLICY", "BLOCK"]);
@@ -1881,8 +1829,7 @@ fn test_ts_add_refused_changes_nothing() {
 /// after them makes the option; otherwise they are labels.
 #[test]
 fn test_ts_labels_end_at_a_two_word_option_only() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&[
@@ -1923,8 +1870,7 @@ fn test_ts_labels_end_at_a_two_word_option_only() {
 /// logged as a negative number, which they refused (#592).
 #[test]
 fn test_ts_time_above_i64_max_is_refused() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     let max = i64::MAX.to_string();
@@ -1947,14 +1893,38 @@ fn test_ts_time_above_i64_max_is_refused() {
     assert_eq!(c.cmds(&["TS.RANGE", "big", "-", "+"]).as_array().len(), 3);
 }
 
+/// A time of `-0` is refused, as RedisTimeSeries refuses it, by every
+/// command that takes a sample's time; nothing is made.
+#[test]
+fn test_ts_time_minus_zero_is_refused() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    assert!(c.cmds(&["TS.ADD", "z", "-0", "1"]).is_error());
+    assert!(
+        c.cmds(&["TS.INCRBY", "z", "1", "TIMESTAMP", "-0"])
+            .is_error()
+    );
+    assert!(
+        c.cmds(&["TS.DECRBY", "z", "1", "TIMESTAMP", "-0"])
+            .is_error()
+    );
+    assert_eq!(c.cmds(&["EXISTS", "z"]).as_int(), 0);
+    assert!(c.cmds(&["TS.CREATE", "m"]).is_ok());
+    let replies = c.cmds(&["TS.MADD", "m", "-0", "1", "m", "0", "2"]);
+    let replies = replies.as_array();
+    assert!(replies[0].is_error(), "{replies:?}");
+    assert_eq!(replies[1].as_int(), 0);
+    assert_eq!(c.cmds(&["TS.RANGE", "m", "-", "+"]).as_array().len(), 1);
+}
+
 /// `DUMP` and `RESTORE` carry a series: its samples, retention, chunk size,
 /// duplicate policy and labels, and the label index finds the restored key.
 /// Not its compaction rules, nor the series it is a compaction of: as in
 /// RedisTimeSeries, a payload is without links to other keys (#593).
 #[test]
 fn test_ts_dump_restore() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     c.cmds(&[
@@ -2072,8 +2042,7 @@ fn ts_source(c: &mut Conn, key: &str) -> Option<String> {
 /// (#593).
 #[test]
 fn test_ts_links_left_behind_are_dead() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
     let rule = |c: &mut Conn, s: &str, d: &str| {
         c.cmds(&["TS.CREATERULE", s, d, "AGGREGATION", "sum", "10"])
@@ -2166,8 +2135,7 @@ fn test_ts_links_left_behind_are_dead() {
 /// Inside `MULTI`, a time above `i64::MAX` is refused too (#592).
 #[test]
 fn test_ts_time_above_i64_max_is_refused_in_multi() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
 
     let over = (i64::MAX as u64 + 1).to_string();
@@ -2189,8 +2157,7 @@ fn test_ts_time_above_i64_max_is_refused_in_multi() {
 /// the new name. `COPY` makes a series without links (#593).
 #[test]
 fn test_ts_rename_and_copy_keep_compactions_right() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
     let range_len = |c: &mut Conn, key: &str| c.cmds(&["TS.RANGE", key, "-", "+"]).as_array().len();
 
@@ -2281,8 +2248,7 @@ fn test_ts_rename_and_copy_keep_compactions_right() {
 /// source `lp:s`, as 1.2.0's `DUMP` wrote it.
 #[test]
 fn test_ts_restore_of_a_payload_with_links_leaves_them_out() {
-    let port = free_port();
-    start_server(port);
+    let port = start_server();
     let mut c = Conn::connect(port);
     for key in ["lp:s", "lp:d"] {
         c.cmds(&["TS.CREATE", key]);
@@ -2321,3 +2287,549 @@ fn hex(text: &str) -> Vec<u8> {
 }
 
 const LINKED_PAYLOAD: &str = "4b495649444230310100000001000000760f01000000010000000000000000000000000004400000000000000000001000000000000001000000010000006b0100000076040000004c41535401000000040000006c703a640300000073756d0a000000000000000000000000000000040000006c703a73000000000a0036e9b62d4fa3a05d";
+
+// ── Label order (#612) ───────────────────────────────────────────────────────
+
+/// The label names of the tests below: neither sorted nor in the order of
+/// any hash, so a series that holds them in a hash map shows another order
+/// as soon as a map is made again (a restore, a load, a replica).
+const ORDER_NAMES: [&str; 8] = ["zeta", "alpha", "mid", "beta", "omega", "delta", "c", "b"];
+
+/// `LABELS` words for the names above, from the `at`th one on.
+fn order_given(at: usize) -> Vec<String> {
+    let mut given: Vec<String> = ORDER_NAMES
+        .iter()
+        .enumerate()
+        .flat_map(|(i, n)| [n.to_string(), format!("v{i}")])
+        .collect();
+    given.rotate_left(2 * at);
+    given
+}
+
+/// `TS.INFO key`'s labels as flat text, in the order it gives them.
+fn info_labels(c: &mut Conn, key: &str) -> Vec<String> {
+    let info = c.cmds(&["TS.INFO", key]);
+    let arr = info.as_array();
+    let at = arr
+        .iter()
+        .position(|v| matches!(v, RespValue::Bulk(b) if b == b"labels"))
+        .unwrap();
+    arr[at + 1]
+        .as_array()
+        .iter()
+        .flat_map(|pair| pair.as_array().iter().map(|v| v.as_str().to_string()))
+        .collect()
+}
+
+fn digest_of(c: &mut Conn, key: &str) -> String {
+    c.cmds(&["DEBUG", "DIGEST-VALUE", key]).as_array()[0]
+        .as_str()
+        .to_string()
+}
+
+/// A series' labels come back in the order they were given, as in
+/// RedisTimeSeries: in `TS.INFO`, `TS.MGET`, `TS.MRANGE` with `WITHLABELS`
+/// (it sorted them) and after `TS.ALTER`; and a `DUMP` restored makes a
+/// series with the same labels in the same order, so the same
+/// `DEBUG DIGEST-VALUE`.
+#[test]
+fn test_ts_labels_keep_the_order_given() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    for round in 0..10 {
+        let key = format!("lo:{round}");
+        let given = order_given(round % ORDER_NAMES.len());
+        let mut create = vec!["TS.CREATE", key.as_str(), "LABELS"];
+        create.extend(given.iter().map(String::as_str));
+        assert!(c.cmds(&create).is_ok());
+        assert_eq!(info_labels(&mut c, &key), given, "{key}");
+        c.cmds(&["TS.ADD", &key, "1000", "5"]);
+
+        // TS.MGET and TS.MRANGE, WITHLABELS.
+        let want = |pairs: &RespValue| -> Vec<String> {
+            pairs
+                .as_array()
+                .iter()
+                .flat_map(|p| p.as_array().iter().map(|v| v.as_str().to_string()))
+                .collect()
+        };
+        let filter = format!("{}=v{}", ORDER_NAMES[0], 0);
+        let r = c.cmds(&["TS.MGET", "WITHLABELS", "FILTER", &filter]);
+        let row = r
+            .as_array()
+            .iter()
+            .find(|row| row.as_array()[0].as_str() == key)
+            .unwrap_or_else(|| panic!("{key} not in {r:?}"));
+        assert_eq!(want(&row.as_array()[1]), given, "MGET {key}");
+        let r = c.cmds(&["TS.MRANGE", "-", "+", "WITHLABELS", "FILTER", &filter]);
+        let row = r
+            .as_array()
+            .iter()
+            .find(|row| row.as_array()[0].as_str() == key)
+            .unwrap_or_else(|| panic!("{key} not in {r:?}"));
+        assert_eq!(want(&row.as_array()[1]), given, "MRANGE {key}");
+
+        // TS.ALTER: replaces them, in the order given.
+        let altered = order_given((round + 3) % ORDER_NAMES.len());
+        let mut alter = vec!["TS.ALTER", key.as_str(), "LABELS"];
+        alter.extend(altered.iter().map(String::as_str));
+        assert!(c.cmds(&alter).is_ok());
+        assert_eq!(info_labels(&mut c, &key), altered, "ALTER {key}");
+
+        // DUMP and RESTORE: the same order, the same digest.
+        let RespValue::Bulk(payload) = c.cmds(&["DUMP", &key]) else {
+            panic!("DUMP {key}");
+        };
+        let copy = format!("{key}:copy");
+        assert!(
+            c.cmd(&[b"RESTORE", copy.as_bytes(), b"0", &payload])
+                .is_ok()
+        );
+        assert_eq!(info_labels(&mut c, &copy), altered, "RESTORE {copy}");
+        assert_eq!(digest_of(&mut c, &copy), digest_of(&mut c, &key), "{key}");
+    }
+
+    // The label index finds them: the series with alpha=v1 (the second name).
+    let r = c.cmds(&["TS.QUERYINDEX", "alpha=v1"]);
+    assert!(!r.as_array().is_empty());
+}
+
+// ── IGNORE option tests ──────────────────────────────────────────────────────
+
+#[test]
+fn test_ts_create_and_alter_ignore() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    // TS.CREATE with IGNORE
+    assert!(
+        c.cmds(&["TS.CREATE", "ts:ign:create", "IGNORE", "5000", "0.5",])
+            .is_ok()
+    );
+
+    let info = c.cmds(&["TS.INFO", "ts:ign:create"]);
+    let arr = info.as_array();
+    let find_field = |name: &str| -> Option<usize> {
+        arr.iter().position(|v| match v {
+            RespValue::Bulk(b) => std::str::from_utf8(b).unwrap_or("") == name,
+            RespValue::SimpleStr(s) => s.as_str() == name,
+            _ => false,
+        })
+    };
+    let time_pos = find_field("ignoreMaxTimeDiff").unwrap();
+    assert_eq!(arr[time_pos + 1].as_str(), "5000");
+    let val_pos = find_field("ignoreMaxValDiff").unwrap();
+    assert_eq!(arr[val_pos + 1].as_str(), "0.5");
+
+    // TS.ALTER with IGNORE
+    assert!(
+        c.cmds(&["TS.ALTER", "ts:ign:create", "IGNORE", "10000", "1.25",])
+            .is_ok()
+    );
+    let info = c.cmds(&["TS.INFO", "ts:ign:create"]);
+    let arr = info.as_array();
+    let time_pos = find_field("ignoreMaxTimeDiff").unwrap();
+    assert_eq!(arr[time_pos + 1].as_str(), "10000");
+    let val_pos = find_field("ignoreMaxValDiff").unwrap();
+    assert_eq!(arr[val_pos + 1].as_str(), "1.25");
+}
+
+#[test]
+fn test_ts_add_ignore_suppression() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    // Create series with IGNORE 5000 (ms) and 0.5 (val delta)
+    assert!(
+        c.cmds(&[
+            "TS.CREATE",
+            "ts:filter",
+            "DUPLICATE_POLICY",
+            "LAST",
+            "IGNORE",
+            "5000",
+            "0.5",
+        ])
+        .is_ok()
+    );
+
+    // First sample is always stored
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:filter", "1000", "10.0"]).as_int(),
+        1000
+    );
+
+    // Delta t = 1000 (<= 5000), Delta v = 0.2 (<= 0.5) -> IGNORED, returns last stored ts (1000)
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:filter", "2000", "10.2"]).as_int(),
+        1000
+    );
+
+    // Verify it was NOT stored in the series
+    let range = c.cmds(&["TS.RANGE", "ts:filter", "-", "+"]);
+    let samples = range.as_array();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].as_array()[0].as_int(), 1000);
+    assert_eq!(samples[0].as_array()[1].as_f64(), 10.0);
+
+    // Delta t = 1000 (<= 5000), Delta v = 0.6 (> 0.5) -> NOT ignored, stored
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:filter", "2000", "10.6"]).as_int(),
+        2000
+    );
+    let range = c.cmds(&["TS.RANGE", "ts:filter", "-", "+"]);
+    assert_eq!(range.as_array().len(), 2);
+
+    // Delta t = 6000 (> 5000), Delta v = 0.1 (<= 0.5) -> NOT ignored, stored
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:filter", "8000", "10.7"]).as_int(),
+        8000
+    );
+    let range = c.cmds(&["TS.RANGE", "ts:filter", "-", "+"]);
+    assert_eq!(range.as_array().len(), 3);
+}
+
+#[test]
+fn test_ts_add_auto_create_with_ignore_and_override() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    // Auto-create with IGNORE
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:auto", "1000", "20.0", "IGNORE", "3000", "1.0"])
+            .as_int(),
+        1000
+    );
+
+    // Within threshold -> ignored, returns 1000
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:auto", "2500", "20.8"]).as_int(),
+        1000
+    );
+
+    // IGNORE on TS.ADD to an existing series is not a per-sample override.
+    // The series keeps its configured thresholds (3000, 1.0), so delta_t=2000 <= 3000 and delta_v=0.5 <= 1.0 is ignored -> returns 1000!
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:auto", "3000", "20.5", "IGNORE", "500", "0.1"])
+            .as_int(),
+        1000
+    );
+}
+
+#[test]
+fn test_ts_ignore_malformed_syntax() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    let err_msg = "TSDB: Couldn't parse IGNORE";
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:bad", "IGNORE"]),
+        RespValue::Error(err_msg.to_string())
+    );
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:bad", "IGNORE", "5000"]),
+        RespValue::Error(err_msg.to_string())
+    );
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:bad", "IGNORE", "abc", "0.5"]),
+        RespValue::Error(err_msg.to_string())
+    );
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:bad", "IGNORE", "5000", "xyz"]),
+        RespValue::Error(err_msg.to_string())
+    );
+    let neg_msg = "TSDB: IGNORE arguments cannot be negative";
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:bad", "IGNORE", "5000", "-0.5"]),
+        RespValue::Error(neg_msg.to_string())
+    );
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:bad", "IGNORE", "-5000", "0.5"]),
+        RespValue::Error(neg_msg.to_string())
+    );
+}
+
+#[test]
+fn test_ts_ignore_exact_boundaries() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:bound", "IGNORE", "100", "2.0"])
+            .as_str(),
+        "OK"
+    );
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:bound", "1000", "10.0"]).as_int(),
+        1000
+    );
+
+    // Exact limits (delta_t == 100, delta_v == 2.0) -> IGNORED
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:bound", "1100", "12.0"]).as_int(),
+        1000
+    );
+
+    // delta_t == 101 > 100 -> ADDED
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:bound", "1101", "12.0"]).as_int(),
+        1101
+    );
+
+    // Now last sample is 1101: 12.0.
+    // delta_v == 2.001 > 2.0 -> ADDED
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:bound", "1201", "14.001"]).as_int(),
+        1201
+    );
+}
+
+#[test]
+fn test_ts_ignore_timestamp_before_last_never_ignored() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:ooo", "IGNORE", "1000", "5.0"])
+            .as_str(),
+        "OK"
+    );
+    assert_eq!(c.cmds(&["TS.ADD", "ts:ooo", "2000", "10.0"]).as_int(), 2000);
+
+    // Timestamp before last (1999 < 2000) is never ignored even if within threshold
+    assert_eq!(c.cmds(&["TS.ADD", "ts:ooo", "1999", "10.0"]).as_int(), 1999);
+}
+
+#[test]
+fn test_ts_ignore_duplicate_policy_handling() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    // Series whose policy is SUM is never ignored
+    assert_eq!(
+        c.cmds(&[
+            "TS.CREATE",
+            "ts:sum",
+            "DUPLICATE_POLICY",
+            "SUM",
+            "IGNORE",
+            "1000",
+            "5.0"
+        ])
+        .as_str(),
+        "OK"
+    );
+    assert_eq!(c.cmds(&["TS.ADD", "ts:sum", "1000", "10.0"]).as_int(), 1000);
+    // Duplicate at same timestamp with policy SUM -> not ignored, sums value
+    assert_eq!(c.cmds(&["TS.ADD", "ts:sum", "1000", "5.0"]).as_int(), 1000);
+    let get = c.cmds(&["TS.GET", "ts:sum"]);
+    assert_eq!(get.as_array()[1].as_str(), "15");
+
+    // ON_DUPLICATE LAST turns ignore filter on for this sample
+    assert_eq!(
+        c.cmds(&[
+            "TS.CREATE",
+            "ts:on_dup",
+            "DUPLICATE_POLICY",
+            "BLOCK",
+            "IGNORE",
+            "1000",
+            "5.0"
+        ])
+        .as_str(),
+        "OK"
+    );
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:on_dup", "1000", "10.0"]).as_int(),
+        1000
+    );
+    // With ON_DUPLICATE LAST, ignore check runs and suppresses the duplicate
+    assert_eq!(
+        c.cmds(&[
+            "TS.ADD",
+            "ts:on_dup",
+            "1000",
+            "10.0",
+            "ON_DUPLICATE",
+            "LAST"
+        ])
+        .as_int(),
+        1000
+    );
+}
+
+#[test]
+fn test_ts_madd_with_ignore() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:m1", "IGNORE", "1000", "1.0"])
+            .as_str(),
+        "OK"
+    );
+    assert_eq!(c.cmds(&["TS.CREATE", "ts:m2"]).as_str(), "OK");
+
+    assert_eq!(c.cmds(&["TS.ADD", "ts:m1", "1000", "10.0"]).as_int(), 1000);
+    assert_eq!(c.cmds(&["TS.ADD", "ts:m2", "1000", "10.0"]).as_int(), 1000);
+
+    // TS.MADD: ts:m1 within ignore limits (delta_t=500, delta_v=0.5) -> ignored, replies 1000
+    // ts:m2 has no ignore -> added, replies 1500
+    let res = c.cmds(&["TS.MADD", "ts:m1", "1500", "10.5", "ts:m2", "1500", "10.5"]);
+    assert_eq!(res.as_array()[0].as_int(), 1000);
+    assert_eq!(res.as_array()[1].as_int(), 1500);
+
+    // Check sample counts via TS.RANGE
+    let r1 = c.cmds(&["TS.RANGE", "ts:m1", "-", "+"]);
+    assert_eq!(r1.as_array().len(), 1);
+    let r2 = c.cmds(&["TS.RANGE", "ts:m2", "-", "+"]);
+    assert_eq!(r2.as_array().len(), 2);
+}
+
+#[test]
+fn test_ts_ignore_persistence_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = |port: u16| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .current_dir(dir.path())
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let (mut child, port) = common::start_verified(&spawn);
+
+    let mut c = Conn::connect(port);
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "ts:restart", "IGNORE", "5000", "2.5"])
+            .as_str(),
+        "OK"
+    );
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:restart", "1000", "10.0"]).as_int(),
+        1000
+    );
+    assert_eq!(c.cmds(&["SAVE"]).as_str(), "OK");
+    drop(c);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let (mut child, port, _) = common::restart_verified(&spawn, port);
+
+    let mut c = Conn::connect(port);
+    let info = c.cmds(&["TS.INFO", "ts:restart"]);
+    let arr = info.as_array();
+    let time_diff_idx = arr
+        .iter()
+        .position(|item| matches!(item, RespValue::Bulk(b) if b == b"ignoreMaxTimeDiff"))
+        .unwrap();
+    assert_eq!(arr[time_diff_idx + 1].as_int(), 5000);
+    let val_diff_idx = arr
+        .iter()
+        .position(|item| matches!(item, RespValue::Bulk(b) if b == b"ignoreMaxValDiff"))
+        .unwrap();
+    assert_eq!(arr[val_diff_idx + 1].as_f64(), 2.5);
+
+    // Ignored sample after restart
+    assert_eq!(
+        c.cmds(&["TS.ADD", "ts:restart", "2000", "11.0"]).as_int(),
+        1000
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Through the AOF: a sample `IGNORE` left out is not logged, a write after
+/// it (on the same thread: one worker) is, and the settings come back from
+/// the log and from a rewrite of it. The server's own I/O loop, so io_uring
+/// on Linux.
+#[test]
+fn test_ts_ignore_through_the_aof_and_its_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |port: u16| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .current_dir(dir.path())
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--threads",
+                "1",
+                "--appendonly",
+                "yes",
+                "--appendfsync",
+                "always",
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let ignore_settings = |c: &mut Conn| {
+        let info = c.cmds(&["TS.INFO", "s"]);
+        let arr = info.as_array();
+        let at = |name: &[u8]| {
+            arr.iter()
+                .position(|item| matches!(item, RespValue::Bulk(b) if b == name))
+                .unwrap()
+        };
+        (
+            arr[at(b"ignoreMaxTimeDiff") + 1].as_int(),
+            arr[at(b"ignoreMaxValDiff") + 1].as_f64(),
+        )
+    };
+
+    let (mut child, port) = common::start_verified(&start);
+    let mut c = Conn::connect(port);
+    assert_eq!(
+        c.cmds(&["TS.CREATE", "s", "IGNORE", "1000", "1.0"])
+            .as_str(),
+        "OK"
+    );
+    assert_eq!(c.cmds(&["TS.ADD", "s", "1000", "10"]).as_int(), 1000);
+    assert_eq!(c.cmds(&["TS.ADD", "s", "1500", "10.5"]).as_int(), 1000);
+    assert_eq!(c.cmds(&["SET", "after", "v"]).as_str(), "OK");
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let (mut child, port, _) = common::restart_verified(&start, port);
+    let mut c = Conn::connect(port);
+    assert_eq!(c.cmds(&["GET", "after"]).as_str(), "v");
+    let range = c.cmds(&["TS.RANGE", "s", "-", "+"]);
+    assert_eq!(range.as_array().len(), 1, "{range:?}");
+    assert_eq!(ignore_settings(&mut c), (1000, 1.0));
+
+    // A rewrite writes the series whole, with its settings.
+    assert_eq!(
+        c.cmds(&["TS.ALTER", "s", "IGNORE", "2000", "2.5"]).as_str(),
+        "OK"
+    );
+    c.cmds(&["BGREWRITEAOF"]);
+    for _ in 0..200 {
+        let info = c.cmds(&["INFO", "persistence"]);
+        if info.as_str().contains("aof_rewrite_in_progress:0")
+            && !info.as_str().contains("aof_rewrite_scheduled:1")
+        {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let (mut child, port, _) = common::restart_verified(&start, port);
+    let mut c = Conn::connect(port);
+    assert_eq!(ignore_settings(&mut c), (2000, 2.5));
+    assert_eq!(c.cmds(&["TS.ADD", "s", "2500", "12"]).as_int(), 1000);
+    assert_eq!(c.cmds(&["GET", "after"]).as_str(), "v");
+    let _ = child.kill();
+    let _ = child.wait();
+}

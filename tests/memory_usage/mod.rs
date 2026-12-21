@@ -123,33 +123,70 @@ pub fn free_port() -> u16 {
     }
 }
 
+fn spawn_server(dir: &std::path::Path, port: u16) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kividb"));
+    command
+        .current_dir(dir)
+        .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+        .args(["--configfile", "kividb.conf", "--threads", "2"])
+        .args(["--enable-debug-command", "yes"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(model) = std::env::var("KIVIDB_TEST_IO_MODEL") {
+        command.args(["--io-model", &model]);
+    }
+    command.spawn().expect("start kividb")
+}
+
 impl Server {
     pub fn start() -> Self {
         let dir = tempfile::tempdir().unwrap().keep();
         let port = free_port();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kividb"));
-        command
-            .current_dir(&dir)
-            .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
-            .args(["--configfile", "kividb.conf", "--threads", "2"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(model) = std::env::var("KIVIDB_TEST_IO_MODEL") {
-            command.args(["--io-model", &model]);
-        }
-        let child = command.spawn().expect("start kividb");
+        let child = spawn_server(&dir, port);
         Server { port, dir, child }
     }
 
-    pub fn connect(&self) -> Conn {
+    /// Starts the server again on another port.
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.port = free_port();
+        self.child = spawn_server(&self.dir, self.port);
+    }
+
+    /// A connection to this server, and no other. The port was free when it
+    /// was picked, but the probe holds nothing while the server starts: a
+    /// server another test process is starting on the same port can bind it
+    /// first, and this one then exits with the port in use. Connecting
+    /// would reach that other server, and `used_memory` would be its, with
+    /// whatever its test loads at the time on top of this one's keys. So
+    /// the server that answers has to be the child's own (`process_id`),
+    /// and if it is not, the child starts again on another port.
+    pub fn connect(&mut self) -> Conn {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
+            if self.child.try_wait().ok().flatten().is_some() {
+                self.restart();
+                continue;
+            }
             match TcpStream::connect(("127.0.0.1", self.port)) {
                 Ok(s) => {
                     let mut c = Conn {
                         reader: BufReader::new(s.try_clone().unwrap()),
                         writer: s,
                     };
+                    if c.process_id() != self.child.id() as u64 {
+                        drop(c);
+                        // The child may be about to bind: give it a moment
+                        // before deciding that it has lost the port.
+                        std::thread::sleep(Duration::from_millis(100));
+                        if self.child.try_wait().ok().flatten().is_some() {
+                            self.restart();
+                        } else if Instant::now() >= deadline {
+                            panic!("port {} is another server's", self.port);
+                        }
+                        continue;
+                    }
                     // No snapshots while it is measured.
                     c.ok(&[b"CONFIG", b"SET", b"save", b""]);
                     return c;
@@ -271,6 +308,21 @@ impl Conn {
         }
     }
 
+    /// `process_id` of the server this connection reaches.
+    pub fn process_id(&mut self) -> u64 {
+        let Reply::Bulk(Some(info)) = self.cmd(&[b"INFO", b"server"]) else {
+            panic!("INFO server");
+        };
+        String::from_utf8(info)
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("process_id:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
     pub fn used_memory(&mut self) -> u64 {
         let Reply::Bulk(Some(info)) = self.cmd(&[b"INFO", b"memory"]) else {
             panic!("INFO memory");
@@ -285,14 +337,63 @@ impl Conn {
             .unwrap()
     }
 
-    /// `used_memory` once two readings 50 ms apart agree (background frees
-    /// done), for at most two seconds.
+    /// `MEMORY USAGE key SAMPLES 0` once four readings 50 ms apart agree,
+    /// for at most four seconds. A set, hash or sorted set that a write left
+    /// part-way through a resize of its table (or holding the old array of
+    /// one it finished) holds both arrays until the background finishes it
+    /// (#764), and its usage counts both, as Redis's counts both tables of a
+    /// dictionary being rehashed: a 1,000-member set read 30,588 bytes, then
+    /// 18,052 once the background was done.
+    pub fn settled_usage(&mut self, key: &[u8]) -> i64 {
+        let cmd: [&[u8]; 5] = [b"MEMORY", b"USAGE", key, b"SAMPLES", b"0"];
+        let mut last = self.int(&cmd);
+        let mut same = 0;
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = self.int(&cmd);
+            same = if now == last { same + 1 } else { 0 };
+            if same == 3 {
+                return now;
+            }
+            last = now;
+        }
+        last
+    }
+
+    /// Seventeen `PING`s, one at a time: brings this connection's buffers to
+    /// the small size every connection starts with. The server keeps a
+    /// buffer that a long pipeline grew (32 KiB for reads, and as much as the
+    /// replies for writes) until sixteen turns in a row have not needed more
+    /// than a small read's room, and then gives it back, on either I/O model
+    /// (before the next read on the Tokio loop); the buffers are in
+    /// `used_memory`, so a count taken after a pipeline and one taken
+    /// before it differ by what the pipeline grew, unless both are taken
+    /// from a connection in this state. [`Conn::settled_used_memory`] does
+    /// that. Not a matter of waiting: the idle timer that also gives a grown
+    /// buffer back may or may not have fired.
+    pub fn small_reads(&mut self) {
+        for _ in 0..17 {
+            assert!(matches!(self.cmd(&[b"PING"]), Reply::Simple));
+        }
+    }
+
+    /// `used_memory` once four readings 50 ms apart agree (background frees
+    /// done, and a large set's resize the background finishes: #764), for
+    /// at most four seconds.
+    ///
+    /// Taken from a connection whose buffers are small ([`Conn::small_reads`]),
+    /// so that the connection's own buffers, which a pipeline grows, are
+    /// the same size at every reading and are not part of a difference
+    /// between two.
     pub fn settled_used_memory(&mut self) -> u64 {
+        self.small_reads();
         let mut last = self.used_memory();
-        for _ in 0..40 {
+        let mut same = 0;
+        for _ in 0..80 {
             std::thread::sleep(Duration::from_millis(50));
             let now = self.used_memory();
-            if now == last {
+            same = if now == last { same + 1 } else { 0 };
+            if same == 3 {
                 return now;
             }
             last = now;
@@ -335,7 +436,7 @@ pub struct Row {
 }
 
 pub fn run(case: &Case) -> Row {
-    let server = Server::start();
+    let mut server = Server::start();
     let mut c = server.connect();
     let keys = (MEMBERS_PER_CASE / case.size.max(1)).clamp(200, 20_000);
 

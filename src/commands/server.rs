@@ -1,4 +1,5 @@
 use crate::commands::ctx::Ctx;
+use crate::cpus::BuilderExt as _;
 use crate::loglevel::LOG_LEVEL;
 use crate::read_lock;
 use crate::resp::write::*;
@@ -77,7 +78,7 @@ fn replication_and_cluster_config(ctx: &Ctx) -> Vec<(&'static str, String)> {
     // and a `CONFIG GET` that met one stopped the node for good, every
     // command that reads the topology queued behind it.
     let (announce_ip, announce_port, announce_bus_port) = ctx.cluster.announce();
-    let (announce_hostname, announce_client_port) = {
+    let (announce_hostname, announce_client_port, client_ips) = {
         let nodes = ctx.cluster.nodes.read();
         let me = nodes.get(&ctx.cluster.myself());
         (
@@ -85,6 +86,11 @@ fn replication_and_cluster_config(ctx: &Ctx) -> Vec<(&'static str, String)> {
                 .unwrap_or_else(|| ctx.config.cluster_announce_hostname.clone()),
             me.map(|me| me.announced_client_port)
                 .unwrap_or(ctx.config.cluster_announce_client_port),
+            me.map(|me| me.client_ips.clone())
+                .unwrap_or_else(|| crate::cluster::ClientIps {
+                    v4: ctx.config.cluster_announce_client_ipv4.clone(),
+                    v6: ctx.config.cluster_announce_client_ipv6.clone(),
+                }),
         )
     };
     vec![
@@ -163,6 +169,8 @@ fn replication_and_cluster_config(ctx: &Ctx) -> Vec<(&'static str, String)> {
             "cluster-announce-client-port",
             announce_client_port.to_string(),
         ),
+        ("cluster-announce-client-ipv4", client_ips.v4),
+        ("cluster-announce-client-ipv6", client_ips.v6),
         ("cluster-announce-bus-port", announce_bus_port.to_string()),
         ("cluster-port", ctx.config.cluster_port.to_string()),
         (
@@ -259,6 +267,7 @@ fn replication_and_cluster_config(ctx: &Ctx) -> Vec<(&'static str, String)> {
     ]
     .into_iter()
     .chain(crate::commands::bf::config_rows())
+    .chain(crate::commands::cf::config_rows())
     .collect()
 }
 
@@ -316,6 +325,15 @@ const NOT_MEMORY_OR_PERCENT: &str = "ERR argument must be a memory or percent va
 /// they may send; redis-py and Jedis turn on their client-side caches only
 /// for a `server` of `redis` at 7.4 or later (#451).
 pub(crate) const REDIS_VERSION: &str = "8.10.0";
+
+/// The Valkey release whose search and hash commands this server answers:
+/// `INFO`'s `valkey_version`. Clients that take a server for Valkey read it
+/// (Open WebUI's Valkey vector store asks for 9.0.1 or later before it uses
+/// valkey-search's commands). It is 9.0.1, the lowest release those clients
+/// accept, and not valkey-bundle 9.2.0's: the hash field commands of Valkey 9
+/// and valkey-search 1.2's search commands are answered, not every command of
+/// 9.x (`COMMANDLOG`, `DELIFEQ`, `CLUSTER MIGRATESLOTS`).
+pub(crate) const VALKEY_VERSION: &str = "9.0.1";
 
 /// The reply to a script command in a build without Lua. Job queues such as
 /// BullMQ and Sidekiq show it to their users, so it names the build to use.
@@ -377,30 +395,18 @@ fn function_without_lua(ctx: &Ctx) -> Vec<u8> {
     resp_error(NO_LUA)
 }
 
-/// A setting's own name, for one Redis also takes under an older one.
-fn config_name(name: &str) -> &str {
-    match name {
-        "cluster-slave-no-failover" => "cluster-replica-no-failover",
-        "slave-lazy-flush" => "replica-lazy-flush",
-        "slave-serve-stale-data" => "replica-serve-stale-data",
-        "slave-read-only" => "replica-read-only",
-        "slave-ignore-maxmemory" => "replica-ignore-maxmemory",
-        "slave-announce-ip" => "replica-announce-ip",
-        "cluster-slave-validity-factor" => "cluster-replica-validity-factor",
-        "list-max-ziplist-size" => "list-max-listpack-size",
-        "slave-priority" => "replica-priority",
-        "slave-announce-port" => "replica-announce-port",
-        "repl-ping-slave-period" => "repl-ping-replica-period",
-        "min-slaves-to-write" => "min-replicas-to-write",
-        "min-slaves-max-lag" => "min-replicas-max-lag",
-        "lua-time-limit" => "busy-reply-threshold",
-        "hash-max-ziplist-entries" => "hash-max-listpack-entries",
-        "zset-max-ziplist-entries" => "zset-max-listpack-entries",
-        "hash-max-ziplist-value" => "hash-max-listpack-value",
-        "zset-max-ziplist-value" => "zset-max-listpack-value",
-        "slaveof" => "replicaof",
-        other => other,
+/// A limit of how much one block of a small collection holds set past
+/// what a block can hold: taken as the most it can, and said once, at the
+/// set (from `CONFIG SET`, the config file or the command line).
+fn warn_clamped(param: &str, asked: usize, kept: usize) {
+    if asked > kept {
+        log_warn!("{param} {asked} is more than one block holds: {kept} is used (the maximum)");
     }
+}
+
+/// A setting's own name, for one Redis also takes under an older one.
+pub(crate) fn config_name(name: &str) -> &str {
+    crate::config::setting_name(name)
 }
 
 /// `CONFIG SET appendonly yes` with the AOF off: the log made, and the
@@ -425,14 +431,17 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
             "ERR CONFIG SET failed (possibly related to argument 'appendonly') - Unable to turn on AOF: {e}"
         ));
     }
-    crate::aof::AOF_ENABLED.store(true, Relaxed);
+    // Until its checkpoint completes, the log does not describe the
+    // dataset: a replica acknowledges nothing new of its master's stream.
+    crate::aof::log_set_apart();
+    crate::aof::set_aof_enabled(true);
     crate::aof::failpoint("aof-enabling");
     // Redis CONFIG SET appendonly yes rewrites before OK. Returning first
     // left a window where the next write could miss both the dump and the
     // delta — and on io_uring the connection still carried the boot-time
     // aof_enabled=false, so that write was never logged at all.
     if let Err(e) = crate::aof::checkpoint_noting(&turn, ctx.store, ctx.index_store, &mut || {}) {
-        crate::aof::AOF_ENABLED.store(false, Relaxed);
+        crate::aof::set_aof_enabled(false);
         return resp_error(&format!("ERR enabling AOF failed: {e}"));
     }
     // A `CONFIG SET appendonly no` took no turn, and may have come in the
@@ -445,8 +454,86 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
     resp_simple("OK")
 }
 
+/// The settings Redis reads as a plain integer (`string2ll`): `+5`, `005`,
+/// `-0` and a number with a space round it are not numbers to it.
+const PLAIN_INTEGER_SETTINGS: &[&str] = &[
+    "acllog-max-len",
+    "active-defrag-cycle-max",
+    "active-defrag-cycle-min",
+    "active-defrag-threshold-lower",
+    "active-defrag-threshold-upper",
+    "active-expire-effort",
+    "auto-aof-rewrite-percentage",
+    "busy-reply-threshold",
+    "cluster-node-timeout",
+    "cluster-replica-validity-factor",
+    "hash-max-listpack-entries",
+    "hz",
+    "key-load-delay",
+    "latency-monitor-threshold",
+    "lfu-decay-time",
+    "lfu-log-factor",
+    "list-compress-depth",
+    "list-max-listpack-size",
+    "lua-time-limit",
+    "max-new-connections-per-cycle",
+    "max-new-tls-connections-per-cycle",
+    "maxclients",
+    "maxmemory-eviction-tenacity",
+    "maxmemory-samples",
+    "min-replicas-max-lag",
+    "min-replicas-to-write",
+    "rdb-key-save-delay",
+    "repl-backlog-ttl",
+    "repl-diskless-sync-delay",
+    "repl-diskless-sync-max-replicas",
+    "repl-ping-replica-period",
+    "repl-timeout",
+    "replica-priority",
+    "search-default-dialect",
+    "search-timeout",
+    "set-max-intset-entries",
+    "set-max-listpack-entries",
+    "shutdown-timeout",
+    "slowlog-log-slower-than",
+    "slowlog-max-len",
+    "stream-node-max-entries",
+    "tcp-keepalive",
+    "timeout",
+    "tracking-table-max-keys",
+    "watchdog-period",
+    "zset-max-listpack-entries",
+];
+
+/// The settings Redis reads as a size (`memtoull`): digits and a unit, no
+/// sign and no space.
+const MEMORY_SETTINGS: &[&str] = &[
+    "auto-aof-rewrite-min-size",
+    "client-query-buffer-limit",
+    "hll-sparse-max-bytes",
+    "maxmemory",
+    "proto-max-bulk-len",
+    "repl-backlog-size",
+    "stream-node-max-bytes",
+];
+
 /// `CONFIG SET` of one setting.
-fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
+fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> Vec<u8> {
+    let name = config_name(param);
+    // A value put back is the one the setting had, in whatever form it was
+    // given; the forms a client may send are checked only for a client.
+    if !restoring
+        && PLAIN_INTEGER_SETTINGS.contains(&name)
+        && crate::commands::login::strict_integer(value.as_bytes()).is_none()
+    {
+        return resp_error("ERR argument couldn't be parsed into an integer");
+    }
+    if !restoring
+        && MEMORY_SETTINGS.contains(&name)
+        && (value.starts_with(['+', '-']) || value.contains(|c: char| c.is_ascii_whitespace()))
+    {
+        return resp_error("ERR argument must be a memory value");
+    }
     let param = param.to_string();
     let reply: Option<Vec<u8>> = (|| {
         match param.as_str() {
@@ -579,6 +666,33 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
                     "ERR CONFIG SET failed (possibly related to argument 'active-defrag-cycle-max') - argument must be between 1 and 99 inclusive",
                 )),
             },
+            "active-defrag-slab-waste-percent" => match value.parse::<u32>() {
+                Ok(percent) if percent <= 100 => {
+                    crate::compaction::set_slab_waste_percent(percent);
+                    Some(resp_simple("OK"))
+                }
+                _ => Some(resp_error(
+                    "ERR CONFIG SET failed (possibly related to argument 'active-defrag-slab-waste-percent') - argument must be between 0 and 100 inclusive",
+                )),
+            },
+            "active-defrag-slab-waste-bytes" => match memory_size(value) {
+                Some(bytes) => {
+                    crate::compaction::set_slab_waste_bytes(bytes as u64);
+                    Some(resp_simple("OK"))
+                }
+                None => Some(resp_error(
+                    "ERR CONFIG SET failed (possibly related to argument 'active-defrag-slab-waste-bytes') - argument must be a memory value",
+                )),
+            },
+            "active-defrag-full-slab-free-percent" => match value.parse::<u32>() {
+                Ok(percent) if percent <= 100 => {
+                    crate::compaction::set_full_slab_free_percent(percent);
+                    Some(resp_simple("OK"))
+                }
+                _ => Some(resp_error(
+                    "ERR CONFIG SET failed (possibly related to argument 'active-defrag-full-slab-free-percent') - argument must be between 0 and 100 inclusive",
+                )),
+            },
             "requirepass" => {
                 // Update the default user's password in acl_store — this is the
                 // authoritative source for authentication, not config.requirepass.
@@ -593,6 +707,8 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
                         default_user.passwords = vec![crate::acl::sha256_hex(value)];
                     }
                 }
+                // As set, for `CONFIG REWRITE`: the store keeps a hash.
+                ctx.repl_state.set_requirepass(value);
                 Some(resp_simple("OK"))
             }
             "appendonly" => match value {
@@ -609,7 +725,7 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
                     }))
                 }
                 "no" | "0" | "false" => {
-                    crate::aof::AOF_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    crate::aof::set_aof_enabled(false);
                     Some(resp_simple("OK"))
                 }
                 _ => Some(resp_error("ERR Invalid argument for CONFIG SET appendonly")),
@@ -624,18 +740,26 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
                                      Valid values: debug, verbose, notice, warning, nothing",
                 )),
             },
-            // Taken with the command gate held alone (`run_command`): no
-            // command that went by the old setting is still running.
-            "lua-parallel-scripts" => match value.to_ascii_lowercase().as_str() {
+            "search-flat-int8" => match value.to_ascii_lowercase().as_str() {
                 "yes" => {
-                    crate::tag_locks::set_enabled(true);
+                    crate::vector::flat_int8::set_enabled(true);
                     Some(resp_simple("OK"))
                 }
                 "no" => {
-                    crate::tag_locks::set_enabled(false);
+                    crate::vector::flat_int8::set_enabled(false);
                     Some(resp_simple("OK"))
                 }
                 _ => Some(resp_error("ERR argument must be 'yes' or 'no'")),
+            },
+            // Taken with the command gate held alone (`run_command`). A
+            // script that read the old setting before the gate may still
+            // run: see `tag_locks::set_mode` for why that is safe.
+            "lua-parallel-scripts" => match crate::config::ParallelScripts::parse(value) {
+                Some(mode) => {
+                    crate::tag_locks::set_mode(mode);
+                    Some(resp_simple("OK"))
+                }
+                None => Some(resp_error("ERR argument must be 'yes', 'tags' or 'no'")),
             },
             "key-access-tracking" => match value.to_ascii_lowercase().as_str() {
                 "yes" => {
@@ -705,6 +829,20 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
                     "ERR argument must be between 0 and 65535 inclusive",
                 )),
             },
+            // What clients connected over IPv4 / IPv6 are told (#847); peers
+            // learn it from the next heartbeat. Empty unsets it.
+            "cluster-announce-client-ipv4" | "cluster-announce-client-ipv6" => {
+                let v6 = param == "cluster-announce-client-ipv6";
+                match crate::config::client_ip_error(value, v6) {
+                    Some(err) => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument '{param}') - {err}"
+                    ))),
+                    None => {
+                        ctx.cluster.set_my_client_ip(v6, value);
+                        Some(resp_simple("OK"))
+                    }
+                }
+            }
             "cluster-preferred-endpoint-type" => match crate::cluster::Endpoint::parse(value) {
                 Some(endpoint) => {
                     ctx.cluster.set_preferred_endpoint(endpoint);
@@ -1192,10 +1330,13 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str) -> Vec<u8> {
             // What a running Redis cannot be told either.
             "daemonize" | "databases" | "pidfile" | "logfile" | "log-format" | "unixsocket"
             | "supervised" | "io-threads" | "tcp-backlog" | "set-proc-title" | "appendfilename"
-            | "appenddirname" | "aclfile" => {
-                let unchanged = config_rows(ctx)
-                    .iter()
-                    .any(|(name, current)| *name == param && current == value);
+            | "appenddirname" | "aclfile" | "dbfilename" => {
+                // `dump.rdb` is accepted as the configuration file accepts
+                // it: the snapshot is `dump.kdb` either way (#846).
+                let unchanged = (param == "dbfilename" && value == "dump.rdb")
+                    || config_rows(ctx)
+                        .iter()
+                        .any(|(name, current)| *name == param && current == value);
                 if unchanged {
                     Some(resp_simple("OK"))
                 } else {
@@ -1327,6 +1468,11 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
             | "bf-initial-size"
             | "bf-expansion-factor"
             | "bloom-max-filter-bytes" => Some(crate::commands::bf::config_set(&param, value)),
+            "cf-bucket-size"
+            | "cf-initial-size"
+            | "cf-expansion-factor"
+            | "cf-max-iterations"
+            | "cf-max-expansions" => Some(crate::commands::cf::config_set(&param, value)),
             "stream-node-max-entries" => match value.parse::<i64>() {
                 Ok(v) if v >= 0 => {
                     crate::commands::stream_extra::NODE_MAX_ENTRIES
@@ -1339,6 +1485,123 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
                                  9223372036854775807 inclusive",
                 )),
             },
+            // The most members a set of integers keeps as an array (#297).
+            // Read as Redis reads a number (`string2ll`): no `+`, no
+            // leading zero.
+            // The most members, and the longest member, a set keeps in one
+            // block: no more than a block holds, and `CONFIG GET` says what
+            // was kept.
+            "set-max-intset-entries" | "set-max-listpack-entries" | "set-max-listpack-value" => {
+                match crate::member_set::canonical_i64(value.as_bytes()) {
+                    Some(limit) if limit >= 0 => {
+                        let limit = limit as usize;
+                        let kept = match param.as_str() {
+                            "set-max-intset-entries" => {
+                                crate::member_set::set_intset_max(limit);
+                                limit
+                            }
+                            "set-max-listpack-entries" => {
+                                crate::member_set::set_packed_entries(limit)
+                            }
+                            _ => crate::member_set::set_packed_value(limit),
+                        };
+                        warn_clamped(&param, limit, kept);
+                        REMEMBERED_CONFIG
+                            .lock()
+                            .insert(param.clone(), kept.to_string());
+                        Some(resp_simple("OK"))
+                    }
+                    Some(_) => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument must be between 0 and \
+                         9223372036854775807 inclusive",
+                    ))),
+                    None => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument couldn't be parsed into an integer",
+                    ))),
+                }
+            }
+            // The most fields, and the longest field or value, a hash keeps
+            // in one block: no more than a block holds, and `CONFIG GET`
+            // says what was kept, under the name and its older `ziplist`
+            // one alike, as Redis has them as one setting.
+            "hash-max-listpack-entries"
+            | "hash-max-ziplist-entries"
+            | "hash-max-listpack-value"
+            | "hash-max-ziplist-value" => {
+                match crate::member_set::canonical_i64(value.as_bytes()) {
+                    Some(limit) if limit >= 0 => {
+                        let limit = limit as usize;
+                        let entries = param.ends_with("-entries");
+                        let kept = if entries {
+                            crate::hash_fields::set_packed_entries(limit)
+                        } else {
+                            crate::hash_fields::set_packed_value(limit)
+                        };
+                        warn_clamped(&param, limit, kept);
+                        let names = if entries {
+                            ["hash-max-listpack-entries", "hash-max-ziplist-entries"]
+                        } else {
+                            ["hash-max-listpack-value", "hash-max-ziplist-value"]
+                        };
+                        let mut remembered = REMEMBERED_CONFIG.lock();
+                        for name in names {
+                            remembered.insert(name.to_string(), kept.to_string());
+                        }
+                        Some(resp_simple("OK"))
+                    }
+                    Some(_) => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument must be between 0 and \
+                         9223372036854775807 inclusive",
+                    ))),
+                    None => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument couldn't be parsed into an integer",
+                    ))),
+                }
+            }
+            // The most members, and the longest member, a sorted set keeps
+            // in one block: no more than a block holds, and `CONFIG GET`
+            // says what was kept, under the name and its older `ziplist`
+            // one alike, as Redis has them as one setting.
+            "zset-max-listpack-entries"
+            | "zset-max-ziplist-entries"
+            | "zset-max-listpack-value"
+            | "zset-max-ziplist-value" => {
+                match crate::member_set::canonical_i64(value.as_bytes()) {
+                    Some(limit) if limit >= 0 => {
+                        let limit = limit as usize;
+                        let entries = param.ends_with("-entries");
+                        let kept = if entries {
+                            crate::sorted_set::set_packed_entries(limit)
+                        } else {
+                            crate::sorted_set::set_packed_value(limit)
+                        };
+                        warn_clamped(&param, limit, kept);
+                        let names = if entries {
+                            ["zset-max-listpack-entries", "zset-max-ziplist-entries"]
+                        } else {
+                            ["zset-max-listpack-value", "zset-max-ziplist-value"]
+                        };
+                        let mut remembered = REMEMBERED_CONFIG.lock();
+                        for name in names {
+                            remembered.insert(name.to_string(), kept.to_string());
+                        }
+                        Some(resp_simple("OK"))
+                    }
+                    Some(_) => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument must be between 0 and \
+                         9223372036854775807 inclusive",
+                    ))),
+                    None => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument couldn't be parsed into an integer",
+                    ))),
+                }
+            }
             // When the AOF is synced (#513): under `always`, before each
             // reply to a write, as in Redis. `no` is taken as `everysec`.
             "appendfsync" => match value.to_ascii_lowercase().as_str() {
@@ -1358,6 +1621,24 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
                 _ => Some(resp_error(
                     "ERR CONFIG SET failed (possibly related to argument 'appendfsync') - \
                      argument(s) must be one of the following: always, everysec, no",
+                )),
+            },
+            // What the latency monitor records (#158): remembered too, for
+            // `CONFIG GET`.
+            // Whether snapshots are written compressed (#879): `dump.kdb`,
+            // the AOF's base, a backup's base, and a full sync to a replica
+            // that reads them.
+            "rdbcompression" => match value.to_ascii_lowercase().as_str() {
+                yes_no @ ("yes" | "no") => {
+                    crate::snapshot::blocks::set_enabled(yes_no == "yes");
+                    REMEMBERED_CONFIG
+                        .lock()
+                        .insert(param.clone(), yes_no.to_string());
+                    Some(resp_simple("OK"))
+                }
+                _ => Some(resp_error(
+                    "ERR CONFIG SET failed (possibly related to argument 'rdbcompression') - \
+                     argument must be 'yes' or 'no'",
                 )),
             },
             // Whether a reply to a write waits for its AOF record (#147).
@@ -1447,16 +1728,61 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
                      - argument must be between 2 and 4294967295 inclusive",
                 )),
             },
+            // The steps one query's GEOSHAPE clauses may take together
+            // (see `vector::shape::MAX_STEPS`).
+            "search-geoshape-max-steps" => match value.parse::<u64>() {
+                Ok(steps) if crate::vector::shape::MAX_STEPS_RANGE.contains(&steps) => {
+                    crate::vector::shape::MAX_STEPS
+                        .store(steps, std::sync::atomic::Ordering::Relaxed);
+                    Some(resp_simple("OK"))
+                }
+                _ => Some(resp_error(&format!(
+                    "ERR CONFIG SET failed (possibly related to argument \
+                     'search-geoshape-max-steps') - argument must be between {} and {} inclusive",
+                    crate::vector::shape::MAX_STEPS_RANGE.start(),
+                    crate::vector::shape::MAX_STEPS_RANGE.end()
+                ))),
+            },
+            // The dialect a query that names none is read in: `FT.CONFIG`'s
+            // `DEFAULT_DIALECT` under Redis 8's name.
+            "search-default-dialect" => match value.parse::<u64>() {
+                Ok(n)
+                    if (1..=4).contains(&n)
+                        && crate::commands::search_tools::set_config(
+                            "DEFAULT_DIALECT",
+                            &n.to_string(),
+                        ) =>
+                {
+                    Some(resp_simple("OK"))
+                }
+                _ => Some(resp_error(
+                    "ERR CONFIG SET failed (possibly related to argument 'search-default-dialect') \
+                     - argument must be between 1 and 4 inclusive",
+                )),
+            },
+            // The shape of the search commands' RESP3 replies.
+            "search-resp3-reply" => {
+                if crate::commands::search::set_resp3_reply(value) {
+                    Some(resp_simple("OK"))
+                } else {
+                    Some(resp_error(
+                        "ERR CONFIG SET failed (possibly related to argument 'search-resp3-reply') \
+                         - argument(s) must be one of the following: auto, redis, valkey",
+                    ))
+                }
+            }
             "search-on-timeout" => {
                 let policy = value.to_ascii_lowercase();
-                if matches!(policy.as_str(), "return" | "fail" | "return_strict")
-                    && crate::commands::search_tools::set_config("ON_TIMEOUT", &policy)
+                if matches!(
+                    policy.as_str(),
+                    "return" | "fail" | "return-strict" | "return_strict"
+                ) && crate::commands::search_tools::set_config("ON_TIMEOUT", &policy)
                 {
                     Some(resp_simple("OK"))
                 } else {
                     Some(resp_error(
                         "ERR CONFIG SET failed (possibly related to argument 'search-on-timeout') \
-                         - argument(s) must be one of the following: return, fail, return_strict",
+                         - argument(s) must be one of the following: return, fail, return-strict, return_strict",
                     ))
                 }
             }
@@ -1558,6 +1884,58 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
                 REMEMBERED_CONFIG.lock().insert(param.clone(), value);
                 Some(resp_simple("OK"))
             }
+            // `timeout` (#1105): the seconds a client may be idle before it
+            // is closed, 0 never (`client_registry::close_idle`).
+            // `tcp-keepalive`: the seconds of silence before the kernel
+            // probes a client's connection, for those accepted from now on
+            // (`listen::keep_alive`). Both from 0 to `INT_MAX`, as in Redis.
+            "timeout" | "tcp-keepalive" => {
+                match crate::member_set::canonical_i64(value.as_bytes()) {
+                    Some(n) if (0..=i64::from(i32::MAX)).contains(&n) => {
+                        let seconds = n as u64;
+                        if param == "timeout" {
+                            crate::client_registry::IDLE_TIMEOUT_SECS
+                                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            crate::listen::TCP_KEEPALIVE_SECS
+                                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        REMEMBERED_CONFIG
+                            .lock()
+                            .insert(param.clone(), seconds.to_string());
+                        Some(resp_simple("OK"))
+                    }
+                    Some(_) => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument must be between 0 and 2147483647 inclusive",
+                    ))),
+                    None => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument \
+                         '{param}') - argument couldn't be parsed into an integer",
+                    ))),
+                }
+            }
+            // Whether a replica whose link to its master is down answers
+            // from the data it has (#1106): with `no` it answers
+            // `-MASTERDOWN` (`replication::stale`).
+            "replica-serve-stale-data" | "slave-serve-stale-data" => {
+                match value.to_ascii_lowercase().as_str() {
+                    yes_no @ ("yes" | "no") => {
+                        crate::replication::stale::set_serve_stale(yes_no == "yes");
+                        // Under the name and its older one alike, as Redis
+                        // has them as one setting.
+                        let mut remembered = REMEMBERED_CONFIG.lock();
+                        for name in ["replica-serve-stale-data", "slave-serve-stale-data"] {
+                            remembered.insert(name.to_string(), yes_no.to_string());
+                        }
+                        Some(resp_simple("OK"))
+                    }
+                    _ => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument '{param}') - \
+                         argument must be 'yes' or 'no'"
+                    ))),
+                }
+            }
             "client-query-buffer-limit" => match memory_size(value) {
                 Some(bytes) if (1 << 20..=i64::MAX as usize).contains(&bytes) => {
                     REMEMBERED_CONFIG
@@ -1595,6 +1973,10 @@ fn config_set_other(ctx: &Ctx, param: &str, value: &str) -> Vec<u8> {
              immutable config"
         ))
     };
+    // Redis refuses it at run time, even to the value it has.
+    if param == "enable-debug-command" {
+        return immutable();
+    }
     // One `CONFIG GET` reports, read only at startup
     // (`repl-replica-max-backlog-bytes`, `backupdirname`, ...): to what it
     // already is, is no change.
@@ -1956,7 +2338,7 @@ fn keysizes_count_aside(store: &crate::store::Store, count: KeysizesCounter) -> 
     let store = Arc::clone(store);
     std::thread::Builder::new()
         .name("keysizes".to_string())
-        .spawn(move || {
+        .spawn_released(move || {
             // Dropped last, after the count is kept.
             let _done = Done(keysizes_key(&store));
             let began = std::time::Instant::now();
@@ -1979,49 +2361,9 @@ static REMEMBERED_CONFIG: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::BTreeMap<String, String>>,
 > = std::sync::LazyLock::new(|| {
     parking_lot::Mutex::new(
-        [
-            ("hash-max-listpack-entries", "512"),
-            ("hash-max-listpack-value", "64"),
-            ("hash-max-ziplist-entries", "512"),
-            ("hash-max-ziplist-value", "64"),
-            ("list-max-listpack-size", "-2"),
-            ("list-max-ziplist-size", "-2"),
-            ("list-compress-depth", "0"),
-            ("set-max-intset-entries", "512"),
-            ("set-max-listpack-entries", "128"),
-            ("set-max-listpack-value", "64"),
-            ("zset-max-listpack-entries", "128"),
-            ("zset-max-listpack-value", "64"),
-            ("zset-max-ziplist-entries", "128"),
-            ("zset-max-ziplist-value", "64"),
-            ("hll-sparse-max-bytes", "3000"),
-            ("proto-max-bulk-len", "536870912"),
-            ("client-query-buffer-limit", "1073741824"),
-            ("latency-tracking", "yes"),
-            ("latency-tracking-info-percentiles", "50 99 99.9"),
-            ("maxclients", "10000"),
-            ("maxmemory-clients", "0"),
-            // No save points: nothing is saved on a timer.
-            ("save", ""),
-            ("appendfsync", "everysec"),
-            // `DEL` frees what it deletes before it replies (#152).
-            ("lazyfree-lazy-user-del", "no"),
-            ("lazyfree-lazy-user-flush", "no"),
-            ("lazyfree-lazy-expire", "yes"),
-            ("lazyfree-lazy-server-del", "yes"),
-            ("close-on-replica-write", "yes"),
-            ("hz", "10"),
-            ("activerehashing", "yes"),
-            ("lazyfree-lazy-eviction", "no"),
-            ("timeout", "0"),
-            ("tcp-keepalive", "300"),
-            ("latency-monitor-threshold", "0"),
-            ("ts-duplicate-policy", "last"),
-            ("aof-ack-after-write", "yes"),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect(),
+        crate::redis_settings::remembered_defaults()
+            .into_iter()
+            .collect(),
     )
 });
 
@@ -2043,6 +2385,24 @@ fn output_buffer_limits(ctx: &Ctx) -> String {
         },
     );
     limits.to_config_string()
+}
+
+/// [`config_rows`] with each secret's current value where `CONFIG GET`
+/// shows `**redacted**`: what `CONFIG REWRITE` writes, and what a `CONFIG
+/// SET` of several settings puts back when one of them is refused. Never a
+/// reply to a client.
+fn config_rows_with_secrets(ctx: &Ctx) -> Vec<(String, String)> {
+    let (_, master_auth) = ctx.repl_state.master_credentials();
+    let mut rows = config_rows(ctx);
+    for (name, value) in rows.iter_mut() {
+        match name.as_str() {
+            "requirepass" => *value = ctx.repl_state.requirepass(),
+            "masterauth" => value.clone_from(&master_auth),
+            "cluster-bus-secret" => value.clone_from(&ctx.config.cluster_bus_secret),
+            _ => {}
+        }
+    }
+    rows
 }
 
 /// Every setting `CONFIG GET` knows, with its value now: the ones that are
@@ -2091,6 +2451,20 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         // As given with `--threads` (0: one per core), the value `CONFIG
         // REWRITE` keeps, not the count it resolved to on this machine.
         ("threads", ctx.config.threads.to_string()),
+        (
+            "worker-cpu-affinity",
+            ctx.config.worker_cpu_affinity.name().to_string(),
+        ),
+        // As given (`auto` or a number): the helpers start on the first
+        // write to an HNSW index, and the startup log says how many.
+        (
+            "search-index-threads",
+            ctx.config.search_index_threads.name(),
+        ),
+        (
+            "enable-debug-command",
+            ctx.config.enable_debug_command.name().to_string(),
+        ),
         // The value in force, not the one the server started with.
         (
             "maxmemory",
@@ -2127,6 +2501,9 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
             }
             .to_string(),
         ),
+        // Startup only, as in Redis: a `CONFIG SET` to another value is
+        // refused as immutable.
+        ("disable-thp", yes_no(ctx.config.disable_thp)),
         (
             "active-defrag-ignore-bytes",
             crate::compaction::ignore_bytes().to_string(),
@@ -2139,6 +2516,18 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
             "active-defrag-cycle-max",
             crate::compaction::cycle_max().to_string(),
         ),
+        (
+            "active-defrag-slab-waste-percent",
+            crate::compaction::slab_waste_percent().to_string(),
+        ),
+        (
+            "active-defrag-slab-waste-bytes",
+            crate::compaction::slab_waste_bytes().to_string(),
+        ),
+        (
+            "active-defrag-full-slab-free-percent",
+            crate::compaction::full_slab_free_percent().to_string(),
+        ),
         ("requirepass", requirepass),
         (
             "dir",
@@ -2146,6 +2535,13 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
                 .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         ),
+        // The file a save writes and a start reads, in `dir`: what is
+        // always used, whatever the configuration file or `--dbfilename`
+        // said (#846).
+        ("dbfilename", crate::aof::SNAPSHOT_PATH.to_string()),
+        // The file the append-only log is written to, in `dir`: always this
+        // one, whatever the configuration file said (#855).
+        ("appendfilename", crate::aof::AOF_PATH.to_string()),
         ("aclfile", ctx.config.aclfile.clone()),
         (
             "slowlog-log-slower-than",
@@ -2182,13 +2578,17 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         ("tcp-backlog", "511".to_string()),
         ("lua-time-limit", lua_time_limit.clone()),
         (
-            "lua-parallel-scripts",
-            if crate::tag_locks::enabled() {
+            "search-flat-int8",
+            if crate::vector::flat_int8::enabled() {
                 "yes"
             } else {
                 "no"
             }
             .to_string(),
+        ),
+        (
+            "lua-parallel-scripts",
+            crate::tag_locks::mode().name().to_string(),
         ),
         ("busy-reply-threshold", lua_time_limit),
         (
@@ -2233,8 +2633,22 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
             crate::commands::search_tools::config_value("ON_TIMEOUT").to_ascii_lowercase(),
         ),
         (
+            "search-resp3-reply",
+            crate::commands::search::resp3_reply().to_string(),
+        ),
+        (
+            "search-default-dialect",
+            crate::commands::search_tools::config_value("DEFAULT_DIALECT"),
+        ),
+        (
             "search-min-stem-len",
             crate::commands::search_tools::config_value("MINSTEMLEN"),
+        ),
+        (
+            "search-geoshape-max-steps",
+            crate::vector::shape::MAX_STEPS
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
         ),
         (
             "hll-write-format",
@@ -2374,11 +2788,9 @@ fn client_filter(
     listing: bool,
 ) -> Result<crate::client_registry::ClientFilter, Vec<u8>> {
     use crate::client_registry::{ClientFilter, ClientKind};
-    use crate::commands::helpers::parse_utf8;
     let syntax = || resp_error("ERR syntax error");
     let id = |raw: &[u8]| {
-        parse_utf8(raw)
-            .and_then(|s| s.parse::<i64>().ok())
+        crate::commands::login::strict_integer(raw)
             .filter(|id| *id > 0)
             .map(|id| id as u64)
     };
@@ -2396,8 +2808,13 @@ fn client_filter(
         i += 2;
         match option.as_slice() {
             b"ID" => {
-                let first = id(value)
-                    .ok_or_else(|| resp_error("ERR client-id should be greater than 0"))?;
+                let first = id(value).ok_or_else(|| {
+                    resp_error(if listing {
+                        "ERR Invalid client ID"
+                    } else {
+                        "ERR client-id should be greater than 0"
+                    })
+                })?;
                 let ids = filter.ids.get_or_insert_with(Vec::new);
                 ids.push(first);
                 // `CLIENT LIST ID a b c`
@@ -2430,9 +2847,8 @@ fn client_filter(
                 };
             }
             b"MAXAGE" => {
-                let age = parse_utf8(value)
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .ok_or_else(|| resp_error("ERR value is not an integer or out of range"))?;
+                let age = crate::commands::login::strict_integer(value)
+                    .ok_or_else(|| resp_error("ERR maxage is not an integer or out of range"))?;
                 if age <= 0 {
                     return Err(resp_error("ERR maxage should be greater than 0"));
                 }
@@ -2536,15 +2952,38 @@ const ALL_COMMANDS: &[&str] = &[
     "BITFIELD",
     "BITOP",
     "BITPOS",
+    "BITRANGEINTARRAY",
+    "BLESS",
     "BLMOVE",
     "BLMPOP",
     "BLPOP",
     "BRPOP",
     "BRPOPLPUSH",
+    "BZMOVE",
     "BZMPOP",
     "BZPOPMAX",
     "BZPOPMIN",
+    "CF.ADD",
+    "CF.ADDNX",
+    "CF.COMPACT",
+    "CF.COUNT",
+    "CF.DEBUG",
+    "CF.DEL",
+    "CF.EXISTS",
+    "CF.INFO",
+    "CF.INSERT",
+    "CF.INSERTNX",
+    "CF.LOADCHUNK",
+    "CF.MEXISTS",
+    "CF.RESERVE",
+    "CF.SCANDUMP",
     "CLIENT",
+    "CMS.INCRBY",
+    "CMS.INFO",
+    "CMS.INITBYDIM",
+    "CMS.INITBYPROB",
+    "CMS.MERGE",
+    "CMS.QUERY",
     "COMMAND",
     "COPY",
     "DBSIZE",
@@ -2658,6 +3097,7 @@ const ALL_COMMANDS: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SAVE",
     "SCAN",
     "SCARD",
@@ -2668,6 +3108,9 @@ const ALL_COMMANDS: &[&str] = &[
     "SETBIT",
     "SETEX",
     "SETRANGE",
+    "SEXPIRE",
+    "SEXPIREAT",
+    "SEXPIRETIME",
     "SHUTDOWN",
     "SINTER",
     "SINTERCARD",
@@ -2680,17 +3123,44 @@ const ALL_COMMANDS: &[&str] = &[
     "SMOVE",
     "SORT",
     "SORT_RO",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
+    "SPEXPIRETIME",
     "SPOP",
+    "SPTTL",
     "SRANDMEMBER",
     "SREM",
     "SSCAN",
     "SSUBSCRIBE",
+    "STTL",
     "SUBSCRIBE",
     "SUNION",
     "SUNIONSTORE",
     "SUNSUBSCRIBE",
     "SWAPDB",
+    "TDIGEST.ADD",
+    "TDIGEST.BYRANK",
+    "TDIGEST.BYREVRANK",
+    "TDIGEST.CDF",
+    "TDIGEST.CREATE",
+    "TDIGEST.INFO",
+    "TDIGEST.MAX",
+    "TDIGEST.MERGE",
+    "TDIGEST.MIN",
+    "TDIGEST.QUANTILE",
+    "TDIGEST.RANK",
+    "TDIGEST.RESET",
+    "TDIGEST.REVRANK",
+    "TDIGEST.TRIMMED_MEAN",
     "TIME",
+    "TOPK.ADD",
+    "TOPK.COUNT",
+    "TOPK.INCRBY",
+    "TOPK.INFO",
+    "TOPK.LIST",
+    "TOPK.QUERY",
+    "TOPK.RESERVE",
     "TOUCH",
     "TTL",
     "TYPE",
@@ -2739,6 +3209,8 @@ const ALL_COMMANDS: &[&str] = &[
     "ZINTERCARD",
     "ZINTERSTORE",
     "ZLEXCOUNT",
+    "ZMOVE",
+    "ZMOVEMEMBER",
     "ZMPOP",
     "ZMSCORE",
     "ZPOPMAX",
@@ -2998,6 +3470,11 @@ const FAST_COMMANDS: &[&str] = &[
     "BF.CARD",
     "BF.INFO",
     "BF.RESERVE",
+    "CMS.INFO",
+    "CMS.INITBYDIM",
+    "CMS.INITBYPROB",
+    "CF.INFO",
+    "CF.RESERVE",
     "DBSIZE",
     "DECR",
     "DECRBY",
@@ -3049,17 +3526,40 @@ const FAST_COMMANDS: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SCARD",
     "SELECT",
     "SETNX",
+    "SEXPIRE",
+    "SEXPIREAT",
+    "SEXPIRETIME",
     "SISMEMBER",
     "SMISMEMBER",
     "SMOVE",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
+    "SPEXPIRETIME",
     "SPOP",
+    "SPTTL",
     "SPUBLISH",
     "SREM",
     "STRLEN",
+    "STTL",
+    "TDIGEST.BYRANK",
+    "TDIGEST.BYREVRANK",
+    "TDIGEST.CDF",
+    "TDIGEST.CREATE",
+    "TDIGEST.INFO",
+    "TDIGEST.MAX",
+    "TDIGEST.MIN",
+    "TDIGEST.QUANTILE",
+    "TDIGEST.RANK",
+    "TDIGEST.RESET",
+    "TDIGEST.REVRANK",
     "TIME",
+    "TOPK.INFO",
+    "TOPK.RESERVE",
     "TOUCH",
     "TTL",
     "TYPE",
@@ -3083,10 +3583,8 @@ const FAST_COMMANDS: &[&str] = &[
 ];
 
 /// Whether `name` (upper case) is in `@write`, and flagged `write` by
-/// `COMMAND`. That is what is sent to replicas
-/// ([`crate::replication::is_write_command`]) but `SELECT`: replicas are
-/// sent it to follow the database, and Redis has it in `@fast @connection`
-/// only (#392).
+/// `COMMAND`. That is [`crate::replication::is_write_command`] but
+/// `SELECT`, which Redis has in `@fast @connection` only (#392).
 fn is_acl_write(name: &str) -> bool {
     (crate::replication::is_write_command(name) && name != "SELECT")
         || WRITES_BY_ARGUMENT.contains(&name)
@@ -3109,7 +3607,9 @@ pub(crate) const ACL_CATEGORIES: &[&str] = &[
     "blocking",
     "bloom",
     "cluster",
+    "cms",
     "connection",
+    "cuckoo",
     "dangerous",
     "fast",
     "generic",
@@ -3129,7 +3629,9 @@ pub(crate) const ACL_CATEGORIES: &[&str] = &[
     "sortedset",
     "stream",
     "string",
+    "tdigest",
     "timeseries",
+    "topk",
     "transaction",
     "vector",
     "write",
@@ -3169,6 +3671,10 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
             }
         }
     }
+    // `BLESS` is sorted into categories by its subcommands (`slow` has
+    // `BLESS|SCAN` alone), and `COMMAND` reports the container as Redis
+    // does: `@slow`.
+    categories.entry("BLESS").or_default().push("slow");
     let status = |words: Vec<String>| -> Vec<u8> {
         resp_array(words.iter().map(|word| resp_simple(word)).collect())
     };
@@ -3188,6 +3694,10 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
             // for the rest.
             let arity = crate::commands::arity::of(name)
                 .or_else(|| crate::commands::bf::arity(name))
+                .or_else(|| crate::commands::cms::arity(name))
+                .or_else(|| crate::commands::topk::arity(name))
+                .or_else(|| crate::commands::cf::arity(name))
+                .or_else(|| crate::commands::tdigest::arity(name))
                 .or_else(|| module_arity(name))
                 .map_or(arity, i64::from);
             // A command with subcommands has no keys of its own: they are
@@ -3327,8 +3837,19 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "SUNIONSTORE",
             "SDIFFCARD",
             "SUNIONCARD",
+            "SADDEX",
+            "SEXPIRE",
+            "SPEXPIRE",
+            "SEXPIREAT",
+            "SPEXPIREAT",
+            "STTL",
+            "SPTTL",
+            "SEXPIRETIME",
+            "SPEXPIRETIME",
+            "SPERSIST",
         ],
         "sorted_set" | "sortedset" => vec![
+            "BZMOVE",
             "BZMPOP",
             "BZPOPMAX",
             "BZPOPMIN",
@@ -3342,6 +3863,8 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "ZINTERCARD",
             "ZINTERSTORE",
             "ZLEXCOUNT",
+            "ZMOVE",
+            "ZMOVEMEMBER",
             "ZMPOP",
             "ZMSCORE",
             "ZPOPMAX",
@@ -3402,6 +3925,7 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "BITFIELD_RO",
             "BITOP",
             "BITPOS",
+            "BITRANGEINTARRAY",
             "GETBIT",
             "SETBIT",
         ],
@@ -3463,6 +3987,7 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "XIDMPRECORD",
         ],
         "generic" => vec![
+            "BLESS",
             "COPY",
             "DEL",
             "DUMP",
@@ -3596,11 +4121,19 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "TTL",
             "TYPE",
             "UNLINK",
+            // The subcommands of `BLESS` that ask, as Redis has them; `SET`
+            // and `CLEAR` are `@write @dangerous`.
+            "BLESS|GET",
+            "BLESS|SCAN",
         ],
         // The module families, taken from the command table by prefix so a new
         // command joins its category by being registered.
         "json" => commands_with_prefix("JSON."),
         "bloom" => commands_with_prefix("BF."),
+        "cms" => commands_with_prefix("CMS."),
+        "topk" => commands_with_prefix("TOPK."),
+        "cuckoo" => commands_with_prefix("CF."),
+        "tdigest" => commands_with_prefix("TDIGEST."),
         "search" => commands_with_prefix("FT."),
         "timeseries" => commands_with_prefix("TS."),
         "vector" => vec![
@@ -3626,6 +4159,7 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "BLPOP",
             "BRPOP",
             "BRPOPLPUSH",
+            "BZMOVE",
             "BZMPOP",
             "BZPOPMAX",
             "BZPOPMIN",
@@ -3648,15 +4182,23 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
                 "FLUSHALL", "FLUSHDB", "INFO", "KEYS", "MIGRATE", "RESTORE", "ROLE", "SORT",
                 "SWAPDB",
             ]);
+            // Keeping keys out of eviction can fill memory past the limit.
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR"]);
             cmds
         }
         // Redis sorts every command into one of these two; `fast` is the
-        // constant-time ones and `slow` is the rest.
-        "fast" => FAST_COMMANDS.to_vec(),
+        // constant-time ones and `slow` is the rest. `BLESS` is sorted by its
+        // subcommands: only `BLESS SCAN` is `slow`.
+        "fast" => {
+            let mut cmds = FAST_COMMANDS.to_vec();
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR", "BLESS|GET"]);
+            cmds
+        }
         "slow" => ALL_COMMANDS
             .iter()
             .copied()
-            .filter(|c| !FAST_COMMANDS.contains(c))
+            .filter(|c| !FAST_COMMANDS.contains(c) && *c != "BLESS")
+            .chain(["BLESS|SCAN"])
             .collect(),
         // Backed by the same authoritative write-command list already used to
         // gate replica read-only enforcement (`replication::is_write_command`)
@@ -3684,6 +4226,8 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
                 "FUNCTION|FLUSH",
                 "FUNCTION|RESTORE",
             ]);
+            // So are `BLESS SET` and `BLESS CLEAR`; `GET` and `SCAN` ask.
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR"]);
             cmds
         }
         // Union of the existing data-access categories, minus anything
@@ -3697,6 +4241,10 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
                 "hash",
                 "bitmap",
                 "bloom",
+                "cms",
+                "topk",
+                "cuckoo",
+                "tdigest",
                 "hyperloglog",
                 "geo",
                 "stream",
@@ -3711,6 +4259,9 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             .iter()
             .flat_map(|cat| acl_cat_commands(cat).unwrap_or_default())
             .filter(|c| !crate::replication::is_write_command(c))
+            // No subcommand of `BLESS` reads a value: Redis has none of
+            // them in `@read`.
+            .filter(|c| *c != "BLESS" && !c.starts_with("BLESS|"))
             .collect();
             cmds.sort_unstable();
             cmds.dedup();
@@ -3795,6 +4346,7 @@ fn keysize_count(bins: &mut KeysizeBins, value: crate::store::ValueRef<'_>) {
         crate::store::ValueRef::String(b) => (0, b.len()),
         crate::store::ValueRef::List(l) => (1, l.read().len()),
         crate::store::ValueRef::Set(s) => (2, s.read().len()),
+        crate::store::ValueRef::SetEx(s) => (2, s.read().len()),
         crate::store::ValueRef::SortedSet(z) => (3, z.read().len()),
         crate::store::ValueRef::Hash(h) => (4, h.read().len()),
         crate::store::ValueRef::HashEx(h) => (4, h.read().len()),
@@ -3981,14 +4533,14 @@ pub(crate) fn extract_keys(args: &[&[u8]], with_flags: bool) -> Result<Vec<Vec<u
         | "OBJECT" | "HGET" | "HMGET" | "HGETALL" | "HKEYS" | "HVALS" | "HLEN" | "HEXISTS"
         | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME"
         | "HSTRLEN" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "SCARD" | "SMEMBERS"
-        | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN" | "ZCARD" | "ZRANGE"
-        | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE" | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX"
-        | "ZRANK" | "ZREVRANK" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANDMEMBER"
-        | "ZSCAN" | "XLEN" | "XRANGE" | "XREVRANGE" | "XINFO" | "XPENDING" | "KEYS" | "SCAN"
-        | "RANDOMKEY" | "JSON.GET" | "JSON.TYPE" | "JSON.STRLEN" | "JSON.OBJKEYS"
-        | "JSON.OBJLEN" | "JSON.ARRLEN" | "JSON.ARRINDEX" | "JSON.RESP" | "JSON.DEBUG"
-        | "VCARD" | "VDIM" | "VINFO" | "VISMEMBER" | "VEMB" | "VGETATTR" | "VLINKS"
-        | "VRANDMEMBER" | "VRANGE" | "VSIM" => {
+        | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN" | "STTL" | "SPTTL"
+        | "SEXPIRETIME" | "SPEXPIRETIME" | "ZCARD" | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX"
+        | "ZREVRANGE" | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX" | "ZRANK" | "ZREVRANK" | "ZSCORE"
+        | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANDMEMBER" | "ZSCAN" | "XLEN" | "XRANGE"
+        | "XREVRANGE" | "XINFO" | "XPENDING" | "KEYS" | "SCAN" | "RANDOMKEY" | "JSON.GET"
+        | "JSON.TYPE" | "JSON.STRLEN" | "JSON.OBJKEYS" | "JSON.OBJLEN" | "JSON.ARRLEN"
+        | "JSON.ARRINDEX" | "JSON.RESP" | "JSON.DEBUG" | "VCARD" | "VDIM" | "VINFO"
+        | "VISMEMBER" | "VEMB" | "VGETATTR" | "VLINKS" | "VRANDMEMBER" | "VRANGE" | "VSIM" => {
             if args.len() < 2 {
                 return Err("ERR Invalid arguments specified".into());
             }
@@ -4002,10 +4554,11 @@ pub(crate) fn extract_keys(args: &[&[u8]], with_flags: bool) -> Result<Vec<Vec<u
         | "HINCRBY" | "HINCRBYFLOAT" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
         | "HPERSIST" | "HGETDEL" | "HGETEX" | "HSETEX" | "LPUSH" | "RPUSH" | "LPUSHX"
         | "RPUSHX" | "LPOP" | "RPOP" | "LSET" | "LINSERT" | "LREM" | "LTRIM" | "LMPOP" | "SADD"
-        | "SREM" | "SPOP" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP"
-        | "XADD" | "XDEL" | "XDELEX" | "XTRIM" | "XSETID" | "XGROUP" | "XACK" | "XAUTOCLAIM"
-        | "XCLAIM" | "XREADGROUP" | "PFADD" | "BITOP" | "BITFIELD" | "GEOADD" | "JSON.SET"
-        | "JSON.DEL" | "JSON.MSET" | "JSON.NUMINCRBY" | "JSON.NUMMULTBY" | "JSON.STRAPPEND"
+        | "SREM" | "SPOP" | "SADDEX" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT"
+        | "SPERSIST" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP" | "XADD"
+        | "XDEL" | "XDELEX" | "XTRIM" | "XSETID" | "XGROUP" | "XACK" | "XAUTOCLAIM" | "XCLAIM"
+        | "XREADGROUP" | "PFADD" | "BITOP" | "BITFIELD" | "GEOADD" | "JSON.SET" | "JSON.DEL"
+        | "JSON.MSET" | "JSON.NUMINCRBY" | "JSON.NUMMULTBY" | "JSON.STRAPPEND"
         | "JSON.ARRAPPEND" | "JSON.ARRINSERT" | "JSON.ARRPOP" | "JSON.ARRTRIM" | "JSON.CLEAR"
         | "JSON.TOGGLE" | "JSON.MERGE" | "VADD" | "VREM" | "VSETATTR" | "TS.ADD" | "TS.INCRBY"
         | "TS.DECRBY" | "TS.CREATE" | "TS.DEL" | "TS.ALTER" => {
@@ -4262,13 +4815,17 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             if crate::stats::BGSAVE_IN_PROGRESS.swap(true, Ordering::AcqRel) {
                 return Some(resp_error("ERR Background save already in progress"));
             }
+            crate::stats::BGSAVE_STARTED_MS.store(
+                crate::commands::helpers::unix_ms(std::time::SystemTime::now()),
+                Ordering::Release,
+            );
             let store = Arc::clone(ctx.store);
             let index_store_snap = Arc::clone(ctx.index_store);
             let repl_state = Arc::clone(ctx.repl_state);
 
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
-                let snap = tokio::task::spawn_blocking(move || {
+                let snap = crate::cpus::spawn_blocking(move || {
                     crate::replication::save_dataset(&store, &index_store_snap, &repl_state)
                 })
                 .await;
@@ -4294,6 +4851,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     );
                 }
                 crate::stats::LAST_BGSAVE_OK.store(ok, Ordering::Release);
+                // Before the flag: the next save sets the flag first and its
+                // start after, and INFO reads 0 as "none running".
+                crate::stats::BGSAVE_STARTED_MS.store(0, Ordering::Release);
                 crate::stats::BGSAVE_IN_PROGRESS.store(false, Ordering::Release);
             });
 
@@ -4360,6 +4920,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 // The Redis release whose commands and replies this server
                 // follows. Clients read it to decide what they may send.
                 out.push_str(&format!("redis_version:{REDIS_VERSION}\r\n"));
+                out.push_str(&format!("valkey_version:{VALKEY_VERSION}\r\n"));
                 // There is no Redis build behind that version: these are
                 // the fields a Redis build fills in, for the clients and
                 // tools that read them.
@@ -4492,6 +5053,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     out.push_str(&format!(
                         "cluster_orphan_slots:{slots}\r\ncluster_orphan_keys:{keys}\r\n"
                     ));
+                    // And of those, the slots of which an unfinished import
+                    // into its old master brought keys, still to be
+                    // deleted (#741).
+                    out.push_str(&format!(
+                        "cluster_import_cleanup_slots:{}\r\n",
+                        crate::cluster::followed_imports::slots_to_clean(ctx.cluster)
+                    ));
                 }
                 out.push_str("\r\n");
             }
@@ -4564,6 +5132,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "rejected_connections:{}\r\n",
                     crate::stats::REJECTED_CONNECTIONS.load(Ordering::Relaxed)
                 ));
+                #[cfg(debug_assertions)]
+                out.push_str(&format!(
+                    "debug_sends_short:{}\r\ndebug_sends_none:{}\r\n",
+                    crate::stats::DEBUG_SENDS_SHORT.load(Ordering::Relaxed),
+                    crate::stats::DEBUG_SENDS_NONE.load(Ordering::Relaxed)
+                ));
                 out.push_str(&format!(
                     "total_reads_processed:{}\r\n",
                     crate::stats::TOTAL_READS_PROCESSED.total()
@@ -4596,10 +5170,22 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "evicted_keys:{}\r\n",
                     crate::stats::EVICTED_KEYS.load(Ordering::Relaxed)
                 ));
+                // Keys kept out of eviction (`BLESS`), in every database.
+                out.push_str(&format!(
+                    "blessed_keys:{}\r\n",
+                    crate::commands::bless::blessed_keys(ctx.store)
+                ));
                 out.push_str(&format!(
                     "evicted_scripts:{}\r\n",
                     crate::stats::EVICTED_SCRIPTS.load(Ordering::Relaxed)
                 ));
+                out.push_str(&format!(
+                    "oom_refused_queues_behind:{}\r\n",
+                    crate::stats::OOM_REFUSED_QUEUES_BEHIND.load(Ordering::Relaxed)
+                ));
+                // How scripts were run: beside others, or alone and why (#871).
+                #[cfg(feature = "lua")]
+                crate::stats::scripts::info(&mut out);
                 // Slowlog totals (Redis 8.8). Milliseconds to two places,
                 // as Redis writes them (`0.00`).
                 let (slow_count, slow_us_sum, slow_us_max) = ctx.slowlog.totals();
@@ -4616,6 +5202,45 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "client_output_buffer_limit_disconnections:{}\r\n",
                     crate::stats::OUTPUT_BUFFER_LIMIT_DISCONNECTIONS.load(Ordering::Relaxed)
                 ));
+                // Clients closed for an unread request past
+                // `client-query-buffer-limit`. `maxmemory-clients` is
+                // accepted and kept but no client is evicted for it, so
+                // none has been: 0.
+                out.push_str(&format!(
+                    "client_query_buffer_limit_disconnections:{}\r\n",
+                    crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS.load(Ordering::Relaxed)
+                ));
+                out.push_str("evicted_clients:0\r\n");
+                // Refusals by the ACL: a failed AUTH, and a command, key or
+                // channel a user's rules do not allow.
+                out.push_str(&format!(
+                    "acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\n\
+                     acl_access_denied_key:{}\r\nacl_access_denied_channel:{}\r\n",
+                    crate::stats::ACL_DENIED_AUTH.load(Ordering::Relaxed),
+                    crate::stats::ACL_DENIED_CMD.load(Ordering::Relaxed),
+                    crate::stats::ACL_DENIED_KEY.load(Ordering::Relaxed),
+                    crate::stats::ACL_DENIED_CHANNEL.load(Ordering::Relaxed),
+                ));
+                // Bytes over the replication links: received from the
+                // master, and sent to replicas.
+                out.push_str(&format!(
+                    "total_net_repl_input_bytes:{}\r\ntotal_net_repl_output_bytes:{}\r\n",
+                    crate::stats::TOTAL_NET_REPL_INPUT_BYTES.load(Ordering::Relaxed),
+                    crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES.load(Ordering::Relaxed),
+                ));
+                // The background expiry: time its cycles took, cycles that
+                // ran out of time, and the share of the keys sampled that
+                // were past their time (a moving average).
+                out.push_str(&format!(
+                    "expired_stale_perc:{:.2}\r\nexpired_time_cap_reached_count:{}\r\n\
+                     expire_cycle_cpu_milliseconds:{}\r\n",
+                    crate::stats::expired_stale_perc(),
+                    crate::stats::EXPIRE_TIME_CAP_REACHED.load(Ordering::Relaxed),
+                    crate::stats::EXPIRE_CYCLE_MICROS.load(Ordering::Relaxed) / 1000,
+                ));
+                // KiviDB does not fork: a save and a rewrite run in this
+                // process, so no fork has taken any time.
+                out.push_str("latest_fork_usec:0\r\n");
                 out.push_str(&format!(
                     "total_error_replies:{}\r\n",
                     crate::stats::TOTAL_ERROR_REPLIES.load(Ordering::Relaxed)
@@ -4820,6 +5445,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         if sync_ip { 1 } else { 0 }
                     ));
                     out.push_str(&format!("slave_repl_offset:{offset}\r\n"));
+                    // The id of the stream `slave_repl_offset` counts in, as
+                    // Redis reports it on a replica: all zeros until a master
+                    // has answered a PSYNC.
+                    let replid = ctx
+                        .repl_state
+                        .resync_point
+                        .lock()
+                        .as_ref()
+                        .map_or_else(|| "0".repeat(40), |p| p.repl_id.clone());
+                    out.push_str(&format!("master_replid:{replid}\r\n"));
                     if let Some(down_for) = ctx.repl_state.master_link_down_since_seconds() {
                         out.push_str(&format!("master_link_down_since_seconds:{down_for}\r\n"));
                     }
@@ -4866,6 +5501,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 // measured against — as distinct from what the operating
                 // system has given it, which is the RSS below.
                 let (used, peak) = crate::commands::memory::used_and_peak();
+                // Read next to `used_memory`: what `maxmemory` is measured
+                // against is the one less the other, and memory on its way
+                // to the AOF and the replicas moves between the two as it is
+                // queued, copied and written.
+                let not_counted = crate::memory_use::not_counted();
                 let (frag_ratio, frag_bytes) = crate::commands::memory::fragmentation(rss, used);
                 // What the server had allocated before any data; KiviDB
                 // counts no other overhead apart from the dataset.
@@ -4890,6 +5530,32 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 let fill = crate::value_slab::fill();
                 out.push_str(&format!("value_slab_bytes:{}\r\n", fill.slab_bytes));
                 out.push_str(&format!("value_slab_live_bytes:{}\r\n", fill.live_bytes));
+                // What the slabs too full to be used for blocks again have
+                // free, which only active defrag gets back (#240).
+                out.push_str(&format!(
+                    "value_slab_full_free_bytes:{}\r\n",
+                    fill.full_free_bytes
+                ));
+                // The entry pool's slabs (large hashes' and sets' entries),
+                // which active defrag leaves alone: not in the two above.
+                out.push_str(&format!(
+                    "value_slab_pool_bytes:{}\r\n",
+                    crate::value_slab::pool_slab_bytes()
+                ));
+                // The large collections' arrays and arena chunks that are
+                // mappings of their own (`collection_table::MAPPED_MIN`).
+                out.push_str(&format!(
+                    "mem_tables_mapped_blocks:{}\r\n",
+                    crate::collection_table::mapped_arrays()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_bytes:{}\r\n",
+                    crate::collection_table::mapped_bytes()
+                ));
+                out.push_str(&format!(
+                    "mem_tables_mapped_kept:{}\r\n",
+                    crate::collection_table::mapped_kept()
+                ));
                 // Times freed memory was given back to the system after a
                 // large fall in what is allocated (#753).
                 out.push_str(&format!(
@@ -4975,20 +5641,31 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!("mem_fragmentation_bytes:{frag_bytes}\r\n"));
                 // What a snapshot being written keeps alive (#284): in
                 // Redis, the forked child's, outside `used_memory` altogether.
-                out.push_str(&format!(
-                    "mem_not_counted_for_evict:{}\r\n",
-                    crate::memory_use::not_counted()
-                ));
-                // The backlog's bytes, and the clients' query buffers: they
-                // were 0 (#152).
+                out.push_str(&format!("mem_not_counted_for_evict:{not_counted}\r\n"));
+                // What the backlog has allocated, as Redis reports it (it
+                // was 0, #152): not counted against `maxmemory`, and part
+                // of `mem_not_counted_for_evict`.
                 out.push_str(&format!(
                     "mem_replication_backlog:{}\r\n",
-                    ctx.repl_state.backlog_histlen.load(Ordering::Relaxed)
+                    crate::memory_use::backlog_allocated()
                 ));
                 let (clients_normal, clients_replicas) = ctx.client_registry.buffer_totals();
+                // The backlog is all KiviDB keeps for replicas besides each
+                // one's own queue (`mem_clients_slaves`): what it has
+                // allocated, as `mem_replication_backlog`.
+                out.push_str(&format!(
+                    "mem_total_replication_buffers:{}\r\n",
+                    crate::memory_use::backlog_allocated()
+                ));
                 out.push_str(&format!("mem_clients_slaves:{clients_replicas}\r\n"));
                 out.push_str(&format!("mem_clients_normal:{clients_normal}\r\n"));
-                out.push_str("mem_aof_buffer:0\r\n");
+                // Records on their way to the file: not counted against
+                // `maxmemory`, as in Redis (part of
+                // `mem_not_counted_for_evict`).
+                out.push_str(&format!(
+                    "mem_aof_buffer:{}\r\n",
+                    crate::memory_use::queued(crate::memory_use::Queue::Aof)
+                ));
                 // `active_defrag_running`, `_hits`, `_misses`, `_panics`
                 // and `_disabled_by_panics` (#358).
                 out.push_str(&crate::compaction::info());
@@ -5005,10 +5682,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             if want("clients") {
                 let count = ctx.client_registry.connected_clients();
-                let blocked = crate::stats::BLOCKED_CLIENTS.load(Ordering::Relaxed);
+                let blocked = crate::stats::BLOCKED_CLIENTS.load(Ordering::Acquire);
                 let tracking = crate::tracking::tracking_client_count();
                 out.push_str("# Clients\r\n");
                 out.push_str(&format!("connected_clients:{count}\r\n"));
+                // The largest query buffer and the most output waiting to be
+                // written among the clients connected now.
+                let (max_input, max_output) = ctx.client_registry.max_buffers();
+                out.push_str(&format!("client_recent_max_input_buffer:{max_input}\r\n"));
+                out.push_str(&format!("client_recent_max_output_buffer:{max_output}\r\n"));
                 out.push_str(&format!("blocked_clients:{blocked}\r\n"));
                 out.push_str(&format!("tracking_clients:{tracking}\r\n"));
                 let (keys, items, prefixes) = ctx.tracking_table.totals();
@@ -5062,6 +5744,17 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "rdb_last_bgsave_time_sec:{}\r\n",
                     crate::stats::LAST_BGSAVE_SECS.load(Ordering::Relaxed)
                 ));
+                // Seconds the `BGSAVE` running now has taken; -1 when none is.
+                let started = crate::stats::BGSAVE_STARTED_MS.load(Ordering::Acquire);
+                let current =
+                    if crate::stats::BGSAVE_IN_PROGRESS.load(Ordering::Acquire) && started != 0 {
+                        (crate::commands::helpers::unix_ms(std::time::SystemTime::now())
+                            .saturating_sub(started)
+                            / 1000) as i64
+                    } else {
+                        -1
+                    };
+                out.push_str(&format!("rdb_current_bgsave_time_sec:{current}\r\n"));
                 out.push_str(&format!(
                     "rdb_last_bgsave_status:{}\r\n",
                     if crate::stats::LAST_BGSAVE_OK.load(Ordering::Acquire) {
@@ -5071,6 +5764,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     }
                 ));
                 out.push_str("rdb_last_cow_size:0\r\n");
+                // The last snapshot written to disk (#879): the bytes of its
+                // image, and the bytes on disk, fewer with `rdbcompression
+                // yes`. 0 before the first.
+                let (raw_size, stored_size) = crate::snapshot::blocks::last_saved();
+                out.push_str(&format!("rdb_last_save_raw_size:{raw_size}\r\n"));
+                out.push_str(&format!("rdb_last_save_stored_size:{stored_size}\r\n"));
                 out.push_str(&format!(
                     "backup_in_progress:{}\r\n",
                     crate::commands::backup::in_progress() as u8
@@ -5088,22 +5787,29 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     if rewriting { 1 } else { 0 }
                 ));
                 out.push_str("aof_rewrite_scheduled:0\r\n");
-                match crate::aof::last_rewrite_duration() {
-                    // Redis reports whole seconds, so keep that field
-                    // wire-compatible for tools that already parse it.
-                    Some(d) => {
-                        out.push_str(&format!("aof_last_rewrite_time_sec:{}\r\n", d.as_secs()))
-                    }
-                    None => out.push_str("aof_last_rewrite_time_sec:-1\r\n"),
-                }
-                // ...and report milliseconds alongside it, because a rewrite
-                // here is normally sub-second (16ms at 1M keys), which the
-                // seconds field renders as an indistinguishable `0`.
-                match crate::aof::last_rewrite_duration() {
-                    Some(d) => {
-                        out.push_str(&format!("aof_last_rewrite_time_ms:{}\r\n", d.as_millis()))
-                    }
-                    None => out.push_str("aof_last_rewrite_time_ms:-1\r\n"),
+                // Seconds the rewrite running now has taken; -1 when none is.
+                out.push_str(&format!(
+                    "aof_current_rewrite_time_sec:{}\r\n",
+                    crate::aof::current_rewrite_secs()
+                ));
+                let last = crate::aof::last_rewrite();
+                // Keep Redis's seconds and the existing millisecond field.
+                // A short gate hold or log handoff needs finer resolution.
+                for (name, value) in [
+                    ("time_sec", last.map(|t| t.total.as_secs() as u128)),
+                    ("time_ms", last.map(|t| t.total.as_millis())),
+                    ("gate_us", last.and_then(|t| t.gate).map(|d| d.as_micros())),
+                    ("capture_us", last.map(|t| t.capture.as_micros())),
+                    ("handoff_us", last.map(|t| t.handoff.as_micros())),
+                    ("workers", last.map(|t| t.workers as u128)),
+                    (
+                        "worker_median_us",
+                        last.map(|t| t.worker_median.as_micros()),
+                    ),
+                    ("worker_max_us", last.map(|t| t.worker_max.as_micros())),
+                ] {
+                    let value = value.map_or(-1, |n| n as i128);
+                    out.push_str(&format!("aof_last_rewrite_{name}:{value}\r\n"));
                 }
                 out.push_str(&format!(
                     "aof_last_bgrewrite_status:{}\r\n",
@@ -5132,11 +5838,22 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
                 out.push_str(&format!(
                     "aof_last_write_status:{}\r\n",
-                    if crate::aof::AOF_LOST_RECORDS.load(Ordering::Relaxed) == 0 {
+                    // Or holds records it cannot write (a full disk) yet,
+                    // or a sync of the log failed that no checkpoint has
+                    // cleared.
+                    if crate::aof::AOF_LOST_RECORDS.load(Ordering::Relaxed) == 0
+                        && crate::aof::last_write_ok()
+                    {
                         "ok"
                     } else {
                         "err"
                     }
+                ));
+                // Bytes of records held because the disk would not take
+                // them: 0 unless the disk is full or failing.
+                out.push_str(&format!(
+                    "aof_buffer_length:{}\r\n",
+                    crate::aof::unwritten_bytes()
                 ));
                 // Replies to writes sent after 5 s without their records in
                 // the file, because the disk fell that far behind: writes a
@@ -5290,12 +6007,24 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     // it would be alone, in order; if one is refused, the
                     // ones before it are put back to what they were.
                     let before = if settings.len() > 1 {
-                        config_rows(ctx)
+                        config_rows_with_secrets(ctx)
                     } else {
                         Vec::new()
                     };
+                    // `requirepass` is put back exactly: the default user's
+                    // passwords as they were (`ACL SETUSER default >...`
+                    // may have given it several), and the text kept for
+                    // `CONFIG REWRITE`.
+                    let auth_before = (settings.len() > 1).then(|| {
+                        let user = ctx
+                            .acl_store
+                            .read()
+                            .get("default")
+                            .map(|u| (u.nopass, u.passwords.clone()));
+                        (user, ctx.repl_state.requirepass())
+                    });
                     for (i, (param, value)) in settings.iter().enumerate() {
-                        let mut reply = config_set_one(ctx, param, value);
+                        let mut reply = config_set_one(ctx, param, value, false);
                         // Redis's own reply to a setting it does not know
                         // is not wrapped either.
                         if reply.starts_with(b"-")
@@ -5316,13 +6045,25 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                             }
                             for (param, _) in &settings[..i] {
                                 match before.iter().find(|(known, _)| known == param) {
+                                    Some(_) if param == "requirepass" => {}
                                     Some((_, old)) => {
-                                        config_set_one(ctx, param, old);
+                                        config_set_one(ctx, param, old, true);
                                     }
                                     None => {
                                         REMEMBERED_CONFIG.lock().remove(param);
                                     }
                                 }
+                            }
+                            if let Some((user, text)) = auth_before.as_ref()
+                                && settings[..i].iter().any(|(p, _)| p == "requirepass")
+                            {
+                                if let Some((nopass, passwords)) = user
+                                    && let Some(default) = ctx.acl_store.write().get_mut("default")
+                                {
+                                    default.nopass = *nopass;
+                                    default.passwords.clone_from(passwords);
+                                }
+                                ctx.repl_state.set_requirepass(text);
                             }
                             return Some(reply);
                         }
@@ -5343,23 +6084,41 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     crate::stats::EXPIRED_KEYS.store(0, Ordering::Relaxed);
                     crate::stats::EXPIRED_SUBKEYS.store(0, Ordering::Relaxed);
                     crate::stats::EXPIRED_KEYS_ACTIVE.store(0, Ordering::Relaxed);
+                    crate::stats::OOM_REFUSED_QUEUES_BEHIND.store(0, Ordering::Relaxed);
                     crate::lazyfree::reset_freed();
                     // `active_defrag_hits`, `_misses` and `_panics`, as Redis
                     // resets its `stat_active_defrag_*` (#370).
                     crate::compaction::reset_stats();
                     crate::stats::REJECTED_CONNECTIONS.store(0, Ordering::Relaxed);
                     crate::stats::OUTPUT_BUFFER_LIMIT_DISCONNECTIONS.store(0, Ordering::Relaxed);
+                    crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS.store(0, Ordering::Relaxed);
+                    for counter in [
+                        &crate::stats::ACL_DENIED_AUTH,
+                        &crate::stats::ACL_DENIED_CMD,
+                        &crate::stats::ACL_DENIED_KEY,
+                        &crate::stats::ACL_DENIED_CHANNEL,
+                        &crate::stats::TOTAL_NET_REPL_INPUT_BYTES,
+                        &crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES,
+                    ] {
+                        counter.store(0, Ordering::Relaxed);
+                    }
+                    crate::stats::reset_expire_cycle_stats();
                     // Not `rdb_changes_since_last_save`: that is not a
                     // statistic, and Redis keeps it (#566).
                     crate::stats::INSTANTANEOUS_OPS.store(0, Ordering::Relaxed);
                     crate::stats::LAST_SAMPLE_COMMANDS.store(0, Ordering::Relaxed);
                     crate::stats::reset_error_reply_stats();
+                    #[cfg(feature = "lua")]
+                    crate::stats::scripts::reset();
                     ctx.slowlog.reset_totals();
                     Some(resp_simple("OK"))
                 }
                 "REWRITE" => {
                     use crate::config::RewriteError;
-                    match ctx.config.with_values(&config_rows(ctx)).rewrite_to_disk() {
+                    let rows = config_rows_with_secrets(ctx);
+                    let mut config = ctx.config.with_values(&rows);
+                    config.users = crate::acl::config_lines(ctx.acl_store, &config.requirepass);
+                    match config.rewrite_with(&rows) {
                         Ok(()) => Some(resp_simple("OK")),
                         Err(RewriteError::NoConfigFile) => Some(resp_error(
                             "ERR The server is running without a config file",
@@ -5372,6 +6131,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         Err(RewriteError::Io(e)) => {
                             Some(resp_error(&format!("ERR Rewriting config file: {e}")))
                         }
+                        Err(RewriteError::DirectorySync(e)) => Some(resp_error(&format!(
+                            "ERR Rewriting config file: the file was replaced, but its \
+                             directory could not be synced: {e}"
+                        ))),
                     }
                 }
                 "HELP" => Some(help(
@@ -5590,12 +6353,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(resp_simple("OK"));
             }
 
-            let port: u16 = match std::str::from_utf8(cmd[2])
-                .ok()
-                .and_then(|s| s.parse().ok())
+            let port: u16 = match crate::commands::login::strict_integer(cmd[2])
+                .and_then(|n| u16::try_from(n).ok())
             {
                 Some(p) => p,
-                None => return Some(resp_error("ERR invalid port")),
+                None => return Some(resp_error("ERR Invalid master port")),
             };
 
             // Already following exactly this master — no-op, matching real Redis
@@ -5706,6 +6468,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             //                REPLCONF ACK <offset>  (periodic heartbeat)
             // We accept all subcommands and respond OK. ACKs are read off the
             // replica link itself once the connection has been handed over.
+            // A replica in its handshake from here on: `timeout` leaves it
+            // alone (`ClientRegistry::close_idle`).
+            ctx.client_registry.update(ctx.client_id, |info| {
+                info.replica_handshake = true;
+            });
             let mut i = 1;
             while i + 1 < cmd.len() {
                 if cmd[i].eq_ignore_ascii_case(b"listening-port")
@@ -5715,6 +6482,30 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 {
                     ctx.client_registry.update(ctx.client_id, |info| {
                         info.replica_listening_port = port;
+                    });
+                }
+                // A cluster replica's node id: its link is told apart by it
+                // (`replication::links_of_replicas`).
+                if cmd[i].eq_ignore_ascii_case(b"node-id")
+                    && let Ok(id) = std::str::from_utf8(cmd[i + 1])
+                    && id.len() == 40
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    let id = id.to_ascii_lowercase();
+                    ctx.client_registry.update(ctx.client_id, |info| {
+                        info.replica_node_id = Some(id);
+                    });
+                }
+                // The replica's run id: links with the same one and the same
+                // port are the same replica (`replication::supersede_links`).
+                if cmd[i].eq_ignore_ascii_case(b"run-id")
+                    && let Ok(id) = std::str::from_utf8(cmd[i + 1])
+                    && id.len() == 40
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    let id = id.to_ascii_lowercase();
+                    ctx.client_registry.update(ctx.client_id, |info| {
+                        info.replica_run_id = Some(id);
                     });
                 }
                 if cmd[i].eq_ignore_ascii_case(b"capa")
@@ -5731,6 +6522,23 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     ctx.client_registry.update(ctx.client_id, |info| {
                         info.replica_lost_data = 1;
                         info.replica_vset_quant.get_or_insert(false);
+                    });
+                }
+                if cmd[i].eq_ignore_ascii_case(b"capa")
+                    && cmd[i + 1]
+                        .eq_ignore_ascii_case(crate::replication::SLOT_IMPORTS_CAPA.as_bytes())
+                    && !crate::replication::hides_slot_imports_capability()
+                {
+                    ctx.client_registry.update(ctx.client_id, |info| {
+                        info.replica_slot_imports = true;
+                    });
+                }
+                if cmd[i].eq_ignore_ascii_case(b"capa")
+                    && cmd[i + 1]
+                        .eq_ignore_ascii_case(crate::replication::KDB_BLOCKS_CAPA.as_bytes())
+                {
+                    ctx.client_registry.update(ctx.client_id, |info| {
+                        info.replica_kdb_blocks = true;
                     });
                 }
                 if cmd[i].eq_ignore_ascii_case(b"capa")
@@ -5877,9 +6685,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     Some(resp_simple("OK"))
                 }
 
-                // Accepted: what a client has touched is not kept per client.
+                // CLIENT NO-TOUCH ON|OFF: this client's commands record no
+                // use of the keys they find. The registry keeps the flag —
+                // what CLIENT LIST and CLIENT INFO show — and the
+                // connection's loop reads it back for the command
+                // dispatcher; RESET puts it back (#566).
                 "NO-TOUCH" => match cmd.get(2).and_then(|word| on_or_off(word)) {
-                    Some(_) if cmd.len() == 3 => Some(resp_simple("OK")),
+                    Some(on) if cmd.len() == 3 => {
+                        ctx.client_registry.update(ctx.client_id, |info| {
+                            info.no_touch = on;
+                        });
+                        Some(resp_simple("OK"))
+                    }
                     _ => Some(resp_error("ERR syntax error")),
                 },
 
@@ -5887,8 +6704,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     // CLIENT PAUSE timeout [WRITE | ALL]
                     let ms: i64 = match cmd
                         .get(2)
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .and_then(|s| s.parse().ok())
+                        .and_then(|b| crate::commands::login::strict_integer(b))
                     {
                         Some(ms) if ms >= 0 => ms,
                         Some(_) => return Some(resp_error("ERR timeout is negative")),
@@ -5988,11 +6804,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         let word = cmd[i].to_ascii_uppercase();
                         match (word.as_slice(), cmd.get(i + 1)) {
                             (b"REDIRECT", Some(id)) => {
-                                redirect = match std::str::from_utf8(id)
-                                    .ok()
-                                    .and_then(|s| s.parse::<u64>().ok())
-                                {
-                                    Some(id) => Some(id),
+                                redirect = match crate::commands::login::strict_integer(id) {
+                                    // A negative number names no client.
+                                    Some(id) => Some(id as u64),
                                     None => {
                                         return Some(resp_error(
                                             "ERR value is not an integer or out of range",
@@ -6221,8 +7035,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     use crate::commands::blocking::Unblock;
                     let Some(id) = cmd
                         .get(2)
-                        .and_then(|raw| std::str::from_utf8(raw).ok())
-                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(|raw| crate::commands::login::strict_integer(raw))
+                        .map(|id| id as u64)
                     else {
                         return Some(resp_error("ERR value is not an integer or out of range"));
                     };
@@ -6260,6 +7074,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     match field.as_str() {
                         "LIB-NAME" => {
                             ctx.client_registry.update(ctx.client_id, |info| {
+                                info.glide = crate::client_registry::is_glide_lib_name(&value);
                                 info.lib_name = value;
                             });
                             Some(resp_simple("OK"))
@@ -6367,7 +7182,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // HELLO is intercepted in the server loops before reaching here.
             // If it arrives here something went wrong — return a minimal response
             // rather than an error, so clients don't break.
-            Some(resp_array(vec![
+            let proto = (ctx.resp & crate::commands::ctx::RESP_VERSION) as i64;
+            let fields = vec![
                 resp_bulk_str("server"),
                 resp_bulk_str("redis"),
                 resp_bulk_str("version"),
@@ -6375,14 +7191,25 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 resp_bulk_str("kividb_version"),
                 resp_bulk_str(env!("CARGO_PKG_VERSION")),
                 resp_bulk_str("proto"),
-                resp_integer(2),
+                resp_integer(proto),
+                resp_bulk_str("id"),
+                resp_integer(ctx.client_id as i64),
                 resp_bulk_str("mode"),
-                resp_bulk_str("standalone"),
+                resp_bulk_str(if ctx.cluster.enabled {
+                    "cluster"
+                } else {
+                    "standalone"
+                }),
                 resp_bulk_str("role"),
-                resp_bulk_str("master"),
+                resp_bulk_str(&ctx.repl_state.hello_role()),
                 resp_bulk_str("modules"),
-                module_list_reply(2),
-            ]))
+                module_list_reply(proto as u8),
+            ];
+            Some(if proto == 3 {
+                resp_map(fields)
+            } else {
+                resp_array(fields)
+            })
         }
 
         "TIME" => {
@@ -6403,10 +7230,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let mut options = &cmd[1..];
             let mut asked = None;
             if options.len() >= 2 && options[0].eq_ignore_ascii_case(b"VERSION") {
-                match std::str::from_utf8(options[1])
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                {
+                match crate::commands::login::strict_integer(options[1]) {
                     Some(v) => asked = Some(v),
                     None => {
                         return Some(resp_error("ERR value is not an integer or out of range"));
@@ -6419,12 +7243,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Some(6) => 2,
                 _ => 0,
             };
-            if options.iter().take(numeric).any(|o| {
-                std::str::from_utf8(o)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .is_none()
-            }) {
+            if options
+                .iter()
+                .take(numeric)
+                .any(|o| crate::commands::login::strict_integer(o).is_none())
+            {
                 return Some(resp_error("ERR value is not an integer or out of range"));
             }
             let version = env!("CARGO_PKG_VERSION");
@@ -6456,70 +7279,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             Some(resp_simple("Background append only file rewriting started"))
         }
 
-        "SHUTDOWN" => {
-            // SHUTDOWN [NOSAVE | SAVE | NOW | FORCE | ABORT]
-            //
-            // We cannot write the snapshot here — execute_command is a plain fn
-            // with no async executor.  Instead we set two global atomics and
-            // return +OK.  The signal-watching thread in main.rs reads the flag
-            // and drives the real shutdown sequence (snapshot + process::exit).
-            //
-            // ABORT clears the pending flag and returns OK immediately so the
-            // caller knows the in-progress shutdown was cancelled.
-
-            use crate::shutdown::{SHUTDOWN_MODE, SHUTDOWN_PENDING, mode};
-            use std::sync::atomic::Ordering::Relaxed;
-
-            let modifier = ctx
-                .cmd
-                .get(1)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .map(|s| s.to_ascii_uppercase());
-
-            match modifier.as_deref() {
-                // SHUTDOWN ABORT — cancel a pending shutdown.
-                Some("ABORT") => {
-                    SHUTDOWN_PENDING.store(false, Relaxed);
-                    Some(resp_simple("OK"))
-                }
-
-                // SHUTDOWN NOSAVE — exit without writing snapshot.
-                Some("NOSAVE") => {
-                    SHUTDOWN_MODE.store(mode::NOSAVE, Relaxed);
-                    SHUTDOWN_PENDING.store(true, Relaxed);
-                    // Return OK before the process exits; the signal thread will
-                    // call process::exit shortly after, so the client may or may
-                    // not receive this response — that is Redis-compatible behaviour.
-                    Some(resp_simple("OK"))
-                }
-
-                // SHUTDOWN NOW — skip AOF flush wait, write snapshot immediately.
-                Some("NOW") => {
-                    SHUTDOWN_MODE.store(mode::NOW, Relaxed);
-                    SHUTDOWN_PENDING.store(true, Relaxed);
-                    Some(resp_simple("OK"))
-                }
-
-                // SHUTDOWN FORCE — ignore replica/AOF checks.
-                Some("FORCE") => {
-                    SHUTDOWN_MODE.store(mode::FORCE, Relaxed);
-                    SHUTDOWN_PENDING.store(true, Relaxed);
-                    Some(resp_simple("OK"))
-                }
-
-                // SHUTDOWN / SHUTDOWN SAVE — default: write snapshot then exit.
-                None | Some("SAVE") => {
-                    SHUTDOWN_MODE.store(mode::SAVE, Relaxed);
-                    SHUTDOWN_PENDING.store(true, Relaxed);
-                    Some(resp_simple("OK"))
-                }
-
-                // Unknown modifier — match Redis's exact error.
-                Some(other) => Some(resp_error(&format!(
-                    "ERR SHUTDOWN requires NOSAVE, SAVE, NOW, FORCE, or ABORT, not '{other}'"
-                ))),
-            }
-        }
+        "SHUTDOWN" => Some(shutdown_command(&ctx.cmd)),
 
         // ── Tier 3 rejections — Lua / Functions / Modules ───────────────────
         //
@@ -6641,6 +7401,62 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(crate) fn all_commands_for_test() -> &'static [&'static str] {
     ALL_COMMANDS
+}
+
+/// `SHUTDOWN [NOSAVE | SAVE] [NOW] [FORCE] | SHUTDOWN ABORT`
+///
+/// As in Redis, a shutdown that goes ahead is answered with nothing: the
+/// connection closes when the process exits, after the final save. We cannot
+/// write the snapshot here, and the connection must not be answered before it
+/// is known to have succeeded, so the handler only validates and asks for the
+/// shutdown (`shutdown::request`), and returns no reply. The connection loop
+/// flushes the replies that came before and waits for the signal-watching
+/// thread in main.rs, which drives the real sequence (`shutdown::Final`) and
+/// ends the process. A shutdown that fails or is aborted is answered with an
+/// error (`shutdown::FAILED_REPLY`) and the server runs on.
+///
+/// Out of line, so that the command dispatch is the same size as it was.
+#[cold]
+#[inline(never)]
+fn shutdown_command(cmd: &[&[u8]]) -> Vec<u8> {
+    use crate::shutdown::{self, mode};
+
+    let (mut nosave, mut save, mut now, mut force, mut abort) = (false, false, false, false, false);
+    for arg in cmd.iter().skip(1) {
+        if arg.eq_ignore_ascii_case(b"NOSAVE") {
+            nosave = true;
+        } else if arg.eq_ignore_ascii_case(b"SAVE") {
+            save = true;
+        } else if arg.eq_ignore_ascii_case(b"NOW") {
+            now = true;
+        } else if arg.eq_ignore_ascii_case(b"FORCE") {
+            force = true;
+        } else if arg.eq_ignore_ascii_case(b"ABORT") {
+            abort = true;
+        } else {
+            return resp_error("ERR syntax error");
+        }
+    }
+    if (nosave && save) || (abort && (nosave || save || now || force)) {
+        return resp_error("ERR syntax error");
+    }
+    if abort {
+        return if shutdown::abort() {
+            resp_simple("OK")
+        } else {
+            resp_error(shutdown::NO_SHUTDOWN_IN_PROGRESS)
+        };
+    }
+    // As in Redis: while a script runs past its time limit, only a shutdown
+    // that saves nothing may stop it. A save would wait for the script.
+    #[cfg(feature = "lua")]
+    if !nosave && shutdown::script_busy() {
+        return crate::commands::script_busy_reply();
+    }
+    let m = if nosave { mode::NOSAVE } else { mode::SAVE } | if now { mode::NOW } else { 0 };
+    shutdown::request(m, force);
+    // No reply: see above.
+    Vec::new()
 }
 
 pub fn acl_cat_commands_pub(category: &str) -> Vec<&'static str> {

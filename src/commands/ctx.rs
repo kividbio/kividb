@@ -8,8 +8,23 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Minimal trait so both the tokio and std AOF queues can be stored in Ctx
-/// without making Ctx generic (which would infect every call site).
+/// [`Ctx::resp`]'s top bit: the connection is `CLIENT NO-TOUCH`, so its
+/// reads record no use of the keys they find (#566). The connection's loop
+/// keeps it in its own protocol byte and reads it back from
+/// `client_registry` (`T` in `CLIENT LIST`) after a `CLIENT` command.
+pub const RESP_NO_TOUCH: u8 = 0x80;
+/// [`Ctx::resp`] without [`RESP_NO_TOUCH`]: the protocol, 2 or 3.
+pub const RESP_VERSION: u8 = 0x7f;
+
+/// `resp` with its [`RESP_NO_TOUCH`] bit set to `on`.
+#[inline]
+pub fn with_no_touch(resp: u8, on: bool) -> u8 {
+    (resp & RESP_VERSION) | if on { RESP_NO_TOUCH } else { 0 }
+}
+
+/// Minimal trait so the AOF queue ([`crate::aof::AofTx`]) and its stand-ins
+/// can be stored in Ctx without making Ctx generic (which would infect every
+/// call site).
 ///
 /// **A record handed to this trait must not be dropped.** It used to be
 /// `try_send_aof`, implemented as `let _ = self.try_send(data)` on a bounded
@@ -18,39 +33,18 @@ use std::time::Instant;
 /// entries under exactly the load you would want it for is worse than none,
 /// because it still looks like it is working.
 ///
-/// The two implementations differ because `Sync` is required here and
-/// `std::sync::mpsc::Sender` is not `Sync`, so the std side cannot simply
-/// become unbounded:
-///
-/// * tokio → unbounded; `send` cannot block or fail except on a closed channel.
-/// * std → stays a bounded `SyncSender` but blocks instead of dropping. Its
-///   consumer is a tight loop forwarding into the unbounded tokio queue, so it
-///   drains at memory speed and this should never actually block; if it ever
-///   does, throttling the writer is the correct answer for a durability log.
+/// The queue is unbounded: `send` cannot block or fail except on a closed
+/// channel.
 ///
 /// Either way the only unrecoverable case is a closed channel (shutdown), which
 /// is counted in `aof::AOF_LOST_RECORDS` and logged once rather than ignored.
 pub trait AofSender: Send + Sync {
     fn send_aof(&self, data: Vec<u8>);
-}
 
-impl AofSender for tokio::sync::mpsc::UnboundedSender<Vec<u8>> {
-    fn send_aof(&self, data: Vec<u8>) {
-        if self.send(data).is_err() {
-            crate::aof::record_lost_aof_record();
-        } else {
-            crate::aof::records_queued();
-        }
-    }
-}
-
-impl AofSender for std::sync::mpsc::SyncSender<Vec<u8>> {
-    fn send_aof(&self, data: Vec<u8>) {
-        if self.send(data).is_err() {
-            crate::aof::record_lost_aof_record();
-        } else {
-            crate::aof::records_queued();
-        }
+    /// [`Self::send_aof`], saying whether the record was queued.
+    fn try_send_aof(&self, data: Vec<u8>) -> bool {
+        self.send_aof(data);
+        true
     }
 }
 
@@ -112,6 +106,11 @@ pub struct Ctx<'a> {
     /// lookup there is cheap in isolation but adds real cross-core cache-line
     /// traffic at full core count. `client_registry` still holds the value too
     /// (kept in sync by the caller) for introspection commands like CLIENT INFO.
+    ///
+    /// Its top bit, [`RESP_NO_TOUCH`], is the connection's `CLIENT NO-TOUCH`
+    /// flag, carried here so that no command pays for a field of its own;
+    /// the protocol is `resp & RESP_VERSION`, and, being 2 or 3, bit 0 alone
+    /// says RESP3 (#566).
     pub resp: u8,
     pub acl_store: &'a crate::acl::AclStore,
     pub acl_log: &'a crate::acl::SharedAclLog,
@@ -132,6 +131,10 @@ pub struct Ctx<'a> {
     /// Address of the connected client — used for MONITOR line formatting.
     /// Already available in handle_client as `peer_addr`.
     pub peer_addr: &'a str,
+    /// Whether the client is connected over IPv6 (`cluster::is_ipv6_peer`
+    /// of `peer_addr`, worked out once per connection): which client address
+    /// of a node it is told in a cluster (#847).
+    pub peer_ipv6: bool,
     /// Monitor registry — broadcast target when MONITOR_COUNT > 0.
     pub monitor_registry: &'a crate::monitor::SharedMonitorRegistry,
     /// The username of the currently authenticated user.

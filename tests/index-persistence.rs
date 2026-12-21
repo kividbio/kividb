@@ -1154,6 +1154,187 @@ fn score_options_survive_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `NOFREQS` is part of the index: after a restart a word still counts once
+/// however often it is in a document (and `FT.INFO` still says so).
+#[test]
+fn nofreqs_survives_restart() {
+    let _serial = persist_serial();
+    let dir = temp_dir("nofreqs_snap");
+    let port1 = free_port();
+
+    let mut srv1 = start_server_in_dir(port1, &dir);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+
+    let run = |c: &mut Conn| {
+        text_of(&c.cmds(&[
+            "FT.SEARCH",
+            "idx:nf",
+            "apple",
+            "WITHSCORES",
+            "NOCONTENT",
+            "DIALECT",
+            "2",
+        ]))
+    };
+    // Five occurrences count as one: the shorter the document, the higher
+    // it scores (with frequencies, `nf:3` would be first).
+    let in_order = |reply: &str| {
+        let at = |id: &str| reply.find(id).unwrap_or_else(|| panic!("{id} in {reply}"));
+        at("nf:1") < at("nf:2") && at("nf:2") < at("nf:3")
+    };
+    let before = {
+        let mut c = Conn::connect(port1);
+        assert!(
+            c.cmds(&[
+                "FT.CREATE",
+                "idx:nf",
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "nf:",
+                "NOFREQS",
+                "SCHEMA",
+                "t",
+                "TEXT",
+            ])
+            .is_ok()
+        );
+        for (id, text) in [
+            ("1", "apple apple apple banana"),
+            ("2", "apple banana banana banana banana"),
+            ("3", "cherry cherry apple apple apple apple apple"),
+        ] {
+            assert_eq!(
+                c.cmds(&["HSET", &format!("nf:{id}"), "t", text]).as_int(),
+                1
+            );
+        }
+        assert!(c.cmds(&["SAVE"]).is_ok());
+        let before = run(&mut c);
+        assert!(in_order(&before), "{before}");
+        let info = text_of(&c.cmds(&["FT.INFO", "idx:nf"]));
+        assert!(info.contains("NOFREQS"), "{info}");
+        before
+    };
+
+    send_shutdown_nosave(port1);
+    assert!(
+        wait_for_exit(&mut srv1, Duration::from_secs(8)),
+        "srv1 stop"
+    );
+
+    let port2 = free_port();
+    let mut srv2 = start_server_in_dir(port2, &dir);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(10)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        let after = run(&mut c);
+        assert_eq!(after, before);
+        assert!(in_order(&after), "{after}");
+        let info = text_of(&c.cmds(&["FT.INFO", "idx:nf"]));
+        assert!(info.contains("NOFREQS"), "{info}");
+    }
+
+    kill_server(&mut srv2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `PHONETIC` field is kept with the index, and its codes are in the
+/// words indexed again after a restart: the same documents, the same scores.
+#[test]
+fn phonetic_survives_restart() {
+    let _serial = persist_serial();
+    let dir = temp_dir("phonetic_snap");
+    let port1 = free_port();
+
+    let mut srv1 = start_server_in_dir(port1, &dir);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+
+    let run = |c: &mut Conn| {
+        text_of(&c.cmds(&[
+            "FT.SEARCH",
+            "idx:ph",
+            "@p:john",
+            "WITHSCORES",
+            "NOCONTENT",
+            "DIALECT",
+            "2",
+        ]))
+    };
+    let before = {
+        let mut c = Conn::connect(port1);
+        assert!(
+            c.cmds(&[
+                "FT.CREATE",
+                "idx:ph",
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "ph:",
+                "SCHEMA",
+                "p",
+                "TEXT",
+                "PHONETIC",
+                "dm:en",
+                "q",
+                "TEXT",
+            ])
+            .is_ok()
+        );
+        for (id, p, q) in [
+            ("1", "john smith", "john"),
+            ("2", "jon", "jon"),
+            ("3", "mary", "john"),
+        ] {
+            assert_eq!(
+                c.cmds(&["HSET", &format!("ph:{id}"), "p", p, "q", q])
+                    .as_int(),
+                2
+            );
+        }
+        assert!(c.cmds(&["SAVE"]).is_ok());
+        let before = run(&mut c);
+        // `jon` is found by the sound of `john`.
+        assert!(
+            before.contains("ph:1") && before.contains("ph:2"),
+            "{before}"
+        );
+        assert!(!before.contains("ph:3"), "{before}");
+        before
+    };
+
+    send_shutdown_nosave(port1);
+    assert!(
+        wait_for_exit(&mut srv1, Duration::from_secs(8)),
+        "srv1 stop"
+    );
+
+    let port2 = free_port();
+    let mut srv2 = start_server_in_dir(port2, &dir);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(10)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        assert_eq!(run(&mut c), before);
+    }
+
+    kill_server(&mut srv2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // Snapshot persistence — incremental indexing still works after restart
 // (insert new keys after restart, they are indexed immediately)
@@ -3714,5 +3895,621 @@ fn num_docs_is_the_same_after_an_aof_replay_and_a_snapshot_load() {
 
     send_shutdown_nosave(port);
     let _ = wait_for_exit(&mut srv, Duration::from_secs(8));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Vectors linked into the graph by helper threads (vector::backlog)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A reproducible vector of `dim` floats in [0, 1).
+fn backlog_vector(dim: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..dim)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % 10_000) as f32 / 10_000.0
+        })
+        .collect()
+}
+
+/// `HSET` of every `(key, vector)` through one pipeline, then every reply.
+fn hset_pipelined(c: &mut Conn, docs: &[(String, Vec<f32>)]) {
+    let mut buf = Vec::new();
+    for (key, v) in docs {
+        let blob = pack_f32(v);
+        buf.extend_from_slice(format!("*4\r\n$4\r\nHSET\r\n${}\r\n", key.len()).as_bytes());
+        buf.extend_from_slice(key.as_bytes());
+        buf.extend_from_slice(format!("\r\n$1\r\nv\r\n${}\r\n", blob.len()).as_bytes());
+        buf.extend_from_slice(&blob);
+        buf.extend_from_slice(b"\r\n");
+    }
+    c.stream.write_all(&buf).unwrap();
+    for _ in docs {
+        assert!(!c.read_value().is_error());
+    }
+}
+
+/// The nearest key to `v`, or None.
+fn nearest_key(c: &mut Conn, v: &[f32]) -> Option<String> {
+    let q = pack_f32(v);
+    let res = c.cmd(&[
+        b"FT.SEARCH",
+        b"idx:bl",
+        b"*=>[KNN 1 @v $q EF_RUNTIME 400]",
+        b"PARAMS",
+        b"2",
+        b"q",
+        &q,
+        b"NOCONTENT",
+        b"DIALECT",
+        b"2",
+    ]);
+    let arr = res.as_array();
+    (arr[0].as_int() > 0).then(|| arr[1].as_str().to_string())
+}
+
+/// `field` of `FT.INFO idx:bl`, or "" while the server answers with an
+/// error (it is still loading).
+fn ft_info_field(c: &mut Conn, field: &str) -> String {
+    let info = c.cmds(&["FT.INFO", "idx:bl"]);
+    if info.is_error() {
+        return String::new();
+    }
+    let arr = info.as_array();
+    let pos = arr
+        .iter()
+        .position(|v| v.try_as_str() == Some(field))
+        .unwrap_or_else(|| panic!("{field} not in FT.INFO"));
+    arr[pos + 1].as_str().to_string()
+}
+
+/// One client loads documents through a pipeline into a graph large enough
+/// for its writes to be linked by the helper threads. Each document is
+/// found from the moment its write is answered, a deleted one is not, and a
+/// snapshot taken while vectors still wait loads with every one of them.
+#[test]
+fn vectors_waiting_to_be_linked_are_found_and_survive_a_restart() {
+    let _serial = persist_serial();
+    let dir = temp_dir("hnsw_backlog");
+    let dim = 8;
+    let port1 = free_port();
+    let mut srv1 = start_server_in_dir(port1, &dir);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+
+    let docs: Vec<(String, Vec<f32>)> = (0..6000u64)
+        .map(|i| (format!("bl:{i}"), backlog_vector(dim, i + 1)))
+        .collect();
+    let deleted = ["bl:5999", "bl:5998", "bl:3000"];
+    let over: Vec<f32> = vec![0.5; dim];
+    {
+        let mut c = Conn::connect(port1);
+        assert!(
+            c.cmds(&[
+                "FT.CREATE",
+                "idx:bl",
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "bl:",
+                "SCHEMA",
+                "v",
+                "VECTOR",
+                "HNSW",
+                "10",
+                "TYPE",
+                "FLOAT32",
+                "DIM",
+                "8",
+                "DISTANCE_METRIC",
+                "L2",
+                "M",
+                "16",
+                "EF_CONSTRUCTION",
+                "64",
+            ])
+            .is_ok()
+        );
+        hset_pipelined(&mut c, &docs);
+        // Found at once, the last written too.
+        for (key, v) in docs.iter().rev().take(20).chain(docs.iter().step_by(397)) {
+            assert_eq!(nearest_key(&mut c, v).as_deref(), Some(key.as_str()));
+        }
+        for key in deleted {
+            assert_eq!(c.cmds(&["DEL", key]).as_int(), 1);
+        }
+        // bl:10 written over: found at its new place, not its old one.
+        c.cmd(&[b"HSET", b"bl:10", b"v", &pack_f32(&over)]);
+        assert_eq!(nearest_key(&mut c, &over).as_deref(), Some("bl:10"));
+        assert_ne!(nearest_key(&mut c, &docs[10].1).as_deref(), Some("bl:10"));
+        for key in deleted {
+            let i: usize = key[3..].parse().unwrap();
+            assert_ne!(nearest_key(&mut c, &docs[i].1).as_deref(), Some(key));
+        }
+        // Saved at once, while vectors may still wait.
+        assert!(c.cmds(&["SAVE"]).is_ok());
+        // They are all linked in the end.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ft_info_field(&mut c, "hnsw_backlog") != "0" {
+            assert!(Instant::now() < deadline, "the backlog never emptied");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            ft_info_field(&mut c, "hnsw_live_count"),
+            (docs.len() - deleted.len()).to_string()
+        );
+    }
+    send_shutdown_nosave(port1);
+    assert!(
+        wait_for_exit(&mut srv1, Duration::from_secs(8)),
+        "srv1 stop"
+    );
+
+    let port2 = free_port();
+    let mut srv2 = start_server_in_dir(port2, &dir);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(30)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ft_info_field(&mut c, "hnsw_live_count") != (docs.len() - deleted.len()).to_string()
+            || ft_info_field(&mut c, "hnsw_backlog") != "0"
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the graph was not whole after the restart"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(nearest_key(&mut c, &over).as_deref(), Some("bl:10"));
+        for (key, v) in docs
+            .iter()
+            .rev()
+            .skip(2)
+            .take(20)
+            .chain(docs.iter().step_by(397))
+        {
+            if key == "bl:10" || deleted.contains(&key.as_str()) {
+                continue;
+            }
+            assert_eq!(nearest_key(&mut c, v).as_deref(), Some(key.as_str()));
+        }
+    }
+    kill_server(&mut srv2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A crash (SIGKILL) and a `SHUTDOWN` while vectors still wait to be
+/// linked: after the restart every acknowledged vector is found where it
+/// was written, from the AOF and from the snapshot `SHUTDOWN` saves.
+#[test]
+fn acknowledged_vectors_waiting_to_be_linked_survive_a_crash_and_a_shutdown() {
+    let _serial = persist_serial();
+    let dim = 8;
+    let docs: Vec<(String, Vec<f32>)> = (0..6000u64)
+        .map(|i| (format!("bl:{i}"), backlog_vector(dim, i + 7)))
+        .collect();
+    for crash in [true, false] {
+        let dir = temp_dir(if crash {
+            "backlog_kill"
+        } else {
+            "backlog_shutdown"
+        });
+        let port = free_port();
+        let mut srv = if crash {
+            start_aof_server(port, &dir, &["--appendfsync", "always"])
+        } else {
+            start_server_in_dir(port, &dir)
+        };
+        assert!(wait_for_server(port, Duration::from_secs(10)), "start");
+        let mut c = Conn::connect(port);
+        assert!(
+            c.cmds(&[
+                "FT.CREATE",
+                "idx:bl",
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "bl:",
+                "SCHEMA",
+                "v",
+                "VECTOR",
+                "HNSW",
+                "6",
+                "TYPE",
+                "FLOAT32",
+                "DIM",
+                "8",
+                "DISTANCE_METRIC",
+                "L2",
+            ])
+            .is_ok()
+        );
+        hset_pipelined(&mut c, &docs);
+        let waiting = ft_info_field(&mut c, "hnsw_backlog");
+        if crash {
+            kill_server(&mut srv);
+        } else {
+            let _ = c.stream.write_all(b"*1\r\n$8\r\nSHUTDOWN\r\n");
+            assert!(wait_for_exit(&mut srv, Duration::from_secs(30)), "stop");
+        }
+        drop(c);
+        let port = free_port();
+        let mut srv = if crash {
+            start_aof_server(port, &dir, &[])
+        } else {
+            start_server_in_dir(port, &dir)
+        };
+        assert!(wait_for_server(port, Duration::from_secs(60)), "restart");
+        let mut c = Conn::connect(port);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while ft_info_field(&mut c, "hnsw_live_count") != docs.len().to_string()
+            || ft_info_field(&mut c, "hnsw_backlog") != "0"
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the graph was not whole after the restart (crash {crash}, {waiting} waited)"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        for (key, v) in docs.iter().rev().take(30).chain(docs.iter().step_by(211)) {
+            assert_eq!(
+                nearest_key(&mut c, v).as_deref(),
+                Some(key.as_str()),
+                "crash {crash}"
+            );
+        }
+        kill_server(&mut srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// GEO fields (#1004): a snapshot and an AOF round trip through a server
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A checkpoint: dump.kdb plus an empty AOF delta, the files swapped.
+fn checkpoint(c: &mut Conn) {
+    let bgrw = c.cmds(&["BGREWRITEAOF"]);
+    assert!(!bgrw.is_error(), "BGREWRITEAOF failed: {bgrw:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while c
+        .cmds(&["INFO", "persistence"])
+        .as_str()
+        .contains("aof_rewrite_in_progress:1")
+    {
+        assert!(Instant::now() < deadline, "the rewrite did not finish");
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(500));
+}
+
+/// The keys an `FT.SEARCH … NOCONTENT` reply names, sorted.
+fn found_keys(r: &RespValue) -> Vec<String> {
+    let arr = r.as_array();
+    let mut keys: Vec<String> = arr[1..].iter().map(|k| k.as_str().to_string()).collect();
+    keys.sort();
+    assert_eq!(arr[0].as_int(), keys.len() as i64, "{r:?}");
+    keys
+}
+
+fn geo_search(c: &mut Conn, index: &str, query: &str) -> Vec<String> {
+    found_keys(&c.cmds(&["FT.SEARCH", index, query, "NOCONTENT", "DIALECT", "2"]))
+}
+
+/// The GEO indexes of these tests: `g` on hashes (with a TEXT field) and
+/// `j` on JSON documents, whose field holds an array of points.
+fn create_geo_indexes(c: &mut Conn) {
+    for create in [
+        &[
+            "FT.CREATE",
+            "g",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "h:",
+            "SCHEMA",
+            "loc",
+            "GEO",
+            "name",
+            "TEXT",
+        ][..],
+        &[
+            "FT.CREATE",
+            "j",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "j:",
+            "SCHEMA",
+            "$.loc",
+            "AS",
+            "loc",
+            "GEO",
+        ],
+    ] {
+        assert!(c.cmds(create).is_ok(), "{create:?}");
+    }
+}
+
+/// What the GEO indexes answer, after the writes of `write_geo_documents`.
+fn assert_geo_answers(c: &mut Conn, when: &str) {
+    assert_eq!(
+        geo_search(c, "g", "@loc:[2.35 48.85 10 km]"),
+        ["h:1"],
+        "{when}"
+    );
+    assert_eq!(
+        geo_search(c, "g", "@loc:[12.49 41.89 10 km]"),
+        ["h:3"],
+        "{when}"
+    );
+    // h:2 holds no point: it is left out, every field of it.
+    assert_eq!(geo_search(c, "g", "*"), ["h:1", "h:3"], "{when}");
+    assert!(geo_search(c, "g", "beta").is_empty(), "{when}");
+    assert_eq!(geo_search(c, "j", "@loc:[10 10 10 km]"), ["j:1"], "{when}");
+    assert_eq!(
+        geo_search(c, "j", "@loc:[20 20 10 km]"),
+        ["j:1", "j:2"],
+        "{when}"
+    );
+}
+
+fn write_geo_documents(c: &mut Conn) {
+    c.cmds(&["HSET", "h:1", "loc", "2.35,48.85", "name", "alpha"]);
+    c.cmds(&["HSET", "h:2", "loc", "bad", "name", "beta"]);
+    c.cmds(&["HSET", "h:3", "loc", "12.49 41.89", "name", "gamma"]);
+    c.cmds(&["JSON.SET", "j:1", "$", r#"{"loc":["10,10","20,20"]}"#]);
+    c.cmds(&["JSON.SET", "j:2", "$", r#"{"loc":"20,20"}"#]);
+}
+
+#[test]
+fn geo_index_survives_snapshot_restart() {
+    let _serial = persist_serial();
+    let dir = temp_dir("geo_snapshot");
+    let port1 = free_port();
+    let mut srv1 = start_server_in_dir(port1, &dir);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+    {
+        let mut c = Conn::connect(port1);
+        create_geo_indexes(&mut c);
+        write_geo_documents(&mut c);
+        assert_geo_answers(&mut c, "before the restart");
+        assert!(c.cmds(&["SAVE"]).is_ok());
+    }
+    send_shutdown_nosave(port1);
+    assert!(
+        wait_for_exit(&mut srv1, Duration::from_secs(8)),
+        "srv1 exit"
+    );
+
+    let port2 = free_port();
+    let mut srv2 = start_server_in_dir(port2, &dir);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(10)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        assert_geo_answers(&mut c, "after the restart");
+        // The document is refused again as the index is filled in.
+        c.cmds(&["HSET", "h:2", "loc", "2.36,48.86"]);
+        assert_eq!(geo_search(&mut c, "g", "beta"), ["h:2"]);
+    }
+    send_shutdown_nosave(port2);
+    let _ = wait_for_exit(&mut srv2, Duration::from_secs(8));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The index and its documents from the checkpoint, then the AOF's tail:
+/// a document refused after the checkpoint stays out, one let in after it
+/// is in, and one written after it is found.
+#[test]
+fn geo_index_and_refusals_recover_from_aof() {
+    let _serial = persist_serial();
+    let dir = temp_dir("geo_aof");
+    let port1 = free_port();
+    let mut srv1 = start_aof_server(port1, &dir, &[]);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+    {
+        let mut c = Conn::connect(port1);
+        create_geo_indexes(&mut c);
+        write_geo_documents(&mut c);
+        checkpoint(&mut c);
+        // The AOF's tail.
+        c.cmds(&["HSET", "h:1", "loc", "nowhere"]);
+        c.cmds(&["HSET", "h:2", "loc", "2.36,48.86"]);
+        c.cmds(&["HSET", "h:4", "loc", "2.34,48.84", "name", "delta"]);
+        c.cmds(&["JSON.SET", "j:1", "$.loc", r#"["10,10"]"#]);
+    }
+    kill_server(&mut srv1);
+    assert!(dir.join("dump.kdb").exists());
+
+    let port2 = free_port();
+    let mut srv2 = start_aof_server(port2, &dir, &[]);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(10)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        assert_eq!(
+            geo_search(&mut c, "g", "@loc:[2.35 48.85 10 km]"),
+            ["h:2", "h:4"]
+        );
+        assert_eq!(geo_search(&mut c, "g", "*"), ["h:2", "h:3", "h:4"]);
+        assert!(geo_search(&mut c, "g", "alpha").is_empty());
+        assert_eq!(geo_search(&mut c, "g", "beta"), ["h:2"]);
+        assert_eq!(geo_search(&mut c, "j", "@loc:[20 20 10 km]"), ["j:2"]);
+        assert_eq!(geo_search(&mut c, "j", "@loc:[10 10 10 km]"), ["j:1"]);
+    }
+    send_shutdown_nosave(port2);
+    let _ = wait_for_exit(&mut srv2, Duration::from_secs(8));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An HNSW graph loaded from the checkpoint holds the vector of a document
+/// that a write in the AOF's tail left out (its GEO field no point): the
+/// walk after the replay takes it out of the graph, and KNN does not find
+/// it.
+#[test]
+fn a_loaded_hnsw_graph_drops_a_document_refused_after_the_checkpoint() {
+    let _serial = persist_serial();
+    let dir = temp_dir("geo_hnsw");
+    let port1 = free_port();
+    let mut srv1 = start_aof_server(port1, &dir, &[]);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+    let near = pack_f32(&[0.0, 0.0]);
+    let far = pack_f32(&[5.0, 5.0]);
+    {
+        let mut c = Conn::connect(port1);
+        assert!(
+            c.cmds(&[
+                "FT.CREATE",
+                "d",
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "d:",
+                "SCHEMA",
+                "loc",
+                "GEO",
+                "v",
+                "VECTOR",
+                "HNSW",
+                "6",
+                "TYPE",
+                "FLOAT32",
+                "DIM",
+                "2",
+                "DISTANCE_METRIC",
+                "L2",
+            ])
+            .is_ok()
+        );
+        c.cmd(&[b"HSET", b"d:1", b"loc", b"1,1", b"v", &near]);
+        c.cmd(&[b"HSET", b"d:2", b"loc", b"2,2", b"v", &far]);
+        checkpoint(&mut c);
+        c.cmds(&["HSET", "d:1", "loc", "bad"]);
+    }
+    kill_server(&mut srv1);
+
+    let port2 = free_port();
+    let mut srv2 = start_aof_server(port2, &dir, &[]);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(10)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        let r = c.cmd(&[
+            b"FT.SEARCH",
+            b"d",
+            b"*=>[KNN 2 @v $b]",
+            b"PARAMS",
+            b"2",
+            b"b",
+            &near,
+            b"NOCONTENT",
+            b"DIALECT",
+            b"2",
+        ]);
+        assert_eq!(found_keys(&r), ["d:2"]);
+        // Let in again, it is found.
+        c.cmds(&["HSET", "d:1", "loc", "1,1"]);
+        let r = c.cmd(&[
+            b"FT.SEARCH",
+            b"d",
+            b"*=>[KNN 1 @v $b]",
+            b"PARAMS",
+            b"2",
+            b"b",
+            &near,
+            b"NOCONTENT",
+            b"DIALECT",
+            b"2",
+        ]);
+        assert_eq!(found_keys(&r), ["d:1"]);
+    }
+    send_shutdown_nosave(port2);
+    let _ = wait_for_exit(&mut srv2, Duration::from_secs(8));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filter_survives_snapshot_and_aof_restart() {
+    let _serial = persist_serial();
+    let dir = temp_dir("filter_persist");
+    let port1 = free_port();
+    let mut srv1 = start_aof_server(port1, &dir, &[]);
+    assert!(
+        wait_for_server(port1, Duration::from_secs(10)),
+        "srv1 start"
+    );
+    {
+        let mut c = Conn::connect(port1);
+        c.cmds(&[
+            "FT.CREATE",
+            "fidx",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "fp:",
+            "FILTER",
+            "@keep == 1",
+            "SCHEMA",
+            "title",
+            "TEXT",
+        ]);
+        c.cmds(&["HSET", "fp:1", "title", "hello", "keep", "1"]);
+        c.cmds(&["HSET", "fp:2", "title", "hello", "keep", "0"]);
+        let r = c.cmds(&["FT.SEARCH", "fidx", "*", "NOCONTENT"]);
+        assert_eq!(found_keys(&r), ["fp:1"]);
+        c.cmds(&["SAVE"]);
+    }
+    send_shutdown_nosave(port1);
+    let _ = wait_for_exit(&mut srv1, Duration::from_secs(8));
+
+    // Restart from snapshot + AOF
+    let port2 = free_port();
+    let mut srv2 = start_aof_server(port2, &dir, &[]);
+    assert!(
+        wait_for_server(port2, Duration::from_secs(10)),
+        "srv2 start"
+    );
+    {
+        let mut c = Conn::connect(port2);
+        let r = c.cmds(&["FT.SEARCH", "fidx", "*", "NOCONTENT"]);
+        assert_eq!(found_keys(&r), ["fp:1"]);
+        // A new write still respects the restored filter
+        c.cmds(&["HSET", "fp:3", "title", "hello", "keep", "0"]);
+        c.cmds(&["HSET", "fp:4", "title", "hello", "keep", "1"]);
+        let r = c.cmds(&["FT.SEARCH", "fidx", "*", "NOCONTENT"]);
+        assert_eq!(found_keys(&r), ["fp:1", "fp:4"]);
+    }
+    send_shutdown_nosave(port2);
+    let _ = wait_for_exit(&mut srv2, Duration::from_secs(8));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -18,10 +18,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         "GET" => {
             // Default is the latest ten entries; -1 means all of them.
             let count = if cmd.len() >= 3 {
-                match std::str::from_utf8(cmd[2])
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                {
+                match crate::commands::login::strict_integer(cmd[2]) {
                     Some(-1) => usize::MAX,
                     Some(n) if n >= 0 => n as usize,
                     _ => {

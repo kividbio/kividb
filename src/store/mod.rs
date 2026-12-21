@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use crate::cpus::available_parallelism;
 use ahash::AHashMap;
 use ahash::AHashSet;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::thread::available_parallelism;
 
 mod access;
 mod entry;
@@ -13,8 +13,8 @@ mod ttl_list;
 pub use access::AccessScope;
 #[allow(unused_imports)] // Not every item is named outside the store yet.
 pub use shard_map::{
-    EntryRef, EntryView, Leftover, Lookup, Relocated, Removal, SCAN_POSITIONS, ShardMap, StrRef,
-    Taken, ValueRef, Written,
+    AppendRefused, EntryRef, EntryView, Leftover, Lookup, Relocated, Removal, SCAN_POSITIONS,
+    ShardMap, StrRef, Taken, ValueRef, Written, any_blessed,
 };
 
 /// Which shard `key` is in, of `shards` (a power of two).
@@ -212,9 +212,27 @@ impl std::ops::DerefMut for ShardWrite<'_> {
 impl Drop for ShardWrite<'_> {
     #[inline(always)]
     fn drop(&mut self) {
+        self.release(false);
+    }
+}
+
+impl ShardWrite<'_> {
+    /// Let go of the shard as dropping the lock does, but give it straight
+    /// to a thread parked waiting for it, if there is one, instead of
+    /// leaving it to whoever takes it first. For a thread that takes the
+    /// same shard again at once, as active defrag does between its batches
+    /// (#240): with a plain unlock it gets the lock back before a waiting
+    /// client is woken. With nobody waiting it costs what a plain unlock
+    /// does.
+    #[inline]
+    pub fn unlock_fair(self) {
+        std::mem::ManuallyDrop::new(self).release(true);
+    }
+
+    #[inline(always)]
+    fn release(&mut self, fair: bool) {
         // Before the lock is released. Its line is this thread's already:
         // the lock's word is beside it.
-        self.map.unpin_now();
         let ttls = self.map.ttl_len();
         if self.lock.ttls.load(Ordering::Relaxed) != ttls {
             self.lock.ttls.store(ttls, Ordering::Release);
@@ -224,22 +242,35 @@ impl Drop for ShardWrite<'_> {
             self.lock.keys.store(keys, Ordering::Release);
         }
         if self.map.has_to_announce() {
-            return self.unlock_and_announce();
+            return self.unlock_and_announce(fair);
         }
-        // SAFETY: dropped once, here; `map` is not used after.
-        unsafe { std::mem::ManuallyDrop::drop(&mut self.map) };
+        // SAFETY: released once, here; `map` is not used after.
+        unsafe { self.unlock(fair) };
     }
-}
 
-impl ShardWrite<'_> {
+    /// # Safety
+    /// Once, and `map` is not used after.
+    #[inline(always)]
+    unsafe fn unlock(&mut self, fair: bool) {
+        if fair {
+            // SAFETY: the caller's.
+            let map = unsafe { std::mem::ManuallyDrop::take(&mut self.map) };
+            parking_lot::RwLockWriteGuard::unlock_fair(map);
+        } else {
+            // SAFETY: the caller's.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.map) };
+        }
+    }
+
     /// Let go of the shard, then say what the writes under the lock left
     /// to be said ([`ShardLock::announce`]).
     #[cold]
     #[inline(never)]
-    fn unlock_and_announce(&mut self) {
+    fn unlock_and_announce(&mut self, fair: bool) {
         let left = self.map.take_left();
-        // SAFETY: dropped once, here, from `drop`; `map` is not used after.
-        unsafe { std::mem::ManuallyDrop::drop(&mut self.map) };
+        // SAFETY: released once, here, from `release`; `map` is not used
+        // after.
+        unsafe { self.unlock(fair) };
         self.lock.announce(&left);
     }
 }
@@ -322,8 +353,7 @@ impl ShardLock {
     /// if somebody does.
     #[inline(always)]
     pub fn try_write(&self) -> Option<ShardWrite<'_>> {
-        let mut map = self.map.try_write()?;
-        map.pin_now();
+        let map = self.map.try_write()?;
         Some(ShardWrite {
             map: std::mem::ManuallyDrop::new(map),
             lock: self,
@@ -359,8 +389,7 @@ impl ShardLock {
 
     #[inline(always)]
     pub fn write(&self) -> ShardWrite<'_> {
-        let mut map = self.map.write();
-        map.pin_now();
+        let map = self.map.write();
         ShardWrite {
             map: std::mem::ManuallyDrop::new(map),
             lock: self,
@@ -1098,6 +1127,29 @@ mod shard_lock_tests {
         assert!(!cell.holds_no_keys());
         assert!(other.holds_no_keys());
         assert_eq!(cell.read().ttl_len(), 1);
+    }
+
+    /// A fair unlock leaves the counts as dropping the lock does, on both
+    /// ways out (a write over a key past its time takes the second), and
+    /// lets go of the lock.
+    #[test]
+    fn a_fair_unlock_leaves_what_a_drop_does() {
+        let cell = ShardLock::default();
+        let mut map = cell.write();
+        map.insert_expiring("a", s(), Some(u64::MAX / 2));
+        map.unlock_fair();
+        assert_eq!(cell.ttl_count(), 1);
+        assert!(!cell.holds_no_keys());
+        assert!(cell.map.try_write().is_some());
+
+        cell.write().insert_expiring("d", s(), Some(1));
+        assert_eq!(cell.ttl_count(), 2);
+        let mut map = cell.write();
+        map.insert("d", s());
+        map.unlock_fair();
+        assert_eq!(cell.ttl_count(), 1);
+        assert_eq!(cell.read().expires("d"), None);
+        assert!(cell.map.try_write().is_some());
     }
 }
 

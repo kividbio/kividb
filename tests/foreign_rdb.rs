@@ -1,6 +1,7 @@
 // RDB files from servers whose format has parted from Redis's: Valkey 9
-// (RDB 80, a `VALKEY080` header). What such a file holds loads whole, or the
-// file is refused by name; nothing in it is skipped.
+// (RDB 80, a `VALKEY080` header), and Redis 8.12 (RDB 17; the whole of a
+// real 8.12.2 file is in tests/redis_8_12_rdb.rs). What such a file holds
+// loads whole, or the file is refused by name; nothing in it is skipped.
 
 use kividb::snapshot::load_redis_rdb_from;
 use kividb::types::KiviDBValue;
@@ -99,9 +100,9 @@ fn a_valkey_9_hash_with_field_ttls_loads_with_them() {
         panic!("h is not a hash with field TTLs");
     };
     let h = h.read();
-    let mut fields: Vec<&str> = h.fields.keys().map(String::as_str).collect();
+    let mut fields: Vec<&[u8]> = h.fields.keys().collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["a", "b", "gone"]);
+    assert_eq!(fields, [&b"a"[..], b"b", b"gone"]);
     assert_eq!(&h.fields["a"][..], b"1");
     assert_eq!(h.expiries.len(), 2, "b has no TTL");
     assert!(h.expiries["gone"] < now_ms(), "gone is due");
@@ -272,7 +273,7 @@ fn rdb_files_saved_by_valkey_9_0_and_9_1_load_whole() {
             let mut ttls: Vec<(String, u64)> = h
                 .expiries
                 .iter()
-                .map(|(field, at)| (field.clone(), *at))
+                .map(|(field, at)| (String::from_utf8(field.to_vec()).unwrap(), *at))
                 .collect();
             ttls.sort();
             ttls
@@ -330,8 +331,8 @@ fn rdb_files_saved_by_valkey_9_0_and_9_1_load_whole() {
         match &db["zset:big"] {
             KiviDBValue::SortedSet(z) => {
                 let z = z.read();
-                assert_eq!(z.members.len(), 300, "Valkey {label}");
-                assert_eq!(z.members.get(&b"z0123"[..]).copied(), Some(184.5));
+                assert_eq!(z.len(), 300, "Valkey {label}");
+                assert_eq!(z.score(b"z0123"), Some(184.5));
             }
             _ => panic!("Valkey {label}: zset:big is not a sorted set"),
         }
@@ -361,5 +362,69 @@ fn an_rdb_file_with_a_valkey_json_document_loads() {
         dbs[0].len(),
         23,
         "the 22 keys of the other files and json:doc"
+    );
+}
+
+// A Redis 8.12 file (RDB 17) loads, a set whose members have their own TTLs
+// included, in both encodings Redis 8.12 keeps one in, and a roaring bitmap
+// as the string of its bits; a bitmap longer than a KiviDB string is refused,
+// naming the key and why. The values are Redis 8.12's, from its `DUMP`.
+#[test]
+fn a_redis_8_12_file_loads_and_names_the_types_it_refuses() {
+    fn from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    // A key of the type and value a `DUMP` payload holds.
+    fn key_of(key: &[u8], payload_hex: &str) -> Vec<u8> {
+        let payload = from_hex(payload_hex);
+        let value = &payload[1..payload.len() - 10];
+        [&payload[..1], &rdb_str(key), value].concat()
+    }
+    let string = key_of(b"s", "000568656c6c6f1100f4c8c8e2893f62b6");
+    let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &string)[..]).unwrap();
+    let dbs = texted_all(dbs);
+    assert!(matches!(&dbs[0]["s"], KiviDBValue::String(v) if &v[..] == b"hello"));
+    // A newer Redis's file is refused, naming its version.
+    let newer = refusal(&file(b"REDIS0018", &string));
+    assert!(newer.contains("Redis RDB version 18 is newer"), "{newer}");
+
+    let set = key_of(
+        b"members",
+        "220248f832a20100001e1e0000000600816102f40248f832a20100000981620200018163020001ff11002df953a478e9afc1",
+    );
+    let (dbs, _, _) =
+        load_redis_rdb_from(&file(b"REDIS0017", &[string.clone(), set].concat())[..]).unwrap();
+    let dbs = texted_all(dbs);
+    assert!(matches!(&dbs[0]["s"], KiviDBValue::String(v) if &v[..] == b"hello"));
+    assert_eq!(dbs[0]["members"].type_name(), "set");
+    let large = key_of(
+        b"large",
+        "2300d8c32cbb0300000201017900c3094046017878e0390001787811002521f015f24f22d9",
+    );
+    let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &large)[..]).unwrap();
+    assert_eq!(texted_all(dbs)[0]["large"].type_name(), "set");
+    // A roaring bitmap loads as the string of its bits: 7 and 100, 13 bytes.
+    let bitmap = key_of(
+        b"bits",
+        "210dc31920010100e00100043a30000001600e020100102007030700640011001cace09b531560ac",
+    );
+    let (dbs, _, _) = load_redis_rdb_from(&file(b"REDIS0017", &bitmap)[..]).unwrap();
+    let mut want = [0u8; 13];
+    want[0] = 0x01;
+    want[12] = 0x08;
+    assert!(matches!(&texted_all(dbs)[0]["bits"], KiviDBValue::String(v) if v[..] == want[..]));
+    // One longer than a KiviDB string (512 MiB + 1 bytes: bits 7 and 2^32,
+    // with proto-max-bulk-len raised) is refused, naming the key.
+    let huge = key_of(
+        b"huge",
+        "218020000001c31c34010200e00100043a30000001a00e001020070007600de007150100001100cb5d6779db487bc2",
+    );
+    let refused = refusal(&file(b"REDIS0017", &huge));
+    assert!(
+        refused.contains("the key huge is a Redis 8.12 bitmap of 536870913 bytes"),
+        "{refused}"
     );
 }

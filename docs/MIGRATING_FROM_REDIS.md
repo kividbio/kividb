@@ -11,10 +11,10 @@ KiviDB comes in four variants. Pick it first, because the default has no Lua:
 
 | You use | Variant | Docker tag | Release file |
 |---|---|---|---|
-| Plain commands, Pub/Sub, transactions, search, JSON | `default` | `latest`, `v1.1.2` | `kividb-linux-x86_64.tar.gz`, `.deb`, `.rpm` |
-| `EVAL`, `FUNCTION`, `FCALL`: BullMQ, Sidekiq, rate limiters and most job queues | `lua` | `v1.1.2-lua` | `kividb-lua-linux-x86_64.tar.gz` |
-| TLS to clients, replicas or cluster nodes | `tls` | `v1.1.2-tls` | `kividb-tls-…` |
-| Both | `full` | `v1.1.2-full` | `kividb-full-…` |
+| Plain commands, Pub/Sub, transactions, search, JSON | `default` | `latest`, `v1.3.0` | `kividb-linux-x86_64.tar.gz`, `.deb`, `.rpm` |
+| `EVAL`, `FUNCTION`, `FCALL`: BullMQ, Sidekiq, rate limiters and most job queues | `lua` | `v1.3.0-lua` | `kividb-lua-linux-x86_64.tar.gz` |
+| TLS to clients, replicas or cluster nodes | `tls` | `v1.3.0-tls` | `kividb-tls-…` |
+| Both | `full` | `v1.3.0-full` | `kividb-full-…`, and the `kividb-full` apt and dnf packages |
 
 In a build without Lua, the scripting commands return an error. They don't
 quietly do nothing. A build without TLS refuses to start if `--tls-port` is
@@ -37,8 +37,12 @@ workarounds, are in [SCRIPTS.md](SCRIPTS.md#lua-54-and-how-it-differs-from-redis
 - **KiviDB listens on 6380, not 6379**, so the two can run side by side
   while you move. Pass `--port 6379` (or `port 6379` in the config file) to
   take Redis's place.
+- **KiviDB listens on IPv4 and IPv6 by default**, as Redis does: `bind`
+  is `* -::*` unless it is set, and takes the same lists as Redis's
+  (`bind 127.0.0.1 -::1`, with `-` for an address the host may not have).
 - **Protected mode is on by default.** With no password and no explicit
-  `--bind`, only loopback clients are accepted, as in Redis. Set
+  `--bind`, only loopback clients (`127.0.0.1`, `::1`) are accepted, as in
+  Redis. Set
   `--requirepass` or an ACL file before you open it to the network. The
   Docker image starts with `--protected-mode no`, and any arguments you pass
   replace that default (see the README's Docker section).
@@ -53,22 +57,28 @@ you already use carry over, under the same names.
 directive KiviDB doesn't know stops the server, with an error naming it.
 Start from KiviDB's own file and carry over the settings you changed.
 Directives for machinery KiviDB doesn't have (`io-threads`, `hz`,
-`tcp-keepalive`, `lazyfree-lazy-eviction`, `rdbcompression` and similar)
-are accepted with a warning and do nothing. `lazyfree-lazy-expire` and
+`tcp-backlog`, `lazyfree-lazy-eviction` and similar)
+are accepted with a warning and do nothing. `timeout`, `tcp-keepalive` and
+`replica-serve-stale-data` are in effect, as in Redis (see
+[CONFIGURATION.md](CONFIGURATION.md#idle-clients-keepalive-and-stale-replicas)).
+`lazyfree-lazy-expire` and
 `lazyfree-lazy-user-del` are in effect: `lazyfree-lazy-user-del yes` makes
 `DEL` free a large value in the background, as `UNLINK` does.
+`rdbcompression` is in effect too: `yes` writes `dump.kdb` compressed
+(the default is `no`, which 1.2 reads) (see [PERSISTENCE.md](PERSISTENCE.md#compressed-snapshots)).
 
 The ones that behave differently:
 
 | Directive | In KiviDB |
 |---|---|
-| `io-threads` | Accepted, no effect: commands run on every core. `--threads` sets the worker count (default: cores − 2). |
+| `io-threads` | Accepted, no effect: commands run on every core. `--threads` sets the worker count (default: the CPUs available to the process minus 2, all of them below 4; half the CPUs suits a machine shared with the application at moderate load). |
+| `daemonize` | `no` is accepted quietly; `yes` is accepted with a warning and has no effect. KiviDB always runs in the foreground — use systemd, Docker, or a process supervisor to run it in the background. |
 | `save <points>` | Accepted with a warning, no effect. KiviDB doesn't snapshot on a schedule. Use `appendonly yes`, or `BGSAVE`. |
 | `appendfsync` | `always` and `everysec` as in Redis. `no` is taken as `everysec`, with a warning. |
-| `dbfilename`, `appendfilename` | Fixed: `dump.kdb` and `appendonly.aof`. KiviDB reads a Redis `dump.rdb` if there is no `dump.kdb`. |
+| `dbfilename`, `appendfilename` | Fixed: `dump.kdb` and `appendonly.aof`. KiviDB reads a Redis `dump.rdb` if there is no `dump.kdb`. `CONFIG GET dbfilename` answers `dump.kdb`, with `CONFIG GET dir` the place to find it after a `SAVE`. |
 | `client-output-buffer-limit` | As in Redis, but a replica has no soft limit by default. A replica's hard limit is the same setting as `repl-replica-max-backlog-bytes`, and the last line that sets it wins; during a full sync a replica is held to `repl-replica-sync-max-backlog-bytes` instead. A carried-over `client-output-buffer-limit replica 256mb 64mb 60` takes effect: it turns the 64 MB soft limit on and puts the hard limit at 256 MB. Leave it out to keep KiviDB's defaults. |
-| `loadmodule` | Not supported: remove it. Search (`FT.*`), JSON, time series (`TS.*`), vector sets and Bloom filters (`BF.*`) are built in. |
-| Sentinel | No Sentinel. Use replication with your own failover, or cluster mode (`--cluster-enabled yes`), which fails over by itself. |
+| `loadmodule` | Not supported: remove it. Search (`FT.*`), JSON, time series (`TS.*`), vector sets, Bloom filters (`BF.*`), Cuckoo filters (`CF.*`), Count-min sketches (`CMS.*`), Top-K (`TOPK.*`) and t-digests (`TDIGEST.*`) are built in. |
+| Sentinel | Keep your Redis Sentinels: they manage KiviDB nodes. Start each node from a config file (`--configfile`), so the role Sentinel gives it survives a restart ([SENTINEL.md](SENTINEL.md)). Or use cluster mode (`--cluster-enabled yes`), which fails over by itself. |
 
 Run `kividb --help` for the command-line flags.
 
@@ -96,14 +106,42 @@ over, compare `DBSIZE` on both sides and spot-check a few keys of each type.
 What the RDB reader takes from Redis:
 
 - **Every core type:** strings, lists, sets, sorted sets, hashes (including
-  hash fields with their own TTLs, Redis 7.4+), and streams (Redis 7.0 to
-  8.10 encodings). Key expiry times come across too.
+  hash fields with their own TTLs, Redis 7.4+, and set members with their
+  own TTLs, Redis 8.12), and streams (Redis 7.0 to 8.12 encodings). Key expiry times come across too. Files, full syncs and
+  `DUMP` payloads (`RESTORE`, `MIGRATE`) are read up to Redis 8.12's (RDB
+  17).
+- **Redis 8.12's new types:** a roaring bitmap (`TYPE` `bitmap`, written
+  while `bitmap-default-roaring` is `yes`) comes across as a string with the
+  same bits, so its `TYPE` is `string` on KiviDB; one longer than 512 MiB,
+  the longest KiviDB string, is refused, naming the key. Template hashes
+  (`HIMPORT`) come across as plain hashes, arrays as arrays, and keys
+  blessed `NO-EVICT` with their mark, which eviction passes over.
+  Size the KiviDB side for two of these: a roaring bitmap takes its whole
+  length here (a sparse one of a few KB in Redis can be hundreds of MB),
+  and a template hash stores the template's field names in each hash, not
+  once. A file or full sync whose bitmaps and template hashes come to more
+  than `maxmemory` (or, without it, the machine's memory) is refused,
+  naming the key; `MEMORY USAGE` on the Redis side does not show this.
+- **Not from Redis 8.12:** a Count-min sketch made with a `CELL_SIZE` other
+  than 4, the default, is refused.
 - **Valkey's files, full syncs and `DUMP` payloads**, Valkey 7.2 to 9.1,
   including Valkey 9's format (a `VALKEY080` header) and its hashes with
   field TTLs. Valkey 9.2's format (RDB 81) is refused. So is a file a
   Valkey cluster node saved during a slot migration into it: finish or
   cancel the migration and save again. valkey-json documents load as JSON.
 - **RedisJSON documents**, and Lua function libraries (`FUNCTION LOAD`).
+- **Count-min sketches** load, and count as they did on Redis (an RDB
+  file, a full sync, `RESTORE` and `MIGRATE`). One of more than 134,217,728
+  counters or 65,536 rows is refused.
+- **Top-K sketches** load, and answer as they did on Redis (an RDB file, a
+  full sync, `RESTORE` and `MIGRATE`). One with k over 65,536, more than
+  67,108,864 buckets or 65,536 rows is refused.
+- **Cuckoo filters** load, and answer as they did on Redis (an RDB file, a
+  full sync, `RESTORE`, `MIGRATE` and `CF.SCANDUMP` chunks); the `cf-*`
+  settings carry over in the config file. One over 1 GiB is refused.
+- **t-digests are not loaded** from Redis (an RDB file, a full sync or
+  `RESTORE` with one is refused, naming it). Add the values again, or move
+  each digest's quantiles over.
 - **Search index definitions and dictionaries are not loaded.** KiviDB keeps
   its own indexes. Run `FT.CREATE` (and `FT.DICTADD`) again after the move;
   `FT.CREATE` indexes the keys that are already there.
@@ -118,20 +156,19 @@ What the RDB reader takes from Redis:
   filter with `EXPANSION 1` and a small capacity can reach) loads from an
   RDB file, a full sync or `RESTORE`, and answers; KiviDB's commands add
   to its layers but do not grow it further.
-- **Other module data** (time series, vector sets, Cuckoo filters,
-  Count-min sketches, Top-K, t-digests) is refused, and so is the whole
+- **Other module data** (time series, vector sets, t-digests) is refused, and so is the whole
   file: KiviDB won't load part of a snapshot. Move those keys with `MIGRATE`
   instead, or recreate them.
 - **Dragonfly and KeyDB.** Their RDB files (Dragonfly: `SAVE RDB`) and
   `DUMP` payloads load, including hash field TTLs (Dragonfly's `HSETEX` and
-  `FIELDEXPIRE`, KeyDB's `EXPIREMEMBER` on a hash) and Dragonfly's JSON
-  documents. KiviDB can replicate from a KeyDB primary, but not from one
+  `FIELDEXPIRE`, KeyDB's `EXPIREMEMBER` on a hash), set member TTLs
+  (Dragonfly's `SADDEX`, KeyDB's `EXPIREMEMBER` on a set) and Dragonfly's
+  JSON documents. KiviDB can replicate from a KeyDB primary, but not from one
   in active replication (`active-replica yes`): the link ends at its first
-  `RREPLAY`, saying so; move that data by RDB file or with `MIGRATE`. Set
-  and sorted-set members with their own TTLs
-  (Dragonfly's `SADDEX`, KeyDB's `EXPIREMEMBER` on a set or sorted set) have
-  no equivalent, so the file, or the replication link, is refused with the
-  key named. Save Dragonfly's file with `--compression_mode=0`: its
+  `RREPLAY`, saying so; move that data by RDB file or with `MIGRATE`.
+  Sorted-set members with their own TTLs (KeyDB's `EXPIREMEMBER` on a
+  sorted set) are not read, so the file, or the replication link, is
+  refused with the key named. Save Dragonfly's file with `--compression_mode=0`: its
   compressed blocks aren't read. Dragonfly's own `.dfs` snapshot format
   isn't read. KeyDB's `DUMP` leaves member TTLs out, so `RESTORE` and
   `MIGRATE` from KeyDB can't carry them: move hashes with field TTLs by

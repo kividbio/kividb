@@ -1,3 +1,5 @@
+use crate::cpus::ScopeExt as _;
+use crate::list_values::ListValues;
 use crate::store;
 use crate::store::Key;
 use crate::store::ValueRef;
@@ -14,6 +16,11 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 
+pub mod blocks;
+mod large_collection;
+mod rdb_812;
+#[cfg(test)]
+pub(crate) use rdb_812::with_expansion_limit;
 mod rdb_dialect;
 pub use rdb_dialect::is_rdb_header;
 mod rdb_extensions;
@@ -44,6 +51,79 @@ pub struct LoadedSnapshot {
     /// image that holds none, or one written before they were kept. Loaded
     /// with [`restore_functions`].
     pub functions: Option<Vec<u8>>,
+    /// The order of each index's documents: the index, and its documents'
+    /// keys, first written first. Empty for an image written before it was
+    /// kept. Given to the indexes with `vector::restore_document_orders`.
+    pub document_orders: Vec<(String, crate::vector::postings::KeyList)>,
+    /// What the image says of its time series links: whether its compaction
+    /// rules are kept as 1.1 kept them, on their source alone. Given to
+    /// [`note_image_links`] or [`note_dataset_links`] by whoever puts the
+    /// dataset in place, once the image is read whole.
+    pub ts_links: TsLinks,
+    /// The keys of each database kept out of eviction (`BLESS`), as the
+    /// image marks them ([`TAG_BLESSED`]). Given to the store with
+    /// [`restore_blessed_into_store`] once its keys are in it.
+    pub blessed: BlessedKeys,
+}
+
+/// What a dataset's time series links are (see [`KDB_TS_LINKS_MAGIC`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TsLinks {
+    /// As written: no compaction rule, a series that names its source, or
+    /// the links section.
+    #[default]
+    AsWritten,
+    /// Rules kept as 1.1 kept them: rules, no series that names its source,
+    /// and no links section; or the undecided section, written by a node
+    /// that held such rules. Linked by the node once it is a master
+    /// ([`link_compactions`]).
+    Undecided,
+}
+
+/// Set while the dataset holds compaction rules as 1.1 kept them that this
+/// node has not linked: from a load of such an image (at startup, or a full
+/// sync) until the node links them as a master, or a full sync of an image
+/// whose links are as written takes the dataset's place. While set, every
+/// image with rules is written with the undecided section
+/// ([`KDB_TS_UNDECIDED_MAGIC`]), and none with the links section, so that a
+/// later start links what this node did not.
+static LINKS_UNDECIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the dataset holds compaction rules not yet linked (see
+/// [`LINKS_UNDECIDED`]).
+pub fn links_undecided() -> bool {
+    LINKS_UNDECIDED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Counts the whole datasets the node has had ([`note_dataset_links`]): a
+/// thread that read the compaction rules of one, and holds writes later,
+/// compares it to see whether another took that one's place meanwhile.
+static DATASETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A whole dataset, whose links are `links`, is now the node's: as startup
+/// begins to load one (with [`TsLinks::AsWritten`]), when a log it replays
+/// flushes everything before it, and after a full sync's swap.
+pub fn note_dataset_links(links: TsLinks) {
+    LINKS_UNDECIDED.store(
+        links == TsLinks::Undecided,
+        std::sync::atomic::Ordering::Release,
+    );
+    DATASETS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Which whole dataset the node has (see [`DATASETS`]): read before its
+/// compaction rules are, and again with writes held.
+pub fn dataset_number() -> u64 {
+    DATASETS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// An image whose links are `links` was read whole and added to the dataset
+/// startup loads (`dump.kdb`, an AOF base, a `preload-file`): with rules kept
+/// as 1.1 kept them, the dataset holds some.
+pub fn note_image_links(links: TsLinks) {
+    if links == TsLinks::Undecided {
+        LINKS_UNDECIDED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Per-database key expiries as absolute Unix milliseconds.
@@ -79,12 +159,58 @@ const KDB_LANGUAGE_MAGIC: &[u8; 8] = b"KIVILG1\0";
 /// `SCORE` and `SCORE_FIELD` of each index that sets either otherwise than
 /// the default. Last, for the same reason as the language.
 const KDB_SCORE_MAGIC: &[u8; 8] = b"KIVISR1\0";
+/// The indexes made with `NOFREQS`: a count, then each one's name. Last, for
+/// the same reason as the score: an older release reads everything else, and
+/// stops here.
+const KDB_NOFREQS_MAGIC: &[u8; 8] = b"KIVINF1\0";
+/// The `FILTER` expression of each index that has one: a count, then each
+/// index's name and filter expression string.
+const KDB_FILTER_MAGIC: &[u8; 8] = b"KIVIFL1\0";
+/// The order of each index's documents, which `SORTBY` gives documents it
+/// finds level in, and a query without it (see `vector::postings`): a count,
+/// then each index's name, a count, and its documents' keys, first written
+/// first. Last, for the same reason as `NOFREQS`: an older release reads
+/// everything else, and stops here.
+const KDB_ORDER_MAGIC: &[u8; 8] = b"KIVIDO1\0";
+/// A section with nothing after its magic, which says that the image's time
+/// series links are as written. 1.1 kept a compaction's rule on its source
+/// alone, and a master that loads an image without a series that names its
+/// source links its compactions (see [`TsLinks`]). Written, last, only for
+/// an image that has rules and no series naming its source, all of its rules
+/// dead (#593), which a master would otherwise link on its next start; and
+/// not while the node holds rules it has not linked ([`links_undecided`]).
+/// An older release reads everything else, and stops here.
+const KDB_TS_LINKS_MAGIC: &[u8; 8] = b"KIVITL1\0";
+/// A section with nothing after its magic, which says that the image's time
+/// series hold compaction rules as 1.1 kept them that the node did not link
+/// ([`links_undecided`]): a master that loads it links them, whatever else
+/// the image holds, as a series some rule made at runtime names its source.
+/// Written, last, only while the node holds rules it has not linked, by
+/// every writer of a whole image. An older release reads everything else,
+/// and stops here.
+const KDB_TS_UNDECIDED_MAGIC: &[u8; 8] = b"KIVITU1\0";
 
 // Field-type tags used inside the index schema section.
 const SCHEMA_FIELD_TEXT: u8 = 0;
 const SCHEMA_FIELD_TAG: u8 = 1;
 const SCHEMA_FIELD_NUMERIC: u8 = 2;
 const SCHEMA_FIELD_VECTOR: u8 = 3;
+/// A GEO field (#1004). Every reader before it takes a type byte it does not
+/// know for TEXT, so the field-options section also carries
+/// [`GEO_FIELD_MARKER`] for each GEO field: an option those readers do not
+/// know, which makes them refuse the image rather than load the field as
+/// TEXT.
+const SCHEMA_FIELD_GEO: u8 = 4;
+/// A GEOSHAPE field (#1096). As for GEO, the field-options section also
+/// carries [`GEOSHAPE_FIELD_MARKER`] for it, followed by its coordinate
+/// system (`FLAT` or `SPHERICAL`): a reader that does not know the type
+/// takes the byte for TEXT and refuses the image at that option.
+const SCHEMA_FIELD_GEOSHAPE: u8 = 5;
+/// The option word that marks a GEOSHAPE field (see [`SCHEMA_FIELD_GEOSHAPE`]).
+const GEOSHAPE_FIELD_MARKER: &str = "GEOSHAPE";
+/// The first option word, after `AS name`, of a GEO field in the
+/// field-options section (see [`SCHEMA_FIELD_GEO`]).
+const GEO_FIELD_MARKER: &str = "GEO";
 
 const VECTOR_ALGO_FLAT: u8 = 0;
 const VECTOR_ALGO_HNSW: u8 = 1;
@@ -135,9 +261,31 @@ const TAG_TIMESERIES_V2: u8 = 14;
 const TAG_TIMESERIES_V3: u8 = 15;
 /// New tag so older builds reject quantized sets instead of misreading them.
 const TAG_VECTORSET_V2: u8 = 16;
+/// `TAG_TIMESERIES_V2` followed by whether the series is a compaction of
+/// another (a byte, 0 or 1), that series if it is, then its `IGNORE`
+/// settings: the time difference (u64) and the value difference (f64 bits).
+/// Written only when either setting is not 0, so other series stay readable
+/// by 1.2, which refuses this one ("unknown type tag 17").
+const TAG_TIMESERIES_V4: u8 = 17;
+/// A set some of whose members have a deadline (Redis 8.12's set member
+/// expiration): `TAG_SET`'s members, then a count and each member with a
+/// deadline, the member's bytes and the deadline (Unix ms). Written only for
+/// such a set, so other sets stay readable by older builds, which refuse
+/// this one ("unknown type tag 18").
+const TAG_SET_EX: u8 = 18;
+/// Not a type: written between a key and its type tag for a key kept out of
+/// eviction (`BLESS SET key NO-EVICT`). Written only for such a key, so
+/// other keys stay readable by older builds, which refuse this one
+/// ("unknown type tag 19") rather than load it as a key that can be
+/// evicted.
+const TAG_BLESSED: u8 = 19;
+
+/// Per-database keys kept out of eviction (`BLESS`), as an image or a Redis
+/// RDB file marks them.
+pub type BlessedKeys = Vec<Vec<Key>>;
 
 /// Whether `byte` is a value's type tag: what follows the empty key as 1.2.0
-/// wrote it ([`read_image`]).
+/// wrote it ([`read_image`]). 1.2.0's tags only: no later one follows it.
 fn is_tag(byte: u8) -> bool {
     (TAG_STRING..=TAG_TIMESERIES_V3).contains(&byte)
 }
@@ -315,11 +463,145 @@ fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
     w.write_all(data)
 }
 
+/// A set with member TTLs, as a KDB entry and a `DUMP` payload hold it,
+/// tag first: a plain set's ([`TAG_SET`]) when no member has a deadline,
+/// which every build reads; else [`TAG_SET_EX`].
+fn write_set_ex(w: &mut impl Write, inner: &crate::types::SetInner) -> io::Result<()> {
+    let plain = inner.expiries.is_empty();
+    w.write_all(&[if plain { TAG_SET } else { TAG_SET_EX }])?;
+    w.write_all(&(inner.members.len() as u32).to_le_bytes())?;
+    let mut written = Ok(());
+    inner.members.for_each(|member| {
+        if written.is_ok() {
+            written = write_bytes(w, member);
+        }
+    });
+    written?;
+    if plain {
+        return Ok(());
+    }
+    // In the order of the members, not of the deadlines' own table, which
+    // differs from process to process: the same set is the same bytes
+    // (`MIGRATE` compares `DUMP` payloads).
+    let mut count = 0u32;
+    inner.members.for_each(|member| {
+        count += u32::from(inner.deadline(member).is_some());
+    });
+    w.write_all(&count.to_le_bytes())?;
+    let mut written = Ok(());
+    inner.members.for_each(|member| {
+        if let (Ok(()), Some(at)) = (&written, inner.deadline(member)) {
+            written = write_bytes(w, member).and_then(|()| w.write_all(&at.to_le_bytes()));
+        }
+    });
+    written
+}
+
+/// A [`TAG_SET_EX`] value, after its tag. A member whose deadline has passed
+/// is dropped, unless `keep_past`: then it is kept with its deadline, for
+/// the `SREM` that says it went (under an AOF or a replica's load, where
+/// fields are held, and in a `RESTORE` payload, which every reader of the
+/// stream restores alike). A deadline of a member the set does not have, or
+/// a second one of a member, is refused: no writer makes one.
+fn read_set_ex(r: &mut impl Read, keep_past: bool) -> io::Result<crate::types::SetInner> {
+    let count = read_u32_le(r)? as usize;
+    let mut members = crate::member_set::MemberSet::with_capacity(hint(count));
+    for _ in 0..count {
+        members.insert_loaded(&read_bytes(r)?)?;
+    }
+    let timed = read_u32_le(r)? as usize;
+    let mut expiries = crate::types::Expiries::with_capacity(hint(timed));
+    let now = crate::types::field_now();
+    for _ in 0..timed {
+        let member = read_bytes(r)?;
+        let at = read_u64_le(r)?;
+        if !members.contains(&member) || expiries.contains_key(&member[..]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a set member deadline without its member",
+            ));
+        }
+        if keep_past || !crate::types::field_due(at, now) {
+            expiries.insert(&member[..], at);
+        } else {
+            members.remove(&member);
+        }
+    }
+    Ok(crate::types::SetInner { members, expiries })
+}
+
+/// A hash's field count, then each field's saved name and its value, in
+/// [`crate::types::HashFields::iter`]'s order: what a KDB entry and a
+/// `DUMP` payload of a hash hold. One walk of the hash, which reads no
+/// field's TTL ([`crate::types::HashFields::for_each`]).
+fn write_hash_fields(w: &mut impl Write, fields: &crate::types::HashFields) -> io::Result<()> {
+    w.write_all(&(fields.len() as u32).to_le_bytes())?;
+    let mut written = Ok(());
+    fields.for_each(|field, value| {
+        if written.is_ok() {
+            written = write_bytes(w, &crate::hash_fields::saved_name(field))
+                .and_then(|()| write_bytes(w, &value));
+        }
+    });
+    written
+}
+
+/// A sorted set in score order, with the exact bits of each score.
+fn write_sorted_set(w: &mut impl Write, set: &SortedSetInner) -> io::Result<()> {
+    w.write_all(&(set.len() as u32).to_le_bytes())?;
+    for (member, score) in set.iter() {
+        write_scored_member(w, &member, score)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_scored_member(w: &mut impl Write, member: &[u8], score: f64) -> io::Result<()> {
+    write_bytes(w, member)?;
+    w.write_all(&score.to_bits().to_le_bytes())
+}
+
 /// `buf` is reused across vectors to avoid one allocation per vector.
 fn write_f32s(w: &mut impl Write, v: &[f32], buf: &mut Vec<u8>) -> io::Result<()> {
     buf.clear();
     buf.extend(v.iter().flat_map(|f| f.to_le_bytes()));
     w.write_all(buf)
+}
+
+/// Floats or ids written as a snapshot holds them, little-endian, in one
+/// write: on a little-endian machine straight from where they are, else
+/// through `buf`.
+fn write_le<T: LeWord>(w: &mut impl Write, v: &[T], buf: &mut Vec<u8>) -> io::Result<()> {
+    if cfg!(target_endian = "little") {
+        // SAFETY: `T` is `f32` or `u32` (see `LeWord`): four bytes, no
+        // padding, each a valid `u8`; on a little-endian machine they are
+        // its `to_le_bytes`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v))
+        };
+        w.write_all(bytes)
+    } else {
+        buf.clear();
+        buf.extend(v.iter().flat_map(|x| x.le()));
+        w.write_all(buf)
+    }
+}
+
+/// The words [`write_le`] writes.
+trait LeWord: Copy {
+    fn le(self) -> [u8; 4];
+}
+
+impl LeWord for f32 {
+    fn le(self) -> [u8; 4] {
+        self.to_le_bytes()
+    }
+}
+
+impl LeWord for u32 {
+    fn le(self) -> [u8; 4] {
+        self.to_le_bytes()
+    }
 }
 
 /// Checked multiply so a corrupt length errors instead of overflowing.
@@ -445,8 +727,24 @@ fn write_stream_groups(w: &mut impl Write, inner: &StreamInner) -> io::Result<()
         w.write_all(&(g.pel.len() as u32).to_le_bytes())?;
         for (id, pel) in g.pel.iter() {
             write_stream_id(w, id)?;
-            write_bytes(w, pel.consumer().as_bytes())?;
-            w.write_all(&pel.delivered_at.to_le_bytes())?;
+            // An entry `XNACK` released is written with no name and a
+            // delivery time below `NACKED_BELOW`, which a real delivery
+            // never has; one that a consumer named "" owns is kept above
+            // it, so that the two read back apart (#833).
+            let delivered_at = match pel.consumer() {
+                Some(c) if c.as_bytes().is_empty() => pel
+                    .delivered_at
+                    .max(crate::commands::stream_extra::NACKED_BELOW),
+                // A released entry with a later time (one a Redis RDB left
+                // with no consumer) is written below the mark, so that it
+                // reads back released and not as the empty name's.
+                None => pel
+                    .delivered_at
+                    .min(crate::commands::stream_extra::NACKED_BELOW - 1),
+                Some(_) => pel.delivered_at,
+            };
+            write_bytes(w, pel.shown_consumer())?;
+            w.write_all(&delivered_at.to_le_bytes())?;
             w.write_all(&pel.delivery_count.to_le_bytes())?;
         }
         w.write_all(&(g.consumers.len() as u32).to_le_bytes())?;
@@ -571,7 +869,13 @@ fn read_stream_groups(r: &mut impl Read, stream: &mut StreamInner) -> io::Result
             let consumer = read_bytes(r)?;
             let delivered_at = read_u64_le(r)?;
             let delivery_count = read_u64_le(r)?;
-            pel.insert(id, &consumer, delivered_at, delivery_count);
+            // No name and a delivery time `XNACK` gives: released, as it was
+            // saved (snapshots from before #833 wrote the same).
+            if consumer.is_empty() && delivered_at < crate::commands::stream_extra::NACKED_BELOW {
+                pel.insert_released(id, delivered_at, delivery_count);
+            } else {
+                pel.insert(id, &consumer, delivered_at, delivery_count);
+            }
         }
         let ccount = read_u32_le(r)? as usize;
         let mut consumers = AHashMap::with_capacity(hint(ccount));
@@ -649,6 +953,15 @@ pub fn write_kdb_entry(
     write_kdb_value(w, value)
 }
 
+fn write_list(out: &mut impl Write, list: &ListValues) -> io::Result<()> {
+    out.write_all(&[TAG_LIST])?;
+    out.write_all(&(list.len() as u32).to_le_bytes())?;
+    for item in list.iter() {
+        write_bytes(out, &item)?;
+    }
+    Ok(())
+}
+
 /// One value as an entry lays it out after its key: a type tag, then the
 /// value's own encoding.
 pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) -> io::Result<()> {
@@ -658,44 +971,31 @@ pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) ->
             write_bytes(w, &bytes)?;
         }
 
-        ValueRef::List(arc) => {
-            w.write_all(&[TAG_LIST])?;
-            let inner = arc.read();
-            // u32 element count
-            w.write_all(&(inner.len() as u32).to_le_bytes())?;
-            for item in inner.iter() {
-                write_bytes(w, item)?;
-            }
-        }
+        ValueRef::List(arc) => write_list(w, &arc.read())?,
 
         ValueRef::Hash(arc) => {
             w.write_all(&[TAG_HASH])?;
-            let inner = arc.read();
-            w.write_all(&(inner.len() as u32).to_le_bytes())?;
-            for (field, val) in inner.iter() {
-                write_bytes(w, field.as_bytes())?;
-                write_bytes(w, val)?;
-            }
+            write_hash_fields(w, &arc.read())?;
         }
 
         ValueRef::Set(arc) => {
             w.write_all(&[TAG_SET])?;
             let inner = arc.read();
             w.write_all(&(inner.len() as u32).to_le_bytes())?;
-            for member in inner.iter() {
-                write_bytes(w, member)?;
-            }
+            let mut written = Ok(());
+            inner.for_each(|member| {
+                if written.is_ok() {
+                    written = write_bytes(w, member);
+                }
+            });
+            written?;
         }
+
+        ValueRef::SetEx(arc) => write_set_ex(w, &arc.read())?,
 
         ValueRef::SortedSet(arc) => {
             w.write_all(&[TAG_SORTEDSET])?;
-            let inner = arc.read();
-            // Iterate by_score so order is preserved on reload (nice-to-have)
-            w.write_all(&(inner.members.len() as u32).to_le_bytes())?;
-            for (score, member) in inner.by_score.keys() {
-                write_bytes(w, member)?;
-                w.write_all(&score.to_bits().to_le_bytes())?; // f64 as raw bits — lossless
-            }
+            write_sorted_set(w, &arc.read())?;
         }
 
         ValueRef::Stream(arc) => {
@@ -711,59 +1011,13 @@ pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) ->
         }
 
         ValueRef::TimeSeries(arc) => {
-            let inner = arc.read();
-            // Its links to other series, but in a `DUMP` (`dump_payload`).
-            let links = !WITHOUT_LINKS.get();
-            let rules: &[crate::types::CompactionRule] = if links { &inner.rules } else { &[] };
-            let source = if links { inner.source.as_ref() } else { None };
-            // The duplicate policy and the compaction rules were not saved at
-            // all: after a restart (or on a replica, after a full sync) every
-            // series was back on the default policy and no longer fed its
-            // compactions — silently.
-            let extended = !rules.is_empty()
-                || inner.duplicate_policy != crate::types::DuplicatePolicy::Last
-                || source.is_some();
-            w.write_all(&[if source.is_some() {
-                TAG_TIMESERIES_V3
-            } else if extended {
-                TAG_TIMESERIES_V2
-            } else {
-                TAG_TIMESERIES
-            }])?;
-            w.write_all(&(inner.samples.len() as u32).to_le_bytes())?;
-            for (ts, val) in inner.samples.iter() {
-                w.write_all(&ts.to_le_bytes())?;
-                w.write_all(&val.to_bits().to_le_bytes())?;
-            }
-            // Persist metadata
-            w.write_all(&inner.retention.to_le_bytes())?;
-            // A u64 on every target, so a 32-bit build reads a 64-bit one's
-            // snapshot (and compiles: usize is 4 bytes there).
-            w.write_all(&(inner.chunk_size as u64).to_le_bytes())?;
-            // Labels: write as count + (key, value) pairs
-            w.write_all(&(inner.labels.len() as u32).to_le_bytes())?;
-            for (lk, lv) in inner.labels.iter() {
-                write_bytes(w, lk.as_bytes())?;
-                write_bytes(w, lv.as_bytes())?;
-            }
-            if extended {
-                write_bytes(w, inner.duplicate_policy.as_str().as_bytes())?;
-                w.write_all(&(rules.len() as u32).to_le_bytes())?;
-                for rule in rules.iter() {
-                    write_bytes(w, &crate::key_bytes::bytes_of(&rule.dest_key))?;
-                    write_bytes(w, rule.aggregation.name().as_bytes())?;
-                    w.write_all(&rule.bucket_duration.to_le_bytes())?;
-                    w.write_all(&rule.align_timestamp.to_le_bytes())?;
-                }
-            }
-            if let Some(source) = source {
-                write_bytes(w, &crate::key_bytes::bytes_of(source))?;
-            }
+            write_series(w, &arc.read(), &mut SeriesLinks::default())?;
         }
 
         ValueRef::VectorSet(arc) => {
             let inner = arc.read();
-            // Any f32 set stays readable by 1.2; NOQUANT is lost on reload.
+            // Any f32 set stays readable by 1.2, in a `DUMP` too; NOQUANT is
+            // lost on reload, restore or migration.
             let legacy = inner.quant == crate::vector::quant::Quant::F32;
             w.write_all(&[if legacy {
                 TAG_VECTORSET
@@ -787,12 +1041,34 @@ pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) ->
 
             let mut floats = Vec::new();
             let mut buf = Vec::new();
-            for (name, entry) in inner.entries.iter() {
+            // The vectors the set's graph holds in its place, read a chunk
+            // at a time (see `vset_graph::Reader`: the set's read lock keeps
+            // them as they are between chunks).
+            let graph = inner.graph.get().filter(|g| g.exact());
+            let mut reader = None;
+            for (i, (name, entry)) in inner.entries.iter().enumerate() {
+                if i % crate::vector::vset_graph::READ_CHUNK == 0 {
+                    reader = None;
+                }
                 // Element name
                 write_bytes(w, name.as_bytes())?;
 
                 use crate::vector::quant::StoredVector;
-                match (&entry.vector, legacy) {
+                let decoded: StoredVector;
+                let vector = match &entry.vector {
+                    Some(v) => v,
+                    None => {
+                        let found = graph.and_then(|g| {
+                            let r = reader.get_or_insert_with(|| g.reader());
+                            r.encoding().decode(r.encoded(name.as_bytes())?)
+                        });
+                        decoded = found.ok_or_else(|| {
+                            io::Error::other("a vector set element has no vector")
+                        })?;
+                        &decoded
+                    }
+                };
+                match (vector, legacy) {
                     // Legacy layout keeps a per-vector length.
                     (StoredVector::F32(v), true) => {
                         w.write_all(&(v.len() as u32).to_le_bytes())?;
@@ -843,16 +1119,12 @@ pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) ->
         ValueRef::HashEx(arc) => {
             w.write_all(&[TAG_HASH_EX])?;
             let inner = arc.read();
-            w.write_all(&(inner.fields.len() as u32).to_le_bytes())?;
-            for (field, val) in inner.fields.iter() {
-                write_bytes(w, field.as_bytes())?;
-                write_bytes(w, val)?;
-            }
+            write_hash_fields(w, &inner.fields)?;
             // Expiries: u32 count followed by (field, unix_ms) pairs, the
             // deadlines as they are kept (#594).
             w.write_all(&(inner.expiries.len() as u32).to_le_bytes())?;
             for (field, at) in inner.expiries.iter() {
-                write_bytes(w, field.as_bytes())?;
+                write_bytes(w, &crate::hash_fields::saved_name(field))?;
                 w.write_all(&at.to_le_bytes())?;
             }
         }
@@ -998,9 +1270,10 @@ pub fn write_kdb_image<K: AsRef<[u8]>>(
     index_store: Option<&crate::vector::IndexStore>,
 ) -> io::Result<()> {
     write_kdb_header(w, maps.len() as u32)?;
+    let mut links = SeriesLinks::for_image();
     for map in maps {
         for (k, v) in map {
-            write_kdb_entry(w, k, v.view())?;
+            write_kdb_entry_noting(w, k, v.view(), false, &mut links)?;
         }
         write_kdb_db_end(w)?;
     }
@@ -1009,7 +1282,372 @@ pub fn write_kdb_image<K: AsRef<[u8]>>(
     write_kdb_index_sections(w, index_store)?;
     write_kdb_alias_section(w, index_store)?;
     write_kdb_language_section(w, index_store)?;
-    write_kdb_score_section(w, index_store)
+    write_kdb_score_section(w, index_store)?;
+    write_kdb_nofreqs_section(w, index_store)?;
+    write_kdb_filter_section(w, index_store)?;
+    write_kdb_order_section(w, index_store)?;
+    links.write_section(w)
+}
+
+/// A time series as an entry lays it out after its key: its tag, then the
+/// series. What it has of its links is noted in `links`.
+fn write_series(w: &mut impl Write, inner: &TsInner, links: &mut SeriesLinks) -> io::Result<()> {
+    // Its links to other series, but in a `DUMP` (`dump_payload`).
+    let linked = !IN_DUMP.get();
+    let rules: &[crate::types::CompactionRule] = if linked { &inner.rules } else { &[] };
+    let source = if linked { inner.source.as_ref() } else { None };
+    links.rules |= !rules.is_empty();
+    links.sources |= source.is_some();
+    let has_ignore = inner.ignore_max_time_diff != 0 || inner.ignore_max_val_diff != 0.0;
+    // The duplicate policy and the compaction rules were not saved at
+    // all: after a restart (or on a replica, after a full sync) every
+    // series was back on the default policy and no longer fed its
+    // compactions — silently.
+    let extended = !rules.is_empty()
+        || inner.duplicate_policy != crate::types::DuplicatePolicy::Last
+        || source.is_some()
+        || has_ignore;
+    w.write_all(&[if has_ignore {
+        TAG_TIMESERIES_V4
+    } else if source.is_some() {
+        TAG_TIMESERIES_V3
+    } else if extended {
+        TAG_TIMESERIES_V2
+    } else {
+        TAG_TIMESERIES
+    }])?;
+    w.write_all(&(inner.samples.len() as u32).to_le_bytes())?;
+    for (ts, val) in inner.samples.iter() {
+        w.write_all(&ts.to_le_bytes())?;
+        w.write_all(&val.to_bits().to_le_bytes())?;
+    }
+    // Persist metadata
+    w.write_all(&inner.retention.to_le_bytes())?;
+    // A u64 on every target, so a 32-bit build reads a 64-bit one's
+    // snapshot (and compiles: usize is 4 bytes there).
+    w.write_all(&(inner.chunk_size as u64).to_le_bytes())?;
+    // Labels: write as count + (key, value) pairs
+    w.write_all(&(inner.labels.len() as u32).to_le_bytes())?;
+    for (lk, lv) in inner.labels.iter() {
+        write_bytes(w, lk.as_bytes())?;
+        write_bytes(w, lv.as_bytes())?;
+    }
+    if extended {
+        write_bytes(w, inner.duplicate_policy.as_str().as_bytes())?;
+        w.write_all(&(rules.len() as u32).to_le_bytes())?;
+        for rule in rules.iter() {
+            write_bytes(w, &crate::key_bytes::bytes_of(&rule.dest_key))?;
+            write_bytes(w, rule.aggregation.name().as_bytes())?;
+            w.write_all(&rule.bucket_duration.to_le_bytes())?;
+            w.write_all(&rule.align_timestamp.to_le_bytes())?;
+        }
+    }
+    if has_ignore {
+        w.write_all(&[u8::from(source.is_some())])?;
+    }
+    if let Some(source) = source {
+        write_bytes(w, &crate::key_bytes::bytes_of(source))?;
+    }
+    if has_ignore {
+        w.write_all(&inner.ignore_max_time_diff.to_le_bytes())?;
+        w.write_all(&inner.ignore_max_val_diff.to_bits().to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// What the time series of an image have of their links: whether any has a
+/// compaction rule, and whether any names its source. It decides the
+/// [`KDB_TS_LINKS_MAGIC`] and [`KDB_TS_UNDECIDED_MAGIC`] sections.
+#[derive(Clone, Copy, Default)]
+struct SeriesLinks {
+    rules: bool,
+    sources: bool,
+    /// The node held rules it had not linked when the image was begun
+    /// ([`links_undecided`]).
+    undecided: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test: the images this thread begins are begun as on a node
+    /// that holds rules it has not linked.
+    static UNDECIDED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl SeriesLinks {
+    /// For a whole image, begun now: read before the first series is, so
+    /// that an image begun before the node linked its rules says they are
+    /// undecided, and one begun after sees every link.
+    fn for_image() -> SeriesLinks {
+        #[cfg(test)]
+        let here = UNDECIDED_HERE.get();
+        #[cfg(not(test))]
+        let here = false;
+        SeriesLinks {
+            undecided: here || links_undecided(),
+            ..SeriesLinks::default()
+        }
+    }
+
+    fn join(&mut self, other: SeriesLinks) {
+        self.rules |= other.rules;
+        self.sources |= other.sources;
+        self.undecided |= other.undecided;
+    }
+
+    /// The section the image ends with, if any: with rules the node has
+    /// still to link, [`KDB_TS_UNDECIDED_MAGIC`]; with rules and no series
+    /// that names its source, [`KDB_TS_LINKS_MAGIC`]. An image of a node
+    /// that holds no rule to link gets the undecided section from no
+    /// writer, and is written byte for byte as before it.
+    fn section(self) -> Option<&'static [u8; 8]> {
+        if !self.rules {
+            None
+        } else if self.undecided {
+            Some(KDB_TS_UNDECIDED_MAGIC)
+        } else if !self.sources {
+            Some(KDB_TS_LINKS_MAGIC)
+        } else {
+            None
+        }
+    }
+
+    fn write_section(self, w: &mut impl Write) -> io::Result<()> {
+        if let Some(magic) = self.section() {
+            w.write_all(magic)?;
+        }
+        Ok(())
+    }
+}
+
+/// The mark of a key kept out of eviction ([`TAG_BLESSED`]), if it is
+/// `blessed`: after the key, before its type tag.
+fn write_blessed(w: &mut impl Write, blessed: bool) -> io::Result<()> {
+    if blessed {
+        w.write_all(&[TAG_BLESSED])?;
+    }
+    Ok(())
+}
+
+/// [`write_kdb_entry`], noting in `links` what a time series has of its
+/// links, as it is written, and marking a key kept out of eviction
+/// ([`TAG_BLESSED`]) if it is `blessed`.
+fn write_kdb_entry_noting(
+    w: &mut impl Write,
+    key: &(impl AsRef<[u8]> + ?Sized),
+    value: crate::store::ValueRef<'_>,
+    blessed: bool,
+    links: &mut SeriesLinks,
+) -> io::Result<()> {
+    write_key(w, key.as_ref())?;
+    write_blessed(w, blessed)?;
+    match value {
+        ValueRef::TimeSeries(arc) => write_series(w, &arc.read(), links),
+        other => write_kdb_value(w, other),
+    }
+}
+
+/// The compaction rules of the dataset, as `(database, destination,
+/// source)`, ordered by destination and then source: what
+/// [`link_compactions`] links. Read without holding writes, before they are
+/// held, so that the pass over every key does not hold them; each is looked
+/// at again as it is linked.
+pub fn compaction_candidates(store: &crate::store::Store) -> Vec<(usize, String, String)> {
+    let mut links: Vec<(usize, String, String)> = Vec::new();
+    for (db, shards) in store.iter().enumerate() {
+        for shard in shards.iter() {
+            for (key, value) in crate::read_lock!(shard).iter() {
+                let ValueRef::TimeSeries(series) = value else {
+                    continue;
+                };
+                let series = series.read();
+                if series.rules.is_empty() {
+                    continue;
+                }
+                let name = crate::key_bytes::text_of(key);
+                for rule in &series.rules {
+                    links.push((db, rule.dest_key.clone(), name.to_string()));
+                }
+            }
+        }
+    }
+    links.sort_unstable();
+    links
+}
+
+/// How many links and refusals [`link_compactions`] logs one by one; the
+/// rest are counted in its summary.
+const LINKS_LOGGED: usize = 20;
+
+/// Link the compactions the node holds as 1.1 kept them, a rule on its
+/// source alone, if it holds any ([`links_undecided`]), and clear that.
+/// `candidates` are [`compaction_candidates`], read before. Called with
+/// writes held (`write_gate::cut`) by a node that is a master: at startup,
+/// after it has loaded its data and has its write stream and before it
+/// serves a client; as it is promoted, once its stream is its own; and after
+/// the first write of a master that started with a saved resync point. Never
+/// by a replica, which takes its links from its master's stream or full
+/// sync.
+///
+/// Each link is made as `TS.CREATERULE` makes it on a source that has a rule
+/// to the destination and a destination that names no source: the rule goes
+/// to the end of the source's list, and the destination names the source.
+/// And it goes to replicas and the AOF as that `TS.CREATERULE`, so that a
+/// replica of any release from 1.2.1 on, and a later load of the AOF, end
+/// with the same links; a link the node has already is left as it is. A
+/// rule to a key that is not a series, to a series that names another
+/// source, or to its own series links nothing. A series that two sources
+/// have a rule to is linked to the first of them by name, as a compaction
+/// has one source. The first [`LINKS_LOGGED`] links made and rules left
+/// unlinked are logged one by one, and a summary counts them all. Returns
+/// the links made.
+///
+/// A candidate whose source or rule is gone by the time writes are held
+/// (its source renamed, moved to another database or swapped with `SWAPDB`
+/// after the rules were read) links nothing. Then, with writes still held,
+/// the rules are read again ([`compaction_candidates`]), and those not read
+/// before are linked too, before the links are decided.
+pub fn link_compactions(
+    store: &crate::store::Store,
+    repl_state: &crate::replication::ReplState,
+    hub_tx: &crate::replication::HubTx,
+    candidates: Vec<(usize, String, String)>,
+) -> usize {
+    if !links_undecided() {
+        return 0;
+    }
+    // Nothing is swept meanwhile: a key past its time is linked as a
+    // replica, which holds it until the master's `DEL`, has it.
+    let _loading = crate::expiry::Loading::start();
+    let (mut made, mut refused) = (0usize, 0usize);
+    let mut read = candidates.clone();
+    if link_candidates(
+        store,
+        repl_state,
+        hub_tx,
+        candidates,
+        &mut made,
+        &mut refused,
+    ) {
+        read.sort_unstable();
+        let mut again = compaction_candidates(store);
+        again.retain(|candidate| read.binary_search(candidate).is_err());
+        link_candidates(store, repl_state, hub_tx, again, &mut made, &mut refused);
+    }
+    let unlisted = (made + refused).saturating_sub(LINKS_LOGGED);
+    log_info!(
+        "Time series: compaction rules kept as 1.1 kept them: {made} linked, {refused} not \
+         linked{}",
+        if unlisted > 0 {
+            format!(" ({unlisted} of them not listed above)")
+        } else {
+            String::new()
+        }
+    );
+    LINKS_UNDECIDED.store(false, std::sync::atomic::Ordering::Release);
+    made
+}
+
+/// The pass of [`link_compactions`] over `candidates`, counting into `made`
+/// and `refused`. Whether a candidate's source or rule was gone.
+fn link_candidates(
+    store: &crate::store::Store,
+    repl_state: &crate::replication::ReplState,
+    hub_tx: &crate::replication::HubTx,
+    candidates: Vec<(usize, String, String)>,
+    made: &mut usize,
+    refused: &mut usize,
+) -> bool {
+    let mut gone = false;
+    let series_at = |db: usize, key: &[u8]| -> Option<Arc<parking_lot::RwLock<TsInner>>> {
+        let shard = store::get_shard(store.get(db)?, key);
+        match crate::read_lock!(shard).peek_expiring(key) {
+            Some((ValueRef::TimeSeries(inner), _)) => Some(Arc::clone(inner)),
+            _ => None,
+        }
+    };
+    // Each link made (`None`) or rule left unlinked (`Some(why)`), the first
+    // `LINKS_LOGGED` of them: `seen` were before it.
+    let note = |seen: usize, db: usize, source: &str, dest: &str, why: Option<String>| {
+        if seen >= LINKS_LOGGED {
+            return;
+        }
+        match why {
+            None => log_info!(
+                "Time series: the compaction rule {source} -> {dest} (db {db}), kept as 1.1 kept \
+                 it, is linked, and sent to replicas and the AOF as TS.CREATERULE"
+            ),
+            Some(why) => log_warn!(
+                "Time series: the compaction rule {source} -> {dest} (db {db}) is not linked: \
+                 {why}"
+            ),
+        }
+    };
+    // A destination's sources first by name: the first is linked, and the
+    // others find it named.
+    for (db, dest_name, source_name) in candidates {
+        if dest_name == source_name {
+            let why = "a series does not feed itself".to_string();
+            note(*made + *refused, db, &source_name, &dest_name, Some(why));
+            *refused += 1;
+            continue;
+        }
+        let dest_key = crate::key_bytes::bytes_of(&dest_name).into_owned();
+        let source_key = crate::key_bytes::bytes_of(&source_name).into_owned();
+        let Some(source) = series_at(db, &source_key) else {
+            // Gone since the candidates were read (or renamed, or moved):
+            // nothing to link here.
+            gone = true;
+            continue;
+        };
+        let Some(dest) = series_at(db, &dest_key) else {
+            let why = format!("{dest_name} is not a time series");
+            note(*made + *refused, db, &source_name, &dest_name, Some(why));
+            *refused += 1;
+            continue;
+        };
+        let named = dest.read().source.clone();
+        match named {
+            Some(named) if named == source_name => continue,
+            Some(named) => {
+                let why = format!(
+                    "{dest_name} is the compaction of {named}, and a compaction has one source"
+                );
+                note(*made + *refused, db, &source_name, &dest_name, Some(why));
+                *refused += 1;
+                continue;
+            }
+            None => {}
+        }
+        let rule = {
+            let mut source = source.write();
+            let Some(at) = source.rules.iter().position(|r| r.dest_key == dest_name) else {
+                gone = true;
+                continue;
+            };
+            let rule = source.rules.remove(at);
+            source.rules.push(rule.clone());
+            rule
+        };
+        dest.write().source = Some(source_name.clone());
+        crate::replication::replicate_expired(
+            repl_state,
+            hub_tx,
+            db,
+            &[
+                b"TS.CREATERULE".to_vec(),
+                source_key,
+                dest_key,
+                b"AGGREGATION".to_vec(),
+                rule.aggregation.name().as_bytes().to_vec(),
+                rule.bucket_duration.to_string().into_bytes(),
+                rule.align_timestamp.to_string().into_bytes(),
+            ],
+        );
+        note(*made + *refused, db, &source_name, &dest_name, None);
+        *made += 1;
+    }
+    gone
 }
 
 /// The language section: `index`, its language, its language field (empty
@@ -1078,6 +1716,270 @@ fn write_kdb_score_section(
                 write_bytes(w, field.as_bytes())?;
             }
             None => w.write_all(&[0])?,
+        }
+    }
+    Ok(())
+}
+
+/// The `NOFREQS` section: the names of the indexes made with it. Absent when
+/// there is none.
+fn write_kdb_nofreqs_section(
+    w: &mut impl Write,
+    index_store: Option<&crate::vector::IndexStore>,
+) -> io::Result<()> {
+    let Some(store) = index_store else {
+        return Ok(());
+    };
+    let guard = store.read();
+    let mut names: Vec<&str> = guard
+        .iter()
+        .filter(|(key, def)| !crate::vector::is_alias(key, def) && def.nofreqs)
+        .map(|(_, def)| def.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort_unstable();
+    w.write_all(KDB_NOFREQS_MAGIC)?;
+    w.write_all(&(names.len() as u32).to_le_bytes())?;
+    for name in names {
+        write_bytes(w, name.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The `FILTER` section: `(index, expression)` for each index created with `FILTER`.
+fn write_kdb_filter_section(
+    w: &mut impl Write,
+    index_store: Option<&crate::vector::IndexStore>,
+) -> io::Result<()> {
+    let Some(store) = index_store else {
+        return Ok(());
+    };
+    let guard = store.read();
+    let mut entries: Vec<(&str, &str)> = guard
+        .iter()
+        .filter(|(key, def)| !crate::vector::is_alias(key, def))
+        .filter_map(|(_, def)| Some((def.name.as_str(), def.filter.as_deref()?)))
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    w.write_all(KDB_FILTER_MAGIC)?;
+    w.write_all(&(entries.len() as u32).to_le_bytes())?;
+    for (name, expr) in entries {
+        write_bytes(w, name.as_bytes())?;
+        write_bytes(w, expr.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The document order section: the order of the documents of each index
+/// that numbers them, as its postings keep it. Absent when no index holds a
+/// document.
+fn write_kdb_order_section(
+    w: &mut impl Write,
+    index_store: Option<&crate::vector::IndexStore>,
+) -> io::Result<()> {
+    let mut held = crate::memory_use::NotCounted::default();
+    let written = OrderCapture::take(index_store).write(w, &mut held);
+    let bytes = held.bytes();
+    held.release(bytes);
+    written
+}
+
+/// What the document order section is made of, as [`OrderCapture::take`]
+/// copied it: by index, each id's number and key. Copied while writes are
+/// held (a copy of the numbers and of the pointers to the keys), put in
+/// order and written after.
+#[derive(Default)]
+struct OrderCapture {
+    indexes: Vec<IndexOrder>,
+}
+
+/// Keys [`OrderCapture::write`] reads under one hold of an index's postings.
+const KEYS_A_PART: usize = 1 << 14;
+
+/// One index's part of an [`OrderCapture`]: its name, each id's number, the
+/// ids in use, its postings, which the keys are read from after, and the
+/// keys of the documents that left since (`Postings::order_capture`).
+type IndexOrder = (
+    String,
+    Vec<u64>,
+    crate::vector::postings::Bits,
+    crate::vector::postings::SharedPostings,
+    crate::vector::postings::CaptureLog,
+);
+
+impl OrderCapture {
+    /// The order of every index's documents as it is now. An index whose
+    /// documents a walk is putting in (`FT.CREATE` over keys already there,
+    /// a rebuild) is left out: some of them have no place yet, and the
+    /// snapshot's documents load by key.
+    fn take(index_store: Option<&crate::vector::IndexStore>) -> Self {
+        let mut capture = Self::default();
+        let Some(store) = index_store else {
+            return capture;
+        };
+        let guard = store.read();
+        for (name, def) in guard.iter() {
+            if crate::vector::is_alias(name, def) || !def.gives_ids() {
+                continue;
+            }
+            let mut postings = def.postings.write();
+            if postings.is_empty() || postings.walking() {
+                continue;
+            }
+            let (written, live, left) = postings.order_capture();
+            drop(postings);
+            capture.indexes.push((
+                def.name.clone(),
+                written,
+                live,
+                std::sync::Arc::clone(&def.postings),
+                left,
+            ));
+        }
+        capture
+    }
+
+    /// Bytes the copy holds.
+    fn bytes(&self) -> usize {
+        self.indexes
+            .iter()
+            .map(|(_, written, live, _, _)| written.capacity() * 8 + live.bytes())
+            .sum()
+    }
+
+    /// The section: each index's documents as the capture found them, first
+    /// written first (by key where they share a number). What it lays out
+    /// is counted in `held` while it is, and let go of after each index.
+    fn write(
+        mut self,
+        w: &mut impl Write,
+        held: &mut crate::memory_use::NotCounted,
+    ) -> io::Result<()> {
+        if self.indexes.is_empty() {
+            return Ok(());
+        }
+        self.indexes.sort_by(|a, b| a.0.cmp(&b.0));
+        w.write_all(KDB_ORDER_MAGIC)?;
+        w.write_all(&(self.indexes.len() as u32).to_le_bytes())?;
+        for (name, written, live, postings, left) in self.indexes {
+            // The keys, read from the postings a part at a time: writes go
+            // on meanwhile, and wait for no more than one part. A document
+            // that left since the capture goes by the key it had (`left`),
+            // whatever its id is given to.
+            let mut keyed: Vec<(u64, std::sync::Arc<str>)> = Vec::with_capacity(live.count());
+            let laid_out = keyed.capacity() * std::mem::size_of::<(u64, std::sync::Arc<str>)>();
+            held.add(laid_out);
+            let number = |id: u32| written.get(id as usize).copied().unwrap_or(u64::MAX);
+            let mut ids = live.iter().peekable();
+            while ids.peek().is_some() {
+                let p = postings.peek();
+                let gone = left.lock();
+                for id in ids.by_ref().take(KEYS_A_PART) {
+                    let key = gone.get(&id).or_else(|| p.key(id));
+                    if let Some(key) = key {
+                        keyed.push((number(id), std::sync::Arc::clone(key)));
+                    }
+                }
+            }
+            // The keys of the documents that left are held here, not by the
+            // index: counted too.
+            let gone: usize = {
+                let gone = left.lock();
+                gone.len() * 48 + gone.values().map(|key| key.len()).sum::<usize>()
+            };
+            held.add(gone);
+            keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            crate::aof::failpoint("snapshot-order-section");
+            write_bytes(w, name.as_bytes())?;
+            w.write_all(&(keyed.len() as u64).to_le_bytes())?;
+            for (_, key) in &keyed {
+                write_bytes(w, key.as_bytes())?;
+            }
+            drop(keyed);
+            drop(left);
+            held.release(laid_out + gone);
+        }
+        Ok(())
+    }
+}
+
+/// Body of the document order section; the magic has already been
+/// consumed. With `keep` unset nothing of it is kept.
+fn read_order_section(
+    r: &mut impl Read,
+    keep: bool,
+) -> io::Result<Vec<(String, crate::vector::postings::KeyList)>> {
+    let not_text = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("a document order {what} that is not UTF-8"),
+        )
+    };
+    let mut orders = Vec::new();
+    for _ in 0..read_u32_le(r)? {
+        let index = String::from_utf8(read_bytes(r)?).map_err(|_| not_text("index name"))?;
+        let count = read_u64_le(r)?;
+        let mut keys = crate::vector::postings::KeyList::default();
+        for _ in 0..count {
+            if !keep {
+                skip_bytes(r)?;
+                continue;
+            }
+            // Into the one buffer; a length past a key's is read as it
+            // comes (see `read_exactly`), not made room for at once.
+            let len = read_u32_le(r)? as usize;
+            if len <= 1 << 16 {
+                r.read_exact(keys.room(len))?;
+                keys.seal();
+            } else {
+                keys.push(&read_exactly(r, len)?);
+            }
+            if std::str::from_utf8(keys.get(keys.len() - 1)).is_err() {
+                return Err(not_text("key"));
+            }
+        }
+        if keep {
+            orders.push((index, keys));
+        }
+    }
+    Ok(orders)
+}
+
+/// Body of the `NOFREQS` section; the magic has already been consumed.
+fn read_nofreqs_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::Result<()> {
+    for _ in 0..read_u32_le(r)? {
+        let index = String::from_utf8(read_bytes(r)?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "bad NOFREQS index name utf8")
+        })?;
+        if let Some(schema) = schemas.iter_mut().find(|s| s.name == index) {
+            schema.nofreqs = true;
+        }
+    }
+    Ok(())
+}
+
+/// Body of the `FILTER` section; the magic has already been consumed.
+fn read_filter_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::Result<()> {
+    for _ in 0..read_u32_le(r)? {
+        let index = String::from_utf8(read_bytes(r)?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "bad FILTER index name utf8")
+        })?;
+        let expr = String::from_utf8(read_bytes(r)?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "bad FILTER expression utf8")
+        })?;
+        if crate::commands::expr::parse_strict(&expr).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad FILTER expression for index `{index}`"),
+            ));
+        }
+        if let Some(schema) = schemas.iter_mut().find(|s| s.name == index) {
+            schema.filter = Some(expr);
         }
     }
     Ok(())
@@ -1504,7 +2406,13 @@ fn write_kdb_field_options_section(
         .iter()
         .filter(|(key, def)| !crate::vector::is_alias(key, def))
         .map(|(_, def)| def)
-        .filter(|def| def.stopwords.is_some() || def.fields.iter().any(|f| f.options != plain))
+        .filter(|def| {
+            def.stopwords.is_some()
+                || def.fields.iter().any(|f| {
+                    f.options != plain
+                        || matches!(f.field_type, FieldType::Geo | FieldType::GeoShape { .. })
+                })
+        })
         .collect();
     if defs.is_empty() {
         return Ok(());
@@ -1527,6 +2435,13 @@ fn write_kdb_field_options_section(
         for field in &def.fields {
             write_bytes(w, field.name.as_bytes())?;
             let mut words = field.options.words(&field.field_type);
+            if matches!(field.field_type, FieldType::Geo) {
+                words.insert(0, GEO_FIELD_MARKER.to_string());
+            }
+            if let FieldType::GeoShape { flat } = field.field_type {
+                words.insert(0, if flat { "FLAT" } else { "SPHERICAL" }.to_string());
+                words.insert(0, GEOSHAPE_FIELD_MARKER.to_string());
+            }
             if let Some(alias) = &field.options.alias {
                 words.insert(0, alias.clone());
                 words.insert(0, "AS".to_string());
@@ -1542,7 +2457,11 @@ fn write_kdb_field_options_section(
 
 /// Body of the field options section; the magic has already been consumed.
 /// The options are put on the schemas read earlier in the image.
-fn read_field_options_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::Result<()> {
+fn read_field_options_section(
+    r: &mut impl Read,
+    schemas: &mut [IndexSchema],
+    systems: &mut Vec<(String, String)>,
+) -> io::Result<()> {
     let text = |bytes: Vec<u8>| {
         String::from_utf8(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad field option utf8"))
@@ -1582,6 +2501,45 @@ fn read_field_options_section(r: &mut impl Read, schemas: &mut [IndexSchema]) ->
             if words.first().is_some_and(|w| *w == b"AS") && words.len() >= 2 {
                 options.alias = Some(String::from_utf8_lossy(words[1]).into_owned());
                 words.drain(..2);
+            }
+            // A GEO field's marker: what a reader that does not know GEO
+            // fields refuses the image at (see `SCHEMA_FIELD_GEO`).
+            if matches!(field.field_type, FieldType::Geo) {
+                if words
+                    .first()
+                    .is_some_and(|w| *w == GEO_FIELD_MARKER.as_bytes())
+                {
+                    words.remove(0);
+                } else {
+                    return Err(bad(format!(
+                        "GEO field `{field_name}` without its marker in the field options"
+                    )));
+                }
+            }
+            // A GEOSHAPE field's marker and coordinate system.
+            if let FieldType::GeoShape { flat } = &mut field.field_type {
+                let system = match words.as_slice() {
+                    [marker, system, ..] if *marker == GEOSHAPE_FIELD_MARKER.as_bytes() => {
+                        system.to_vec()
+                    }
+                    _ => {
+                        return Err(bad(format!(
+                            "GEOSHAPE field `{field_name}` without its marker in the field options"
+                        )));
+                    }
+                };
+                *flat = match system.as_slice() {
+                    b"FLAT" => true,
+                    b"SPHERICAL" => false,
+                    other => {
+                        return Err(bad(format!(
+                            "GEOSHAPE field `{field_name}` with coordinate system `{}`",
+                            String::from_utf8_lossy(other)
+                        )));
+                    }
+                };
+                words.drain(..2);
+                systems.push((index.clone(), field_name.clone()));
             }
             let mut at = 0usize;
             options
@@ -1686,6 +2644,9 @@ fn write_index_schema(w: &mut impl Write, def: &crate::vector::IndexDef) -> io::
             FieldType::Text => w.write_all(&[SCHEMA_FIELD_TEXT])?,
             FieldType::Tag => w.write_all(&[SCHEMA_FIELD_TAG])?,
             FieldType::Numeric => w.write_all(&[SCHEMA_FIELD_NUMERIC])?,
+            FieldType::Geo => w.write_all(&[SCHEMA_FIELD_GEO])?,
+            // The coordinate system is in the field options section.
+            FieldType::GeoShape { .. } => w.write_all(&[SCHEMA_FIELD_GEOSHAPE])?,
             // The type is in the vector types section.
             FieldType::Vector {
                 algo, dim, metric, ..
@@ -1835,6 +2796,25 @@ fn read_retrying<R: Read>(
     databases: usize,
 ) -> io::Result<(LoadedSnapshot, usize, R)> {
     read_retrying_within(open, keep, databases, readings_for(databases))
+        .map(|(loaded, keys, reader, _)| (loaded, keys, reader))
+}
+
+/// The databases [`check_image_file`] reads an image for: as many as an
+/// image can have keys in, as a tool does not know the server's.
+const CHECK_DATABASES: usize = 1 << 16;
+
+/// Read the snapshot at `path` (plain or compressed) through, as a server
+/// loads it, holding none of it (`kividb kdb-compress` and `kdb-decompress`,
+/// #879). Returns its keys, and whether it loads only as 1.2.0 wrote the
+/// empty key (#441), a reading a compressed snapshot is not given.
+pub fn check_image_file(path: &std::path::Path) -> io::Result<(usize, bool)> {
+    read_retrying_within(
+        || File::open(path).map(BufReader::new),
+        false,
+        CHECK_DATABASES,
+        readings_for(CHECK_DATABASES),
+    )
+    .map(|(_, keys, _, plan)| (keys, !plan.is_empty()))
 }
 
 /// [`read_retrying`], with no more than `most` readings.
@@ -1843,13 +2823,16 @@ fn read_retrying_within<R: Read>(
     keep: bool,
     databases: usize,
     most: usize,
-) -> io::Result<(LoadedSnapshot, usize, R)> {
+) -> io::Result<(LoadedSnapshot, usize, R, Vec<usize>)> {
     let mut reader = open()?;
     let mut ends = Vec::new();
     let first_error = match read_image(&mut reader, keep, &[], &mut ends, databases) {
-        Ok((loaded, keys)) => return Ok((loaded, keys, reader)),
+        Ok((loaded, keys)) => return Ok((loaded, keys, reader, Vec::new())),
         // Read whole, and refused for its databases (#482).
         Err(e) if is_past_databases(&e) => return Err(e),
+        // A compressed snapshot, damaged or not read whole: no 1.2.0 wrote
+        // one, so there is no other way to read it (#879).
+        Err(e) if blocks::is_refusal(&e) => return Err(e),
         Err(e) if !is_layout(&e) => return Err(e),
         Err(e) => e,
     };
@@ -1936,7 +2919,7 @@ fn read_retrying_within<R: Read>(
          loads it",
         readings
     );
-    Ok((loaded, keys, reader))
+    Ok((loaded, keys, reader, plan))
 }
 
 /// Whether a reading failed on what it read, not on the disk or the network.
@@ -2149,12 +3132,53 @@ fn read_image(
     databases: usize,
 ) -> io::Result<(LoadedSnapshot, usize)> {
     let mut r = r;
-    let mut keys_read = 0usize;
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
+    // A compressed snapshot (#879): the image in it, read as it is
+    // decompressed, a block at a time. It is loaded only if the container is
+    // whole, every block checked and its end read, with nothing after it.
+    if &magic == blocks::MAGIC {
+        let read = (|| {
+            let mut container = blocks::BlockReader::after_magic(&mut r)?;
+            let mut inner = [0u8; 8];
+            container.read_exact(&mut inner).map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "compressed snapshot: it holds no image",
+                    )
+                } else {
+                    e
+                }
+            })?;
+            if &inner != KDB_MAGIC {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compressed snapshot: what it holds is not a KDB image (bad magic)",
+                ));
+            }
+            let read = read_image_body(&mut container, keep, legacy, ends, databases)?;
+            container.finish()?;
+            Ok(read)
+        })();
+        return read.map_err(blocks::refusal);
+    }
     if &magic != KDB_MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
     }
+    read_image_body(r, keep, legacy, ends, databases)
+}
+
+/// [`read_image`] of a plain image, after its magic.
+fn read_image_body(
+    r: impl Read,
+    keep: bool,
+    legacy: &[usize],
+    ends: &mut Vec<usize>,
+    databases: usize,
+) -> io::Result<(LoadedSnapshot, usize)> {
+    let mut r = r;
+    let mut keys_read = 0usize;
 
     let mut db_count_buf = [0u8; 4];
     r.read_exact(&mut db_count_buf)?;
@@ -2171,9 +3195,17 @@ fn read_image(
     // can come upon a key in such a database before it fails on what it
     // misread, and has to fail on that, so that the right reading is tried.
     let mut past: Option<String> = None;
+    // Whether a series has rules, and whether any names its source: decided
+    // as the series are read, before keys past their time are dropped (see
+    // `TsLinks`).
+    let mut rules_seen = false;
+    let mut source_named = false;
 
+    let mut blessed_dbs: BlessedKeys = Vec::with_capacity(hint(db_count));
     for db in 0..db_count {
         let mut map: HashMap<Key, KiviDBValue> = HashMap::new();
+        // Its keys kept out of eviction ([`TAG_BLESSED`]).
+        let mut blessed_here: Vec<Key> = Vec::new();
         let last = db + 1 == db_count;
         // Whether this database's 1.2.0 empty key has been read.
         let mut legacy_read = false;
@@ -2278,6 +3310,11 @@ fn read_image(
                 Some(legacy_tag) => tag[0] = legacy_tag,
                 None => r.read_exact(&mut tag)?,
             }
+            // A key kept out of eviction: the mark, then its type tag.
+            let blessed = legacy_tag.is_none() && tag[0] == TAG_BLESSED;
+            if blessed {
+                r.read_exact(&mut tag)?;
+            }
 
             let value = match tag[0] {
                 // Not kept: passed over.
@@ -2293,30 +3330,37 @@ fn read_image(
                     let mut count_buf = [0u8; 4];
                     r.read_exact(&mut count_buf)?;
                     let count = u32::from_le_bytes(count_buf) as usize;
-                    let mut deque = VecDeque::with_capacity(hint(count));
+                    let mut list = ListValues::builder(hint(count));
                     for _ in 0..count {
                         let item = read_bytes(&mut r)?;
-                        deque.push_back(Arc::from(item.as_slice()));
+                        list.push_loaded(&item)?;
                     }
-                    KiviDBValue::List(Arc::new(parking_lot::RwLock::new(deque)))
+                    KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list.finish())))
                 }
                 TAG_HASH => {
                     let mut count_buf = [0u8; 4];
                     r.read_exact(&mut count_buf)?;
                     let count = u32::from_le_bytes(count_buf) as usize;
-                    let mut hmap = crate::types::HashFields::with_capacity_and_hasher(
-                        hint(count),
-                        Default::default(),
-                    );
+                    let mut hmap = crate::types::HashFields::with_capacity(hint(count));
+                    let mut collisions = crate::hash_fields::Collisions::default();
                     for _ in 0..count {
                         let field_bytes = read_bytes(&mut r)?;
-                        let field = String::from_utf8(field_bytes).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "bad hash field")
-                        })?;
+                        let field =
+                            crate::hash_fields::loaded_name(&field_bytes).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidData, "bad hash field")
+                            })?;
                         let val = read_bytes(&mut r)?;
-                        hmap.insert(field, Arc::from(val.as_slice()));
+                        // Two spellings that stand for one field (a file no
+                        // writer makes): refused, not merged into one.
+                        let added = hmap.insert_loaded(&*field, &val)?;
+                        if !collisions.allows(&field_bytes, &field, added) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "duplicate hash field",
+                            ));
+                        }
                     }
-                    KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(hmap)))
+                    KiviDBValue::Hash(crate::hash_fields::shared(hmap))
                 }
                 TAG_SET => {
                     let mut count_buf = [0u8; 4];
@@ -2325,15 +3369,17 @@ fn read_image(
                     let mut hset = crate::member_set::MemberSet::with_capacity(hint(count));
                     for _ in 0..count {
                         let member = read_bytes(&mut r)?;
-                        hset.insert(Arc::from(member.as_slice()));
+                        hset.insert_loaded(&member)?;
                     }
-                    KiviDBValue::Set(Arc::new(parking_lot::RwLock::new(hset)))
+                    KiviDBValue::Set(crate::member_set::shared(hset))
                 }
                 TAG_SORTEDSET => {
                     let mut count_buf = [0u8; 4];
                     r.read_exact(&mut count_buf)?;
                     let count = u32::from_le_bytes(count_buf) as usize;
-                    let mut ss = SortedSetInner::new();
+                    // A block laid down once if the members fit one; the
+                    // table and the tree as before if not.
+                    let mut ss = SortedSetInner::loader(count);
                     for _ in 0..count {
                         let member = read_bytes(&mut r)?;
                         let mut score_buf = [0u8; 8];
@@ -2344,15 +3390,15 @@ fn read_image(
                                 format!("{NAN_SCORE} in key '{}'", String::from_utf8_lossy(&key)),
                             ));
                         };
-                        ss.insert(Arc::from(member.as_slice()), score);
+                        ss.push_loaded(&member, score)?;
                     }
-                    KiviDBValue::SortedSet(Arc::new(parking_lot::RwLock::new(ss)))
+                    KiviDBValue::SortedSet(crate::sorted_set::shared(ss.finish()))
                 }
                 TAG_STREAM | TAG_STREAM_V2 | TAG_STREAM_V3 => read_stream_value(&mut r, tag[0])?,
                 TAG_JSON => {
                     let json_bytes = read_bytes(&mut r)?;
-                    let val: serde_json::Value =
-                        serde_json::from_slice(&json_bytes).unwrap_or(serde_json::Value::Null);
+                    let val: crate::json_tree::Value =
+                        serde_json::from_slice(&json_bytes).unwrap_or_default();
                     if crate::commands::json::value_depth(&val) >= crate::commands::json::MAX_DEPTH
                     {
                         return Err(io::Error::new(
@@ -2362,7 +3408,7 @@ fn read_image(
                     }
                     KiviDBValue::Json(Arc::new(parking_lot::RwLock::new(val)))
                 }
-                TAG_TIMESERIES | TAG_TIMESERIES_V2 | TAG_TIMESERIES_V3 => {
+                TAG_TIMESERIES | TAG_TIMESERIES_V2 | TAG_TIMESERIES_V3 | TAG_TIMESERIES_V4 => {
                     let mut count_buf = [0u8; 4];
                     r.read_exact(&mut count_buf)?;
                     let count = u32::from_le_bytes(count_buf) as usize;
@@ -2423,11 +3469,37 @@ fn read_image(
                                 align_timestamp,
                             });
                         }
-                        if tag[0] == TAG_TIMESERIES_V3 {
+                        // V4 says whether a source follows; the empty key
+                        // is a source too.
+                        let has_source = match tag[0] {
+                            TAG_TIMESERIES_V3 => true,
+                            TAG_TIMESERIES_V4 => {
+                                let mut flag = [0u8];
+                                r.read_exact(&mut flag)?;
+                                match flag[0] {
+                                    0 => false,
+                                    1 => true,
+                                    _ => return Err(bad("source flag")),
+                                }
+                            }
+                            _ => false,
+                        };
+                        if has_source {
                             ts.source =
                                 Some(crate::key_bytes::text_of(&read_bytes(&mut r)?).into_owned());
                         }
+                        if tag[0] == TAG_TIMESERIES_V4 {
+                            ts.ignore_max_time_diff = read_u64_le(&mut r)?;
+                            let val_diff = f64::from_bits(read_u64_le(&mut r)?);
+                            // As `IGNORE` takes it: not NaN, not below 0.
+                            if val_diff.is_nan() || val_diff < 0.0 {
+                                return Err(bad("IGNORE value difference"));
+                            }
+                            ts.ignore_max_val_diff = val_diff;
+                        }
                     }
+                    source_named |= ts.source.is_some();
+                    rules_seen |= !ts.rules.is_empty();
                     KiviDBValue::TimeSeries(Arc::new(parking_lot::RwLock::new(ts)))
                 }
                 TAG_VECTORSET | TAG_VECTORSET_V2 => {
@@ -2558,26 +3630,43 @@ fn read_image(
                             None
                         };
 
-                        vs.entries.insert(name, VSetEntry { vector, attrs });
+                        vs.entries.insert(
+                            name,
+                            VSetEntry {
+                                vector: Some(vector),
+                                attrs,
+                            },
+                        );
                     }
 
-                    KiviDBValue::VectorSet(Arc::new(parking_lot::RwLock::new(vs)))
+                    let set = Arc::new(parking_lot::RwLock::new(vs));
+                    // Its graph is made from the elements, in the background
+                    // (`VSIM` scans until it is): nothing of it is saved.
+                    crate::vector::vset_graph::request_build(&set, &set.read());
+                    KiviDBValue::VectorSet(set)
                 }
                 TAG_HASH_EX => {
                     let mut count_buf = [0u8; 4];
                     r.read_exact(&mut count_buf)?;
                     let count = u32::from_le_bytes(count_buf) as usize;
-                    let mut hmap = crate::types::HashFields::with_capacity_and_hasher(
-                        hint(count),
-                        Default::default(),
-                    );
+                    let mut hmap = crate::types::HashFields::with_capacity(hint(count));
+                    let mut collisions = crate::hash_fields::Collisions::default();
                     for _ in 0..count {
                         let field_bytes = read_bytes(&mut r)?;
-                        let field = String::from_utf8(field_bytes).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "bad hash field")
-                        })?;
+                        let field =
+                            crate::hash_fields::loaded_name(&field_bytes).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidData, "bad hash field")
+                            })?;
                         let val = read_bytes(&mut r)?;
-                        hmap.insert(field, Arc::from(val.as_slice()));
+                        // Two spellings that stand for one field (a file no
+                        // writer makes): refused, not merged into one.
+                        let added = hmap.insert_loaded(&*field, &val)?;
+                        if !collisions.allows(&field_bytes, &field, added) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "duplicate hash field",
+                            ));
+                        }
                     }
                     // Expiries: each persisted Unix ms kept as it is (#594). A
                     // field whose time has passed is dropped, unless fields
@@ -2591,26 +3680,33 @@ fn read_image(
                     let now = crate::types::field_now();
                     for _ in 0..exp_count {
                         let field_bytes = read_bytes(&mut r)?;
-                        let field = String::from_utf8(field_bytes).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "bad expiry field")
-                        })?;
+                        let field =
+                            crate::hash_fields::loaded_name(&field_bytes).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidData, "bad expiry field")
+                            })?;
                         let mut ms_buf = [0u8; 8];
                         r.read_exact(&mut ms_buf)?;
                         let abs_ms = u64::from_le_bytes(ms_buf);
                         if !crate::types::field_due(abs_ms, now)
-                            || (keep_past && hmap.contains_key(&field))
+                            || (keep_past && hmap.contains_key(&*field))
                         {
-                            exps.insert(field, abs_ms);
+                            exps.insert(&*field, abs_ms);
                         } else {
-                            crate::types::hash_remove(&mut hmap, &field);
+                            hmap.remove(&*field);
                         }
                     }
+                    // Made with room for every field the file names: put
+                    // at the size of those that stayed.
                     let inner = crate::types::HashInner {
-                        fields: hmap,
+                        fields: hmap.into_fitting(),
                         expiries: exps,
                     };
-                    KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(inner)))
+                    KiviDBValue::HashEx(crate::hash_fields::shared_ex(inner))
                 }
+                TAG_SET_EX => KiviDBValue::SetEx(crate::member_set::shared_ex(read_set_ex(
+                    &mut r,
+                    crate::expiry::fields_held(),
+                )?)),
                 TAG_ARRAY => {
                     let mut count_buf = [0u8; 4];
                     r.read_exact(&mut count_buf)?;
@@ -2658,14 +3754,19 @@ fn read_image(
             keys_read += 1;
             let has_value = match &value {
                 KiviDBValue::HashEx(hash) => !hash.read().is_empty(),
+                KiviDBValue::SetEx(set) => !set.read().is_empty(),
                 _ => true,
             };
             if keep && has_value && !past_databases {
+                if blessed {
+                    blessed_here.push(key.clone());
+                }
                 map.insert(key, value);
             }
         }
 
         result.push(map);
+        blessed_dbs.push(blessed_here);
     }
 
     // ── Optional trailing sections ────────────────────────────────────────────
@@ -2680,10 +3781,18 @@ fn read_image(
     // A section that is all there but cannot be used is refused too, the
     // index, HNSW graph and alias sections included (see `usable_section`).
     let mut index_schemas = Vec::new();
+    // The GEOSHAPE fields given their coordinate system by the field
+    // options section: (index, field).
+    let mut shape_systems: Vec<(String, String)> = Vec::new();
     let mut hnsw_graphs = std::collections::HashMap::new();
     let mut dictionaries = Vec::new();
     let mut expiries: ExpiryMaps = (0..result.len()).map(|_| HashMap::new()).collect();
     let mut functions = None;
+    let mut document_orders = Vec::new();
+    // Whether the image says its time series links are as written, or that
+    // they are undecided.
+    let mut links_as_written = false;
+    let mut links_undecided_here = false;
     loop {
         let mut magic = [0u8; 8];
         let from = match next_byte.take() {
@@ -2724,7 +3833,7 @@ fn read_image(
             // character matches different documents.
             whole_section(
                 "field options",
-                read_field_options_section(&mut r, &mut index_schemas),
+                read_field_options_section(&mut r, &mut index_schemas, &mut shape_systems),
             )?;
         } else if &magic == KDB_SYNONYMS_MAGIC {
             dictionaries = whole_section(
@@ -2752,6 +3861,16 @@ fn read_image(
             )?;
         } else if &magic == KDB_SCORE_MAGIC {
             whole_section("score", read_score_section(&mut r, &mut index_schemas))?;
+        } else if &magic == KDB_NOFREQS_MAGIC {
+            whole_section("NOFREQS", read_nofreqs_section(&mut r, &mut index_schemas))?;
+        } else if &magic == KDB_FILTER_MAGIC {
+            whole_section("FILTER", read_filter_section(&mut r, &mut index_schemas))?;
+        } else if &magic == KDB_ORDER_MAGIC {
+            document_orders = whole_section("document order", read_order_section(&mut r, keep))?;
+        } else if &magic == KDB_TS_LINKS_MAGIC {
+            links_as_written = true;
+        } else if &magic == KDB_TS_UNDECIDED_MAGIC {
+            links_undecided_here = true;
         } else if strict {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2779,6 +3898,27 @@ fn read_image(
             }
             true
         });
+    }
+
+    // A GEOSHAPE field whose coordinate system the image does not give is
+    // refused, not taken for SPHERICAL: FLAT and SPHERICAL answer queries
+    // differently.
+    for schema in &index_schemas {
+        for field in &schema.fields {
+            if matches!(field.field_type, FieldType::GeoShape { .. })
+                && !shape_systems
+                    .iter()
+                    .any(|(index, name)| *index == schema.name && *name == field.name)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "GEOSHAPE field `{}` of index `{}` without its coordinate system",
+                        field.name, schema.name
+                    ),
+                ));
+            }
+        }
     }
 
     // An index of a database past the server's: refused as its keys are
@@ -2809,6 +3949,14 @@ fn read_image(
             hnsw_graphs,
             expiries,
             functions,
+            document_orders,
+            ts_links: if links_undecided_here || (rules_seen && !source_named && !links_as_written)
+            {
+                TsLinks::Undecided
+            } else {
+                TsLinks::AsWritten
+            },
+            blessed: blessed_dbs,
         },
         keys_read,
     ))
@@ -2861,6 +4009,27 @@ pub fn restore_expiries_into_store(expiries: ExpiryMaps, store: &store::Store) -
         };
         for (key, at_ms) in map {
             if write_lock!(store::get_shard(db, &key)).set_expires(&key, at_ms) {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+/// Keep the keys of `blessed` out of eviction in `store`, whose values are
+/// in already, as `BLESS SET` does. A key that is not there (dropped as past
+/// its time) is passed over. Returns how many were marked.
+pub fn restore_blessed_into_store(blessed: BlessedKeys, store: &store::Store) -> usize {
+    let mut total = 0usize;
+    for (db_idx, keys) in blessed.into_iter().enumerate() {
+        let Some(db) = store.get(db_idx) else {
+            continue;
+        };
+        for key in keys {
+            if write_lock!(store::get_shard(db, &key))
+                .set_blessed(&key, true)
+                .is_some()
+            {
                 total += 1;
             }
         }
@@ -2923,6 +4092,9 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
         let field_type = match type_buf[0] {
             SCHEMA_FIELD_TAG => FieldType::Tag,
             SCHEMA_FIELD_NUMERIC => FieldType::Numeric,
+            SCHEMA_FIELD_GEO => FieldType::Geo,
+            // FLAT or SPHERICAL, from the field options section.
+            SCHEMA_FIELD_GEOSHAPE => FieldType::GeoShape { flat: false },
             SCHEMA_FIELD_VECTOR => {
                 let mut algo_buf = [0u8];
                 r.read_exact(&mut algo_buf)?;
@@ -2986,6 +4158,8 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
         language: Default::default(),
         default_score: 1.0,
         score_field: None,
+        nofreqs: false,
+        filter: None,
     })
 }
 
@@ -3015,7 +4189,7 @@ fn read_one_index_schema(r: &mut impl Read) -> io::Result<IndexSchema> {
 // Old readers stop after the KIVIDX1 schema section; encountering EOF instead
 // of the KIVIHN1 magic is handled by returning an empty map.
 
-fn write_hnsw_graph(
+pub(crate) fn write_hnsw_graph(
     w: &mut impl Write,
     index_name: &str,
     field_name: &str,
@@ -3043,6 +4217,8 @@ fn write_hnsw_graph(
     w.write_all(&(count as u32).to_le_bytes())?;
 
     let mut links: Vec<u32> = Vec::new();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut saved = crate::vector::SavedLinks::default();
     for id in 0..count {
         let (node, vector) = match (nodes.get(id), hnsw.vector(id)) {
             (Some(node), Some(vector)) => (node, vector),
@@ -3053,20 +4229,17 @@ fn write_hnsw_graph(
         };
         w.write_all(&[1u8])?; // live node
         write_bytes(w, &crate::key_bytes::bytes_of(&node.key))?;
+        // Each vector and each list of links in one write: the graph is
+        // held for reading meanwhile, and a write to it waits.
         w.write_all(&(vector.len() as u32).to_le_bytes())?;
-        for f in vector {
-            w.write_all(&f.to_le_bytes())?;
-        }
+        write_le(w, vector, &mut bytes)?;
         let layers = node.layer_count();
         w.write_all(&(layers as u32).to_le_bytes())?;
         for layer in 0..layers {
             links.clear();
-            hnsw.links(&nodes, id, layer, &mut links);
-            links.retain(|&nb| (nb as usize) < count);
+            hnsw.saved_links(&nodes, id, layer, count, &mut saved, &mut links);
             w.write_all(&(links.len() as u32).to_le_bytes())?;
-            for &nb_id in &links {
-                w.write_all(&nb_id.to_le_bytes())?;
-            }
+            write_le(w, &links, &mut bytes)?;
         }
     }
 
@@ -3078,7 +4251,7 @@ fn write_hnsw_graph(
     Ok(())
 }
 
-fn read_hnsw_graphs(
+pub(crate) fn read_hnsw_graphs(
     r: &mut impl Read,
 ) -> io::Result<
     std::collections::HashMap<
@@ -3411,6 +4584,13 @@ pub fn load_redis_rdb_with_expiry(path: &str) -> io::Result<RedisRdb> {
 /// file of a Dragonfly snapshot in Dragonfly's own format. Each used to load,
 /// often with no keys at all, and the server started on that (#444).
 pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
+    load_redis_rdb_marked(r).map(|(rdb, _)| rdb)
+}
+
+/// [`load_redis_rdb_from`], with the keys the file keeps out of eviction
+/// (Redis 8.12's `BLESS`: opcode `0xF1` before the key), for
+/// [`restore_blessed_into_store`].
+pub fn load_redis_rdb_marked(r: impl Read) -> io::Result<(RedisRdb, BlessedKeys)> {
     let mut r = Crc64Reader { inner: r, crc: 0 };
     let now_ms = unix_ms_now();
 
@@ -3432,6 +4612,15 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
             .filter(|&version| version >= 1)
             .ok_or_else(|| rdb_invalid("not a Redis RDB file: its version is not a number"))?,
     };
+    // A newer Redis's file may hold encodings this does not know: refused,
+    // as Redis refuses a file newer than its own.
+    if dialect == rdb_dialect::Dialect::Redis && version > rdb_dialect::REDIS_RDB_VERSION_MAX {
+        return Err(rdb_extensions::unrepresentable(format!(
+            "Redis RDB version {version} is newer than the one this server reads \
+             ({}, Redis 8.12)",
+            rdb_dialect::REDIS_RDB_VERSION_MAX
+        )));
+    }
 
     let mut result: Vec<HashMap<Key, KiviDBValue>> = (0..16).map(|_| HashMap::new()).collect();
     let mut expiries: ExpiryMaps = (0..16).map(|_| HashMap::new()).collect();
@@ -3450,6 +4639,16 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
     let mut keydb_member: Option<Vec<u8>> = None;
     // Keys Dragonfly kept from eviction (`STICK`), which load as any other.
     let mut sticky = 0usize;
+    // Whether the next key is kept out of eviction (Redis 8.12's `BLESS`,
+    // `RDB_OPCODE_KEY_NOEVICT`), and the keys that are, by database.
+    let mut pending_blessed = false;
+    let mut blessed: Vec<std::collections::HashSet<Key>> =
+        (0..16).map(|_| std::collections::HashSet::new()).collect();
+    // Redis 8.12's hash templates, by the id its hashes name them by.
+    let mut templates = rdb_812::Templates::new();
+    // What its 8.12 bitmaps and template hashes come to here, held to a
+    // bound (see `rdb_812::Expansion`).
+    let mut expansion = rdb_812::Expansion::new();
 
     loop {
         let mut type_byte = [0u8];
@@ -3586,13 +4785,30 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
             }
             // A function library (`FUNCTION2`): its code.
             0xF5 => libraries.push(rdb_read_string(&mut r)?),
+            // Redis 8.12's `RDB_OPCODE_KEY_NOEVICT`, from RDB 16 on: the next
+            // key is kept out of eviction (`BLESS`). Nothing follows it.
+            0xF1 if dialect == rdb_dialect::Dialect::Redis && rdb_812::written(version) => {
+                pending_blessed = true;
+            }
+            // Redis 8.12's RDB_OPCODE_HASH_TEMPLATE: one hash template.
+            0xF2 if dialect == rdb_dialect::Dialect::Redis && rdb_812::written(version) => {
+                rdb_812::read_template(&mut r, &mut templates)?;
+            }
             // Every other opcode from 0xF0 up is refused by what it is, not
             // read as a key's type.
             // Those it names are refused for what they are: a replica
             // asking again would be sent the same (#483).
             opcode @ (0xF2 | 0xF3 | 0xF6) => {
                 return Err(rdb_extensions::unrepresentable(match opcode {
-                    0xF2 => "hash templates (opcode 0xF2) are not supported".to_string(),
+                    0xF2 => format!(
+                        "opcode 0xF2 (a hash template, which Redis writes from RDB version {} \
+                         on) in a file of {}",
+                        rdb_812::FIRST_VERSION,
+                        match dialect {
+                            rdb_dialect::Dialect::Valkey => "Valkey's format".to_string(),
+                            rdb_dialect::Dialect::Redis => format!("RDB version {version}"),
+                        }
+                    ),
                     0xF3 => "module key metadata (opcode 0xF3) is not supported".to_string(),
                     0xF6 => "function libraries in Redis 7.0's pre-release format \
                              (opcode 0xF6) are not supported"
@@ -3610,6 +4826,7 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
                 // to become one (#446).
                 let key = Key::from(key_bytes);
                 let expiry_ms = pending_expiry.take();
+                let marked = std::mem::take(&mut pending_blessed);
                 let value = if rdb_extensions::is_dragonfly_type(version, type_id) {
                     let name = crate::key_bytes::text_of(key.as_ref());
                     rdb_extensions::read_dragonfly_value(&mut r, Some(&name), type_id)?
@@ -3617,10 +4834,49 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
                     return Err(rdb_extensions::refuse_keydb_cron(
                         &crate::key_bytes::text_of(key.as_ref()),
                     ));
+                } else if dialect == rdb_dialect::Dialect::Redis
+                    && let Some(why) = rdb_812::refuse_type(type_id, version)
+                {
+                    // Refused for what the file holds: a replica asking
+                    // again would be sent the same (#483).
+                    return Err(rdb_extensions::unrepresentable(format!(
+                        "the key {}: {why}",
+                        crate::key_bytes::text_of(key.as_ref())
+                    )));
+                } else if dialect == rdb_dialect::Dialect::Redis && type_id == 33 {
+                    // A Redis 8.12 bitmap, named should it be too long.
+                    let name = crate::key_bytes::text_of(key.as_ref());
+                    Some(rdb_812::read_bitmap(
+                        &mut r,
+                        Some(&name),
+                        Some(&mut expansion),
+                    )?)
+                } else if dialect == rdb_dialect::Dialect::Redis && matches!(type_id, 30 | 32) {
+                    // A Redis 8.12 hash that names one of the file's templates.
+                    let name = crate::key_bytes::text_of(key.as_ref());
+                    Some(rdb_812::read_template_hash_ref(
+                        &mut r,
+                        type_id,
+                        &templates,
+                        &name,
+                        &mut expansion,
+                    )?)
                 } else {
                     rdb_dialect::read_value(&mut r, type_id, dialect)?
                 };
                 last_key = None;
+                // The key's mark, if it is kept, as a later entry for the
+                // same key replaces the earlier one's.
+                if value.is_some() {
+                    if current_db >= blessed.len() {
+                        blessed.resize_with(current_db + 1, std::collections::HashSet::new);
+                    }
+                    if marked {
+                        blessed[current_db].insert(key.clone());
+                    } else {
+                        blessed[current_db].remove(&key);
+                    }
+                }
                 if let Some(val) = value {
                     match expiry_ms {
                         // Already past its expiry: dropped. Not by a replica,
@@ -3650,7 +4906,18 @@ pub fn load_redis_rdb_from(r: impl Read) -> io::Result<RedisRdb> {
              such flag, and they load as any other key"
         );
     }
-    Ok((result, expiries, redis_function_dump(&libraries)))
+    // Only the marked keys that were kept: not one dropped as past its
+    // time, or emptied of its members.
+    let blessed: BlessedKeys = blessed
+        .into_iter()
+        .enumerate()
+        .map(|(db, keys)| {
+            keys.into_iter()
+                .filter(|key| result.get(db).is_some_and(|map| map.contains_key(key)))
+                .collect()
+        })
+        .collect();
+    Ok(((result, expiries, redis_function_dump(&libraries)), blessed))
 }
 
 /// Whether an RDB file's checksum is checked as it is loaded: unless
@@ -3766,11 +5033,17 @@ fn redis_function_dump(libraries: &[Vec<u8>]) -> Option<Vec<u8>> {
         rdb_write_length(&mut payload, code.len());
         payload.extend_from_slice(code);
     }
-    payload.extend_from_slice(&REDIS_DUMP_VERSION_MAX.to_le_bytes());
+    payload.extend_from_slice(&REDIS_FUNCTION_DUMP_VERSION.to_le_bytes());
     let crc = redis_crc64(&payload);
     payload.extend_from_slice(&crc.to_le_bytes());
     Some(payload)
 }
+
+/// The RDB version the libraries' payload of [`redis_function_dump`] is
+/// sealed with: Redis 8.10's. It is written into snapshots and the full
+/// syncs a node sends, which earlier KiviDB versions read, so it stays fixed
+/// whatever newer versions are read.
+const REDIS_FUNCTION_DUMP_VERSION: u16 = 15;
 
 /// A length as an RDB writes one (`rdbSaveLen`).
 fn rdb_write_length(out: &mut Vec<u8>, len: usize) {
@@ -3802,67 +5075,62 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
         1 => {
             // Linked list (RDB v7 and earlier) or quicklist
             let (count, _) = rdb_read_length(r)?;
-            let mut deque = VecDeque::new();
+            let mut list = ListValues::builder(hint(count as usize));
             for _ in 0..count {
                 let item = rdb_read_string(r)?;
-                deque.push_back(Arc::from(item.as_slice()));
+                list.push_loaded(&item)?;
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque,
+                list.finish(),
             )))))
         }
         2 => {
             // Set (hashtable encoding)
             let (count, _) = rdb_read_length(r)?;
-            let mut set = crate::member_set::MemberSet::new();
+            let mut set = crate::member_set::MemberSet::with_capacity(hint(count as usize));
             for _ in 0..count {
                 let member = rdb_read_string(r)?;
-                set.insert(Arc::from(member.as_slice()));
+                set.insert_loaded(&member)?;
             }
-            Ok(Some(KiviDBValue::Set(Arc::new(parking_lot::RwLock::new(
-                set,
-            )))))
+            Ok(Some(KiviDBValue::Set(crate::member_set::shared(set))))
         }
         3 => {
             // Sorted set v1 (score as double string)
             let (count, _) = rdb_read_length(r)?;
-            let mut ss = SortedSetInner::new();
+            let mut ss = SortedSetInner::loader(hint(count as usize));
             for _ in 0..count {
                 let member = rdb_read_string(r)?;
                 let score = zset_score_or_error(rdb_read_double_v1(r)?)?;
-                ss.insert(Arc::from(member.as_slice()), score);
+                ss.push_loaded(&member, score)?;
             }
-            Ok(Some(KiviDBValue::SortedSet(Arc::new(
-                parking_lot::RwLock::new(ss),
+            Ok(Some(KiviDBValue::SortedSet(crate::sorted_set::shared(
+                ss.finish(),
             ))))
         }
         4 => {
             // Hash (hashtable encoding)
             let (count, _) = rdb_read_length(r)?;
-            let mut hmap = crate::types::HashFields::default();
+            let mut hmap = crate::types::HashFields::with_capacity(hint(count as usize));
             for _ in 0..count {
-                let field_bytes = rdb_read_string(r)?;
-                let field = crate::key_bytes::text_of(&field_bytes).into_owned();
+                let field = rdb_read_string(r)?;
                 let val = rdb_read_string(r)?;
-                hmap.insert(field, Arc::from(val.as_slice()));
+                hmap.insert_loaded(&field, &val)?;
             }
-            Ok(Some(KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(
-                hmap,
-            )))))
+            Ok(Some(KiviDBValue::Hash(crate::hash_fields::shared(hmap))))
         }
         5 => {
             // Sorted set v2 (score as binary double)
             let (count, _) = rdb_read_length(r)?;
-            let mut ss = SortedSetInner::new();
+            let mut ss = SortedSetInner::loader(hint(count as usize));
             for _ in 0..count {
                 let member = rdb_read_string(r)?;
                 let mut score_buf = [0u8; 8];
                 r.read_exact(&mut score_buf)?;
                 let score = zset_score_or_error(f64::from_le_bytes(score_buf))?;
-                ss.insert(Arc::from(member.as_slice()), score);
+                ss.push_loaded(&member, score)?;
             }
-            Ok(Some(KiviDBValue::SortedSet(Arc::new(
-                parking_lot::RwLock::new(ss),
+            Ok(Some(KiviDBValue::SortedSet(crate::sorted_set::shared(
+                ss.finish(),
             ))))
         }
         // The numbers are Redis's (`RDB_TYPE_*` in rdb.h). Up to 1.1.0 most
@@ -3875,7 +5143,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
             let mut deque = VecDeque::new();
             rdb_decode_ziplist_into_list(&blob, &mut deque);
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque,
+                ListValues::from_loaded(deque)?,
             )))))
         }
         11 => {
@@ -3908,21 +5176,18 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                             8 => i64::from_le_bytes(data[start..end].try_into().unwrap_or([0; 8])),
                             _ => 0,
                         };
-                    let s = val.to_string();
-                    set.insert(Arc::from(s.as_bytes()));
+                    set.insert_bytes(crate::member_set::IntText::new(val).as_bytes());
                 }
             }
-            Ok(Some(KiviDBValue::Set(Arc::new(parking_lot::RwLock::new(
-                set,
-            )))))
+            Ok(Some(KiviDBValue::Set(crate::member_set::shared(set))))
         }
         12 => {
             // RDB_TYPE_ZSET_ZIPLIST (Redis up to 6.2): member, score, member,
             // score..., the scores as text.
             let blob = rdb_read_string(r)?;
-            let mut ss = SortedSetInner::new();
             let mut deque = VecDeque::new();
             rdb_decode_ziplist_into_list(&blob, &mut deque);
+            let mut ss = SortedSetInner::loader(deque.len() / 2);
             let mut iter = deque.into_iter();
             while let (Some(member), Some(score_bytes)) = (iter.next(), iter.next()) {
                 let score: f64 = std::str::from_utf8(&score_bytes)
@@ -3932,26 +5197,24 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                         io::Error::new(io::ErrorKind::InvalidData, "bad ziplist zset score")
                     })?;
                 let score = zset_score_or_error(score)?;
-                ss.insert(Arc::from(member.as_ref()), score);
+                ss.push_loaded(&member, score)?;
             }
-            Ok(Some(KiviDBValue::SortedSet(Arc::new(
-                parking_lot::RwLock::new(ss),
+            Ok(Some(KiviDBValue::SortedSet(crate::sorted_set::shared(
+                ss.finish(),
             ))))
         }
         13 => {
             // RDB_TYPE_HASH_ZIPLIST (Redis up to 6.2): field, value, ...
             let blob = rdb_read_string(r)?;
-            let mut hmap = crate::types::HashFields::default();
             let mut deque = VecDeque::new();
             rdb_decode_ziplist_into_list(&blob, &mut deque);
+            // Decoded already: the count is what is there.
+            let mut hmap = crate::types::HashFields::with_capacity(deque.len() / 2);
             let mut iter = deque.into_iter();
             while let (Some(field), Some(val)) = (iter.next(), iter.next()) {
-                let field_str = crate::key_bytes::text_of(&field).into_owned();
-                hmap.insert(field_str, val);
+                hmap.insert_owned(field, val);
             }
-            Ok(Some(KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(
-                hmap,
-            )))))
+            Ok(Some(KiviDBValue::Hash(crate::hash_fields::shared(hmap))))
         }
         14 => {
             // RDB_TYPE_LIST_QUICKLIST (Redis 3.2 to 6.2): a count of nodes,
@@ -3963,26 +5226,20 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                 rdb_decode_ziplist_into_list(&blob, &mut deque);
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque,
+                ListValues::from_loaded(deque)?,
             )))))
         }
         16 => {
             // RDB_TYPE_HASH_LISTPACK (Redis 7.0+).
             let blob = rdb_read_string(r)?;
-            let mut hmap = crate::types::HashFields::default();
-            rdb_decode_listpack_into_hash(&blob, &mut hmap)?;
-            Ok(Some(KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(
-                hmap,
-            )))))
+            let hmap = rdb_decode_listpack_into_hash(&blob)?;
+            Ok(Some(KiviDBValue::Hash(crate::hash_fields::shared(hmap))))
         }
         17 => {
             // RDB_TYPE_ZSET_LISTPACK (Redis 7.0+).
             let blob = rdb_read_string(r)?;
-            let mut ss = SortedSetInner::new();
-            rdb_decode_listpack_into_zset(&blob, &mut ss)?;
-            Ok(Some(KiviDBValue::SortedSet(Arc::new(
-                parking_lot::RwLock::new(ss),
-            ))))
+            let ss = rdb_decode_listpack_into_zset(&blob)?;
+            Ok(Some(KiviDBValue::SortedSet(crate::sorted_set::shared(ss))))
         }
         18 => {
             // RDB_TYPE_LIST_QUICKLIST_2 (Redis 7.0+): a count of nodes, each
@@ -4005,7 +5262,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
                 }
             }
             Ok(Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
-                deque,
+                ListValues::from_loaded(deque)?,
             )))))
         }
         20 => {
@@ -4017,9 +5274,7 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
             for item in deque {
                 set.insert(item);
             }
-            Ok(Some(KiviDBValue::Set(Arc::new(parking_lot::RwLock::new(
-                set,
-            )))))
+            Ok(Some(KiviDBValue::Set(crate::member_set::shared(set))))
         }
         // RDB_TYPE_STREAM_LISTPACKS, _2 (Redis 7.0), _3 (7.2), _4 (8.6) and
         // _5 (8.10).
@@ -4029,6 +5284,18 @@ fn rdb_read_value(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBVal
         24 | 25 => rdb_read_hash_with_ttls(r, type_id).map(Some),
         // RDB_TYPE_MODULE_2: a module's value. RedisJSON's is read.
         7 => rdb_read_module_value(r).map(Some),
+        // Redis 8.12's sets whose members have their own TTLs.
+        34 | 35 => rdb_read_set_with_ttls(r, type_id),
+        // Redis 8.12's bitmap, its array, and its hashes in template form
+        // with their names inline (a `DUMP` payload).
+        33 => rdb_812::read_bitmap(r, None, None).map(Some),
+        28 => rdb_812::read_array(r).map(Some),
+        29 | 31 => rdb_812::read_template_hash(r, type_id).map(Some),
+        // The forms that name a file's template: never in a `DUMP` payload,
+        // and read with the file's templates where they belong.
+        30 | 32 => Err(rdb_invalid(
+            "a hash that names a template of the file it came from, outside that file",
+        )),
         unknown => {
             // Unknown type — we can't skip because we don't know the length.
             // Log and return an error. The caller can decide to abort or ignore.
@@ -4233,7 +5500,7 @@ fn rdb_read_stream(r: &mut impl Read, type_id: u8) -> io::Result<KiviDBValue> {
                 return Err(rdb_invalid("a pending entry is listed twice"));
             }
             // Owned by no one until a consumer below claims it.
-            group.pel.insert(id, b"", delivered_at, delivery_count);
+            group.pel.insert_released(id, delivered_at, delivery_count);
         }
         for _ in 0..rdb_read_plain_length(r)? {
             let consumer = crate::types::StreamName::from(rdb_read_string(r)?);
@@ -4251,7 +5518,7 @@ fn rdb_read_stream(r: &mut impl Read, type_id: u8) -> io::Result<KiviDBValue> {
             for _ in 0..rdb_read_plain_length(r)? {
                 let id = rdb_read_raw_stream_id(r)?;
                 match group.pel.get(&id) {
-                    Some(entry) if entry.consumer().is_empty() => {
+                    Some(entry) if entry.is_released() => {
                         group.pel.assign(&id, &consumer);
                     }
                     _ => return Err(rdb_invalid("a consumer owns an entry the group does not")),
@@ -4262,7 +5529,7 @@ fn rdb_read_stream(r: &mut impl Read, type_id: u8) -> io::Result<KiviDBValue> {
             for _ in 0..rdb_read_plain_length(r)? {
                 let id = rdb_read_raw_stream_id(r)?;
                 match group.pel.get_mut(&id) {
-                    Some(entry) if entry.consumer().is_empty() => entry.delivered_at = 0,
+                    Some(entry) if entry.is_released() => entry.delivered_at = 0,
                     _ => return Err(rdb_invalid("a released entry is owned or not pending")),
                 }
             }
@@ -4377,15 +5644,76 @@ fn rdb_read_hash_with_ttls(r: &mut impl Read, type_id: u8) -> io::Result<KiviDBV
     // this reads `RESTORE`'s Redis payloads too, and what is restored has to
     // be the same on every reader of the stream, whenever each restores it
     // (see the KDB `DUMP` loader). The field goes by `field_expiry`.
-    let mut inner = crate::types::HashInner::new();
+    let mut inner =
+        crate::types::HashInner::from_fields(crate::types::HashFields::with_capacity(fields.len()));
     for (field, value, expires_at) in fields {
-        let field = crate::key_bytes::text_of(&field).into_owned();
         if expires_at != 0 {
-            inner.expiries.insert(field.clone(), expires_at);
+            inner.expiries.insert(&field, expires_at);
         }
-        inner.fields.insert(field, Arc::from(value.as_slice()));
+        inner.fields.insert_loaded(&field, &value)?;
     }
-    Ok(KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(
+    Ok(KiviDBValue::HashEx(crate::hash_fields::shared_ex(inner)))
+}
+
+/// A set whose members have their own TTLs (Redis 8.12, `SPEXPIRE`). Both
+/// forms open with the soonest expiry in the set, in milliseconds (0 when
+/// no member has one).
+///
+/// - Type 34, a listpack of member, expiry pairs, each expiry in Unix
+///   milliseconds or 0 for none.
+/// - Type 35, a hash table: the member count, then for each member its TTL
+///   and its bytes. A TTL of 0 is none; any other is the expiry less the
+///   soonest one, plus 1.
+///
+/// Members already past their time are kept with that deadline, as a hash's
+/// fields are (see [`rdb_read_hash_with_ttls`]), for `field_expiry` to
+/// remove. A set none of whose members has a TTL any more stays a set with
+/// member TTLs, as Redis keeps its encoding.
+fn rdb_read_set_with_ttls(r: &mut impl Read, type_id: u8) -> io::Result<Option<KiviDBValue>> {
+    let soonest = rdb_read_millisecond_time(r)?;
+    let mut members: Vec<(Vec<u8>, u64)> = Vec::new();
+    if type_id == 35 {
+        for _ in 0..rdb_read_plain_length(r)? {
+            let ttl = rdb_read_plain_length(r)?;
+            let member = rdb_read_string(r)?;
+            let expires_at = if ttl == 0 {
+                0
+            } else {
+                (ttl - 1)
+                    .checked_add(
+                        u64::try_from(soonest).map_err(|_| rdb_invalid("bad set member expiry"))?,
+                    )
+                    .ok_or_else(|| rdb_invalid("bad set member expiry"))?
+            };
+            members.push((member, expires_at));
+        }
+    } else {
+        let elements = lp_elements(&rdb_read_string(r)?)?;
+        if elements.len() % 2 != 0 {
+            return Err(rdb_invalid("set listpack is not member, TTL pairs"));
+        }
+        let mut lp = LpCursor(elements.iter());
+        while !lp.is_empty() {
+            let member = lp.bytes()?.to_vec();
+            members.push((member, lp.count()?));
+        }
+    }
+    let mut inner = crate::types::SetInner::from_members(
+        crate::member_set::MemberSet::with_capacity(members.len()),
+    );
+    for (member, expires_at) in members {
+        if !inner.members.insert_loaded(&member)? {
+            return Err(rdb_invalid("duplicate set members"));
+        }
+        if expires_at != 0 {
+            inner.expiries.insert(&member, expires_at);
+        }
+    }
+    // Nothing there: no key.
+    if inner.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(KiviDBValue::SetEx(crate::member_set::shared_ex(
         inner,
     ))))
 }
@@ -4399,6 +5727,10 @@ fn module_type_name(id: u64) -> (String, u64) {
         .collect();
     (name, id & 1023)
 }
+
+/// The newest RedisJSON encoding version read: the one Redis 8.10 and 8.12
+/// write (CBOR documents).
+const REJSON_ENCVER_MAX: u64 = 4;
 
 /// A module's value (`RDB_TYPE_MODULE_2`): the module ID, then what the
 /// module saved, each piece announced by its kind (`RDB_MODULE_OPCODE_*`),
@@ -4419,12 +5751,18 @@ fn rdb_read_module_value(r: &mut impl Read) -> io::Result<KiviDBValue> {
             "values of module type {name} are not supported"
         )));
     }
+    if encoding_version > REJSON_ENCVER_MAX {
+        return Err(rdb_extensions::unrepresentable(format!(
+            "RedisJSON encoding version {encoding_version} is not supported (Redis 8.10 \
+             and 8.12 write {REJSON_ENCVER_MAX})"
+        )));
+    }
     let strings = rdb_read_module_strings(r)?;
     let [document] = strings.as_slice() else {
         return Err(rdb_invalid("a RedisJSON value is not one string"));
     };
-    let json = if encoding_version >= 4 {
-        cbor_to_json(document)?
+    let json: crate::json_tree::Value = if encoding_version >= 4 {
+        cbor_to_json(document)?.into()
     } else {
         serde_json::from_slice(document).map_err(|e| rdb_invalid(format!("RedisJSON: {e}")))?
     };
@@ -4980,28 +6318,27 @@ fn rdb_decode_listpack_into_list(blob: &[u8], deque: &mut VecDeque<Arc<[u8]>>) -
 }
 
 /// field, value, field, value...
-fn rdb_decode_listpack_into_hash(
-    blob: &[u8],
-    hmap: &mut crate::types::HashFields,
-) -> io::Result<()> {
+fn rdb_decode_listpack_into_hash(blob: &[u8]) -> io::Result<crate::types::HashFields> {
     let elements = lp_elements(blob)?;
     if elements.len() % 2 != 0 {
         return Err(malformed_listpack());
     }
+    // Decoded already: the count is what is there.
+    let mut hmap = crate::types::HashFields::with_capacity(elements.len() / 2);
     let mut iter = elements.into_iter();
     while let (Some(field), Some(value)) = (iter.next(), iter.next()) {
-        let field = crate::key_bytes::text_of(&field).into_owned();
-        hmap.insert(field, Arc::from(value.as_slice()));
+        hmap.insert_loaded(&field, &value)?;
     }
-    Ok(())
+    Ok(hmap)
 }
 
 /// member, score, member, score..., a score as an integer or as text.
-fn rdb_decode_listpack_into_zset(blob: &[u8], ss: &mut SortedSetInner) -> io::Result<()> {
+fn rdb_decode_listpack_into_zset(blob: &[u8]) -> io::Result<SortedSetInner> {
     let elements = lp_elements(blob)?;
     if elements.len() % 2 != 0 {
         return Err(malformed_listpack());
     }
+    let mut ss = SortedSetInner::loader(elements.len() / 2);
     let mut iter = elements.into_iter();
     while let (Some(member), Some(score)) = (iter.next(), iter.next()) {
         let score: f64 = std::str::from_utf8(&score)
@@ -5009,9 +6346,9 @@ fn rdb_decode_listpack_into_zset(blob: &[u8], ss: &mut SortedSetInner) -> io::Re
             .and_then(|s| s.parse().ok())
             .ok_or_else(malformed_listpack)?;
         let score = zset_score_or_error(score)?;
-        ss.insert(Arc::from(member.as_slice()), score);
+        ss.push_loaded(&member, score)?;
     }
-    Ok(())
+    Ok(ss.finish())
 }
 
 /// Load a snapshot and populate the store directly.
@@ -5084,30 +6421,768 @@ pub struct FrozenDataset {
     language_section: Vec<u8>,
     /// The indexes' scores (see [`write_kdb_score_section`]).
     score_section: Vec<u8>,
+    /// The indexes made with `NOFREQS` (see [`write_kdb_nofreqs_section`]).
+    nofreqs_section: Vec<u8>,
+    /// The indexes made with `FILTER` (see [`write_kdb_filter_section`]).
+    filter_section: Vec<u8>,
+    /// The order of each index's documents, put in order and written after
+    /// the capture (see [`write_kdb_order_section`]).
+    order_section: OrderCapture,
     /// What all of the above takes, which is no key's and which deleting
     /// keys does not give back: not counted against `maxmemory` while the
-    /// capture lives (#284). Its holds on strings are counted as the table
-    /// lets go of them (`store::entry`).
-    _not_counted: crate::memory_use::NotCounted,
+    /// capture lives (#284). Counted as it is laid out, not at the end
+    /// (#848), and given back as it is freed. Its holds on strings are
+    /// counted as the table lets go of them (`store::entry`).
+    not_counted: crate::memory_use::NotCounted,
+    /// For `dump.kdb`: the spill of each capture thread (#825), read back
+    /// as the image is written.
+    spills: Vec<SpillStream>,
+    /// Time spent on shards and collection ranges per worker slot, summed
+    /// across nonempty databases.
+    pub(crate) worker_times: Vec<std::time::Duration>,
+    /// What the captured time series have of their links.
+    series_links: SeriesLinks,
 }
 
-/// What one thread of the capture took: a hold on each string's entry
-/// (its key, bytes and time to live, which do not change while held),
-/// everything else laid out but the probabilistic values, copies of those
-/// (see [`FrozenDb::sketches`]), and the times to live of everything else.
-type FrozenPart = (
-    Vec<store::EntryRef>,
-    Vec<u8>,
-    Vec<(Key, crate::sketch::Sketch)>,
-    Vec<(Key, u64)>,
-);
+/// A buffer the capture lays values out in, which counts what it holds as
+/// not to be evicted for as it grows, not when it is done (#848): a list
+/// of a gigabyte is a gigabyte in `used_memory` from the first element
+/// encoded, and `used_memory - mem_not_counted_for_evict` was read high by
+/// that much for as long as the capture took.
+#[derive(Default)]
+struct CapturedBuf {
+    buf: Vec<u8>,
+    counted: crate::memory_use::NotCounted,
+}
+
+impl CapturedBuf {
+    #[inline]
+    fn track(&mut self) {
+        let capacity = self.buf.capacity();
+        if capacity != self.counted.bytes() {
+            self.counted.set(capacity);
+        }
+    }
+
+    /// The bytes, and the count of them: the buffer is theirs now.
+    fn finish(self) -> (Vec<u8>, crate::memory_use::NotCounted) {
+        (self.buf, self.counted)
+    }
+}
+
+impl Write for CapturedBuf {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.buf.extend_from_slice(data);
+        self.track();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The parts a capture for `dump.kdb` lays the values that are not strings
+/// out in (#825). A writer thread writes them in order to a spill file.
+/// The snapshot copies them into the dump as it is written.
+const SPILL_PART: usize = 1 << 20;
+
+/// How many full parts a capture thread may have waiting for its writer,
+/// besides the one it fills and the one being written: 8 MiB a capture
+/// thread while the disk keeps up, at most 64 MiB a save.
+const SPILL_QUEUE: usize = 6;
+
+/// Start the writer before the initial batch can occupy the entire queue.
+/// Ordinary packed lists can then reuse buffers while the scan continues.
+const LIST_FIRST_BATCH: usize = 5;
+
+/// Where and in what parts a capture for `dump.kdb` spills.
+#[derive(Clone)]
+struct Spill {
+    /// The dump's directory: the same filesystem and permissions as the
+    /// dump's temporary file.
+    dir: std::path::PathBuf,
+    part: usize,
+    queue: usize,
+    /// The named file even where `O_TMPFILE` works (tests:
+    /// `snapshot-spill-named`).
+    named: bool,
+    /// A full part waits for room in the queue instead of being held
+    /// (tests: `snapshot-spill-waits`, for a bound that does not depend on
+    /// how fast the disk is).
+    waits: bool,
+    /// While set, the writers write nothing, as with a disk that does not
+    /// keep up (tests).
+    stalled: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Spill {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            part: SPILL_PART,
+            queue: SPILL_QUEUE,
+            named: crate::aof::injected("snapshot-spill-named"),
+            waits: crate::aof::injected("snapshot-spill-waits"),
+            stalled: None,
+        }
+    }
+}
+
+/// A spill file: in `dir`, with no name, so that nothing is left in the
+/// directory however the save ends. `O_TMPFILE` where the filesystem has it
+/// (unless `named`); elsewhere a file named as a dump's temporary file
+/// (which a start removes, should the process die between the two steps),
+/// removed as soon as it is open.
+fn open_spill(dir: &std::path::Path, named: bool) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    if !named {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_TMPFILE)
+            .open(dir)
+        {
+            Ok(file) => return Ok(file),
+            // A filesystem without it, or a kernel before 3.11 (which reads
+            // the flag as `O_DIRECTORY`).
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = named;
+    let path = dir.join(crate::aof::temp_dump_name());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// A spill file its writer is done with, and the xxh3 of each part it
+/// wrote, in the order they were sent: what is read back is checked
+/// against it.
+struct SpillFile {
+    file: File,
+    hashes: Vec<u64>,
+}
+
+/// A spill writer's thread: it opens the file, writes the parts in the
+/// order they are sent, and hands each buffer back for the next part. It,
+/// not a capture thread, waits for the disk, and closes the file.
+fn write_spill(
+    spill: Spill,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    parts: std::sync::mpsc::Receiver<Vec<u8>>,
+    back: std::sync::mpsc::Sender<Vec<u8>>,
+    yield_after_first: bool,
+) -> io::Result<SpillFile> {
+    use std::sync::atomic::Ordering;
+    if let Some(stalled) = &spill.stalled {
+        while stalled.load(Ordering::Acquire) && !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    if crate::aof::injected_failure("snapshot-spill-open-fails") {
+        return Err(io::Error::other(
+            "a spill file could not be opened (test failpoint)",
+        ));
+    }
+    let mut file = open_spill(&spill.dir, spill.named)?;
+    let mut hashes = Vec::new();
+    for mut part in parts {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("the save was given up"));
+        }
+        // With the file open and a part written.
+        if !hashes.is_empty() && crate::aof::injected_failure("snapshot-spill-fails") {
+            return Err(io::Error::other("a spill write failed (test failpoint)"));
+        }
+        hashes.push(xxhash_rust::xxh3::xxh3_64(&part));
+        file.write_all(&part)?;
+        part.clear();
+        // Once the capture is over nobody takes it: it is freed here.
+        let _ = back.send(part);
+        // A batch of ordinary list buffers can start several writers
+        // while the shard workers still need CPU time. Return one buffer
+        // for reuse before giving runnable peers a chance to finish.
+        if yield_after_first && hashes.len() == 1 {
+            std::thread::yield_now();
+        }
+    }
+    Ok(SpillFile { file, hashes })
+}
+
+/// A spill writer, as a capture thread sees it.
+struct SpillWriter {
+    parts: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    back: std::sync::mpsc::Receiver<Vec<u8>>,
+    thread: Option<std::thread::JoinHandle<io::Result<SpillFile>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SpillWriter {
+    fn start(spill: &Spill, index: usize, yield_after_first: bool) -> io::Result<Self> {
+        use crate::cpus::BuilderExt as _;
+        let (parts, received) = std::sync::mpsc::sync_channel(spill.queue);
+        let (back, returned) = std::sync::mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (theirs, stop) = (spill.clone(), cancel.clone());
+        let thread = std::thread::Builder::new()
+            .name(format!("kividb-spill-{index}"))
+            .spawn_released(move || write_spill(theirs, stop, received, back, yield_after_first))?;
+        Ok(Self {
+            parts: Some(parts),
+            back: returned,
+            thread: Some(thread),
+            cancel,
+        })
+    }
+}
+
+impl Drop for SpillWriter {
+    /// A save given up before its writer was waited for: the writer stops
+    /// at its next part and closes the file itself. Closing a large file
+    /// with no name frees its blocks there and then (on ext4, before
+    /// `close` returns): that is not done here, where writes may be held.
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.parts = None;
+    }
+}
+
+/// What a capture thread spills: its writer, and the buffers it lays values
+/// out in. The capture threads of the same index in each database use it in
+/// turn, so that a save has at most one spill file a capture thread (8).
+#[derive(Default)]
+struct SpillStream {
+    /// Started when the first part is sent.
+    writer: Option<SpillWriter>,
+    /// An empty buffer, for the next capture thread.
+    spare: Option<Vec<u8>>,
+    /// Where the next part sent goes in the file, and its number.
+    offset: u64,
+    sent: usize,
+    /// The buffers made and not freed, but for those parts hold: what they
+    /// take is counted here (#848).
+    buffers: usize,
+    counted: crate::memory_use::NotCounted,
+    /// Once the writer is done: the file, or why there is none.
+    written: Option<io::Result<SpillFile>>,
+}
+
+impl SpillStream {
+    /// A buffer for a part: the spare, one the writer is done with, or a
+    /// new one.
+    fn buffer(&mut self, spill: &Spill) -> Vec<u8> {
+        if let Some(buffer) = self.spare.take() {
+            return buffer;
+        }
+        if let Some(writer) = &self.writer
+            && let Ok(buffer) = writer.back.try_recv()
+        {
+            // Parts held while the writer was behind come back too, once
+            // they are sent: past what the queue needs, they are freed.
+            while self.buffers > spill.queue + 2 {
+                let Ok(extra) = writer.back.try_recv() else {
+                    break;
+                };
+                drop(extra);
+                self.buffers -= 1;
+                self.counted.release(spill.part);
+            }
+            return buffer;
+        }
+        self.buffers += 1;
+        self.counted.add(spill.part);
+        Vec::with_capacity(spill.part)
+    }
+
+    /// Send `part` to the writer, started on the first: the piece of the
+    /// file it is to be, or `part` back when the queue is full.
+    fn send(
+        &mut self,
+        spill: &Spill,
+        index: usize,
+        part: Vec<u8>,
+        yield_after_first: bool,
+    ) -> io::Result<Result<Piece, Vec<u8>>> {
+        use std::sync::mpsc::TrySendError;
+        if self.writer.is_none() {
+            self.writer = Some(SpillWriter::start(spill, index, yield_after_first)?);
+        }
+        let len = part.len();
+        let to = self
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.parts.as_ref())
+            .ok_or_else(|| io::Error::other("the spill writer is closed"))?;
+        let sent = if spill.waits {
+            to.send(part)
+                .map_err(|refused| TrySendError::Disconnected(refused.0))
+        } else {
+            to.try_send(part)
+        };
+        match sent {
+            Ok(()) => {
+                let piece = Piece::Spilled {
+                    stream: index,
+                    seq: self.sent,
+                    offset: self.offset,
+                    len,
+                };
+                self.sent += 1;
+                self.offset += len as u64;
+                Ok(Ok(piece))
+            }
+            Err(TrySendError::Full(part)) => Ok(Err(part)),
+            // The writer stopped: it failed, and says why.
+            Err(TrySendError::Disconnected(_)) => Err(match self.file() {
+                Err(e) => e,
+                Ok(_) => io::Error::other("the spill writer stopped"),
+            }),
+        }
+    }
+
+    /// The capture is over: the spare is freed, and the writer told that
+    /// nothing more comes.
+    fn captured(&mut self, spill: &Spill) {
+        if self.spare.take().is_some() {
+            self.buffers -= 1;
+            self.counted.release(spill.part);
+        }
+        if let Some(writer) = &mut self.writer {
+            writer.parts = None;
+        }
+    }
+
+    /// The spill file once its writer has written everything sent to it (it
+    /// is waited for here, after the capture), and the buffers it handed
+    /// back freed.
+    fn file(&mut self) -> io::Result<&SpillFile> {
+        if self.written.is_none() {
+            let thread = self.writer.as_mut().and_then(|writer| {
+                writer.parts = None;
+                writer.thread.take()
+            });
+            let written = match thread {
+                Some(thread) => thread
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("a spill writer panicked"))),
+                None => Err(io::Error::other("nothing was spilled here")),
+            };
+            self.writer = None;
+            self.spare = None;
+            self.buffers = 0;
+            self.counted.set(0);
+            self.written = Some(written);
+        }
+        match self.written.as_ref() {
+            Some(Ok(file)) => Ok(file),
+            Some(Err(e)) => Err(io::Error::new(e.kind(), e.to_string())),
+            None => unreachable!("set above"),
+        }
+    }
+}
+
+/// A piece of what a capture thread laid out: in memory, or written to its
+/// spill file at `offset`, the `seq`th part sent there.
+enum Piece {
+    Held(Vec<u8>),
+    Spilled {
+        stream: usize,
+        seq: usize,
+        offset: u64,
+        len: usize,
+    },
+}
+
+/// What a capture thread laid out of the values that are not strings, in
+/// order: together the pieces are the bytes a [`CapturedBuf`] would have
+/// held, so the image does not change.
+#[derive(Default)]
+struct EncodedPart {
+    pieces: Vec<Piece>,
+}
+
+impl EncodedPart {
+    fn len(&self) -> usize {
+        self.pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Held(bytes) => bytes.len(),
+                Piece::Spilled { len, .. } => *len,
+            })
+            .sum()
+    }
+
+    /// Write the part out, piece by piece: a spilled one is read back from
+    /// its file (into `read`), checked against the xxh3 its writer took of
+    /// it, and its blocks given back once copied. A piece read back
+    /// otherwise than it was written fails the save.
+    fn write_to(
+        self,
+        out: &mut impl Write,
+        spills: &mut [SpillStream],
+        not_counted: &mut crate::memory_use::NotCounted,
+        read: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        for piece in self.pieces {
+            match piece {
+                Piece::Held(bytes) => {
+                    out.write_all(&bytes)?;
+                    // Freed first, and counted again after: a piece can be
+                    // a large collection laid out whole, hundreds of
+                    // megabytes that the allocator takes tens of
+                    // milliseconds to give back, and its bytes stay out of
+                    // what `maxmemory` is measured against until it has.
+                    let capacity = bytes.capacity();
+                    if capacity >= 1 << 20 && crate::aof::injected("snapshot-frees-slowly") {
+                        // A large piece, slow to give back: a test's other
+                        // clients write meanwhile.
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    drop(bytes);
+                    not_counted.release(capacity);
+                }
+                Piece::Spilled {
+                    stream,
+                    seq,
+                    offset,
+                    len,
+                } => {
+                    let spilled = spills
+                        .get_mut(stream)
+                        .ok_or_else(|| io::Error::other("a spill file that is not there"))?
+                        .file()?;
+                    if read.len() < len {
+                        read.resize(len, 0);
+                    }
+                    let bytes = &mut read[..len];
+                    read_spilled(&spilled.file, bytes, offset)?;
+                    if crate::aof::injected_failure("snapshot-spill-read-fails") {
+                        return Err(io::Error::other(
+                            "a spill file could not be read (test failpoint)",
+                        ));
+                    }
+                    if crate::aof::injected("snapshot-spill-reads-wrong") {
+                        bytes[len / 2] ^= 1;
+                    }
+                    if spilled.hashes.get(seq) != Some(&xxhash_rust::xxh3::xxh3_64(bytes)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "the spill file reads back otherwise than it was written \
+                                 ({len} bytes at {offset})"
+                            ),
+                        ));
+                    }
+                    out.write_all(bytes)?;
+                    give_back(&spilled.file, offset, len);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `len` bytes of a spill file at `offset`.
+fn read_spilled(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(bytes, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(bytes)
+    }
+}
+
+/// The blocks of a piece of a spill file copied into the dump, given back
+/// (Linux, `FALLOC_FL_PUNCH_HOLE`): the spill files then take what is still
+/// to be copied, not the collections' part of the dump whole. Best effort:
+/// on a filesystem without it the blocks go when the file is closed.
+fn give_back(file: &File, offset: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+        else {
+            return;
+        };
+        // SAFETY: `fallocate` on an open descriptor this `File` owns, with
+        // no pointers; whatever it returns is ignored.
+        unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
+/// What a capture thread lays the values that are not strings out in.
+/// Without a [`Spill`] (a full sync's or a backup's image, made in memory
+/// anyway), one buffer that grows as a `Vec` does, counted as it grows, as
+/// a [`CapturedBuf`] is. With one, send parts of [`Spill::part`] in order.
+/// Parts can wait in memory before the first send for packed lists or
+/// while the writer is behind. The capture need not wait for the disk.
+struct SpillingBuf<'a> {
+    spill: Option<(&'a Spill, usize, &'a mut SpillStream)>,
+    /// The part being filled: no buffer until the first byte. What a write
+    /// that fits in it costs is a copy and a comparison, as a `Vec`'s.
+    current: Vec<u8>,
+    pieces: Vec<Piece>,
+    /// Held pieces awaiting the first send or room in the queue, oldest first.
+    waiting: VecDeque<usize>,
+    /// Batch the first ordinary list parts while the shard workers are busy.
+    batch_list: bool,
+    /// Bytes held in `waiting` (#848), or in `current` without a spill.
+    counted: crate::memory_use::NotCounted,
+}
+
+impl<'a> SpillingBuf<'a> {
+    fn new(spill: Option<(&'a Spill, usize, &'a mut SpillStream)>) -> Self {
+        Self {
+            spill,
+            current: Vec::new(),
+            pieces: Vec::new(),
+            waiting: VecDeque::new(),
+            batch_list: false,
+            counted: crate::memory_use::NotCounted::default(),
+        }
+    }
+
+    /// Send the oldest held part first. Keep the current part if gathering
+    /// the initial batch or if the queue is full.
+    fn ship(&mut self, batch_list: bool) -> io::Result<()> {
+        let Some((spill, index, stream)) = &mut self.spill else {
+            return Ok(());
+        };
+        let (spill, index) = (*spill, *index);
+        let full = std::mem::take(&mut self.current);
+        // Delay only the first send. Leave a slot for the current part.
+        // The normal held-piece accounting covers the buffered prefix.
+        let gather = batch_list
+            && stream.writer.is_none()
+            && self.waiting.len() + 1 < spill.queue.min(LIST_FIRST_BATCH);
+        while !gather && let Some(&at) = self.waiting.front() {
+            let Piece::Held(bytes) =
+                std::mem::replace(&mut self.pieces[at], Piece::Held(Vec::new()))
+            else {
+                unreachable!("only held pieces wait");
+            };
+            match stream.send(spill, index, bytes, batch_list)? {
+                Ok(piece) => {
+                    self.pieces[at] = piece;
+                    self.waiting.pop_front();
+                    // Its buffer comes back to the stream.
+                    self.counted.release(spill.part);
+                    stream.buffers += 1;
+                    stream.counted.add(spill.part);
+                }
+                Err(bytes) => {
+                    self.pieces[at] = Piece::Held(bytes);
+                    break;
+                }
+            }
+        }
+        let sent = if !gather && self.waiting.is_empty() {
+            stream.send(spill, index, full, false)?
+        } else {
+            Err(full)
+        };
+        match sent {
+            Ok(piece) => self.pieces.push(piece),
+            Err(full) => {
+                self.waiting.push_back(self.pieces.len());
+                self.pieces.push(Piece::Held(full));
+                stream.buffers -= 1;
+                stream.counted.release(spill.part);
+                self.counted.add(spill.part);
+            }
+        }
+        Ok(())
+    }
+
+    /// End an encoded run at a deferred entry or at the end of a shard.
+    /// A short part alone need not start a spill writer.
+    fn end_piece(&mut self) -> io::Result<()> {
+        let Some((spill, _, stream)) = &mut self.spill else {
+            unreachable!("only disk captures have piece boundaries");
+        };
+        let spilling = stream.writer.is_some();
+        if self.current.is_empty() {
+            if self.current.capacity() > 0 {
+                stream.spare = Some(std::mem::take(&mut self.current));
+            }
+        } else if spilling || !self.waiting.is_empty() {
+            // A list may have filled several parts without starting a writer.
+            self.ship(false)?;
+        } else {
+            // Less than a part, and nothing spilled yet: kept in memory, as
+            // without a spill, rather than a writer started for it.
+            let mut rest = std::mem::take(&mut self.current);
+            rest.shrink_to_fit();
+            stream.buffers -= 1;
+            stream.counted.release(spill.part);
+            self.counted.add(rest.capacity());
+            self.pieces.push(Piece::Held(rest));
+        }
+        Ok(())
+    }
+
+    /// The part, and the count of what it holds in memory.
+    fn finish(mut self) -> io::Result<(EncodedPart, crate::memory_use::NotCounted)> {
+        if self.spill.is_none() {
+            let pieces = vec![Piece::Held(self.current)];
+            return Ok((EncodedPart { pieces }, self.counted));
+        }
+        self.end_piece()?;
+        Ok((
+            EncodedPart {
+                pieces: self.pieces,
+            },
+            self.counted,
+        ))
+    }
+}
+
+impl SpillingBuf<'_> {
+    /// What does not fit in `current`: it grows (no spill), or it is sent
+    /// and the rest goes into the next part.
+    #[inline(never)]
+    fn write_on(&mut self, mut data: &[u8]) -> io::Result<()> {
+        let Some((spill, _, stream)) = &mut self.spill else {
+            self.current.extend_from_slice(data);
+            let capacity = self.current.capacity();
+            if capacity != self.counted.bytes() {
+                self.counted.set(capacity);
+            }
+            return Ok(());
+        };
+        let part = spill.part;
+        if self.current.capacity() == 0 {
+            self.current = stream.buffer(spill);
+        }
+        loop {
+            let room = part.saturating_sub(self.current.len());
+            if data.len() <= room {
+                self.current.extend_from_slice(data);
+                return Ok(());
+            }
+            let (now, rest) = data.split_at(room);
+            self.current.extend_from_slice(now);
+            data = rest;
+            self.ship(self.batch_list)?;
+            if let Some((spill, _, stream)) = &mut self.spill {
+                self.current = stream.buffer(spill);
+            }
+        }
+    }
+}
+
+impl Write for SpillingBuf<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+
+    #[inline(always)]
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() <= self.current.capacity() - self.current.len() {
+            self.current.extend_from_slice(data);
+            return Ok(());
+        }
+        self.write_on(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A writer that counts what goes through it: the size of a plain image
+/// as it is written (`INFO persistence`).
+struct CountingWriter<W: Write> {
+    out: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.out.write(data)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.out.write_all(data)?;
+        self.bytes += data.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// One shard worker's part of the capture. It holds string entries and
+/// collections awaiting range encoding, copies the probabilistic values
+/// (see [`FrozenDb::sketches`]) and encodes the remaining values. It also
+/// records non-string expiries and tracks memory excluded from eviction.
+struct FrozenPart {
+    deferred: Vec<large_collection::Pending>,
+    strings: Vec<store::EntryRef>,
+    encoded: EncodedPart,
+    sketches: Vec<(Key, crate::sketch::Sketch)>,
+    timed: Vec<(Key, u64)>,
+    counted: crate::memory_use::NotCounted,
+    series_links: SeriesLinks,
+}
+
+/// What the held entries, copies and times to live of a part take, as the
+/// vectors that hold them.
+fn part_bytes(
+    strings: &Vec<store::EntryRef>,
+    sketches: &Vec<(Key, crate::sketch::Sketch)>,
+    timed: &Vec<(Key, u64)>,
+) -> usize {
+    strings.capacity() * std::mem::size_of::<store::EntryRef>()
+        + sketches.capacity() * std::mem::size_of::<(Key, crate::sketch::Sketch)>()
+        + timed.capacity() * std::mem::size_of::<(Key, u64)>()
+}
 
 #[derive(Default)]
 struct FrozenDb {
     /// One part per thread of the capture (see [`freeze`]).
     strings: Vec<Vec<store::EntryRef>>,
-    /// Complete KDB entries for every non-string key, likewise.
-    encoded: Vec<Vec<u8>>,
+    /// Complete KDB entries for every non-string key, likewise: for
+    /// `dump.kdb`, mostly in the capture threads' spill files (#825).
+    encoded: Vec<EncodedPart>,
     /// The probabilistic values, as copies that share their bytes with the
     /// store's (`sketch::bloom::LayerBytes`): taken in no time while writes
     /// are held, and laid out once they go on again. A write meanwhile
@@ -5118,137 +7193,266 @@ struct FrozenDb {
     timed: Vec<Vec<(Key, u64)>>,
 }
 
-impl FrozenDb {
-    /// What the capture of the database takes besides the entries it holds.
-    fn own_bytes(&self) -> usize {
-        let held = self.strings.iter().map(Vec::capacity).sum::<usize>()
-            * std::mem::size_of::<store::EntryRef>();
-        let encoded = self.encoded.iter().map(Vec::capacity).sum::<usize>();
-        let timed =
-            self.timed.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<(Key, u64)>();
-        held + encoded + timed
-    }
-}
-
 /// Capture the dataset. The caller is expected to hold the write gate
 /// (`write_gate::cut`) so that nothing changes underneath.
 pub fn freeze_dataset(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    freeze(store, index_store, false)
+    freeze(store, index_store, false, None, false)
 }
 
 /// [`freeze_dataset`] for `dump.kdb`: with the vector indexes' graphs, which
 /// a replica rebuilds but a restart should not have to.
+///
+/// What a capture thread lays out goes, [`SPILL_PART`] at a time, to a
+/// spill file in the working directory, the dump's (#825); in a unit test,
+/// the system's temporary directory.
 pub fn freeze_dataset_for_disk(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    freeze(store, index_store, true)
+    freeze(store, index_store, true, Some(&disk_spill()), false)
+}
+
+fn disk_spill() -> Spill {
+    Spill::new(if cfg!(test) {
+        std::env::temp_dir()
+    } else {
+        std::path::PathBuf::from(".")
+    })
+}
+
+/// Only a caller holding the write gate can move work past the shard lock.
+/// Borrow the actual cut so that it outlives the entire capture.
+pub(crate) fn freeze_disk_at_cut(
+    store: &crate::store::Store,
+    index_store: Option<&crate::vector::IndexStore>,
+    cut: Option<&crate::write_gate::CutGuard>,
+) -> std::io::Result<FrozenDataset> {
+    if cut.is_none() {
+        return freeze_dataset_for_disk(store, index_store);
+    }
+    freeze(store, index_store, true, Some(&disk_spill()), true)
 }
 
 fn freeze(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
     with_graphs: bool,
+    spill: Option<&Spill>,
+    exclusive: bool,
 ) -> std::io::Result<FrozenDataset> {
     // Writes are held for all of this, and it is a pass over every key: it
     // is spread over several threads, a run of shards each, and a key is
     // copied as the store keeps it (inline up to 24 bytes) rather than into
     // an allocation of its own. With ten million keys on a node it took
     // seconds on one thread, and grew with the keys.
-    let threads = std::thread::available_parallelism()
+    let threads = crate::cpus::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
+    freeze_with_threads(store, index_store, with_graphs, spill, threads, exclusive)
+}
+
+/// Smaller databases give all their shards to one capture worker.
+const PARALLEL_CAPTURE_MIN_KEYS: usize = 100_000;
+
+/// Join every worker, even on error. A peer can report cancellation
+/// before we join the worker whose I/O error caused it.
+fn join_capture_workers<T>(
+    handles: Vec<std::thread::ScopedJoinHandle<'_, io::Result<T>>>,
+    failed: &std::sync::atomic::AtomicBool,
+) -> io::Result<Vec<T>> {
+    let mut values = Vec::with_capacity(handles.len());
+    let mut error: Option<io::Error> = None;
+    for worker in handles {
+        match worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("capture worker panicked")))
+        {
+            Ok(value) => values.push(value),
+            Err(e) => {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                if error
+                    .as_ref()
+                    .is_none_or(|first| first.kind() == io::ErrorKind::Interrupted)
+                {
+                    error = Some(e);
+                }
+            }
+        }
+    }
+    match error {
+        Some(error) => Err(error),
+        None => Ok(values),
+    }
+}
+
+fn freeze_with_threads(
+    store: &crate::store::Store,
+    index_store: Option<&crate::vector::IndexStore>,
+    with_graphs: bool,
+    spill: Option<&Spill>,
+    threads: usize,
+    exclusive: bool,
+) -> io::Result<FrozenDataset> {
+    let split = exclusive && threads > 1 && spill.is_some();
+    let mut worker_times = Vec::with_capacity(threads);
     let mut dbs = Vec::with_capacity(store.len());
+    // What the capture lays out, counted as each thread makes it (#848).
+    let mut not_counted = crate::memory_use::NotCounted::default();
+    // One spill a capture thread, used by that thread of each database.
+    let mut spills: Vec<SpillStream> = match spill {
+        Some(_) => (0..threads).map(|_| SpillStream::default()).collect(),
+        None => Vec::new(),
+    };
+    // Set by a capture thread that fails: the others stop at their next
+    // shard, and writes are held only as long as it takes to find out.
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    // Read with writes held, before any series is captured.
+    let mut series_links = SeriesLinks::for_image();
     for db in store.iter() {
         let shards: Vec<_> = db.iter().collect();
         let keys: usize = shards.iter().map(|shard| read_lock!(shard).len()).sum();
-        let per = if keys < 100_000 {
+        // Only a cut makes this count stable. Keep the database (and its
+        // end marker) without starting a thread to scan empty shards.
+        if exclusive && keys == 0 {
+            dbs.push(FrozenDb::default());
+            continue;
+        }
+        let per = if keys < PARALLEL_CAPTURE_MIN_KEYS {
             shards.len().max(1)
         } else {
             shards.len().div_ceil(threads).max(1)
         };
-        let parts: Vec<std::io::Result<FrozenPart>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = shards
+        let failed = &failed;
+        let scanning = std::sync::atomic::AtomicUsize::new(shards.len().div_ceil(per));
+        let scanning = &scanning;
+        // Only two active shard workers can exchange a suffix. Larger
+        // teams and small databases retain the fixed shard runs.
+        let share = (split && threads == 2 && shards.len() > per)
+            .then(|| ShardShare::new(per, shards.len()));
+        let share = share.as_ref();
+        let mut streams = spills.iter_mut().enumerate();
+        let parts = std::thread::scope(|scope| {
+            let handles = shards
                 .chunks(per)
                 .map(|run| {
-                    scope.spawn(move || {
-                        let mut strings = Vec::new();
-                        let mut encoded = Vec::new();
-                        let mut sketches = Vec::new();
-                        let mut timed = Vec::new();
-                        for shard in run {
-                            let map = read_lock!(shard);
-                            strings.reserve(map.len());
-                            for entry in map.entries() {
-                                match entry.value() {
-                                    // Eight bytes and a count: no copy of
-                                    // the key, nor of the bytes, nor of
-                                    // its time to live.
-                                    ValueRef::String(_) => strings.push(entry.hold()),
-                                    ValueRef::Sketch(sketch) => {
-                                        let copy = sketch.read().clone();
-                                        sketches.push((Key::from(entry.key()), copy));
-                                        if let Some(at) = entry.expires() {
-                                            timed.push((Key::from(entry.key()), at));
-                                        }
-                                    }
-                                    other => {
-                                        write_kdb_entry(&mut encoded, entry.key(), other)?;
-                                        if let Some(at) = entry.expires() {
-                                            timed.push((Key::from(entry.key()), at));
-                                        }
-                                    }
-                                }
-                            }
+                    let out = spill
+                        .zip(streams.next())
+                        .map(|(spill, (slot, stream))| (spill, slot, stream));
+                    let share = share.map(|share| (share, shards.as_slice()));
+                    scope.spawn_released(move || {
+                        let started = std::time::Instant::now();
+                        let captured = capture_slot(
+                            run,
+                            out,
+                            failed,
+                            split.then_some((scanning, threads)),
+                            share,
+                        );
+                        if captured.is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        Ok((strings, encoded, sketches, timed))
+                        captured.map(|part| (part, started.elapsed()))
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(std::io::Error::other("capture thread panicked")))
-                })
-                .collect()
-        });
+            join_capture_workers(handles, failed)
+        })?;
         let mut frozen = FrozenDb::default();
-        for part in parts {
-            let (strings, encoded, sketches, timed) = part?;
-            frozen.strings.push(strings);
-            frozen.encoded.push(encoded);
-            frozen.sketches.push(sketches);
-            frozen.timed.push(timed);
+        // Charge each worker for its own run and any suffix it took.
+        if keys != 0 && parts.len() > worker_times.len() {
+            worker_times.resize(parts.len(), std::time::Duration::ZERO);
+        }
+        let mut runs = Vec::with_capacity(parts.len() + usize::from(share.is_some()));
+        let mut tail = None;
+        for (slot, ((part, stolen), elapsed)) in parts.into_iter().enumerate() {
+            if keys != 0 {
+                worker_times[slot] += elapsed;
+            }
+            runs.push(part);
+            if let Some(suffix) = stolen {
+                debug_assert!(tail.is_none());
+                tail = Some((1 - slot, suffix));
+            }
+        }
+        // The spill stream follows the worker. The bytes, strings, TTLs
+        // and deferred entries must instead follow the original shard order.
+        if let Some((owner, suffix)) = tail {
+            runs.insert(owner + 1, suffix);
+        }
+        let mut pending = Vec::new();
+        for (index, part) in runs.into_iter().enumerate() {
+            not_counted.absorb(part.counted);
+            series_links.join(part.series_links);
+            frozen.strings.push(part.strings);
+            if !part.deferred.is_empty() {
+                pending.push((index, part.deferred));
+            }
+            frozen.encoded.push(part.encoded);
+            frozen.sketches.push(part.sketches);
+            frozen.timed.push(part.timed);
+        }
+        if let Some(spill) = spill
+            && !pending.is_empty()
+        {
+            large_collection::finish(
+                pending,
+                &mut frozen.encoded,
+                spill,
+                &mut spills,
+                &mut worker_times,
+                &mut not_counted,
+                failed,
+            )?;
         }
         dbs.push(frozen);
+    }
+    for stream in &mut spills {
+        if let Some(spill) = spill {
+            stream.captured(spill);
+        }
     }
 
     // For a replica, schemas only: HNSW graphs are large and a replica
     // rebuilds them from the values it has just been sent.
-    let mut index_section = Vec::new();
+    let mut index_section = CapturedBuf::default();
     if with_graphs {
         write_kdb_index_sections(&mut index_section, index_store)?;
     } else {
         write_kdb_index_schemas_only(&mut index_section, index_store)?;
     }
-    let mut alias_section = Vec::new();
+    let mut alias_section = CapturedBuf::default();
     write_kdb_alias_section(&mut alias_section, index_store)?;
-    let mut language_section = Vec::new();
+    let mut language_section = CapturedBuf::default();
     write_kdb_language_section(&mut language_section, index_store)?;
     let functions = function_libraries();
-    let mut score_section = Vec::new();
+    let mut score_section = CapturedBuf::default();
+    let mut nofreqs_section = CapturedBuf::default();
+    let mut filter_section = CapturedBuf::default();
     write_kdb_score_section(&mut score_section, index_store)?;
-    let own = dbs.iter().map(FrozenDb::own_bytes).sum::<usize>()
-        + index_section.capacity()
-        + alias_section.capacity()
-        + language_section.capacity()
-        + functions.as_ref().map_or(0, |f| f.len())
-        + score_section.capacity();
+    write_kdb_nofreqs_section(&mut nofreqs_section, index_store)?;
+    write_kdb_filter_section(&mut filter_section, index_store)?;
+    // A copy of the numbers and of the pointers to the keys: the sorting
+    // and the writing come after writes go on.
+    let order_section = OrderCapture::take(index_store);
+    not_counted.add(order_section.bytes());
+    not_counted.add(functions.as_ref().map_or(0, |f| f.len()));
+    let mut settle = |section: CapturedBuf| {
+        let (bytes, counted) = section.finish();
+        not_counted.absorb(counted);
+        bytes
+    };
+    let index_section = settle(index_section);
+    let alias_section = settle(alias_section);
+    let language_section = settle(language_section);
+    let score_section = settle(score_section);
+    let nofreqs_section = settle(nofreqs_section);
+    let filter_section = settle(filter_section);
+    // Everything is laid out, and counted: a test reads memory here.
+    crate::aof::failpoint("snapshot-captured");
 
     Ok(FrozenDataset {
         dbs,
@@ -5257,7 +7461,187 @@ fn freeze(
         functions,
         language_section,
         score_section,
-        _not_counted: crate::memory_use::NotCounted::new(own),
+        nofreqs_section,
+        filter_section,
+        order_section,
+        not_counted,
+        spills,
+        worker_times,
+        series_links,
+    })
+}
+
+/// Two fixed runs, with at most one hand-off. A worker claims its next
+/// shard before locking it. An idle peer can take the last half of the
+/// unclaimed shards in one operation, never a shard already in progress.
+/// The range lock is never held across shard locks, encoding or I/O.
+struct ShardShare([parking_lot::Mutex<std::ops::Range<usize>>; 2]);
+
+impl ShardShare {
+    fn new(mid: usize, len: usize) -> Self {
+        Self([
+            parking_lot::Mutex::new(0..mid),
+            parking_lot::Mutex::new(mid..len),
+        ])
+    }
+
+    fn take_suffix(&self, slot: usize) -> std::ops::Range<usize> {
+        let mut range = self.0[1 - slot].lock();
+        let end = range.end;
+        range.end -= range.len().div_ceil(2);
+        range.end..end
+    }
+}
+
+/// A slot leaves the scan just once, even when it takes a second run.
+/// The two runs reuse one spill stream but keep separate output positions.
+fn capture_slot(
+    run: &[&store::Shard],
+    out: Option<(&Spill, usize, &mut SpillStream)>,
+    failed: &std::sync::atomic::AtomicBool,
+    team: Option<(&std::sync::atomic::AtomicUsize, usize)>,
+    share: Option<(&ShardShare, &[&store::Shard])>,
+) -> io::Result<(FrozenPart, Option<FrozenPart>)> {
+    let ((scanning, _), (spill, slot, stream)) = match (team, out) {
+        (Some(team), Some(out)) => (team, out),
+        (_, out) => return capture_run(run, out, failed, None, None).map(|part| (part, None)),
+    };
+    let mut part = capture_run(
+        run,
+        Some((spill, slot, stream)),
+        failed,
+        team,
+        share.map(|(ranges, _)| &ranges.0[slot]),
+    )?;
+    scanning.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    if part.deferred.len() > 1 {
+        large_collection::start_ready(
+            &mut part.deferred,
+            (spill, slot, stream),
+            scanning,
+            failed,
+            &mut part.counted,
+        )?;
+    }
+    if let Some((ranges, shards)) = share {
+        let tail = ranges.take_suffix(slot);
+        if !tail.is_empty() {
+            let suffix = capture_run(
+                &shards[tail],
+                Some((spill, slot, stream)),
+                failed,
+                team,
+                None,
+            )?;
+            return Ok((part, Some(suffix)));
+        }
+    }
+    Ok((part, None))
+}
+
+/// One capture thread's run of shards: [`freeze`]'s, with writes held.
+/// It stops at the next shard once another thread has failed (`failed`).
+fn capture_run(
+    run: &[&store::Shard],
+    spill: Option<(&Spill, usize, &mut SpillStream)>,
+    failed: &std::sync::atomic::AtomicBool,
+    team: Option<(&std::sync::atomic::AtomicUsize, usize)>,
+    remaining: Option<&parking_lot::Mutex<std::ops::Range<usize>>>,
+) -> std::io::Result<FrozenPart> {
+    let slots = team.map_or(1, |(_, slots)| slots);
+    let split = slots > 1;
+    // Sample once per run. Rounding up the shards per run can leave
+    // fewer runs than slots. With a slot free, start the writer right
+    // away even if every actual run is still scanning.
+    let all_slots_scanning = team.is_some_and(|(scanning, slots)| {
+        slots >= 4 && scanning.load(std::sync::atomic::Ordering::Relaxed) == slots
+    });
+    let mut deferred = Vec::new();
+    let mut strings = Vec::new();
+    let mut encoded = SpillingBuf::new(spill);
+    let mut sketches = Vec::new();
+    let mut timed = Vec::new();
+    let mut counted = crate::memory_use::NotCounted::default();
+    let mut series_links = SeriesLinks::default();
+    for shard in run {
+        if remaining.is_some_and(|range| range.lock().next().is_none()) {
+            break;
+        }
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "another capture thread failed",
+            ));
+        }
+        let map = read_lock!(shard);
+        strings.reserve(map.len());
+        // The strings' holds are all of a shard's keys at most: counted
+        // here, not for each key.
+        counted.set(part_bytes(&strings, &sketches, &timed));
+        for entry in map.entries() {
+            match entry.value() {
+                // Eight bytes and a count: no copy of the key, nor of the
+                // bytes, nor of its time to live.
+                ValueRef::String(_) => strings.push(entry.hold()),
+                // A sketch kept out of eviction is written as the values
+                // below are, with its mark.
+                ValueRef::Sketch(sketch) if !entry.blessed() => {
+                    let copy = sketch.read().clone();
+                    sketches.push((Key::from(entry.key()), copy));
+                    if let Some(at) = entry.expires() {
+                        timed.push((Key::from(entry.key()), at));
+                    }
+                    counted.set(part_bytes(&strings, &sketches, &timed));
+                }
+                other => {
+                    if split && let ValueRef::SortedSet(zset) = other {
+                        large_collection::sorted_set(
+                            &entry,
+                            &zset.read(),
+                            &mut encoded,
+                            &mut deferred,
+                        )?;
+                    } else if split && let ValueRef::List(list) = other {
+                        let guard = list.read();
+                        encoded.batch_list = all_slots_scanning && guard.is_packed();
+                        large_collection::list(
+                            &entry,
+                            &guard,
+                            &mut encoded,
+                            &mut deferred,
+                            slots,
+                            failed,
+                        )?;
+                        encoded.batch_list = false;
+                    } else if split && let ValueRef::Hash(hash) = other {
+                        large_collection::hash(&entry, &hash.read(), &mut encoded, &mut deferred)?;
+                    } else {
+                        write_kdb_entry_noting(
+                            &mut encoded,
+                            entry.key(),
+                            other,
+                            entry.blessed(),
+                            &mut series_links,
+                        )?;
+                    }
+                    if let Some(at) = entry.expires() {
+                        timed.push((Key::from(entry.key()), at));
+                        counted.set(part_bytes(&strings, &sketches, &timed));
+                    }
+                }
+            }
+        }
+    }
+    let (encoded, encoded_counted) = encoded.finish()?;
+    counted.absorb(encoded_counted);
+    Ok(FrozenPart {
+        deferred,
+        strings,
+        encoded,
+        sketches,
+        timed,
+        counted,
+        series_links,
     })
 }
 
@@ -5280,6 +7664,22 @@ impl FrozenDataset {
     /// against `maxmemory` while the second part lives: a full sync's or a
     /// backup's image, which deleting keys does not give back (#284).
     pub fn into_image(self) -> std::io::Result<(Vec<u8>, crate::memory_use::NotCounted)> {
+        self.into_image_as(false)
+    }
+
+    /// [`Self::into_image`], compressed if `compressed` is set (#879). A
+    /// compressed image is compressed as it is laid out: the image whole is
+    /// never in memory, only what it compresses to, counted as it grows.
+    pub fn into_image_as(
+        self,
+        compressed: bool,
+    ) -> std::io::Result<(Vec<u8>, crate::memory_use::NotCounted)> {
+        if compressed {
+            let mut writer = blocks::BlockWriter::new(CapturedBuf::default())?;
+            self.write_to(&mut writer)?;
+            let (_, _, out) = writer.finish()?;
+            return Ok(out.finish());
+        }
         let strings_bytes: usize = self
             .dbs
             .iter()
@@ -5290,7 +7690,7 @@ impl FrozenDataset {
             .dbs
             .iter()
             .flat_map(|db| db.encoded.iter())
-            .map(Vec::len)
+            .map(EncodedPart::len)
             .sum();
         let sketch_bytes: u64 = self
             .dbs
@@ -5302,7 +7702,8 @@ impl FrozenDataset {
         // had, and then the full sync or backup fails, not the process.
         let want = (16 + strings_bytes + encoded_bytes + self.index_section.len())
             .saturating_add(4 * self.dbs.len())
-            .saturating_add(usize::try_from(sketch_bytes).unwrap_or(usize::MAX));
+            .saturating_add(usize::try_from(sketch_bytes).unwrap_or(usize::MAX))
+            .saturating_add(self.series_links.section().map_or(0, |magic| magic.len()));
         let mut out = Vec::new();
         out.try_reserve_exact(want).map_err(|_| {
             std::io::Error::new(
@@ -5312,7 +7713,13 @@ impl FrozenDataset {
         })?;
         let mut not_counted = crate::memory_use::NotCounted::new(out.capacity());
         let before = out.capacity();
-        self.write_to(&mut out)?;
+        if let Err(e) = self.write_to(&mut out) {
+            // Freed first, and counted again after (see
+            // `EncodedPart::write_to`).
+            drop(out);
+            drop(not_counted);
+            return Err(e);
+        }
         // Grown past what was reckoned (the sections after the keys).
         not_counted.add(out.capacity().saturating_sub(before));
         Ok((out, not_counted))
@@ -5321,12 +7728,45 @@ impl FrozenDataset {
     /// Write the image to `path`, made durable, under that name. The image is
     /// written as it is laid out, not gathered in memory first: for a dump of
     /// the whole dataset that would be the dataset over again.
+    ///
+    /// Compressed with `rdbcompression yes` (#879; `no` is the default): on this
+    /// thread and the compression threads (see [`blocks::BlockWriter`]),
+    /// never the serving threads.
     pub fn write_file(self, path: &str) -> std::io::Result<()> {
+        let started = std::time::Instant::now();
         let raw = PacedFile::new(File::create(path)?);
         let mut file = BufWriter::with_capacity(1 << 20, raw);
-        self.write_to(&mut file)?;
+        let compressed = blocks::enabled();
+        let (image, written) = if compressed {
+            let mut writer = blocks::BlockWriter::new(&mut file)?;
+            self.write_to(&mut writer)?;
+            let (image, written, _) = writer.finish()?;
+            (image, written)
+        } else {
+            let mut counted = CountingWriter {
+                out: &mut file,
+                bytes: 0,
+            };
+            self.write_to(&mut counted)?;
+            (counted.bytes, counted.bytes)
+        };
         file.flush()?;
-        file.get_ref().sync_all()
+        file.get_ref().sync_all()?;
+        blocks::record_saved(image, written);
+        if compressed {
+            log_info!(
+                "Snapshot written: {image} bytes of image in {written} bytes, compressed {:.2}x \
+                 (rdbcompression yes), in {} ms",
+                image as f64 / written.max(1) as f64,
+                started.elapsed().as_millis()
+            );
+        } else {
+            log_info!(
+                "Snapshot written: {image} bytes, not compressed (rdbcompression no), in {} ms",
+                started.elapsed().as_millis()
+            );
+        }
+        Ok(())
     }
 
     fn write_to(mut self, out: &mut impl Write) -> std::io::Result<()> {
@@ -5339,30 +7779,51 @@ impl FrozenDataset {
         // that a key written over or deleted since the capture is freed
         // then, not when the whole image is (#284).
         let mut timed_strings: Vec<Vec<(Key, u64)>> = Vec::with_capacity(self.dbs.len());
+        // What a spilled piece is read back into, [`SPILL_PART`] at most.
+        let mut spills = std::mem::take(&mut self.spills);
+        let mut read = Vec::new();
         for db in &mut self.dbs {
             let mut timed = Vec::new();
+            // What `timed` takes, counted as it grows: it is made here
+            // (#848), and freed with the capture.
+            let mut timed_counted = 0usize;
             for part in std::mem::take(&mut db.strings) {
+                let held = part.capacity() * std::mem::size_of::<store::EntryRef>();
                 for entry in part {
                     write_key(out, entry.key())?;
+                    if entry.blessed() {
+                        out.write_all(&[TAG_BLESSED])?;
+                    }
                     out.write_all(&[TAG_STRING])?;
                     write_bytes(out, frozen_string(&entry))?;
                     if let Some(at) = entry.expires() {
                         timed.push((Key::from(entry.key()), at));
+                        let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
+                        if now != timed_counted {
+                            self.not_counted.add(now - timed_counted);
+                            timed_counted = now;
+                        }
                     }
                 }
+                // The holds' vector is freed here: no longer counted.
+                self.not_counted.release(held);
             }
             timed_strings.push(timed);
-            for encoded in &db.encoded {
-                out.write_all(encoded)?;
+            // Each piece held in memory goes as soon as it is written, and
+            // each spilled one's blocks (#825).
+            for encoded in std::mem::take(&mut db.encoded) {
+                encoded.write_to(out, &mut spills, &mut self.not_counted, &mut read)?;
             }
             // Each copy goes as soon as it is written, as each string's
             // hold does.
             for part in std::mem::take(&mut db.sketches) {
+                let copies = part.capacity() * std::mem::size_of::<(Key, crate::sketch::Sketch)>();
                 for (key, sketch) in part {
                     write_key(out, key.as_bytes())?;
                     out.write_all(&[crate::sketch::TAG_SKETCH])?;
                     crate::sketch::write_kdb(out, &sketch)?;
                 }
+                self.not_counted.release(copies);
             }
             write_kdb_db_end(out)?;
         }
@@ -5376,7 +7837,13 @@ impl FrozenDataset {
         out.write_all(&self.index_section)?;
         out.write_all(&self.alias_section)?;
         out.write_all(&self.language_section)?;
-        out.write_all(&self.score_section)
+        out.write_all(&self.score_section)?;
+        out.write_all(&self.nofreqs_section)?;
+        out.write_all(&self.filter_section)?;
+        let held = self.order_section.bytes();
+        std::mem::take(&mut self.order_section).write(out, &mut self.not_counted)?;
+        self.not_counted.release(held);
+        self.series_links.write_section(out)
     }
 }
 
@@ -5443,21 +7910,21 @@ const DUMP_VERSION: [u8; 2] = [0x0a, 0x00];
 thread_local! {
     /// Set while [`dump_payload`] writes: a time series is written without
     /// its compaction rules and source.
-    static WITHOUT_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_DUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// [`WITHOUT_LINKS`], while this lives.
-struct WithoutLinks(bool);
+/// [`IN_DUMP`], while this lives.
+struct InDump(bool);
 
-impl WithoutLinks {
+impl InDump {
     fn begin() -> Self {
-        WithoutLinks(WITHOUT_LINKS.replace(true))
+        InDump(IN_DUMP.replace(true))
     }
 }
 
-impl Drop for WithoutLinks {
+impl Drop for InDump {
     fn drop(&mut self) {
-        WITHOUT_LINKS.set(self.0);
+        IN_DUMP.set(self.0);
     }
 }
 
@@ -5479,7 +7946,9 @@ pub fn dump_payload(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     // while the payload is laid out and its CRC taken.
     if let KiviDBValue::Sketch(sketch) = value {
         let copy = sketch.read().clone();
-        return crate::sketch::redis_module::dump_payload(&copy);
+        if crate::sketch::redis_module::dumps_as_redis(&copy) {
+            return crate::sketch::redis_module::dump_payload(&copy);
+        }
     }
     // A time series goes without its links to other series, its compaction
     // rules and the series it is a compaction of, as RedisTimeSeries leaves
@@ -5488,7 +7957,14 @@ pub fn dump_payload(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     // with them, a series fed a compaction that had a source of its own
     // (#593). Its samples, settings and labels go. An atomic slot migration
     // sends the rules among the keys it moves as `TS.CREATERULE`s.
-    let _without = WithoutLinks::begin();
+    //
+    // A vector set goes as a snapshot writes it: an f32 one as 1.2 wrote
+    // it, so a 1.2 node restores it (a slot migration in a rolling upgrade),
+    // and a `NOQUANT` one loses that choice, as through a reload.
+    //
+    // These payloads are KiviDB's own: Redis writes vector sets and series
+    // as module values, which neither side reads from the other.
+    let _in_dump = InDump::begin();
     let mut out = Vec::new();
     if serialize_value(value, &mut out).is_err() {
         out.clear();
@@ -5501,12 +7977,6 @@ pub fn dump_payload(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
 }
-
-/// The newest Redis RDB version whose `DUMP` payloads `RESTORE` reads: the
-/// one Redis 8.10 writes. Redis refuses a payload from a newer version than
-/// its own, as this does, since a newer one may hold encodings it cannot
-/// read. Valkey 9's, RDB 80, are read too (see `rdb_dialect`).
-const REDIS_DUMP_VERSION_MAX: u16 = rdb_dialect::REDIS_RDB_VERSION_MAX;
 
 /// Parse a `DUMP` payload back into a value. `None` if the payload is
 /// truncated, fails its checksum, or does not decode.
@@ -5531,15 +8001,33 @@ pub enum RestoreError {
     VersionOrChecksum,
     /// The trailer is, and what it seals is not a value.
     BadData,
+    /// The trailer is, and what it seals is a value of a type, or in an
+    /// encoding, that KiviDB does not hold: why, in words.
+    Unsupported(String),
 }
 
 impl RestoreError {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> std::borrow::Cow<'static, str> {
         match self {
-            RestoreError::VersionOrChecksum => "ERR DUMP payload version or checksum are wrong",
-            RestoreError::BadData => "ERR Bad data format",
+            RestoreError::VersionOrChecksum => {
+                "ERR DUMP payload version or checksum are wrong".into()
+            }
+            RestoreError::BadData => "ERR Bad data format".into(),
+            RestoreError::Unsupported(why) => format!("ERR Bad data format: {why}").into(),
         }
     }
+}
+
+/// Whether a `DUMP` payload may hold a probabilistic value: one whose value
+/// is a module's in Redis's encoding (`RDB_TYPE_MODULE_2`), or a sketch in
+/// KiviDB's; or a Redis 8.12 bitmap, which takes its whole length here.
+/// Only those are asked what they allocate before a `RESTORE` runs
+/// (`sketch::room`).
+pub fn payload_may_hold_sketch(payload: &[u8]) -> bool {
+    matches!(
+        payload.first(),
+        Some(&7) | Some(&crate::sketch::TAG_SKETCH) | Some(&33)
+    )
 }
 
 pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreError> {
@@ -5557,6 +8045,16 @@ pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreErr
     if let Some(dialect) = rdb_dialect::of_dump_version(version)
         && sealed
     {
+        // A Redis 8.12 bitmap longer than a KiviDB string is refused saying
+        // so.
+        if dialect == rdb_dialect::Dialect::Redis
+            && let Some(&type_id) = data.first()
+            && !rdb_extensions::is_dragonfly_type(version, type_id)
+            && let Some(why) =
+                rdb_812::refuse_payload(data).or_else(|| rdb_812::refuse_type(type_id, version))
+        {
+            return Err(RestoreError::Unsupported(why));
+        }
         return restore_redis_payload(data, dialect, version).ok_or(RestoreError::BadData);
     }
     Err(RestoreError::VersionOrChecksum)
@@ -5666,33 +8164,32 @@ pub fn serialize_value(value: &KiviDBValue, out: &mut Vec<u8>) -> std::io::Resul
             let inner = arc.read();
             out.write_all(&(inner.len() as u32).to_le_bytes())?;
             for item in inner.iter() {
-                write_bytes_vec(out, item)?;
+                write_bytes_vec(out, &item)?;
             }
         }
         KiviDBValue::Hash(arc) => {
             out.write_all(&[TAG_HASH])?;
-            let inner = arc.read();
-            out.write_all(&(inner.len() as u32).to_le_bytes())?;
-            for (field, val) in inner.iter() {
-                write_bytes_vec(out, field.as_bytes())?;
-                write_bytes_vec(out, val)?;
-            }
+            write_hash_fields(out, &arc.read())?;
         }
         KiviDBValue::Set(arc) => {
             out.write_all(&[TAG_SET])?;
             let inner = arc.read();
             out.write_all(&(inner.len() as u32).to_le_bytes())?;
-            for member in inner.iter() {
-                write_bytes_vec(out, member)?;
-            }
+            let mut written = Ok(());
+            inner.for_each(|member| {
+                if written.is_ok() {
+                    written = write_bytes_vec(out, member);
+                }
+            });
+            written?;
         }
         KiviDBValue::SortedSet(arc) => {
             out.write_all(&[TAG_SORTEDSET])?;
             let inner = arc.read();
-            out.write_all(&(inner.members.len() as u32).to_le_bytes())?;
-            for (score, member) in inner.by_score.keys() {
-                write_bytes_vec(out, member)?;
-                out.write_all(&score.0.to_bits().to_le_bytes())?;
+            out.write_all(&(inner.len() as u32).to_le_bytes())?;
+            for (member, score) in inner.iter() {
+                write_bytes_vec(out, &member)?;
+                out.write_all(&score.to_bits().to_le_bytes())?;
             }
         }
         KiviDBValue::Stream(arc) => {
@@ -5703,12 +8200,12 @@ pub fn serialize_value(value: &KiviDBValue, out: &mut Vec<u8>) -> std::io::Resul
             let s = arc.read().to_string();
             write_bytes_vec(out, s.as_bytes())?;
         }
+        // No compact encoding: `dump_payload` writes these as a one-entry
+        // KDB image, in the snapshot's encoding.
         KiviDBValue::TimeSeries(_) | KiviDBValue::VectorSet(_) => {
-            // TimeSeries and VectorSet are not portable across instances —
-            // return an error so DUMP clearly signals this.
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "DUMP not supported for TimeSeries and VectorSet keys",
+                "time series and vector sets have no compact encoding",
             ));
         }
         // `dump_payload` writes these itself, in Redis's format.
@@ -5719,9 +8216,7 @@ pub fn serialize_value(value: &KiviDBValue, out: &mut Vec<u8>) -> std::io::Resul
             ));
         }
         KiviDBValue::Array(arc) => {
-            // Unlike TimeSeries/VectorSet above, an array has no instance-local
-            // state (no index handles, no label registry) — it's a plain sparse
-            // map plus two scalars, so it round-trips through DUMP/RESTORE.
+            // A plain sparse map plus two scalars.
             out.write_all(&[TAG_ARRAY])?;
             let inner = arc.read();
             out.write_all(&(inner.entries.len() as u32).to_le_bytes())?;
@@ -5735,17 +8230,14 @@ pub fn serialize_value(value: &KiviDBValue, out: &mut Vec<u8>) -> std::io::Resul
         KiviDBValue::HashEx(arc) => {
             out.write_all(&[TAG_HASH_EX])?;
             let inner = arc.read();
-            out.write_all(&(inner.fields.len() as u32).to_le_bytes())?;
-            for (field, val) in inner.fields.iter() {
-                write_bytes_vec(out, field.as_bytes())?;
-                write_bytes_vec(out, val)?;
-            }
+            write_hash_fields(out, &inner.fields)?;
             out.write_all(&(inner.expiries.len() as u32).to_le_bytes())?;
             for (field, at) in inner.expiries.iter() {
-                write_bytes_vec(out, field.as_bytes())?;
+                write_bytes_vec(out, &crate::hash_fields::saved_name(field))?;
                 out.write_all(&at.to_le_bytes())?;
             }
         }
+        KiviDBValue::SetEx(arc) => write_set_ex(out, &arc.read())?,
     }
     Ok(())
 }
@@ -5777,13 +8269,15 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             }
             let count = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
             let mut pos = 4usize;
-            let mut deque = VecDeque::new();
+            let mut list = ListValues::builder(hint(count));
             for _ in 0..count {
                 let (bytes, next) = read_bytes_slice(payload, pos)?;
-                deque.push_back(Arc::from(bytes));
+                list.push_loaded(bytes).ok()?;
                 pos = next;
             }
-            Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(deque))))
+            Some(KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
+                list.finish(),
+            ))))
         }
         TAG_ARRAY => {
             if payload.len() < 4 {
@@ -5814,15 +8308,21 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             }
             let count = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
             let mut pos = 4usize;
-            let mut map = crate::types::HashFields::default();
+            // The payload's word for the count: a hint, no more (`hint`).
+            let mut map = crate::types::HashFields::with_capacity(hint(count));
+            let mut collisions = crate::hash_fields::Collisions::default();
             for _ in 0..count {
                 let (field_bytes, next) = read_bytes_slice(payload, pos)?;
-                let field = String::from_utf8(field_bytes.to_vec()).ok()?;
+                let field = crate::hash_fields::loaded_name(field_bytes)?;
                 let (val_bytes, next2) = read_bytes_slice(payload, next)?;
-                map.insert(field, Arc::from(val_bytes));
+                // Two spellings of one field: not a payload any writer makes.
+                let added = map.insert_loaded(&*field, val_bytes).ok()?;
+                if !collisions.allows(field_bytes, &field, added) {
+                    return None;
+                }
                 pos = next2;
             }
-            Some(KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(map))))
+            Some(KiviDBValue::Hash(crate::hash_fields::shared(map)))
         }
         TAG_SET => {
             if payload.len() < 4 {
@@ -5830,13 +8330,13 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             }
             let count = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
             let mut pos = 4usize;
-            let mut set = crate::member_set::MemberSet::new();
+            let mut set = crate::member_set::MemberSet::with_capacity(hint(count));
             for _ in 0..count {
                 let (bytes, next) = read_bytes_slice(payload, pos)?;
-                set.insert(Arc::from(bytes));
+                set.insert_loaded(bytes).ok()?;
                 pos = next;
             }
-            Some(KiviDBValue::Set(Arc::new(parking_lot::RwLock::new(set))))
+            Some(KiviDBValue::Set(crate::member_set::shared(set)))
         }
         TAG_SORTEDSET => {
             if payload.len() < 4 {
@@ -5844,7 +8344,7 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             }
             let count = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
             let mut pos = 4usize;
-            let mut ss = crate::types::SortedSetInner::new();
+            let mut ss = crate::types::SortedSetInner::loader(count);
             for _ in 0..count {
                 let (member_bytes, next) = read_bytes_slice(payload, pos)?;
                 if next + 8 > payload.len() {
@@ -5853,17 +8353,17 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
                 let score = zset_score(f64::from_bits(u64::from_le_bytes(
                     payload[next..next + 8].try_into().ok()?,
                 )))?;
-                ss.insert(Arc::from(member_bytes), score);
+                ss.push_loaded(member_bytes, score).ok()?;
                 pos = next + 8;
             }
-            Some(KiviDBValue::SortedSet(Arc::new(parking_lot::RwLock::new(
-                ss,
-            ))))
+            Some(KiviDBValue::SortedSet(crate::sorted_set::shared(
+                ss.finish(),
+            )))
         }
         TAG_JSON => {
             let (bytes, _) = read_bytes_slice(payload, 0)?;
             let s = std::str::from_utf8(bytes).ok()?;
-            let v: serde_json::Value = serde_json::from_str(s).ok()?;
+            let v: crate::json_tree::Value = serde_json::from_str(s).ok()?;
             if crate::commands::json::value_depth(&v) >= crate::commands::json::MAX_DEPTH {
                 return None;
             }
@@ -5879,12 +8379,18 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             }
             let count = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
             let mut pos = 4usize;
-            let mut map = crate::types::HashFields::default();
+            // The payload's word for the count: a hint, no more (`hint`).
+            let mut map = crate::types::HashFields::with_capacity(hint(count));
+            let mut collisions = crate::hash_fields::Collisions::default();
             for _ in 0..count {
                 let (field_bytes, next) = read_bytes_slice(payload, pos)?;
-                let field = String::from_utf8(field_bytes.to_vec()).ok()?;
+                let field = crate::hash_fields::loaded_name(field_bytes)?;
                 let (val_bytes, next2) = read_bytes_slice(payload, next)?;
-                map.insert(field, Arc::from(val_bytes));
+                // Two spellings of one field: not a payload any writer makes.
+                let added = map.insert_loaded(&*field, val_bytes).ok()?;
+                if !collisions.allows(field_bytes, &field, added) {
+                    return None;
+                }
                 pos = next2;
             }
             // Expiries
@@ -5896,7 +8402,7 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
             let mut exps = crate::types::Expiries::new();
             for _ in 0..exp_count {
                 let (field_bytes, next) = read_bytes_slice(payload, pos)?;
-                let field = String::from_utf8(field_bytes.to_vec()).ok()?;
+                let field = crate::hash_fields::loaded_name(field_bytes)?;
                 if next + 8 > payload.len() {
                     return None;
                 }
@@ -5910,17 +8416,22 @@ pub fn deserialize_value(data: &[u8]) -> Option<KiviDBValue> {
                 // was gone on a replica that restored it a moment later. It
                 // keeps its expiry either way: kept without one, it lived on
                 // for good (a field `MIGRATE` read just as it ran out).
-                if map.contains_key(&field) {
-                    exps.insert(field, abs_ms);
+                if map.contains_key(&*field) {
+                    exps.insert(&*field, abs_ms);
                 }
             }
             let inner = crate::types::HashInner {
                 fields: map,
                 expiries: exps,
             };
-            Some(KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(
-                inner,
-            ))))
+            Some(KiviDBValue::HashEx(crate::hash_fields::shared_ex(inner)))
+        }
+        // A member whose time is up is kept with its deadline, as a hash
+        // field is (see `TAG_HASH_EX` above).
+        TAG_SET_EX => {
+            let mut r = payload;
+            let inner = read_set_ex(&mut r, true).ok()?;
+            Some(KiviDBValue::SetEx(crate::member_set::shared_ex(inner)))
         }
         _ => None,
     }
@@ -6088,6 +8599,134 @@ mod stream_idmp_persistence_tests {
 mod dump_payload_tests {
     use super::*;
 
+    /// Every list loader refuses an element longer than a list holds
+    /// (`list_values::MAX_ELEMENT`, lowered here to 100 bytes) with an
+    /// error, and loads one at the limit.
+    #[test]
+    fn list_loaders_refuse_an_element_over_the_limit() {
+        crate::list_values::set_test_max_element(Some(100));
+        // An RDB string of `len` bytes (`len` below 16,384).
+        let rdb_string = |len: usize| {
+            let mut out = vec![0x40 | (len >> 8) as u8, len as u8];
+            out.resize(2 + len, b'e');
+            out
+        };
+        for len in [100, 101, 2_000] {
+            let fits = len <= 100;
+            // RDB_TYPE_LIST: a count, then each element.
+            let mut list = vec![2];
+            list.extend(rdb_string(10));
+            list.extend(rdb_string(len));
+            // RDB_TYPE_LIST_QUICKLIST_2: a count of nodes, each a container
+            // (1, a plain element) and its bytes.
+            let mut quicklist = vec![2, 1];
+            quicklist.extend(rdb_string(10));
+            quicklist.push(1);
+            quicklist.extend(rdb_string(len));
+            for (type_id, payload) in [(1u8, &list), (18, &quicklist)] {
+                let read = rdb_read_value(&mut &payload[..], type_id);
+                match read {
+                    Ok(Some(KiviDBValue::List(l))) if fits => {
+                        assert_eq!(l.read().len(), 2, "{type_id} {len}");
+                    }
+                    Err(e) if !fits => {
+                        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{type_id} {len}");
+                        assert!(e.to_string().contains("list element"), "{e}");
+                    }
+                    other => panic!("{type_id} {len}: {:?}", other.map(|v| v.is_some())),
+                }
+            }
+            // The native encoding (snapshots, `DUMP`).
+            let mut native = Vec::new();
+            crate::list_values::set_test_max_element(None);
+            let value: ListValues = [&b"a"[..], &vec![b'e'; len]].into_iter().collect();
+            serialize_value(
+                &KiviDBValue::List(Arc::new(parking_lot::RwLock::new(value))),
+                &mut native,
+            )
+            .unwrap();
+            crate::list_values::set_test_max_element(Some(100));
+            assert_eq!(deserialize_value(&native).is_some(), fits, "{len}");
+        }
+        crate::list_values::set_test_max_element(None);
+    }
+
+    /// A set whose members have deadlines is written under its own tag,
+    /// which a build without set member deadlines refuses ("unknown type
+    /// tag 18"), and comes back with each deadline, in a snapshot entry and
+    /// in a `DUMP` payload. Once no member has one it is written as a plain
+    /// set, which every build reads. A member past its time is dropped on
+    /// load, and kept where the stream removes it (`RESTORE`).
+    #[test]
+    fn a_set_with_member_deadlines_has_its_own_tag_and_comes_back_whole() {
+        let far = 4_102_444_800_000;
+        let mut inner = crate::types::SetInner::default();
+        for member in [&b"a"[..], b"b", b"c", b"old"] {
+            inner.members.insert_bytes(member);
+        }
+        inner.expiries.insert(b"b", far);
+        inner.expiries.insert(b"old", 1);
+        let value = KiviDBValue::SetEx(crate::member_set::shared_ex(inner.clone()));
+        let mut entry = Vec::new();
+        serialize_value(&value, &mut entry).unwrap();
+        assert_eq!(entry[0], TAG_SET_EX);
+        let deadlines = |value: Option<KiviDBValue>| match value {
+            Some(KiviDBValue::SetEx(set)) => {
+                let set = set.read();
+                let mut out: Vec<(Vec<u8>, Option<u64>)> = set
+                    .members
+                    .iter()
+                    .map(|m| {
+                        let m = m.to_vec();
+                        let at = set.deadline(&m);
+                        (m, at)
+                    })
+                    .collect();
+                out.sort();
+                out
+            }
+            other => panic!(
+                "not a set with deadlines: {:?}",
+                other.map(|v| v.type_name())
+            ),
+        };
+        let kept = vec![
+            (b"a".to_vec(), None),
+            (b"b".to_vec(), Some(far)),
+            (b"c".to_vec(), None),
+            (b"old".to_vec(), Some(1)),
+        ];
+        assert_eq!(deadlines(deserialize_value(&entry)), kept);
+        assert_eq!(
+            deadlines(restore_payload(&dump_payload(&value).unwrap())),
+            kept
+        );
+        // A snapshot entry read at startup: the member past its time is
+        // left out.
+        let loaded = read_set_ex(&mut &entry[1..], false).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.deadline(b"b"), Some(far));
+        assert!(!loaded.members.contains(b"old"));
+        // A deadline for a member the set does not have is refused.
+        let mut stray = entry.clone();
+        let at = stray.windows(3).rposition(|w| w == b"old").unwrap();
+        stray[at..at + 3].copy_from_slice(b"new");
+        assert!(deserialize_value(&stray).is_none());
+        // No deadlines left: a plain set.
+        inner.expiries.clear();
+        let mut plain = Vec::new();
+        serialize_value(
+            &KiviDBValue::SetEx(crate::member_set::shared_ex(inner)),
+            &mut plain,
+        )
+        .unwrap();
+        assert_eq!(plain[0], TAG_SET);
+        assert!(matches!(
+            deserialize_value(&plain),
+            Some(KiviDBValue::Set(set)) if set.read().len() == 4
+        ));
+    }
+
     #[test]
     fn every_type_round_trips_including_the_ones_dump_used_to_refuse() {
         let string = KiviDBValue::String(SharedBytes::from(&b"hello"[..]));
@@ -6099,7 +8738,7 @@ mod dump_payload_tests {
         vs.entries.insert(
             "a".into(),
             VSetEntry {
-                vector: vec![1.0, 2.0].into(),
+                vector: Some(vec![1.0, 2.0].into()),
                 attrs: None,
             },
         );
@@ -6127,6 +8766,195 @@ mod dump_payload_tests {
                 assert_eq!(ts.labels.get("k").map(String::as_str), Some("v"));
             }
             _ => panic!("expected a time series"),
+        }
+    }
+
+    /// A set of `quant` with a few elements, one with attributes.
+    fn vset(quant: crate::vector::quant::Quant, chosen: bool) -> VectorSetInner {
+        use crate::vector::quant::StoredVector;
+        let dim = 70;
+        let mut vs = VectorSetInner::with_metric(dim, crate::vector::DistanceMetric::L2);
+        vs.quant = quant;
+        vs.quant_chosen = chosen;
+        for n in 0..5u8 {
+            let v: Vec<f32> = (0..dim)
+                .map(|i| ((i * 7 + n as usize * 13) % 11) as f32 - 5.0)
+                .collect();
+            vs.entries.insert(
+                crate::key_bytes::KeyBytes::from(&[b'e', n, 0xff][..]),
+                VSetEntry {
+                    vector: Some(StoredVector::quantize(quant, v).unwrap()),
+                    attrs: (n == 3).then(|| r#"{"n":3}"#.into()),
+                },
+            );
+        }
+        vs
+    }
+
+    /// `b` is `a` restored: the same but for an f32 set's choice, which is
+    /// not kept, as through a reload.
+    fn assert_same_vset(a: &VectorSetInner, b: &VectorSetInner) {
+        use crate::vector::quant::Quant;
+        assert_eq!(a.dim, b.dim);
+        assert_eq!(a.metric, b.metric);
+        assert_eq!(a.quant, b.quant);
+        assert_eq!(b.quant_chosen, a.quant != Quant::F32);
+        assert_eq!(a.entries.len(), b.entries.len());
+        for (name, entry) in &a.entries {
+            let other = &b.entries[name];
+            assert_eq!(entry.vector, other.vector, "{name:?}");
+            assert_eq!(entry.attrs, other.attrs, "{name:?}");
+        }
+    }
+
+    /// Every quantization through `DUMP` and `RESTORE`: each element's
+    /// stored vector bit for bit (#722).
+    #[test]
+    fn a_dump_keeps_every_vector_set_whole() {
+        use crate::vector::quant::Quant;
+        for (quant, chosen) in [
+            (Quant::F32, false),
+            (Quant::F32, true),
+            (Quant::Q8, true),
+            (Quant::Bin, true),
+        ] {
+            let want = vset(quant, chosen);
+            let payload = dump_payload(&KiviDBValue::VectorSet(Arc::new(
+                parking_lot::RwLock::new(want.clone()),
+            )))
+            .unwrap();
+            match restore_payload_checked(&payload) {
+                Ok(KiviDBValue::VectorSet(arc)) => assert_same_vset(&want, &arc.read()),
+                other => panic!("{quant:?}: {:?}", other.map(|v| v.type_name())),
+            }
+        }
+    }
+
+    /// A `DUMP` writes a set as a snapshot does: an f32 one, `NOQUANT`
+    /// too, as 1.2 wrote it, so a 1.2 node restores it.
+    #[test]
+    fn a_dump_writes_f32_sets_as_1_2_did() {
+        use crate::vector::quant::Quant;
+        let tag_of = |vs: VectorSetInner| {
+            let value = KiviDBValue::VectorSet(Arc::new(parking_lot::RwLock::new(vs)));
+            let image = image(&value);
+            let dumped = dump_payload(&value).unwrap();
+            let at = |bytes: &[u8]| {
+                bytes
+                    .windows(5)
+                    .position(|w| w[1..] == 70u32.to_le_bytes())
+                    .map(|i| bytes[i])
+            };
+            (at(&image), at(&dumped))
+        };
+        let (legacy, v2) = (Some(TAG_VECTORSET), Some(TAG_VECTORSET_V2));
+        assert_eq!(tag_of(vset(Quant::F32, false)), (legacy, legacy));
+        assert_eq!(tag_of(vset(Quant::F32, true)), (legacy, legacy));
+        assert_eq!(tag_of(vset(Quant::Bin, true)), (v2, v2));
+        assert_eq!(tag_of(vset(Quant::Q8, true)), (v2, v2));
+    }
+
+    /// A series' samples and settings through `DUMP` and `RESTORE`, field by
+    /// field; its links to other series are left out (#593).
+    #[test]
+    fn a_dump_keeps_a_series_whole_but_its_links() {
+        let mut want = TsInner::new();
+        for (at, value) in [(1000, 21.5), (2000, -3.25), (3000, f64::MAX)] {
+            want.samples.insert(at, value);
+        }
+        want.last_ts = Some(3000);
+        want.retention = 86_400_000;
+        want.chunk_size = 256;
+        want.duplicate_policy = crate::types::DuplicatePolicy::Min;
+        want.labels.insert("room".into(), "kitchen".into());
+        want.labels.insert("floor".into(), "2".into());
+        let mut linked = want.clone();
+        linked.rules.push(crate::types::CompactionRule {
+            dest_key: "d".into(),
+            aggregation: crate::types::TsAggregation::Avg,
+            bucket_duration: 60_000,
+            align_timestamp: 5,
+        });
+        linked.source = Some("s".into());
+        let payload = dump_payload(&KiviDBValue::TimeSeries(Arc::new(
+            parking_lot::RwLock::new(linked),
+        )))
+        .unwrap();
+        let Ok(KiviDBValue::TimeSeries(arc)) = restore_payload_checked(&payload) else {
+            panic!("expected a time series");
+        };
+        let got = arc.read();
+        assert_eq!(got.samples, want.samples);
+        assert_eq!(got.last_ts, want.last_ts);
+        assert_eq!(got.retention, want.retention);
+        assert_eq!(got.chunk_size, want.chunk_size);
+        assert_eq!(got.duplicate_policy, want.duplicate_policy);
+        assert_eq!(got.labels, want.labels);
+        assert!(got.rules.is_empty());
+        assert_eq!(got.source, None);
+    }
+
+    /// `payload`'s value with `edit` applied, sealed again.
+    fn resealed(payload: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut data = payload[..payload.len() - 10].to_vec();
+        edit(&mut data);
+        let crc = crc64_digest(&data);
+        data.extend_from_slice(&DUMP_VERSION);
+        data.extend_from_slice(&crc.to_le_bytes());
+        data
+    }
+
+    /// A payload this version cannot read — a type or quantization from a
+    /// newer one, or one cut short — is refused as bad data, never read in
+    /// part; one whose checksum fails, as such.
+    #[test]
+    fn a_payload_from_a_newer_version_or_cut_short_is_refused() {
+        use crate::vector::quant::Quant;
+        let value =
+            KiviDBValue::VectorSet(Arc::new(parking_lot::RwLock::new(vset(Quant::Q8, true))));
+        let payload = dump_payload(&value).unwrap();
+        // The set's tag, then its dimension, metric and quantization.
+        let tag = payload
+            .windows(7)
+            .position(|w| w[0] == TAG_VECTORSET_V2 && w[1..5] == 70u32.to_le_bytes())
+            .unwrap();
+        let unknown_type = resealed(&payload, |d| d[tag] = 0xee);
+        let unknown_quant = resealed(&payload, |d| d[tag + 6] = 0xee);
+        let cut = resealed(&payload, |d| d.truncate(d.len() - 20));
+        let extended = resealed(&payload, |d| d.push(0));
+        for (what, bad) in [
+            ("type", unknown_type),
+            ("quantization", unknown_quant),
+            ("cut", cut),
+            ("extended", extended),
+        ] {
+            assert_eq!(
+                restore_payload_checked(&bad).err(),
+                Some(RestoreError::BadData),
+                "{what}"
+            );
+        }
+        let mut flipped = payload.clone();
+        flipped[tag + 10] ^= 1;
+        assert_eq!(
+            restore_payload_checked(&flipped).err(),
+            Some(RestoreError::VersionOrChecksum)
+        );
+        let short = &payload[..payload.len() - 1];
+        assert_eq!(
+            restore_payload_checked(short).err(),
+            Some(RestoreError::VersionOrChecksum)
+        );
+    }
+
+    /// A series' payload cut anywhere is refused.
+    #[test]
+    fn a_series_payload_cut_anywhere_is_refused() {
+        let payload = dump_payload(&linked_series()).unwrap();
+        let data_len = payload.len() - 10;
+        for keep in 0..data_len {
+            let bad = resealed(&payload, |d| d.truncate(keep));
+            assert!(restore_payload_checked(&bad).is_err(), "cut at {keep}");
         }
     }
 
@@ -6179,6 +9007,244 @@ mod dump_payload_tests {
             }
             _ => panic!("expected a time series"),
         }
+    }
+
+    #[test]
+    fn dump_restore_round_trip_preserves_ignore_settings() {
+        let mut ts = TsInner::new();
+        ts.samples.insert(100, 1.5);
+        ts.last_ts = Some(100);
+        ts.ignore_max_time_diff = 500;
+        ts.ignore_max_val_diff = 0.25;
+        let series = KiviDBValue::TimeSeries(Arc::new(parking_lot::RwLock::new(ts)));
+        let payload = dump_payload(&series).unwrap();
+        match restore_payload(&payload).unwrap() {
+            KiviDBValue::TimeSeries(arc) => {
+                let got = arc.read();
+                assert_eq!(got.ignore_max_time_diff, 500);
+                assert_eq!(got.ignore_max_val_diff, 0.25);
+                assert_eq!(got.samples.get(&100), Some(&1.5));
+            }
+            _ => panic!("expected a time series"),
+        }
+        let loaded = load_snapshot_from(&image(&series)[..]).unwrap();
+        match loaded.dbs[0].values().next().unwrap() {
+            KiviDBValue::TimeSeries(arc) => {
+                let got = arc.read();
+                assert_eq!(got.ignore_max_time_diff, 500);
+                assert_eq!(got.ignore_max_val_diff, 0.25);
+            }
+            _ => panic!("expected a time series"),
+        }
+    }
+
+    /// A series with links and `IGNORE` settings keeps all of them through
+    /// a snapshot, its source the empty key too; one with neither a source
+    /// nor rules keeps its settings. A value difference `IGNORE` refuses
+    /// (NaN, below 0) is refused in an image as well.
+    #[test]
+    fn a_snapshot_keeps_ignore_settings_beside_the_links() {
+        for source in [Some("lp:s"), Some(""), None] {
+            let series = linked_series();
+            if let KiviDBValue::TimeSeries(arc) = &series {
+                let mut ts = arc.write();
+                ts.source = source.map(str::to_string);
+                ts.ignore_max_time_diff = 7;
+                ts.ignore_max_val_diff = 0.5;
+            }
+            let bytes = image(&series);
+            let loaded = load_snapshot_from(&bytes[..]).unwrap();
+            let Some(KiviDBValue::TimeSeries(arc)) = loaded.dbs[0].values().next() else {
+                panic!("expected a time series");
+            };
+            let got = arc.read();
+            assert_eq!(got.source.as_deref(), source);
+            assert_eq!(got.rules.len(), 1);
+            assert_eq!(got.ignore_max_time_diff, 7);
+            assert_eq!(got.ignore_max_val_diff, 0.5);
+            assert_eq!(got.samples.get(&1), Some(&2.5));
+        }
+        for bad in [f64::NAN, -1.0] {
+            let mut ts = TsInner::new();
+            ts.samples.insert(1, 1.0);
+            ts.ignore_max_time_diff = 1;
+            ts.ignore_max_val_diff = bad;
+            let series = KiviDBValue::TimeSeries(Arc::new(parking_lot::RwLock::new(ts)));
+            assert!(load_snapshot_from(&image(&series)[..]).is_err(), "{bad}");
+        }
+    }
+
+    /// A series with `rules` (destination, aggregation) and `source`.
+    fn series_with(rules: &[&str], source: Option<&str>) -> KiviDBValue {
+        let mut ts = TsInner::new();
+        ts.samples.insert(1000, 1.5);
+        ts.last_ts = Some(1000);
+        for dest in rules {
+            ts.rules.push(crate::types::CompactionRule {
+                dest_key: (*dest).into(),
+                aggregation: crate::types::TsAggregation::Avg,
+                bucket_duration: 60_000,
+                align_timestamp: 0,
+            });
+        }
+        ts.source = source.map(str::to_string);
+        KiviDBValue::TimeSeries(Arc::new(parking_lot::RwLock::new(ts)))
+    }
+
+    /// The source of series `key` in `loaded`'s first database.
+    fn source_of(loaded: &LoadedSnapshot, key: &str) -> Option<String> {
+        match loaded.dbs[0].get(key.as_bytes()) {
+            Some(KiviDBValue::TimeSeries(arc)) => arc.read().source.clone(),
+            other => panic!("{key}: not a series: {:?}", other.is_some()),
+        }
+    }
+
+    /// One database of `entries`, as entries are written, with no section.
+    fn image_of(entries: &[(&str, KiviDBValue)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_kdb_header(&mut out, 1).unwrap();
+        for (key, value) in entries {
+            write_kdb_entry(&mut out, *key, value.view()).unwrap();
+        }
+        write_kdb_db_end(&mut out).unwrap();
+        out
+    }
+
+    /// What loading `bytes` says of its links, and what it loads.
+    fn links_of(bytes: &[u8]) -> (LoadedSnapshot, TsLinks) {
+        let loaded = load_snapshot_from(bytes).unwrap();
+        let links = loaded.ts_links;
+        (loaded, links)
+    }
+
+    /// An image as 1.1 wrote it, rules on their sources and no series naming
+    /// its source, is undecided: a master links it, with its stream. The
+    /// reader itself links nothing.
+    #[test]
+    fn an_image_of_1_1_is_undecided() {
+        let bytes = image_of(&[
+            ("src", series_with(&["dst", "str", "none", "src"], None)),
+            ("dst", series_with(&["dst2"], None)),
+            ("dst2", series_with(&[], None)),
+            ("str", KiviDBValue::String(SharedBytes::from(&b"v"[..]))),
+        ]);
+        let (loaded, links) = links_of(&bytes);
+        assert_eq!(links, TsLinks::Undecided);
+        assert_eq!(source_of(&loaded, "dst"), None);
+        assert_eq!(source_of(&loaded, "dst2"), None);
+        match loaded.dbs[0].get(&b"src"[..]) {
+            Some(KiviDBValue::TimeSeries(arc)) => assert_eq!(arc.read().rules.len(), 4),
+            _ => panic!("expected a time series"),
+        }
+        // Nothing to decide without a rule.
+        let (_, links) = links_of(&image_of(&[("dst2", series_with(&[], None))]));
+        assert_eq!(links, TsLinks::AsWritten);
+    }
+
+    /// An image in which a series names its source has its links as
+    /// written: a rule whose destination names no source stays dead (#593).
+    #[test]
+    fn an_image_with_a_source_keeps_its_links_as_written() {
+        let bytes = image_of(&[
+            ("src", series_with(&["live", "dead"], None)),
+            ("live", series_with(&[], Some("src"))),
+            ("dead", series_with(&[], None)),
+        ]);
+        let (loaded, links) = links_of(&bytes);
+        assert_eq!(links, TsLinks::AsWritten);
+        assert_eq!(source_of(&loaded, "live").as_deref(), Some("src"));
+        assert_eq!(source_of(&loaded, "dead"), None);
+    }
+
+    /// Whether a series names its source is decided as the series are read,
+    /// before keys past their time go: an image whose one destination naming
+    /// its source has expired is as written, loaded where expired keys are
+    /// dropped (a master's `RESTORE`, a tool) or kept (a load under the AOF,
+    /// a replica).
+    #[test]
+    fn a_destination_past_its_time_still_counts_as_named() {
+        let mut bytes = image_of(&[
+            ("src", series_with(&["dst"], None)),
+            ("dst", series_with(&[], Some("src"))),
+        ]);
+        let expiries: HashMap<Key, u64> = [(Key::from(&b"dst"[..]), 1u64)].into_iter().collect();
+        write_kdb_expiry_maps(&mut bytes, &[expiries]).unwrap();
+        let (loaded, links) = links_of(&bytes);
+        assert_eq!(links, TsLinks::AsWritten);
+        assert!(!loaded.dbs[0].contains_key(&b"dst"[..]));
+        let held = crate::expiry::hold();
+        let (loaded, links) = links_of(&bytes);
+        drop(held);
+        assert_eq!(links, TsLinks::AsWritten);
+        assert_eq!(source_of(&loaded, "dst").as_deref(), Some("src"));
+    }
+
+    /// `entries`, one database, as `write_kdb_image` writes them and as a
+    /// capture of the keyspace (`SAVE`, a full sync) writes them.
+    fn written_both_ways(entries: Vec<(&str, KiviDBValue)>) -> (Vec<u8>, Vec<u8>) {
+        let map: HashMap<Key, KiviDBValue> = entries
+            .into_iter()
+            .map(|(k, v)| (Key::from(k.as_bytes()), v))
+            .collect();
+        let mut out = Vec::new();
+        write_kdb_image(&mut out, std::slice::from_ref(&map), None).unwrap();
+        let store = crate::store::new_store(1);
+        restore_into_store(vec![map], &store);
+        let captured = freeze_dataset(&store, None)
+            .unwrap()
+            .into_payload()
+            .unwrap();
+        (out, captured)
+    }
+
+    /// An image with rules and no series naming its source, all of its rules
+    /// dead, is written with the links section, and reads back as written;
+    /// one with a live link, or with no rules, is written without it, byte
+    /// for byte the image this release wrote before the section. So by
+    /// `write_kdb_image` and by a capture of the keyspace alike.
+    #[test]
+    fn an_image_of_dead_rules_alone_reads_back_as_written() {
+        let (dead, captured) = written_both_ways(vec![("src", series_with(&["dst"], None))]);
+        assert!(dead.ends_with(KDB_TS_LINKS_MAGIC));
+        assert_eq!(captured, dead);
+        assert_eq!(links_of(&dead).1, TsLinks::AsWritten);
+
+        for value in [series_with(&[], Some("src")), series_with(&[], None)] {
+            let (image, captured) = written_both_ways(vec![("dst", value.clone())]);
+            let mut want = image_of(&[("dst", value)]);
+            write_kdb_functions_section(&mut want, function_libraries().as_deref()).unwrap();
+            assert_eq!(image, want);
+            assert_eq!(captured, want);
+        }
+    }
+
+    /// An image begun while the node holds rules it has not linked ends with
+    /// the undecided section, by either writer, and reads back undecided:
+    /// with a series that names its source too (a rule made at runtime),
+    /// and with all its rules dead. Without rules it is written as before.
+    #[test]
+    fn an_image_begun_with_links_undecided_says_so() {
+        UNDECIDED_HERE.set(true);
+        let images = [
+            vec![("src", series_with(&["dst"], None))],
+            vec![
+                ("src", series_with(&["dst", "new"], None)),
+                ("new", series_with(&[], Some("src"))),
+            ],
+        ]
+        .map(written_both_ways);
+        let (plain, plain_captured) = written_both_ways(vec![("dst", series_with(&[], None))]);
+        UNDECIDED_HERE.set(false);
+        for (image, captured) in images {
+            assert!(image.ends_with(KDB_TS_UNDECIDED_MAGIC));
+            assert!(captured.ends_with(KDB_TS_UNDECIDED_MAGIC));
+            assert_eq!(links_of(&image).1, TsLinks::Undecided);
+            assert_eq!(links_of(&captured).1, TsLinks::Undecided);
+        }
+        let mut want = image_of(&[("dst", series_with(&[], None))]);
+        write_kdb_functions_section(&mut want, function_libraries().as_deref()).unwrap();
+        assert_eq!(plain, want);
+        assert_eq!(plain_captured, want);
     }
 
     /// A payload as 1.2.0's `DUMP` wrote a series with links: the image,
@@ -6246,7 +9312,7 @@ mod field_deadline_tests {
         let mut inner = crate::types::HashInner::new();
         for (i, at) in deadlines.iter().enumerate() {
             let field = format!("f{i}");
-            inner.fields.insert(field.clone(), Arc::from(&b"v"[..]));
+            inner.fields.insert_bytes(&field, b"v");
             inner.expiries.insert(field, *at);
         }
         KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(inner)))
@@ -6258,7 +9324,9 @@ mod field_deadline_tests {
             panic!("not a hash with field TTLs");
         };
         let hash = hash.read();
-        (0..n).map(|i| hash.expiries[&format!("f{i}")]).collect()
+        (0..n)
+            .map(|i| hash.expiries[format!("f{i}").as_str()])
+            .collect()
     }
 
     /// The bounds `field_deadline_ms` puts on a deadline a command gives.
@@ -6305,6 +9373,69 @@ mod field_deadline_tests {
         let _hold = crate::expiry::hold();
         let loaded = load_snapshot_from(&out[..]).unwrap();
         assert_eq!(read_back(&loaded.dbs[0][&b"h"[..]], want.len()), want);
+    }
+
+    /// A file or a payload whose hash names one field twice, in two
+    /// spellings (`é`, and U+F7C3 U+F7A9, which stands for the same two
+    /// bytes): refused, not loaded as one field where the count says two.
+    /// (A name repeated alike is set twice, as before: see
+    /// `a_payload_naming_a_field_twice_keeps_its_first_place_and_last_value`.)
+    #[test]
+    fn two_spellings_of_one_field_are_refused() {
+        let other = "\u{F7C3}\u{F7A9}".as_bytes();
+        let hash = |second: &[u8]| {
+            let mut fields = crate::types::HashFields::new();
+            fields.insert_bytes("\u{e9}", b"1");
+            fields.insert_bytes(second, b"2");
+            KiviDBValue::Hash(crate::hash_fields::shared(fields))
+        };
+        // Written with a stand-in of the same length, put back by hand.
+        let swap = |mut bytes: Vec<u8>| {
+            let at = bytes
+                .windows(6)
+                .position(|w| w == b"zzzzzz")
+                .expect("the stand-in");
+            bytes[at..at + 6].copy_from_slice(other);
+            bytes
+        };
+        let mut payload = Vec::new();
+        serialize_value(&hash(b"zzzzzz"), &mut payload).unwrap();
+        assert!(deserialize_value(&payload).is_some());
+        assert!(deserialize_value(&swap(payload)).is_none());
+        // Such a spelling alone (1.2.0 kept a name given to `HIMPORT` so) is
+        // read as before.
+        let mut alone = crate::types::HashFields::new();
+        alone.insert_bytes("zzzzzz", b"2");
+        let mut payload = Vec::new();
+        serialize_value(
+            &KiviDBValue::Hash(crate::hash_fields::shared(alone)),
+            &mut payload,
+        )
+        .unwrap();
+        let Some(KiviDBValue::Hash(read)) = deserialize_value(&swap(payload)) else {
+            panic!("refused");
+        };
+        assert_eq!(read.read().get_bytes("\u{e9}"), Some(&b"2"[..]));
+
+        let mut image = Vec::new();
+        write_kdb_header(&mut image, 1).unwrap();
+        write_kdb_entry(&mut image, "h", hash(b"zzzzzz").view()).unwrap();
+        write_kdb_db_end(&mut image).unwrap();
+        write_kdb_expiry_maps(&mut image, &[HashMap::<Key, u64>::new()]).unwrap();
+        assert!(load_snapshot_from(&image[..]).is_ok());
+        let err = load_snapshot_from(&swap(image)[..]).err().expect("refused");
+        assert!(err.to_string().contains("duplicate hash field"), "{err}");
+
+        // With field TTLs too.
+        let mut inner = crate::types::HashInner::new();
+        inner.fields.insert_bytes("\u{e9}", b"1");
+        inner.fields.insert_bytes("zzzzzz", b"2");
+        inner.expiries.insert("zzzzzz", 4_102_444_800_000);
+        let ex = KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(inner)));
+        let mut payload = Vec::new();
+        serialize_value(&ex, &mut payload).unwrap();
+        assert!(deserialize_value(&payload).is_some());
+        assert!(deserialize_value(&swap(payload)).is_none());
     }
 
     /// Bytes as 1.2.0 writes them: a KDB image and a `DUMP` payload of `h`,
@@ -6452,10 +9583,9 @@ mod expiry_section_tests {
     #[test]
     fn an_expired_hash_drops_its_key_expiry() {
         let mut hash = crate::types::HashInner::new();
-        hash.fields
-            .insert("field".to_string(), Arc::from(&b"value"[..]));
+        hash.fields.insert_bytes("field", b"value");
         hash.expiries
-            .insert("field".to_string(), crate::types::field_now() - 1_000);
+            .insert("field", crate::types::field_now() - 1_000);
         let db0 = HashMap::from([(
             Key::from("hxgone"),
             KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(hash))),
@@ -6478,10 +9608,10 @@ mod expiry_section_tests {
     fn a_past_field_is_kept_where_fields_are_held_and_by_restore() {
         let hash = || {
             let mut hash = crate::types::HashInner::new();
-            hash.fields.insert("gone".to_string(), Arc::from(&b"1"[..]));
-            hash.fields.insert("live".to_string(), Arc::from(&b"2"[..]));
+            hash.fields.insert_bytes("gone", b"1");
+            hash.fields.insert_bytes("live", b"2");
             hash.expiries
-                .insert("gone".to_string(), crate::types::field_now() - 1_000);
+                .insert("gone", crate::types::field_now() - 1_000);
             KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(hash)))
         };
         let fields_of = |value: &KiviDBValue| match value {
@@ -6490,7 +9620,12 @@ mod expiry_section_tests {
                 let mut f: Vec<(String, bool)> = h
                     .fields
                     .keys()
-                    .map(|k| (k.clone(), h.expiries.contains_key(k)))
+                    .map(|k| {
+                        (
+                            String::from_utf8(k.to_vec()).unwrap(),
+                            h.expiries.contains_key(k),
+                        )
+                    })
                     .collect();
                 f.sort();
                 f
@@ -6615,6 +9750,8 @@ mod field_option_tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         }
         .into_def();
         let expected: Vec<(String, FieldOptions)> = def
@@ -6637,6 +9774,8 @@ mod field_option_tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         }
         .into_def();
         store.write().insert("bare".into(), bare);
@@ -6674,6 +9813,175 @@ mod field_option_tests {
         assert_eq!(bare.stopwords, None);
     }
 
+    /// A GEO field (#1004) comes back as one, `AS` name and options too, and
+    /// an image that holds one is refused by a reader that does not know
+    /// GEO fields: every reader before them reads the type byte as TEXT,
+    /// then meets the marker as an option TEXT does not take. Here that
+    /// reading is made by turning the type byte into TEXT's.
+    #[test]
+    fn a_geo_field_survives_a_snapshot_and_older_readers_refuse_it() {
+        let mut geo = SchemaField {
+            name: "loc".into(),
+            field_type: FieldType::Geo,
+            options: FieldOptions::default(),
+        };
+        geo.options.alias = Some("where".into());
+        geo.options.sortable = true;
+        let plain = SchemaField {
+            name: "at".into(),
+            field_type: FieldType::Geo,
+            options: FieldOptions::default(),
+        };
+        let def = IndexSchema {
+            name: "places".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec![],
+            fields: vec![geo, plain],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        let store = crate::vector::new_index_store();
+        store.write().insert("places".into(), def);
+        let mut image = Vec::new();
+        write_kdb_image(
+            &mut image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+
+        let loaded = load_snapshot_from(image.as_slice()).unwrap();
+        let schema = &loaded.index_schemas[0];
+        for field in &schema.fields {
+            assert!(matches!(field.field_type, FieldType::Geo), "{}", field.name);
+        }
+        assert_eq!(schema.fields[0].options.alias.as_deref(), Some("where"));
+        assert!(schema.fields[0].options.sortable);
+        assert_eq!(schema.fields[1].options, FieldOptions::default());
+
+        // As a reader that does not know GEO fields reads it.
+        let mut older = image.clone();
+        for name in ["loc", "at"] {
+            let mut pattern = (name.len() as u32).to_le_bytes().to_vec();
+            pattern.extend_from_slice(name.as_bytes());
+            pattern.push(SCHEMA_FIELD_GEO);
+            let at = older
+                .windows(pattern.len())
+                .position(|w| w == pattern.as_slice())
+                .unwrap_or_else(|| panic!("no type byte for {name}"));
+            older[at + pattern.len() - 1] = SCHEMA_FIELD_TEXT;
+        }
+        let Err(refused) = load_snapshot_from(older.as_slice()) else {
+            panic!("an older reader loaded an image with a GEO field");
+        };
+        let refused = refused.to_string();
+        assert!(refused.contains("unknown option `GEO`"), "{refused}");
+
+        // And a GEO field's options without the marker are refused too.
+        let at = image
+            .windows(GEO_FIELD_MARKER.len())
+            .rposition(|w| w == GEO_FIELD_MARKER.as_bytes())
+            .unwrap();
+        let mut unmarked = image.clone();
+        unmarked[at..at + 3].copy_from_slice(b"XYZ");
+        assert!(load_snapshot_from(unmarked.as_slice()).is_err());
+    }
+
+    /// A GEOSHAPE field comes back with its coordinate system; a reader
+    /// that does not know the type refuses the image; and one whose field
+    /// options do not give the coordinate system is refused, not taken for
+    /// SPHERICAL.
+    #[test]
+    fn geoshape_fields_survive_a_snapshot() {
+        let shape = |name: &str, flat: bool| SchemaField {
+            name: name.into(),
+            field_type: FieldType::GeoShape { flat },
+            options: FieldOptions::default(),
+        };
+        let def = IndexSchema {
+            name: "shapes".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec![],
+            fields: vec![shape("flatg", true), shape("roundg", false)],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        let store = crate::vector::new_index_store();
+        store.write().insert("shapes".into(), def);
+        let mut image = Vec::new();
+        write_kdb_image(
+            &mut image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+        let loaded = load_snapshot_from(image.as_slice()).unwrap();
+        let fields = &loaded.index_schemas[0].fields;
+        assert!(matches!(
+            fields[0].field_type,
+            FieldType::GeoShape { flat: true }
+        ));
+        assert!(matches!(
+            fields[1].field_type,
+            FieldType::GeoShape { flat: false }
+        ));
+
+        let named = |name: &str| {
+            let mut pattern = (name.len() as u32).to_le_bytes().to_vec();
+            pattern.extend_from_slice(name.as_bytes());
+            pattern
+        };
+        // As a reader that does not know GEOSHAPE fields reads it.
+        let mut older = image.clone();
+        for name in ["flatg", "roundg"] {
+            let mut pattern = named(name);
+            pattern.push(SCHEMA_FIELD_GEOSHAPE);
+            let at = older
+                .windows(pattern.len())
+                .position(|w| w == pattern.as_slice())
+                .unwrap_or_else(|| panic!("no type byte for {name}"));
+            older[at + pattern.len() - 1] = SCHEMA_FIELD_TEXT;
+        }
+        let refused = load_snapshot_from(older.as_slice())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("unknown option `GEOSHAPE`"), "{refused}");
+
+        // The options of `flatg` under another name: it has none.
+        let pattern = named("flatg");
+        let at = image
+            .windows(pattern.len())
+            .rposition(|w| w == pattern.as_slice())
+            .unwrap();
+        let mut unnamed = image.clone();
+        unnamed[at + pattern.len() - 1] = b'X';
+        let refused = load_snapshot_from(unnamed.as_slice())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            refused.contains("without its coordinate system"),
+            "{refused}"
+        );
+    }
+
     /// `LANGUAGE` and `LANGUAGE_FIELD` come back with the index; an index
     /// in English takes no room.
     #[test]
@@ -6696,6 +10004,8 @@ mod field_option_tests {
                 language,
                 default_score: 1.0,
                 score_field: None,
+                nofreqs: false,
+                filter: None,
             }
             .into_def()
         };
@@ -6768,12 +10078,14 @@ mod field_option_tests {
             language: Default::default(),
             default_score,
             score_field: score_field.map(str::to_string),
+            nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
 
     /// The magic of every section an image can carry, and its name.
-    const EVERY_SECTION: [(&str, &[u8; 8]); 10] = [
+    const EVERY_SECTION: [(&str, &[u8; 8]); 12] = [
         ("index", KDB_INDEX_MAGIC),
         ("HNSW", KDB_HNSW_MAGIC),
         ("expiry", KDB_EXPIRY_MAGIC),
@@ -6784,11 +10096,14 @@ mod field_option_tests {
         ("functions", KDB_FUNCTIONS_MAGIC),
         ("language", KDB_LANGUAGE_MAGIC),
         ("score", KDB_SCORE_MAGIC),
+        ("NOFREQS", KDB_NOFREQS_MAGIC),
+        ("document order", KDB_ORDER_MAGIC),
     ];
 
     /// An image that holds every section an image can carry: one key with a
     /// time to live, indexes with an HNSW field, an alias, field options,
-    /// synonyms, a language and a score, and function libraries.
+    /// synonyms, a language and a score, function libraries, and documents
+    /// in an index.
     fn image_with_every_section() -> Vec<u8> {
         let index = score_index;
         let mut synonyms = crate::vector::SynonymGroups::new();
@@ -6828,6 +10143,8 @@ mod field_option_tests {
             },
             default_score: 0.25,
             score_field: Some("rank".into()),
+            nofreqs: true,
+            filter: None,
         }
         .into_def();
         let store = crate::vector::new_index_store();
@@ -6837,6 +10154,11 @@ mod field_option_tests {
             store.insert("scored-alias".into(), scored);
             store.insert("plain".into(), index("plain", 1.0, None));
             store.insert("empty".into(), index("empty", 1.0, Some("")));
+            let fields = [("t".to_string(), std::sync::Arc::from(&b"words"[..]))];
+            let mut postings = store.get("plain").unwrap().postings.write();
+            for key in ["plain:b", "plain:a"] {
+                postings.write(key, &fields, true);
+            }
         }
 
         let db = crate::store::new_store(1);
@@ -6862,7 +10184,7 @@ mod field_option_tests {
             .windows(8)
             .position(|w| w == KDB_SCORE_MAGIC)
             .expect("score section");
-        for &(name, magic) in &EVERY_SECTION[..EVERY_SECTION.len() - 1] {
+        for &(name, magic) in &EVERY_SECTION[..EVERY_SECTION.len() - 3] {
             let at = image
                 .windows(8)
                 .position(|w| w == magic)
@@ -6870,6 +10192,31 @@ mod field_option_tests {
             assert!(
                 at < score_at,
                 "{name} section comes after the score section"
+            );
+        }
+        let nofreqs_at = image
+            .windows(8)
+            .position(|w| w == KDB_NOFREQS_MAGIC)
+            .expect("NOFREQS section");
+        assert!(score_at < nofreqs_at);
+        for &(name, magic) in &EVERY_SECTION[..EVERY_SECTION.len() - 2] {
+            let at = image.windows(8).position(|w| w == magic).unwrap();
+            assert!(
+                at < nofreqs_at,
+                "{name} section comes after the NOFREQS section"
+            );
+        }
+        // The document order section is the last: a release that does not
+        // know it stops there and reads everything before it.
+        let order_at = image
+            .windows(8)
+            .position(|w| w == KDB_ORDER_MAGIC)
+            .expect("document order section");
+        for &(name, magic) in &EVERY_SECTION[..EVERY_SECTION.len() - 1] {
+            let at = image.windows(8).position(|w| w == magic).unwrap();
+            assert!(
+                at < order_at,
+                "{name} section comes after the document order section"
             );
         }
 
@@ -6887,6 +10234,19 @@ mod field_option_tests {
         assert_eq!(of("plain").score_field, None);
         assert_eq!(of("empty").default_score, 1.0);
         assert_eq!(of("empty").score_field.as_deref(), Some(""));
+        assert!(of("scored").nofreqs);
+        assert!(!of("plain").nofreqs && !of("empty").nofreqs);
+        let plain: Vec<&str> = loaded
+            .document_orders
+            .iter()
+            .find(|(name, _)| name == "plain")
+            .map(|(_, keys)| {
+                keys.iter()
+                    .map(|key| std::str::from_utf8(key).unwrap())
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(plain, ["plain:b", "plain:a"], "first written first");
 
         // Without the section (an image of an older release), the defaults.
         let mut bare = Vec::new();
@@ -6901,6 +10261,158 @@ mod field_option_tests {
         )
         .unwrap();
         assert!(!bare.windows(8).any(|w| w == KDB_SCORE_MAGIC));
+        assert!(!bare.windows(8).any(|w| w == KDB_NOFREQS_MAGIC));
+        assert!(!bare.windows(8).any(|w| w == KDB_FILTER_MAGIC));
+        // No index holds a document: no order to keep.
+        assert!(!bare.windows(8).any(|w| w == KDB_ORDER_MAGIC));
+    }
+
+    #[test]
+    fn filter_section_roundtrips() {
+        let store = crate::vector::new_index_store();
+        let def = IndexSchema {
+            name: "filtered".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec!["f:".into()],
+            fields: vec![SchemaField {
+                name: "t".into(),
+                field_type: FieldType::Text,
+                options: FieldOptions::default(),
+            }],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: Some("@active == 1".into()),
+        }
+        .into_def();
+        store.write().insert("filtered".into(), def);
+        let mut image = Vec::new();
+        write_kdb_image(
+            &mut image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+        assert!(image.windows(8).any(|w| w == KDB_FILTER_MAGIC));
+        let loaded = load_snapshot_from(image.as_slice()).unwrap();
+        assert_eq!(
+            loaded.index_schemas[0].filter.as_deref(),
+            Some("@active == 1")
+        );
+
+        // A stored filter that does not parse must fail with InvalidData.
+        let mut bad_image = Vec::new();
+        write_kdb_image(
+            &mut bad_image,
+            &[HashMap::<Key, KiviDBValue>::new()],
+            Some(&store),
+        )
+        .unwrap();
+        let needle = b"@active == 1";
+        let pos = bad_image
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        bad_image[pos..pos + needle.len()].copy_from_slice(b"@active =  1");
+        let Err(err) = load_snapshot_from(bad_image.as_slice()) else {
+            panic!("expected InvalidData for bad FILTER expression");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// An image of no keys with `section` after it.
+    fn image_with_order_section(section: &[u8]) -> Vec<u8> {
+        let mut image = Vec::new();
+        write_kdb_image(&mut image, &[HashMap::<Key, KiviDBValue>::new()], None).unwrap();
+        image.extend_from_slice(section);
+        image
+    }
+
+    /// A document order section of one index, `name`, claiming `count` keys
+    /// and holding `keys`.
+    fn order_section(name: &[u8], count: u64, keys: &[&[u8]]) -> Vec<u8> {
+        let mut section = KDB_ORDER_MAGIC.to_vec();
+        section.extend_from_slice(&1u32.to_le_bytes());
+        write_bytes(&mut section, name).unwrap();
+        section.extend_from_slice(&count.to_le_bytes());
+        for key in keys {
+            write_bytes(&mut section, key).unwrap();
+        }
+        section
+    }
+
+    #[test]
+    fn a_document_order_section_that_cannot_be_read_is_refused() {
+        // Whole, of an index the image does not hold: read, and of no use.
+        let image = image_with_order_section(&order_section(b"nope", 2, &[b"a", b"b"]));
+        let loaded = load_snapshot_bytes(&image).unwrap();
+        assert_eq!(loaded.document_orders.len(), 1);
+        let store = crate::vector::new_index_store();
+        crate::vector::restore_document_orders(&store, loaded.document_orders);
+        assert!(store.read().is_empty());
+        assert!(verify_snapshot(&image).is_ok());
+
+        // A key that is not text: refused, not loaded.
+        let image = image_with_order_section(&order_section(b"ix", 1, &[b"\xff\xfe"]));
+        let err = load_snapshot_bytes(&image)
+            .err()
+            .expect("a key that is not text loaded");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        // More keys claimed than there are: cut short.
+        let image = image_with_order_section(&order_section(b"ix", 5, &[b"a"]));
+        let err = load_snapshot_bytes(&image)
+            .err()
+            .expect("a short section loaded");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+        assert!(verify_snapshot(&image).is_err());
+    }
+
+    #[test]
+    fn an_index_a_walk_is_filling_has_no_order_in_the_snapshot() {
+        let store = crate::vector::new_index_store();
+        store
+            .write()
+            .insert("plain".into(), score_index("plain", 1.0, None));
+        let fields = [("t".to_string(), std::sync::Arc::from(&b"words"[..]))];
+        let image = |store: &crate::vector::IndexStore| {
+            let mut image = Vec::new();
+            write_kdb_image(
+                &mut image,
+                &[HashMap::<Key, KiviDBValue>::new()],
+                Some(store),
+            )
+            .unwrap();
+            load_snapshot_bytes(&image).unwrap().document_orders
+        };
+        {
+            let guard = store.read();
+            let mut postings = guard.get("plain").unwrap().postings.write();
+            postings.begin_walk();
+            postings.write_doc("plain:b", &crate::types::HashFields::default());
+            postings.write("plain:a", &fields, true);
+        }
+        // Some of its documents have no place yet: none is written.
+        assert!(image(&store).is_empty());
+        store
+            .read()
+            .get("plain")
+            .unwrap()
+            .postings
+            .write()
+            .end_walk();
+        let orders = image(&store);
+        let keys: Vec<&str> = orders[0]
+            .1
+            .iter()
+            .map(|k| std::str::from_utf8(k).unwrap())
+            .collect();
+        assert_eq!(keys, ["plain:b", "plain:a"]);
     }
 
     /// An image cut anywhere inside a section after its databases, in its
@@ -7153,6 +10665,44 @@ mod function_section_tests {
             function_library_names(&redis),
             Some(vec!["seven".to_string(), "counter".to_string()])
         );
+        // Sealed with Redis 8.10's RDB version, which every KiviDB reads.
+        let footer = &redis[redis.len() - 10..redis.len() - 8];
+        assert_eq!(footer, 15u16.to_le_bytes());
+    }
+
+    /// A RedisJSON value of an encoding version newer than Redis 8.12's is
+    /// refused by name, not read as version 4's.
+    #[test]
+    fn a_newer_redisjson_encoding_version_is_refused() {
+        // The module ID: the name in 6-bit characters, then the version.
+        let module_id = |encver: u64| {
+            const CHARS: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let name = b"ReJSON-RL";
+            let mut id = 0u64;
+            for (i, c) in name.iter().enumerate() {
+                let at = CHARS.iter().position(|x| x == c).unwrap() as u64;
+                id |= at << (64 - 6 * (i + 1));
+            }
+            id | encver
+        };
+        // CBOR for the number 1, as one module string, then the end.
+        let value = |encver: u64| {
+            let mut out = vec![0x81];
+            out.extend_from_slice(&module_id(encver).to_be_bytes());
+            out.extend_from_slice(&[5, 1, 0x01, 0]);
+            out
+        };
+        let read = rdb_read_value(&mut &value(4)[..], 7).unwrap();
+        assert!(matches!(read, Some(KiviDBValue::Json(_))));
+        let Err(err) = rdb_read_value(&mut &value(5)[..], 7) else {
+            panic!("read");
+        };
+        assert!(
+            err.to_string().contains("RedisJSON encoding version 5"),
+            "{err}"
+        );
+        assert!(rdb_extensions::is_unrepresentable(&err));
     }
 
     /// Lengths as `rdbSaveLen` writes them, at each form's edges, read back
@@ -7389,14 +10939,45 @@ mod empty_key_tests {
         assert_eq!(entry, expected);
     }
 
+    /// A `DUMP` payload that names a field twice restores it once, in its
+    /// first place with its last value, in a block and in a table.
+    #[test]
+    fn a_payload_naming_a_field_twice_keeps_its_first_place_and_last_value() {
+        for n in [3usize, 600] {
+            let mut payload = vec![TAG_HASH];
+            payload.extend(((n + 1) as u32).to_le_bytes());
+            let mut put = |bytes: &[u8]| {
+                payload.extend((bytes.len() as u32).to_le_bytes());
+                payload.extend_from_slice(bytes);
+            };
+            for i in 0..n {
+                put(format!("f{i}").as_bytes());
+                put(format!("v{i}").as_bytes());
+            }
+            put(b"f1");
+            put(b"again");
+            let Some(KiviDBValue::Hash(hash)) = deserialize_value(&payload) else {
+                panic!("not a hash");
+            };
+            let hash = hash.read();
+            assert_eq!(hash.is_table(), n > 512);
+            assert_eq!(hash.len(), n);
+            assert_eq!(hash.get_bytes("f1"), Some(&b"again"[..]));
+            if !hash.is_table() {
+                // A block keeps the field where it was first set.
+                assert_eq!(hash.keys().nth(1), Some(&b"f1"[..]));
+            }
+        }
+    }
+
     /// An empty hash field, set member, sorted set member and list element
     /// have a count before them, not a marker after them: they were never
     /// read as an end. Under the empty key, too.
     #[test]
     fn empty_fields_and_members_round_trip() {
         let mut fields = crate::types::HashFields::default();
-        fields.insert(String::new(), Arc::from(&b"v"[..]));
-        fields.insert("f".to_string(), Arc::from(&b""[..]));
+        fields.insert_bytes("", b"v");
+        fields.insert_bytes("f", b"");
         let mut members = crate::member_set::MemberSet::new();
         members.insert(Arc::from(&b""[..]));
         members.insert(Arc::from(&b"m"[..]));
@@ -7418,10 +10999,9 @@ mod empty_key_tests {
             ),
             (
                 "list".to_string(),
-                KiviDBValue::List(Arc::new(parking_lot::RwLock::new(VecDeque::from([
-                    Arc::from(&b""[..]),
-                    Arc::from(&b"e"[..]),
-                ])))),
+                KiviDBValue::List(Arc::new(parking_lot::RwLock::new(
+                    [&b""[..], &b"e"[..]].into_iter().collect(),
+                ))),
             ),
         ]);
         let whole = image(&[db0, HashMap::from([("after".to_string(), string("1"))])]);
@@ -7431,8 +11011,8 @@ mod empty_key_tests {
             Some(KiviDBValue::Hash(hash)) => {
                 let hash = hash.read();
                 assert_eq!(hash.len(), 2);
-                assert_eq!(hash.get("").map(|v| &v[..]), Some(&b"v"[..]));
-                assert_eq!(hash.get("f").map(|v| &v[..]), Some(&b""[..]));
+                assert_eq!(hash.get_bytes(""), Some(&b"v"[..]));
+                assert_eq!(hash.get_bytes("f"), Some(&b""[..]));
             }
             _ => panic!("the empty key is not a hash"),
         }
@@ -7447,12 +11027,8 @@ mod empty_key_tests {
         match loaded.dbs[0].get(&b"zset"[..]) {
             Some(KiviDBValue::SortedSet(zset)) => {
                 let zset = zset.read();
-                assert_eq!(zset.members.len(), 2);
-                assert!(
-                    zset.by_score
-                        .keys()
-                        .any(|(score, m)| m.is_empty() && score.0 == 1.5)
-                );
+                assert_eq!(zset.len(), 2);
+                assert!(zset.iter().any(|(m, score)| m.is_empty() && score == 1.5));
             }
             _ => panic!("zset is not a sorted set"),
         }
@@ -7460,7 +11036,7 @@ mod empty_key_tests {
             Some(KiviDBValue::List(list)) => {
                 let list = list.read();
                 assert_eq!(list.len(), 2);
-                assert!(list[0].is_empty());
+                assert!(list.get(0).is_some_and(|e| e.is_empty()));
             }
             _ => panic!("list is not a list"),
         }
@@ -7503,7 +11079,7 @@ mod empty_key_tests {
 
     fn hash(field: &str, value: &str) -> KiviDBValue {
         let mut fields = crate::types::HashFields::default();
-        fields.insert(field.to_string(), Arc::from(value.as_bytes()));
+        fields.insert_bytes(field, value.as_bytes());
         KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)))
     }
 
@@ -7709,6 +11285,8 @@ mod empty_key_tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         };
         let store = crate::vector::new_index_store();
         store.write().insert("idx20".into(), schema.into_def());
@@ -8209,7 +11787,7 @@ pub(crate) mod readings_tests {
         assert!(text.contains("not every other reading"), "{text}");
         assert!(text.contains("more ways than the 3 readings"), "{text}");
         assert!(verify_snapshot(&image).is_ok());
-        let (loaded, _, _) = read_retrying_within(|| Ok(image.as_slice()), true, 16, 5).unwrap();
+        let (loaded, _, _, _) = read_retrying_within(|| Ok(image.as_slice()), true, 16, 5).unwrap();
         check_1_2_0(&loaded, 4);
     }
 
@@ -8303,5 +11881,1197 @@ pub(crate) mod readings_tests {
         }
         assert_eq!(verify_snapshot(&image).unwrap(), 32);
         assert_eq!(load_snapshot_bytes(&image).unwrap().dbs.len(), 16);
+    }
+}
+
+/// A capture for `dump.kdb` that spills (#825): the image is the one laid
+/// out in memory, byte for byte, whatever was spilled, held or read back.
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn string(v: &str) -> KiviDBValue {
+        KiviDBValue::String(SharedBytes::from(v.as_bytes()))
+    }
+
+    fn hash(field: &str, value: &str) -> KiviDBValue {
+        let mut fields = crate::types::HashFields::default();
+        fields.insert_bytes(field, value.as_bytes());
+        KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)))
+    }
+
+    /// Database 0: 120,000 hashes (so that several capture threads lay it
+    /// out), some with a time to live, strings, and lists with one element
+    /// larger than several parts between them. Database 1: one large hash.
+    /// Database 2: strings only.
+    fn dataset() -> crate::store::Store {
+        let far = unix_ms_now() + 3_600_000;
+        let store = crate::store::new_store(3);
+        let mut db0: HashMap<Key, KiviDBValue> = HashMap::new();
+        let mut timed: HashMap<Key, u64> = HashMap::new();
+        let large = vec![b'l'; 200 << 10];
+        for i in 0..120_000u64 {
+            let key = Key::from(format!("h:{i}").as_bytes());
+            db0.insert(key.clone(), hash(&format!("f{i}"), &"v".repeat(40)));
+            if i % 7 == 0 {
+                timed.insert(key, far + i);
+            }
+            if i % 30_000 == 0 {
+                let list: ListValues = [&b"a"[..], large.as_slice(), &b"z"[..]]
+                    .into_iter()
+                    .collect();
+                db0.insert(
+                    Key::from(format!("l:{i}").as_bytes()),
+                    KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list))),
+                );
+            }
+        }
+        for i in 0..1_000u64 {
+            db0.insert(Key::from(format!("s:{i}").as_bytes()), string("x"));
+        }
+        let mut big = crate::types::HashFields::default();
+        for i in 0..20_000u64 {
+            big.insert_bytes(&format!("field:{i}"), "w".repeat(20).as_bytes());
+        }
+        let db1 = HashMap::from([(
+            Key::from(&b"big"[..]),
+            KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(big))),
+        )]);
+        let db2: HashMap<Key, KiviDBValue> = (0..100u64)
+            .map(|i| (Key::from(format!("t:{i}").as_bytes()), string("y")))
+            .collect();
+        restore_into_store(vec![db0, db1, db2], &store);
+        restore_expiries_into_store(vec![timed, HashMap::new(), HashMap::new()], &store);
+        store
+    }
+
+    /// Parts of 16 KiB, two queued at most; a full part waits for room
+    /// (`waits`), so that what is spilled does not depend on the disk.
+    fn spill(dir: &std::path::Path) -> Spill {
+        Spill {
+            dir: dir.to_path_buf(),
+            part: 16 << 10,
+            queue: 2,
+            named: false,
+            waits: true,
+            stalled: None,
+        }
+    }
+
+    /// The image laid out with no spill.
+    fn kept(store: &crate::store::Store) -> Vec<u8> {
+        freeze(store, None, true, None, false)
+            .unwrap()
+            .into_payload()
+            .unwrap()
+    }
+
+    /// Keep the store unchanged across both captures. Comparing the whole
+    /// image also checks ordering, expiries and the sections after the keys.
+    fn assert_same_capture(store: &store::Store, spill: &Spill, threads: usize) -> usize {
+        let capture = |n| freeze_with_threads(store, None, true, Some(spill), n, true).unwrap();
+        let serial = capture(1);
+        let expected = serial.into_payload().unwrap();
+        let parallel = capture(threads);
+        let used = parallel.worker_times.len();
+        let actual = parallel.into_payload().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        if let Some(at) = expected.iter().zip(&actual).position(|(a, b)| a != b) {
+            panic!("capture differs at byte {at} with {threads} workers");
+        }
+        used
+    }
+
+    #[test]
+    fn a_peer_cancelling_first_does_not_hide_the_capture_error() {
+        let failed = AtomicBool::new(false);
+        let error = std::thread::scope(|scope| {
+            let cancelled =
+                scope.spawn_released(|| Err::<(), _>(io::ErrorKind::Interrupted.into()));
+            let original = scope.spawn_released(|| Err(io::ErrorKind::PermissionDenied.into()));
+            join_capture_workers(vec![cancelled, original], &failed)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn taking_a_suffix_finishes_exactly_one_scan_per_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(1);
+        let shards: Vec<_> = store[0].iter().collect();
+        let mid = shards.len() / 2;
+        let failed = AtomicBool::new(false);
+        for first in 0..2 {
+            let ranges = ShardShare::new(mid, shards.len());
+            let scanning = std::sync::atomic::AtomicUsize::new(2);
+            for slot in [first, 1 - first] {
+                let mut stream = SpillStream::default();
+                let run = if slot == 0 {
+                    &shards[..mid]
+                } else {
+                    &shards[mid..]
+                };
+                let (_, suffix) = capture_slot(
+                    run,
+                    Some((&config, slot, &mut stream)),
+                    &failed,
+                    Some((&scanning, 2)),
+                    Some((&ranges, &shards)),
+                )
+                .unwrap();
+                assert_eq!(suffix.is_some(), slot == first);
+                assert_eq!(scanning.load(Ordering::Relaxed), usize::from(slot == first));
+            }
+        }
+    }
+
+    #[test]
+    fn a_suffix_never_overlaps_a_claimed_shard_in_either_direction() {
+        for idle in 0..2 {
+            let owner = 1 - idle;
+            for claimed in 0..=8 {
+                let share = ShardShare::new(8, 16);
+                let mut done = share.0[idle].lock();
+                done.start = done.end;
+                drop(done);
+                let start = owner * 8;
+                let mut visited = Vec::new();
+                for _ in 0..claimed {
+                    visited.push(share.0[owner].lock().next().unwrap());
+                }
+                let tail = share.take_suffix(idle);
+                assert_eq!(tail.len(), (8usize - claimed).div_ceil(2));
+                visited.extend(share.0[owner].lock().by_ref());
+                visited.extend(tail);
+                assert_eq!(visited, (start..start + 8).collect::<Vec<_>>());
+                assert!(share.take_suffix(owner).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_empty_databases_preserves_the_image_and_worker_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(5);
+        let empty = freeze_with_threads(&store, None, true, Some(&config), 2, true).unwrap();
+        assert!(empty.worker_times.is_empty());
+        assert_eq!(empty.dbs.len(), 5);
+        assert!(empty.dbs.iter().all(|db| db.encoded.is_empty()));
+        assert!(empty.into_payload().unwrap() == kept(&store));
+
+        let key = Key::from(&b"field"[..]);
+        let mut dbs: Vec<_> = (0..5).map(|_| HashMap::new()).collect();
+        dbs[1].insert(key.clone(), hash("a", "b"));
+        dbs[3].insert(Key::from(&b"value"[..]), string("c"));
+        restore_into_store(dbs, &store);
+        let mut times = vec![HashMap::new(); 5];
+        times[1].insert(key, unix_ms_now() + 3_600_000);
+        restore_expiries_into_store(times, &store);
+        let mixed = freeze_with_threads(&store, None, true, Some(&config), 2, true).unwrap();
+        assert_eq!(mixed.worker_times.len(), 1);
+        assert!(mixed.into_payload().unwrap() == kept(&store));
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn two_workers_preserve_shard_order_across_spills_and_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dataset();
+        let config = spill(dir.path());
+        assert_eq!(assert_same_capture(&store, &config, 2), 2);
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn parallel_capture_matches_serial_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(assert_same_capture(&dataset(), &spill(dir.path()), 4), 4);
+    }
+
+    fn big_zset(n: u32, ties: bool) -> KiviDBValue {
+        let mut set = SortedSetInner::new();
+        for i in (0..n).rev() {
+            let score = if ties {
+                3.0
+            } else if i == 0 {
+                f64::NEG_INFINITY
+            } else if i + 1 == n {
+                f64::INFINITY
+            } else {
+                (f64::from(i / 9) - 400.0) / 13.0
+            };
+            assert!(set.insert_bytes(&i.to_le_bytes(), score));
+        }
+        KiviDBValue::SortedSet(Arc::new(parking_lot::RwLock::new(set)))
+    }
+
+    fn packed_sequence(n: usize, plain: bool) -> KiviDBValue {
+        let mut list = ListValues::new();
+        for i in 0..n {
+            match i % 509 {
+                0 => list.push_back(&[]),
+                1 => list.push_back(&[0xff; 128]),
+                2 => list.push_back(&[0; 127]),
+                _ => list.push_back(&i.to_le_bytes()),
+            }
+        }
+        if plain {
+            assert!(list.set(0, &[1; 2048]));
+            assert!(!list.is_packed());
+        } else if n > 1000 {
+            // Leave both edges and an interior chunk only partly full.
+            list.push_front(b"head");
+            assert!(list.insert(n / 2, b"middle"));
+            list.retain_range(0, n);
+            assert_eq!(list.len(), n);
+            assert!(list.is_packed());
+        }
+        KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)))
+    }
+
+    #[test]
+    fn list_ranges_match_serial_at_threshold_and_after_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        for (n, plain, expected) in [
+            (64, false, 1),
+            (131_071, false, 1),
+            (131_072, false, 2),
+            (196_609, false, 3),
+            (131_073, true, 1),
+        ] {
+            let store = store::new_store(1);
+            let db = HashMap::from([(Key::from(&b"q"[..]), packed_sequence(n, plain))]);
+            restore_into_store(vec![db], &store);
+            assert_eq!(assert_same_capture(&store, &spill, 5), expected);
+            if n == 131_072 {
+                assert_eq!(assert_same_capture(&store, &spill, 2), 1);
+                assert_eq!(assert_same_capture(&store, &spill, 3), 1);
+                assert_eq!(assert_same_capture(&store, &spill, 4), 2);
+            }
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn list_parts_start_the_writer_at_the_first_batch_or_a_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        for (queue, list, full, sent) in [
+            (SPILL_QUEUE, true, 4, 0),
+            (SPILL_QUEUE, true, 5, 5),
+            (SPILL_QUEUE, true, 6, 6),
+            (SPILL_QUEUE, true, 7, 7),
+            (SPILL_QUEUE, false, 1, 1),
+            (2, true, 2, 2),
+            (1, true, 1, 1),
+        ] {
+            let spill = Spill {
+                part: 257,
+                queue,
+                ..spill(dir.path())
+            };
+            let mut streams = [SpillStream::default()];
+            let mut out = SpillingBuf::new(Some((&spill, 0, &mut streams[0])));
+            out.batch_list = list;
+            let input: Vec<_> = (0..full * spill.part + 17).map(|n| n as u8).collect();
+            out.write_all(&input).unwrap();
+            assert_eq!(out.spill.as_ref().unwrap().2.sent, sent);
+            assert_eq!(out.waiting.len(), full - sent);
+            assert_eq!(out.counted.bytes(), out.waiting.len() * spill.part);
+            out.end_piece().unwrap();
+            assert!(out.waiting.is_empty());
+            assert!(out.spill.as_ref().unwrap().2.writer.is_some());
+            assert_eq!(out.counted.bytes(), 0);
+            out.write_all(b"tail").unwrap();
+            let (encoded, mut counted) = out.finish().unwrap();
+            streams[0].captured(&spill);
+            let mut bytes = Vec::new();
+            encoded
+                .write_to(&mut bytes, &mut streams, &mut counted, &mut Vec::new())
+                .unwrap();
+            assert_eq!(&bytes[..input.len()], input);
+            assert_eq!(&bytes[input.len()..], b"tail");
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn another_type_flushes_the_pending_list_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill {
+            part: 113,
+            queue: SPILL_QUEUE,
+            ..spill(dir.path())
+        };
+        for full in [1, LIST_FIRST_BATCH - 1] {
+            let mut streams = [SpillStream::default()];
+            let mut out = SpillingBuf::new(Some((&spill, 0, &mut streams[0])));
+            let prefix = vec![1; full * spill.part + 1];
+            out.batch_list = true;
+            out.write_all(&prefix).unwrap();
+            assert!(!out.waiting.is_empty());
+            out.batch_list = false;
+            let suffix = vec![2; spill.part];
+            out.write_all(&suffix).unwrap();
+            assert!(out.waiting.is_empty());
+            assert_eq!(out.counted.bytes(), 0);
+            let (encoded, mut counted) = out.finish().unwrap();
+            streams[0].captured(&spill);
+            let mut bytes = Vec::new();
+            encoded
+                .write_to(&mut bytes, &mut streams, &mut counted, &mut Vec::new())
+                .unwrap();
+            assert_eq!(bytes, [prefix, suffix].concat());
+            assert_eq!(counted.bytes(), 0);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_slow_writer_keeps_the_batched_list_tail_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let spill = Spill {
+            part: 113,
+            queue: SPILL_QUEUE,
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let mut streams = [SpillStream::default()];
+        let mut out = SpillingBuf::new(Some((&spill, 0, &mut streams[0])));
+        out.batch_list = true;
+        let data: Vec<_> = (0..spill.part * 11 + 5).map(|i| (i % 251) as u8).collect();
+        out.write_all(&data).unwrap();
+        let (encoded, mut counted) = out.finish().unwrap();
+        streams[0].captured(&spill);
+        assert_eq!(streams[0].sent, spill.queue);
+        assert_eq!(counted.bytes(), (12 - spill.queue) * spill.part);
+        stalled.store(false, Ordering::Release);
+        let mut bytes = Vec::new();
+        encoded
+            .write_to(&mut bytes, &mut streams, &mut counted, &mut Vec::new())
+            .unwrap();
+        assert_eq!(bytes, data);
+        assert_eq!(counted.bytes(), 0);
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn batched_lists_and_an_intervening_hash_match_serial_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Spill {
+            part: 257,
+            queue: SPILL_QUEUE,
+            ..spill(dir.path())
+        };
+        // One key per shard fixes their order. A short first list leaves
+        // parts for the hash to flush, a longer one fills the first batch.
+        for n in [32, 128] {
+            let store = store::new_store(1);
+            let values = [
+                packed_sequence(n, false),
+                hash("k", &"v".repeat(2 * config.part)),
+                packed_sequence(65, false),
+                packed_sequence(257, false),
+            ];
+            let db = values
+                .into_iter()
+                .enumerate()
+                .map(|(shard, value)| {
+                    let key = (0..)
+                        .map(|i| format!("key:{i}"))
+                        .find(|k| store::shard_index(store[0].len(), k) == shard)
+                        .unwrap();
+                    (Key::from(key.as_bytes()), value)
+                })
+                .collect();
+            restore_into_store(vec![db], &store);
+            let run: Vec<_> = store[0][..4].iter().collect();
+            let capture = |scanners, slots| {
+                let scanning = std::sync::atomic::AtomicUsize::new(scanners);
+                let mut stream = SpillStream::default();
+                let (mut part, suffix) = capture_slot(
+                    &run,
+                    Some((&config, 0, &mut stream)),
+                    &AtomicBool::new(false),
+                    (scanners > 0).then_some((&scanning, slots)),
+                    None,
+                )
+                .unwrap();
+                assert!(suffix.is_none() && part.deferred.is_empty());
+                assert!(stream.sent >= LIST_FIRST_BATCH);
+                stream.captured(&config);
+                let mut bytes = Vec::new();
+                part.encoded
+                    .write_to(
+                        &mut bytes,
+                        &mut [stream],
+                        &mut part.counted,
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
+                bytes
+            };
+            let serial = capture(0, 1);
+            assert_eq!(capture(4, 4), serial);
+            assert_eq!(capture(4, 5), serial);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn list_ranges_follow_item_counts_after_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let width = crate::packed_list::CHUNK_ENTRIES;
+        for sparse_head in [true, false] {
+            let mut list = ListValues::new();
+            // Leave just over half a chunk so adjacent chunks cannot merge.
+            for i in 0..(8192 * width) {
+                if (i < 4096 * width) == sparse_head && i % width > width / 2 {
+                    list.push_back(b"remove");
+                } else {
+                    list.push_back(&i.to_le_bytes());
+                }
+            }
+            assert_eq!(list.remove_matching(b"remove", 0), 4096 * (width / 2 - 1));
+            let packed = list.as_packed().unwrap();
+            assert_eq!(packed.chunk_count(), 8192);
+            for workers in 2..=4 {
+                for j in 1..workers {
+                    let at = list.len() * j / workers;
+                    let end = packed.nearest_chunk_boundary(at);
+                    let items: usize = (0..end).map(|k| packed.chunk_size(k).0).sum();
+                    assert!(items.abs_diff(at) <= width / 2);
+                }
+            }
+            let store = store::new_store(1);
+            let value = KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)));
+            restore_into_store(vec![HashMap::from([(Key::from("list"), value)])], &store);
+            assert_eq!(assert_same_capture(&store, &config, 8), 4);
+        }
+    }
+
+    #[test]
+    fn small_lists_cross_spill_boundaries_without_deferral() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let db = [1, 63, 64, 65, 8_192]
+            .into_iter()
+            .map(|n| {
+                (
+                    Key::from(format!("list:{n}").as_bytes()),
+                    packed_sequence(n, false),
+                )
+            })
+            .collect();
+        restore_into_store(vec![db], &store);
+        let config = Spill {
+            part: 257,
+            ..spill(dir.path())
+        };
+        for slots in [2, 3, 4] {
+            assert_eq!(assert_same_capture(&store, &config, slots), 1);
+        }
+        let bad = spill(&dir.path().join("missing"));
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 3, true)
+            .and_then(FrozenDataset::into_payload);
+        assert!(result.is_err());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn list_hash_and_rank_jobs_share_slots_across_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(2);
+        let key = Key::from(&b"sequence"[..]);
+        let mut first = HashMap::from([
+            (key.clone(), packed_sequence(131_073, false)),
+            (Key::from(&b"ranks"[..]), big_zset(131_072, true)),
+            (Key::from(&b"fields"[..]), big_hash(65_536)),
+            (Key::from(&b"short"[..]), packed_sequence(128, false)),
+        ]);
+        for i in 0..64 {
+            first.insert(Key::from(format!("small:{i}").as_bytes()), hash("f", "v"));
+        }
+        let second = HashMap::from([(key.clone(), packed_sequence(196_609, false))]);
+        restore_into_store(vec![first, second], &store);
+        restore_expiries_into_store(
+            vec![
+                HashMap::from([(key, unix_ms_now() + 3_600_000)]),
+                HashMap::new(),
+            ],
+            &store,
+        );
+        let spill = spill(dir.path());
+        assert_eq!(assert_same_capture(&store, &spill, 2), 2);
+        assert_eq!(assert_same_capture(&store, &spill, 4), 3);
+        let serial = freeze_with_threads(&store, None, true, None, 4, true).unwrap();
+        assert_eq!(serial.worker_times.len(), 1);
+        let nested = {
+            let _write = crate::write_gate::enter();
+            let cut = crate::write_gate::cut();
+            assert!(cut.is_none());
+            freeze_disk_at_cut(&store, None, cut.as_ref()).unwrap()
+        };
+        assert_eq!(nested.worker_times.len(), 1);
+        assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_list_survives_stalled_spill_and_releases_on_error() {
+        let store = store::new_store(1);
+        let db = HashMap::from([(Key::from(&b"one"[..]), packed_sequence(131_072, false))]);
+        restore_into_store(vec![db], &store);
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let slow = Spill {
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 4, true);
+        stalled.store(false, Ordering::Release);
+        let frozen = frozen.unwrap();
+        assert_eq!(frozen.worker_times.len(), 2);
+        assert!(pieces(&frozen, 0).any(|p| matches!(p, Piece::Held(_))));
+        for slot in 0..2 {
+            assert!(
+                pieces(&frozen, 0)
+                    .any(|p| matches!(p, Piece::Spilled { stream, .. } if *stream == slot))
+            );
+        }
+        assert!(frozen.into_payload().unwrap() == kept(&store));
+        let bad = spill(&dir.path().join("missing"));
+        assert!(
+            freeze_with_threads(&store, None, true, Some(&bad), 4, true)
+                .and_then(FrozenDataset::into_payload)
+                .is_err()
+        );
+        assert_eq!(assert_same_capture(&store, &spill(dir.path()), 4), 2);
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_sorted_set_matches_serial_through_score_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        for (n, workers) in [(16, 1), (131_071, 1), (131_072, 2), (196_609, 3)] {
+            let store = store::new_store(1);
+            let key = Key::from(&b"tied"[..]);
+            let db = HashMap::from([(key, big_zset(n, true))]);
+            restore_into_store(vec![db], &store);
+            assert_eq!(assert_same_capture(&store, &spill, 5), workers);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    /// Sorted sets and hashes kept out of eviction (`BLESS`) are written with
+    /// their mark whether they are captured by range or whole (a packed hash,
+    /// a hash table, a sorted set below the split): the same bytes as a
+    /// serial capture, which writes the mark (`TAG_BLESSED` after the key,
+    /// before the type), and loaded back with it.
+    #[test]
+    fn split_collections_keep_the_bless_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        let store = store::new_store(1);
+        let mut table = crate::types::HashFields::table_with_capacity(0);
+        for i in 0..1_000u32 {
+            table.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+        }
+        assert!(table.table().is_some());
+        let marked: [(&[u8], KiviDBValue, u8); 8] = [
+            (b"list:large", packed_sequence(131_072, false), TAG_LIST),
+            (b"list:small", packed_sequence(48, false), TAG_LIST),
+            (b"list:plain", packed_sequence(20, true), TAG_LIST),
+            (b"zset:large", big_zset(131_072, false), TAG_SORTEDSET),
+            (b"zset:small", big_zset(20, false), TAG_SORTEDSET),
+            (b"hash:large", big_hash(131_072), TAG_HASH),
+            (
+                b"hash:table",
+                KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(table))),
+                TAG_HASH,
+            ),
+            (b"hash:packed", hash("k", "v"), TAG_HASH),
+        ];
+        let tags: Vec<_> = marked
+            .iter()
+            .map(|(k, _, tag)| (k.to_vec(), *tag))
+            .collect();
+        let mut db: HashMap<_, _> = marked
+            .into_iter()
+            .map(|(key, value, _)| (Key::from(key), value))
+            .collect();
+        db.insert(Key::from(&b"zset:plain"[..]), big_zset(131_072, true));
+        db.insert(Key::from(&b"hash:plain"[..]), big_hash(131_072));
+        restore_into_store(vec![db], &store);
+        let keys: Vec<_> = tags.iter().map(|(k, _)| Key::from(k.as_slice())).collect();
+        assert_eq!(restore_blessed_into_store(vec![keys], &store), tags.len());
+        assert!(assert_same_capture(&store, &spill, 5) > 1);
+        let image = freeze_with_threads(&store, None, true, Some(&spill), 5, true)
+            .unwrap()
+            .into_payload()
+            .unwrap();
+        for (key, tag) in &tags {
+            let mut written = (key.len() as u32).to_le_bytes().to_vec();
+            written.extend_from_slice(key);
+            written.extend_from_slice(&[TAG_BLESSED, *tag]);
+            assert!(
+                image.windows(written.len()).any(|w| w == written),
+                "{key:?} is written with its mark"
+            );
+        }
+        let loaded = load_snapshot_bytes(&image).unwrap();
+        let mut back: Vec<Vec<u8>> = loaded.blessed[0]
+            .iter()
+            .map(|k| k.as_ref().to_vec())
+            .collect();
+        back.sort();
+        let mut want: Vec<Vec<u8>> = tags.into_iter().map(|(k, _)| k).collect();
+        want.sort();
+        assert_eq!(back, want);
+        let fresh = store::new_store(1);
+        restore_into_store(loaded.dbs, &fresh);
+        assert_eq!(
+            restore_blessed_into_store(loaded.blessed, &fresh),
+            want.len()
+        );
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_sorted_sets_preserve_member_bits_key_order_and_expiries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(2);
+        let a = Key::from(&b"large:a"[..]);
+        let until = unix_ms_now() + 3_600_000;
+        let mut first = HashMap::from([
+            (a.clone(), big_zset(196_609, false)),
+            (Key::from(&b"large:b"[..]), big_zset(131_072, true)),
+            (Key::from(&b"large:c"[..]), big_zset(131_073, false)),
+        ]);
+        for i in 0..64 {
+            first.insert(Key::from(format!("small:{i}").as_bytes()), hash("k", "v"));
+        }
+        let second = HashMap::from([
+            (Key::from(&b"small"[..]), big_zset(23, false)),
+            (Key::from(&b"reused"[..]), big_zset(131_073, false)),
+        ]);
+        restore_into_store(vec![first, second], &store);
+        restore_expiries_into_store(vec![HashMap::from([(a, until)]), HashMap::new()], &store);
+        let spill = spill(dir.path());
+        assert_eq!(assert_same_capture(&store, &spill, 4), 3);
+        assert_eq!(assert_same_capture(&store, &spill, 2), 2);
+        let serial = freeze_dataset_for_disk(&store, None).unwrap();
+        assert_eq!(serial.worker_times.len(), 1);
+        let nested = {
+            let _write = crate::write_gate::enter();
+            let cut = crate::write_gate::cut();
+            assert!(cut.is_none());
+            freeze_disk_at_cut(&store, None, cut.as_ref()).unwrap()
+        };
+        assert_eq!(nested.worker_times.len(), 1);
+        assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_sorted_set_spills_with_a_slow_or_failing_writer() {
+        let store = store::new_store(1);
+        let db = HashMap::from([(Key::from(&b"one"[..]), big_zset(131_072, true))]);
+        restore_into_store(vec![db], &store);
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let slow = Spill {
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, true);
+        stalled.store(false, Ordering::Release);
+        let frozen = frozen.unwrap();
+        assert_eq!(frozen.worker_times.len(), 2);
+        assert!(pieces(&frozen, 0).any(|piece| matches!(piece, Piece::Held(_))));
+        for slot in 0..2 {
+            assert!(
+                pieces(&frozen, 0)
+                    .any(|p| matches!(p, Piece::Spilled { stream, .. } if *stream == slot))
+            );
+        }
+        assert!(frozen.into_payload().unwrap() == kept(&store));
+        let bad = spill(&dir.path().join("missing"));
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, true)
+            .and_then(FrozenDataset::into_payload);
+        assert!(result.is_err());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn packed_hashes_match_serial_for_short_and_escaped_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let mut fields = crate::types::HashFields::default();
+        for i in 0..64u8 {
+            fields.insert_bytes(&[b'a', i], &[i; 64]);
+        }
+        fields.insert_bytes(b"", b"");
+        fields.insert_bytes(&[0, 0xff], &[0x80, 0]);
+        assert!(!fields.is_table());
+        let value = KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)));
+        restore_into_store(
+            vec![HashMap::from([(Key::from(&b"packed"[..]), value)])],
+            &store,
+        );
+        for part in [31, 64, 127, 512, 1 << 20] {
+            let config = Spill {
+                part,
+                ..spill(dir.path())
+            };
+            assert_eq!(assert_same_capture(&store, &config, 4), 1);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn hash_pairs_match_on_both_sides_of_the_split_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let mut fields = crate::types::HashFields::table_with_capacity(65_536);
+        for i in 0..128u8 {
+            let len = [0, 1, 7, 31, 47, 48, 49, 64, 256, 513][usize::from(i) % 10];
+            fields.insert_bytes(&[i, 0, 255], &vec![i; len]);
+        }
+        fields.insert_bytes(b"", b"");
+        fields.insert_bytes(b"ascii", b"short");
+        for n in 0..65_405u32 {
+            fields.insert_bytes(&n.to_be_bytes(), &n.to_le_bytes());
+        }
+        assert_eq!(fields.len(), 65_535);
+        let fields = Arc::new(parking_lot::RwLock::new(fields));
+        let value = KiviDBValue::Hash(fields.clone());
+        restore_into_store(
+            vec![HashMap::from([(Key::from(&b"pairs"[..]), value)])],
+            &store,
+        );
+        let config = Spill {
+            part: 4093,
+            ..spill(dir.path())
+        };
+        assert_eq!(assert_same_capture(&store, &config, 4), 1);
+        fields.write().insert_bytes(b"one-more", b"");
+        for part in [4093, 4096, 1 << 20] {
+            let config = Spill {
+                part,
+                ..spill(dir.path())
+            };
+            assert_eq!(assert_same_capture(&store, &config, 4), 2);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    fn big_hash(n: u32) -> KiviDBValue {
+        let mut fields = crate::types::HashFields::with_capacity(n as usize);
+        for i in 0..n {
+            fields.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+        }
+        KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)))
+    }
+
+    #[test]
+    fn split_hash_captures_both_arrays_during_a_resize() {
+        let mut fields = crate::types::HashFields::table_with_capacity(0);
+        for i in 0..262_144u32 {
+            fields.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+            if fields.len() >= 65_536 && fields.table().unwrap().resizing() {
+                break;
+            }
+        }
+        // Move some groups into the new array, leaving the rest in the old one.
+        let n = fields.len() as u32;
+        for i in n..n + 64 {
+            fields.insert_bytes(&i.to_le_bytes(), &i.to_be_bytes());
+        }
+        assert!(fields.table().unwrap().resizing());
+        let count = fields.len();
+        let store = store::new_store(1);
+        let value = KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(fields)));
+        restore_into_store(vec![HashMap::from([(Key::from(&b"h"[..]), value)])], &store);
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        for threads in [2, 4] {
+            assert!(assert_same_capture(&store, &spill, threads) >= 2);
+        }
+
+        // Both writers share the table walk. Check the loaded fields against
+        // the original sequence independently of either traversal.
+        let image = freeze_with_threads(&store, None, true, Some(&spill), 4, true)
+            .unwrap()
+            .into_payload()
+            .unwrap();
+        let loaded = load_snapshot_bytes(&image).unwrap();
+        let KiviDBValue::Hash(hash) = &loaded.dbs[0][&b"h"[..]] else {
+            panic!("expected a hash");
+        };
+        let hash = hash.read();
+        assert_eq!(hash.len(), count);
+        for i in 0..count as u32 {
+            assert_eq!(
+                hash.get_bytes(&i.to_le_bytes()),
+                Some(i.to_be_bytes().as_slice()),
+                "field {i}"
+            );
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_hashes_keep_their_place_in_a_small_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(2);
+        let a = Key::from(&b"large:a"[..]);
+        let until = unix_ms_now() + 3_600_000;
+        let mut first = HashMap::from([
+            (a.clone(), big_hash(196_609)),
+            (Key::from(&b"large:b"[..]), big_hash(131_072)),
+            (Key::from(&b"large:c"[..]), big_hash(131_073)),
+        ]);
+        for i in 0..64 {
+            first.insert(Key::from(format!("small:{i}").as_bytes()), hash("k", "v"));
+        }
+        let mut timed = crate::types::HashInner::new();
+        timed.fields.insert_bytes("f", b"v");
+        timed.expiries.insert("f", until);
+        first.insert(
+            Key::from(&b"timed"[..]),
+            KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(timed))),
+        );
+        restore_into_store(vec![first, HashMap::new()], &store);
+        restore_expiries_into_store(vec![HashMap::from([(a, until)]), HashMap::new()], &store);
+        let spill = spill(dir.path());
+        // Three hashes can use three streams, but the spare slot is
+        // reserved for the spill writers on this four-slot capture.
+        assert_eq!(assert_same_capture(&store, &spill, 4), 3);
+        assert_eq!(assert_same_capture(&store, &spill, 3), 3);
+        assert_eq!(assert_same_capture(&store, &spill, 2), 2);
+        // No proof of a cut: a disk image must stay on its shard worker.
+        let unsplit = freeze_with_threads(&store, None, true, Some(&spill), 4, false).unwrap();
+        assert_eq!(unsplit.worker_times.len(), 1);
+        assert!(unsplit.into_payload().unwrap() == kept(&store));
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn split_hash_spills_with_a_slow_or_failing_writer() {
+        let store = store::new_store(1);
+        let db = HashMap::from([(Key::from(&b"one"[..]), big_hash(131_072))]);
+        restore_into_store(vec![db], &store);
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let slow = Spill {
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, true);
+        stalled.store(false, Ordering::Release);
+        let frozen = frozen.unwrap();
+        assert_eq!(frozen.worker_times.len(), 2);
+        assert!(pieces(&frozen, 0).any(|piece| matches!(piece, Piece::Held(_))));
+        for slot in 0..2 {
+            assert!(
+                pieces(&frozen, 0)
+                    .any(|p| matches!(p, Piece::Spilled { stream, .. } if *stream == slot))
+            );
+        }
+        assert!(frozen.into_payload().unwrap() == kept(&store));
+        let bad = spill(&dir.path().join("missing"));
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, true)
+            .and_then(FrozenDataset::into_payload);
+        assert!(result.is_err());
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn cancelled_collection_ranges_never_start_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(1);
+        let key = Key::from(&b"cancel"[..]);
+        let shard = store::shard_index(store[0].len(), "cancel");
+        restore_into_store(vec![HashMap::from([(key, big_hash(196_608))])], &store);
+        assert_eq!(assert_same_capture(&store, &config, 4), 3);
+        let failed = AtomicBool::new(false);
+        let scanning = std::sync::atomic::AtomicUsize::new(1);
+        let mut streams = [SpillStream::default(), SpillStream::default()];
+        let (mut part, _) = capture_slot(
+            &[&store[0][shard]],
+            Some((&config, 0, &mut streams[0])),
+            &failed,
+            Some((&scanning, 2)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(part.deferred.len(), 1);
+        failed.store(true, Ordering::Relaxed);
+        let error = large_collection::finish(
+            vec![(0, part.deferred)],
+            &mut [part.encoded],
+            &config,
+            &mut streams,
+            &mut Vec::new(),
+            &mut part.counted,
+            &failed,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(streams.iter().all(|stream| stream.writer.is_none()));
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_short_piece_before_a_range_needs_no_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        let mut stream = SpillStream::default();
+        let mut out = SpillingBuf::new(Some((&spill, 0, &mut stream)));
+        out.write_all(b"small").unwrap();
+        out.end_piece().unwrap();
+        out.write_all(b"tail").unwrap();
+        let (encoded, mut counted) = out.finish().unwrap();
+        assert!(stream.writer.is_none());
+        assert_eq!(stream.buffers, 0);
+        let mut bytes = Vec::new();
+        encoded
+            .write_to(&mut bytes, &mut [stream], &mut counted, &mut Vec::new())
+            .unwrap();
+        assert_eq!(bytes, b"smalltail");
+        assert_eq!(counted.bytes(), 0);
+    }
+
+    #[test]
+    fn mixed_batches_keep_spilled_neighbors_and_early_results_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = spill(dir.path());
+        let store = store::new_store(1);
+        let mut db = HashMap::new();
+        let mut names = (0u32..)
+            .map(|i| format!("key:{i}"))
+            .filter(|key| store::shard_index(store[0].len(), key) == 0);
+        for i in 0..6 {
+            let key = Key::from(names.next().unwrap().as_bytes());
+            db.insert(
+                key,
+                match i {
+                    0 => big_hash(131_072),
+                    2 => big_hash(65_537),
+                    3 => packed_sequence(131_073, false),
+                    _ => big_zset(131_073, true),
+                },
+            );
+        }
+        for name in names.take(12) {
+            db.insert(
+                Key::from(name.as_bytes()),
+                hash("k", &"v".repeat(config.part + 7)),
+            );
+        }
+        restore_into_store(vec![db], &store);
+        let run = [&store[0][0]];
+        let failed = AtomicBool::new(false);
+        // Simulate the last worker and a worker whose peer is still scanning.
+        let capture = |scanners, slots| {
+            let scanning = std::sync::atomic::AtomicUsize::new(scanners);
+            let mut streams: Vec<_> = (0..slots).map(|_| SpillStream::default()).collect();
+            let (mut part, _) = capture_slot(
+                &run,
+                Some((&config, 0, &mut streams[0])),
+                &failed,
+                (scanners > 0).then_some((&scanning, slots)),
+                None,
+            )
+            .unwrap();
+            let early = part.deferred.iter().filter(|item| item.is_ready()).count();
+            let keys = if slots >= 4 { 6 } else { 5 };
+            assert_eq!(early, if scanners == 2 { keys - 1 } else { 0 });
+            assert_eq!(part.deferred.len(), if scanners == 0 { 0 } else { keys });
+            let mut encoded = [part.encoded];
+            if !part.deferred.is_empty() {
+                large_collection::finish(
+                    vec![(0, part.deferred)],
+                    &mut encoded,
+                    &config,
+                    &mut streams,
+                    &mut Vec::new(),
+                    &mut part.counted,
+                    &failed,
+                )
+                .unwrap();
+            }
+            for stream in &mut streams {
+                stream.captured(&config);
+            }
+            let [output] = encoded;
+            let mut bytes = Vec::new();
+            output
+                .write_to(&mut bytes, &mut streams, &mut part.counted, &mut Vec::new())
+                .unwrap();
+            bytes
+        };
+        let expected = capture(0, 1);
+        for slots in [2, 3, 4] {
+            assert!(capture(1, slots) == expected);
+            assert!(capture(2, slots) == expected);
+        }
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    fn pieces(frozen: &FrozenDataset, db: usize) -> impl Iterator<Item = &Piece> {
+        frozen.dbs[db]
+            .encoded
+            .iter()
+            .flat_map(|part| part.pieces.iter())
+    }
+
+    fn listing(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    /// Several capture threads spill, the spill of each thread is used by
+    /// that thread of every database (one file a thread, whatever the
+    /// databases), and a value larger than several parts is spilled across
+    /// them. Nothing is left in the directory.
+    #[test]
+    fn a_capture_that_spills_lays_out_the_same_image() {
+        let store = dataset();
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path());
+        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
+        let threads = crate::cpus::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8);
+        assert_eq!(spilling.spills.len(), threads);
+        let streams = |db: usize| {
+            let mut streams: Vec<usize> = pieces(&spilling, db)
+                .map(|piece| match piece {
+                    Piece::Spilled { stream, .. } => *stream,
+                    Piece::Held(_) => panic!("database {db}: a piece held with `waits`"),
+                })
+                .collect();
+            streams.dedup();
+            streams
+        };
+        let first = streams(0);
+        assert!(
+            first.len() >= threads.min(2),
+            "database 0 spilled through {first:?}"
+        );
+        assert!(first.iter().all(|&stream| stream < threads));
+        // Under 100,000 keys: one capture thread, the first one's spill.
+        assert_eq!(streams(1), vec![0], "database 1");
+        assert!(streams(2).is_empty(), "database 2 has strings only");
+        assert_eq!(listing(dir.path()), 0);
+
+        let image = spilling.into_payload().unwrap();
+        let kept = kept(&store);
+        assert_eq!(image.len(), kept.len());
+        assert!(image == kept, "the images differ");
+        assert_eq!(listing(dir.path()), 0);
+        let loaded = load_snapshot_from(image.as_slice()).unwrap();
+        assert_eq!(loaded.dbs[0].len(), 121_004);
+        assert_eq!(loaded.dbs[1].len(), 1);
+        assert_eq!(loaded.dbs[2].len(), 100);
+    }
+
+    /// A writer that does not keep up (here: writes nothing until the
+    /// capture is over): a capture thread does not wait for it, it holds
+    /// the parts that do not fit in the queue in memory. The image is the
+    /// same.
+    #[test]
+    fn a_capture_whose_writer_is_behind_holds_the_rest() {
+        let store = dataset();
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let spill = Spill {
+            waits: false,
+            stalled: Some(stalled.clone()),
+            ..spill(dir.path())
+        };
+        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
+        let (mut held, mut spilled) = (0, 0);
+        for db in 0..3 {
+            for piece in pieces(&spilling, db) {
+                match piece {
+                    Piece::Held(_) => held += 1,
+                    Piece::Spilled { .. } => spilled += 1,
+                }
+            }
+        }
+        assert!(spilled > 0, "nothing was queued");
+        assert!(
+            spilled <= spilling.spills.len() * spill.queue,
+            "{spilled} parts queued to writers that took none"
+        );
+        assert!(held > spilled, "{held} held, {spilled} queued");
+        stalled.store(false, Ordering::Release);
+        let image = spilling.into_payload().unwrap();
+        assert!(image == kept(&store), "the images differ");
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    /// The named file, where there is no `O_TMPFILE`: removed once open.
+    #[test]
+    fn a_capture_spills_to_a_named_file_where_it_must() {
+        let store = dataset();
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill {
+            named: true,
+            ..spill(dir.path())
+        };
+        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
+        let image = spilling.into_payload().unwrap();
+        assert!(image == kept(&store), "the images differ");
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    /// A spill file that reads back otherwise than it was written fails
+    /// the image, rather than putting other bytes in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_spill_file_read_back_differently_fails_the_image() {
+        use std::os::unix::fs::FileExt;
+        let store = dataset();
+        let dir = tempfile::tempdir().unwrap();
+        let mut spilling = freeze(&store, None, true, Some(&spill(dir.path())), true).unwrap();
+        let written = spilling.spills[0].file().unwrap();
+        let mut byte = [0u8; 1];
+        written.file.read_exact_at(&mut byte, 100).unwrap();
+        byte[0] ^= 0x20;
+        written.file.write_all_at(&byte, 100).unwrap();
+        let failed = spilling.into_payload().unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::InvalidData, "{failed}");
+    }
+
+    /// A spill file that cannot be made (here: its directory is not there)
+    /// fails the capture or the image, whichever comes to it first.
+    #[test]
+    fn a_spill_that_cannot_be_made_fails_the_save() {
+        let store = dataset();
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill {
+            waits: false,
+            ..spill(&dir.path().join("not-there"))
+        };
+        let image =
+            freeze(&store, None, true, Some(&spill), true).and_then(FrozenDataset::into_payload);
+        assert!(image.is_err());
+        assert_eq!(listing(dir.path()), 0);
     }
 }

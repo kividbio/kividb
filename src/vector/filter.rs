@@ -17,6 +17,9 @@
 //   @n:[1 10]  @n:[(1 +inf]  @n:[5]  NUMERIC: range, exclusive bound, equal
 //   @n>=5  @n==5  @n!=5  @n<5       NUMERIC comparisons
 //   @v:[VECTOR_RANGE 0.2 $vec]=>{$YIELD_DISTANCE_AS: d}
+//   @g:[WITHIN $shape]              GEOSHAPE: WITHIN, CONTAINS, INTERSECTS
+//                                   or DISJOINT the WKT given as a
+//                                   parameter (dialect 2 and later)
 //   ( … )                           grouping
 //   <filter>=>[KNN 10 @v $vec AS d EF_RUNTIME 100]
 //   $name                           wherever a value goes: from PARAMS
@@ -26,7 +29,7 @@
 // `VECTOR_RANGE` query returned nothing at all without saying why.
 
 use super::stem::Language;
-use super::{DistanceMetric, FieldType, IndexDef, SchemaField, VectorType};
+use super::{DistanceMetric, FieldType, IndexDef, IndexOn, SchemaField, VectorType};
 use ahash::AHashMap;
 
 /// `PARAMS` of a query: name → value.
@@ -42,7 +45,7 @@ pub trait Doc {
 
 impl Doc for crate::types::HashFields {
     fn field_bytes(&self, field: &str) -> Option<&[u8]> {
-        self.get(field).map(|v| &**v)
+        self.get_bytes(field)
     }
 }
 
@@ -69,6 +72,10 @@ pub enum TextMatch {
     /// The bare stem a query's word is expanded with, where it differs from
     /// the word: matched as [`TextMatch::Exact`] is.
     Expanded(String),
+    /// The phonetic code (`<JN`) a query's word is expanded with, on the
+    /// fields that are `PHONETIC`: a document's word of the same code is a
+    /// match (see `phonetic`).
+    Phonetic(String),
 }
 
 /// What [`TextMatch::Stem`] needs to tell whether a document's word has the
@@ -95,6 +102,10 @@ impl TextMatch {
     pub(crate) fn matches(&self, token: &str) -> bool {
         match self {
             TextMatch::Exact(t) | TextMatch::Expanded(t) => token == t,
+            TextMatch::Phonetic(t) => {
+                let min = crate::commands::search_tools::config_number("MIN_PHONETIC_TERM_LEN", 3);
+                super::phonetic::term_of(token, min as usize).as_deref() == Some(t.as_str())
+            }
             TextMatch::Stem(stem) => stem.has(stem.language, token),
             TextMatch::Prefix(p) => token.starts_with(p.as_str()),
             TextMatch::Suffix(s) => token.ends_with(s.as_str()),
@@ -123,6 +134,18 @@ pub enum Filter {
         lo_exclusive: bool,
         hi: f64,
         hi_exclusive: bool,
+    },
+    /// `@field:[lon lat radius unit]`, or `GEOFILTER` (#1004): a point of
+    /// the GEO `field` within `radius_m` metres of (`lon`, `lat`). `json`:
+    /// the index is on JSON, whose fields hold several points.
+    Geo {
+        field: String,
+        lon: f64,
+        lat: f64,
+        radius_m: f64,
+        json: bool,
+        /// The unit the radius was given in, lower case: for `FT.EXPLAIN`.
+        unit: String,
     },
     /// `@field != v`
     NumericNot {
@@ -154,6 +177,17 @@ pub enum Filter {
     And(Box<Filter>, Box<Filter>),
     Or(Box<Filter>, Box<Filter>),
     Not(Box<Filter>),
+    /// `@field:[WITHIN $shape]` and its kin (#1096): the GEOSHAPE `field`
+    /// holds a shape that stands in `predicate` to the query's. Measured
+    /// when the query was read (`shape::resolve`): `verdicts` say which
+    /// documents match, by their values and by their ids.
+    GeoShape {
+        field: String,
+        predicate: super::shape::Predicate,
+        /// The query's WKT, as given: for `FT.EXPLAIN`.
+        wkt: String,
+        verdicts: std::sync::Arc<super::shape::Verdicts>,
+    },
     /// `~expr`: matches whether or not `expr` does.
     Optional(Box<Filter>),
     /// `*` — match everything
@@ -179,6 +213,48 @@ impl Filter {
         }
     }
 
+    /// `INFIELDS` of FT.SEARCH: each text clause looks only in those of its
+    /// fields that are among `fields` ([`text_fields_named`]: TEXT fields, by
+    /// the names clauses hold them under), and one left with none matches
+    /// nothing. As in Redis,
+    /// where the option narrows every clause's field mask: `@title:x`
+    /// with `INFIELDS 1 body` matches nothing, and `-x` with `INFIELDS 1
+    /// title` is every document without `x` in its title. Tag, numeric and
+    /// vector clauses are left as they are.
+    pub fn in_fields(self, fields: &[String]) -> Filter {
+        let narrowed = |mut own: Vec<String>| {
+            own.retain(|f| fields.contains(f));
+            own
+        };
+        match self {
+            Filter::Text { fields: own, term } => {
+                let own = narrowed(own);
+                if own.is_empty() {
+                    Filter::MatchNone
+                } else {
+                    Filter::Text { fields: own, term }
+                }
+            }
+            Filter::Phrase { fields: own, terms } => {
+                let own = narrowed(own);
+                if own.is_empty() {
+                    Filter::MatchNone
+                } else {
+                    Filter::Phrase { fields: own, terms }
+                }
+            }
+            Filter::And(l, r) => {
+                Filter::And(Box::new(l.in_fields(fields)), Box::new(r.in_fields(fields)))
+            }
+            Filter::Or(l, r) => {
+                Filter::Or(Box::new(l.in_fields(fields)), Box::new(r.in_fields(fields)))
+            }
+            Filter::Not(inner) => Filter::Not(Box::new(inner.in_fields(fields))),
+            Filter::Optional(inner) => Filter::Optional(Box::new(inner.in_fields(fields))),
+            other => other,
+        }
+    }
+
     /// Whether any clause is a text clause — whether relevance means anything
     /// for this query.
     pub fn has_text(&self) -> bool {
@@ -189,6 +265,41 @@ impl Filter {
             _ => false,
         }
     }
+}
+
+/// A GEO clause's radius in metres: positive, in `m`, `km`, `mi` or `ft`
+/// (any case), as Redis 8.10 takes it. An infinite one reaches every point.
+pub fn geo_radius(radius: f64, unit: &str) -> Result<f64, String> {
+    let radius_m = crate::geohash::to_meters(radius, unit)
+        .ok_or_else(|| "Invalid GeoFilter unit".to_string())?;
+    if radius.is_nan() || radius <= 0.0 {
+        return Err("Invalid GeoFilter radius".into());
+    }
+    Ok(radius_m)
+}
+
+/// A GEO clause's centre: a finite longitude within ±180 and latitude
+/// within ±90, as Redis 8.10 takes it (a latitude past what a geohash holds
+/// is a centre no point is near, not an error).
+pub fn geo_lon_lat(lon: f64, lat: f64) -> Result<(f64, f64), String> {
+    if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+        return Err("Invalid GeoFilter lat/lon".into());
+    }
+    Ok((lon, lat))
+}
+
+/// The TEXT fields of `def` that `INFIELDS` names (by attribute, the name
+/// `AS` gave a field), by the names text clauses hold them under: read from
+/// the schema, so each is there once and the list is never longer than the
+/// schema, however many names are given. A name that is no TEXT field of
+/// the index is no field to look in.
+pub fn text_fields_named(def: &IndexDef, names: &[String]) -> Vec<String> {
+    let names: ahash::AHashSet<&str> = names.iter().map(String::as_str).collect();
+    def.fields
+        .iter()
+        .filter(|f| matches!(f.field_type, FieldType::Text) && names.contains(f.attribute()))
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 /// `=>[KNN k @field $vec …]`, with everything resolved.
@@ -241,6 +352,20 @@ pub struct QueryOptions {
     pub verbatim: bool,
     /// The language to stem the query's words in: the index's if `None`.
     pub language: Option<Language>,
+    /// The query's `DIALECT`, or the engine's default; 0 when not known
+    /// (the later dialects' reading, which is what a query read by the
+    /// engine itself has). In dialect 1, `-` and `~` take the rest of the
+    /// query as their operand: see `Parser::unary_clause`.
+    pub dialect: u8,
+    /// When the query is to give up (`TIMEOUT`): a GEOSHAPE clause, whose
+    /// shapes are measured as the query is read, stops then.
+    pub deadline: Option<std::time::Instant>,
+    /// The query is only to be read, not run (`FT.EXPLAIN`, a coordinator
+    /// that hands it on): a GEOSHAPE clause measures no shape.
+    pub skip_shapes: bool,
+    /// What the query's GEOSHAPE clauses may spend, together (see
+    /// `shape::Allowance`).
+    pub shape_allowance: super::shape::Allowance,
 }
 
 /// A parsed query.
@@ -254,6 +379,7 @@ pub struct Query {
 
 /// Parse `query` against the schema of `def`, taking `$name` values from
 /// `params`. `Err` is the message for the client.
+#[cfg(test)]
 pub fn parse_query(query: &str, params: &Params, def: &IndexDef) -> Result<Query, String> {
     parse_query_with(query, params, def, QueryOptions::default())
 }
@@ -274,6 +400,13 @@ pub fn parse_query_with(
         depth: 0,
         verbatim: options.verbatim,
         language: options.language.unwrap_or(def.language.language),
+        dialect1: options.dialect == 1,
+        deadline: options.deadline,
+        skip_shapes: options.skip_shapes,
+        shapes: ShapeState::new(options.shape_allowance),
+        stop_tilde: false,
+        stop_minus: false,
+        only_stopwords: false,
     };
     parser.skip_ws();
     let filter = if parser.at_end() {
@@ -331,6 +464,21 @@ struct Parser<'a> {
     verbatim: bool,
     /// The language the query's words are stemmed in.
     language: Language,
+    /// Dialect 1: `-` and `~` apply to the rest of the query.
+    dialect1: bool,
+    /// See [`QueryOptions::deadline`].
+    deadline: Option<std::time::Instant>,
+    /// See [`QueryOptions::skip_shapes`].
+    skip_shapes: bool,
+    /// What the GEOSHAPE clauses read so far have spent.
+    shapes: ShapeState,
+    /// Dialect 1, inside the operand of a `~` or `-`: a later `~` starts a
+    /// clause of its own, not part of the operand.
+    stop_tilde: bool,
+    /// The same for `-`, inside the operand of one.
+    stop_minus: bool,
+    /// The last run of clauses read was nothing but stopwords.
+    only_stopwords: bool,
 }
 
 /// The most clauses a query may have, and the deepest it may nest. A query is
@@ -340,6 +488,32 @@ struct Parser<'a> {
 /// down.
 const CLAUSES_MAX: usize = 1024;
 const DEPTH_MAX: u32 = 64;
+
+/// What the GEOSHAPE clauses of one query have spent of its allowance: one
+/// budget of steps for all of them, how many there have been, and the bytes
+/// of answers they keep.
+struct ShapeState {
+    allowance: super::shape::Allowance,
+    budget: Option<super::shape::Budget>,
+    clauses: usize,
+    room: usize,
+}
+
+impl ShapeState {
+    fn new(mut allowance: super::shape::Allowance) -> Self {
+        // Every other command waits for one run alone (`MULTI`/`EXEC`, a
+        // script run alone): it may measure a sixteenth as much.
+        if crate::command_gate::alone_on_this_thread() {
+            allowance.steps /= 16;
+        }
+        Self {
+            allowance,
+            budget: None,
+            clauses: 0,
+            room: allowance.bytes,
+        }
+    }
+}
 
 /// Characters that end a bare word.
 fn is_word_end(c: char) -> bool {
@@ -426,6 +600,10 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 None | Some(')') | Some('|') => break,
                 Some('=') if self.rest().starts_with("=>[") => break,
+                // Dialect 1: inside the operand of a `~` or `-`, one more
+                // `~` (or `-`, in the operand of a `-`) ends it.
+                Some('~') if self.stop_tilde && clauses.len() + dropped > 0 => break,
+                Some('-') if self.stop_minus && clauses.len() + dropped > 0 => break,
                 _ => {}
             }
             match self.unary(scope)? {
@@ -436,11 +614,13 @@ impl<'a> Parser<'a> {
         if clauses.is_empty() {
             // Nothing but stopwords: they are in no index, so nothing matches.
             return if dropped > 0 {
+                self.only_stopwords = true;
                 Ok(Filter::MatchNone)
             } else {
                 Err(self.syntax_error_at(start))
             };
         }
+        self.only_stopwords = false;
         let mut clauses = clauses.into_iter();
         let first = clauses.next().unwrap_or(Filter::MatchAll);
         Ok(clauses.fold(first, Filter::and))
@@ -460,6 +640,37 @@ impl<'a> Parser<'a> {
     }
 
     fn unary_clause(&mut self, scope: Option<&[String]>) -> Result<Option<Filter>, String> {
+        // Dialect 1: `-` and `~` take the rest of the query, up to the next
+        // `)` (a `|` is part of it), as their operand: `~a b` is an optional
+        // `a b`, `-a b` is not (`a b`), and `a ~b c | d` is `a` with an
+        // optional `b c | d`. A later `~` starts a clause of its own, and in
+        // the operand of a `-`, so does a later `-`.
+        if self.dialect1 && matches!(self.peek(), Some('-' | '~')) {
+            let minus = self.eat('-');
+            if !minus {
+                self.eat('~');
+            }
+            self.skip_ws();
+            let (was_tilde, was_minus) = (self.stop_tilde, self.stop_minus);
+            self.stop_tilde = true;
+            self.stop_minus |= minus;
+            self.only_stopwords = false;
+            let operand = self.or_expr(scope);
+            let only_stopwords = self.only_stopwords;
+            self.stop_tilde = was_tilde;
+            self.stop_minus = was_minus;
+            let operand = operand?;
+            return Ok(Some(
+                if only_stopwords && matches!(operand, Filter::MatchNone) {
+                    // "not, or optionally, a stopword": every document.
+                    Filter::MatchAll
+                } else if minus {
+                    Filter::Not(Box::new(operand))
+                } else {
+                    Filter::Optional(Box::new(operand))
+                },
+            ));
+        }
         if self.eat('-') {
             self.skip_ws();
             return Ok(Some(match self.unary(scope)? {
@@ -484,10 +695,23 @@ impl<'a> Parser<'a> {
                 if name == "yield_distance_as"
                     && let Filter::VectorRange { yield_as, .. } = &mut clause
                 {
-                    *yield_as = Some(value);
+                    *yield_as = Some(value.clone());
                 }
-                // $weight, $slop, $inorder, $phonetic, $epsilon: accepted;
-                // they tune ranking or approximation, not what matches.
+                // `$phonetic`: whether the clause's words are also looked for by
+                // their phonetic codes (default: on the PHONETIC fields).
+                if name == "phonetic" {
+                    match value.to_ascii_lowercase().as_str() {
+                        "false" => clause = without_phonetic(clause),
+                        "true" => {
+                            if !has_phonetic(&clause) {
+                                return Err("field does not support phonetics".into());
+                            }
+                        }
+                        _ => return Err(self.syntax_error()),
+                    }
+                }
+                // $weight, $slop, $inorder, $epsilon: accepted; they tune
+                // ranking or approximation, not what matches.
             }
         }
         Ok(Some(clause))
@@ -498,7 +722,13 @@ impl<'a> Parser<'a> {
             Some('(') => {
                 self.bump();
                 self.skip_ws();
-                let inner = self.or_expr(scope)?;
+                // A `~` or `-` inside the parentheses is of the group, not
+                // one that ends the operand of the `~` or `-` outside.
+                let flags = (self.stop_tilde, self.stop_minus);
+                (self.stop_tilde, self.stop_minus) = (false, false);
+                let inner = self.or_expr(scope);
+                (self.stop_tilde, self.stop_minus) = flags;
+                let inner = inner?;
                 self.skip_ws();
                 if !self.eat(')') {
                     return Err(self.syntax_error());
@@ -751,6 +981,44 @@ impl<'a> Parser<'a> {
         self.pos += len + 1;
         let tokens: Vec<&str> = inner.split_whitespace().collect();
 
+        // `[WITHIN $shape]`: a GEOSHAPE field's syntax, and no other's.
+        if let Some(predicate) = tokens
+            .first()
+            .and_then(|word| super::shape::Predicate::parse(word))
+        {
+            return self.shape_clause(field, predicate, &tokens, inner, inner_start, start);
+        }
+
+        // `[lon lat radius unit]`: a GEO field's syntax, and no other's.
+        if let [lon, lat, radius, unit] = tokens.as_slice() {
+            if !matches!(field.field_type, FieldType::Geo) {
+                return Err(format!(
+                    "Expected a GEO field at offset {start} near {}",
+                    field.attribute()
+                ));
+            }
+            // `nan` is no number here, as in Redis.
+            let number = |token: &str| match self.number(token) {
+                Ok(v) if !v.is_nan() => Ok(v),
+                _ => Err(self.syntax_error_at(inner_start)),
+            };
+            let (lon, lat, radius) = (number(lon)?, number(lat)?, number(radius)?);
+            let unit = match unit.strip_prefix('$') {
+                Some(name) => self.param_text(name)?,
+                None => unit.to_string(),
+            };
+            let radius_m = geo_radius(radius, &unit)?;
+            let lon_lat = geo_lon_lat(lon, lat)?;
+            return Ok(Filter::Geo {
+                field: field.name.clone(),
+                lon: lon_lat.0,
+                lat: lon_lat.1,
+                radius_m,
+                json: matches!(self.def.on, IndexOn::Json),
+                unit: unit.to_ascii_lowercase(),
+            });
+        }
+
         if tokens
             .first()
             .is_some_and(|t| t.eq_ignore_ascii_case("VECTOR_RANGE"))
@@ -814,6 +1082,78 @@ impl<'a> Parser<'a> {
             lo_exclusive,
             hi,
             hi_exclusive,
+        })
+    }
+
+    /// `@field:[WITHIN $shape]`, read as Redis 8.10 reads it: from dialect 2
+    /// on, the shape a parameter, as WKT. The shapes of the index are
+    /// measured here, once for the query (see `shape::resolve`).
+    fn shape_clause(
+        &mut self,
+        field: &SchemaField,
+        predicate: super::shape::Predicate,
+        tokens: &[&str],
+        inner: &str,
+        inner_start: usize,
+        start: usize,
+    ) -> Result<Filter, String> {
+        if self.dialect1 {
+            return Err(self.syntax_error_at(inner_start + inner.find(tokens[0]).unwrap_or(0)));
+        }
+        let FieldType::GeoShape { flat } = field.field_type else {
+            return Err(format!(
+                "Expected a GEOSHAPE field at offset {start} near {}",
+                field.attribute()
+            ));
+        };
+        let Some(shape) = tokens.get(1) else {
+            return Err(self.syntax_error_at(inner_start + inner.len()));
+        };
+        // Inline WKT is no parameter: a syntax error where it starts.
+        let Some(name) = shape.strip_prefix('$') else {
+            let at = inner_start + inner.find(shape).unwrap_or(0);
+            return Err(self.syntax_error_at(at));
+        };
+        if tokens.len() != 2 {
+            return Err(self.syntax_error_at(inner_start));
+        }
+        let Some(raw) = self.params.get(name) else {
+            return Err(format!(
+                "SEARCH_PARAM_NOT_FOUND Parameter not found `{name}`"
+            ));
+        };
+        self.shapes.clauses += 1;
+        if self.shapes.clauses > self.shapes.allowance.clauses {
+            return Err(format!(
+                "SEARCH_GENERIC A query may have at most {} GEOSHAPE clauses",
+                self.shapes.allowance.clauses
+            ));
+        }
+        let query = super::shape::parse(raw, flat)
+            .map_err(|e| format!("SEARCH_VALUE_BAD Error querying geoshape index: {e}"))?;
+        let verdicts = if self.skip_shapes {
+            super::shape::Verdicts::default()
+        } else {
+            let (steps, deadline) = (self.shapes.allowance.steps, self.deadline);
+            let budget = self
+                .shapes
+                .budget
+                .get_or_insert_with(|| super::shape::Budget::with_steps(steps, deadline));
+            super::shape::resolve(
+                self.def,
+                &field.name,
+                predicate,
+                &query,
+                budget,
+                &mut self.shapes.room,
+                self.shapes.allowance.bytes,
+            )?
+        };
+        Ok(Filter::GeoShape {
+            field: field.name.clone(),
+            predicate,
+            wkt: String::from_utf8_lossy(raw).into_owned(),
+            verdicts: std::sync::Arc::new(verdicts),
         })
     }
 
@@ -958,6 +1298,33 @@ impl<'a> Parser<'a> {
                 .fields
                 .iter()
                 .any(|f| f.name == *name && f.options.nostem)
+        };
+        // The word's phonetic code, on the PHONETIC fields of the clause:
+        // `word | <CODE | +stem`. A word is expanded whatever its length;
+        // only a word of `MIN_PHONETIC_TERM_LEN` bytes or more has a code in
+        // the index.
+        let base = {
+            let phonetic: Vec<String> = fields
+                .iter()
+                .filter(|name| {
+                    self.def.fields.iter().any(|f| {
+                        f.name == **name
+                            && matches!(f.field_type, FieldType::Text)
+                            && f.options.phonetic.is_some()
+                    })
+                })
+                .cloned()
+                .collect();
+            match super::phonetic::term_of(&word, 0) {
+                Some(code) if !phonetic.is_empty() => Filter::Or(
+                    Box::new(base),
+                    Box::new(Filter::Text {
+                        fields: phonetic,
+                        term: TextMatch::Phonetic(code),
+                    }),
+                ),
+                _ => base,
+            }
         };
         let stem_fields: Vec<String> = if scoped {
             fields.iter().filter(|f| !nostem(f)).cloned().collect()
@@ -1208,6 +1575,48 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// `clause` without the phonetic codes its words were expanded with
+/// (`$phonetic: false`).
+fn without_phonetic(clause: Filter) -> Filter {
+    match clause {
+        Filter::Or(left, right) => {
+            if matches!(
+                &*right,
+                Filter::Text {
+                    term: TextMatch::Phonetic(_),
+                    ..
+                }
+            ) {
+                return without_phonetic(*left);
+            }
+            Filter::Or(
+                Box::new(without_phonetic(*left)),
+                Box::new(without_phonetic(*right)),
+            )
+        }
+        Filter::And(left, right) => Filter::And(
+            Box::new(without_phonetic(*left)),
+            Box::new(without_phonetic(*right)),
+        ),
+        Filter::Not(inner) => Filter::Not(Box::new(without_phonetic(*inner))),
+        Filter::Optional(inner) => Filter::Optional(Box::new(without_phonetic(*inner))),
+        other => other,
+    }
+}
+
+/// Whether `clause` has a phonetic code in it (a word of a PHONETIC field).
+fn has_phonetic(clause: &Filter) -> bool {
+    match clause {
+        Filter::Text {
+            term: TextMatch::Phonetic(_),
+            ..
+        } => true,
+        Filter::Or(l, r) | Filter::And(l, r) => has_phonetic(l) || has_phonetic(r),
+        Filter::Not(inner) | Filter::Optional(inner) => has_phonetic(inner),
+        _ => false,
+    }
+}
+
 // ── Evaluator ─────────────────────────────────────────────────────────────────
 
 /// Whether `a` can be turned into `b` with at most `max` single-character
@@ -1309,6 +1718,29 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
             numeric_value(doc, field).is_some_and(|n| n != *value)
         }
 
+        Filter::Geo {
+            field,
+            lon,
+            lat,
+            radius_m,
+            json,
+            ..
+        } => {
+            crate::geohash::centre_searchable(*lat)
+                && doc.field_bytes(field).is_some_and(|raw| {
+                    super::geo::points(raw, *json).is_ok_and(|points| {
+                        points.iter().any(|&(point_lon, point_lat)| {
+                            crate::geohash::hash_within(
+                                crate::geohash::geohash_bits(point_lon, point_lat),
+                                *lon,
+                                *lat,
+                                *radius_m,
+                            )
+                        })
+                    })
+                })
+        }
+
         Filter::Text {
             fields,
             term: TextMatch::Stem(stem),
@@ -1353,6 +1785,14 @@ pub fn eval(filter: &Filter, doc: &dyn Doc) -> bool {
         Filter::VectorRange { radius, .. } => {
             range_distance(filter, doc).is_some_and(|distance| f64::from(distance) <= *radius)
         }
+
+        // By the value's digest: the shape was measured when the query was
+        // read, and is not read again.
+        Filter::GeoShape {
+            field, verdicts, ..
+        } => doc
+            .field_bytes(field)
+            .is_some_and(|raw| verdicts.admits(raw)),
 
         Filter::And(l, r) => eval(l, doc) && eval(r, doc),
         Filter::Or(l, r) => eval(l, doc) || eval(r, doc),
@@ -1418,8 +1858,25 @@ mod tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         }
         .into_def()
+    }
+
+    /// `INFIELDS`' names, read against the schema: by attribute, TEXT only,
+    /// each field once however often it is named.
+    #[test]
+    fn infields_names_resolve_against_the_schema() {
+        let def = schema();
+        let named = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            text_fields_named(&def, &names)
+        };
+        assert_eq!(named(&["title"; 1000]), ["title"]);
+        assert_eq!(named(&["body", "title", "body"]), ["title", "body"]);
+        assert_eq!(named(&["alias"]), ["stored_as"]);
+        assert!(named(&["stored_as", "k", "n", "v", "nosuch", "TITLE"]).is_empty());
     }
 
     fn doc(pairs: &[(&str, &str)]) -> AHashMap<String, Vec<u8>> {
@@ -1513,6 +1970,8 @@ mod tests {
             let options = QueryOptions {
                 verbatim: true,
                 language: None,
+                dialect: 0,
+                ..Default::default()
             };
             let parsed = parse_query_with(query, &Params::new(), &def, options).unwrap();
             eval(&parsed.filter, &doc(&d))

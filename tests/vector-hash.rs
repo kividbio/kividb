@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // Integration tests for vector search and hash commands.
 // Each test spins up a KiviDB server on a random port, runs commands
 // via a raw TCP connection, and asserts the RESP responses.
@@ -322,6 +323,28 @@ fn test_hincrby_hincrbyfloat() {
         .parse()
         .unwrap();
     assert!((f2 - 2.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_hincrby_uses_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    for stored in ["01", "+1", "-0", " 1", "1 "] {
+        c.cmds(&["HSET", "h", "f", stored]);
+        let reply = c.cmds(&["HINCRBY", "h", "f", "1"]);
+        assert!(matches!(&reply, RespValue::Error(e) if e == "ERR hash value is not an integer"));
+        assert_eq!(c.cmds(&["HGET", "h", "f"]).as_str(), stored);
+    }
+
+    for delta in ["01", "+1", "-0"] {
+        let reply = c.cmds(&["HINCRBY", "h", "new", delta]);
+        assert!(
+            matches!(&reply, RespValue::Error(e) if e == "ERR value is not an integer or out of range")
+        );
+        assert_eq!(c.cmds(&["HEXISTS", "h", "new"]).as_int(), 0);
+    }
 }
 
 #[test]
@@ -956,6 +979,34 @@ fn test_ft_info_hnsw_stats_and_debug_compact() {
     assert_eq!(find(entry, "field").unwrap().as_str(), "vec");
     assert_eq!(find(entry, "live_count").unwrap().as_str(), "3");
     assert_eq!(find(entry, "tombstone_count").unwrap().as_str(), "0");
+
+    // The helper-thread fields come after `hnsw_indexes`: the fields that
+    // were there before them keep their places.
+    let names: Vec<String> = arr
+        .iter()
+        .step_by(2)
+        .map(|v| match v {
+            RespValue::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+            RespValue::SimpleStr(s) => s.clone(),
+            _ => String::new(),
+        })
+        .filter(|n| n.starts_with("hnsw_"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "hnsw_live_count",
+            "hnsw_tombstone_count",
+            "hnsw_tombstone_ratio",
+            "hnsw_compaction_in_progress",
+            "hnsw_backlog",
+            "hnsw_backlog_bytes",
+            "hnsw_indexes",
+            "hnsw_index_threads",
+            "hnsw_index_threads_active",
+        ],
+        "FT.INFO's hnsw fields, in order"
+    );
 
     // Delete bumps tombstone count
     c.cmds(&["DEL", "v:2"]);
@@ -2000,7 +2051,10 @@ fn test_ft_aggregate_sortby_limit() {
         "3",
     ]);
     let arr = r.as_array();
-    assert_eq!(arr[0].as_int(), 3, "LIMIT 3 should return 3 rows");
+    // The total is the number of groups (5), as Redis 8.10 reports it, not
+    // the page; the page is the 3 rows after it.
+    assert_eq!(arr[0].as_int(), 5, "the total is the number of groups");
+    assert_eq!(arr.len() - 1, 3, "LIMIT 3 should return 3 rows");
 
     // Rows should be sorted by category ASC: a, b, c
     let rows: Vec<&[RespValue]> = arr[1..].iter().map(|v| v.as_array()).collect();
@@ -3872,15 +3926,15 @@ fn test_ft_hybrid_resp3_maps() {
         &v,
     ];
     let raw = raw_replies(port, &[vec![b"HELLO", b"3"], hybrid], "execution_time\r\n");
-    let reply = &raw[raw.find("%4\r\n$13\r\ntotal_results").expect(&raw)..];
+    let reply = &raw[raw.find("%4\r\n+total_results").expect(&raw)..];
     assert!(
         reply.starts_with(
-            "%4\r\n$13\r\ntotal_results\r\n:1\r\n$7\r\nresults\r\n*1\r\n%2\r\n$5\r\n__key\r\n$3\r\nd:1\r\n$7\r\n__score\r\n"
+            "%4\r\n+total_results\r\n:1\r\n+results\r\n*1\r\n%2\r\n$5\r\n__key\r\n$3\r\nd:1\r\n$7\r\n__score\r\n"
         ),
         "{reply}"
     );
     assert!(
-        reply.contains("$8\r\nwarnings\r\n*0\r\n$14\r\nexecution_time\r\n,"),
+        reply.contains("+warnings\r\n*0\r\n+execution_time\r\n,"),
         "{reply}"
     );
 }
@@ -3974,6 +4028,21 @@ fn test_ft_aggregate_geodistance_and_timefmt() {
     let row3 = arr3[1].as_array();
     let date_pos = row3.iter().position(|v| v.as_str() == "date").unwrap();
     assert_eq!(row3[date_pos + 1].as_str(), "2023-11-14");
+
+    // timefmt with non-ASCII literal text in the format (#978)
+    let r4 = c.cmds(&[
+        "FT.AGGREGATE",
+        "events",
+        "*",
+        "APPLY",
+        r#"timefmt(@ts, "%Y年%m月%d日")"#,
+        "AS",
+        "day",
+    ]);
+    let arr4 = r4.as_array();
+    let row4 = arr4[1].as_array();
+    let day_pos = row4.iter().position(|v| v.as_str() == "day").unwrap();
+    assert_eq!(row4[day_pos + 1].as_str(), "2023年11月14日");
 }
 
 #[test]
@@ -6118,7 +6187,11 @@ fn test_aggregate_with_knn_keeps_the_nearest() {
     ]);
     let rows = r.as_array();
     assert_eq!(rows.len(), 2, "{r:?}");
-    assert_eq!(rows[1].as_array()[1].as_str(), "near", "{r:?}");
+    // The distance first, as in Redis, then what LOAD names.
+    let row = rows[1].as_array();
+    assert_eq!(row[0].as_str(), "d", "{r:?}");
+    assert_eq!(row[2].as_str(), "name", "{r:?}");
+    assert_eq!(row[3].as_str(), "near", "{r:?}");
 }
 
 // ── A document that leaves its key leaves its indexes (#619) ────────────────
@@ -6869,4 +6942,131 @@ fn num_docs_follows_the_documents_of_each_index() {
     let alter: Vec<&str> = alter.split_whitespace().collect();
     assert!(c.cmds(&alter).is_ok(), "{alter:?}");
     assert_eq!(late(&mut c), [2, 1]);
+}
+
+/// Most of an HNSW index expires by active expiry, with no `DEL`: the graph
+/// is compacted all the same (the compaction worker finds it past the
+/// threshold), and a KNN finds the documents left before and after.
+#[test]
+fn expiry_of_most_of_an_index_compacts_its_graph() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    assert!(
+        c.cmds(&[
+            "FT.CREATE",
+            "exp",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "e:",
+            "SCHEMA",
+            "v",
+            "VECTOR",
+            "HNSW",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "4",
+            "DISTANCE_METRIC",
+            "L2",
+        ])
+        .is_ok()
+    );
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut kept: Vec<Vec<f32>> = Vec::new();
+    for i in 0..3000 {
+        let v: Vec<f32> = (0..4).map(|_| next()).collect();
+        if i % 5 == 0 {
+            let key = format!("e:keep:{i}");
+            c.cmd(&[b"HSET", key.as_bytes(), b"v", &pack_f32(&v)]);
+            kept.push(v);
+        } else {
+            let key = format!("e:tmp:{i}");
+            c.cmd(&[b"HSET", key.as_bytes(), b"v", &pack_f32(&v)]);
+            assert_eq!(c.cmds(&["PEXPIRE", &key, "1500"]).as_int(), 1);
+        }
+    }
+    // Each kept document is its own nearest.
+    let own_found = |c: &mut Conn, kept: &[Vec<f32>]| {
+        for (n, v) in kept.iter().enumerate().step_by(30) {
+            let q = pack_f32(v);
+            let r = c.cmd(&[
+                b"FT.SEARCH",
+                b"exp",
+                b"*=>[KNN 10 @v $q EF_RUNTIME 2000]",
+                b"PARAMS",
+                b"2",
+                b"q",
+                &q,
+                b"NOCONTENT",
+                b"DIALECT",
+                b"2",
+            ]);
+            let arr = r.as_array();
+            assert_eq!(arr[0].as_int(), 10, "{arr:?}");
+            let own = format!("e:keep:{}", n * 5);
+            assert!(
+                arr[1..].iter().any(|k| k.as_str() == own),
+                "{own} not among {arr:?}"
+            );
+        }
+    };
+    own_found(&mut c, &kept);
+
+    let info = |c: &mut Conn| -> (i64, i64) {
+        let r = c.cmds(&["FT.INFO", "exp"]);
+        let arr = r.as_array();
+        let field = |name: &str| -> i64 {
+            let at = arr
+                .iter()
+                .position(|x| matches!(x, RespValue::Bulk(b) if b == name.as_bytes()))
+                .unwrap_or_else(|| panic!("{name} not in FT.INFO"));
+            arr[at + 1].as_str().parse().unwrap()
+        };
+        (field("hnsw_live_count"), field("hnsw_tombstone_count"))
+    };
+    // The 2,400 expire, and the graph is compacted: at most a fifth of its
+    // slots are deleted ones (a compaction may begin before the last of
+    // them expire, and leave those for the next). The loop ends as soon as
+    // that holds; the deadline only bounds a slow machine.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let (live, tombstones) = loop {
+        let left = c.cmds(&["DBSIZE"]).as_int();
+        let (live, tombstones) = info(&mut c);
+        if left == 600 && live == 600 && tombstones * 5 < live + tombstones {
+            break (live, tombstones);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keys {left}, live {live}, deleted {tombstones}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(live, 600);
+    assert!(tombstones < 2400);
+    own_found(&mut c, &kept);
+    let r = c.cmd(&[
+        b"FT.SEARCH",
+        b"exp",
+        b"*=>[KNN 10 @v $q]",
+        b"PARAMS",
+        b"2",
+        b"q",
+        &pack_f32(&kept[0]),
+        b"NOCONTENT",
+        b"DIALECT",
+        b"2",
+    ]);
+    let arr = r.as_array();
+    assert_eq!(arr[0].as_int(), 10);
+    assert!(arr[1..].iter().all(|k| k.as_str().starts_with("e:keep:")));
 }

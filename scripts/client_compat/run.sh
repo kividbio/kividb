@@ -5,7 +5,8 @@
 #   scripts/client_compat/run.sh <host> <port> [step...]
 #
 # Steps (default: all four, in this order):
-#   bullmq-suite   BullMQ's vitest suite (taskforcesh/bullmq, tag BULLMQ_TAG)
+#   bullmq-suite   BullMQ's vitest suite (taskforcesh/bullmq at the release
+#                  benchmarks/bullmq-compat/version.sh pins, as compat.yml runs it)
 #   sidekiq-suite  Sidekiq's minitest suite (sidekiq/sidekiq, tag SIDEKIQ_TAG)
 #   bullmq-soak    scripts/client_compat/soak/bullmq/soak.mjs
 #   sidekiq-soak   scripts/client_compat/soak/sidekiq/soak.rb
@@ -73,7 +74,10 @@ helper() { # name image
 }
 helper "$NODE" node:22-bookworm
 helper "$RUBY" ruby:3.4-bookworm
-docker exec "$NODE" bash /h/fetch_suites.sh < /dev/null
+# The BullMQ release compat.yml tests (benchmarks/bullmq-compat), so the tree pins one.
+# shellcheck source=../../benchmarks/bullmq-compat/version.sh
+. "$HERE/../../benchmarks/bullmq-compat/version.sh"
+docker exec -e BULLMQ_TAG="$BULLMQ_TAG" "$NODE" bash /h/fetch_suites.sh < /dev/null
 
 SUMMARY=$OUT/summary.txt
 : > "$SUMMARY"
@@ -117,8 +121,8 @@ soak() { # bullmq|sidekiq  tag  extra-env...
   wait_ping
   if [ -n "${RESTART_WITH:-}" ]; then chaos "$OUT/progress-$lib-$tag" & cpid=$!; fi
   if [ "$lib" = bullmq ]; then
-    docker exec -e REDIS_HOST="$HOST" -e REDIS_PORT="$PORT" -e N="$N" -e PROGRESS_FILE="$pf" "$@" \
-      "$NODE" bash /h/soak/run_bullmq.sh > "$log" 2>&1 < /dev/null
+    docker exec -e REDIS_HOST="$HOST" -e REDIS_PORT="$PORT" -e N="$N" -e PROGRESS_FILE="$pf" \
+      -e BULLMQ_TAG="$BULLMQ_TAG" "$@" "$NODE" bash /h/soak/run_bullmq.sh > "$log" 2>&1 < /dev/null
   else
     docker exec -e REDIS_URL="redis://$HOST:$PORT/0" -e N="$N" -e PROGRESS_FILE="$pf" "$@" \
       "$RUBY" bash /h/soak/run_sidekiq.sh > "$log" 2>&1 < /dev/null

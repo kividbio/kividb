@@ -163,7 +163,7 @@ fn usage_of(c: &mut Conn, keys: &[Vec<u8>], samples: Option<&str>) -> Vec<i64> {
 /// took the first time: nothing of them is left behind or counted twice.
 #[test]
 fn deleting_and_making_again_sorted_sets_gives_back_what_they_report() {
-    let server = Server::start();
+    let mut server = Server::start();
     let mut c = server.connect();
     let keys: Vec<Vec<u8>> = (0..2000).map(|i| b(format!("zset:{i}"))).collect();
     let make: Vec<Cmd> = keys
@@ -185,6 +185,15 @@ fn deleting_and_making_again_sorted_sets_gives_back_what_they_report() {
     c.pipeline(&make[..10]);
     c.ok(&[b"SELECT", b"0"]);
 
+    // Made and deleted once before anything is measured: what the keys leave
+    // behind when they go (the shards' tables keep the room they grew to) is
+    // there at every reading, and so is out of the differences between them.
+    // The readings are taken from a connection whose buffers are small
+    // (`settled_used_memory`), so those are not in them either.
+    c.pipeline(&make);
+    let dels: Vec<Cmd> = keys.iter().map(|k| vec![b("DEL"), k.clone()]).collect();
+    c.pipeline(&dels);
+
     let empty = c.settled_used_memory();
     c.pipeline(&make);
     let full = c.settled_used_memory();
@@ -196,7 +205,6 @@ fn deleting_and_making_again_sorted_sets_gives_back_what_they_report() {
         keys.len()
     );
 
-    let dels: Vec<Cmd> = keys.iter().map(|k| vec![b("DEL"), k.clone()]).collect();
     c.pipeline(&dels);
     let freed = (full - c.settled_used_memory()) as i64;
     assert!(
@@ -216,11 +224,12 @@ fn deleting_and_making_again_sorted_sets_gives_back_what_they_report() {
 /// one length give the same estimate from any sample.
 #[test]
 fn a_sorted_set_is_sampled_as_a_set_is() {
-    let server = Server::start();
+    let mut server = Server::start();
     let mut c = server.connect();
     c.pipeline(&[zadd(b"z", (0..1000).map(|i| (scattered(i), member(i))))]);
     let key = [b("z")];
-    let all = usage_of(&mut c, &key, Some("0"))[0];
+    // The set's table settled first: the samples are compared on one layout.
+    let all = c.settled_usage(b"z");
     assert_eq!(usage_of(&mut c, &key, None)[0], all);
     for n in ["1", "5", "999", "1000", "100000"] {
         assert_eq!(usage_of(&mut c, &key, Some(n))[0], all, "SAMPLES {n}");

@@ -64,6 +64,12 @@ pub struct Activity {
     /// Written only by the connection's own loop (or the script it is
     /// waiting on), so each is a load and a store, no locked instruction.
     io: [AtomicU64; 7],
+    /// When the idle sweep ([`ClientRegistryInner::close_idle`]) last saw
+    /// the connection in a command (blocked in one included), on the clock
+    /// of `last_interaction`. Written only by the sweep: a command that runs
+    /// longer than `timeout` is not idle, and its client is given the full
+    /// `timeout` from the end of it.
+    busy_seen: AtomicU64,
     /// `CLIENT LIST`'s `multi` and `watch` (#158): the commands queued in the
     /// transaction, plus one (0 outside one), in the high half; the keys
     /// watched in the low. Written by the connection's loop as its replies go
@@ -74,6 +80,13 @@ pub struct Activity {
     /// once, and not shown), and what is queued for a subscriber.
     reply_output: AtomicU64,
     pubsub_output: AtomicU64,
+    /// What is queued for the connection as a `MONITOR` and not yet
+    /// written, as Redis counts a monitor's backlog in its `omem`.
+    monitor_output: AtomicU64,
+    /// What a subscriber's writer keeps between batches (its batch and
+    /// frame buffers, #851): memory the client holds, not output waiting,
+    /// so it is in `tot-mem` and `mem_clients_normal` and not in `omem`.
+    pubsub_kept: AtomicU64,
 }
 
 /// A batch of replies this large or larger is shown in `omem` while it is
@@ -82,6 +95,11 @@ pub const REPLY_OUTPUT_SHOWN_FROM: usize = 64 * 1024;
 
 /// Clients blocked in a command with a timeout: `clients_in_timeout_table`.
 static IN_TIMEOUT_TABLE: AtomicU64 = AtomicU64::new(0);
+
+/// `timeout`: the seconds a normal client may stay idle before it is
+/// closed; 0 (the default) never closes one. See
+/// [`ClientRegistryInner::close_idle`].
+pub static IDLE_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(0);
 
 const IO_NET_IN: usize = 0;
 const IO_NET_OUT: usize = 1;
@@ -201,6 +219,12 @@ impl ReplyGate {
         if self.open {
             self.mark = out.len();
         }
+    }
+
+    /// The command that has just begun is one whose reply is not wanted
+    /// (`CLIENT REPLY OFF`, or `SKIP`).
+    pub fn drops_reply(&self) -> bool {
+        self.open && !self.keep
     }
 
     /// Drop the reply of the command that has just run, if it is not wanted.
@@ -359,7 +383,25 @@ impl Activity {
 
     /// What is waiting to be written to the connection: `omem`.
     pub fn output(&self) -> u64 {
-        self.reply_output.load(Ordering::Relaxed) + self.pubsub_output.load(Ordering::Relaxed)
+        self.reply_output.load(Ordering::Relaxed)
+            + self.pubsub_output.load(Ordering::Relaxed)
+            + self.monitor_output.load(Ordering::Relaxed)
+    }
+
+    /// See [`Activity::monitor_output`].
+    pub fn set_monitor_output(&self, bytes: usize) {
+        self.monitor_output.store(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// See [`Activity::pubsub_kept`].
+    pub fn set_pubsub_kept(&self, bytes: usize) {
+        self.pubsub_kept.store(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// What the connection holds besides its query buffer: its output and
+    /// a subscriber's kept buffers.
+    pub fn memory(&self) -> u64 {
+        self.output() + self.pubsub_kept.load(Ordering::Relaxed)
     }
 
     /// The connection's transaction now: the commands queued if it is in
@@ -428,6 +470,22 @@ impl Activity {
     /// elapsed-time arithmetic can be checked without waiting on a clock.
     fn idle_seconds_at(&self, now: u64) -> u64 {
         now.saturating_sub(self.last_interaction.load(Ordering::Relaxed))
+    }
+
+    /// Whether `timeout` closes the connection at clock reading `now`: idle
+    /// for more than `limit` seconds, counted from its last read or from the
+    /// last time the sweep saw it in a command, whichever is later. A
+    /// connection in a command now is not idle, and is noted as seen so.
+    fn idle_past(&self, now: u64, limit: u64) -> bool {
+        if self.io(IO_RUNNING) != 0 {
+            self.busy_seen.store(now, Ordering::Relaxed);
+            return false;
+        }
+        let since = self
+            .last_interaction
+            .load(Ordering::Relaxed)
+            .max(self.busy_seen.load(Ordering::Relaxed));
+        now.saturating_sub(since) > limit
     }
 
     /// The monotonic reading this activity last recorded, for tests and for
@@ -536,6 +594,12 @@ pub struct ClientInfo {
     pub activity: Arc<Activity>,
     pub query_buffer: Arc<QueryBufferMetrics>,
     pub no_evict: bool,
+    /// `CLIENT NO-TOUCH`: this client's reads record no use of the keys
+    /// they find (`T` in `CLIENT LIST`). This is the flag `CLIENT NO-TOUCH`
+    /// and `RESET` write; the connection's loop keeps a copy of its own
+    /// the command dispatcher reads (`Ctx::resp`'s `RESP_NO_TOUCH`), synced back after
+    /// the commands that can change it (#566).
+    pub no_touch: bool,
     /// Waiting in a blocking command: `b` in `CLIENT LIST`.
     pub blocked: bool,
     /// True iff the client has issued ASKING for the next command.
@@ -571,12 +635,22 @@ pub struct ClientInfo {
     pub tracking_noloop: bool,
     pub lib_name: String,
     pub lib_ver: String,
+    /// `lib_name` is a GLIDE client's (see [`is_glide_lib_name`]). It is set
+    /// where `CLIENT SETINFO LIB-NAME` stores the name, so that a search
+    /// reply reads one flag, not a string.
+    pub glide: bool,
     /// Negotiated Redis protocol version per connection (`HELLO`): 2 or 3.
     pub resp: u8,
     /// Port announced with `REPLCONF listening-port`, 0 if none. Read when the
     /// connection turns into a replica link, so the master can list the
     /// replica by the port it serves clients on.
     pub replica_listening_port: u16,
+    /// The cluster node id given with `REPLCONF node-id`, if any: read when
+    /// the connection turns into a replica link.
+    pub replica_node_id: Option<String>,
+    /// The replica's run id given with `REPLCONF run-id`, if any:
+    /// read when the connection turns into a replica link.
+    pub replica_run_id: Option<String>,
     /// A replica that said `REPLCONF capa dataset-digest`, and has not yet
     /// been offered the fingerprint: see `replication::digest`.
     pub replica_takes_digest: bool,
@@ -586,6 +660,15 @@ pub struct ClientInfo {
     pub replica_lost_data: u8,
     /// `None` until a KiviDB capa arrives; then whether it reads Q8 and BIN.
     pub replica_vset_quant: Option<bool>,
+    /// It sent `REPLCONF capa slot-imports` (#741).
+    pub replica_slot_imports: bool,
+    /// It sent `REPLCONF capa kdb-blocks`: it reads a compressed snapshot
+    /// (#879).
+    pub replica_kdb_blocks: bool,
+    /// It has sent a `REPLCONF`: a replica in its handshake, which can be
+    /// silent for a while before its `PSYNC` (working out its dataset's
+    /// fingerprint after `+DIGEST`). `timeout` leaves it alone.
+    pub replica_handshake: bool,
     /// Channels, patterns and shard channels this client is subscribed to.
     pub subscriptions: [usize; 3],
 }
@@ -609,6 +692,7 @@ impl ClientInfo {
             activity: Arc::new(activity),
             query_buffer: Arc::default(),
             no_evict: false,
+            no_touch: false,
             blocked: false,
             asking: false,
             readonly: false,
@@ -627,11 +711,17 @@ impl ClientInfo {
             tracking_noloop: false,
             lib_name: String::new(),
             lib_ver: String::new(),
+            glide: false,
             resp: 2,
             replica_listening_port: 0,
+            replica_node_id: None,
+            replica_run_id: None,
             replica_takes_digest: false,
             replica_lost_data: 0,
             replica_vset_quant: None,
+            replica_slot_imports: false,
+            replica_kdb_blocks: false,
+            replica_handshake: false,
             subscriptions: [0; 3],
         };
         (info, kill_rx)
@@ -675,6 +765,9 @@ impl ClientInfo {
         if self.no_evict {
             flags.push('e');
         }
+        if self.no_touch {
+            flags.push('T');
+        }
         if flags.is_empty() {
             flags.push('N');
         }
@@ -702,8 +795,9 @@ impl ClientInfo {
             qbuf_free,
             self.activity.output(),
             // What KiviDB measures of a client's memory: its query buffer,
-            // and what is waiting to be written to it.
-            qbuf + qbuf_free + self.activity.output(),
+            // what is waiting to be written to it, and a subscriber's kept
+            // buffers.
+            qbuf + qbuf_free + self.activity.memory(),
             self.activity.last_cmd(),
             self.user,
             self.tracking_redirect.map_or(-1, |id| id as i64),
@@ -726,6 +820,18 @@ impl ClientInfo {
 // oneshot::Sender<()> is Send, so this is automatic — but we note it explicitly.
 
 pub type ClientRegistry = Arc<ClientRegistryInner>;
+
+/// Whether `CLIENT SETINFO LIB-NAME` named a valkey-glide client.
+///
+/// Every GLIDE wrapper sends a name that begins with `Glide`, optionally
+/// followed by a tag in brackets: `GlidePy` (async Python), `GlidePySync`,
+/// `GlideJS` (Node.js), `GlideJava`, `GlideGo`, and `Glide` or `GlideFFI` for
+/// a wrapper that sets none, as in `GlideJava(my-framework:1.2.3)`. The
+/// comparison ignores case.
+pub fn is_glide_lib_name(name: &str) -> bool {
+    name.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("glide"))
+}
 
 pub struct ClientRegistryInner {
     clients: RwLock<AHashMap<u64, ClientInfo>>,
@@ -1042,7 +1148,7 @@ impl ClientRegistryInner {
     }
 
     /// Client `id` waits in a command that is no key's (`WAIT`): blocked,
-    /// counted in `blocked_clients`, and ended by `CLIENT UNBLOCK` through
+    /// listed as blocked, and ended by `CLIENT UNBLOCK` through
     /// `unblock`, until what this returns is dropped.
     pub fn blocked_in(
         &self,
@@ -1051,18 +1157,21 @@ impl ClientRegistryInner {
         with_timeout: bool,
     ) -> BlockedIn<'_> {
         self.set_blocked(id, Some(unblock), with_timeout);
-        crate::stats::BLOCKED_CLIENTS.fetch_add(1, Ordering::Relaxed);
         BlockedIn { registry: self, id }
     }
 
     /// `CLIENT UNBLOCK`: end the client's wait, if it is waiting.
+    ///
+    /// Sent under the lock: a wait that ends otherwise at the same moment,
+    /// woken say, takes its client off the list under it too
+    /// (`set_blocked`), and then finds what was sent in its channel and does
+    /// it, as was answered.
     pub fn unblock(&self, id: u64, how: crate::commands::blocking::Unblock) -> bool {
-        let sender = self
-            .clients
+        self.clients
             .write()
             .get_mut(&id)
-            .and_then(|info| info.unblock_tx.take());
-        sender.is_some_and(|tx| tx.send(how).is_ok())
+            .and_then(|info| info.unblock_tx.take())
+            .is_some_and(|tx| tx.send(how).is_ok())
     }
 
     /// `clients_in_timeout_table` (#158): clients blocked with a timeout.
@@ -1076,15 +1185,16 @@ impl ClientRegistryInner {
     /// (#591). A client paused by `CLIENT PAUSE` is not blocked, and is let
     /// be, as in Redis. Returns how many were ended.
     pub fn end_blocked_for_role_change(&self) -> usize {
-        let senders: Vec<_> = self
-            .clients
+        // Sent under the lock, as `unblock` sends.
+        self.clients
             .write()
             .values_mut()
-            .filter_map(|info| info.unblock_tx.take())
-            .collect();
-        senders
-            .into_iter()
-            .filter_map(|tx| tx.send(crate::commands::blocking::Unblock::RoleChange).ok())
+            .filter_map(|info| {
+                info.unblock_tx
+                    .take()?
+                    .send(crate::commands::blocking::Unblock::RoleChange)
+                    .ok()
+            })
             .count()
     }
 
@@ -1095,7 +1205,7 @@ impl ClientRegistryInner {
         let (mut normal, mut replicas) = (0u64, 0u64);
         for info in self.clients.read().values() {
             let (len, free) = info.query_buffer.values();
-            let used = len + free + info.activity.output();
+            let used = len + free + info.activity.memory();
             if info.flags.contains('S') {
                 replicas += used;
             } else {
@@ -1103,6 +1213,20 @@ impl ClientRegistryInner {
             }
         }
         (normal, replicas)
+    }
+
+    /// The largest query buffer (what it holds and its spare room) and the
+    /// most output waiting to be written, each of one client, among those
+    /// connected now: `INFO`'s `client_recent_max_input_buffer` and
+    /// `client_recent_max_output_buffer`.
+    pub fn max_buffers(&self) -> (u64, u64) {
+        let (mut input, mut output) = (0u64, 0u64);
+        for info in self.clients.read().values() {
+            let (len, free) = info.query_buffer.values();
+            input = input.max(len + free);
+            output = output.max(info.activity.output());
+        }
+        (input, output)
     }
 
     pub fn register_push_tx(&self, id: u64, tx: mpsc::Sender<Vec<u8>>) {
@@ -1171,6 +1295,7 @@ impl ClientRegistryInner {
                 activity: Arc::clone(&c.activity),
                 query_buffer: Arc::clone(&c.query_buffer),
                 no_evict: c.no_evict,
+                no_touch: c.no_touch,
                 blocked: c.blocked,
                 asking: c.asking,
                 readonly: c.readonly,
@@ -1189,11 +1314,17 @@ impl ClientRegistryInner {
                 tracking_noloop: c.tracking_noloop,
                 lib_name: c.lib_name.clone(),
                 lib_ver: c.lib_ver.clone(),
+                glide: c.glide,
                 resp: c.resp,
                 replica_listening_port: c.replica_listening_port,
+                replica_node_id: c.replica_node_id.clone(),
+                replica_run_id: c.replica_run_id.clone(),
                 replica_takes_digest: c.replica_takes_digest,
                 replica_lost_data: c.replica_lost_data,
                 replica_vset_quant: c.replica_vset_quant,
+                replica_slot_imports: c.replica_slot_imports,
+                replica_kdb_blocks: c.replica_kdb_blocks,
+                replica_handshake: c.replica_handshake,
                 subscriptions: c.subscriptions,
             })
             .collect()
@@ -1212,6 +1343,7 @@ impl ClientRegistryInner {
             activity: Arc::clone(&c.activity),
             query_buffer: Arc::clone(&c.query_buffer),
             no_evict: c.no_evict,
+            no_touch: c.no_touch,
             blocked: c.blocked,
             asking: c.asking,
             readonly: c.readonly,
@@ -1230,11 +1362,17 @@ impl ClientRegistryInner {
             tracking_noloop: c.tracking_noloop,
             lib_name: c.lib_name.clone(),
             lib_ver: c.lib_ver.clone(),
+            glide: c.glide,
             resp: c.resp,
             replica_listening_port: c.replica_listening_port,
+            replica_node_id: c.replica_node_id.clone(),
+            replica_run_id: c.replica_run_id.clone(),
             replica_takes_digest: c.replica_takes_digest,
             replica_lost_data: c.replica_lost_data,
             replica_vset_quant: c.replica_vset_quant,
+            replica_slot_imports: c.replica_slot_imports,
+            replica_kdb_blocks: c.replica_kdb_blocks,
+            replica_handshake: c.replica_handshake,
             subscriptions: c.subscriptions,
         })
     }
@@ -1252,6 +1390,24 @@ impl ClientRegistryInner {
     #[inline]
     pub fn get_resp(&self, id: u64) -> u8 {
         self.clients.read().get(&id).map(|c| c.resp).unwrap_or(2)
+    }
+
+    /// Whether the connection named itself a GLIDE client
+    /// (`CLIENT SETINFO LIB-NAME`). Read by the search commands only.
+    #[inline]
+    pub fn get_glide(&self, id: u64) -> bool {
+        self.clients.read().get(&id).is_some_and(|c| c.glide)
+    }
+
+    /// The `NO-TOUCH` flag. A connection's loop keeps its own copy for the
+    /// command dispatcher; it reads this back only after a command that
+    /// can have changed it — `CLIENT` or `EXEC` — has run (#566).
+    pub fn get_no_touch(&self, id: u64) -> bool {
+        self.clients
+            .read()
+            .get(&id)
+            .map(|c| c.no_touch)
+            .unwrap_or(false)
     }
 
     /// Hot-path accessor for the cluster routing layer. Returns just the
@@ -1289,9 +1445,66 @@ impl ClientRegistryInner {
     /// on an error, or is killed, does not reach with the client still
     /// listed.
     fn no_longer_tracking(gone: Option<ClientInfo>) {
-        if gone.is_some_and(|client| client.tracking) {
-            crate::tracking::TRACKING_CLIENT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        if gone.is_some_and(|client| client.tracking)
+            && crate::tracking::TRACKING_CLIENT_COUNT.fetch_sub(1, Ordering::Relaxed) == 1
+        {
+            crate::tracking::nobody_tracks();
         }
+    }
+
+    /// `timeout`: close the clients idle for more than `limit` seconds, as
+    /// `CLIENT KILL` closes them, and say how many. As in Redis, not a
+    /// replica (one in its handshake included), a master's link or a
+    /// `MONITOR`, nor a client blocked in a command, subscribed to anything,
+    /// or in the middle of a command; a client in a transaction or watching
+    /// keys is closed like any other. The clients are looked at a chunk at a
+    /// time under the read lock, and those found again under the write
+    /// lock, so that one that has woken meanwhile is left alone; neither
+    /// lock is held across every client, nor while the log is written.
+    pub fn close_idle(&self, limit: u64) -> usize {
+        const CHUNK: usize = 256;
+        fn closes(client: &ClientInfo, now: u64, limit: u64) -> bool {
+            client.flags == "N"
+                && !client.replica_handshake
+                && !client.blocked
+                && client.subscriptions.iter().all(|n| *n == 0)
+                && client.kill_tx.is_some()
+                && client.activity.idle_past(now, limit)
+        }
+        let now = now_seconds();
+        let ids: Vec<u64> = self.clients.read().keys().copied().collect();
+        let mut closed = Vec::new();
+        for chunk in ids.chunks(CHUNK) {
+            let idle: Vec<u64> = {
+                let clients = self.clients.read();
+                chunk
+                    .iter()
+                    .filter(|id| clients.get(id).is_some_and(|c| closes(c, now, limit)))
+                    .copied()
+                    .collect()
+            };
+            if idle.is_empty() {
+                continue;
+            }
+            let mut clients = self.clients.write();
+            for id in idle {
+                let Some(client) = clients.get_mut(&id) else {
+                    continue;
+                };
+                if !closes(client, now, limit) {
+                    continue;
+                }
+                if let Some(tx) = client.kill_tx.take() {
+                    let _ = tx.send(());
+                    closed.push((id, client.addr.clone()));
+                }
+                Self::no_longer_tracking(clients.remove(&id));
+            }
+        }
+        for (id, addr) in &closed {
+            log_verbose!("Closing idle client id={id} ({addr})");
+        }
+        closed.len()
     }
 
     pub fn kill_matching(&self, filter: &ClientFilter, me: u64) -> (usize, bool) {
@@ -1348,6 +1561,32 @@ pub fn new_client_registry() -> ClientRegistry {
     Arc::new(ClientRegistryInner::new())
 }
 
+/// Start the `timeout` sweep for `registry`: once a second, while
+/// `timeout` is set, the clients idle for longer are closed
+/// ([`ClientRegistryInner::close_idle`]). On a thread of its own, which
+/// ends once the registry has gone.
+pub fn start_idle_sweep(registry: &ClientRegistry) {
+    use crate::cpus::BuilderExt;
+    let registry = Arc::downgrade(registry);
+    let spawned = std::thread::Builder::new()
+        .name("kividb-idle".into())
+        .spawn_released(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                let limit = IDLE_TIMEOUT_SECS.load(Ordering::Relaxed);
+                if limit > 0 {
+                    registry.close_idle(limit);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        crate::log_warn!("timeout: cannot start the idle client sweep: {e}");
+    }
+}
+
 impl Default for ClientRegistryInner {
     fn default() -> Self {
         Self::new()
@@ -1364,7 +1603,6 @@ pub struct BlockedIn<'a> {
 impl Drop for BlockedIn<'_> {
     fn drop(&mut self) {
         self.registry.set_blocked(self.id, None, false);
-        crate::stats::BLOCKED_CLIENTS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

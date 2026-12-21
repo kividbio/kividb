@@ -6,6 +6,14 @@
 *.log
 *.txt
 !scripts/redis_compat_known_failures.txt
+!scripts/key_utf8_allowlist.txt
+!benchmarks/**/requirements.txt
+!benchmarks/*-compat/kividb-passes.txt
+!scripts/sentinel/requirements.txt
+!benchmarks/redis-exporter-compat/expected-metrics.txt
+!benchmarks/redis-exporter-compat/known-gaps.txt
+!benchmarks/bullmq-compat/not-compared.txt
+!scripts/client_smoke/requirements.txt
 ./*.py
 *.kdb
 # Test fixtures are committed.

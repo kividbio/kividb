@@ -139,12 +139,69 @@ pub(crate) fn effects_take() -> Vec<Vec<Vec<u8>>> {
 ///
 /// `resp` is the reply the command just produced; the rewrites read the effect
 /// out of it (which members were popped, which ID was assigned).
+///
+/// Not inlined: a write's side effects call it only when the stream is
+/// read, and made a two-line wrapper (#901) it was inlined into them,
+/// which cost every `SET` 8 instructions more whether or not it ran.
+#[inline(never)]
 pub fn commands_for_propagation(
     ctx: &Ctx<'_>,
     name: &str,
     cmd: &[&[u8]],
     resp: &[u8],
 ) -> Vec<Vec<Vec<u8>>> {
+    rewritten_for_propagation(ctx, name, cmd, resp).unwrap_or_else(|| {
+        if cmd.is_empty() {
+            return Vec::new();
+        }
+        vec![cmd.iter().map(|b| b.to_vec()).collect()]
+    })
+}
+
+/// Whether [`commands_for_propagation`] gives `cmd` back as it came, known
+/// from its name and length alone, for the writes made most: a `SET` with
+/// no option (with one it may be rewritten: a TTL from now becomes a
+/// moment), and commands that are never rewritten. False is always safe: it
+/// only means the arguments are copied first. The test
+/// `the_writes_sent_as_they_came_are_not_rewritten` holds the list to
+/// `rewritten_for_propagation`.
+#[inline]
+pub fn sent_as_it_came(name: &str, cmd: &[&[u8]]) -> bool {
+    match name {
+        "SET" => cmd.len() == 3,
+        "INCR" | "DECR" | "INCRBY" | "DECRBY" | "APPEND" | "MSET" | "HSET" | "LPUSH" | "RPUSH"
+        | "SADD" | "ZADD" => cmd.len() >= 2,
+        _ => false,
+    }
+}
+
+/// How many commands [`commands_for_propagation`] would give, for a write
+/// nothing reads (`replication::write_is_observed`): what it does to work
+/// them out is done all the same (the effects it takes are taken), but a
+/// command sent as it came is not copied only to be counted (#901).
+pub fn propagation_count(ctx: &Ctx<'_>, name: &str, cmd: &[&[u8]], resp: &[u8]) -> usize {
+    // What the commands scripts write most with always give, read without
+    // building it: `set_feed`, `setex_feed` one command; `expire_feed` one
+    // (a `PEXPIREAT` or a `DEL`) for a call answered 1 and none otherwise.
+    match name {
+        "SET" | "SETEX" | "PSETEX" => return 1,
+        "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
+            return usize::from(cmd.len() >= 3 && parse_resp_integer(resp) == Some(1));
+        }
+        _ => {}
+    }
+    rewritten_for_propagation(ctx, name, cmd, resp)
+        .map_or(usize::from(!cmd.is_empty()), |feeds| feeds.len())
+}
+
+/// [`commands_for_propagation`] for a command sent as something else than
+/// itself; `None` for one sent as it came.
+fn rewritten_for_propagation(
+    ctx: &Ctx<'_>,
+    name: &str,
+    cmd: &[&[u8]],
+    resp: &[u8],
+) -> Option<Vec<Vec<Vec<u8>>>> {
     // Upper case already, from every caller that runs commands; made so only
     // if it is not.
     let upper;
@@ -154,7 +211,7 @@ pub fn commands_for_propagation(
     } else {
         name
     };
-    match name {
+    Some(match name {
         "SPOP" => spop_feed(cmd, resp),
         "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => expire_feed(ctx, cmd, resp),
         // A TTL given as "this long from now" means something else to whoever
@@ -178,6 +235,12 @@ pub fn commands_for_propagation(
         "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HSETEX" | "HGETEX" => {
             effects_take()
         }
+        // The same for a set's members: `SPEXPIREAT ... MEMBERS`, `SPERSIST`,
+        // `SADDEX ... PXAT`, or the `SREM` of those a time already past
+        // removed (`commands::set_expiry`).
+        "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" | "SPERSIST" | "SADDEX" => {
+            effects_take()
+        }
         // A SET of the result, or DEL/UNLINK; see `cmd_increx`.
         "INCREX" => effects_take(),
         "RESTORE" => restore_feed(ctx, cmd),
@@ -192,12 +255,6 @@ pub fn commands_for_propagation(
         // as DELs, then the drop without `DD` (`vector::ft_dropindex`); by a
         // replica to its own AOF too.
         "FT.DROPINDEX" => Vec::new(),
-        // Run, not held, while writes are paused, as in Redis, but kept out
-        // of the stream meanwhile (`replication::held_back`, #518): a
-        // replica, or the AOF replayed, goes without the script, and a
-        // client that runs it there gets `NOSCRIPT` and loads it again, as
-        // it would from Redis, which never propagates the script cache.
-        "SCRIPT" if super::held_back(ctx) => Vec::new(),
         // Sent by the command itself, as one `DEL` of the keys it deleted
         // (`cluster::delete_moved`): which they are, its reply does not say.
         "MIGRATE" => Vec::new(),
@@ -206,8 +263,13 @@ pub fn commands_for_propagation(
         // Sent naming the filter's parameters when it made the filter with
         // a setting of this node's: see `commands::bf`.
         "BF.ADD" | "BF.MADD" | "BF.INSERT" | "BF.RESERVE" => crate::commands::bf::propagation(cmd),
+        "CF.ADD" | "CF.ADDNX" | "CF.INSERT" | "CF.INSERTNX" | "CF.RESERVE" => {
+            crate::commands::cf::propagation(cmd)
+        }
         "TS.MADD" => ts_madd_feed(cmd, resp),
-        "TS.INCRBY" | "TS.DECRBY" => ts_incrby_feed(cmd, resp),
+        "TS.INCRBY" | "TS.DECRBY" => {
+            ts_incrby_feed(cmd, resp, crate::commands::ts::applied_as_1_2_0(ctx, cmd))
+        }
         // The fieldset lives in the client's session, which no replica (and no
         // AOF replay) has: send the hash it produced instead.
         "HIMPORT" => crate::commands::hash_import::propagation(ctx.client_id, cmd),
@@ -216,13 +278,9 @@ pub fn commands_for_propagation(
             blocking_pop_feed(name, cmd, resp)
         }
         "BRPOPLPUSH" => blocking_move_feed(cmd, resp, "RPOPLPUSH", 3),
-        _ => {
-            if cmd.is_empty() {
-                return Vec::new();
-            }
-            vec![cmd.iter().map(|b| b.to_vec()).collect()]
-        }
-    }
+        "BZMOVE" => bzmove_feed(cmd, resp),
+        _ => return None,
+    })
 }
 
 /// Replace an auto-generated `XADD` ID (`*`, or `ms-*`) with the concrete ID the
@@ -237,7 +295,7 @@ pub fn commands_for_propagation(
 fn xadd_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
     let verbatim = || vec![cmd.iter().map(|b| b.to_vec()).collect::<Vec<Vec<u8>>>()];
 
-    let opts = crate::commands::streams::parse_xadd_options(cmd);
+    let opts = crate::commands::streams::parse_xadd_options(cmd, true);
     // An idempotent XADD may have added nothing — a recognised retry replies
     // with the original entry's ID, which looks exactly like a fresh one. The
     // handler recorded what, if anything, it added.
@@ -298,6 +356,21 @@ fn blocking_move_feed(
         parts.remove(timeout_index);
     }
     parts[0] = plain_name.as_bytes().to_vec();
+    vec![parts]
+}
+
+/// `BZMOVE source destination <MIN | MAX> timeout [COUNT n]` propagates as
+/// `ZMOVE source destination <MIN | MAX> [COUNT n]` when it moved something,
+/// and as nothing when it did not (its time ran out, or it never waited).
+/// The replica does not wait: by the time the master replies, the members
+/// are there to be moved, and it moves the same ones from the same state.
+fn bzmove_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    if cmd.len() < 5 || !array_header(resp).is_some_and(|(moved, _)| moved > 0) {
+        return Vec::new();
+    }
+    let mut parts: Vec<Vec<u8>> = cmd[..4].iter().map(|b| b.to_vec()).collect();
+    parts[0] = b"ZMOVE".to_vec();
+    parts.extend(cmd[5..].iter().map(|b| b.to_vec()));
     vec![parts]
 }
 
@@ -371,13 +444,17 @@ fn array_header(resp: &[u8]) -> Option<(usize, usize)> {
     Some((count, line_end + 2))
 }
 
-/// `TS.ADD key * value`: the `*` is the master's clock at the moment it ran.
-/// A replica (or the AOF, replayed later) would stamp the sample with its own,
-/// so the timestamp the master assigned is sent in its place.
+/// `TS.ADD key time value`: sent with the time it replied, in place of the
+/// one given. `*` is the master's clock at the moment it ran, which a
+/// replica (or the AOF, replayed later) would read as its own. A time
+/// given is sent as the plain number every version reads, not as the
+/// client wrote it.
 fn ts_add_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    if crate::commands::ts::ts_changed_nothing() {
+        return Vec::new();
+    }
     let mut parts: Vec<Vec<u8>> = cmd.iter().map(|b| b.to_vec()).collect();
     if cmd.len() > 2
-        && cmd[2] == b"*"
         && let Some(ts) = parse_resp_integer(resp)
     {
         parts[2] = sample_time(ts);
@@ -403,12 +480,17 @@ fn ts_madd_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
     if resp.first() != Some(&b'*') || cmd.is_empty() {
         return vec![cmd.iter().map(|b| b.to_vec()).collect()];
     }
+    let ignored = crate::commands::ts::ts_madd_ignored();
     // The reply is an array with one element per sample: `:timestamp`, or an
     // error for a sample that was refused.
     let mut lines = resp.split(|b| *b == b'\n');
     lines.next(); // the array header
     let mut parts: Vec<Vec<u8>> = vec![cmd[0].to_vec()];
-    for (sample, line) in cmd[1..].chunks(3).zip(lines) {
+    for (i, (sample, line)) in cmd[1..].chunks(3).zip(lines).enumerate() {
+        // In order: `ts_madd` notes them as it goes.
+        if ignored.binary_search(&i).is_ok() {
+            continue;
+        }
         match line.first() {
             Some(b'-') => continue,
             Some(b':') if sample.len() == 3 => {
@@ -432,11 +514,22 @@ fn ts_madd_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
 }
 
 /// `TS.INCRBY` / `TS.DECRBY` default to "now" too; pin the timestamp used.
-fn ts_incrby_feed(cmd: &[&[u8]], resp: &[u8]) -> Vec<Vec<Vec<u8>>> {
+///
+/// `of_1_2_0`: the command was a record of 1.2.0, applied as 1.2.0 read it
+/// (`ts::applied_as_1_2_0`). It is sent as 1.2.0 wrote it, its time at the
+/// end, given the time it replied, so that it is read again as it was here.
+fn ts_incrby_feed(cmd: &[&[u8]], resp: &[u8], of_1_2_0: bool) -> Vec<Vec<Vec<u8>>> {
     let verbatim = || vec![cmd.iter().map(|b| b.to_vec()).collect::<Vec<Vec<u8>>>()];
     let Some(ts) = parse_resp_integer(resp) else {
         return verbatim();
     };
+    if of_1_2_0 {
+        let mut parts: Vec<Vec<u8>> = cmd.iter().map(|b| b.to_vec()).collect();
+        if let Some(at) = parts.last_mut() {
+            *at = sample_time(ts);
+        }
+        return vec![parts];
+    }
     // Each `TIMESTAMP` option the command read is given the time it used, in
     // its place, so every other word is where it was and reads as it did; a
     // word `TIMESTAMP` that is a label's value is left alone. And the time
@@ -862,7 +955,7 @@ mod tests {
         ];
         for (parts, want) in cases {
             let owned = cmd(parts);
-            let got = parse_xadd_options(&refs(&owned)).id_index;
+            let got = parse_xadd_options(&refs(&owned), true).id_index;
             assert_eq!(got, *want, "wrong ID index for {parts:?}");
             // And that index really is the ID-looking token.
             let tok = std::str::from_utf8(&owned[got]).unwrap();
@@ -954,6 +1047,15 @@ mod tests {
             ts_add_feed(&refs(&explicit), b":5\r\n"),
             vec![explicit.clone()]
         );
+        // A time given is sent as the number it replied.
+        for given in ["+5", "005", "+005"] {
+            let c = cmd(&["TS.ADD", "k", given, "1.5"]);
+            assert_eq!(
+                ts_add_feed(&refs(&c), b":5\r\n"),
+                vec![explicit.clone()],
+                "{given}"
+            );
+        }
 
         let c = cmd(&["TS.MADD", "a", "*", "1", "b", "7", "2", "c", "*", "3"]);
         assert_eq!(
@@ -965,12 +1067,12 @@ mod tests {
 
         let c = cmd(&["TS.INCRBY", "k", "2"]);
         assert_eq!(
-            ts_incrby_feed(&refs(&c), b":42\r\n"),
+            ts_incrby_feed(&refs(&c), b":42\r\n", false),
             vec![cmd(&["TS.INCRBY", "k", "2", "timestamp", "42"])]
         );
         let c = cmd(&["TS.DECRBY", "k", "2", "TIMESTAMP", "*", "RETENTION", "9"]);
         assert_eq!(
-            ts_incrby_feed(&refs(&c), b":42\r\n"),
+            ts_incrby_feed(&refs(&c), b":42\r\n", false),
             vec![cmd(&[
                 "TS.DECRBY",
                 "k",
@@ -999,7 +1101,7 @@ mod tests {
         );
         let c = cmd(&["TS.INCRBY", "a", "1", "TIMESTAMP", &max]);
         assert_eq!(
-            ts_incrby_feed(&refs(&c), b":-1\r\n"),
+            ts_incrby_feed(&refs(&c), b":-1\r\n", false),
             vec![cmd(&[
                 "TS.INCRBY",
                 "a",
@@ -1010,6 +1112,49 @@ mod tests {
                 &max
             ])]
         );
+    }
+
+    /// A record of 1.2.0 ends `TIMESTAMP <time>` with the time as it was
+    /// replied: one above `i64::MAX` as a negative number. Applied as
+    /// 1.2.0's, it is logged again by a replica (its AOF, and its own
+    /// replicas) as 1.2.0 wrote it, every word where it was, with the time
+    /// at the end as the `u64` the series holds (#611).
+    #[test]
+    fn ts_incrby_feed_logs_a_1_2_0_record_as_1_2_0_wrote_it() {
+        let max = u64::MAX.to_string();
+        let c = cmd(&["TS.INCRBY", "a", "1", "TIMESTAMP", "-1"]);
+        assert_eq!(
+            ts_incrby_feed(&refs(&c), b":-1\r\n", true),
+            vec![cmd(&["TS.INCRBY", "a", "1", "TIMESTAMP", &max])]
+        );
+        let c = cmd(&["TS.DECRBY", "a", "2", "TIMESTAMP", "-616"]);
+        let at_616 = (-616_i64 as u64).to_string();
+        assert_eq!(
+            ts_incrby_feed(&refs(&c), b":-616\r\n", true),
+            vec![cmd(&["TS.DECRBY", "a", "2", "TIMESTAMP", &at_616])]
+        );
+        for given in [
+            &["TS.INCRBY", "c", "1", "TIMESTAMP", "1000"][..],
+            &[
+                "TS.INCRBY",
+                "bad",
+                "1",
+                "RETENTION",
+                "abc",
+                "TIMESTAMP",
+                "5",
+            ],
+            &["TS.INCRBY", "l", "1", "LABELS", "x", "TIMESTAMP", "50"],
+            &["TS.DECRBY", "r", "1", "RETENTION", "10", "TIMESTAMP", "7"],
+        ] {
+            let c = cmd(given);
+            let at = given[given.len() - 1];
+            assert_eq!(
+                ts_incrby_feed(&refs(&c), format!(":{at}\r\n").as_bytes(), true),
+                vec![c.clone()],
+                "{given:?}"
+            );
+        }
     }
 
     #[test]
@@ -1112,7 +1257,7 @@ mod tests {
         for (given, sent) in cases {
             let c = cmd(given);
             assert_eq!(
-                ts_incrby_feed(&refs(&c), b":42\r\n"),
+                ts_incrby_feed(&refs(&c), b":42\r\n", false),
                 vec![cmd(sent)],
                 "{given:?}"
             );
@@ -1149,6 +1294,26 @@ mod tests {
             blocking_move_feed(&refs(&c), &bulk("a"), "RPOPLPUSH", 3),
             vec![cmd(&["RPOPLPUSH", "s", "d"])]
         );
+    }
+
+    #[test]
+    fn bzmove_propagates_as_the_zmove_that_served_it() {
+        let moved = b"*1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n";
+        let c = cmd(&["BZMOVE", "s", "d", "MAX", "0"]);
+        assert_eq!(
+            bzmove_feed(&refs(&c), moved),
+            vec![cmd(&["ZMOVE", "s", "d", "MAX"])]
+        );
+        let c = cmd(&["bzmove", "s", "d", "min", "1.5", "COUNT", "3"]);
+        assert_eq!(
+            bzmove_feed(&refs(&c), moved),
+            vec![cmd(&["ZMOVE", "s", "d", "min", "COUNT", "3"])]
+        );
+        // Nothing moved: its time ran out, or it never waited.
+        assert!(bzmove_feed(&refs(&c), b"*-1\r\n").is_empty());
+        assert!(bzmove_feed(&refs(&c), b"_\r\n").is_empty());
+        assert!(bzmove_feed(&refs(&c), b"*0\r\n").is_empty());
+        assert!(bzmove_feed(&refs(&c), b"").is_empty());
     }
 
     #[test]
@@ -1255,5 +1420,219 @@ mod tests {
                 b"KEEPTTL".to_vec()
             ]
         );
+    }
+
+    /// `ctx` for the rewrites that read the store: an empty one, as
+    /// `commands::blocking`'s tests make it.
+    fn with_ctx(test: impl FnOnce(&Ctx<'_>)) {
+        use crate::commands::ctx::NoopAofSender;
+        use std::sync::Arc;
+        let store = crate::store::new_store(1);
+        let lastsave = Arc::new(parking_lot::RwLock::new(0i64));
+        let (hub_tx, _hub_rx) = crate::replication::HubTx::channel();
+        let config = Arc::new(crate::config::Config::default());
+        let started_at = std::time::Instant::now();
+        let index_store = crate::vector::new_index_store();
+        let dict_store = crate::vector::new_dict_store();
+        let wait_table = Arc::new(crate::wait_table::WaitTable::new());
+        let ts_index = crate::store::new_ts_index();
+        let pubsub = crate::pubsub::PubSubHub::new();
+        let repl_state = Arc::new(crate::replication::ReplState::new_master());
+        let acl_store = crate::acl::new_acl_store("");
+        let acl_log = crate::acl::new_acl_log();
+        let slowlog = crate::slowlog::new_slowlog(u64::MAX, 0);
+        let latency = crate::latency::new_latency_tracker();
+        let (compaction_tx, _compaction_rx) = crate::vector::new_compaction_channel();
+        let cluster = Arc::new(crate::cluster::ClusterState::new_disabled());
+        let client_registry = crate::client_registry::new_client_registry();
+        let monitor_registry = crate::monitor::new_monitor_registry();
+        let tracking_table = crate::tracking::new_tracking_table();
+        let mut selected_db = 0usize;
+        let ctx = Ctx {
+            cmd: Vec::new(),
+            store: &store,
+            lastsave: &lastsave,
+            selected_db: &mut selected_db,
+            aof_tx: &NoopAofSender,
+            aof_enabled: false,
+            config: &config,
+            started_at: &started_at,
+            index_store: &index_store,
+            dict_store: &dict_store,
+            wait_table: &wait_table,
+            ts_index: &ts_index,
+            pubsub: &pubsub,
+            hub_tx: &hub_tx,
+            repl_state: &repl_state,
+            watch_registry: &crate::watch::NoopWatchRegistry,
+            client_id: 0,
+            client_registry: &client_registry,
+            resp: 2,
+            acl_store: &acl_store,
+            acl_log: &acl_log,
+            slowlog: &slowlog,
+            latency: &latency,
+            compaction_tx: &compaction_tx,
+            cluster: &cluster,
+            bypass_cluster_check: false,
+            apply_replication: false,
+            skip_write_side_effects: false,
+            peer_addr: "127.0.0.1:1",
+            peer_ipv6: false,
+            monitor_registry: &monitor_registry,
+            authenticated_user: "default",
+            tracking_table: &tracking_table,
+            blocking: None,
+        };
+        test(&ctx);
+    }
+
+    /// What `sent_as_it_came` says goes out as it came does: no rewrite.
+    #[test]
+    fn the_writes_sent_as_they_came_are_not_rewritten() {
+        let cases: &[&[&str]] = &[
+            &["SET", "k", "v"],
+            &["INCR", "n"],
+            &["DECR", "n"],
+            &["INCRBY", "n", "5"],
+            &["DECRBY", "n", "5"],
+            &["APPEND", "s", "x"],
+            &["MSET", "a", "1", "b", "2"],
+            &["HSET", "h", "f", "v"],
+            &["LPUSH", "l", "x"],
+            &["RPUSH", "l", "x"],
+            &["SADD", "s2", "x"],
+            &["ZADD", "z", "1", "x"],
+        ];
+        with_ctx(|ctx| {
+            for case in cases {
+                let owned = cmd(case);
+                let args = refs(&owned);
+                assert!(sent_as_it_came(case[0], &args), "{case:?}");
+                let feeds = commands_for_propagation(ctx, case[0], &args, b":1\r\n");
+                assert_eq!(feeds, vec![owned.clone()], "{case:?}");
+            }
+            // With an option a SET may be rewritten, and is not taken as sent
+            // as it came.
+            for case in [
+                &["SET", "k", "v", "EX", "10"][..],
+                &["SET", "k", "v", "GET"],
+            ] {
+                assert!(!sent_as_it_came(case[0], &refs(&cmd(case))), "{case:?}");
+            }
+            assert!(!sent_as_it_came(
+                "EXPIRE",
+                &refs(&cmd(&["EXPIRE", "k", "1"]))
+            ));
+        });
+    }
+
+    /// `propagation_count` (which knows SET, SETEX, PSETEX and the EXPIRE
+    /// family without building their feeds, #901) gives what
+    /// `commands_for_propagation` builds, for every reply, arity, case and
+    /// option of those commands.
+    #[test]
+    fn propagation_count_is_the_number_of_commands_built() {
+        let mut commands: Vec<Vec<String>> = Vec::new();
+        let names = |name: &str| {
+            let mixed: String = name
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            vec![name.to_string(), name.to_ascii_lowercase(), mixed]
+        };
+        let times = [
+            vec![],
+            vec!["EX", "10"],
+            vec!["PX", "10000"],
+            vec!["EXAT", "4102444800"],
+            vec!["PXAT", "4102444800000"],
+            vec!["KEEPTTL"],
+            vec!["EX", "0"],
+            vec!["EX", "-5"],
+            vec!["EX", "x"],
+            vec!["EX", "10", "PX", "20"],
+        ];
+        let conditions = [
+            vec![],
+            vec!["NX"],
+            vec!["XX"],
+            vec!["IFEQ", "v"],
+            vec!["IFNE", "EX"],
+        ];
+        for name in names("SET") {
+            for time in &times {
+                for condition in &conditions {
+                    for get in [false, true] {
+                        let mut c = vec![name.clone(), "k".into(), "v".into()];
+                        c.extend(condition.iter().map(|s| s.to_string()));
+                        if get {
+                            c.push("GET".into());
+                        }
+                        c.extend(time.iter().map(|s| s.to_string()));
+                        commands.push(c);
+                    }
+                }
+            }
+            commands.push(vec![name.clone()]);
+            commands.push(vec![name.clone(), "k".into()]);
+        }
+        for name in names("SETEX").into_iter().chain(names("PSETEX")) {
+            for ttl in ["10", "0", "-1", "x"] {
+                commands.push(vec![name.clone(), "k".into(), ttl.into(), "v".into()]);
+            }
+            commands.push(vec![name.clone(), "k".into(), "10".into()]);
+            commands.push(vec![
+                name.clone(),
+                "k".into(),
+                "10".into(),
+                "v".into(),
+                "extra".into(),
+            ]);
+            commands.push(vec![name.clone()]);
+        }
+        for family in ["EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"] {
+            for name in names(family) {
+                for ttl in ["10", "0", "-5", "4102444800", "x"] {
+                    commands.push(vec![name.clone(), "k".into(), ttl.into()]);
+                    for option in ["NX", "XX", "GT", "LT"] {
+                        commands.push(vec![name.clone(), "k".into(), ttl.into(), option.into()]);
+                    }
+                }
+                commands.push(vec![name.clone(), "k".into()]);
+                commands.push(vec![name.clone()]);
+            }
+        }
+        let replies: [&[u8]; 6] = [
+            b":0
+", b":1
+", b"+OK
+", b"$-1
+", b"$1
+v
+", b"-ERR x
+",
+        ];
+        with_ctx(|ctx| {
+            for c in &commands {
+                let parts: Vec<&[u8]> = c.iter().map(|s| s.as_bytes()).collect();
+                for resp in replies {
+                    assert_eq!(
+                        propagation_count(ctx, &c[0], &parts, resp),
+                        commands_for_propagation(ctx, &c[0], &parts, resp).len(),
+                        "{c:?} answered {}",
+                        String::from_utf8_lossy(resp)
+                    );
+                }
+            }
+        });
+        assert!(commands.len() > 400, "{}", commands.len());
     }
 }

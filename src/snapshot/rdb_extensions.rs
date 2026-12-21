@@ -100,7 +100,7 @@ pub(super) fn read_dragonfly_value(
         // RDB_TYPE_JSON: the document, as JSON text.
         30 => {
             let text = rdb_read_string(r)?;
-            let json = serde_json::from_slice(&text)
+            let json: crate::json_tree::Value = serde_json::from_slice(&text)
                 .map_err(|e| rdb_invalid(format!("Dragonfly JSON{}: {e}", named())))?;
             if crate::commands::json::value_depth(&json) >= crate::commands::json::MAX_DEPTH {
                 return Err(rdb_invalid(format!(
@@ -126,34 +126,34 @@ pub(super) fn read_dragonfly_value(
             hash_with_ttls(fields)
         }
         // RDB_TYPE_SET_WITH_EXPIRY (SADDEX): member, then its expiry as a
-        // number, in Dragonfly's member seconds, or -1.
+        // number, in Dragonfly's member seconds, or -1. A member's expiry is
+        // its TTL here; one already past its time is kept with it, as a hash
+        // field's is (see `rdb_dialect::field_deadline`). A set none of whose
+        // members has a TTL loads as a plain set.
         32 => {
             let count = rdb_read_plain_length(r)?;
-            let now_ms = super::unix_ms_now();
-            let mut set = crate::member_set::MemberSet::new();
+            let mut inner = crate::types::SetInner::new();
             for _ in 0..count {
                 let member = rdb_read_string(r)?;
-                match member_seconds_to_unix_ms(&rdb_read_string(r)?)? {
-                    // Run out: Dragonfly would not load it either.
-                    Some(at) if at <= now_ms => continue,
-                    Some(_) => {
-                        return Err(unrepresentable(format!(
-                            "the set{} has members with their own TTLs (Dragonfly's SADDEX): \
-                             KiviDB keeps no TTLs for set members, and loading them without \
-                             theirs would keep members Dragonfly is going to delete",
-                            named()
-                        )));
-                    }
-                    None => {}
+                let expiry = member_seconds_to_unix_ms(&rdb_read_string(r)?)?;
+                if !inner.members.insert_loaded(&member)? {
+                    return Err(rdb_invalid("duplicate set members"));
                 }
-                set.insert(Arc::from(member.as_slice()));
+                if let Some(at) = expiry {
+                    inner.expiries.insert(&member, field_deadline(at));
+                }
             }
-            if set.is_empty() {
+            if inner.members.is_empty() {
                 return Ok(None);
             }
-            Ok(Some(KiviDBValue::Set(Arc::new(parking_lot::RwLock::new(
-                set,
-            )))))
+            if inner.expiries.is_empty() {
+                return Ok(Some(KiviDBValue::Set(crate::member_set::shared(
+                    inner.members,
+                ))));
+            }
+            Ok(Some(KiviDBValue::SetEx(crate::member_set::shared_ex(
+                inner,
+            ))))
         }
         33 | 34 => Err(dragonfly_only(named(), "a Bloom filter", type_id)),
         35 => Err(dragonfly_only(named(), "a count-min sketch", type_id)),
@@ -239,36 +239,36 @@ fn member_seconds_to_unix_ms(text: &[u8]) -> io::Result<Option<u64>> {
 /// `rdb_dialect::field_deadline`); `None` for no fields. A field named twice
 /// is a corrupt file.
 fn hash_with_ttls(fields: Vec<(Vec<u8>, Vec<u8>, Option<u64>)>) -> io::Result<Option<KiviDBValue>> {
-    let mut inner = crate::types::HashInner::new();
+    let mut inner =
+        crate::types::HashInner::from_fields(crate::types::HashFields::with_capacity(fields.len()));
     let mut names = std::collections::HashSet::with_capacity(fields.len());
     for (field, value, expires_at) in fields {
-        let field = String::from_utf8_lossy(&field).into_owned();
         if !names.insert(field.clone()) {
             return Err(rdb_invalid("duplicate hash fields"));
         }
         if let Some(at) = expires_at {
-            inner.expiries.insert(field.clone(), field_deadline(at));
+            inner.expiries.insert(&field, field_deadline(at));
         }
-        inner.fields.insert(field, Arc::from(value.as_slice()));
+        inner.fields.insert_loaded(&field, &value)?;
     }
     if inner.fields.is_empty() {
         return Ok(None);
     }
     if inner.expiries.is_empty() {
-        return Ok(Some(KiviDBValue::Hash(Arc::new(parking_lot::RwLock::new(
+        return Ok(Some(KiviDBValue::Hash(crate::hash_fields::shared(
             inner.fields,
-        )))));
+        ))));
     }
-    Ok(Some(KiviDBValue::HashEx(Arc::new(
-        parking_lot::RwLock::new(inner),
+    Ok(Some(KiviDBValue::HashEx(crate::hash_fields::shared_ex(
+        inner,
     ))))
 }
 
 /// What became of a key KeyDB gave a member TTL to.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SubExpiry {
-    /// The key is there, the field with its TTL (one that has passed
-    /// too, for `field_expiry` to remove), or the field was not there.
+    /// The key is there, the field or set member with its TTL (one that has
+    /// passed too, for `field_expiry` to remove), or it was not there.
     Applied,
     /// The hash has no fields: the key is gone.
     Emptied,
@@ -277,7 +277,8 @@ pub(super) enum SubExpiry {
 /// A TTL KeyDB gave a member of `key` with `EXPIREMEMBER`, read from the
 /// `keydb-subexpire-key` and `keydb-subexpire-when` aux fields after the key:
 /// the member, and when it expires, in Unix milliseconds. A hash field's
-/// becomes the field's TTL; a set or sorted-set member's is refused.
+/// becomes the field's TTL, and a set member's the member's; a sorted-set
+/// member's is refused.
 pub(super) fn apply_keydb_subexpiry(
     value: &mut KiviDBValue,
     key: &str,
@@ -289,23 +290,33 @@ pub(super) fn apply_keydb_subexpiry(
         .and_then(|t| t.trim().parse::<i64>().ok())
         .map(|at| at.max(0) as u64)
         .ok_or_else(|| rdb_invalid(format!("bad KeyDB member expiry for {key}")))?;
-    let field = String::from_utf8_lossy(member).into_owned();
+    let field: &[u8] = member;
     let inner = match value {
         KiviDBValue::Hash(h) => {
             let fields = std::mem::take(&mut *h.write());
             crate::types::HashInner::from_fields(fields)
         }
         KiviDBValue::HashEx(h) => std::mem::take(&mut *h.write()),
-        KiviDBValue::Set(_) | KiviDBValue::SortedSet(_) => {
-            let kind = if matches!(value, KiviDBValue::Set(_)) {
-                "set"
-            } else {
-                "sorted set"
-            };
+        KiviDBValue::Set(s) => {
+            let mut inner = crate::types::SetInner::from_members(std::mem::take(&mut *s.write()));
+            if inner.members.contains(member) {
+                inner.expiries.insert(member, field_deadline(at));
+            }
+            *value = KiviDBValue::SetEx(crate::member_set::shared_ex(inner));
+            return Ok(SubExpiry::Applied);
+        }
+        KiviDBValue::SetEx(s) => {
+            let mut inner = s.write();
+            if inner.members.contains(member) {
+                inner.expiries.insert(member, field_deadline(at));
+            }
+            return Ok(SubExpiry::Applied);
+        }
+        KiviDBValue::SortedSet(_) => {
             return Err(unrepresentable(format!(
-                "the {kind} {key} has a member with its own TTL (KeyDB's EXPIREMEMBER): \
-                 KiviDB keeps no TTLs for {kind} members, and loading the member without its \
-                 TTL would keep it after KeyDB deletes it"
+                "the sorted set {key} has a member with its own TTL (KeyDB's EXPIREMEMBER): \
+                 KiviDB keeps no TTLs for sorted-set members, and loading the member without \
+                 its TTL would keep it after KeyDB deletes it"
             )));
         }
         other => {
@@ -316,11 +327,11 @@ pub(super) fn apply_keydb_subexpiry(
         }
     };
     let mut inner = inner;
-    if inner.fields.contains_key(field.as_str()) {
+    if inner.fields.contains_key(field) {
         inner.expiries.insert(field, field_deadline(at));
     }
     let emptied = inner.fields.is_empty();
-    *value = KiviDBValue::HashEx(Arc::new(parking_lot::RwLock::new(inner)));
+    *value = KiviDBValue::HashEx(crate::hash_fields::shared_ex(inner));
     Ok(if emptied {
         SubExpiry::Emptied
     } else {

@@ -82,6 +82,11 @@ struct ShortName {
     len: u8,
     container: bool,
     arity: i16,
+    /// How its keys are found (`keyspec`), for the look for hash tags on
+    /// the command path, which would otherwise look the name up again
+    /// (`fits_with_shape`, #889). Read only in a build with Lua.
+    #[cfg_attr(not(feature = "lua"), allow(dead_code))]
+    shape: crate::keyspec::Shape,
 }
 
 impl ShortNames {
@@ -117,24 +122,35 @@ impl ShortNames {
     }
 
     fn of(commands: &ByName<(i16, bool)>) -> Self {
-        let mut slots = vec![ShortName::default(); Self::SLOTS].into_boxed_slice();
+        let slots = vec![ShortName::default(); Self::SLOTS].into_boxed_slice();
+        let mut short = ShortNames { slots };
         for (name, (arity, container)) in commands {
-            if name.len() > Self::LONGEST {
-                continue;
+            // Those that allocate as much as their arguments say come after
+            // every other (see `ARITIES`).
+            if !crate::sketch::room::ALLOCATES.contains(name) {
+                short.insert(name, *arity, *container);
             }
-            let key = Self::key(name.as_bytes());
-            let mut at = Self::slot(key);
-            while slots[at].len != 0 {
-                at = (at + 1) & (Self::SLOTS - 1);
-            }
-            slots[at] = ShortName {
-                key,
-                len: name.len() as u8,
-                container: *container,
-                arity: *arity,
-            };
         }
-        ShortNames { slots }
+        short
+    }
+
+    /// `name` in the first free slot from its own, if it is short.
+    fn insert(&mut self, name: &str, arity: i16, container: bool) {
+        if name.len() > Self::LONGEST {
+            return;
+        }
+        let key = Self::key(name.as_bytes());
+        let mut at = Self::slot(key);
+        while self.slots[at].len != 0 {
+            at = (at + 1) & (Self::SLOTS - 1);
+        }
+        self.slots[at] = ShortName {
+            key,
+            len: name.len() as u8,
+            container,
+            arity,
+            shape: crate::keyspec::shape_of(name),
+        };
     }
 
     /// The arity of `name` — of 1 to 8 bytes — and whether it has
@@ -156,6 +172,24 @@ impl ShortNames {
             at = (at + 1) & (Self::SLOTS - 1);
         }
     }
+
+    /// [`get`](Self::get), and how its keys are found.
+    #[cfg(feature = "lua")]
+    #[inline(always)]
+    fn get_with_shape(&self, name: &[u8]) -> Option<(i16, bool, crate::keyspec::Shape)> {
+        let key = Self::key(name);
+        let mut at = Self::slot(key);
+        loop {
+            let slot = &self.slots[at];
+            if slot.len == 0 {
+                return None;
+            }
+            if slot.key == key && slot.len as usize == name.len() {
+                return Some((slot.arity, slot.container, slot.shape));
+            }
+            at = (at + 1) & (Self::SLOTS - 1);
+        }
+    }
 }
 
 struct Arities {
@@ -163,8 +197,12 @@ struct Arities {
     /// it has subcommands of their own arity (`CONFIG`, `CLIENT`, …) —
     /// together, so that the check every command goes through is one lookup.
     commands: ByName<(i16, bool)>,
-    /// The short ones among them, again.
+    /// The short ones among them, again, and the short ones of
+    /// `sketch::room::ALLOCATES` (`check_dispatch`).
     short: ShortNames,
+    /// `sketch::room::ALLOCATES` (`check_dispatch`): their arity is their
+    /// own to check.
+    rooms: ByName<()>,
     /// The subcommands, as the table writes them: `CONFIG|GET`.
     subcommands: ByName<i16>,
     containers: AHashSet<&'static str>,
@@ -187,8 +225,20 @@ static ARITIES: LazyLock<Arities> = LazyLock::new(|| {
         .map(|(name, arity)| (name, (arity, containers.contains(name))))
         .collect();
     let subcommands = table().filter(|(name, _)| name.contains('|')).collect();
+    let mut short = ShortNames::of(&commands);
+    // A command that allocates as much as its arguments say is in the
+    // lookup too, after every other, taken for one with subcommands: it
+    // leaves the common path there (`check_dispatch`). Its arity is the
+    // table's if it is there (`RESTORE`), else its own to check.
+    let mut rooms = ByName::default();
+    for &name in crate::sketch::room::ALLOCATES {
+        let arity = commands.get(name).map_or(-1, |&(arity, _)| arity);
+        short.insert(name, arity, true);
+        rooms.insert(name, ());
+    }
     Arities {
-        short: ShortNames::of(&commands),
+        short,
+        rooms,
         commands,
         subcommands,
         containers,
@@ -254,6 +304,54 @@ pub fn is_container(name: &str) -> bool {
 /// nothing: that part is kept small enough to be compiled into the caller.
 #[inline(always)]
 pub fn check(name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
+    check_as::<false>(name, cmd)
+}
+
+/// [`check`], for the dispatch: also `Some` of an empty reply for a command
+/// with the right number of arguments that allocates as much as they say
+/// (`sketch::room`), which the dispatch makes room for before it runs it
+/// (`handler::room_on_arrival`).
+#[inline(always)]
+pub fn check_dispatch(name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
+    check_as::<true>(name, cmd)
+}
+
+/// For the dispatch with Lua: `Some` when [`check_dispatch`] would say
+/// nothing, found by the one lookup of a name of up to eight bytes, with
+/// how the command's keys are found (`keyspec::Shape`) if the table has the
+/// name. That is what the look for hash tags needs next
+/// (`tag_locks::named_keys_of`), which would otherwise look the name up
+/// again in `keyspec`'s table (#889); a longer name is looked up as
+/// [`check_dispatch`] looks it up, and has no shape here. `None`: ask
+/// [`check_dispatch`] for the reply (the wrong number of arguments,
+/// subcommands, a command that allocates as much as its arguments say).
+/// Small, so that it comes back in a register: the reply is built only on
+/// the way that needs it.
+#[cfg(feature = "lua")]
+#[inline(always)]
+pub fn fits_with_shape(name: &str, cmd: &[&[u8]]) -> Option<Option<crate::keyspec::Shape>> {
+    let arities = &*ARITIES;
+    if !(1..=ShortNames::LONGEST).contains(&name.len()) {
+        return match check_long::<true>(arities, name, cmd) {
+            None => Some(None),
+            Some(_) => None,
+        };
+    }
+    match arities.short.get_with_shape(name.as_bytes()) {
+        // As `check_as`: a name not in the table is not refused here.
+        None => Some(None),
+        Some((arity, container, shape)) => {
+            if fits(arity, cmd.len()) && !container {
+                Some(Some(shape))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn check_as<const DISPATCH: bool>(name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
     let arities = &*ARITIES;
     if (1..=ShortNames::LONGEST).contains(&name.len()) {
         let (arity, container) = arities.short.get(name.as_bytes())?;
@@ -261,25 +359,50 @@ pub fn check(name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
         if fits(arity, cmd.len()) && !container {
             return None;
         }
-        return refusal(arities, name, cmd, arity);
+        return refusal(arities, name, cmd, arity, DISPATCH);
     }
-    check_long(arities, name, cmd)
+    check_long::<DISPATCH>(arities, name, cmd)
 }
 
 #[inline(never)]
-fn check_long(arities: &Arities, name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
-    let (arity, container) = *arities.commands.get(name)?;
+fn check_long<const DISPATCH: bool>(
+    arities: &Arities,
+    name: &str,
+    cmd: &[&[u8]],
+) -> Option<Vec<u8>> {
+    let Some(&(arity, container)) = arities.commands.get(name) else {
+        return if DISPATCH { room(arities, name) } else { None };
+    };
     if fits(arity, cmd.len()) && !container {
         return None;
     }
-    refusal(arities, name, cmd, arity)
+    refusal(arities, name, cmd, arity, DISPATCH)
+}
+
+/// For the dispatch, a long name not in the table: `Some` of an empty reply
+/// if it is one of `sketch::room::ALLOCATES`.
+#[cold]
+#[inline(never)]
+fn room(arities: &Arities, name: &str) -> Option<Vec<u8>> {
+    arities.rooms.contains_key(name).then(Vec::new)
 }
 
 #[cold]
 #[inline(never)]
-fn refusal(arities: &Arities, name: &str, cmd: &[&[u8]], arity: i16) -> Option<Vec<u8>> {
+fn refusal(
+    arities: &Arities,
+    name: &str,
+    cmd: &[&[u8]],
+    arity: i16,
+    dispatch: bool,
+) -> Option<Vec<u8>> {
     if !fits(arity, cmd.len()) {
         return Some(wrong_number(name));
+    }
+    // A command that allocates as much as its arguments say, with no
+    // subcommands: see `check_dispatch`.
+    if !arities.containers.contains(name) {
+        return dispatch.then(Vec::new);
     }
     if let Some(sub) = cmd.get(1) {
         let full = format!(
@@ -307,7 +430,15 @@ mod tests {
         let mut short = 0;
         for (name, entry) in &arities.commands {
             if name.len() <= ShortNames::LONGEST {
-                assert_eq!(arities.short.get(name.as_bytes()), Some(*entry), "{name}");
+                // One that allocates as much as its arguments say is taken
+                // for one with subcommands, to leave the common path.
+                let (arity, container) = *entry;
+                let container = container || crate::sketch::room::ALLOCATES.contains(name);
+                assert_eq!(
+                    arities.short.get(name.as_bytes()),
+                    Some((arity, container)),
+                    "{name}"
+                );
                 short += 1;
             }
         }

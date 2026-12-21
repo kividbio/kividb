@@ -12,12 +12,14 @@
 //
 //   1. D asks S to start (`CLUSTER SYNCSLOTS START`).
 //   2. S closes the write gate for an instant. In that instant it attaches a
-//      tap to its write stream and captures every key in the slots — so the
-//      capture and the stream meet exactly, as they do for a full resync or a
-//      backup.
-//   3. S sends the captured keys to D, then the writes that have touched
-//      those slots since, as they happen. D applies them but does not own the
-//      slots yet, so clients are still sent to S.
+//      tap to its write stream and lists the keys in the slots. It then
+//      captures them a few at a time, each round in an instant of its own
+//      with the gate closed, so the copies and the stream meet exactly, as
+//      they do for a full resync or a backup (see `Capture`).
+//   3. S sends each round's keys to D, and the writes that have touched
+//      those slots since, as they happen: a write of a key not sent yet is
+//      in that key's copy. D applies them but does not own the slots yet,
+//      so clients are still sent to S.
 //   4. When the stream has caught up, S pauses client writes, sends the last
 //      of the stream, and asks D to take over. D claims the slots with a new
 //      epoch; S records D as their owner, resumes writes — which for those
@@ -32,9 +34,10 @@
 // same credentials replication uses (`masteruser` / `masterauth`).
 
 use super::{ClusterState, MigrationState, NodeId, key_hash_slot};
+use crate::cpus::BuilderExt as _;
 use crate::replication::{HubTx, ReplPayload, ReplState};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -86,7 +89,24 @@ const BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// How long the destination waits without hearing from the source before it
 /// gives the attempt up.
 const SOURCE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
+
+/// [`SOURCE_SILENCE_LIMIT`], or, for the tests, what
+/// `KIVIDB_TEST_SOURCE_SILENCE_MS` says (never set otherwise).
+fn source_silence_limit() -> Duration {
+    static LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("KIVIDB_TEST_SOURCE_SILENCE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(SOURCE_SILENCE_LIMIT)
+    })
+}
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The longest an import waits between attempts after refused takeovers.
+const RETRY_DELAY_MAX: Duration = Duration::from_secs(30);
+/// The longest a takeover waits for the AOF and this node's replicas.
+const TAKEOVER_WAIT_MAX: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// The destination's answers to `CLUSTER SYNCSLOTS FAIL` that are not a
 /// promise that the slots stay with the source (see [`Registry::fence`]).
@@ -140,9 +160,10 @@ pub struct Task {
     pub start_time_ms: u64,
     pub end_time_ms: u64,
     /// How long client writes were held on this node for the migration, all
-    /// told: at its start while the slots were captured, and at the handoff.
+    /// told: while the slots were captured, and at the handoff.
     pub write_pause_ms: u64,
-    /// Of which, at the start.
+    /// The longest single hold while the slots were captured: the most a
+    /// write waited for the capture (see `Capture`).
     pub capture_pause_ms: u64,
     /// Asks the task's thread to stop.
     pub cancel: Arc<AtomicBool>,
@@ -160,6 +181,13 @@ pub struct Task {
     /// Import only: a `TAKEOVER` has begun taking the slots over. From then
     /// on the source can no longer be told that they were not taken.
     pub taking_over: bool,
+    /// Import only: why this node last refused to take the slots over (it
+    /// waits for its AOF and its replicas first, see `take_over_now`), for
+    /// `CLUSTER MIGRATION STATUS`; empty if it never has.
+    pub takeover_refused: String,
+    /// Import only: how many takeovers this node refused in a row: the next
+    /// attempt waits longer each time ([`retry_delay`]).
+    pub takeover_refusals: u32,
     /// When the task ended, on the monotonic clock (`end_time_ms` is the
     /// wall clock's, for `CLUSTER MIGRATION STATUS`).
     pub ended_at: Option<Instant>,
@@ -200,17 +228,17 @@ const HELD_BEFORE_MAX_BYTES: usize = 64 << 20;
 /// of which the owner may not have (#517).
 #[derive(Default)]
 pub struct HeldBefore {
-    keys: std::collections::HashSet<crate::store::Key>,
+    pub(super) keys: std::collections::HashSet<crate::store::Key>,
     /// The slots of those keys, in order.
-    slots: Vec<u16>,
+    pub(super) slots: Vec<u16>,
     /// There were too many to note by name ([`HELD_BEFORE_MAX_KEYS`]):
     /// `keys` is empty, and every key of `slots` is kept.
-    whole: bool,
+    pub(super) whole: bool,
 }
 
 impl HeldBefore {
     /// The keys `store` holds of `ranges` now.
-    fn note(store: &crate::store::Store, ranges: &[(u16, u16)]) -> Self {
+    pub(super) fn note(store: &crate::store::Store, ranges: &[(u16, u16)]) -> Self {
         Self::note_at_most(store, ranges, HELD_BEFORE_MAX_KEYS, HELD_BEFORE_MAX_BYTES)
     }
 
@@ -255,7 +283,7 @@ impl HeldBefore {
         held
     }
 
-    fn has_slot(&self, slot: u16) -> bool {
+    pub(super) fn has_slot(&self, slot: u16) -> bool {
         self.slots.binary_search(&slot).is_ok()
     }
 }
@@ -264,6 +292,22 @@ impl HeldBefore {
 #[derive(Default)]
 pub struct Registry {
     tasks: Mutex<Vec<Task>>,
+    /// The handovers away from this node under way, as listed in
+    /// `<cluster-config-file>.handovers` (#743).
+    handovers: Mutex<Vec<PendingHandover>>,
+    /// How many [`TakeoversHeld`] there are: no takeover begins meanwhile.
+    /// Changed holding `tasks`, as `begin_takeover` reads it.
+    takeovers_held: std::sync::atomic::AtomicUsize,
+}
+
+/// See [`Registry::hold_takeovers`].
+pub(crate) struct TakeoversHeld<'a>(&'a Registry);
+
+impl Drop for TakeoversHeld<'_> {
+    fn drop(&mut self) {
+        let _tasks = self.0.tasks.lock();
+        self.0.takeovers_held.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Registry {
@@ -284,7 +328,19 @@ impl Registry {
     }
 
     /// Add `task` unless a running task already covers one of its slots.
+    #[cfg(test)]
     fn add(&self, task: Task) -> Result<(), String> {
+        self.add_unless(task, || Ok(()))
+    }
+
+    /// [`Self::add`], unless `refused` says why not, asked with the tasks
+    /// locked: no `CLUSTER SETSLOT` changes a slot's state in between
+    /// ([`super::ClusterState::setslot_unless_migrating`], #755).
+    fn add_unless(
+        &self,
+        task: Task,
+        refused: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut tasks = self.tasks.lock();
         let clash = tasks
             .iter()
@@ -292,6 +348,7 @@ impl Registry {
         if clash {
             return Err("a migration of some of these slots is already in progress".into());
         }
+        refused()?;
         // A retry of a task that failed here replaces its record. Both used to
         // be kept, and the first was the one found: the retry ran as the old
         // task and its end was recorded on that, so the new record stayed
@@ -348,6 +405,12 @@ impl Registry {
         if client_id <= task.attempt_floor.load(Ordering::SeqCst) {
             return Err("this takeover belongs to an earlier attempt".into());
         }
+        if task.taking_over {
+            return Err("a takeover of this attempt is under way".into());
+        }
+        if self.takeovers_held.load(Ordering::SeqCst) > 0 {
+            return Err("this node is being reset".into());
+        }
         task.taking_over = true;
         task.last_activity_ms.store(now_ms(), Ordering::Relaxed);
         Ok(task.clone())
@@ -356,6 +419,113 @@ impl Registry {
     /// A takeover begun with [`Self::begin_takeover`] did not happen.
     fn takeover_undone(&self, id: &str) {
         self.update(id, |t| t.taking_over = false);
+    }
+
+    /// The last look before a takeover takes the slots, with the tasks
+    /// locked: its import is still in progress, its takeover still on, not
+    /// canceled, its attempt not given up, and this node not shutting down.
+    /// From here the outcome stands: a cancel that comes now is not acted on
+    /// while the takeover runs ([`Self::taking_over`]), a fence answers that
+    /// the slots are being taken, and the takeover ends with the import
+    /// completed.
+    ///
+    /// Refused with why, and whether because the import was canceled (no
+    /// refusal of the takeover as such: see `takeover_refusals`).
+    fn may_take_now(&self, id: &str) -> Result<(), (String, bool)> {
+        let tasks = self.tasks.lock();
+        let Some(t) = tasks
+            .iter()
+            .rev()
+            .find(|t| t.id == id && t.operation == Operation::Import)
+        else {
+            return Err(("no such import in progress".into(), false));
+        };
+        if t.state != TaskState::InProgress {
+            return Err(("the import has ended".into(), false));
+        }
+        if !t.taking_over {
+            return Err(("the takeover was given up".into(), false));
+        }
+        if t.cancel.load(Ordering::SeqCst) {
+            return Err(("the import was canceled meanwhile".into(), true));
+        }
+        if t.attempt_failed.load(Ordering::SeqCst) {
+            return Err(("the source has given this attempt up".into(), false));
+        }
+        if crate::shutdown::in_progress() {
+            return Err(("this node is shutting down".into(), false));
+        }
+        Ok(())
+    }
+
+    /// What an import's thread is to do about its current attempt, looked at
+    /// once with the tasks locked: nothing while a takeover is under way (it
+    /// decides); stop on a cancel, or on an attempt given up; and give the
+    /// attempt up itself, there and then, if the source has been silent for
+    /// longer than `silence` (a `TAKEOVER` of it is refused from then on).
+    fn attempt_check(&self, id: &str, silence: Duration) -> AttemptCheck {
+        let mut tasks = self.tasks.lock();
+        let Some(t) = tasks
+            .iter_mut()
+            .rev()
+            .find(|t| t.id == id && t.operation == Operation::Import)
+        else {
+            return AttemptCheck::Ended;
+        };
+        if t.state != TaskState::InProgress {
+            return AttemptCheck::Ended;
+        }
+        if t.taking_over {
+            return AttemptCheck::TakingOver;
+        }
+        if t.cancel.load(Ordering::SeqCst) {
+            return AttemptCheck::Canceled;
+        }
+        if t.attempt_failed.load(Ordering::SeqCst) {
+            return AttemptCheck::GivenUp(t.last_error.clone());
+        }
+        let silent_for = now_ms().saturating_sub(t.last_activity_ms.load(Ordering::Relaxed));
+        if silent_for > silence.as_millis() as u64 {
+            t.attempt_failed.store(true, Ordering::SeqCst);
+            t.last_error = "the source went silent".to_string();
+            return AttemptCheck::GivenUp(t.last_error.clone());
+        }
+        AttemptCheck::Go
+    }
+
+    /// Give the import's current attempt up before what it brought is
+    /// deleted, with the tasks locked, unless a takeover of it is under way:
+    /// whether it was. A `TAKEOVER` of it is refused from then on.
+    fn give_up_attempt(&self, id: &str) -> bool {
+        let tasks = self.tasks.lock();
+        let Some(t) = tasks
+            .iter()
+            .rev()
+            .find(|t| t.id == id && t.operation == Operation::Import)
+        else {
+            return true;
+        };
+        if t.taking_over {
+            return false;
+        }
+        t.attempt_failed.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// For `CLUSTER RESET`: no takeover begins until the guard is dropped.
+    /// `None` if one is under way (the reset is refused then: it would drop
+    /// the slots and the cluster config the takeover is saving).
+    pub(crate) fn hold_takeovers(&self) -> Option<TakeoversHeld<'_>> {
+        let tasks = self.tasks.lock();
+        if tasks
+            .iter()
+            .any(|t| t.state == TaskState::InProgress && t.taking_over)
+        {
+            return None;
+        }
+        self.takeovers_held.fetch_add(1, Ordering::SeqCst);
+        drop(tasks);
+        Some(TakeoversHeld(self))
     }
 
     /// The destination's side of `CLUSTER SYNCSLOTS FAIL`: the source has
@@ -458,6 +628,29 @@ impl Registry {
         f(&self.tasks.lock())
     }
 
+    /// Why `CLUSTER SETSLOT` may not change `slot` now, if it may not
+    /// (#755): an atomic slot migration of it, to or from this node, is
+    /// running (canceled, too, until it has cleaned up). An import counts
+    /// every key of its slots that it did not find here as one it brought,
+    /// and deletes them if it does not complete: keys moved in meanwhile by
+    /// `MIGRATE`, or written by `ASKING` clients, would go with them, and
+    /// may be the only copy. As Redis refuses it, every form of `SETSLOT`.
+    /// Only while the task runs, as in Redis: one that has ended holds
+    /// nothing up, so `redis-cli --cluster reshard` can move a slot on as
+    /// soon as an atomic migration has brought it.
+    pub(crate) fn setslot_refusal(tasks: &[Task], slot: u16) -> Option<String> {
+        tasks
+            .iter()
+            .any(|t| in_ranges(&t.ranges, slot) && t.state == TaskState::InProgress)
+            .then(|| {
+                format!(
+                    "Slot {slot} is currently in an active atomic slot migration. CLUSTER \
+                     SETSLOT cannot be used at this time. To perform a legacy slot migration \
+                     instead, first cancel the ongoing task with CLUSTER MIGRATION CANCEL"
+                )
+            })
+    }
+
     /// Ask running tasks to stop: the one with this id, or all of them.
     /// Returns how many were asked.
     pub fn cancel(&self, id: Option<&str>) -> usize {
@@ -517,12 +710,12 @@ fn ranges_overlap(a: &[(u16, u16)], b: &[(u16, u16)]) -> bool {
         .any(|(a0, a1)| b.iter().any(|(b0, b1)| a0 <= b1 && b0 <= a1))
 }
 
-fn slots_of(ranges: &[(u16, u16)]) -> impl Iterator<Item = u16> + '_ {
+pub(super) fn slots_of(ranges: &[(u16, u16)]) -> impl Iterator<Item = u16> + '_ {
     ranges.iter().flat_map(|(start, end)| *start..=*end)
 }
 
 /// `slots`, in order and once each, as ranges.
-fn slot_runs(slots: impl IntoIterator<Item = u16>) -> Ranges {
+pub(super) fn slot_runs(slots: impl IntoIterator<Item = u16>) -> Ranges {
     let mut runs: Ranges = Vec::new();
     for slot in slots {
         match runs.last_mut() {
@@ -628,8 +821,22 @@ fn command(parts: &[&[u8]]) -> Vec<u8> {
 
 impl Peer {
     fn connect(env: &Env, node: &NodeId) -> Result<Self, String> {
-        let (host, port) = env
-            .address_of(node)
+        Self::connect_to(&env.cluster, &env.repl_state, node)
+    }
+
+    /// [`Self::connect`], from the parts of the server it needs: also for a
+    /// source settling a handover after a restart, which has no `Env`.
+    fn connect_to(
+        cluster: &ClusterState,
+        repl_state: &ReplState,
+        node: &NodeId,
+    ) -> Result<Self, String> {
+        let (host, port) = cluster
+            .nodes
+            .read()
+            .get(node)
+            .filter(|n| !n.ip.is_empty() && n.client_port != 0)
+            .map(|n| (n.ip.clone(), n.client_port))
             .ok_or_else(|| "the other node's address is not known".to_string())?;
         let addr = (host.as_str(), port)
             .to_socket_addrs()
@@ -645,7 +852,7 @@ impl Peer {
             sock,
         };
 
-        let (user, password) = env.repl_state.master_credentials();
+        let (user, password) = repl_state.master_credentials();
         if !password.is_empty() {
             let auth = if user.is_empty() {
                 // As the default user, by name: `AUTH <password>` is refused by a
@@ -976,6 +1183,17 @@ impl SlotDeletions {
             let came = &mut counts.came[slot as usize];
             *came = came.wrapping_add(1);
         }
+    }
+
+    /// Per slot of `slots`, how many times it has come to this node (see
+    /// [`Self::came_here`]). Taken holding no lock of `ClusterState` but
+    /// `slots`, `migrations` and the followed imports (see there).
+    pub(crate) fn came_counts(&self, slots: &[u16]) -> Vec<(u16, u32)> {
+        let counts = self.counts.lock();
+        slots
+            .iter()
+            .map(|&slot| (slot, counts.came.get(slot as usize).copied().unwrap_or(0)))
+            .collect()
     }
 
     /// Whether the keys of one of `slots` are being deleted.
@@ -1425,7 +1643,7 @@ fn start_dropping(
     let hub_tx = hub_tx.clone();
     let spawned = std::thread::Builder::new()
         .name("kividb-lost-slots".into())
-        .spawn(move || {
+        .spawn_released(move || {
             let deleted = delete_keys(
                 &store,
                 &repl_state,
@@ -1483,6 +1701,31 @@ pub(crate) fn drop_orphans_confirmed(
     slots: &[u16],
     confirm: Confirm<'_>,
 ) -> Result<DroppedOrphans, String> {
+    drop_confirmed_as(
+        cluster,
+        store,
+        repl_state,
+        hub_tx,
+        slots,
+        confirm,
+        "CLUSTER DROPORPHANS",
+        "orphan-keys-deleting",
+    )
+}
+
+/// [`drop_orphans_confirmed`], for `what` (in the log), held after its
+/// first batch at the failpoint `stall` in tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drop_confirmed_as(
+    cluster: &ClusterState,
+    store: &crate::store::Store,
+    repl_state: &Arc<ReplState>,
+    hub_tx: &HubTx,
+    slots: &[u16],
+    confirm: Confirm<'_>,
+    what: &str,
+    stall: &'static str,
+) -> Result<DroppedOrphans, String> {
     let own = match OwnDataset::now(repl_state) {
         Some(own) if cluster.my_master_id().is_none() => own,
         _ => return Err(super::orphans::ON_A_REPLICA.into()),
@@ -1507,11 +1750,11 @@ pub(crate) fn drop_orphans_confirmed(
         || {},
         // Out of the write gate and every lock: a test holds the deletion
         // here, after its first batch.
-        stall_once_for_test("orphan-keys-deleting"),
+        stall_once_for_test(stall),
         Some(confirm),
     );
     drop(run);
-    log_deletion("CLUSTER DROPORPHANS", &deleted);
+    log_deletion(what, &deleted);
     let halted = match (&deleted.halted, deleted.stopped) {
         (Some(why), _) => Some(why.clone()),
         (None, true) => Some(
@@ -1534,20 +1777,61 @@ pub(crate) fn drop_orphans_confirmed(
 const CAME_BACK: &str = "a slot came to this node while it ran (assigned, imported or taken \
                          over): none of its keys not deleted by then were deleted";
 
-/// A key captured at the cut, with a copy of its value of its own: a list,
-/// hash or set can be changed in place once writes go on, and the copy is
-/// as it was at the cut. Copying shares the elements (and a string's bytes,
-/// which never change in place), so it is far quicker than laying the value
-/// out as its `RESTORE`, which is done afterwards.
+/// A key taken in a round of the capture ([`Capture`]), as it was at the
+/// round's cut, with a copy of its value of its own: a list, hash or set
+/// can be changed in place once writes go on, and the copy is as it was at
+/// the cut. The value is laid out as its `RESTORE` afterwards, with writes
+/// going on.
 struct Captured {
     key: crate::store::Key,
-    value: crate::types::KiviDBValue,
+    /// `None` for a key that is not there at the cut, or is past its time.
+    value: Option<crate::types::KiviDBValue>,
     expires_at: u64,
+    /// Kept out of eviction (`BLESS`) at the cut.
+    blessed: bool,
+    /// The destination may hold a copy of the key from before this round.
+    sent_before: bool,
 }
 
 impl Captured {
-    fn into_restore(self) -> std::io::Result<Vec<Vec<u8>>> {
-        restore_command(self.key.as_bytes(), &self.value, self.expires_at)
+    /// What makes the key on the destination as it was at the cut, added to
+    /// `commands`: its `RESTORE`, and a `BLESS SET` if it is kept out of
+    /// eviction; a `BLESS CLEAR` if it is not and the destination may hold
+    /// it marked (`marked_there`: a `RESTORE ... REPLACE` keeps the mark of
+    /// the key it replaces); a `DEL` for one that is not there, if the
+    /// destination may hold a copy of it; nothing for a key the destination
+    /// never had.
+    fn into_restore(
+        self,
+        commands: &mut Vec<Vec<Vec<u8>>>,
+        marked_there: &mut HashSet<Box<[u8]>>,
+    ) -> std::io::Result<()> {
+        let key = self.key.as_bytes();
+        let bless = |sub: &[u8]| {
+            vec![
+                b"BLESS".to_vec(),
+                sub.to_vec(),
+                key.to_vec(),
+                b"NO-EVICT".to_vec(),
+            ]
+        };
+        match &self.value {
+            Some(value) => {
+                commands.push(restore_command(key, value, self.expires_at)?);
+                if self.blessed {
+                    commands.push(bless(b"SET"));
+                    marked_there.insert(Box::from(key));
+                } else if marked_there.remove(key) {
+                    commands.push(bless(b"CLEAR"));
+                }
+            }
+            None if self.sent_before => {
+                commands.push(vec![b"DEL".to_vec(), key.to_vec()]);
+                marked_there.remove(key);
+            }
+            None => {}
+        }
+        Ok(())
     }
 }
 
@@ -1572,14 +1856,14 @@ fn restore_command(
 /// The time series compaction rules among `keys`, as the `TS.CREATERULE`s
 /// that make them again, to be sent after the keys' `RESTORE`s, which carry
 /// no links (`snapshot::dump_payload`). A rule's two series are in one slot
-/// and move together. Only a rule whose destination moves and names its
-/// source back; any other is dead (#593).
+/// and move together, in one round ([`Capture::take`]). Only a rule whose
+/// destination moves and names its source back; any other is dead (#593).
 fn compaction_rules(keys: &[Captured]) -> Vec<Vec<Vec<u8>>> {
     use crate::types::KiviDBValue;
     let sources: HashMap<&[u8], Option<String>> = keys
         .iter()
         .filter_map(|c| match &c.value {
-            KiviDBValue::TimeSeries(series) => {
+            Some(KiviDBValue::TimeSeries(series)) => {
                 Some((c.key.as_bytes(), series.read().source.clone()))
             }
             _ => None,
@@ -1587,7 +1871,7 @@ fn compaction_rules(keys: &[Captured]) -> Vec<Vec<Vec<u8>>> {
         .collect();
     let mut out = Vec::new();
     for c in keys {
-        let KiviDBValue::TimeSeries(series) = &c.value else {
+        let Some(KiviDBValue::TimeSeries(series)) = &c.value else {
             continue;
         };
         let name = crate::key_bytes::text_of(c.key.as_bytes());
@@ -1612,38 +1896,348 @@ fn compaction_rules(keys: &[Captured]) -> Vec<Vec<Vec<u8>>> {
     out
 }
 
-/// Every key in `ranges`, as what recreates it. Call with the write gate
-/// closed: it does no more than must be done while writes wait. The values
-/// are serialised afterwards (see [`Captured::into_restore`]); they used to
-/// be serialised here, every one — a list of a million elements among them —
-/// with every write on the node waiting.
-fn capture(env: &Env, ranges: &[(u16, u16)]) -> std::io::Result<Vec<Captured>> {
-    let now = now_ms();
-    let mut out = Vec::new();
-    let Some(db) = env.store.first() else {
-        return Ok(out);
-    };
-    let holds = crate::store::shards_of_slots(db.len(), |slot| in_ranges(ranges, slot));
-    for (shard, _) in db.iter().zip(holds).filter(|(_, holds)| *holds) {
-        let map = crate::read_lock!(shard);
-        for entry in map.entries() {
-            let key = entry.key();
-            if !in_ranges(ranges, key_hash_slot(key)) {
-                continue;
+/// Most keys one round of the capture takes ([`Capture::take`]).
+const ROUND_KEYS: usize = 1024;
+/// How long one round copies keys for, past its first key.
+const ROUND_TIME: Duration = Duration::from_millis(4);
+/// Rounds in a row in which the count of pending keys does not reach a new
+/// low, after which the next round takes every key left
+/// ([`Capture::must_finish`]). A capture under ordinary writes takes fewer
+/// keys again than it takes, and reaches a new low every round; one whose
+/// writes reach every key between two rounds copies the slots again each
+/// round, and each such round costs as much copying as the last hold does.
+const LEVEL_ROUNDS: u32 = 8;
+/// Rounds after the last listed key is taken, after which the next round
+/// takes every key left. Under ordinary writes the keys taken again go in
+/// one or two rounds after the listed ones.
+const LATE_ROUNDS: u32 = 64;
+
+/// The capture of the migrating slots, a round at a time.
+///
+/// The first cut attaches the tap and lists the keys in the slots: only
+/// their names are read while writes wait for it. Each round after it
+/// closes the write gate again, takes what the tap holds, and copies the
+/// values of the next few keys ([`ROUND_KEYS`], [`ROUND_TIME`]). With the
+/// gate open again, the commands taken from the tap are sent on or left out
+/// ([`Capture::route`]), then the round's keys as they were at its cut.
+///
+/// A key is pending until the destination has it as this node has it: a
+/// key listed at the first cut until its round, or a key to be taken again.
+/// A write of a pending key is left out: the copy its round takes has it.
+/// Any other write is sent on, after the copies of its keys, so it finds
+/// there what it found here. A write that names several keys, some of them
+/// pending, would find something else there: it is left out, and the keys
+/// it names that are not pending are taken again in a later round. So is a
+/// `SORT` that reads keys it does not name while any key is pending. A time
+/// series is taken in one round with the series its compaction rules link
+/// it to, and the rules are sent after them.
+///
+/// Every round takes a listed key first, and listed keys and keys to be
+/// taken again in turn after it, so the listed keys run out. Once the
+/// count of pending keys stops going down ([`LEVEL_ROUNDS`]), or the keys
+/// taken again outlast the listed ones by [`LATE_ROUNDS`], one last round
+/// takes every key left in one hold, with the writes the tap holds routed
+/// inside it: what they set to be taken again goes in that round too.
+struct Capture {
+    ranges: Ranges,
+    /// The keys in the slots at the first cut, in the order they are taken.
+    listed: Vec<Box<[u8]>>,
+    next: usize,
+    /// Of `listed`, the keys not taken yet: the destination has none of them.
+    fresh: HashSet<Box<[u8]>>,
+    /// Keys to be taken again, in order; `again_set`, those still to be.
+    again: VecDeque<Box<[u8]>>,
+    again_set: HashSet<Box<[u8]>>,
+    /// How many times a key was set to be taken again.
+    retaken: u64,
+    /// The fewest keys pending after a round, and the rounds since then.
+    fewest: usize,
+    since_fewer: u32,
+    /// Rounds since the last listed key was taken.
+    late_rounds: u32,
+    /// The keys the last round took when it took every key left.
+    at_once: Option<usize>,
+    /// Keys the destination may hold kept out of eviction (`BLESS`): sent
+    /// with a `BLESS SET`, or a `BLESS SET` of them routed to it. A key of
+    /// these sent again without its mark is sent a `BLESS CLEAR`; no other
+    /// key is sent anything of `BLESS`, so that a destination without the
+    /// command takes slots in which no key was ever marked.
+    marked_there: HashSet<Box<[u8]>>,
+}
+
+impl Capture {
+    /// The names of the keys in `ranges`, leaving out any past its time.
+    /// Called with the write gate closed: no value is read.
+    fn list(env: &Env, ranges: &[(u16, u16)]) -> Vec<Box<[u8]>> {
+        let now = now_ms();
+        let mut out = Vec::new();
+        let Some(db) = env.store.first() else {
+            return out;
+        };
+        let holds = crate::store::shards_of_slots(db.len(), |slot| in_ranges(ranges, slot));
+        for (shard, _) in db.iter().zip(holds).filter(|(_, holds)| *holds) {
+            let map = crate::read_lock!(shard);
+            for entry in map.entries() {
+                let key = entry.key();
+                if !in_ranges(ranges, key_hash_slot(key)) {
+                    continue;
+                }
+                // In the entry beside the value.
+                let expires_at = entry.expires().unwrap_or(0);
+                if expires_at != 0 && expires_at <= now {
+                    continue;
+                }
+                out.push(Box::from(key));
             }
-            // In the entry beside the value.
-            let expires_at = entry.expires().unwrap_or(0);
-            if expires_at != 0 && expires_at <= now {
-                continue;
-            }
-            out.push(Captured {
-                key: crate::store::Key::new(key),
-                value: entry.value().deep_clone(),
-                expires_at,
-            });
+        }
+        out
+    }
+
+    fn new(ranges: Ranges, listed: Vec<Box<[u8]>>) -> Self {
+        let fresh: HashSet<Box<[u8]>> = listed.iter().cloned().collect();
+        Capture {
+            ranges,
+            fewest: fresh.len(),
+            listed,
+            next: 0,
+            fresh,
+            again: VecDeque::new(),
+            again_set: HashSet::new(),
+            retaken: 0,
+            since_fewer: 0,
+            late_rounds: 0,
+            at_once: None,
+            marked_there: HashSet::new(),
         }
     }
-    Ok(out)
+
+    /// `parts`, a write the tap routed to the destination: a `BLESS SET`
+    /// or `BLESS CLEAR` there is noted ([`Capture::marked_there`]).
+    fn routed(&mut self, parts: &[Vec<u8>]) {
+        if let [name, sub, key, ..] = parts
+            && name.eq_ignore_ascii_case(b"BLESS")
+        {
+            if sub.eq_ignore_ascii_case(b"SET") {
+                self.marked_there.insert(Box::from(key.as_slice()));
+            } else if sub.eq_ignore_ascii_case(b"CLEAR") {
+                self.marked_there.remove(key.as_slice());
+            }
+        }
+    }
+
+    /// What makes `key` on the destination as it was at the cut, added to
+    /// `commands` ([`Captured::into_restore`]).
+    fn restore(&mut self, key: Captured, commands: &mut Vec<Vec<Vec<u8>>>) -> std::io::Result<()> {
+        key.into_restore(commands, &mut self.marked_there)
+    }
+
+    /// How many keys are pending.
+    fn left(&self) -> usize {
+        self.fresh.len() + self.again_set.len()
+    }
+
+    /// Counts a round that ended, after [`Capture::taken`].
+    fn round_done(&mut self) {
+        let left = self.left();
+        if left < self.fewest {
+            self.fewest = left;
+            self.since_fewer = 0;
+        } else {
+            self.since_fewer += 1;
+        }
+        if self.fresh.is_empty() {
+            self.late_rounds += 1;
+        }
+    }
+
+    /// Whether the next round takes every key left, in one hold.
+    fn must_finish(&self) -> bool {
+        self.since_fewer >= LEVEL_ROUNDS || self.late_rounds >= LATE_ROUNDS
+    }
+
+    fn pending(&self, key: &[u8]) -> bool {
+        self.fresh.contains(key) || self.again_set.contains(key)
+    }
+
+    /// Whether every key is on its way: what the tap holds from here on
+    /// is sent on as it comes.
+    fn done(&self) -> bool {
+        self.fresh.is_empty() && self.again_set.is_empty()
+    }
+
+    fn take_again(&mut self, key: &[u8]) {
+        if !self.pending(key) {
+            self.again_set.insert(Box::from(key));
+            self.again.push_back(Box::from(key));
+            self.retaken += 1;
+        }
+    }
+
+    /// Whether `parts`, a command from the tap written before the cut of
+    /// the round under way, is sent on to the destination. `Err` for one
+    /// that makes the migration impossible to continue.
+    fn route(&mut self, parts: &[Vec<u8>]) -> Result<bool, String> {
+        if !concerns(parts, &self.ranges)? {
+            return Ok(false);
+        }
+        if self.done() {
+            return Ok(true);
+        }
+        let name = String::from_utf8_lossy(&parts[0]).to_ascii_uppercase();
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let keys: Vec<&[u8]> = crate::keyspec::key_positions(&name, &refs)
+            .iter()
+            .filter_map(|pos| refs.get(pos).copied())
+            .collect();
+        let unnamed = name == "SORT" && crate::commands::sort_reads_keys_it_does_not_name(&refs);
+        if !unnamed && !keys.iter().any(|key| self.pending(key)) {
+            return Ok(true);
+        }
+        if unnamed || keys.len() > 1 {
+            for key in keys {
+                self.take_again(key);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The next round's keys, copied: a listed key first, then listed keys
+    /// and keys to be taken again in turn, up to [`ROUND_KEYS`] or for
+    /// [`ROUND_TIME`], or every key left when not `bounded`, with the
+    /// series a time series is linked to. Called with the write gate
+    /// closed. The keys stay pending until [`Capture::taken`].
+    fn take(&mut self, env: &Env, bounded: bool) -> Vec<Captured> {
+        let mut out = Vec::new();
+        let Some(db) = env.store.first() else {
+            return out;
+        };
+        let now = now_ms();
+        let started = Instant::now();
+        let mut in_round: HashSet<Box<[u8]>> = HashSet::new();
+        let mut listed_turn = true;
+        while !bounded
+            || out.len() < ROUND_KEYS && (out.is_empty() || started.elapsed() < ROUND_TIME)
+        {
+            let Some(key) = self.next_key(listed_turn) else {
+                break;
+            };
+            listed_turn = !listed_turn;
+            let mut linked = vec![key];
+            while let Some(key) = linked.pop() {
+                if !in_round.insert(key.clone()) {
+                    continue;
+                }
+                let captured = self.copy(db, &key, now);
+                if let Some(crate::types::KiviDBValue::TimeSeries(series)) = &captured.value {
+                    let series = series.read();
+                    let names = series.source.iter();
+                    for name in names.chain(series.rules.iter().map(|rule| &rule.dest_key)) {
+                        let other = crate::key_bytes::bytes_of(name);
+                        if in_ranges(&self.ranges, key_hash_slot(&other)) {
+                            linked.push(Box::from(&*other));
+                        }
+                    }
+                }
+                out.push(captured);
+            }
+        }
+        if !bounded {
+            self.at_once = Some(out.len());
+        }
+        out
+    }
+
+    /// The next key to take: the next listed key not taken yet when
+    /// `listed` is set, else one to be taken again; either kind when the
+    /// other has none left.
+    fn next_key(&mut self, listed: bool) -> Option<Box<[u8]>> {
+        if listed {
+            self.next_listed().or_else(|| self.next_again())
+        } else {
+            self.next_again().or_else(|| self.next_listed())
+        }
+    }
+
+    fn next_listed(&mut self) -> Option<Box<[u8]>> {
+        while let Some(key) = self.listed.get(self.next) {
+            self.next += 1;
+            if self.fresh.contains(key) {
+                return Some(key.clone());
+            }
+        }
+        None
+    }
+
+    fn next_again(&mut self) -> Option<Box<[u8]>> {
+        while let Some(key) = self.again.pop_front() {
+            if self.again_set.contains(&key) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// `key` as it is now.
+    fn copy(&self, db: &crate::store::Db, key: &[u8], now: u64) -> Captured {
+        let map = crate::read_lock!(crate::store::get_shard_of_bytes(db, key));
+        let found = map.peek_expiring(key).and_then(|(value, expires)| {
+            let expires_at = expires.unwrap_or(0);
+            (expires_at == 0 || expires_at > now).then(|| (value.deep_clone(), expires_at))
+        });
+        let (value, expires_at) = match found {
+            Some((value, expires_at)) => (Some(value), expires_at),
+            None => (None, 0),
+        };
+        let blessed = value.is_some() && map.is_blessed(key).unwrap_or(false);
+        Captured {
+            key: crate::store::Key::new(key),
+            value,
+            expires_at,
+            blessed,
+            sent_before: !self.fresh.contains(key),
+        }
+    }
+
+    /// The keys of `round` are on their way: none of them is pending.
+    fn taken(&mut self, round: &[Captured]) {
+        for c in round {
+            self.fresh.remove(c.key.as_bytes());
+            self.again_set.remove(c.key.as_bytes());
+        }
+    }
+}
+
+/// How long the capture held client writes: the longest hold, which is the
+/// most a client waited, and all of them told.
+#[derive(Default)]
+struct Holds {
+    longest: Duration,
+    total: Duration,
+}
+
+impl Holds {
+    fn add(&mut self, from: Instant) {
+        let held = from.elapsed();
+        self.longest = self.longest.max(held);
+        self.total += held;
+    }
+
+    fn total_ms(&self) -> u64 {
+        self.total.as_millis() as u64
+    }
+
+    fn longest_ms(&self) -> u64 {
+        self.longest.as_millis() as u64
+    }
+
+    /// Counted whatever becomes of the migration: clients waited for it.
+    fn record(&self, env: &Env, task_id: &str) {
+        let (longest, total) = (self.longest_ms(), self.total_ms());
+        env.registry().update(task_id, |t| {
+            t.capture_pause_ms = longest;
+            t.write_pause_ms = total;
+        });
+    }
 }
 
 /// Whether a command from the write stream belongs to the migrating slots.
@@ -1720,34 +2314,39 @@ pub fn start_source(env: Env, task_id: &str, dest: NodeId, ranges: Ranges) -> Re
     if env.address_of(&dest).is_none() {
         return Err("unknown destination node".into());
     }
-    env.registry().add(Task {
-        id: task_id.to_string(),
-        ranges: ranges.clone(),
-        source: me,
-        dest,
-        operation: Operation::Migrate,
-        state: TaskState::InProgress,
-        last_error: String::new(),
-        retries: 0,
-        create_time_ms: now_ms(),
-        start_time_ms: now_ms(),
-        end_time_ms: 0,
-        write_pause_ms: 0,
-        capture_pause_ms: 0,
-        cancel: Arc::new(AtomicBool::new(false)),
-        last_activity_ms: Arc::new(AtomicU64::new(0)),
-        attempt_failed: Arc::new(AtomicBool::new(false)),
-        attempt_floor: Arc::new(AtomicU64::new(0)),
-        taking_over: false,
-        ended_at: None,
-        held_before: Arc::default(),
-    })?;
+    env.registry().add_unless(
+        Task {
+            id: task_id.to_string(),
+            ranges: ranges.clone(),
+            source: me,
+            dest,
+            operation: Operation::Migrate,
+            state: TaskState::InProgress,
+            last_error: String::new(),
+            retries: 0,
+            create_time_ms: now_ms(),
+            start_time_ms: now_ms(),
+            end_time_ms: 0,
+            write_pause_ms: 0,
+            capture_pause_ms: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
+            attempt_failed: Arc::new(AtomicBool::new(false)),
+            attempt_floor: Arc::new(AtomicU64::new(0)),
+            taking_over: false,
+            takeover_refused: String::new(),
+            takeover_refusals: 0,
+            ended_at: None,
+            held_before: Arc::default(),
+        },
+        || no_legacy_migration(cluster, &ranges),
+    )?;
 
     let id = task_id.to_string();
     let thread_env = env.clone();
     let spawned = std::thread::Builder::new()
         .name("kividb-slot-migrate".into())
-        .spawn(move || run_source(thread_env, id));
+        .spawn_released(move || run_source(thread_env, id));
     if let Err(e) = spawned {
         env.registry()
             .finish(task_id, TaskState::Failed, Some(e.to_string()));
@@ -1866,41 +2465,86 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
     let mut peer = Peer::connect(env, &task.dest)?;
     give_definitions(env, &mut peer);
 
-    // ── The cut: capture the slots and start listening, at one instant ───
+    // ── The capture: the tap and the slots' keys, a round at a time ──────
+    // See `Capture`.
     let (tx, rx) = std::sync::mpsc::channel::<ReplPayload>();
     let tap_id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
-    let held_from = Instant::now();
-    let (captured, mut tap) = {
-        let _cut = crate::write_gate::cut();
+    let mut holds = Holds::default();
+    let (listed, mut tap) = {
+        let held_from = Instant::now();
+        let cut = crate::write_gate::cut();
         env.repl_state.attach_tap(tap_id, tx);
         let tap = TapGuard {
             repl_state: &env.repl_state,
             id: tap_id,
             attached: true,
         };
-        (capture(env, &task.ranges), tap)
+        let listed = Capture::list(env, &task.ranges);
+        drop(cut);
+        holds.add(held_from);
+        (listed, tap)
     };
-    // Counted whatever becomes of the migration: clients waited for it.
-    let capture_ms = held_from.elapsed().as_millis() as u64;
-    env.registry().update(&task.id, |t| {
-        t.capture_pause_ms = capture_ms;
-        t.write_pause_ms = capture_ms;
-    });
-    let captured = captured
-        .and_then(|keys| {
-            let rules = compaction_rules(&keys);
-            let mut commands = keys
-                .into_iter()
-                .map(Captured::into_restore)
-                .collect::<std::io::Result<Vec<_>>>()?;
-            commands.extend(rules);
-            Ok(commands)
-        })
-        .map_err(|e| format!("could not serialise the slots' keys: {e}"))?;
-    let captured: Vec<Vec<Vec<u8>>> = captured;
-
-    forward(&mut peer, &task.id, &captured)?;
-    drop(captured);
+    holds.record(env, &task.id);
+    let mut capture = Capture::new(task.ranges.clone(), listed);
+    let mut rounds = 0u64;
+    let mut backlog: Vec<ReplPayload> = Vec::new();
+    let route = |capture: &mut Capture,
+                 backlog: &mut Vec<ReplPayload>,
+                 commands: &mut Vec<Vec<Vec<u8>>>|
+     -> Result<(), String> {
+        for payload in backlog.drain(..) {
+            if let Some((parts, _)) = crate::aof::parse_one_command(&payload)
+                && capture.route(&parts)?
+            {
+                capture.routed(&parts);
+                commands.push(parts);
+            }
+        }
+        Ok(())
+    };
+    while !capture.done() {
+        canceled()?;
+        // The last round routes the tap's writes inside its hold, so the
+        // keys they set to be taken again are taken in it too.
+        let finish = capture.must_finish();
+        let mut commands = Vec::new();
+        let held_from = Instant::now();
+        let round = {
+            let _cut = crate::write_gate::cut();
+            backlog.extend(rx.try_iter());
+            if finish {
+                route(&mut capture, &mut backlog, &mut commands)?;
+            }
+            capture.take(env, !finish)
+        };
+        holds.add(held_from);
+        holds.record(env, &task.id);
+        rounds += 1;
+        route(&mut capture, &mut backlog, &mut commands)?;
+        capture.taken(&round);
+        capture.round_done();
+        debug_assert!(!finish || capture.done());
+        let rules = compaction_rules(&round);
+        for key in round {
+            capture
+                .restore(key, &mut commands)
+                .map_err(|e| format!("could not serialise the slots' keys: {e}"))?;
+        }
+        commands.extend(rules);
+        forward(&mut peer, &task.id, &commands)?;
+    }
+    let capture_ms = holds.total_ms();
+    let at_once = match capture.at_once {
+        Some(n) => format!(", the last {n} in one hold"),
+        None => String::new(),
+    };
+    log_info!(
+        "Cluster: Slots {} captured in {rounds} round(s), {} key(s) taken again{at_once}; writes \
+         held {} ms at most, {capture_ms} ms in all",
+        ranges_text(&task.ranges),
+        capture.retaken,
+        holds.longest_ms()
+    );
     canceled()?;
 
     // ── Follow the stream until it is nearly caught up ───────────────────
@@ -1940,7 +2584,24 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
         );
         std::thread::sleep(delay);
     }
+    // Tests: held here, on the migration's own thread, with the stream
+    // caught up and writes not paused yet. Nothing from here to the
+    // TAKEOVER needs a connection to this node, so a test can hold a
+    // command at `routed` meanwhile on the io_uring loop, where that holds
+    // its whole worker (#339).
+    crate::aof::failpoint("handoff-pausing");
     no_failover_since()?;
+    // On disk before writes are paused (it adds nothing to the pause), and
+    // until this node knows how the handover ended: a restart in between
+    // holds writes until it does (#743).
+    let record = HandoverRecord::write(
+        &env.cluster,
+        PendingHandover {
+            task_id: task.id.clone(),
+            dest: task.dest,
+            ranges: task.ranges.clone(),
+        },
+    )?;
 
     // ── Handoff ──────────────────────────────────────────────────────────
     // Pause client writes, let the ones in flight finish, send what they
@@ -2035,11 +2696,17 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(100)),
     ));
+    // With this node's config epoch, which it keeps until a few heartbeats
+    // after the handover (`ClusterState::epoch_may_change`): the
+    // destination takes the slots at an epoch above it. A destination of an
+    // earlier release takes no more than the task id, and reads no further.
+    let epoch_now = config_epoch().unwrap_or(0).to_string();
     let takeover = peer.call(&command(&[
         b"CLUSTER",
         b"SYNCSLOTS",
         b"TAKEOVER",
         task.id.as_bytes(),
+        epoch_now.as_bytes(),
     ]));
     if let Err(error) = takeover {
         // No answer is not a refusal, nor is an error: the destination may
@@ -2072,7 +2739,17 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
     let paused_ms = capture_ms + paused_at.elapsed().as_millis() as u64;
     drop(pause);
     drop(counted);
-    let _ = env.cluster.save_to_disk();
+    // The record of the handover goes only once nodes.conf has its outcome:
+    // a restart before that would find the slots this node's in the old
+    // file, and settles the handover again from the record.
+    if let Err(e) = env.cluster.save_to_disk() {
+        log_warn!(
+            "Cluster: Could not save the cluster config after the handover of slots {} ({e}): \
+             the handover stays recorded until it is saved",
+            ranges_text(&task.ranges)
+        );
+        record.keep_until_saved(Arc::clone(&env.cluster));
+    }
     log_info!(
         "Cluster: handover of slots {}: writes paused {} ms (in-flight writes {gate_ms},          last of the stream {}, the destination's takeover {})",
         ranges_text(&task.ranges),
@@ -2124,14 +2801,33 @@ enum Asked {
 /// slots over, telling it the attempt is given up if it has not
 /// (`CLUSTER SYNCSLOTS FAIL`, see [`Registry::fence`]).
 fn ask_destination(env: &Env, task: &Task, why: &str) -> Asked {
+    ask_destination_of(
+        &env.cluster,
+        &env.repl_state,
+        &task.id,
+        &task.dest,
+        &task.ranges,
+        why,
+    )
+}
+
+/// [`ask_destination`], from the parts of the server it needs.
+fn ask_destination_of(
+    cluster: &ClusterState,
+    repl_state: &ReplState,
+    task_id: &str,
+    dest: &NodeId,
+    ranges: &[(u16, u16)],
+    why: &str,
+) -> Asked {
     let mut parts: Vec<Vec<u8>> = vec![
         b"CLUSTER".to_vec(),
         b"SYNCSLOTS".to_vec(),
         b"FAIL".to_vec(),
-        task.id.as_bytes().to_vec(),
+        task_id.as_bytes().to_vec(),
         why.as_bytes().to_vec(),
     ];
-    for (start, end) in &task.ranges {
+    for (start, end) in ranges {
         parts.push(start.to_string().into_bytes());
         parts.push(end.to_string().into_bytes());
     }
@@ -2139,13 +2835,9 @@ fn ask_destination(env: &Env, task: &Task, why: &str) -> Asked {
     // Who asks: the destination heeds it only from the source of its
     // current attempt (#516).
     parts.push(b"FROM".to_vec());
-    parts.push(
-        super::node_id_str(&env.cluster.myself())
-            .as_bytes()
-            .to_vec(),
-    );
+    parts.push(super::node_id_str(&cluster.myself()).as_bytes().to_vec());
     let ask = |parts: &[Vec<u8>]| {
-        let mut peer = Peer::connect(env, &task.dest)?;
+        let mut peer = Peer::connect_to(cluster, repl_state, dest)?;
         let _ = peer.sock.set_read_timeout(Some(Duration::from_secs(5)));
         peer.call(&crate::resp::write::encode_resp_command(parts))
     };
@@ -2198,6 +2890,7 @@ fn await_takeover(env: &Env, task: &Task, error: &str) -> Result<(), String> {
     let held_from = Instant::now();
     let mut logged = Instant::now();
     let mut let_go_logged = false;
+    let mut watch = super::FailoverWatch::default();
     let why = format!("no answer to TAKEOVER: {error}");
     loop {
         match env.cluster.slot_owner(first) {
@@ -2226,11 +2919,26 @@ fn await_takeover(env: &Env, task: &Task, error: &str) -> Result<(), String> {
             .read()
             .get(&task.dest)
             .is_none_or(|n| n.flags.contains(super::NodeFlags::FAIL));
-        if failed {
-            let _ = env.cluster.bump_epoch();
-            if let Err(e) = env.cluster.take_over_slots(slots_of(&task.ranges)) {
-                log_warn!("Cluster: Could not save the cluster config: {e}");
+        // A replica of the destination may be elected in its place, and
+        // take the slots over with the rest, if it heard the destination
+        // claim them: wait for that first (#743). A claim of them by it
+        // ends the wait above ("taken over by another node").
+        if failed && env.cluster.destination_may_fail_over(task.dest, &mut watch) {
+            if logged.elapsed() >= LOG_HELD_EVERY {
+                logged = Instant::now();
+                log_warn!(
+                    "Cluster: The handoff of slots {} waits for the failover of {}, which \
+                     failed before it said whether it took them over: a replica of it may \
+                     take them over",
+                    ranges_text(&task.ranges),
+                    super::node_id_str(&task.dest)
+                );
             }
+            std::thread::sleep(ASK_AGAIN);
+            continue;
+        }
+        if failed {
+            claim_back(&env.cluster, &task.ranges);
             return Err(format!(
                 "the destination has failed; it did not answer whether it took the slots over \
                  ({unsure}), and they are claimed here again at epoch {}",
@@ -2261,6 +2969,405 @@ fn await_takeover(env: &Env, task: &Task, error: &str) -> Result<(), String> {
     }
 }
 
+/// Claim `ranges` again, at an epoch above any a failed destination can
+/// have taken them at: see [`await_takeover`].
+fn claim_back(cluster: &ClusterState, ranges: &[(u16, u16)]) {
+    let _ = cluster.bump_epoch();
+    if let Err(e) = cluster.take_over_slots(slots_of(ranges)) {
+        log_warn!("Cluster: Could not save the cluster config: {e}");
+    }
+}
+
+// ── A handover under way, across a restart of the source (#743) ─────────────
+//
+// From just before the source's handoff pauses writes until it knows how the
+// handover ended, `<cluster-config-file>.handovers` lists it: task id,
+// destination and slots. A source killed in that time comes back owning the
+// slots in its nodes.conf (the handover is saved there only once it knows).
+// If the destination had taken them, its claim is newer and takes them from
+// the source a heartbeat later, so the source must not take writes to them
+// before it knows where they went. A source that finds the file at startup
+// holds writes, as the handoff did, until it knows: the slots are no longer
+// its own (the destination's claim, or another's, took them), the
+// destination says it took them (they are handed over here, their keys
+// deleted) or promises it did not (they stay), or it failed and no replica
+// of it took them (they are claimed again, as `await_takeover` does). An
+// earlier version does not read the file, and serves as before.
+
+/// One handover the source may be in the middle of.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingHandover {
+    task_id: String,
+    dest: NodeId,
+    ranges: Ranges,
+}
+
+/// `<cluster-config-file>.handovers`.
+fn handovers_path(cluster: &ClusterState) -> Option<std::path::PathBuf> {
+    cluster.config_path.as_ref().map(|p| {
+        let mut name = p.as_os_str().to_owned();
+        name.push(".handovers");
+        std::path::PathBuf::from(name)
+    })
+}
+
+/// Write the handovers under way down, on disk before it returns, or remove
+/// the file when there are none. One writer at a time.
+fn save_handovers(cluster: &ClusterState) -> std::io::Result<()> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock();
+    let Some(path) = handovers_path(cluster) else {
+        return Ok(());
+    };
+    let lines: Vec<String> = cluster
+        .slot_migrations
+        .handovers
+        .lock()
+        .iter()
+        .map(|h| {
+            format!(
+                "{} {} {}",
+                h.task_id,
+                super::node_id_str(&h.dest),
+                ranges_text(&h.ranges)
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    // Ended by its own line, so that a file cut short is known for one.
+    write_synced(
+        &tmp,
+        (lines.join("\n") + "\n" + HANDOVERS_END + "\n").as_bytes(),
+    )?;
+    std::fs::rename(&tmp, &path)?;
+    crate::cluster::persist::sync_side_file_dir(&path);
+    Ok(())
+}
+
+/// The last line of a whole `.handovers` file.
+const HANDOVERS_END: &str = "end";
+
+/// The handovers a `.handovers` file lists. None when there is no file. An
+/// error for anything else that is not a whole file of handovers: one that
+/// cannot be read, is not text, does not end with its `end` line (cut
+/// short), or has a line that does not read as a handover. Such a file is
+/// never taken for fewer handovers than it may list: the node does not
+/// start (`check_handovers_file`), and the file is left as it is.
+fn read_handovers_file(path: &std::path::Path) -> std::io::Result<Vec<PendingHandover>> {
+    let bad = |why: String| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "cluster handovers file '{}' is unreadable: {why}. It lists the slot handovers \
+                 away from this node that it may have been in the middle of; it is left as it \
+                 is. Check each one's slots (CLUSTER SHARDS on another node), then remove the \
+                 file to start the node",
+                path.display()
+            ),
+        )
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(bad(format!("it could not be read ({e})"))),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| bad("it is not text".into()))?;
+    let Some(body) = text.strip_suffix(&format!("{HANDOVERS_END}\n")) else {
+        return Err(bad("it does not end with its 'end' line (cut short)".into()));
+    };
+    if !body.is_empty() && !body.ends_with('\n') {
+        return Err(bad("it does not end with its 'end' line (cut short)".into()));
+    }
+    body.lines()
+        .enumerate()
+        .map(|(n, line)| {
+            parse_handover_line(line)
+                .ok_or_else(|| bad(format!("line {} does not read as a handover", n + 1)))
+        })
+        .collect()
+}
+
+/// At startup, before the node serves anything: an error, with what to do,
+/// if its `.handovers` file is there and cannot be read whole
+/// ([`read_handovers_file`]). The node then does not start, as with a
+/// `nodes.conf` cut short.
+pub(crate) fn check_handovers_file(cluster: &ClusterState) -> std::io::Result<()> {
+    match handovers_path(cluster) {
+        Some(path) => read_handovers_file(&path).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// Save nodes.conf, again every second until it is saved: what must be on
+/// disk before a handover's record goes.
+fn save_until_done(cluster: &ClusterState) {
+    let mut logged = false;
+    while let Err(e) = cluster.save_to_disk() {
+        if !logged {
+            logged = true;
+            log_warn!(
+                "Cluster: Could not save the cluster config after a slot handover ({e}); \
+                 the handover stays recorded until it is saved, tried every second"
+            );
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// One line of the file. `None` if it is not one.
+fn parse_handover_line(line: &str) -> Option<PendingHandover> {
+    let mut words = line.split_whitespace();
+    let task_id = words.next()?.to_string();
+    let dest = crate::cluster::node::parse_node_id(words.next()?.as_bytes())?;
+    let parts: Vec<&[u8]> = words
+        .flat_map(|r| r.split('-'))
+        .map(str::as_bytes)
+        .collect();
+    let ranges = parse_ranges(&parts).ok()?;
+    (!ranges.is_empty()).then_some(PendingHandover {
+        task_id,
+        dest,
+        ranges,
+    })
+}
+
+/// A handover listed in the file while it lasts: taken out, and the file
+/// written again, when it is dropped, however the handover ended.
+struct HandoverRecord<'a> {
+    cluster: &'a ClusterState,
+    task_id: String,
+    /// Left listed when dropped: see [`Self::keep_until_saved`].
+    kept: bool,
+}
+
+impl<'a> HandoverRecord<'a> {
+    /// List it, on disk. Not written, the handover does not begin: a
+    /// restart in it would serve the slots as before.
+    fn write(cluster: &'a ClusterState, handover: PendingHandover) -> Result<Self, String> {
+        let task_id = handover.task_id.clone();
+        cluster.slot_migrations.handovers.lock().push(handover);
+        let record = HandoverRecord {
+            cluster,
+            task_id,
+            kept: false,
+        };
+        save_handovers(cluster)
+            .map_err(|e| format!("could not record the handover under way: {e}"))?;
+        Ok(record)
+    }
+
+    /// The handover ended, but nodes.conf could not be saved with its
+    /// outcome: the record stays listed, so that a restart settles the
+    /// handover again rather than serve the slots nodes.conf still gives
+    /// this node, and goes once a save works (tried every second).
+    fn keep_until_saved(mut self, cluster: Arc<ClusterState>) {
+        self.kept = true;
+        let task_id = std::mem::take(&mut self.task_id);
+        let spawned = std::thread::Builder::new()
+            .name("kividb-handover-save".into())
+            .spawn_released(move || {
+                save_until_done(&cluster);
+                let record = HandoverRecord {
+                    cluster: &cluster,
+                    task_id,
+                    kept: false,
+                };
+                drop(record);
+            });
+        if let Err(e) = spawned {
+            log_warn!("Cluster: Could not start saving the cluster config again: {e}");
+        }
+    }
+}
+
+impl Drop for HandoverRecord<'_> {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        self.cluster
+            .slot_migrations
+            .handovers
+            .lock()
+            .retain(|h| h.task_id != self.task_id);
+        if let Err(e) = save_handovers(self.cluster) {
+            log_warn!("Cluster: Could not record the end of a handover: {e}");
+        }
+    }
+}
+
+/// At startup, before any client is served: the handovers away from this
+/// node that were under way when it stopped, and that it still owns slots
+/// of. Writes are held, and each is settled on a thread of its own (see
+/// above). The others are forgotten.
+pub(crate) fn settle_unfinished_handovers(
+    cluster: &Arc<ClusterState>,
+    repl_state: &Arc<ReplState>,
+) {
+    let Some(path) = handovers_path(cluster) else {
+        return;
+    };
+    // Checked before the node started (`check_handovers_file`); one that
+    // cannot be read now was changed since: writes are held for good, and
+    // the file left as it is.
+    let listed = match read_handovers_file(&path) {
+        Ok(listed) => listed,
+        Err(e) => {
+            log_error!("Cluster: {e}. Writes are held");
+            cluster.hold_writes_for_handoff();
+            return;
+        }
+    };
+    if listed.is_empty() {
+        return;
+    }
+    let me = cluster.myself();
+    let unsettled: Vec<PendingHandover> = listed
+        .into_iter()
+        .filter(|h| {
+            h.dest != me
+                && cluster.nodes.read().contains_key(&h.dest)
+                && slots_of(&h.ranges).any(|s| cluster.slot_owner(s) == Some(me))
+        })
+        .collect();
+    *cluster.slot_migrations.handovers.lock() = unsettled.clone();
+    if let Err(e) = save_handovers(cluster) {
+        log_warn!("Cluster: Could not rewrite {}: {e}", path.display());
+    }
+    for handover in unsettled {
+        log_warn!(
+            "Cluster: This node stopped during the handover of slots {} to {}: writes are held \
+             until it knows whether that node took them over",
+            ranges_text(&handover.ranges),
+            super::node_id_str(&handover.dest)
+        );
+        cluster.hold_writes_for_handoff();
+        let cluster = Arc::clone(cluster);
+        let repl_state = Arc::clone(repl_state);
+        let spawned = std::thread::Builder::new()
+            .name("kividb-handover-settle".into())
+            .spawn_released(move || {
+                let task_id = handover.task_id.clone();
+                let record = HandoverRecord {
+                    cluster: &cluster,
+                    task_id,
+                    kept: false,
+                };
+                let (outcome, saved) = settle_handover(&cluster, &repl_state, &handover);
+                if saved {
+                    drop(record);
+                } else {
+                    record.keep_until_saved(Arc::clone(&cluster));
+                }
+                log_warn!(
+                    "Cluster: The handover of slots {} to {}, under way when this node stopped, \
+                     is settled: {outcome}. Writes are let go",
+                    ranges_text(&handover.ranges),
+                    super::node_id_str(&handover.dest)
+                );
+                cluster.end_handoff_hold();
+            });
+        if let Err(e) = spawned {
+            log_warn!("Cluster: Could not start settling a handover: {e}");
+        }
+    }
+}
+
+/// Settle one handover a restarted source may have been in the middle of;
+/// returns how it ended, and whether nodes.conf has that (false: the
+/// slots are handed over in memory, but the save failed, and the record
+/// is to stay until a save works). Waits as [`await_takeover`] does.
+fn settle_handover(
+    cluster: &ClusterState,
+    repl_state: &ReplState,
+    h: &PendingHandover,
+) -> (String, bool) {
+    let me = cluster.myself();
+    let first = h.ranges[0].0;
+    let why = "the source restarted during the handover";
+    let mut watch = super::FailoverWatch::default();
+    let mut logged = Instant::now();
+    loop {
+        if let Some(owner) = cluster.slot_owner(first)
+            && owner != me
+        {
+            // A claim took them: the record goes once nodes.conf has that.
+            let saved = cluster.save_to_disk().is_ok();
+            return (
+                format!("the slots are {}'s now", super::node_id_str(&owner)),
+                saved,
+            );
+        }
+        let unsure =
+            match ask_destination_of(cluster, repl_state, &h.task_id, &h.dest, &h.ranges, why) {
+                Asked::Taken => {
+                    let handed = cluster.hand_over_slots(slots_of(&h.ranges), h.dest);
+                    // Not waited for: the hold on writes ends now, and the
+                    // record stays until a save has the outcome.
+                    let saved = match cluster.save_to_disk() {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log_warn!(
+                                "Cluster: Could not save the cluster config after handing slots \
+                                 {} over ({e}): the handover stays recorded until it is saved",
+                                ranges_text(&h.ranges)
+                            );
+                            false
+                        }
+                    };
+                    drop_lost_slots(cluster, handed);
+                    return (
+                        "the destination took them over; their keys here are deleted".into(),
+                        saved,
+                    );
+                }
+                Asked::NotTaken => {
+                    return (
+                        "the destination did not take them over; they stay".into(),
+                        true,
+                    );
+                }
+                Asked::Unsure(why) => why,
+            };
+        if cluster.slot_owner(first) != Some(me) {
+            continue;
+        }
+        let failed = cluster
+            .nodes
+            .read()
+            .get(&h.dest)
+            .is_none_or(|n| n.flags.contains(super::NodeFlags::FAIL));
+        if failed && !cluster.destination_may_fail_over(h.dest, &mut watch) {
+            claim_back(cluster, &h.ranges);
+            return (
+                format!(
+                    "the destination has failed, and they are claimed here again at epoch {}",
+                    cluster.current_epoch()
+                ),
+                true,
+            );
+        }
+        if logged.elapsed() >= LOG_HELD_EVERY {
+            logged = Instant::now();
+            log_warn!(
+                "Cluster: Writes are held: it is not known yet whether {} took slots {} over \
+                 ({unsure})",
+                super::node_id_str(&h.dest),
+                ranges_text(&h.ranges)
+            );
+        }
+        std::thread::sleep(ASK_AGAIN);
+    }
+}
+
 // ── Destination ──────────────────────────────────────────────────────────────
 
 /// `CLUSTER MIGRATION IMPORT`: start importing `ranges`. Returns the task id.
@@ -2273,36 +3380,45 @@ pub fn start_import(env: Env, ranges: Ranges) -> Result<String, String> {
         return Err("slots can only be imported by a master".into());
     }
     let source = single_owner(cluster, &ranges)?;
+    // The keys an import into this node's old master brought of these slots
+    // go first: kept beside what this one brings, those the source deleted
+    // since would be back (#741).
+    super::followed_imports::refuse_while_cleaning(cluster, &ranges)?;
     let id = super::node_id_str(&super::generate_node_id()).to_string();
-    env.registry().add(Task {
-        id: id.clone(),
-        ranges,
-        source,
-        dest: cluster.myself(),
-        operation: Operation::Import,
-        state: TaskState::InProgress,
-        last_error: String::new(),
-        retries: 0,
-        create_time_ms: now_ms(),
-        start_time_ms: 0,
-        end_time_ms: 0,
-        write_pause_ms: 0,
-        capture_pause_ms: 0,
-        cancel: Arc::new(AtomicBool::new(false)),
-        last_activity_ms: Arc::new(AtomicU64::new(now_ms())),
-        attempt_failed: Arc::new(AtomicBool::new(false)),
-        attempt_floor: Arc::new(AtomicU64::new(0)),
-        taking_over: false,
-        ended_at: None,
-        held_before: Arc::default(),
-    })?;
+    env.registry().add_unless(
+        Task {
+            id: id.clone(),
+            ranges: ranges.clone(),
+            source,
+            dest: cluster.myself(),
+            operation: Operation::Import,
+            state: TaskState::InProgress,
+            last_error: String::new(),
+            retries: 0,
+            create_time_ms: now_ms(),
+            start_time_ms: 0,
+            end_time_ms: 0,
+            write_pause_ms: 0,
+            capture_pause_ms: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            last_activity_ms: Arc::new(AtomicU64::new(now_ms())),
+            attempt_failed: Arc::new(AtomicBool::new(false)),
+            attempt_floor: Arc::new(AtomicU64::new(0)),
+            taking_over: false,
+            takeover_refused: String::new(),
+            takeover_refusals: 0,
+            ended_at: None,
+            held_before: Arc::default(),
+        },
+        || no_legacy_migration(cluster, &ranges),
+    )?;
 
     save_imports(cluster);
     let task_id = id.clone();
     let thread_env = env.clone();
     let spawned = std::thread::Builder::new()
         .name("kividb-slot-import".into())
-        .spawn(move || run_import(thread_env, task_id));
+        .spawn_released(move || run_import(thread_env, task_id));
     if let Err(e) = spawned {
         env.registry()
             .finish(&id, TaskState::Failed, Some(e.to_string()));
@@ -2333,6 +3449,40 @@ fn single_owner(cluster: &ClusterState, ranges: &[(u16, u16)]) -> Result<NodeId,
     }
     owner.ok_or_else(|| "no slots given".to_string())
 }
+
+/// Refused if one of `ranges` is in a legacy migration here (`CLUSTER
+/// SETSLOT IMPORTING` or `MIGRATING`), on either side of an atomic one
+/// (#755). An import counts the keys it did not find here when it began as
+/// brought by it, and deletes them if it does not complete: those `MIGRATE`
+/// or `ASKING` clients write meanwhile would go too, and may be the only
+/// copy. Redis refuses it too, on either side. Asked with the tasks locked
+/// ([`Registry::add_unless`]): `SETSLOT` changes no slot's state meanwhile.
+/// The reply is Redis's, word for word; which slot, and its state, go to
+/// the log.
+fn no_legacy_migration(cluster: &ClusterState, ranges: &[(u16, u16)]) -> Result<(), String> {
+    let found = {
+        let migrations = cluster.migrations.read();
+        slots_of(ranges).find_map(|slot| {
+            let state = match migrations.get(&slot)? {
+                MigrationState::Importing { .. } => "IMPORTING",
+                MigrationState::Migrating { .. } => "MIGRATING",
+            };
+            Some((slot, state))
+        })
+    };
+    let Some((slot, state)) = found else {
+        return Ok(());
+    };
+    log_warn!(
+        "Cluster: atomic slot migration refused: slot {slot} is in {state} state (CLUSTER SETSLOT); \
+         finish that migration, or clear it with CLUSTER SETSLOT {slot} STABLE"
+    );
+    Err(LEGACY_MIGRATION_REFUSED.into())
+}
+
+/// Redis's reply to an atomic slot migration of a slot in a legacy one.
+const LEGACY_MIGRATION_REFUSED: &str =
+    "all slot states must be STABLE to start a slot migration task.";
 
 // ── Imports under way, on disk ───────────────────────────────────────────────
 //
@@ -2376,32 +3526,26 @@ fn imports_path(cluster: &ClusterState) -> Option<std::path::PathBuf> {
 /// deleted at the next startup), as two writes of the temporary file at
 /// once could leave half a line. The file is on disk before it replaces
 /// the old one.
-fn save_imports(cluster: &ClusterState) {
+///
+/// And tell this node's replicas, in the same order, which imports are
+/// under way: see [`super::followed_imports`] (#741).
+pub(super) fn save_imports(cluster: &ClusterState) {
     static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock();
+    let under_way = imports_under_way(cluster);
+    super::followed_imports::send_markers(cluster, &under_way);
     let Some(path) = imports_path(cluster) else {
         return;
     };
-    let _one = WRITING.lock();
-    let lines: Vec<String> = cluster
-        .slot_migrations
-        .all()
+    let lines: Vec<String> = under_way
         .iter()
-        .filter(|t| t.operation == Operation::Import && t.state == TaskState::InProgress)
-        .map(|t| {
-            // Released: the task ended since the look; all kept meanwhile.
-            let keep = match t.held() {
-                Held::Noted(held) => slot_runs(held.slots.iter().copied()),
-                Held::NotYet | Held::Released => t.ranges.clone(),
-            };
+        .map(|(id, ranges, kept)| {
+            // Not noted yet: every key is one this node had.
+            let keep = kept.clone().unwrap_or_else(|| ranges.clone());
             if keep.is_empty() {
-                format!("{} {}", t.id, ranges_text(&t.ranges))
+                format!("{id} {}", ranges_text(ranges))
             } else {
-                format!(
-                    "{} {} keep {}",
-                    t.id,
-                    ranges_text(&t.ranges),
-                    ranges_text(&keep)
-                )
+                format!("{id} {} keep {}", ranges_text(ranges), ranges_text(&keep))
             }
         })
         .collect();
@@ -2418,11 +3562,7 @@ fn save_imports(cluster: &ClusterState) {
             .and_then(|()| std::fs::rename(&tmp, &path))
             .map(|()| {
                 // The rename too, where the system allows it.
-                if let Some(dir) = path.parent()
-                    && let Ok(dir) = std::fs::File::open(dir)
-                {
-                    let _ = dir.sync_all();
-                }
+                crate::cluster::persist::sync_side_file_dir(&path);
             })
     };
     if let Err(e) = written {
@@ -2431,6 +3571,27 @@ fn save_imports(cluster: &ClusterState) {
             path.display()
         );
     }
+}
+
+/// The imports into this node under way: per import its id, its slots, and
+/// those of them it held keys of before it began, `None` while it has not
+/// looked (the source has been asked for nothing yet).
+fn imports_under_way(cluster: &ClusterState) -> Vec<(String, Ranges, Option<Ranges>)> {
+    cluster
+        .slot_migrations
+        .all()
+        .iter()
+        .filter(|t| t.operation == Operation::Import && t.state == TaskState::InProgress)
+        .map(|t| {
+            let kept = match t.held() {
+                Held::NotYet => None,
+                Held::Noted(held) => Some(slot_runs(held.slots.iter().copied())),
+                // The task ended since the look: all kept meanwhile.
+                Held::Released => Some(t.ranges.clone()),
+            };
+            (t.id.clone(), t.ranges.clone(), kept)
+        })
+        .collect()
 }
 
 /// `bytes` written to a new `path`, and on disk.
@@ -2519,7 +3680,15 @@ fn run_import(env: Env, task_id: String) {
         if task.state != TaskState::InProgress {
             return;
         }
+        if task.taking_over {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         if task.cancel.load(Ordering::Relaxed) {
+            if !registry.give_up_attempt(&task_id) {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             delete_unowned(&env, &task);
             registry.finish(&task_id, TaskState::Canceled, None);
             save_imports(&env.cluster);
@@ -2611,28 +3780,90 @@ fn run_import(env: Env, task_id: String) {
                             *slot = Held::Noted(Arc::new(held));
                         }
                     }
+                    // Tests: killed here, its replicas were never told it
+                    // looked (#741).
+                    crate::aof::failpoint("import-noting");
                     save_imports(&env.cluster);
+                    // Tests: killed here, its replicas know what it held,
+                    // and nothing has arrived.
+                    crate::aof::failpoint("import-noted");
                 }
                 import_attempt(&env, &task, source)
             }
         };
-        match outcome {
+        let refusals = match outcome {
             // Taken over, canceled, or otherwise finished by a handler.
             None => return,
             Some(error) => {
+                log_warn!(
+                    "Cluster: Import of slots {}: this attempt is given up: {error}",
+                    ranges_text(&task.ranges)
+                );
+                // Given up first (a `TAKEOVER` of it is refused from here),
+                // or, while one is under way, its outcome waited for.
+                while !registry.give_up_attempt(&task_id) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if registry
+                    .get(&task_id)
+                    .is_none_or(|t| t.state != TaskState::InProgress)
+                {
+                    return;
+                }
                 delete_unowned(&env, &task);
+                let mut refusals = 0;
                 registry.update(&task_id, |t| {
                     t.last_error = error;
                     t.retries += 1;
+                    refusals = t.takeover_refusals;
                 });
+                refusals
             }
+        };
+        // Try again shortly, unless asked to stop meanwhile: later each time
+        // this node refused the takeover in a row, so that a replica that is
+        // slow to catch up does not have the source pause its writes, and
+        // the slots streamed, again and again.
+        let delay = retry_delay(refusals);
+        if refusals > 0 {
+            log_warn!(
+                "Cluster: Import of slots {}: trying again in {} ms ({} takeover(s) refused in \
+                 a row, the last: {})",
+                ranges_text(&task.ranges),
+                delay.as_millis(),
+                refusals,
+                registry
+                    .get(&task_id)
+                    .map(|t| t.takeover_refused)
+                    .unwrap_or_default()
+            );
         }
-        // Try again shortly, unless asked to stop meanwhile.
-        let retry_at = Instant::now() + RETRY_DELAY;
+        let retry_at = Instant::now() + delay;
         while Instant::now() < retry_at && !task.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// See [`Registry::attempt_check`].
+enum AttemptCheck {
+    /// The task has ended (completed, canceled, failed) or is gone.
+    Ended,
+    /// A takeover is under way: wait for its outcome.
+    TakingOver,
+    Canceled,
+    /// Given up, by the source or for its silence: why.
+    GivenUp(String),
+    Go,
+}
+
+/// How long an import waits before its next attempt, after `refusals`
+/// takeovers refused in a row: [`RETRY_DELAY`] after none or one, doubled
+/// for each further one, at most [`RETRY_DELAY_MAX`].
+fn retry_delay(refusals: u32) -> Duration {
+    RETRY_DELAY
+        .saturating_mul(1u32 << refusals.saturating_sub(1).min(16))
+        .min(RETRY_DELAY_MAX)
 }
 
 /// One attempt at an import. `None` when the task has finished (completed or
@@ -2660,9 +3891,15 @@ fn import_attempt(env: &Env, task: &Task, source: NodeId) -> Option<String> {
 
     loop {
         std::thread::sleep(Duration::from_millis(20));
-        match registry.get(&task.id).map(|t| t.state) {
-            Some(TaskState::InProgress) => {}
-            _ => return None,
+        // One look, with the tasks locked. A takeover under way decides: a
+        // cancel, the source's silence or its giving the attempt up are
+        // acted on once it has been refused, and are moot once it has
+        // taken the slots (the import completed).
+        match registry.attempt_check(&task.id, source_silence_limit()) {
+            AttemptCheck::Ended => return None,
+            AttemptCheck::TakingOver => continue,
+            AttemptCheck::GivenUp(why) => return Some(why),
+            AttemptCheck::Canceled | AttemptCheck::Go => {}
         }
         if task.cancel.load(Ordering::Relaxed) {
             // Stop the source too; it would otherwise keep sending.
@@ -2674,22 +3911,14 @@ fn import_attempt(env: &Env, task: &Task, source: NodeId) -> Option<String> {
                     task.id.as_bytes(),
                 ]));
             }
+            if !registry.give_up_attempt(&task.id) {
+                continue;
+            }
             delete_unowned(env, task);
+            registry.update(&task.id, |t| t.takeover_refusals = 0);
             registry.finish(&task.id, TaskState::Canceled, None);
             save_imports(&env.cluster);
             return None;
-        }
-        if task.attempt_failed.load(Ordering::Relaxed) {
-            return Some(
-                registry
-                    .get(&task.id)
-                    .map(|t| t.last_error)
-                    .unwrap_or_default(),
-            );
-        }
-        let silent_for = now_ms().saturating_sub(task.last_activity_ms.load(Ordering::Relaxed));
-        if silent_for > SOURCE_SILENCE_LIMIT.as_millis() as u64 {
-            return Some("the source went silent".into());
         }
     }
 }
@@ -2804,8 +4033,19 @@ pub fn accept_apply(cluster: &ClusterState, task_id: &str, client_id: u64) -> Re
 }
 
 /// `CLUSTER SYNCSLOTS TAKEOVER`, on the destination, from client
-/// `client_id`: everything has arrived; take ownership of the slots.
-pub fn take_over(cluster: &ClusterState, task_id: &str, client_id: u64) -> Result<(), String> {
+/// `client_id`: everything has arrived; take ownership of the slots. It
+/// waits (for the AOF, for this node's replicas, for the saves) for at most
+/// half of `pause_ms`, the handoff's write pause: on a thread that may
+/// block, holding no gate or lock. On an io_uring worker the command is run
+/// on a thread of its own (`deferred::run_elsewhere`), and on Tokio off the
+/// runtime, so that only the connection that sent it waits.
+pub fn take_over(
+    cluster: &ClusterState,
+    task_id: &str,
+    client_id: u64,
+    pause_ms: u64,
+    source_epoch: Option<u64>,
+) -> Result<(), String> {
     if let Some(delay) = test_failpoint(&TEST_TAKEOVER_DELAY) {
         log_warn!("Cluster: (test) TAKEOVER waits {delay:?} before it takes the slots");
         test_sleep(delay);
@@ -2816,7 +4056,9 @@ pub fn take_over(cluster: &ClusterState, task_id: &str, client_id: u64) -> Resul
     if lost.is_some() {
         super::bus::heartbeat::set_test_bus_muted(true);
     }
-    let result = take_over_now(cluster, task_id, client_id);
+    let deadline = Instant::now() + takeover_wait(pause_ms);
+    let result =
+        off_the_runtime(|| take_over_now(cluster, task_id, client_id, deadline, source_epoch));
     if let Some(delay) = lost {
         log_warn!("Cluster: (test) the TAKEOVER's reply and claim are held back {delay:?}");
         test_sleep(delay);
@@ -2829,13 +4071,47 @@ pub fn take_over(cluster: &ClusterState, task_id: &str, client_id: u64) -> Resul
     result
 }
 
-fn take_over_now(cluster: &ClusterState, task_id: &str, client_id: u64) -> Result<(), String> {
+/// How long a takeover waits for the AOF and this node's replicas: half the
+/// source's write pause (`pause_ms`), and no more than [`TAKEOVER_WAIT_MAX`],
+/// so that each attempt holds the source's writes briefly; a replica that is
+/// further behind than that is waited for over the next attempts, later
+/// each time ([`retry_delay`]).
+fn takeover_wait(pause_ms: u64) -> Duration {
+    Duration::from_millis(pause_ms / 2)
+        .min(TAKEOVER_WAIT_MAX)
+        .max(Duration::from_millis(100))
+}
+
+/// [`take_over`], waiting until `deadline` at most.
+fn take_over_now(
+    cluster: &ClusterState,
+    task_id: &str,
+    client_id: u64,
+    deadline: Instant,
+    source_epoch: Option<u64>,
+) -> Result<(), String> {
     // Refused if the source has given this attempt up meanwhile: it has
     // been told that the slots stay with it, and takes writes again.
-    let task = cluster.slot_migrations.begin_takeover(task_id, client_id)?;
+    let task = match cluster.slot_migrations.begin_takeover(task_id, client_id) {
+        Ok(task) => task,
+        Err(why) => {
+            log_warn!("Cluster: Not taking over the slots of import {task_id}: {why}");
+            return Err(why);
+        }
+    };
+    // However this ends, the takeover is no longer under way afterwards:
+    // also if the code below unwinds, so that the import's thread, the
+    // source's fence and its paused writes are not held for good.
+    struct Underway<'a>(&'a Registry, &'a str);
+    impl Drop for Underway<'_> {
+        fn drop(&mut self) {
+            self.0.takeover_undone(self.1);
+        }
+    }
+    let _underway = Underway(&cluster.slot_migrations, task_id);
     // Only from the master of the slots, as this node sees it (#516). From
     // here a vote for a replica of the source is refused (`fence_imports`).
-    if let Err(why) = source_still_owns(cluster, &task) {
+    let not_from_the_source = |why: String| {
         task.attempt_failed.store(true, Ordering::SeqCst);
         cluster.slot_migrations.takeover_undone(task_id);
         cluster
@@ -2846,19 +4122,215 @@ fn take_over_now(cluster: &ClusterState, task_id: &str, client_id: u64) -> Resul
             ranges_text(&task.ranges),
             super::node_id_str(&task.source)
         );
-        return Err(why);
+        Err(why)
+    };
+    if let Err(why) = source_still_owns(cluster, &task) {
+        return not_from_the_source(why);
     }
     // The source keeps client writes paused until it knows how this ends.
     let started = Instant::now();
+    // Not taken over: the slots stay with the source, which keeps serving
+    // them, and the handoff is tried again (`run_import`), later after each
+    // refusal in a row (`counted`; a cancel is no refusal).
+    let not_yet = |why: &str, counted: bool| {
+        cluster.slot_migrations.update(task_id, |t| {
+            t.taking_over = false;
+            t.last_error = why.to_string();
+            if counted {
+                t.takeover_refused = why.to_string();
+                t.takeover_refusals = t.takeover_refusals.saturating_add(1);
+            }
+        });
+        log_warn!(
+            "Cluster: Not taking slots {} over from {}: {why}; they stay with it",
+            ranges_text(&task.ranges),
+            super::node_id_str(&task.source)
+        );
+        Err(why.to_string())
+    };
+    // What arrived is in the AOF as a write acknowledged here would be (in
+    // the file, and synced under `appendfsync always`) before the source is
+    // told: it deletes its copy then, and nothing waits for these records
+    // otherwise.
+    if !crate::aof::written_blocking(deadline) {
+        return not_yet("what arrived is not in the AOF in time", true);
+    }
+    // Not while slots handed over from this node may not be known as moved
+    // everywhere: the epoch taken below would be this node's
+    // (`ClusterState::epoch_may_change`).
+    if let Err(why) = cluster.epoch_may_change() {
+        return not_yet(&why, true);
+    }
+    // The config epoch the slots are taken at, chosen now: this node's
+    // replicas are told, in the stream, after the last record of what
+    // arrived, that it has all arrived for a takeover at this epoch
+    // (`ARRIVED`, see `followed_imports::encode_arrived`). A replica that has
+    // read that marker holds every key of the slots, whatever becomes of
+    // its link afterwards. Should the slots be taken at this epoch, a vote's
+    // `UPDATE` may give it them (see `ClusterState::master_claims_arrived`);
+    // should this attempt be refused, a later takeover of them is at a newer
+    // epoch, which the marker does not stand for.
+    //
+    // Above the source's config epoch, which its `TAKEOVER` says (this node
+    // may not have heard yet of a new epoch the source took just before the
+    // migration began): the source takes no new one while it hands the
+    // slots over, nor for a few heartbeats after
+    // (`ClusterState::epoch_may_change`). A source of an earlier release
+    // does not say: what this node knows of it, then.
+    if let Some(source_epoch) = source_epoch {
+        cluster.observe_epoch(source_epoch);
+    }
+    let epoch = cluster.bump_epoch();
+    // Saved before the marker goes out (synced as every save of the cluster
+    // config is): restarted, this node takes a newer epoch for the next
+    // attempt, which a replica that kept this attempt's marker does not take
+    // for this one's.
+    if let Err(e) = cluster.save_epoch_to_disk() {
+        return not_yet(
+            &format!("could not save the config epoch taken for the takeover: {e}"),
+            false,
+        );
+    }
+    if let Some(hooks) = cluster.hooks.get() {
+        hooks
+            .replica_starter
+            .repl_state
+            .send_slot_marker(super::followed_imports::encode_arrived(epoch, &task.ranges));
+    }
+    // And on this node's replicas, as the cluster knows them: every one
+    // that is not marked failed has a link to this node that has
+    // acknowledged what arrived, and so has every one marked failed whose
+    // link is up. A link stands for a replica by the node id it gave
+    // (`REPLCONF node-id`), or, from a replica that gives none (1.2), by its
+    // address (`replication::links_of_replica`). A replica in a full sync,
+    // or with its link down, is waited for within the bound, and the
+    // takeover refused otherwise: tried again later, each time later, until
+    // it has caught up or is marked failed. Other links (not one of this
+    // node's replicas as the cluster knows them) neither count nor hold the
+    // takeover up. So every replica attached when the slots are taken holds
+    // their keys, and is then told the claim in the stream (`TAKEN`, see
+    // `take_over_slots`) ahead of every write to them.
+    if let Some(hooks) = cluster.hooks.get() {
+        let me = cluster.myself();
+        let (required, if_attached): (Vec<_>, Vec<_>) = cluster
+            .nodes
+            .read()
+            .values()
+            .filter(|n| n.master_id == Some(me) && n.flags.contains(super::NodeFlags::REPLICA))
+            .map(|n| {
+                let mut ips = vec![n.ip.clone()];
+                for ip in [&n.client_ips.v4, &n.client_ips.v6] {
+                    if !ip.is_empty() {
+                        ips.push(ip.clone());
+                    }
+                }
+                let ports: Vec<u16> = [n.client_port, n.announced_client_port]
+                    .into_iter()
+                    .filter(|p| *p != 0)
+                    .collect();
+                (
+                    !n.flags.contains(super::NodeFlags::FAIL),
+                    crate::replication::ReplicaWanted {
+                        node_id: super::node_id_str(&n.id).to_string(),
+                        ips,
+                        ports,
+                    },
+                )
+            })
+            .partition(|(not_failed, _)| *not_failed);
+        let required: Vec<crate::replication::ReplicaWanted> =
+            required.into_iter().map(|(_, r)| r).collect();
+        let if_attached: Vec<crate::replication::ReplicaWanted> =
+            if_attached.into_iter().map(|(_, r)| r).collect();
+        log_info!(
+            "Cluster: Taking slots {} over once the AOF and {} replica(s) have what arrived",
+            ranges_text(&task.ranges),
+            required.len()
+        );
+        if let Err(behind) = hooks.replica_starter.repl_state.replicas_have_all_blocking(
+            &required,
+            &if_attached,
+            deadline,
+        ) {
+            let wanted = required.iter().chain(if_attached.iter()).nth(behind.index);
+            let id = wanted.map(|w| w.node_id.as_str()).unwrap_or("?");
+            if behind.linked == Some(false)
+                && let Some(w) = wanted
+            {
+                // As a replica behind NAT, or linking from an address the
+                // cluster does not have for it, would show it.
+                log_warn!(
+                    "Cluster: no replication link to this node is from replica {id}: none gave \
+                     its node id, and none comes from its addresses (IPs {}, ports {}); links \
+                     are attached from: {}",
+                    w.ips.join(", "),
+                    w.ports
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if behind.attached_from.is_empty() {
+                        "none".to_string()
+                    } else {
+                        behind.attached_from.join(", ")
+                    }
+                );
+            }
+            let at = wanted
+                .and_then(|w| w.ips.first().zip(w.ports.first()))
+                .map(|(ip, port)| crate::config::host_port(ip, *port))
+                .unwrap_or_default();
+            return not_yet(
+                &format!(
+                    "this node's replica {id} at {at} has not acknowledged what arrived in time"
+                ),
+                true,
+            );
+        }
+    }
+    // Tests: held here, its replicas having acknowledged what arrived, before
+    // the slots are taken.
+    crate::aof::failpoint_noting("takeover-acknowledged", task_id);
+    // The source may have changed meanwhile.
+    if let Err(why) = source_still_owns(cluster, &task) {
+        return not_from_the_source(why);
+    }
+    // And the import: still on, not canceled, not given up, and this node
+    // not shutting down. From here the takeover stands (`may_take_now`).
+    if let Err((why, canceled)) = cluster.slot_migrations.may_take_now(task_id) {
+        return not_yet(&why, !canceled);
+    }
     // Saved before the source is told: it deletes its copy when told, and a
     // restart of this node with the slots not in its config would delete
     // this one (#108). Not saved, not taken over: the slots stay with the
     // source, which keeps serving them. They are taken only once saved, so
     // there is nothing to give back: no write was served to them here, and
-    // no claim of them went out (#337).
-    if let Err(e) =
-        super::persist::with_deferred_sync(|| cluster.take_over_slots(slots_of(&task.ranges)))
-    {
+    // no claim of them went out (#337). Under `appendfsync always` the save
+    // is synced before the slots are taken: a write to them acknowledged
+    // here is on disk, and so is this node's claim of them. Otherwise the
+    // sync follows on another thread.
+    let take = || cluster.take_over_imported_slots(slots_of(&task.ranges), epoch);
+    let taken = if crate::aof::syncs_before_acks() {
+        take()
+    } else {
+        super::persist::with_deferred_sync(take)
+    };
+    if let Err(e) = taken {
+        // Another node's config epoch came up to the one taken above, or a
+        // handover away from this node began meanwhile: tried again, at a
+        // new epoch, and a new `ARRIVED`.
+        if let Some(over) = e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<super::EpochOvertaken>())
+        {
+            return not_yet(&over.to_string(), true);
+        }
+        if let Some(why) = e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<super::HandingOver>())
+        {
+            return not_yet(&why.0, true);
+        }
         cluster.slot_migrations.takeover_undone(task_id);
         log_warn!(
             "Cluster: Could not save the cluster config while taking over slots {} ({e}); \
@@ -2868,6 +4340,9 @@ fn take_over_now(cluster: &ClusterState, task_id: &str, client_id: u64) -> Resul
         );
         return Err(format!("could not save the cluster config: {e}"));
     }
+    cluster
+        .slot_migrations
+        .update(task_id, |t| t.takeover_refusals = 0);
     cluster
         .slot_migrations
         .finish(task_id, TaskState::Completed, None);
@@ -3030,6 +4505,81 @@ mod tests {
         parse_ranges(&args)
     }
 
+    /// The handovers under way are written down and read back as they
+    /// were; a line that does not read is no handover; the file goes when
+    /// the last one ends (#743).
+    #[test]
+    fn handovers_under_way_are_written_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cs = ClusterState::new_enabled(None, 15000);
+        cs.config_path = Some(dir.path().join("nodes.conf"));
+        let dest = crate::cluster::node::generate_node_id();
+        let h = PendingHandover {
+            task_id: "a".repeat(40),
+            dest,
+            ranges: vec![(0, 100), (200, 200)],
+        };
+        let path = handovers_path(&cs).unwrap();
+        {
+            let _record = HandoverRecord::write(&cs, h.clone()).unwrap();
+            assert_eq!(read_handovers_file(&path).unwrap(), vec![h.clone()]);
+            assert!(check_handovers_file(&cs).is_ok());
+        }
+        assert!(!path.exists());
+        assert_eq!(read_handovers_file(&path).unwrap(), vec![]);
+        assert_eq!(parse_handover_line("x"), None);
+        assert_eq!(parse_handover_line("t notanid 0-5"), None);
+        let id = crate::cluster::node::node_id_str(&dest);
+        assert_eq!(parse_handover_line(&format!("t {id} 9-5")), None);
+        assert_eq!(parse_handover_line(&format!("t {id}")), None);
+    }
+
+    /// A `.handovers` file that is not whole is never read as fewer
+    /// handovers than it may list: cut short (without its `end` line, or
+    /// inside a line, a range shortened), a line that does not read, not
+    /// text, or not readable at all, it is an error, and the file is left
+    /// as it is (#743).
+    #[test]
+    fn a_handovers_file_that_is_not_whole_is_an_error_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cs = ClusterState::new_enabled(None, 15000);
+        cs.config_path = Some(dir.path().join("nodes.conf"));
+        let path = handovers_path(&cs).unwrap();
+        let id = crate::cluster::node::node_id_str(&crate::cluster::node::generate_node_id())
+            .to_string();
+        let whole = format!("t1 {id} 0-100 200-300\nt2 {id} 5-5\nend\n");
+        std::fs::write(&path, &whole).unwrap();
+        assert_eq!(read_handovers_file(&path).unwrap().len(), 2);
+        let cut_at = whole.find("200-30").unwrap() + "200-30".len();
+        let bad: Vec<Vec<u8>> = vec![
+            // Cut short: no `end` line, anywhere.
+            whole.as_bytes()[..cut_at].to_vec(),
+            whole.trim_end_matches("end\n").as_bytes().to_vec(),
+            whole.as_bytes()[..whole.len() - 1].to_vec(),
+            Vec::new(),
+            // A line that does not read.
+            format!("t1 {id} 0-100\ngarbage here\nend\n").into_bytes(),
+            format!("t1 {id} 0-100\n\nend\n").into_bytes(),
+            // Not text.
+            b"t1 \xff\xfe 0-1\nend\n".to_vec(),
+        ];
+        for content in bad {
+            std::fs::write(&path, &content).unwrap();
+            let err = read_handovers_file(&path).unwrap_err();
+            assert!(err.to_string().contains("is unreadable"), "{err}");
+            assert!(check_handovers_file(&cs).is_err());
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                content,
+                "the file was changed"
+            );
+        }
+        // Not readable at all: a directory where the file is.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_handovers_file(&path).is_err());
+    }
+
     #[test]
     fn slot_ranges_are_pairs_in_range_and_disjoint() {
         assert_eq!(
@@ -3101,9 +4651,57 @@ mod tests {
             attempt_failed: Arc::new(AtomicBool::new(false)),
             attempt_floor: Arc::new(AtomicU64::new(0)),
             taking_over: false,
+            takeover_refused: String::new(),
+            takeover_refusals: 0,
             ended_at: None,
             held_before: Arc::default(),
         }
+    }
+
+    /// An atomic slot migration and a legacy one (`CLUSTER SETSLOT`) refuse
+    /// each other's slots (#755).
+    #[test]
+    fn setslot_and_an_atomic_migration_refuse_each_others_slots() {
+        let cs = ClusterState::new_enabled(None, 15000);
+        let other = super::super::generate_node_id();
+        let registry = &cs.slot_migrations;
+        registry.add(task("a", vec![(10, 20)])).unwrap();
+        let setslot = |slot: u16| cs.setslot_unless_migrating(slot, || Ok(()));
+        let refused = setslot(10).unwrap_err();
+        assert!(
+            refused.contains("active atomic slot migration"),
+            "{refused}"
+        );
+        assert!(setslot(21).is_ok());
+        // A canceled one, still cleaning up, too.
+        registry.cancel(Some("a"));
+        assert!(setslot(20).is_err());
+        // Once one has ended, nothing waits, as in Redis: `redis-cli
+        // --cluster reshard` may move the slot on at once.
+        registry.finish("a", TaskState::Completed, None);
+        assert!(setslot(15).is_ok());
+        registry.add(task("b", vec![(30, 40)])).unwrap();
+        registry.finish("b", TaskState::Canceled, None);
+        assert!(setslot(35).is_ok());
+
+        // The other way: no atomic migration of a slot in a legacy one.
+        cs.migrations
+            .write()
+            .insert(50, MigrationState::Importing { src_id: other });
+        cs.migrations
+            .write()
+            .insert(60, MigrationState::Migrating { dest_id: other });
+        let start = |ranges: Ranges| {
+            registry.add_unless(task("c", ranges.clone()), || {
+                no_legacy_migration(&cs, &ranges)
+            })
+        };
+        // Redis's reply, word for word, on either side.
+        let redis = "all slot states must be STABLE to start a slot migration task.";
+        assert_eq!(start(vec![(45, 55)]).unwrap_err(), redis);
+        assert_eq!(start(vec![(60, 60)]).unwrap_err(), redis);
+        assert!(registry.get("c").is_none());
+        start(vec![(51, 59)]).unwrap();
     }
 
     #[test]
@@ -3339,7 +4937,7 @@ mod tests {
         index_store: crate::vector::IndexStore,
         repl_state: Arc<ReplState>,
         hub_tx: HubTx,
-        _hub_rx: tokio::sync::mpsc::UnboundedReceiver<crate::replication::HubMsg>,
+        _hub_rx: crate::replication::HubRx,
     }
 
     impl Lost {
@@ -3355,7 +4953,7 @@ mod tests {
             for i in 0..OLD {
                 set(&store, &old_key(i), "old");
             }
-            let (hub_tx, _hub_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (hub_tx, _hub_rx) = crate::replication::HubTx::channel();
             Lost {
                 cluster: Arc::new(cluster),
                 other,
@@ -3462,7 +5060,7 @@ mod tests {
                 l.cluster.slot_deletions.came_here([LOST])
             }),
             ("a failover", |l| {
-                let _ = l.cluster.promote_self(l.other, 1_000_000);
+                let _ = l.cluster.promote_self(l.other, 1_000_000, None, false);
             }),
         ];
         for (how, come) in comings {
@@ -3778,7 +5376,7 @@ mod tests {
         // answers, and whether it then gives half an answer before it
         // closes it (or closes it at once).
         let script = [(2, false), (1, true), (usize::MAX, false)];
-        let server = std::thread::spawn(move || {
+        let server = crate::cpus::spawn(move || {
             let mut accepted = 0;
             for (answers, half) in script {
                 let (sock, _) = listener.accept().unwrap();
@@ -4004,7 +5602,7 @@ mod tests {
             .map(|i| {
                 let cluster = Arc::clone(&cluster);
                 let path = path.clone();
-                std::thread::spawn(move || {
+                crate::cpus::spawn(move || {
                     let first = i * 100;
                     let import = task(&format!("t{i}"), vec![(first, first + 99)]);
                     cluster.slot_migrations.add(import.clone()).unwrap();
@@ -4059,7 +5657,7 @@ mod tests {
             || {
                 let (cluster, store) = (Arc::clone(&lost.cluster), Arc::clone(&lost.store));
                 let came_there = Arc::clone(&came);
-                writer = Some(std::thread::spawn(move || {
+                writer = Some(crate::cpus::spawn(move || {
                     cluster.slot_deletions.came_here([LOST]);
                     came_there.store(true, Ordering::SeqCst);
                     // Locking no key, as a transaction's commands do.
@@ -4103,12 +5701,12 @@ mod tests {
         lost.cluster.release_slot(OTHER).unwrap();
         let cluster = Arc::clone(&lost.cluster);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::cpus::spawn(move || {
             let mut others = Vec::new();
             let deleted = lost.delete_held(
                 || {
                     let cluster = Arc::clone(&lost.cluster);
-                    others.push(std::thread::spawn(move || {
+                    others.push(crate::cpus::spawn(move || {
                         cluster.claim_slot(OTHER).unwrap();
                     }));
                     // Until the giving holds the slot table, waiting for the
@@ -4118,7 +5716,7 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     let (cluster, store) = (Arc::clone(&lost.cluster), Arc::clone(&lost.store));
-                    others.push(std::thread::spawn(move || {
+                    others.push(crate::cpus::spawn(move || {
                         let counts =
                             crate::commands::cluster::key_counts_per_slot(&store[0], &cluster);
                         assert!(!counts.contains_key(&LOST));
@@ -4192,5 +5790,388 @@ mod tests {
         );
         assert_eq!(lost.old_keys_left(), 0);
         drop(under_way);
+    }
+
+    fn parts(args: &[&str]) -> Vec<Vec<u8>> {
+        args.iter().map(|a| a.as_bytes().to_vec()).collect()
+    }
+
+    fn tagged(name: &str) -> String {
+        format!("{{{}}}:{name}", tag())
+    }
+
+    /// Which commands from the tap a capture sends on: a write of a key
+    /// not taken yet is left out; a write of one taken, or one the first
+    /// cut did not list, is sent on; a write naming both kinds, or a `SORT`
+    /// reading keys it does not name, is left out and the keys it names are
+    /// taken again. Once every key is taken, every write of the slots goes.
+    #[test]
+    fn a_capture_sends_on_the_writes_the_destination_can_apply() {
+        let (a, b, c, d) = (tagged("a"), tagged("b"), tagged("c"), tagged("d"));
+        let listed: Vec<Box<[u8]>> = [&a, &b].iter().map(|k| Box::from(k.as_bytes())).collect();
+        let mut capture = Capture::new(vec![(LOST, LOST)], listed);
+        let route = |capture: &mut Capture, args: &[&str]| capture.route(&parts(args));
+        assert_eq!(route(&mut capture, &["SET", &a, "1"]), Ok(false));
+        assert_eq!(route(&mut capture, &["SET", &c, "1"]), Ok(true));
+        assert_eq!(route(&mut capture, &["SET", "elsewhere", "1"]), Ok(false));
+        assert!(route(&mut capture, &["FLUSHALL"]).is_err());
+        // `c` names a key not taken yet: `c` is taken again.
+        assert_eq!(route(&mut capture, &["RENAME", &a, &c]), Ok(false));
+        assert!(capture.pending(c.as_bytes()));
+        assert_eq!(route(&mut capture, &["SET", &c, "2"]), Ok(false));
+        // A pattern reads keys the command does not name.
+        assert_eq!(
+            route(
+                &mut capture,
+                &["SORT", &d, "BY", &format!("{}*", tagged("w_")), "STORE", &d]
+            ),
+            Ok(false)
+        );
+        assert!(capture.pending(d.as_bytes()));
+        let taken = |keys: &[&String]| -> Vec<Captured> {
+            keys.iter()
+                .map(|k| Captured {
+                    key: crate::store::Key::new(k.as_bytes()),
+                    value: None,
+                    expires_at: 0,
+                    blessed: false,
+                    sent_before: false,
+                })
+                .collect()
+        };
+        capture.taken(&taken(&[&a, &c]));
+        assert_eq!(route(&mut capture, &["SET", &a, "3"]), Ok(true));
+        assert_eq!(route(&mut capture, &["RENAME", &a, &c]), Ok(true));
+        assert_eq!(route(&mut capture, &["RENAME", &a, &b]), Ok(false));
+        assert!(capture.pending(a.as_bytes()) && !capture.pending(c.as_bytes()));
+        assert!(!capture.done());
+        capture.taken(&taken(&[&a, &b, &c, &d]));
+        assert!(capture.done());
+        assert_eq!(route(&mut capture, &["RENAME", &a, &b]), Ok(true));
+        assert_eq!(
+            route(
+                &mut capture,
+                &["SORT", &d, "BY", &format!("{}*", tagged("w_")), "STORE", &d]
+            ),
+            Ok(true)
+        );
+    }
+
+    /// `BLESS` reaches the destination only for keys kept out of eviction,
+    /// and a `BLESS CLEAR` only for a key it may hold marked: a capture in
+    /// which no key is marked sends nothing of `BLESS`.
+    #[test]
+    fn bless_is_sent_only_for_marked_keys() {
+        let mut capture = Capture::new(vec![(0, 16383)], Vec::new());
+        let captured = |key: &str, blessed: bool, sent_before: bool| Captured {
+            key: crate::store::Key::new(key.as_bytes()),
+            value: Some(crate::types::KiviDBValue::String(
+                crate::types::SharedBytes::from("v"),
+            )),
+            expires_at: 0,
+            blessed,
+            sent_before,
+        };
+        let blesses = |commands: &[Vec<Vec<u8>>]| -> Vec<String> {
+            commands
+                .iter()
+                .filter(|c| c[0] == b"BLESS")
+                .map(|c| {
+                    format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&c[1]),
+                        String::from_utf8_lossy(&c[2])
+                    )
+                })
+                .collect()
+        };
+        let mut commands = Vec::new();
+        for key in ["a", "b"] {
+            capture
+                .restore(captured(key, false, false), &mut commands)
+                .unwrap();
+            capture
+                .restore(captured(key, false, true), &mut commands)
+                .unwrap();
+        }
+        assert_eq!(commands.len(), 4);
+        assert!(blesses(&commands).is_empty());
+
+        let mut commands = Vec::new();
+        capture
+            .restore(captured("m", true, false), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("m", true, true), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("m", false, true), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("m", false, true), &mut commands)
+            .unwrap();
+        assert_eq!(blesses(&commands), ["SET m", "SET m", "CLEAR m"]);
+
+        // Marked there by a routed write: cleared when sent again unmarked.
+        let mut commands = Vec::new();
+        let routed: Vec<Vec<u8>> = ["BLESS", "SET", "r", "NO-EVICT"]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        capture.routed(&routed);
+        capture
+            .restore(captured("r", false, true), &mut commands)
+            .unwrap();
+        capture
+            .restore(captured("r", false, true), &mut commands)
+            .unwrap();
+        assert_eq!(blesses(&commands), ["CLEAR r"]);
+    }
+
+    /// The destination, as far as the strings of the test below go: what
+    /// the capture sends it, applied.
+    fn apply(dest: &mut HashMap<Vec<u8>, Vec<u8>>, cmd: &[Vec<u8>]) {
+        match cmd[0].as_slice() {
+            b"SET" => {
+                dest.insert(cmd[1].clone(), cmd[2].clone());
+            }
+            b"DEL" => {
+                for key in &cmd[1..] {
+                    dest.remove(key);
+                }
+            }
+            b"APPEND" => dest
+                .entry(cmd[1].clone())
+                .or_default()
+                .extend_from_slice(&cmd[2]),
+            b"RENAME" => {
+                let value = dest
+                    .remove(&cmd[1])
+                    .expect("RENAME of a key the destination has");
+                dest.insert(cmd[2].clone(), value);
+            }
+            b"MSET" => {
+                for pair in cmd[1..].chunks(2) {
+                    dest.insert(pair[0].clone(), pair[1].clone());
+                }
+            }
+            other => panic!("unexpected {}", String::from_utf8_lossy(other)),
+        }
+    }
+
+    /// One round of a capture, as `migrate_out` makes it, with `written`
+    /// the writes made since the last cut: the keys it takes go to `dest`
+    /// as strings.
+    fn capture_round(
+        env: &Env,
+        capture: &mut Capture,
+        written: &mut Vec<Vec<Vec<u8>>>,
+        dest: &mut HashMap<Vec<u8>, Vec<u8>>,
+    ) -> usize {
+        let finish = capture.must_finish();
+        let mut sent = Vec::new();
+        let mut route = |capture: &mut Capture| {
+            for cmd in written.drain(..) {
+                if capture.route(&cmd).unwrap() {
+                    sent.push(cmd);
+                }
+            }
+        };
+        if finish {
+            route(capture);
+        }
+        let round = capture.take(env, !finish);
+        route(capture);
+        for cmd in &sent {
+            apply(dest, cmd);
+        }
+        capture.taken(&round);
+        capture.round_done();
+        let n = round.len();
+        for key in round {
+            let name = key.key.as_bytes().to_vec();
+            match &key.value {
+                Some(crate::types::KiviDBValue::String(bytes)) => {
+                    dest.insert(name, bytes.as_slice().to_vec());
+                }
+                Some(_) => panic!("a string was expected"),
+                None if key.sent_before => {
+                    dest.remove(&name);
+                }
+                None => assert!(!dest.contains_key(&name), "the destination never had it"),
+            }
+        }
+        n
+    }
+
+    /// Keys written, deleted, created, renamed and run past their time
+    /// between the first cut and the round that takes them, and after it,
+    /// over several rounds: the destination ends with every key of the
+    /// slot as the source has it, each with the last value written.
+    #[test]
+    fn keys_written_between_the_cut_and_their_copy_arrive_as_last_written() {
+        let node = Lost::new();
+        let env = node.env();
+        let store = &node.store;
+        let now = now_ms();
+        let shard = |key: &str| crate::store::get_shard(&store[0], key);
+        let (a, b, gone, soon) = (tagged("a"), tagged("b"), tagged("gone"), tagged("soon"));
+        set(store, &a, "1");
+        set(store, &b, "2");
+        let _ = shard(&gone)
+            .write()
+            .insert_str_expiring(&gone, "x", Some(now - 1));
+        let _ = shard(&soon)
+            .write()
+            .insert_str_expiring(&soon, "y", Some(now + 500));
+        let listed = Capture::list(&env, &[(LOST, LOST)]);
+        assert_eq!(listed.len(), OLD + 3, "the key past its time is left out");
+        let mut capture = Capture::new(vec![(LOST, LOST)], listed);
+        let mut dest = HashMap::new();
+        let mut written: Vec<Vec<Vec<u8>>> = Vec::new();
+        let write = |cmd: &[&str], written: &mut Vec<Vec<Vec<u8>>>| {
+            let key = cmd[1];
+            match cmd[0] {
+                "SET" => set(store, key, cmd[2]),
+                "DEL" => {
+                    crate::commands::helpers::delete_key(store, 0, key);
+                }
+                "APPEND" => {
+                    let old = node.value(key).unwrap_or_default();
+                    set(
+                        store,
+                        key,
+                        &format!("{}{}", String::from_utf8(old).unwrap(), cmd[2]),
+                    );
+                }
+                "RENAME" => {
+                    let old = node.value(key).unwrap();
+                    crate::commands::helpers::delete_key(store, 0, key);
+                    set(store, cmd[2], std::str::from_utf8(&old).unwrap());
+                }
+                other => panic!("{other}"),
+            }
+            written.push(parts(cmd));
+        };
+        // Between the first cut and any copy.
+        let new = tagged("new");
+        write(&["SET", &a, "10"], &mut written);
+        write(&["DEL", &b], &mut written);
+        write(&["SET", &new, "n"], &mut written);
+        write(&["APPEND", &old_key(1999), "+"], &mut written);
+        std::thread::sleep(Duration::from_millis(600));
+        let mut rounds = 0;
+        let mut moved = 0;
+        while !capture.done() {
+            capture_round(&env, &mut capture, &mut written, &mut dest);
+            rounds += 1;
+            // Between rounds: keys taken already, keys not taken yet, and
+            // writes that name one of each.
+            write(&["APPEND", &a, "x"], &mut written);
+            write(&["APPEND", &old_key(rounds * 7), "y"], &mut written);
+            let target = tagged(&format!("moved{rounds}"));
+            write(&["SET", &target, "t"], &mut written);
+            write(
+                &["RENAME", &old_key(OLD - 1 - moved), &target],
+                &mut written,
+            );
+            moved += 1;
+            write(&["DEL", &old_key(rounds * 11)], &mut written);
+            assert!(rounds < 100, "the capture does not end");
+        }
+        assert!(rounds >= 2, "{rounds} round(s)");
+        // From here on, writes go as they come.
+        for cmd in written.drain(..) {
+            if capture.route(&cmd).unwrap() {
+                apply(&mut dest, &cmd);
+            }
+        }
+        let mut source = HashMap::new();
+        for shard in store[0].iter() {
+            for entry in crate::read_lock!(shard).entries() {
+                let live = entry.expires().is_none_or(|at| at > now_ms());
+                if key_hash_slot(entry.key()) == LOST && live {
+                    let value = node
+                        .value(std::str::from_utf8(entry.key()).unwrap())
+                        .unwrap();
+                    source.insert(entry.key().to_vec(), value);
+                }
+            }
+        }
+        assert_eq!(dest.len(), source.len());
+        for (key, value) in &source {
+            assert_eq!(
+                dest.get(key),
+                Some(value),
+                "{}",
+                String::from_utf8_lossy(key)
+            );
+        }
+        let last = format!("10{}", "x".repeat(rounds));
+        assert_eq!(dest.get(a.as_bytes()), Some(&last.into_bytes()));
+        assert!(
+            !dest.contains_key(b.as_bytes()),
+            "a key deleted in the window is absent"
+        );
+        assert!(
+            !dest.contains_key(soon.as_bytes()),
+            "a key past its time is absent"
+        );
+        assert!(!dest.contains_key(gone.as_bytes()));
+        assert_eq!(dest.get(new.as_bytes()).map(Vec::as_slice), Some(&b"n"[..]));
+    }
+
+    /// Between every two rounds, each key taken already is written in one
+    /// `MSET` with a key not taken yet, so every round sets more keys to be
+    /// taken again than it takes. Listed keys are still taken every round,
+    /// one last round takes every key left in one hold, and the destination
+    /// ends with every key as the source has it.
+    #[test]
+    fn a_capture_ends_while_writes_keep_naming_taken_and_pending_keys() {
+        let node = Lost::new();
+        let env = node.env();
+        let store = &node.store;
+        let listed = Capture::list(&env, &[(LOST, LOST)]);
+        let mut capture = Capture::new(vec![(LOST, LOST)], listed);
+        let mut dest = HashMap::new();
+        let mut written: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut rounds = 0;
+        let mut fresh_before = capture.fresh.len();
+        let mut finished_at_once = false;
+        let keys: Vec<String> = (0..OLD).map(old_key).collect();
+        while !capture.done() {
+            let finish = capture.must_finish();
+            capture_round(&env, &mut capture, &mut written, &mut dest);
+            rounds += 1;
+            if finish {
+                assert!(capture.done(), "the last round takes every key left");
+                finished_at_once = true;
+            }
+            if fresh_before > 0 {
+                assert!(capture.fresh.len() < fresh_before, "round {rounds}");
+            }
+            fresh_before = capture.fresh.len();
+            let (pending, taken): (Vec<&String>, Vec<&String>) =
+                keys.iter().partition(|k| capture.pending(k.as_bytes()));
+            if pending.is_empty() {
+                continue;
+            }
+            let value = format!("r{rounds}");
+            for (i, key) in taken.iter().enumerate() {
+                let other = pending[i % pending.len()];
+                set(store, key, &value);
+                set(store, other, &value);
+                written.push(parts(&["MSET", key, &value, other, &value]));
+            }
+            assert!(
+                rounds <= OLD + LATE_ROUNDS as usize + 1,
+                "the capture does not end"
+            );
+        }
+        assert!(finished_at_once, "{rounds} round(s)");
+        assert!(capture.retaken > 0);
+        for key in &keys {
+            assert_eq!(dest.get(key.as_bytes()), node.value(key).as_ref(), "{key}");
+        }
     }
 }

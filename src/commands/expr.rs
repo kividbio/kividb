@@ -23,6 +23,7 @@
 // Box<T> puts the inner Expr on the heap, breaking the infinite-size cycle.
 // This is idiomatic Rust for tree types.
 
+use super::aggregate_pipeline::{held_number, number_value, redis_number_text, text_of};
 use ahash::AHashMap;
 
 // ── Value ─────────────────────────────────────────────────────────────────────
@@ -61,14 +62,8 @@ impl Value {
     /// Convert to string for string operations.
     pub fn as_str(&self) -> String {
         match self {
-            Value::Num(n) => {
-                // Match Redis: integers print without decimal, floats with up to 17 sig figs
-                if n.fract() == 0.0 && n.abs() < 1e15 {
-                    format!("{}", *n as i64)
-                } else {
-                    format!("{}", n)
-                }
-            }
+            // As Redis writes a double: see `redis_number_text`.
+            Value::Num(n) => redis_number_text(*n),
             Value::Str(s) => s.clone(),
             Value::Bool(b) => {
                 if *b {
@@ -86,14 +81,44 @@ impl Value {
         match self {
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0,
-            Value::Str(s) => !s.is_empty(),
+            // Text that reads as a number (a field's value) is that number.
+            Value::Str(s) => match s.parse::<f64>() {
+                Ok(n) => n != 0.0,
+                Err(_) => !s.is_empty(),
+            },
             Value::Nil => false,
         }
     }
 
-    /// Format for RESP output (what APPLY produces as the new field value).
-    pub fn to_resp_string(&self) -> String {
-        self.as_str()
+    /// What APPLY puts in the row: a number held as a number (so that the
+    /// steps after it work on the double, and the reply writes it as Redis
+    /// does), anything else as text.
+    pub fn row_string(&self) -> String {
+        match self {
+            Value::Num(n) => number_value(*n),
+            Value::Bool(b) => number_value(f64::from(u8::from(*b))),
+            Value::Str(s) => s.clone(),
+            Value::Nil => String::new(),
+        }
+    }
+
+    /// The number this is, if it is one or reads as one.
+    fn number(&self) -> Option<f64> {
+        match self {
+            Value::Num(n) => Some(*n),
+            Value::Str(s) => s.parse::<f64>().ok(),
+            Value::Bool(b) => Some(f64::from(u8::from(*b))),
+            Value::Nil => None,
+        }
+    }
+
+    /// `==`: by number when both are numbers (or text that reads as one),
+    /// else by text.
+    fn same_as(&self, other: &Value) -> bool {
+        match (self.number(), other.number()) {
+            (Some(a), Some(b)) if !a.is_nan() && !b.is_nan() => a == b,
+            _ => self.as_str() == other.as_str(),
+        }
     }
 }
 
@@ -157,6 +182,14 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn tokenize(&mut self) -> Vec<Token> {
+        self.tokenize_inner(false).unwrap_or_default()
+    }
+
+    fn tokenize_strict(&mut self) -> Result<Vec<Token>, String> {
+        self.tokenize_inner(true)
+    }
+
+    fn tokenize_inner(&mut self, strict: bool) -> Result<Vec<Token>, String> {
         let mut tokens = Vec::new();
         loop {
             self.skip_ws();
@@ -322,11 +355,14 @@ impl<'a> Tokenizer<'a> {
                     tokens.push(Token::Comma);
                 }
                 _ => {
+                    if strict {
+                        return Err("Invalid filter expression".into());
+                    }
                     self.pos += 1;
                 } // skip unknown chars
             }
         }
-        tokens
+        Ok(tokens)
     }
 }
 
@@ -392,6 +428,8 @@ struct Parser {
     depth: u32,
     /// The expression nests too deep, and the rest of it was skipped.
     too_deep: bool,
+    /// Strict parsing encountered an unexpected token, EOF, or missing `)`.
+    error: bool,
 }
 
 /// The most tokens an expression may have, and the deepest it may nest. The
@@ -408,6 +446,7 @@ impl Parser {
             pos: 0,
             depth: 0,
             too_deep: false,
+            error: false,
         }
     }
 
@@ -604,7 +643,9 @@ impl Parser {
                             break;
                         }
                     }
-                    self.eat(&Token::RParen);
+                    if !self.eat(&Token::RParen) {
+                        self.error = true;
+                    }
                     Expr::Call(name.to_lowercase(), args)
                 } else {
                     // Bare identifier — treat as string literal
@@ -616,12 +657,17 @@ impl Parser {
             Some(Token::LParen) => {
                 self.advance();
                 let inner = self.parse_expr();
-                self.eat(&Token::RParen);
+                if !self.eat(&Token::RParen) {
+                    self.error = true;
+                }
                 inner
             }
 
             // Unexpected token or end — return 0 as a safe default
-            _ => Expr::Literal(Value::Num(0.0)),
+            _ => {
+                self.error = true;
+                Expr::Literal(Value::Num(0.0))
+            }
         }
     }
 }
@@ -644,108 +690,224 @@ pub fn parse(expr: &str) -> Option<Expr> {
     (!parser.too_deep).then_some(expr)
 }
 
+/// Strictly parse an expression string into an AST, rejecting unknown
+/// characters, missing operands/parentheses, and trailing tokens.
+pub fn parse_strict(expr: &str) -> Result<Expr, String> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Err("Invalid filter expression".into());
+    }
+    let tokens = Tokenizer::new(expr).tokenize_strict()?;
+    if tokens.is_empty() || tokens.len() > TOKENS_MAX {
+        return Err("Invalid filter expression".into());
+    }
+    let mut parser = Parser::new(tokens);
+    let ast = parser.parse_expr();
+    if parser.too_deep || parser.error || parser.pos != parser.tokens.len() {
+        return Err("Invalid filter expression".into());
+    }
+    Ok(ast)
+}
+
 // ── Evaluator ─────────────────────────────────────────────────────────────────
 //
 // eval() walks the Expr tree and produces a Value.
 // The `row` is the current aggregate row — a map of field_name → string_value.
 
 pub fn eval(expr: &Expr, row: &AHashMap<String, String>) -> Value {
+    eval_with(expr, &|name| match row.get(name) {
+        Some(s) => match held_number(s) {
+            Some(x) => Value::Num(x),
+            None => Value::Str(text_of(s).into_owned()),
+        },
+        None => Value::Nil,
+    })
+}
+
+/// Evaluate `expr` using a custom field lookup function.
+pub fn eval_with(expr: &Expr, lookup: &dyn Fn(&str) -> Value) -> Value {
+    eval_with_mode(expr, lookup, false)
+}
+
+/// Evaluate an index-time `FILTER` expression.
+///
+/// Unlike `FT.AGGREGATE`, any comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
+/// against a missing field (`Nil`), or a numeric comparison (`<`, `<=`, `>`,
+/// `>=`) involving non-numeric text, evaluates to `false` so the document
+/// stays out of the index.
+pub fn eval_index_filter(expr: &Expr, lookup: &dyn Fn(&str) -> Value) -> bool {
+    eval_with_mode(expr, lookup, true).is_truthy()
+}
+
+fn eval_with_mode(expr: &Expr, lookup: &dyn Fn(&str) -> Value, index_filter: bool) -> Value {
     match expr {
         Expr::Literal(v) => v.clone(),
 
-        Expr::Field(name) => {
-            match row.get(name.as_str()) {
-                Some(s) => {
-                    // Try to parse as number — if it works, return Num
-                    if let Ok(n) = s.parse::<f64>() {
-                        Value::Num(n)
-                    } else {
-                        Value::Str(s.clone())
-                    }
+        Expr::Field(name) => lookup(name.as_str()),
+
+        Expr::Neg(inner) => {
+            let v = eval_with_mode(inner, lookup, index_filter);
+            if index_filter {
+                match v.number() {
+                    Some(n) => Value::Num(-n),
+                    None => Value::Nil,
                 }
-                None => Value::Nil,
+            } else {
+                Value::Num(-v.as_num())
             }
         }
-
-        Expr::Neg(inner) => Value::Num(-eval(inner, row).as_num()),
-        Expr::Not(inner) => Value::Bool(!eval(inner, row).is_truthy()),
+        Expr::Not(inner) => Value::Bool(!eval_with_mode(inner, lookup, index_filter).is_truthy()),
 
         Expr::Add(l, r) => {
-            let lv = eval(l, row);
-            let rv = eval(r, row);
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
             // If either side is a non-numeric string, concatenate
             match (&lv, &rv) {
                 (Value::Str(a), _) | (_, Value::Str(a)) if a.parse::<f64>().is_err() => {
                     Value::Str(format!("{}{}", lv.as_str(), rv.as_str()))
                 }
+                _ if index_filter => match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a + b),
+                    _ => Value::Nil,
+                },
                 _ => Value::Num(lv.as_num() + rv.as_num()),
             }
         }
-        Expr::Sub(l, r) => Value::Num(eval(l, row).as_num() - eval(r, row).as_num()),
-        Expr::Mul(l, r) => Value::Num(eval(l, row).as_num() * eval(r, row).as_num()),
-        Expr::Div(l, r) => {
-            let d = eval(r, row).as_num();
-            if d == 0.0 {
-                Value::Nil
+        Expr::Sub(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a - b),
+                    _ => Value::Nil,
+                }
             } else {
-                Value::Num(eval(l, row).as_num() / d)
+                Value::Num(lv.as_num() - rv.as_num())
+            }
+        }
+        Expr::Mul(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a * b),
+                    _ => Value::Nil,
+                }
+            } else {
+                Value::Num(lv.as_num() * rv.as_num())
+            }
+        }
+        // As a double divides: by zero, infinity or NaN.
+        Expr::Div(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) => Value::Num(a / b),
+                    _ => Value::Nil,
+                }
+            } else {
+                Value::Num(lv.as_num() / rv.as_num())
             }
         }
         Expr::Mod(l, r) => {
-            let d = eval(r, row).as_num();
-            if d == 0.0 {
-                Value::Nil
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) if b != 0.0 => Value::Num(a % b),
+                    _ => Value::Nil,
+                }
             } else {
-                Value::Num(eval(l, row).as_num() % d)
+                let d = rv.as_num();
+                if d == 0.0 {
+                    Value::Nil
+                } else {
+                    Value::Num(lv.as_num() % d)
+                }
             }
         }
 
-        Expr::Eq(l, r) => Value::Bool(eval(l, row).as_str() == eval(r, row).as_str()),
-        Expr::Ne(l, r) => Value::Bool(eval(l, row).as_str() != eval(r, row).as_str()),
-        Expr::Lt(l, r) => {
-            let (lv, rv) = (eval(l, row), eval(r, row));
-            Value::Bool(lv.as_num() < rv.as_num())
+        Expr::Eq(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter && (matches!(lv, Value::Nil) || matches!(rv, Value::Nil)) {
+                Value::Bool(false)
+            } else {
+                Value::Bool(lv.same_as(&rv))
+            }
         }
-        Expr::Le(l, r) => {
-            let (lv, rv) = (eval(l, row), eval(r, row));
-            Value::Bool(lv.as_num() <= rv.as_num())
+        Expr::Ne(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            if index_filter && (matches!(lv, Value::Nil) || matches!(rv, Value::Nil)) {
+                Value::Bool(false)
+            } else {
+                Value::Bool(!lv.same_as(&rv))
+            }
         }
-        Expr::Gt(l, r) => {
-            let (lv, rv) = (eval(l, row), eval(r, row));
-            Value::Bool(lv.as_num() > rv.as_num())
-        }
-        Expr::Ge(l, r) => {
-            let (lv, rv) = (eval(l, row), eval(r, row));
-            Value::Bool(lv.as_num() >= rv.as_num())
+        Expr::Lt(l, r) | Expr::Le(l, r) | Expr::Gt(l, r) | Expr::Ge(l, r) => {
+            let lv = eval_with_mode(l, lookup, index_filter);
+            let rv = eval_with_mode(r, lookup, index_filter);
+            let cmp = if index_filter {
+                match (lv.number(), rv.number()) {
+                    (Some(a), Some(b)) if !a.is_nan() && !b.is_nan() => match expr {
+                        Expr::Lt(..) => a < b,
+                        Expr::Le(..) => a <= b,
+                        Expr::Gt(..) => a > b,
+                        Expr::Ge(..) => a >= b,
+                        _ => unreachable!(),
+                    },
+                    _ => false,
+                }
+            } else {
+                let (a, b) = (lv.as_num(), rv.as_num());
+                match expr {
+                    Expr::Lt(..) => a < b,
+                    Expr::Le(..) => a <= b,
+                    Expr::Gt(..) => a > b,
+                    Expr::Ge(..) => a >= b,
+                    _ => unreachable!(),
+                }
+            };
+            Value::Bool(cmp)
         }
 
         Expr::And(l, r) => {
             // Short-circuit: if left is falsy, don't eval right
-            let lv = eval(l, row);
+            let lv = eval_with_mode(l, lookup, index_filter);
             if !lv.is_truthy() {
                 Value::Bool(false)
             } else {
-                Value::Bool(eval(r, row).is_truthy())
+                Value::Bool(eval_with_mode(r, lookup, index_filter).is_truthy())
             }
         }
         Expr::Or(l, r) => {
-            let lv = eval(l, row);
+            let lv = eval_with_mode(l, lookup, index_filter);
             if lv.is_truthy() {
                 Value::Bool(true)
             } else {
-                Value::Bool(eval(r, row).is_truthy())
+                Value::Bool(eval_with_mode(r, lookup, index_filter).is_truthy())
             }
         }
 
-        Expr::Call(name, args) => eval_fn(name.as_str(), args, row),
+        Expr::Call(name, args) => eval_fn_with(name.as_str(), args, lookup, index_filter),
     }
 }
 
 // ── Built-in functions ────────────────────────────────────────────────────────
 
-fn eval_fn(name: &str, args: &[Expr], row: &AHashMap<String, String>) -> Value {
+fn eval_fn_with(
+    name: &str,
+    args: &[Expr],
+    lookup: &dyn Fn(&str) -> Value,
+    index_filter: bool,
+) -> Value {
     // Evaluate all arguments eagerly (except exists() which checks for Nil)
-    let eargs: Vec<Value> = args.iter().map(|a| eval(a, row)).collect();
+    let eargs: Vec<Value> = args
+        .iter()
+        .map(|a| eval_with_mode(a, lookup, index_filter))
+        .collect();
 
     match name {
         // String functions
@@ -827,6 +989,7 @@ fn eval_fn(name: &str, args: &[Expr], row: &AHashMap<String, String>) -> Value {
         "log2" => Value::Num(eargs.first().map(|v| v.as_num().log2()).unwrap_or(0.0)),
         "log" => Value::Num(eargs.first().map(|v| v.as_num().ln()).unwrap_or(0.0)),
         "sqrt" => Value::Num(eargs.first().map(|v| v.as_num().sqrt()).unwrap_or(0.0)),
+        "exp" => Value::Num(eargs.first().map(|v| v.as_num().exp()).unwrap_or(0.0)),
         "pow" => {
             let base = eargs.first().map(|v| v.as_num()).unwrap_or(0.0);
             let exp = eargs.get(1).map(|v| v.as_num()).unwrap_or(1.0);
@@ -837,7 +1000,10 @@ fn eval_fn(name: &str, args: &[Expr], row: &AHashMap<String, String>) -> Value {
         "exists" => {
             // exists(@field) — true if field is present and non-nil
             // We need to re-eval the argument to check for Nil specifically
-            let inner = args.first().map(|a| eval(a, row)).unwrap_or(Value::Nil);
+            let inner = args
+                .first()
+                .map(|a| eval_with_mode(a, lookup, index_filter))
+                .unwrap_or(Value::Nil);
             Value::Bool(!matches!(inner, Value::Nil))
         }
         "isnum" | "isnumeric" => {
@@ -857,11 +1023,11 @@ fn eval_fn(name: &str, args: &[Expr], row: &AHashMap<String, String>) -> Value {
         }
 
         // Type conversion
-        "tostring" => match eargs.into_iter().next() {
+        "tostring" | "to_str" => match eargs.into_iter().next() {
             Some(v) => Value::Str(v.as_str()),
             None => Value::Str(String::new()),
         },
-        "tonumber" => match eargs.into_iter().next() {
+        "tonumber" | "to_number" => match eargs.into_iter().next() {
             Some(v) => Value::Num(v.as_num()),
             None => Value::Num(0.0),
         },

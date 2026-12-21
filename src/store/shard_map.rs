@@ -35,14 +35,13 @@
 //! **Writes in place.** A string written over a string kept inline goes
 //! into the same block when the table alone holds the entry, the key is not
 //! past its time, and the new length keeps the block in its slab class
-//! ([`ShardMap::set_str`], `append_in_place`, `set_range_in_place`): nothing
-//! is allocated or freed, and the entry stays where it is. Anything else,
-//! and every entry somebody else holds (a snapshot being written), gets a
-//! new entry, as before.
+//! ([`ShardMap::set_str`], `append_str`, `edit_str_in_place`): nothing is
+//! allocated or freed, and the entry stays where it is. A string of its own
+//! is written in its block the same way when the entry is also its bytes'
+//! only holder. Anything else, and every entry somebody else holds (a
+//! snapshot being written), gets a new entry.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use hashbrown::HashTable;
 use parking_lot::RwLock;
@@ -103,6 +102,13 @@ impl<'a> StrRef<'a> {
         }
     }
 
+    /// The room the bytes' block keeps past their length for appends
+    /// (`SharedBytes::spare`): 0 for bytes in the entry.
+    #[inline]
+    pub fn spare(self) -> usize {
+        self.shared().map_or(0, SharedBytes::spare)
+    }
+
     /// Whether `other` is this very value, not merely equal bytes. Bytes
     /// in an entry are no `SharedBytes`: never.
     #[inline]
@@ -133,9 +139,9 @@ impl AsRef<[u8]> for StrRef<'_> {
 #[derive(Clone, Copy)]
 pub enum ValueRef<'a> {
     String(StrRef<'a>),
-    List(&'a Arc<RwLock<VecDeque<Arc<[u8]>>>>),
+    List(&'a Arc<RwLock<crate::list_values::ListValues>>),
     Hash(&'a Arc<RwLock<HashFields>>),
-    Json(&'a Arc<RwLock<serde_json::Value>>),
+    Json(&'a Arc<RwLock<crate::json_tree::Value>>),
     Set(&'a Arc<RwLock<crate::member_set::MemberSet>>),
     VectorSet(&'a Arc<RwLock<VectorSetInner>>),
     SortedSet(&'a Arc<RwLock<SortedSetInner>>),
@@ -144,6 +150,7 @@ pub enum ValueRef<'a> {
     HashEx(&'a Arc<RwLock<HashInner>>),
     Array(&'a Arc<RwLock<ArrayInner>>),
     Sketch(&'a Arc<RwLock<crate::sketch::Sketch>>),
+    SetEx(&'a Arc<RwLock<crate::types::SetInner>>),
 }
 
 impl<'a> From<&'a KiviDBValue> for ValueRef<'a> {
@@ -162,6 +169,7 @@ impl<'a> From<&'a KiviDBValue> for ValueRef<'a> {
             KiviDBValue::HashEx(v) => ValueRef::HashEx(v),
             KiviDBValue::Array(v) => ValueRef::Array(v),
             KiviDBValue::Sketch(v) => ValueRef::Sketch(v),
+            KiviDBValue::SetEx(v) => ValueRef::SetEx(v),
         }
     }
 }
@@ -193,6 +201,7 @@ impl ValueRef<'_> {
             ValueRef::HashEx(v) => KiviDBValue::HashEx(Arc::clone(v)),
             ValueRef::Array(v) => KiviDBValue::Array(Arc::clone(v)),
             ValueRef::Sketch(v) => KiviDBValue::Sketch(Arc::clone(v)),
+            ValueRef::SetEx(v) => KiviDBValue::SetEx(Arc::clone(v)),
         }
     }
 
@@ -209,6 +218,7 @@ impl ValueRef<'_> {
             ValueRef::SortedSet(zset) => zset.read().is_empty(),
             ValueRef::Hash(hash) => hash.read().is_empty(),
             ValueRef::HashEx(hash) => hash.read().is_empty(),
+            ValueRef::SetEx(set) => set.read().is_empty(),
             ValueRef::VectorSet(vset) => vset.read().entries.is_empty(),
             ValueRef::String(_)
             | ValueRef::Json(_)
@@ -234,6 +244,7 @@ impl ValueRef<'_> {
             ValueRef::HashEx(_) => "hash",
             ValueRef::Array(_) => "array",
             ValueRef::Sketch(sketch) => sketch.read().type_name(),
+            ValueRef::SetEx(_) => "set",
         }
     }
 }
@@ -255,6 +266,16 @@ pub enum Leftover {
     Bytes(SharedBytes),
 }
 
+impl Leftover {
+    /// The bytes the move copied.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Leftover::Entry(left) => left.size(),
+            Leftover::Bytes(bytes) => bytes.heap_size(),
+        }
+    }
+}
+
 /// What a write of a key's value did ([`ShardMap::set_str`]).
 pub enum Written {
     /// The key was not there.
@@ -264,6 +285,15 @@ pub enum Written {
     /// The key has a new entry; this is the old one, best dropped once the
     /// shard is unlocked.
     Replaced(Taken),
+}
+
+/// Why [`ShardMap::append_str`] wrote nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AppendRefused {
+    /// The key holds another type.
+    WrongType,
+    /// The string would pass the longest allowed.
+    TooLong,
 }
 
 /// What [`ShardMap::remove_if`] did with a key.
@@ -305,6 +335,12 @@ fn used(entry: Entry, hash: u64, map: u64) {
 /// in the table, whatever the table does to make room or give it back.
 pub const SCAN_POSITIONS: u64 = 4096;
 
+/// How many entries a `SCAN` of a shard asks for before it visits them
+/// ([`ShardMap::scan`]): enough for the first to have arrived when the
+/// last is asked for, few enough that what is asked for is not pushed out
+/// again before it is read.
+const SCAN_BATCH: usize = 16;
+
 /// One shard's keys and values: a table of [`Slot`]s, each the address of
 /// an entry holding a key and its value (`entry`).
 pub struct ShardMap {
@@ -326,23 +362,27 @@ pub struct ShardMap {
     /// here (`Entry::pos`), in two parts: those that may come due soon, and
     /// those that cannot (see `ttl_list`).
     ttl: TtlList,
-    /// The time a write lock holds the shard at, so that a command sees one
-    /// time throughout ([`now_at`]). [`UNPINNED`] while no write lock holds
-    /// the shard: every look reads the clock. [`PENDING`] once one does,
-    /// until the first entry with a time to live it looks at reads the
-    /// clock and keeps the time here. So a lock that meets no such entry
-    /// never reads the clock: reading it on every write lock of a shard
-    /// with a key with a time to live cost SET, INCR and DEL on such keys
-    /// 3-4% more instructions.
-    ///
-    /// Atomic so that a look through `&self` can keep the time; it is only
-    /// written under the write lock, so a reader, which only ever finds
-    /// [`UNPINNED`] here, never writes it.
-    now: AtomicU64,
     /// Keys a write under this lock has something to say of when it lets
     /// go, and what ([`ToSay`]). One list, so that a write that leaves none
     /// reads one word to find that out.
     left: Vec<(ToSay, crate::store::Key)>,
+    /// The keys kept out of eviction (`BLESS`), by their position (as
+    /// [`ShardMap::scan`] goes through them) and name: what `BLESS SCAN`
+    /// goes through and `INFO`'s `blessed_keys` counts. Their entries say
+    /// it themselves (`Entry::blessed`), which is what eviction reads; this
+    /// is kept beside them, as Redis keeps its own index of them. `None`, a
+    /// word, until a key of the shard is blessed.
+    blessed: Option<BlessedIndex>,
+}
+
+/// How many keys are kept out of eviction, in every shard map there is: a
+/// load that tells eviction whether it has any to pass over.
+static BLESSED_KEYS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any key is kept out of eviction (`BLESS`), in any store.
+#[inline]
+pub fn any_blessed() -> bool {
+    BLESSED_KEYS.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
 /// What a write lock has to say of a key once it lets go.
@@ -376,39 +416,22 @@ enum Ttl {
     Set(Option<u64>),
 }
 
-/// No write lock holds the shard: see `ShardMap::now`.
-const UNPINNED: u64 = 0;
-/// A write lock holds the shard and has not read the clock yet.
-const PENDING: u64 = u64::MAX;
-
-/// Whether `entry` is past its time, by the shard's time `now` (see
-/// `ShardMap::now`). Keys without a time to live never read the clock.
+/// Whether `entry` is past its time. Keys without a time to live never
+/// read the clock.
+///
+/// By the time of the command running on this thread
+/// (`script_clock::command`, #632): every lookup and write lock of one
+/// command goes by the same time, the one the command read first. A write
+/// lock used to keep a time of its own for the same purpose, set when it
+/// was taken and cleared when it was let go of: two stores on every write
+/// lock, which the command's time made redundant. Outside a command (the
+/// background expiry, eviction), each look reads the clock.
 #[inline(always)]
-fn expired(entry: Entry, now: &AtomicU64) -> bool {
-    entry.has_ttl() && entry.expires().is_some_and(|at| past(at, now))
-}
-
-/// Whether the time to live that ends at `at` has, by the shard's time.
-/// Never while the thread is loading a dataset or applying its master's
-/// stream (`expiry::held`): what expired there is said by a `DEL`.
-#[inline]
-fn past(at: u64, now: &AtomicU64) -> bool {
-    now_at(now) > at && !crate::expiry::held()
-}
-
-/// The shard's time: the one its write lock keeps, read from the clock the
-/// first time it is asked for; the clock's own without a write lock.
-#[inline]
-fn now_at(now: &AtomicU64) -> u64 {
-    match now.load(Ordering::Relaxed) {
-        UNPINNED => crate::commands::helpers::now_ms(),
-        PENDING => {
-            let t = crate::commands::helpers::now_ms();
-            now.store(t, Ordering::Relaxed);
-            t
-        }
-        t => t,
-    }
+fn expired(entry: Entry) -> bool {
+    entry.has_ttl()
+        && entry
+            .expires()
+            .is_some_and(crate::commands::helpers::is_past)
 }
 
 /// A key a write found past its time: expired lazily, as Redis counts it.
@@ -432,6 +455,36 @@ fn written_over_expired(left: &mut Vec<(ToSay, crate::store::Key)>, key: &[u8]) 
 fn document_left(left: &mut Vec<(ToSay, crate::store::Key)>, key: &[u8]) {
     if !crate::vector::none_anywhere() {
         left.push((ToSay::Document, crate::store::Key::new(key)));
+    }
+}
+
+/// A shard's index of the keys kept out of eviction, boxed so that a shard
+/// with none pays one word for it.
+#[allow(clippy::box_collection)]
+type BlessedIndex = Box<std::collections::BTreeSet<(u16, crate::store::Key)>>;
+
+/// `key`, hashed `hash`, is kept out of eviction: in the shard's index of
+/// such keys ([`ShardMap::blessed`]).
+#[cold]
+fn index_blessed(index: &mut Option<BlessedIndex>, hash: u64, key: &[u8]) {
+    let index = index.get_or_insert_with(Default::default);
+    if index.insert((Slot::fragment(hash) as u16, crate::store::Key::new(key))) {
+        BLESSED_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `key`, hashed `hash`, may be evicted again, or has gone: out of the
+/// shard's index of such keys.
+#[cold]
+fn unindex_blessed(index: &mut Option<BlessedIndex>, hash: u64, key: &[u8]) {
+    let Some(set) = index.as_mut() else {
+        return;
+    };
+    if set.remove(&(Slot::fragment(hash) as u16, crate::store::Key::new(key))) {
+        BLESSED_KEYS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if set.is_empty() {
+        *index = None;
     }
 }
 
@@ -470,8 +523,8 @@ impl ShardMap {
             layout: 0,
             hash: ahash::RandomState::new(),
             ttl: TtlList::new(),
-            now: AtomicU64::new(UNPINNED),
             left: Vec::new(),
+            blessed: None,
         }
     }
 
@@ -694,21 +747,7 @@ impl ShardMap {
     /// The slot of `key`, unless the key is past its time.
     #[inline(always)]
     fn find_live(&self, hash: u64, key: &[u8]) -> Option<Slot> {
-        self.find(hash, key)
-            .filter(|s| !expired(s.entry(), &self.now))
-    }
-
-    /// A write lock holds the shard from now: its time is the clock's when
-    /// it is first needed, and then the same throughout (see `now`).
-    #[inline(always)]
-    pub(super) fn pin_now(&mut self) {
-        *self.now.get_mut() = PENDING;
-    }
-
-    /// The write lock lets go: the clock's time again.
-    #[inline(always)]
-    pub(super) fn unpin_now(&mut self) {
-        *self.now.get_mut() = UNPINNED;
+        self.find(hash, key).filter(|s| !expired(s.entry()))
     }
 
     /// Whether a write has anything to say once the lock lets go: a key
@@ -789,7 +828,7 @@ impl ShardMap {
         match self.find(hash, key) {
             Some(s) => {
                 let e = s.entry();
-                if expired(e, &self.now) {
+                if expired(e) {
                     return Lookup::Past;
                 }
                 used(e, hash, self.id());
@@ -905,11 +944,11 @@ impl ShardMap {
     ) -> Written {
         let hash = self.hash_of(key);
         self.make_room_for(hash, key);
-        let now = &self.now;
         let map = self.id();
         let hasher = &self.hash;
         let list = &mut self.ttl;
         let left = &mut self.left;
+        let blessed = &mut self.blessed;
         match self.table.entry(
             hash,
             |s| s.may_be(hash) && s.entry().has_key(key),
@@ -917,9 +956,13 @@ impl ShardMap {
         ) {
             hashbrown::hash_table::Entry::Occupied(mut at) => {
                 let old = at.get().entry();
-                let stale = expired(old, now);
+                let stale = expired(old);
                 if stale {
                     written_over_expired(left, key);
+                    // The key is gone, and its mark with it: this is a new one.
+                    if old.blessed() {
+                        unindex_blessed(blessed, hash, key);
+                    }
                 }
                 if !stale && let Some(bytes) = in_place {
                     // The time to live is in the block before the key: a
@@ -962,11 +1005,11 @@ impl ShardMap {
                     },
                 );
                 // The key's use goes on: a value written over keeps the
-                // count of an LFU policy, as in Redis. Not one past its
-                // time: that key is gone, and this is a new one, which
-                // starts where a new key does.
+                // count of an LFU policy, as in Redis, and its mark against
+                // eviction. Not one past its time: that key is gone, and
+                // this is a new one, which starts where a new key does.
                 if !stale {
-                    entry.set_access(old.access());
+                    entry.goes_on_from(old);
                     let was = document_on(old.value());
                     if was.is_some() && was != document_on(entry.value()) {
                         document_left(left, key);
@@ -1062,51 +1105,142 @@ impl ShardMap {
         )
     }
 
-    /// `extra` added to the end of `key`'s string, in its own entry, if that
-    /// can be done (see the module). Returns the string's new length if it
-    /// was; `None` leaves everything as it was, for the caller to write a
-    /// new value.
-    pub fn append_in_place(
+    /// Redis's `APPEND`: `extra` added to the end of `key`'s string, the key
+    /// made if it is not there (or is past its time). Returns the string's
+    /// new length, and what was written: [`Written::Replaced`]'s entry is
+    /// best dropped once the shard is unlocked. Refused, with nothing
+    /// written, if the key holds another type, or its string would pass
+    /// `max_len`.
+    ///
+    /// Written in place when the table alone holds the entry and, for a
+    /// string with a block of its own, the entry alone its bytes (both
+    /// counted under this write lock): an inline string that stays in its
+    /// slab class, or bytes of their own, in their block if it has room,
+    /// else in the block `SharedBytes::append` grows or makes for them,
+    /// with room to spare (`shared_bytes::room_for_append`); the entry
+    /// stays. Anything else is copied once into a new entry, with the same
+    /// room, and the key's time to live kept. An empty `extra` writes
+    /// nothing.
+    pub fn append_str(
         &mut self,
         key: &(impl AsRef<[u8]> + ?Sized),
         extra: &[u8],
-    ) -> Option<usize> {
-        let key = key.as_ref();
-        let hash = self.hash_of(key);
-        let map = self.id();
-        let entry = self.find_live(hash, key)?.entry();
-        let len = entry.inline_len()? + extra.len();
-        if !entry.fits_in_place(len) {
-            return None;
+        max_len: usize,
+    ) -> Result<(usize, Written), AppendRefused> {
+        self.append_after(key.as_ref(), 0, extra, max_len)
+    }
+
+    /// [`append_str`](Self::append_str) of `n` zero bytes: the string grown
+    /// as an `APPEND` grows it, in place or copied once with room to spare.
+    /// Refused as `append_str` refuses, and also when the key is not there
+    /// and `n` passes `max_len`.
+    pub fn append_zeros(
+        &mut self,
+        key: &(impl AsRef<[u8]> + ?Sized),
+        n: usize,
+        max_len: usize,
+    ) -> Result<(usize, Written), AppendRefused> {
+        if n > max_len.min(crate::shared_bytes::MAX_LEN) {
+            return Err(AppendRefused::TooLong);
         }
-        // SAFETY: locked for writing, held by the table alone, and in class.
-        unsafe { entry.write_at_in_place(len - extra.len(), extra) };
-        used(entry, hash, map);
-        Some(len)
+        self.append_after(key.as_ref(), n, &[], max_len)
+    }
+
+    /// `gap` zero bytes and then `extra` added to `key`'s string, as
+    /// [`append_str`](Self::append_str) adds `extra` alone.
+    pub(crate) fn append_after(
+        &mut self,
+        key: &[u8],
+        gap: usize,
+        extra: &[u8],
+        max_len: usize,
+    ) -> Result<(usize, Written), AppendRefused> {
+        let hash = self.hash_of(key);
+        let found = self.find_live(hash, key).map(|slot| slot.entry());
+        let old: &[u8] = match found.map(Entry::value) {
+            Some(ValueRef::String(bytes)) => bytes.as_bytes(),
+            Some(_) => return Err(AppendRefused::WrongType),
+            None => &[],
+        };
+        let len = old.len().saturating_add(gap).saturating_add(extra.len());
+        if let Some(entry) = found {
+            if len > max_len.min(crate::shared_bytes::MAX_LEN) {
+                return Err(AppendRefused::TooLong);
+            }
+            let in_place = if len == old.len() {
+                true
+            } else if entry.inline_len().is_some() {
+                let fits = entry.fits_in_place(len);
+                if fits {
+                    // SAFETY: locked for writing, held by the table alone,
+                    // and in class.
+                    unsafe { entry.write_at_in_place(old.len() + gap, extra) };
+                }
+                fits
+            } else {
+                // SAFETY: locked for writing (`&mut self`), the table holds
+                // the entry, and the length is in bounds. `old` is not used
+                // again: the bytes may move.
+                unsafe { entry.append_own(gap, extra) }.is_some()
+            };
+            if in_place {
+                used(entry, hash, self.id());
+                return Ok((len, Written::InPlace));
+            }
+        }
+        // `old` is in the entry `put` replaces, which lives until the
+        // caller drops what it gives back.
+        let written = self.put(key, Ttl::Keep, None, |key, expires| {
+            Entry::string_appended(key, old, gap, extra, expires)
+        });
+        Ok((len, written))
     }
 
     /// `patch` written over `key`'s string from `offset`, the string grown
-    /// with zero bytes to reach it, in its own entry if that can be done
-    /// (see the module). Returns the string's new length if it was; `None`
-    /// leaves everything as it was.
-    pub fn set_range_in_place(
+    /// with zero bytes to reach it. In place only when the table alone holds
+    /// both the entry and, for a string with a block of its own, its bytes,
+    /// and the new length keeps their block (`Entry::fits_in_place`). Else
+    /// a new string, the old bytes copied once, with the key's time to live
+    /// kept. A key not there, or past its time, is an empty string. `None`
+    /// leaves everything as it was: the key holds another type, or the
+    /// string would pass `MAX_LEN`.
+    ///
+    /// Nothing but byte copies runs between the first byte written in
+    /// place and the last: no allocation, and nothing that can fail.
+    pub fn edit_str_in_place(
         &mut self,
         key: &(impl AsRef<[u8]> + ?Sized),
         offset: usize,
         patch: &[u8],
-    ) -> Option<usize> {
+    ) -> Option<Written> {
         let key = key.as_ref();
+        let end = offset
+            .checked_add(patch.len())
+            .filter(|&end| end <= crate::shared_bytes::MAX_LEN)?;
         let hash = self.hash_of(key);
-        let map = self.id();
-        let entry = self.find_live(hash, key)?.entry();
-        let len = entry.inline_len()?.max(offset.checked_add(patch.len())?);
-        if !entry.fits_in_place(len) {
-            return None;
+        let found = self.find_live(hash, key).map(|slot| slot.entry());
+        let old: &[u8] = match found.map(Entry::value) {
+            Some(ValueRef::String(bytes)) => bytes.as_bytes(),
+            Some(_) => return None,
+            None => &[],
+        };
+        // Both holds are counted under this write lock, and a new one
+        // needs the lock or an existing hold: none can start before the
+        // write ends.
+        if let Some(entry) = found
+            && entry.fits_in_place(old.len().max(end))
+        {
+            // SAFETY: locked for writing, held by the table alone, any bytes
+            // of its own by the entry alone, and in class.
+            unsafe { entry.write_at_in_place(offset, patch) };
+            used(entry, hash, self.id());
+            return Some(Written::InPlace);
         }
-        // SAFETY: as in `append_in_place`.
-        unsafe { entry.write_at_in_place(offset, patch) };
-        used(entry, hash, map);
-        Some(len)
+        // `old` is in the entry `put` replaces, which lives until the
+        // caller drops what it gives back.
+        Some(self.put(key, Ttl::Keep, None, |key, expires| {
+            Entry::string_written_at(key, old, offset, patch, expires)
+        }))
     }
 
     /// [`ShardMap::insert_str`], the key's time to live set to `expires`, or
@@ -1140,7 +1274,7 @@ impl ShardMap {
             return false;
         };
         let old = slot.entry();
-        if expired(old, &self.now) {
+        if expired(old) {
             return false;
         }
         if old.has_ttl() && old.holders() == 1 {
@@ -1175,7 +1309,7 @@ impl ShardMap {
             return false;
         };
         let old = slot.entry();
-        if expired(old, &self.now) {
+        if expired(old) {
             return false;
         }
         used(old, hash, map);
@@ -1188,6 +1322,103 @@ impl ShardMap {
         // SAFETY: as in `set_expires`.
         unsafe { old.let_go() };
         true
+    }
+
+    /// Whether `key` is kept out of eviction (`BLESS GET`): `None` if there
+    /// is no such key, or it is past its time. A look, not a use.
+    pub fn is_blessed(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Option<bool> {
+        let key = key.as_ref();
+        self.find_live(self.hash_of(key), key)
+            .map(|s| s.entry().blessed())
+    }
+
+    /// Keep `key` out of eviction, or let it be evicted again (`BLESS SET`,
+    /// `BLESS CLEAR`): `None` if there is no such key (or it is past its
+    /// time), else whether that changed anything. A use of the key.
+    ///
+    /// In place while the table alone holds the entry; otherwise (a
+    /// snapshot being written holds it) in a new entry, as a time to live
+    /// is changed, so that the holder reads the key as it was.
+    pub fn set_blessed(&mut self, key: &(impl AsRef<[u8]> + ?Sized), on: bool) -> Option<bool> {
+        let key = key.as_ref();
+        let hash = self.hash_of(key);
+        self.settle(hash, key);
+        let map = self.id();
+        let slot = self
+            .table
+            .find_mut(hash, |s| s.may_be(hash) && s.entry().has_key(key))?;
+        let old = slot.entry();
+        if expired(old) {
+            return None;
+        }
+        if old.blessed() == on {
+            used(old, hash, map);
+            return Some(false);
+        }
+        if old.holders() == 1 {
+            // SAFETY: the shard is locked for writing, and nothing but the
+            // table holds the entry.
+            unsafe { old.set_blessed(on) };
+            used(old, hash, map);
+        } else {
+            let new = old.remade(old.expires());
+            // SAFETY: the new entry is nobody else's yet.
+            unsafe { new.set_blessed(on) };
+            used(new, hash, map);
+            *slot = Slot::new(new, slot.hash_part());
+            self.ttl.replaced(old, new);
+            // SAFETY: the table's hold, given up: whoever else holds the old
+            // entry still reads it as it was.
+            unsafe { old.let_go() };
+        }
+        if on {
+            index_blessed(&mut self.blessed, hash, key);
+        } else {
+            unindex_blessed(&mut self.blessed, hash, key);
+        }
+        Some(true)
+    }
+
+    /// How many keys of the shard are kept out of eviction, past their time
+    /// or not.
+    #[inline]
+    pub fn blessed_len(&self) -> usize {
+        self.blessed.as_ref().map_or(0, |index| index.len())
+    }
+
+    /// One page of a `BLESS SCAN` of this shard: each key kept out of
+    /// eviction at a position from `from` on, in the order of their
+    /// positions (as [`ShardMap::scan`] goes through all keys), up to the
+    /// position that brings the page to `want` keys, given to `visit` with
+    /// whether it is past its time. A position is never split between two
+    /// pages. Returns the position to go on from: zero when no such key is
+    /// at a position past the page.
+    pub fn scan_blessed(&self, from: u64, want: usize, mut visit: impl FnMut(&[u8], bool)) -> u64 {
+        let Some(index) = self.blessed.as_ref() else {
+            return 0;
+        };
+        let Ok(from) = u16::try_from(from) else {
+            return 0;
+        };
+        if u64::from(from) >= SCAN_POSITIONS {
+            return 0;
+        }
+        let mut last: Option<u16> = None;
+        for (seen, (position, key)) in index
+            .range((from, crate::store::Key::default())..)
+            .enumerate()
+        {
+            if seen >= want.max(1) && last != Some(*position) {
+                return u64::from(*position);
+            }
+            last = Some(*position);
+            let key: &[u8] = key.as_ref();
+            let past = self
+                .find(self.hash_of(key), key)
+                .is_none_or(|s| expired(s.entry()));
+            visit(key, past);
+        }
+        0
     }
 
     /// How many keys have a time to live.
@@ -1228,6 +1459,14 @@ impl ShardMap {
         self.ttl.due(now, limit)
     }
 
+    /// How many keys [`ShardMap::due`] looks at, at `now`, to find every
+    /// one that is due: those that may come due before the next horizon, not
+    /// every key with a time to live.
+    #[inline]
+    pub fn due_looks(&self, now: u64) -> usize {
+        self.ttl.due_looks(now)
+    }
+
     /// Whether the keys with a time to live should be sorted again at `now`
     /// by when they may come due ([`ShardMap::sweep_ttl`]).
     #[inline]
@@ -1263,6 +1502,9 @@ impl ShardMap {
         {
             Ok(at) => {
                 let entry = at.remove().0.entry();
+                if entry.blessed() {
+                    self.unindex_key(key);
+                }
                 if entry.has_ttl() {
                     self.ttl.take(entry);
                 }
@@ -1305,6 +1547,9 @@ impl ShardMap {
                     return Removal::Kept;
                 }
                 let entry = at.remove().0.entry();
+                if entry.blessed() {
+                    self.unindex_key(key);
+                }
                 if entry.has_ttl() {
                     self.ttl.take(entry);
                 }
@@ -1318,6 +1563,51 @@ impl ShardMap {
         }
     }
 
+    /// `key` has gone, and was kept out of eviction: out of the shard's
+    /// index of such keys. Out of line, hashing the key again, so that
+    /// taking out a key that is not marked pays a test of a flag and
+    /// nothing more.
+    #[cold]
+    #[inline(never)]
+    fn unindex_key(&mut self, key: &[u8]) {
+        let hash = self.hash_of(key);
+        unindex_blessed(&mut self.blessed, hash, key);
+    }
+
+    /// Take `key` out for eviction, only if it is still the entry eviction
+    /// chose (`id`, as [`EntryView::id`] gave it), not kept out of eviction
+    /// (`BLESS`), and, for a `volatile-*` policy (`volatile`), still has a
+    /// time to live. Otherwise the key is left as it is, its access word
+    /// with it: looking is not a use. Past its time or not, as
+    /// [`ShardMap::remove`].
+    pub fn remove_chosen(
+        &mut self,
+        key: &(impl AsRef<[u8]> + ?Sized),
+        id: usize,
+        volatile: bool,
+    ) -> Option<Taken> {
+        let key = key.as_ref();
+        let hash = self.hash_of(key);
+        self.settle(hash, key);
+        let at = self
+            .table
+            .find_entry(hash, |s| s.may_be(hash) && s.entry().has_key(key))
+            .ok()?;
+        let entry = at.get().entry();
+        if entry.base() as usize != id || entry.blessed() || (volatile && !entry.has_ttl()) {
+            return None;
+        }
+        let entry = at.remove().0.entry();
+        if entry.has_ttl() {
+            self.ttl.take(entry);
+        }
+        if document_on(entry.value()).is_some() {
+            document_left(&mut self.left, key);
+        }
+        // SAFETY: the table's hold goes to the caller.
+        Some(unsafe { Taken::new(entry) })
+    }
+
     /// Put an entry [`ShardMap::remove`] took, from this table or another
     /// database's, under its key here: the entry itself, so that the key's
     /// value, time to live and access word are what they were, as Redis
@@ -1328,10 +1618,10 @@ impl ShardMap {
     pub fn put_back(&mut self, taken: Taken) -> Result<Option<Taken>, Taken> {
         let hash = self.hash_of(taken.key());
         self.make_room_for(hash, taken.key());
-        let now = &self.now;
         let hasher = &self.hash;
         let list = &mut self.ttl;
         let left = &mut self.left;
+        let blessed = &mut self.blessed;
         let key = taken.key();
         match self.table.entry(
             hash,
@@ -1340,10 +1630,19 @@ impl ShardMap {
         ) {
             hashbrown::hash_table::Entry::Occupied(mut at) => {
                 let old = at.get().entry();
-                if !expired(old, now) {
+                if !expired(old) {
                     return Err(taken);
                 }
                 written_over_expired(left, key);
+                // The key's mark is the entry's that comes, not the one's
+                // past its time.
+                if old.blessed() != taken.blessed() {
+                    if taken.blessed() {
+                        index_blessed(blessed, hash, key);
+                    } else {
+                        unindex_blessed(blessed, hash, key);
+                    }
+                }
                 let entry = taken.into_entry();
                 *at.get_mut() = Slot::new(entry, hash);
                 list.replaced(old, entry);
@@ -1351,6 +1650,9 @@ impl ShardMap {
                 Ok(Some(unsafe { Taken::new(old) }))
             }
             hashbrown::hash_table::Entry::Vacant(place) => {
+                if taken.blessed() {
+                    index_blessed(blessed, hash, key);
+                }
                 let entry = taken.into_entry();
                 place.insert(Slot::new(entry, hash));
                 if entry.has_ttl() {
@@ -1389,48 +1691,161 @@ impl ShardMap {
     /// One page of a `SCAN` of this shard: each entry at a position from
     /// `from` on (see [`SCAN_POSITIONS`]), up to the position that brings
     /// the page to `want` entries, given to `visit`. A position is never
-    /// split between two pages. Returns the position to go on from: zero
-    /// when no entry is at a position past the page.
+    /// split between two pages, so a page holds `want` entries and those
+    /// that share the last one's position (or all that are left, if fewer).
+    /// Returns the position to go on from: zero when no entry is at a
+    /// position past the page.
     ///
     /// A key's position is the fragment of its hash its slot keeps, so the
-    /// pages are found from the slots alone: two passes over the table
-    /// that touch only the entries of the page. It used to hash every key
-    /// of the shard, visiting each entry, for every page (#751).
+    /// pages are found from the slots alone, touching only the entries of
+    /// the page. It used to hash every key of the shard, visiting each
+    /// entry, for every page (#751).
     ///
-    /// While the table grows, both tables are counted and walked: a key
-    /// still in the one it grows from is at its position as much as one
-    /// already moved, and a move between pages keeps the slot, fragment
-    /// and all, so a key moved mid-scan keeps its position too.
+    /// While the table grows, both tables are walked: a key still in the
+    /// one it grows from is at its position as much as one already moved,
+    /// and a move between pages keeps the slot, fragment and all, so a key
+    /// moved mid-scan keeps its position too.
+    ///
+    /// One pass over the slots (#884), where there were two: a count of
+    /// each of the 4,096 positions, cleared and summed for every page, and
+    /// then the walk. A page that may take every entry left (`want` at
+    /// least the shard's length) is visited as the walk finds it. A
+    /// smaller page is gathered first (`ScanPage`).
     pub fn scan(&self, from: u64, want: usize, mut visit: impl FnMut(EntryView<'_>)) -> u64 {
         const POSITIONS: usize = SCAN_POSITIONS as usize;
         let Ok(from) = usize::try_from(from) else {
             return 0;
         };
-        if from >= POSITIONS || self.is_empty() {
+        let len = self.len();
+        if from >= POSITIONS || len == 0 {
             return 0;
         }
-        let mut at = [0u32; POSITIONS];
-        for slot in self.slots() {
-            at[slot.scan_position() & (POSITIONS - 1)] += 1;
+        if want >= len {
+            self.visit_positions(from, &mut visit);
+            return 0;
         }
-        let mut taken = 0usize;
-        let mut end = from;
-        while end < POSITIONS && taken < want.max(1) {
-            taken += at[end] as usize;
-            end += 1;
+        let want = want.max(1);
+        // Keys spread evenly over the positions (fragments of their
+        // hashes): the span that holds `want` of them and a margin (a
+        // sixteenth, and four times the spread of a count of `want`), so
+        // that the guess falls short about never. Only a shard emptied
+        // unevenly (the keys before a cursor deleted, say) holds fewer
+        // there; then the rest of the shard is gathered too, a second pass.
+        let margin = want / 16 + 4 * want.isqrt() + 8;
+        let span = want
+            .saturating_add(margin)
+            .saturating_mul(POSITIONS)
+            .div_ceil(len);
+        let guess = from.saturating_add(span).min(POSITIONS);
+        let mut page = ScanPage::new(from, want, want + margin, guess);
+        page.gather(self, from);
+        if page.held < want && page.later && guess < POSITIONS {
+            page.widen(POSITIONS);
+            page.gather(self, guess);
         }
-        let next = (end..POSITIONS).find(|&p| at[p] != 0).unwrap_or(0);
-        if taken > 0 {
-            for slot in self.slots() {
-                if (from..end).contains(&slot.scan_position()) {
-                    visit(EntryView {
-                        entry: slot.entry(),
-                        _map: std::marker::PhantomData,
-                    });
+        page.cut();
+        // Each entry asked for a few before it is visited: asked for as the
+        // walk found them, most would be pushed out again by the time a
+        // page of thousands is visited, and asked for a batch at once, the
+        // asks wait for each other.
+        Self::visit_batch(page.slots(), true, &mut visit);
+        if page.later { page.end as u64 } else { 0 }
+    }
+
+    /// Every entry at a position from `from` on, given to `visit` as the
+    /// walk finds it: the page of a `want` as large as the shard.
+    ///
+    /// Each entry is somewhere else in memory, and the slot alone says
+    /// whether it is in the page: visited one after the other as the walk
+    /// found them, the misses on the entries' first lines were most of a
+    /// page's time, with the shard locked for reading throughout (#884).
+    /// So the walk asks for the lines an entry's header and key are in as
+    /// it finds the entry, and puts it in a batch, and the entries of a
+    /// full batch are visited together, by then on their way. The walk is
+    /// a plain loop over each table: `next` on the two tables chained cost
+    /// more a slot.
+    #[inline(always)]
+    fn visit_positions(&self, from: usize, visit: &mut impl FnMut(EntryView<'_>)) {
+        let mut batch = [Slot::NONE; SCAN_BATCH];
+        let mut held = 0usize;
+        for table in [&self.table, &self.old] {
+            for &slot in table.iter() {
+                if slot.scan_position() < from {
+                    continue;
+                }
+                slot.prefetch_key();
+                batch[held % SCAN_BATCH] = slot;
+                held += 1;
+                if held == SCAN_BATCH {
+                    Self::visit_batch(&batch, false, visit);
+                    held = 0;
                 }
             }
         }
-        next as u64
+        Self::visit_batch(&batch[..held], false, visit);
+    }
+
+    /// The entries of `batch`, to `visit`, with `ask` the lines of the
+    /// entry a few ahead asked for meanwhile: out of line, and the one place
+    /// `visit` is called from, so that it is inlined here.
+    #[inline(never)]
+    fn visit_batch(batch: &[Slot], ask: bool, visit: &mut impl FnMut(EntryView<'_>)) {
+        // Enough entries in flight to cover a miss to memory (about 100 ns)
+        // with the visits of the ones before: with 8, the page waited for
+        // memory at every entry (#884).
+        const AHEAD: usize = 12;
+        if ask {
+            batch
+                .iter()
+                .take(AHEAD)
+                .for_each(|slot| slot.prefetch_key());
+        }
+        for (i, slot) in batch.iter().enumerate() {
+            if ask && let Some(later) = batch.get(i + AHEAD) {
+                later.prefetch_key();
+            }
+            visit(EntryView {
+                entry: slot.entry(),
+                _map: std::marker::PhantomData,
+            });
+        }
+    }
+
+    /// Every entry in buckets `from..to` of [`ShardMap::buckets`], given to
+    /// `visit` in bucket order: a walk over a shard in parts, the lock let
+    /// go of between parts if a writer waits (`KEYS`, #1018).
+    ///
+    /// Each entry is somewhere else in memory: visited one after the other
+    /// as the walk finds them, a `KEYS` over 500,000 keys of 2 KB waited
+    /// for memory at nearly every entry. As [`ShardMap::scan`] does for a
+    /// page (#884), the lines of an entry's header and key are asked for as
+    /// the walk finds it, and the entries of a full batch are visited
+    /// together, by then on their way.
+    #[inline(always)]
+    pub fn visit_buckets(&self, from: usize, to: usize, visit: &mut impl FnMut(EntryView<'_>)) {
+        let mut batch = [Slot::NONE; SCAN_BATCH];
+        let mut held = 0usize;
+        let new = self.table.num_buckets();
+        let to = to.min(self.buckets());
+        let parts = [
+            (&self.table, from.min(new), to.min(new)),
+            (&self.old, from.max(new) - new, to.max(new) - new),
+        ];
+        for (table, start, end) in parts {
+            for index in start..end {
+                let Some(&slot) = table.get_bucket(index) else {
+                    continue;
+                };
+                slot.prefetch_key();
+                batch[held] = slot;
+                held += 1;
+                if held == SCAN_BATCH {
+                    Self::visit_batch(&batch, false, visit);
+                    held = 0;
+                }
+            }
+        }
+        Self::visit_batch(&batch[..held], false, visit);
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
@@ -1502,6 +1917,9 @@ impl ShardMap {
     /// Take every key out, keeping the table's room.
     pub fn clear(&mut self) {
         self.ttl.clear();
+        if let Some(index) = self.blessed.take() {
+            BLESSED_KEYS.fetch_sub(index.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         for slot in self.table.drain().chain(self.old.drain()) {
             // SAFETY: the table's hold, given up.
             unsafe { slot.entry().let_go() };
@@ -1747,6 +2165,150 @@ fn fail_point(_: u8) {}
 /// empties the old table before the new one, twice its size, is full.
 const GROWTH_STEP: usize = 16;
 
+/// A smaller page of [`ShardMap::scan`], gathered in one pass: the slots
+/// at positions from `from` up to `end` (the end it may still have), then
+/// counted by position. When the slots gathered fill their room
+/// (`want` and a margin, at most twice `want`), `end` comes down to the
+/// position that brings the page to `want` and the slots past it are
+/// dropped, so a page is never more than `want` and the keys sharing the
+/// last one's position, whatever the keys left in the shard are, and never
+/// less while keys are left ahead: a page ends where `want` is reached, as
+/// one counted beforehand did. It takes 8 bytes for each slot it has room
+/// for and 4 for each position, while the page is made.
+struct ScanPage {
+    from: usize,
+    want: usize,
+    end: usize,
+    /// Slots gathered so far, the first `held`, all at positions
+    /// `from..end`; the rest is room.
+    slots: Vec<Slot>,
+    held: usize,
+    /// How many of the slots held are at each position from `from`,
+    /// counted when the page is cut.
+    at: Vec<u32>,
+    /// Whether a slot was at a position from `end` on.
+    later: bool,
+}
+
+impl ScanPage {
+    /// A page from `from` of `want` slots, about `expect` of them before
+    /// `end`.
+    fn new(from: usize, want: usize, expect: usize, end: usize) -> ScanPage {
+        // Room for a count that comes out above its mean; past twice
+        // `want`, `end` comes down.
+        let room = expect
+            .saturating_add(expect / 8 + 16)
+            .min(want.saturating_mul(2).max(64));
+        ScanPage {
+            from,
+            want,
+            end,
+            slots: vec![Slot::NONE; room + 1],
+            held: 0,
+            at: Vec::new(),
+            later: false,
+        }
+    }
+
+    /// The slots gathered.
+    fn slots(&self) -> &[Slot] {
+        &self.slots[..self.held]
+    }
+
+    /// Let the page reach `end` (past the guess it was gathered to).
+    fn widen(&mut self, end: usize) {
+        self.end = end;
+        self.later = false;
+    }
+
+    /// Gather the map's slots at positions from `lo` up to `end`.
+    ///
+    /// Without a branch on the position: whether a slot is in the page is
+    /// as likely as not, and the mispredicted branches were most of the
+    /// walk's time. Every slot is written to the next place, which only a
+    /// slot in the page takes (there is always one place to spare); the
+    /// slots are counted by position once gathered (`cut`). What the loop
+    /// changes is kept in locals: kept in the page, each slot's store had
+    /// to be read back by the next.
+    #[inline(always)]
+    fn gather(&mut self, map: &ShardMap, lo: usize) {
+        let mut end = self.end;
+        let mut held = self.held;
+        let mut later = self.later;
+        let mut slots: &mut [Slot] = &mut self.slots;
+        for table in [&map.table, &map.old] {
+            for &slot in table.iter() {
+                let position = slot.scan_position();
+                let inside = position.wrapping_sub(lo) < end.wrapping_sub(lo);
+                later |= position >= end;
+                slots[held] = slot;
+                held += usize::from(inside);
+                if held + 1 == slots.len() {
+                    self.held = held;
+                    self.end = end;
+                    self.make_room();
+                    later |= self.later;
+                    (held, end) = (self.held, self.end);
+                    slots = &mut self.slots;
+                }
+            }
+        }
+        self.held = held;
+        self.end = end;
+        self.later = later;
+    }
+
+    /// The position after the one that brings the page to `want`, and
+    /// how many slots are before it: `end` and all of them if fewer.
+    fn reach(&self) -> (usize, usize) {
+        let mut taken = 0usize;
+        for (i, &n) in self.at.iter().enumerate() {
+            taken += n as usize;
+            if taken >= self.want {
+                return (self.from + i + 1, taken);
+            }
+        }
+        (self.end, taken)
+    }
+
+    /// End the page where `want` is reached, and drop the slots past it;
+    /// `later` if there were any.
+    fn cut(&mut self) {
+        self.at.clear();
+        self.at.resize(self.end - self.from, 0);
+        for slot in &self.slots[..self.held] {
+            self.at[slot.scan_position() - self.from] += 1;
+        }
+        let (end, kept) = self.reach();
+        self.end = end;
+        if kept < self.held {
+            self.later = true;
+            let mut held = 0;
+            for i in 0..self.held {
+                let slot = self.slots[i];
+                if slot.scan_position() < end {
+                    self.slots[held] = slot;
+                    held += 1;
+                }
+            }
+            self.held = held;
+        }
+    }
+
+    /// The slots fill the room: bring `end` down to where `want` is
+    /// reached and drop the slots past it, and if that leaves no room (many
+    /// keys at one position: a page holds them all), make more.
+    #[cold]
+    #[inline(never)]
+    fn make_room(&mut self) {
+        self.cut();
+        if self.held * 4 > self.slots.len() * 3 {
+            let more = self.slots.len().saturating_mul(2);
+            self.slots.resize(more, Slot::NONE);
+        }
+    }
+}
+
 /// A table with fewer keys than this grows in one step, as hashbrown grows
 /// it: under 0.2 ms.
 const GROW_IN_STEPS_FROM: usize = 2048;
@@ -1787,6 +2349,12 @@ impl<'a> EntryView<'a> {
         self.entry.access()
     }
 
+    /// Whether the key is kept out of eviction (`BLESS`).
+    #[inline]
+    pub fn blessed(&self) -> bool {
+        self.entry.blessed()
+    }
+
     /// Which entry this is, as long as it lives: a number no other entry
     /// has meanwhile. A place found holding the same number later holds
     /// the same entry, or one made since in the same memory; either is
@@ -1809,6 +2377,77 @@ mod tests {
 
     fn s(v: &str) -> KiviDBValue {
         KiviDBValue::String(SharedBytes::from(v))
+    }
+
+    /// Which entry `key` is now, as eviction notes it (`EntryView::id`).
+    fn id_of(map: &ShardMap, key: &str) -> usize {
+        let key = key.as_bytes();
+        map.find(map.hash_of(key), key).unwrap().entry().base() as usize
+    }
+
+    /// Eviction takes the entry it chose, as it was chosen.
+    #[test]
+    fn remove_chosen_takes_the_entry_chosen() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("plain", b"v", None);
+        map.insert_str_expiring("timed", b"v", Some(u64::MAX / 2));
+        let id = id_of(&map, "plain");
+        assert!(map.remove_chosen("plain", id, false).is_some());
+        let id = id_of(&map, "timed");
+        assert!(map.remove_chosen("timed", id, true).is_some());
+        assert_eq!(map.len(), 0);
+        assert!(map.remove_chosen("timed", id, true).is_none());
+    }
+
+    /// A key marked (`BLESS SET`) after eviction chose it is left.
+    #[test]
+    fn remove_chosen_leaves_a_key_marked_since() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", None);
+        let id = id_of(&map, "k");
+        assert_eq!(map.set_blessed("k", true), Some(true));
+        assert!(map.remove_chosen("k", id, false).is_none());
+        assert_eq!(map.is_blessed("k"), Some(true));
+        assert_eq!(map.blessed_len(), 1);
+        assert_eq!(map.set_blessed("k", false), Some(true));
+        assert!(map.remove_chosen("k", id, false).is_some());
+        assert_eq!(map.blessed_len(), 0);
+    }
+
+    /// A key whose time to live was taken away (`PERSIST`) after a
+    /// volatile policy chose it is left; an all-keys policy takes it.
+    #[test]
+    fn remove_chosen_leaves_a_key_persisted_since_under_a_volatile_policy() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", Some(u64::MAX / 2));
+        let id = id_of(&map, "k");
+        assert!(map.persist("k"));
+        assert!(map.remove_chosen("k", id, true).is_none());
+        assert!(map.expires("k").is_none());
+        assert_eq!(map.len(), 1);
+        // The entry as it is now, without a TTL: still left under a
+        // volatile policy, taken under an all-keys one.
+        let now = id_of(&map, "k");
+        assert!(map.remove_chosen("k", now, true).is_none());
+        assert_eq!(map.len(), 1);
+        assert!(map.remove_chosen("k", now, false).is_some());
+    }
+
+    /// A key deleted and written again after eviction chose it is another
+    /// entry, and is left.
+    #[test]
+    fn remove_chosen_leaves_a_key_made_again_since() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", None);
+        let id = id_of(&map, "k");
+        // Held while the key is written again, so that the new entry is
+        // not made in the old one's memory.
+        let old = map.remove("k").unwrap();
+        map.insert_str_expiring("k", b"again", None);
+        assert_ne!(id_of(&map, "k"), id);
+        assert!(map.remove_chosen("k", id, false).is_none());
+        assert_eq!(text(map.get("k")), Some(b"again".to_vec()));
+        drop(old);
     }
 
     fn text(v: Option<ValueRef<'_>>) -> Option<Vec<u8>> {
@@ -1840,7 +2479,7 @@ mod tests {
         let key = |i: usize| format!("{i:0>3000}");
         let expires = ttl.then_some(u64::MAX / 2);
         // Made on a thread that ends, so that its slabs are nobody's.
-        let mut map = std::thread::spawn(move || {
+        let mut map = crate::cpus::spawn(move || {
             let mut map = ShardMap::new();
             for i in 0..64 {
                 map.insert_str_expiring(key(i), b"v", expires);
@@ -1936,6 +2575,189 @@ mod tests {
     #[test]
     fn a_panic_finding_the_ttl_place_frees_only_the_copy() {
         relocation_unwinds_at(2, true, Then::Expire);
+    }
+
+    /// Defrag moving a set's entry (#297) moves only the entry: the set and
+    /// its array of integers stay where they are, held once, as they were.
+    #[test]
+    fn moving_a_sets_entry_leaves_its_array_in_place() {
+        use crate::member_set::MemberSet;
+        use crate::value_slab;
+        // Slab evacuation state is shared across the whole process.
+        // Serialize tests that plan or finish evacuation so they
+        // cannot take each other's slabs or affect global counts.
+        let _one = value_slab::EVACUATION_TESTS.lock();
+        // A length no other test's keys have: a slab class of its own.
+        let key = |i: usize| format!("{i:0>2500}");
+        let members: Vec<Vec<u8>> = (-30i64..30).map(|n| n.to_string().into_bytes()).collect();
+        // Made on a thread that ends, so that its slabs are nobody's.
+        let setup = members.clone();
+        let mut map = crate::cpus::spawn(move || {
+            let mut map = ShardMap::new();
+            for i in 0..64 {
+                let mut set = MemberSet::new();
+                for m in &setup {
+                    set.insert_bytes(m);
+                }
+                map.insert(key(i), KiviDBValue::Set(Arc::new(RwLock::new(set))));
+            }
+            map
+        })
+        .join()
+        .unwrap();
+        for i in 1..64 {
+            map.remove(&key(i));
+        }
+        let index = (0..map.buckets())
+            .find(|&i| map.table.get_bucket(i).is_some())
+            .unwrap();
+        let old = map.table.get_bucket(index).unwrap().entry();
+        let set_at = |map: &ShardMap| match map.get(&key(0)) {
+            Some(ValueRef::Set(set)) => Arc::as_ptr(set),
+            _ => panic!("not a set"),
+        };
+        let before = set_at(&map);
+        let (array, bytes) = {
+            let Some(ValueRef::Set(set)) = map.get(&key(0)) else {
+                unreachable!()
+            };
+            let set = set.read();
+            (set.array_ptr(), set.compact_bytes())
+        };
+        assert!(array.is_some(), "the test needs the array, not the table");
+
+        let evacuating = value_slab::evacuate_only(old.base()).expect("a slab nobody owns");
+        assert_eq!(evacuating.live(), 1, "the key's slab is shared");
+        let regions = value_slab::regions_snapshot();
+        assert!(map.evacuating_at(index, &regions));
+        match map.relocate_at(index, &regions) {
+            Relocated::Moved(left) => drop(left),
+            _ => panic!("not moved"),
+        }
+        drop(evacuating);
+        assert!(map.table.get_bucket(index).unwrap().entry() != old);
+
+        // The same set, at the same address, held only by its key: the copy
+        // of the entry did not drop it or take another hold.
+        assert_eq!(set_at(&map), before);
+        let Some(ValueRef::Set(set)) = map.get(&key(0)) else {
+            panic!("not a set")
+        };
+        assert_eq!(Arc::strong_count(set), 1);
+        let set = set.read();
+        assert_eq!(set.array_ptr(), array, "the array moved");
+        assert_eq!(set.compact_bytes(), bytes);
+        let mut got: Vec<Vec<u8>> = set.iter().map(|m| m.to_vec()).collect();
+        got.sort();
+        let mut want = members;
+        want.sort();
+        assert_eq!(got, want);
+        drop(set);
+        // Dropped once, from the copy.
+        drop(map.remove(&key(0)).expect("the key"));
+        assert!(map.is_empty());
+    }
+
+    /// As `moving_a_sets_entry_leaves_its_array_in_place`, for a large
+    /// sorted set (#875): its key's entry, which holds the set's `Arc`,
+    /// moves; the set, its members' entries in the entry pool and the
+    /// index's references to them stay where they are.
+    #[test]
+    fn moving_a_sorted_sets_entry_leaves_its_members_in_place() {
+        use crate::sorted_set::SortedSetInner;
+        use crate::value_slab;
+        // Slab evacuation state is shared across the whole process.
+        // Serialize tests that plan or finish evacuation so they
+        // cannot take each other's slabs or affect global counts.
+        let _one = value_slab::EVACUATION_TESTS.lock();
+        // A length no other test's keys have: a slab class of its own.
+        let key = |i: usize| format!("{i:0>2800}");
+        // Members too long for a block, so the large form; runs of equal
+        // scores, ordered by the members' bytes.
+        let members: Vec<(Vec<u8>, f64)> = (0..200)
+            .map(|i| (format!("{i:0>80}").into_bytes(), (i % 7) as f64))
+            .collect();
+        // Made on a thread that ends, so that its slabs are nobody's.
+        let setup = members.clone();
+        let mut map = crate::cpus::spawn(move || {
+            let mut map = ShardMap::new();
+            for i in 0..64 {
+                let mut set = SortedSetInner::new();
+                for (member, score) in &setup {
+                    assert!(set.insert_bytes(member, *score));
+                }
+                map.insert(key(i), KiviDBValue::SortedSet(Arc::new(RwLock::new(set))));
+            }
+            map
+        })
+        .join()
+        .unwrap();
+        for i in 1..64 {
+            map.remove(&key(i));
+        }
+        let index = (0..map.buckets())
+            .find(|&i| map.table.get_bucket(i).is_some())
+            .unwrap();
+        let old = map.table.get_bucket(index).unwrap().entry();
+        let generation = value_slab::generation_of(old.base());
+        let zset_at = |map: &ShardMap| match map.get(&key(0)) {
+            Some(ValueRef::SortedSet(zset)) => Arc::as_ptr(zset),
+            _ => panic!("not a sorted set"),
+        };
+        // Each member's entry, and the index's references in its order.
+        let places = |map: &ShardMap| {
+            let Some(ValueRef::SortedSet(zset)) = map.get(&key(0)) else {
+                panic!("not a sorted set")
+            };
+            let set = zset.read();
+            let large = set.large().expect("the large form");
+            large.check();
+            let entries: Vec<usize> = members
+                .iter()
+                .map(|(member, _)| large.table().entry(member).expect("a member"))
+                .map(|entry| entry.as_ptr().addr())
+                .collect();
+            (entries, large.index_addrs())
+        };
+        let before = zset_at(&map);
+        let placed = places(&map);
+
+        let evacuating = value_slab::evacuate_only(old.base()).expect("a slab nobody owns");
+        assert_eq!(evacuating.live(), 1, "the key's slab is shared");
+        let regions = value_slab::regions_snapshot();
+        assert!(map.evacuating_at(index, &regions));
+        match map.relocate_at(index, &regions) {
+            Relocated::Moved(left) => drop(left),
+            _ => panic!("not moved"),
+        }
+        drop(evacuating);
+        assert!(map.table.get_bucket(index).unwrap().entry() != old);
+        // The old block freed: its slab emptied, and the set did not need it.
+        assert_ne!(value_slab::generation_of(old.base()), generation);
+
+        // The same set, at the same address, held only by its key, its
+        // members where they were.
+        assert_eq!(zset_at(&map), before);
+        assert_eq!(places(&map), placed, "a member's entry moved");
+        let Some(ValueRef::SortedSet(zset)) = map.get(&key(0)) else {
+            panic!("not a sorted set")
+        };
+        assert_eq!(Arc::strong_count(zset), 1);
+        let set = zset.read();
+        let mut want = members;
+        want.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let got: Vec<(Vec<u8>, f64)> = set
+            .iter()
+            .map(|(member, score)| (member.borrowed().to_vec(), score))
+            .collect();
+        assert_eq!(got, want);
+        for (rank, (member, score)) in want.iter().enumerate() {
+            assert_eq!(set.rank(member), Some((rank, *score)));
+        }
+        drop(set);
+        // Dropped once, from the copy.
+        drop(map.remove(&key(0)).expect("the key"));
+        assert!(map.is_empty());
     }
 
     #[test]
@@ -2206,62 +3028,1023 @@ mod tests {
         assert!(matches!(map.lookup("none"), Lookup::Absent));
     }
 
+    /// A SET over a string of its own writes its block when nothing but the
+    /// entry holds it and the new length keeps the block's class; a holder
+    /// of the bytes (a GET's reply on its way out) keeps them as they were.
+    #[test]
+    fn a_string_of_its_own_is_written_in_place_while_nothing_else_holds_it() {
+        let mut map = ShardMap::new();
+        let block = |map: &ShardMap| match map.get("k") {
+            Some(ValueRef::String(s)) => s.as_bytes().as_ptr() as usize,
+            _ => panic!("no string"),
+        };
+        // Two lengths of one slab class's blocks (8 bytes of header each).
+        let top = crate::value_slab::block_size(crate::value_slab::class_of(5_100).unwrap()) - 8;
+        let (a, b) = (vec![1u8; top - 40], vec![2u8; top]);
+        assert_eq!(
+            crate::value_slab::class_of(top - 32),
+            crate::value_slab::class_of(top + 8)
+        );
+        assert!(matches!(map.set_str("k", &a), Written::New));
+        let at = block(&map);
+        assert!(matches!(map.set_str("k", &b), Written::InPlace));
+        assert_eq!(text(map.get("k")), Some(b.clone()));
+        assert_eq!(block(&map), at);
+        // Held: a new block, and the holder still reads what it held.
+        let held = match map.get("k") {
+            Some(ValueRef::String(s)) => s.to_shared(),
+            _ => panic!("no string"),
+        };
+        assert!(matches!(map.set_str("k", &a), Written::Replaced(_)));
+        assert_eq!(held.as_slice(), &b[..]);
+        assert_eq!(text(map.get("k")), Some(a.clone()));
+        drop(held);
+        // Another class: a new block.
+        let at = block(&map);
+        assert!(matches!(
+            map.set_str("k", vec![3u8; 9_000]),
+            Written::Replaced(_)
+        ));
+        assert_ne!(block(&map), at);
+        // The system allocator's block: in place at the same length only.
+        assert!(matches!(
+            map.set_str("k", vec![4u8; 40_000]),
+            Written::Replaced(_)
+        ));
+        let at = block(&map);
+        assert!(matches!(
+            map.set_str("k", vec![5u8; 40_000]),
+            Written::InPlace
+        ));
+        assert_eq!(block(&map), at);
+        assert_eq!(text(map.get("k")), Some(vec![5u8; 40_000]));
+        assert!(matches!(
+            map.set_str("k", vec![6u8; 40_001]),
+            Written::Replaced(_)
+        ));
+        assert_eq!(text(map.get("k")), Some(vec![6u8; 40_001]));
+    }
+
+    /// A SET at a string's length while compaction empties the slab of its
+    /// block (#240 review): written in place, in the slab being emptied,
+    /// then moved out of it whole, the new bytes. An edit does the same.
+    #[test]
+    fn a_string_written_in_place_while_its_slab_is_emptied_moves_whole() {
+        // A class no other test allocates (21 KB: nothing else here is), on
+        // a thread that ends, so that nobody owns its slab.
+        let len = 21_000;
+        let mut map = std::thread::spawn(move || {
+            let mut map = ShardMap::new();
+            assert!(matches!(map.set_str("k", vec![1u8; len]), Written::New));
+            map
+        })
+        .join()
+        .unwrap();
+        let block = match map.get("k") {
+            Some(ValueRef::String(s)) => s.as_bytes().as_ptr(),
+            _ => panic!("no string"),
+        };
+        let evacuating = crate::value_slab::evacuate_only(block).expect("a slab nobody owns");
+        assert!(matches!(map.set_str("k", vec![2u8; len]), Written::InPlace));
+        let mut want = vec![2u8; len];
+        want[len - 1] = 7;
+        assert!(matches!(
+            map.edit_str_in_place("k", len - 1, &[7]),
+            Some(Written::InPlace)
+        ));
+        let regions = crate::value_slab::regions_snapshot();
+        let index = (0..map.buckets())
+            .find(|&i| map.table.get_bucket(i).is_some())
+            .unwrap();
+        assert!(map.evacuating_at(index, &regions));
+        match map.relocate_at(index, &regions) {
+            Relocated::Moved(left) => drop(left),
+            _ => panic!("not moved"),
+        }
+        drop(evacuating);
+        let moved = match map.get("k") {
+            Some(ValueRef::String(s)) => s.as_bytes().as_ptr(),
+            _ => panic!("no string"),
+        };
+        assert_ne!(moved, block, "still in the slab being emptied");
+        assert_eq!(text(map.get("k")), Some(want));
+        // In place again where it is now.
+        assert!(matches!(map.set_str("k", vec![3u8; len]), Written::InPlace));
+        assert_eq!(text(map.get("k")), Some(vec![3u8; len]));
+    }
+
+    /// A snapshot's hold of an entry ([`EntryView::hold`]) and a reply's
+    /// ([`ShardMap::get_ref`]) taken before a SET at the string's length:
+    /// the SET makes a new entry and block, and both still read the old
+    /// bytes, an inline string and a string of its own alike.
+    #[test]
+    fn a_held_entry_keeps_its_bytes_across_a_set_at_their_length() {
+        for len in [100, 5_000] {
+            let mut map = ShardMap::new();
+            map.set_str("k", vec![1u8; len]);
+            let snapshot = map.entries().next().expect("one entry").hold();
+            let reply = map.get_ref("k").expect("the key");
+            assert!(matches!(
+                map.set_str("k", vec![2u8; len]),
+                Written::Replaced(_)
+            ));
+            for held in [&snapshot, &reply] {
+                match held.value() {
+                    ValueRef::String(s) => assert_eq!(s.as_bytes(), &vec![1u8; len][..], "{len}"),
+                    _ => panic!("not a string"),
+                }
+            }
+            assert_eq!(text(map.get("k")), Some(vec![2u8; len]));
+            drop((snapshot, reply));
+            // Nothing holds it now: in place.
+            assert!(matches!(map.set_str("k", vec![3u8; len]), Written::InPlace));
+            assert_eq!(text(map.get("k")), Some(vec![3u8; len]));
+        }
+    }
+
     #[test]
     fn a_key_past_its_time_is_not_written_in_place() {
         let mut map = ShardMap::new();
-        // SET k v KEEPTTL, INCR, SETRANGE's fallback: a new key, no time to live.
+        // SET k v KEEPTTL, INCR: a new key, no time to live.
         map.insert_str_expiring("set", "5", Some(1));
         assert!(matches!(map.set_str("set", "6"), Written::Replaced(_)));
         assert_eq!(text(map.get("set")), Some(b"6".to_vec()));
         assert_eq!(map.expires("set"), None);
-        // APPEND and SETRANGE leave it to the caller's write of a new value.
+        // APPEND and SETRANGE's edit write a new key over it, which is
+        // announced.
         map.insert_str_expiring("app", "5", Some(1));
-        assert_eq!(map.append_in_place("app", b"6"), None);
+        assert!(matches!(
+            map.append_str("app", b"6", usize::MAX),
+            Ok((1, Written::Replaced(_)))
+        ));
+        assert_eq!(text(map.get("app")), Some(b"6".to_vec()));
+        assert_eq!(map.expires("app"), None);
         map.insert_str_expiring("rng", "5", Some(1));
-        assert_eq!(map.set_range_in_place("rng", 0, b"6"), None);
+        assert!(matches!(
+            map.edit_str_in_place("rng", 0, b"6"),
+            Some(Written::Replaced(_))
+        ));
+        assert_eq!(text(map.get("rng")), Some(b"6".to_vec()));
+        assert_eq!(map.expires("rng"), None);
         assert_eq!(
             map.take_left(),
-            vec![(ToSay::PastItsTime, crate::store::Key::from("set"))]
+            vec![
+                (ToSay::PastItsTime, crate::store::Key::from("set")),
+                (ToSay::PastItsTime, crate::store::Key::from("app")),
+                (ToSay::PastItsTime, crate::store::Key::from("rng")),
+            ]
         );
         // A live key is still written in place.
         map.insert_str_expiring("live", "5", Some(u64::MAX - 1));
         assert!(matches!(map.set_str("live", "6"), Written::InPlace));
-        assert_eq!(map.append_in_place("live", b"7"), Some(2));
+        assert!(matches!(
+            map.append_str("live", b"7", usize::MAX),
+            Ok((2, Written::InPlace))
+        ));
         assert_eq!(map.expires("live"), Some(u64::MAX - 1));
     }
 
+    /// Where `key`'s string's bytes are.
+    fn bytes_at(map: &ShardMap, key: &str) -> usize {
+        match map.get(key) {
+            Some(ValueRef::String(s)) => s.as_bytes().as_ptr() as usize,
+            _ => panic!("no string"),
+        }
+    }
+
+    /// `len` bytes that differ from their neighbours.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// An edit of a string nothing else holds is written where it is, in
+    /// the entry, in a slab block or in the system allocator's block, its
+    /// time to live kept; only the byte written changes.
     #[test]
-    fn a_write_lock_sees_one_time() {
-        let shard = crate::store::ShardLock::default();
-        let soon = crate::commands::helpers::now_ms() + 200;
-        shard.write().insert_expiring("k", s("100"), Some(soon));
-        let mut map = shard.write();
-        // Live when the lock first looked at the time: the write that
-        // follows keeps it, however long after.
-        assert!(map.get("k").is_some());
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        map.insert("k", s("101"));
-        assert_eq!(map.expires("k"), Some(soon));
-        drop(map);
-        assert!(shard.read().get("k").is_none());
+    fn an_edit_nothing_else_holds_is_written_where_it_is() {
+        for len in [100, 10_000, 64 << 10, 1 << 20] {
+            let mut map = ShardMap::new();
+            let mut want = pattern(len);
+            map.insert_str_expiring("k", &want, Some(u64::MAX - 1));
+            let at = bytes_at(&map, "k");
+            for offset in [0, len / 2, len - 1] {
+                let written = map.edit_str_in_place("k", offset, &[0xFF]);
+                assert!(matches!(written, Some(Written::InPlace)), "{len} {offset}");
+                want[offset] = 0xFF;
+            }
+            assert_eq!(text(map.get("k")), Some(want), "{len}");
+            assert_eq!(bytes_at(&map, "k"), at, "{len}");
+            assert_eq!(map.expires("k"), Some(u64::MAX - 1), "{len}");
+        }
+    }
+
+    /// Growth stays in place while the block keeps its class, zero-filled;
+    /// past it, or for the system allocator's block, it takes a new one.
+    #[test]
+    fn an_edit_grows_in_place_only_within_the_blocks_class() {
+        // In the entry: some of a byte at a time stay, one moves.
+        let mut map = ShardMap::new();
+        let mut want = pattern(100);
+        map.set_str("k", &want);
+        let (mut stayed, mut moved) = (0, 0);
+        for len in 101..=200 {
+            let at = bytes_at(&map, "k");
+            let in_place = match map.edit_str_in_place("k", len - 1, &[7]) {
+                Some(Written::InPlace) => true,
+                Some(Written::Replaced(_)) => false,
+                _ => panic!("not written"),
+            };
+            assert_eq!(bytes_at(&map, "k") == at, in_place, "{len}");
+            if in_place {
+                stayed += 1;
+            } else {
+                moved += 1;
+            }
+            want.push(7);
+        }
+        assert!(stayed > 0 && moved > 0, "{stayed} in place, {moved} moved");
+        assert_eq!(text(map.get("k")), Some(want));
+        // A slab block grown to its class's top, zeros between, then past it.
+        let top = crate::value_slab::block_size(crate::value_slab::class_of(10_008).unwrap()) - 8;
+        assert!(top > 10_001, "no room in the class of 10,000 bytes");
+        let mut want = pattern(10_000);
+        map.set_str("s", &want);
+        let at = bytes_at(&map, "s");
+        let written = map.edit_str_in_place("s", top - 1, &[7]);
+        assert!(matches!(written, Some(Written::InPlace)), "{top}");
+        want.resize(top - 1, 0);
+        want.push(7);
+        assert_eq!(
+            (text(map.get("s")), bytes_at(&map, "s")),
+            (Some(want.clone()), at)
+        );
+        let written = map.edit_str_in_place("s", top, &[8]);
+        assert!(matches!(written, Some(Written::Replaced(_))));
+        assert_ne!(bytes_at(&map, "s"), at);
+        want.push(8);
+        assert_eq!(text(map.get("s")), Some(want));
+        // The system allocator's block keeps its length to stay.
+        let mut want = pattern(64 << 10);
+        map.set_str("b", &want);
+        let at = bytes_at(&map, "b");
+        let written = map.edit_str_in_place("b", want.len() + 2, &[9]);
+        assert!(matches!(written, Some(Written::Replaced(_))));
+        assert_ne!(bytes_at(&map, "b"), at);
+        want.extend([0, 0, 9]);
+        assert_eq!(text(map.get("b")), Some(want));
+    }
+
+    /// A hold on the entry (a snapshot's) or on its bytes (a reply's) makes
+    /// an edit copy the string once; the holder keeps reading what it held,
+    /// and once it lets go, edits are in place again.
+    #[test]
+    fn an_edit_of_a_held_string_copies_it_and_the_holder_keeps_its_bytes() {
+        for len in [100, 10_000, 64 << 10] {
+            let mut map = ShardMap::new();
+            let old = pattern(len);
+            map.set_str("k", &old);
+            let mut want = old.clone();
+            want[len / 2] ^= 1;
+            // A snapshot holds the entry.
+            let snapshot = map.entries().next().expect("one entry").hold();
+            let at = bytes_at(&map, "k");
+            let written = map.edit_str_in_place("k", len / 2, &want[len / 2..len / 2 + 1]);
+            assert!(matches!(written, Some(Written::Replaced(_))), "{len}");
+            drop(written);
+            match snapshot.value() {
+                ValueRef::String(s) => assert_eq!(s.as_bytes(), &old[..], "{len}"),
+                _ => panic!("not a string"),
+            }
+            assert_eq!(text(map.get("k")), Some(want.clone()), "{len}");
+            assert_ne!(bytes_at(&map, "k"), at, "{len}");
+            drop(snapshot);
+            // A reply holds the bytes: a copy of them, when in the entry.
+            let reply = match map.get("k") {
+                Some(ValueRef::String(s)) => s.to_shared(),
+                _ => panic!("no string"),
+            };
+            let in_entry = reply.as_ptr() as usize != bytes_at(&map, "k");
+            let written = map.edit_str_in_place("k", 0, &[!want[0]]);
+            assert_eq!(matches!(written, Some(Written::InPlace)), in_entry, "{len}");
+            assert_eq!(&reply[..], &want[..], "{len}");
+            want[0] = !want[0];
+            assert_eq!(text(map.get("k")), Some(want.clone()), "{len}");
+            drop((written, reply));
+            // Nothing holds it now.
+            assert!(matches!(
+                map.edit_str_in_place("k", 1, &[0]),
+                Some(Written::InPlace)
+            ));
+        }
+    }
+
+    /// Entries each held by the table alone can share their bytes (`COPY`,
+    /// or a time to live given while a snapshot holds the entry): an edit
+    /// of either copies them, and the other keeps them as they were.
+    #[test]
+    fn an_edit_of_bytes_two_entries_share_copies_them() {
+        let mut map = ShardMap::new();
+        let old = pattern(10_000);
+        map.set_str("a", &old);
+        let value = map.get("a").expect("a").to_value();
+        map.insert("b", value);
+        let written = map.edit_str_in_place("a", 0, &[0xFF]);
+        assert!(matches!(written, Some(Written::Replaced(_))));
+        drop(written);
+        assert_eq!(text(map.get("b")), Some(old.clone()));
+        // Each has bytes of its own now.
+        for key in ["a", "b"] {
+            let written = map.edit_str_in_place(key, 1, &[0xFF]);
+            assert!(matches!(written, Some(Written::InPlace)), "{key}");
+        }
+        // A time to live given while a snapshot holds the entry remakes it,
+        // the bytes shared with the held one.
+        let snapshot = map.get_ref("b").expect("b");
+        assert!(map.set_expires("b", u64::MAX - 1));
+        assert!(!map.holds("b", &snapshot));
+        let written = map.edit_str_in_place("b", 2, &[0xFF]);
+        assert!(matches!(written, Some(Written::Replaced(_))));
+        match snapshot.value() {
+            ValueRef::String(s) => assert_eq!(s[2], old[2]),
+            _ => panic!("not a string"),
+        }
+        assert_eq!(map.expires("b"), Some(u64::MAX - 1));
+    }
+
+    /// A key not there, or past its time, is an empty string; another type,
+    /// or a length past `MAX_LEN`, leaves everything as it was.
+    #[test]
+    fn an_edit_of_a_missing_expired_or_other_key() {
+        let mut map = ShardMap::new();
+        assert!(matches!(
+            map.edit_str_in_place("new", 2, b"x"),
+            Some(Written::New)
+        ));
+        assert_eq!(text(map.get("new")), Some(b"\0\0x".to_vec()));
+        map.insert_str_expiring("past", "abc", Some(1));
+        let written = map.edit_str_in_place("past", 1, b"z");
+        assert!(matches!(written, Some(Written::Replaced(_))));
+        assert_eq!(text(map.get("past")), Some(b"\0z".to_vec()));
+        assert_eq!(map.expires("past"), None);
+        assert_eq!(
+            map.take_left(),
+            vec![(ToSay::PastItsTime, crate::store::Key::from("past"))]
+        );
+        let set = crate::member_set::MemberSet::new();
+        map.insert("set", KiviDBValue::Set(Arc::new(RwLock::new(set))));
+        assert!(map.edit_str_in_place("set", 0, b"x").is_none());
+        assert!(matches!(map.get("set"), Some(ValueRef::Set(_))));
+        map.set_str("k", "abc");
+        let max = crate::shared_bytes::MAX_LEN;
+        for (offset, patch) in [(max, &b"x"[..]), (usize::MAX, b"x"), (max - 1, b"xy")] {
+            assert!(map.edit_str_in_place("k", offset, patch).is_none());
+        }
+        assert_eq!(text(map.get("k")), Some(b"abc".to_vec()));
+    }
+
+    /// Seeded random edits, each made on two maps: on one nothing else holds
+    /// the string, on the other a holder may make the edit copy it. Both
+    /// end as a model says; in place exactly when the block has room;
+    /// each holder and each neighbouring string keeps its bytes.
+    #[test]
+    fn edits_in_place_and_copied_agree_with_a_model() {
+        use rand::{Rng, SeedableRng};
+        const SEED: u64 = 0x5e7_b175;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(SEED);
+        // The slab class of bytes of their own, after their 8-byte header.
+        let class = |len: usize| crate::value_slab::class_of(len + 8);
+        let top = |len: usize| class(len).map(|c| crate::value_slab::block_size(c) - 8);
+        let inline = crate::store::entry::INLINE_MAX;
+        let slab = crate::value_slab::MAX_BLOCK - 8;
+        // The largest class is a `value_slab` test's alone: kept out of it.
+        let below = crate::value_slab::block_size(class(slab).unwrap() - 1) - 8;
+        let largest = |len: usize| len > below && len <= slab;
+        assert!(class(below) != class(slab) && class(below + 1) == class(slab));
+        // Bytes of their own: a second hold shares them, not a copy.
+        let own = |map: &ShardMap| match map.get("k") {
+            Some(ValueRef::String(s)) => s.to_shared().as_ptr() == s.as_bytes().as_ptr(),
+            _ => panic!("no string"),
+        };
+        let random = |rng: &mut rand::rngs::StdRng, len: usize| {
+            let mut bytes = vec![0u8; len];
+            rng.fill(&mut bytes[..]);
+            bytes
+        };
+        // Each form of string the cases wrote in place, and copied.
+        let mut reached = std::collections::BTreeSet::new();
+        for case in 0..400 {
+            let len = match rng.gen_range(0..6) {
+                0 => rng.gen_range(0..=64),
+                1 => rng.gen_range(inline - 64..=inline + 64),
+                2 => rng.gen_range(inline + 1..=below),
+                3 => top(rng.gen_range(inline + 1..=below)).unwrap(),
+                4 => [below - rng.gen_range(0..=32), slab + rng.gen_range(1..=32)]
+                    [rng.gen_range(0..2)],
+                _ => rng.gen_range(slab + 1..=96 << 10),
+            };
+            let mut model = random(&mut rng, len);
+            let ttl = rng.gen_bool(0.5).then_some(u64::MAX - 1);
+            let neighbours: Vec<Vec<u8>> = (0..3).map(|_| random(&mut rng, len)).collect();
+            let mut maps = [ShardMap::new(), ShardMap::new()];
+            for map in &mut maps {
+                // Strings of the same length, in blocks beside the edited one.
+                map.set_str("n0", &neighbours[0]);
+                map.set_str("n1", &neighbours[1]);
+                map.insert_str_expiring("k", &model, ttl);
+                map.set_str("n2", &neighbours[2]);
+            }
+            for step in 0..8 {
+                let len = model.len();
+                let patch_len = match rng.gen_range(0..8) {
+                    0 => 0,
+                    1..=5 => rng.gen_range(1..=8),
+                    6 => rng.gen_range(9..=300),
+                    _ => rng.gen_range(301..=5000),
+                };
+                let patch = random(&mut rng, patch_len);
+                // Where the patch ends: in the string, past it, or at a limit
+                // of the block, the entry or the slabs, and one byte past.
+                let end = match rng.gen_range(0..5) {
+                    0 if len > 0 => rng.gen_range(1..=len),
+                    0 | 1 => len + rng.gen_range(0..=64),
+                    2 => top(len).filter(|_| own(&maps[0])).unwrap_or(len),
+                    3 => [inline, below][rng.gen_range(0..2)],
+                    _ => len + 1,
+                } + rng.gen_range(0..=1);
+                // Past the largest class instead, to the system allocator.
+                let end = if largest(len.max(end)) { slab + 1 } else { end };
+                let offset = end.saturating_sub(patch.len());
+                let end = offset + patch.len();
+                let grown = len.max(end);
+                assert!(!largest(grown), "{grown}");
+                let at = maps.each_ref().map(|map| bytes_at(map, "k"));
+                let owns = maps.each_ref().map(own);
+                // 0: nothing; 1: the entry (a snapshot); 2: its bytes (a
+                // reply); 3: a second entry sharing them; 4: let go before.
+                let holder = rng.gen_range(0..5);
+                let entry = (holder == 1).then(|| maps[1].get_ref("k").expect("k"));
+                let bytes = (holder == 2).then(|| match maps[1].get("k") {
+                    Some(ValueRef::String(s)) => s.to_shared(),
+                    _ => panic!("no string"),
+                });
+                if holder == 3 {
+                    let value = maps[1].get("k").expect("k").to_value();
+                    drop(maps[1].insert("twin", value));
+                }
+                if holder == 4 {
+                    drop(maps[1].get_ref("k"));
+                }
+                // Whether the bytes are shared, not copied for the holder.
+                let shared = match holder {
+                    2 => bytes.as_ref().is_some_and(|b| b.as_ptr() as usize == at[1]),
+                    3 => bytes_at(&maps[1], "twin") == at[1],
+                    _ => false,
+                };
+                let written = [
+                    maps[0].edit_str_in_place("k", offset, &patch),
+                    maps[1].edit_str_in_place("k", offset, &patch),
+                ];
+                let old = model.clone();
+                model.resize(grown, 0);
+                model[offset..end].copy_from_slice(&patch);
+                let what = format!(
+                    "seed {SEED:#x}, case {case}, step {step}: {len} bytes, own {owns:?}, \
+                     {} written at {offset}, holder {holder}",
+                    patch.len()
+                );
+                if holder == 2 {
+                    // A reply shares bytes of their own, and copies an entry's.
+                    assert_eq!(shared, owns[1], "{what}");
+                }
+                for (i, map) in maps.iter().enumerate() {
+                    let in_place = match &written[i] {
+                        Some(Written::InPlace) => true,
+                        Some(Written::Replaced(_)) => false,
+                        _ => panic!("{what}: map {i} not written"),
+                    };
+                    assert_eq!(bytes_at(map, "k") == at[i], in_place, "{what}: map {i}");
+                    if i == 0 {
+                        reached.insert((owns[0], class(len).is_some(), in_place));
+                    }
+                    assert!(text(map.get("k")) == Some(model.clone()), "{what}: map {i}");
+                    assert_eq!(map.expires("k"), ttl, "{what}: map {i}");
+                    // Only bytes of their own can tell: an entry's room
+                    // depends on its key and header too.
+                    if i == 1 && (holder == 1 || shared) {
+                        assert!(!in_place, "{what}: map {i} held");
+                    } else if owns[i] {
+                        let room = match class(len) {
+                            Some(c) => class(grown) == Some(c),
+                            None => grown == len,
+                        };
+                        assert_eq!(in_place, room, "{what}: map {i}");
+                    }
+                }
+                if let Some(entry) = entry {
+                    match entry.value() {
+                        ValueRef::String(s) => assert!(s.as_bytes() == old, "{what}: entry"),
+                        _ => panic!("{what}: not a string"),
+                    }
+                }
+                if let Some(bytes) = bytes {
+                    assert!(bytes[..] == old[..], "{what}: bytes");
+                }
+                if holder == 3 {
+                    assert!(text(maps[1].get("twin")) == Some(old), "{what}: twin");
+                    drop(maps[1].remove("twin"));
+                }
+            }
+            for map in &maps {
+                for (n, want) in neighbours.iter().enumerate() {
+                    let key = format!("n{n}");
+                    let got = text(map.get(&key));
+                    assert!(
+                        got.as_ref() == Some(want),
+                        "seed {SEED:#x}, case {case}: {key}"
+                    );
+                }
+            }
+        }
+        // In the entry, a slab block and a block of its own: each both ways.
+        assert_eq!(reached.len(), 6, "{reached:?}");
+    }
+
+    /// How `append_str` wrote, as the appends model test tells the cases
+    /// apart.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Appended {
+        /// In the entry's own block.
+        Inline,
+        /// In the block the bytes were in, which had room.
+        InRoom,
+        /// The entry stayed; its bytes were grown or moved to a new block.
+        Grown,
+        /// A new entry: a copy.
+        Copied,
+    }
+
+    /// Seeded random appends, of nothing to a few MiB, made on two maps: on
+    /// one nothing else holds the string, on the other a holder may make the
+    /// append copy it (a snapshot's hold on the entry, a reply's or a
+    /// `GETEX`'s on the bytes, a second key sharing them since a `COPY`, a
+    /// hold let go before). Both end as a model says, with the time to live
+    /// kept; in the bytes' block, with nothing allocated, exactly when it has
+    /// room; a block grown or made by an append has the room
+    /// `room_for_append` says; each holder and each neighbouring string keeps
+    /// its bytes.
+    ///
+    /// Strings step through the largest slab class too, which a
+    /// `value_slab` test owns: the run holds that test's lock, on a thread
+    /// that ends before the lock goes, so no slab of the class is left
+    /// owned by it.
+    #[test]
+    fn appends_in_place_and_copied_agree_with_a_model() {
+        let _one = crate::value_slab::EVACUATION_TESTS.lock();
+        std::thread::spawn(appends_model_run).join().unwrap();
+    }
+
+    fn appends_model_run() {
+        use crate::shared_bytes::room_for_append;
+        use rand::{Rng, SeedableRng};
+        const SEED: u64 = 0x0a99_e4d0;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(SEED);
+        let class = |len: usize| crate::value_slab::class_of(len + 8);
+        let inline = crate::store::entry::INLINE_MAX;
+        let slab = crate::value_slab::MAX_BLOCK - 8;
+        // The largest slab class: lengths past `below`, up to `slab`.
+        let below = crate::value_slab::block_size(class(slab).unwrap() - 1) - 8;
+        let largest = |len: usize| len > below && len <= slab;
+        let shared = |map: &ShardMap| match map.get("k") {
+            Some(ValueRef::String(s)) => (s.shared().is_some(), s.spare()),
+            _ => panic!("no string"),
+        };
+        let random = |rng: &mut rand::rngs::StdRng, len: usize| {
+            let mut bytes = vec![0u8; len];
+            rng.fill(&mut bytes[..]);
+            bytes
+        };
+        let mut reached = std::collections::BTreeSet::new();
+        // How appends took bytes in the largest class to the system allocator.
+        let mut top_to_system = std::collections::BTreeSet::new();
+        for case in 0..300 {
+            let len = match rng.gen_range(0..7) {
+                0 => rng.gen_range(0..=64),
+                1 => rng.gen_range(inline - 64..=inline + 64),
+                2 => rng.gen_range(inline + 1..=below),
+                3 => rng.gen_range(slab + 1..=96 << 10),
+                4 => rng.gen_range(1 << 20..=3 << 20),
+                5 => rng.gen_range(below - 2000..=below),
+                _ => rng.gen_range(below + 1..=slab),
+            };
+            let mut model = random(&mut rng, len);
+            let ttl = rng.gen_bool(0.5).then_some(u64::MAX - 1);
+            let neighbours: Vec<Vec<u8>> = (0..3)
+                .map(|_| random(&mut rng, len.min(64 << 10)))
+                .collect();
+            let mut maps = [ShardMap::new(), ShardMap::new()];
+            for map in &mut maps {
+                map.set_str("n0", &neighbours[0]);
+                map.set_str("n1", &neighbours[1]);
+                map.insert_str_expiring("k", &model, ttl);
+                map.set_str("n2", &neighbours[2]);
+            }
+            for step in 0..10 {
+                let len = model.len();
+                let mut extra_len = match rng.gen_range(0..10) {
+                    0 => 0,
+                    1..=4 => rng.gen_range(1..=8),
+                    5 | 6 => rng.gen_range(9..=300),
+                    7 | 8 => rng.gen_range(301..=5000),
+                    _ if len < 6 << 20 => rng.gen_range(5001..=2 << 20),
+                    _ => 100,
+                };
+                if largest(len + extra_len) && rng.gen_bool(0.5) {
+                    // Past the largest class instead, to the system allocator.
+                    extra_len = slab + 1 - len + rng.gen_range(0..64);
+                }
+                let extra = random(&mut rng, extra_len);
+                let grown = len + extra_len;
+                let at = maps.each_ref().map(|map| bytes_at(map, "k"));
+                let before = maps.each_ref().map(shared);
+                let holder = rng.gen_range(0..5);
+                let entry = (holder == 1).then(|| maps[1].get_ref("k").expect("k"));
+                let bytes = (holder == 2).then(|| match maps[1].get("k") {
+                    Some(ValueRef::String(s)) => s.to_shared(),
+                    _ => panic!("no string"),
+                });
+                if holder == 3 {
+                    let value = maps[1].get("k").expect("k").to_value();
+                    drop(maps[1].insert("twin", value));
+                }
+                if holder == 4 {
+                    drop(maps[1].get_ref("k"));
+                }
+                // Whether the bytes are shared, not copied, by the holder.
+                let held = match holder {
+                    1 => true,
+                    2 => bytes.as_ref().is_some_and(|b| b.as_ptr() as usize == at[1]),
+                    3 => bytes_at(&maps[1], "twin") == at[1],
+                    _ => false,
+                };
+                let mut counted = [None, None];
+                let mut written = Vec::new();
+                for (i, map) in maps.iter_mut().enumerate() {
+                    let start = crate::memory_use::allocated_by_this_thread();
+                    let done = map.append_str("k", &extra, usize::MAX);
+                    counted[i] = start.zip(crate::memory_use::allocated_by_this_thread());
+                    written.push(done);
+                }
+                let old = model.clone();
+                model.extend_from_slice(&extra);
+                let what = format!(
+                    "seed {SEED:#x}, case {case}, step {step}: {len} bytes, {before:?}, \
+                     {extra_len} appended, holder {holder}"
+                );
+                for (i, map) in maps.iter().enumerate() {
+                    let after = shared(map);
+                    let room = before[i].0
+                        && match class(len) {
+                            Some(c) => class(grown) == Some(c),
+                            None => grown <= len + before[i].1,
+                        };
+                    let how = match &written[i] {
+                        Ok((n, _)) if *n != grown => panic!("{what}: map {i} said {n}"),
+                        Ok((_, Written::Replaced(_))) => Appended::Copied,
+                        Ok((_, Written::InPlace)) if !before[i].0 => Appended::Inline,
+                        Ok((_, Written::InPlace)) if room || extra_len == 0 => Appended::InRoom,
+                        Ok((_, Written::InPlace)) => Appended::Grown,
+                        other => panic!("{what}: map {i}: {:?}", other.as_ref().err()),
+                    };
+                    reached.insert((before[i].0, class(len).is_some(), how));
+                    if before[i].0 && largest(len) && class(grown).is_none() {
+                        top_to_system.insert(how);
+                    }
+                    assert!(text(map.get("k")) == Some(model.clone()), "{what}: map {i}");
+                    assert_eq!(map.expires("k"), ttl, "{what}: map {i}");
+                    if i == 1 && held && extra_len > 0 {
+                        assert_eq!(how, Appended::Copied, "{what}: map {i} held");
+                    } else if before[i].0 {
+                        // Bytes of their own, nothing else holding them.
+                        assert_ne!(how, Appended::Copied, "{what}: map {i}");
+                    }
+                    if how == Appended::InRoom {
+                        assert_eq!(bytes_at(map, "k"), at[i], "{what}: map {i}");
+                        if let Some((a, b)) = counted[i] {
+                            assert_eq!(a, b, "{what}: map {i} allocated in place");
+                        }
+                    }
+                    // The room: what was left, or what an append leaves.
+                    let spare = match how {
+                        _ if !after.0 || class(grown).is_some() => 0,
+                        Appended::InRoom => before[i].1 - extra_len,
+                        _ => room_for_append(grown) - grown,
+                    };
+                    assert_eq!(after.1, spare, "{what}: map {i} room");
+                }
+                drop(written);
+                if let Some(entry) = entry {
+                    match entry.value() {
+                        ValueRef::String(s) => assert!(s.as_bytes() == old, "{what}: entry"),
+                        _ => panic!("{what}: not a string"),
+                    }
+                }
+                if let Some(bytes) = bytes {
+                    assert!(bytes[..] == old[..], "{what}: bytes");
+                }
+                if holder == 3 {
+                    assert!(text(maps[1].get("twin")) == Some(old), "{what}: twin");
+                    drop(maps[1].remove("twin"));
+                }
+            }
+            for map in &maps {
+                for (n, want) in neighbours.iter().enumerate() {
+                    let key = format!("n{n}");
+                    let got = text(map.get(&key));
+                    assert!(
+                        got.as_ref() == Some(want),
+                        "seed {SEED:#x}, case {case}: {key}"
+                    );
+                }
+            }
+        }
+        // Inline, in place and copied; a slab's bytes and a large block's,
+        // each in their room, grown and copied.
+        for want in [
+            (false, true, Appended::Inline),
+            (false, true, Appended::Copied),
+            (true, true, Appended::InRoom),
+            (true, true, Appended::Grown),
+            (true, true, Appended::Copied),
+            (true, false, Appended::InRoom),
+            (true, false, Appended::Grown),
+            (true, false, Appended::Copied),
+        ] {
+            assert!(
+                reached.contains(&want),
+                "{want:?} never reached: {reached:?}"
+            );
+        }
+        // From the largest slab class to a block of the system allocator's:
+        // the entry kept (and the room set), and copied when held.
+        for want in [Appended::Grown, Appended::Copied] {
+            assert!(
+                top_to_system.contains(&want),
+                "the largest class to a system block {want:?}: {top_to_system:?}"
+            );
+        }
+    }
+
+    /// A `SET` onto a string an `APPEND` grew: the same length is written in
+    /// place and keeps the room; any other length, large or across 26,208
+    /// bytes either way, is a new block of exactly its length.
+    #[test]
+    fn a_set_onto_a_block_an_append_grew() {
+        use crate::shared_bytes::room_for_append;
+        let spare = |map: &ShardMap| match map.get("k") {
+            Some(ValueRef::String(s)) => s.spare(),
+            _ => panic!("no string"),
+        };
+        let slab = crate::value_slab::MAX_BLOCK - 8;
+        let mut map = ShardMap::new();
+        let grow = |map: &mut ShardMap, extra: usize| {
+            let (n, written) = map.append_str("k", &vec![5u8; extra], usize::MAX).unwrap();
+            assert!(matches!(written, Written::InPlace), "{n}");
+            assert_eq!(spare(map), room_for_append(n) - n, "{n}");
+            n
+        };
+        map.set_str("k", pattern(100_000));
+        let grown = grow(&mut map, 4);
+        let at = bytes_at(&map, "k");
+        assert!(matches!(
+            map.set_str("k", vec![7u8; grown]),
+            Written::InPlace
+        ));
+        assert_eq!(bytes_at(&map, "k"), at);
+        assert_eq!(spare(&map), room_for_append(grown) - grown);
+        assert_eq!(text(map.get("k")), Some(vec![7u8; grown]));
+        // Shorter, longer, and just past the slabs: large, no room.
+        for (n, fill) in [(grown - 1, 1u8), (grown + 1, 2), (slab + 1, 3)] {
+            assert!(
+                matches!(map.set_str("k", vec![fill; n]), Written::Replaced(_)),
+                "{n}"
+            );
+            assert_eq!(spare(&map), 0, "{n}");
+            assert_eq!(text(map.get("k")), Some(vec![fill; n]), "{n}");
+        }
+        // Down across 26,208 bytes to a slab's block (not the largest
+        // class, a `value_slab` test's), and up again.
+        grow(&mut map, 1000);
+        for (n, fill) in [(20_000, 4u8), (50_000, 6), (10_000, 8)] {
+            assert!(
+                matches!(map.set_str("k", vec![fill; n]), Written::Replaced(_)),
+                "{n}"
+            );
+            assert_eq!(spare(&map), 0, "{n}");
+            assert_eq!(text(map.get("k")), Some(vec![fill; n]), "{n}");
+            if n == 50_000 {
+                grow(&mut map, 10);
+            }
+        }
+    }
+
+    /// An append onto a string a `COPY` shares copies it once, with room;
+    /// the next ones are in that room. The other key keeps its bytes, and
+    /// appends onto it are then in place too.
+    #[test]
+    fn an_append_after_a_copy_copies_once_then_writes_in_place() {
+        let mut map = ShardMap::new();
+        let len = 1 << 20;
+        map.set_str("a", pattern(len));
+        let value = map.get("a").expect("a").to_value();
+        drop(map.insert("b", value));
+        assert_eq!(bytes_at(&map, "a"), bytes_at(&map, "b"));
+        let (n, written) = map.append_str("a", b"xyz", usize::MAX).unwrap();
+        assert_eq!(n, len + 3);
+        assert!(matches!(written, Written::Replaced(_)));
+        drop(written);
+        let at = bytes_at(&map, "a");
+        for i in 1..=100 {
+            let (n, written) = map.append_str("a", b"xyz", usize::MAX).unwrap();
+            assert_eq!(n, len + 3 * (i + 1));
+            assert!(matches!(written, Written::InPlace));
+            assert_eq!(bytes_at(&map, "a"), at, "append {i}");
+        }
+        assert_eq!(text(map.get("b")), Some(pattern(len)));
+        let (_, written) = map.append_str("b", b"!", usize::MAX).unwrap();
+        assert!(matches!(written, Written::InPlace));
+        let mut want = pattern(len);
+        want.push(b'!');
+        assert_eq!(text(map.get("b")), Some(want));
+        // A COPY of a string with room shares the block, room and all; a
+        // write other than an APPEND to either copies it at its length.
+        let spare = |map: &ShardMap, key: &str| match map.get(key) {
+            Some(ValueRef::String(s)) => s.spare(),
+            _ => panic!("no string"),
+        };
+        let room = spare(&map, "a");
+        assert!(room > 0);
+        let value = map.get("a").expect("a").to_value();
+        drop(map.insert("c", value));
+        assert_eq!(bytes_at(&map, "c"), bytes_at(&map, "a"));
+        assert_eq!(spare(&map, "c"), room);
+        assert!(matches!(
+            map.edit_str_in_place("c", 0, b"Z"),
+            Some(Written::Replaced(_))
+        ));
+        assert_eq!(spare(&map, "c"), 0);
+        assert_eq!(spare(&map, "a"), room);
+        assert_eq!(text(map.get("a")).unwrap()[0], pattern(1)[0]);
+        assert_eq!(text(map.get("c")).unwrap()[0], b'Z');
+    }
+
+    /// `append_zeros` grows a string as an append does, the new bytes zero
+    /// whatever its block held past the old length: in place when the
+    /// table alone holds the entry and the entry alone its bytes, else in a
+    /// copy with room, the holder keeping what it had; its time to live
+    /// kept. A key not there is made of the zeros; past `max_len` nothing
+    /// is.
+    #[test]
+    fn append_zeros_grows_a_string_with_zeros_as_an_append_grows_it() {
+        use crate::shared_bytes::room_for_append;
+        let spare = |map: &ShardMap, key: &str| match map.get(key) {
+            Some(ValueRef::String(s)) => s.spare(),
+            _ => panic!("no string"),
+        };
+        let mut map = ShardMap::new();
+        // Inline, in a slab's block, in the system allocator's: each set
+        // shorter where it is, over longer bytes, and grown in place over
+        // them. The large block has no room until an append leaves it.
+        for (key, long, short, n) in [
+            ("i", 40, 36, 2),
+            ("s", 20_000, 19_990, 5),
+            ("b", 1 << 20, 1 << 20, 1000),
+        ] {
+            map.insert_str_expiring(key, vec![0xFFu8; long], Some(u64::MAX));
+            map.set_str(key, vec![1u8; short]);
+            let mut want = vec![1u8; short];
+            want.resize(short + n, 0);
+            let (len, written) = map.append_zeros(key, n, usize::MAX).unwrap();
+            assert_eq!(len, short + n, "{key}");
+            assert_eq!(text(map.get(key)), Some(want.clone()), "{key}");
+            assert_eq!(map.expires(key), Some(u64::MAX), "{key}");
+            if key == "b" {
+                // No room yet: grown to the room an append leaves.
+                assert_eq!(spare(&map, key), room_for_append(len) - len);
+                let at = bytes_at(&map, key);
+                assert!(matches!(
+                    map.append_zeros(key, 7, usize::MAX),
+                    Ok((_, Written::InPlace))
+                ));
+                assert_eq!(bytes_at(&map, key), at);
+                want.resize(len + 7, 0);
+                assert_eq!(text(map.get(key)), Some(want), "{key}");
+            } else {
+                assert!(matches!(written, Written::InPlace), "{key}");
+            }
+        }
+        // Held, entry or bytes: copied with room, the holder unchanged.
+        let len = 1 << 20;
+        map.set_str("h", pattern(len));
+        let entry = map.get_ref("h").unwrap();
+        let (n, written) = map.append_zeros("h", 10, usize::MAX).unwrap();
+        assert!(matches!(written, Written::Replaced(_)));
+        assert_eq!(spare(&map, "h"), room_for_append(n) - n);
+        assert!(matches!(entry.value(), ValueRef::String(b) if b[..] == pattern(len)[..]));
+        drop(entry);
+        let bytes = match map.get("h") {
+            Some(ValueRef::String(b)) => b.to_shared(),
+            _ => panic!("no string"),
+        };
+        let (n, written) = map.append_zeros("h", 10, usize::MAX).unwrap();
+        assert!(matches!(written, Written::Replaced(_)));
+        assert_eq!(bytes.len(), len + 10);
+        let mut want = pattern(len);
+        want.resize(n, 0);
+        assert_eq!(text(map.get("h")), Some(want));
+        // Nothing to add; a key not there; refusals.
+        assert!(matches!(
+            map.append_zeros("h", 0, usize::MAX),
+            Ok((_, Written::InPlace))
+        ));
+        assert!(matches!(
+            map.append_zeros("new", 3, 3),
+            Ok((3, Written::New))
+        ));
+        assert_eq!(text(map.get("new")), Some(vec![0; 3]));
+        assert_eq!(
+            map.append_zeros("none", 4, 3).err(),
+            Some(AppendRefused::TooLong)
+        );
+        assert!(map.get("none").is_none());
+        assert_eq!(
+            map.append_zeros("new", 1, 3).err(),
+            Some(AppendRefused::TooLong)
+        );
+        assert_eq!(text(map.get("new")), Some(vec![0; 3]));
+        map.insert("list", KiviDBValue::List(Default::default()));
+        assert_eq!(
+            map.append_zeros("list", 1, usize::MAX).err(),
+            Some(AppendRefused::WrongType)
+        );
+    }
+
+    /// `APPEND`'s refusals write nothing; a key not there is made, an empty
+    /// append onto one that is changes nothing.
+    #[test]
+    fn append_str_refuses_and_makes_as_redis() {
+        let mut map = ShardMap::new();
+        map.insert("list", KiviDBValue::List(Default::default()));
+        assert_eq!(
+            map.append_str("list", b"x", usize::MAX).err(),
+            Some(AppendRefused::WrongType)
+        );
+        map.set_str("k", b"abc");
+        assert_eq!(
+            map.append_str("k", b"de", 4).err(),
+            Some(AppendRefused::TooLong)
+        );
+        assert_eq!(text(map.get("k")), Some(b"abc".to_vec()));
+        // Inline, its entry a block of 16 bytes: a fourth byte takes the next.
+        assert!(matches!(
+            map.append_str("k", b"d", 4),
+            Ok((4, Written::Replaced(_)))
+        ));
+        assert!(matches!(
+            map.append_str("k", b"", 4),
+            Ok((4, Written::InPlace))
+        ));
+        assert!(matches!(
+            map.append_str("new", b"", 4),
+            Ok((0, Written::New))
+        ));
+        assert_eq!(text(map.get("new")), Some(Vec::new()));
+        // A key past its time is not there.
+        map.insert_str_expiring("old", b"gone", Some(1));
+        assert!(matches!(
+            map.append_str("old", b"new", usize::MAX),
+            Ok((3, Written::Replaced(_)))
+        ));
+        assert_eq!(text(map.get("old")), Some(b"new".to_vec()));
+        assert_eq!(map.expires("old"), None);
     }
 
     #[test]
-    fn a_write_lock_reads_the_clock_only_for_a_key_with_a_time_to_live() {
+    fn a_command_sees_one_time_across_its_write_locks() {
         let shard = crate::store::ShardLock::default();
-        shard.write().insert("plain", s("1"));
-        shard
-            .write()
-            .insert_expiring("ttl", s("1"), Some(u64::MAX - 1));
+        let soon = crate::commands::helpers::now_ms() + 200;
+        shard.write().insert_expiring("k", s("100"), Some(soon));
+        let command = crate::script_clock::command();
+        // Live when the command first looked at the time: a write that
+        // follows keeps it, however long after, under this lock or another.
+        assert!(shard.write().get("k").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(shard.read().get("k").is_some());
         let mut map = shard.write();
-        assert!(map.get("plain").is_some());
-        map.insert("plain", s("2"));
-        assert_eq!(map.now.load(Ordering::Relaxed), PENDING, "no clock read");
-        assert!(map.get("ttl").is_some());
-        let t = map.now.load(Ordering::Relaxed);
-        assert!(t != PENDING && t != UNPINNED, "read once, and kept");
+        map.insert("k", s("101"));
+        assert_eq!(map.expires("k"), Some(soon));
         drop(map);
-        assert_eq!(shard.read().now.load(Ordering::Relaxed), UNPINNED);
+        drop(command);
+        assert!(shard.read().get("k").is_none());
     }
 
     #[test]
@@ -2563,7 +4346,7 @@ mod tests {
         let now = crate::commands::helpers::now_ms() + 1_000_000_000;
         let late = now + 3_600_000;
         // Made on a thread that ends, so that its slabs are nobody's.
-        let mut map = std::thread::spawn(move || {
+        let mut map = crate::cpus::spawn(move || {
             let mut map = ShardMap::new();
             for i in 0..64 {
                 map.insert_str_expiring(long(i), b"v", Some(late));
@@ -2843,6 +4626,130 @@ mod tests {
             assert_eq!(seen.get(format!("g{i}").as_bytes()), Some(&1), "g{i}");
         }
         assert!(seen.values().all(|&times| times == 1));
+    }
+
+    /// The most keys at one position of `map`: what a page may hold past
+    /// `want`, since it never splits a position.
+    fn most_at_one_position(map: &ShardMap) -> usize {
+        let mut at = vec![0usize; SCAN_POSITIONS as usize];
+        for slot in map.slots() {
+            at[slot.scan_position()] += 1;
+        }
+        at.into_iter().max().unwrap_or(0)
+    }
+
+    /// Each page deleted as soon as it is given (`SCAN` piped into `DEL`):
+    /// the keys left are then all past the cursor, far denser there than
+    /// the shard's length says. A page still holds `want` keys and those
+    /// that share the last one's position, never more, and the scan ends
+    /// with the shard empty (#884).
+    #[test]
+    fn a_scan_that_deletes_each_page_keeps_its_pages_at_want() {
+        for (want, n) in [(10, 10_000), (100, 30_000), (1000, 30_000)] {
+            let mut map = ShardMap::new();
+            for i in 0..n {
+                map.insert_str(format!("k:{i}").as_bytes(), "v");
+            }
+            let ties = most_at_one_position(&map);
+            let mut from = 0;
+            let mut pages = 0;
+            loop {
+                let mut keys = Vec::new();
+                let next = map.scan(from, want, |e| keys.push(e.key().to_vec()));
+                pages += 1;
+                assert!(
+                    keys.len() < want + ties,
+                    "a page of {} for {want}",
+                    keys.len()
+                );
+                assert!(
+                    keys.len() >= want || next == 0,
+                    "a short page of {}",
+                    keys.len()
+                );
+                for key in &keys {
+                    assert!(map.remove(key.as_slice()).is_some());
+                }
+                if next == 0 {
+                    break;
+                }
+                assert!(next > from);
+                from = next;
+            }
+            assert!(
+                map.is_empty(),
+                "{} keys left after {pages} pages",
+                map.len()
+            );
+        }
+    }
+
+    /// A shard whose keys before the middle position are gone holds none
+    /// where its length says a page's worth would be: the page reaches
+    /// further, to `want` keys, rather than coming back empty with a
+    /// position to go on from (#884).
+    #[test]
+    fn a_page_reaches_past_positions_left_empty() {
+        let mut map = ShardMap::new();
+        for i in 0..30_000 {
+            map.insert_str(format!("k:{i}").as_bytes(), "v");
+        }
+        let early: Vec<Vec<u8>> = map
+            .slots()
+            .filter(|slot| slot.scan_position() < 2048)
+            .map(|slot| slot.entry().key().to_vec())
+            .collect();
+        for key in &early {
+            assert!(map.remove(key.as_slice()).is_some());
+        }
+        let ties = most_at_one_position(&map);
+        for want in [1, 100, 1000] {
+            let mut n = 0;
+            let next = map.scan(0, want, |_| n += 1);
+            assert!(n >= want && n < want + ties, "a page of {n} for {want}");
+            assert!(next > 2048, "goes on from {next}");
+        }
+    }
+
+    /// A page that may take the rest of the shard (`want` at least its
+    /// length) takes it (#884): every key at a position from `from` on,
+    /// exactly the ones smaller pages from there give, in both tables of a
+    /// growth, and the scan of the shard ends.
+    #[test]
+    fn a_page_as_large_as_the_shard_takes_the_rest_of_it() {
+        let (mut map, n) = growing();
+        map.insert(String::from("new:0"), s("v"));
+        assert!(map.is_growing());
+        let all = map.len();
+        for from in [0u64, 1, 700, 2048, SCAN_POSITIONS - 1] {
+            let mut whole = Vec::new();
+            assert_eq!(map.scan(from, all, |e| whole.push(e.key().to_vec())), 0);
+            let mut paged = Vec::new();
+            let mut at = from;
+            loop {
+                at = map.scan(at, 7, |e| paged.push(e.key().to_vec()));
+                if at == 0 {
+                    break;
+                }
+            }
+            whole.sort();
+            paged.sort();
+            assert_eq!(whole, paged, "from {from}");
+            if from == 0 {
+                assert_eq!(whole.len(), all);
+            }
+        }
+        // A first page of a few, then the rest at once: every key once.
+        let mut seen = std::collections::HashMap::new();
+        let mut note = |e: EntryView<'_>| *seen.entry(e.key().to_vec()).or_insert(0) += 1;
+        let next = map.scan(0, 10, &mut note);
+        assert_ne!(next, 0);
+        map.step_growth(GROWTH_STEP);
+        map.insert(String::from("new:1"), s("v"));
+        assert_eq!(map.scan(next, usize::MAX, &mut note), 0);
+        for i in 0..n {
+            assert_eq!(seen.get(format!("g{i}").as_bytes()), Some(&1), "g{i}");
+        }
     }
 
     /// A full table of keys `g0`, `g1`, ... with their numbers as values,

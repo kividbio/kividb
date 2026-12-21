@@ -249,8 +249,8 @@ struct StartArgs {
 /// Parse everything after `HOTKEYS START`.
 fn parse_start(args: &[&[u8]], cluster_enabled: bool) -> Result<StartArgs, String> {
     let number = |arg: Option<&&[u8]>| -> Option<u64> {
-        arg.and_then(|a| std::str::from_utf8(a).ok())
-            .and_then(|s| s.parse().ok())
+        arg.and_then(|a| crate::commands::login::strict_integer(a))
+            .and_then(|n| u64::try_from(n).ok())
     };
     let is = |arg: &[u8], word: &str| arg.eq_ignore_ascii_case(word.as_bytes());
 

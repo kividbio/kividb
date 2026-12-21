@@ -109,6 +109,13 @@ pub fn names_a_moving_key(db: usize, name: &str, cmd: &[&[u8]]) -> bool {
     !keys.is_empty() && names_one(&MOVING.lock(), db, &keys)
 }
 
+/// Whether one of `keys`, in database `db`, is a key a `MIGRATE` is moving.
+#[cold]
+#[inline(never)]
+pub fn one_is_moving(db: usize, keys: &[&[u8]]) -> bool {
+    !keys.is_empty() && names_one(&MOVING.lock(), db, keys)
+}
+
 /// Whether a command of the transaction `queue`, in database `db`, names a
 /// key that a `MIGRATE` is moving.
 #[cold]
@@ -171,7 +178,7 @@ mod tests {
         // Another database, another key.
         assert!(!names_a_moving_key(4, "SET", &set(&["SET", "km:a", "1"])));
         assert!(!names_a_moving_key(3, "SET", &set(&["SET", "km:c", "1"])));
-        let waiter = std::thread::spawn(move || {
+        let waiter = crate::cpus::spawn(move || {
             wait_until_moved(3, "INCR", &set(&["INCR", "km:b"]));
         });
         std::thread::sleep(Duration::from_millis(50));

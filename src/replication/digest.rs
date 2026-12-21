@@ -17,6 +17,7 @@
 // which keys are stored; members of hashes and sets, whose order also
 // differs from node to node, are summed the same way.
 
+use crate::cpus::ScopeExt as _;
 use crate::store::ValueRef;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
@@ -87,8 +88,24 @@ fn stream_digest(h: &mut Xxh3, stream: &crate::types::StreamInner) {
         g.update(&(group.pel.len() as u64).to_le_bytes());
         for (id, pending) in group.pel.iter() {
             id_digest(&mut g, id);
-            bytes_digest(&mut g, pending.consumer().as_bytes());
-            g.update(&pending.delivered_at.to_le_bytes());
+            bytes_digest(&mut g, pending.shown_consumer());
+            // An entry `XNACK` released is no one's; one a consumer named
+            // "" holds is that consumer's (#833). The mark is added for the
+            // second only, so every other digest is what it was.
+            if pending.consumer().is_some_and(|c| c.as_bytes().is_empty()) {
+                g.update(&[1]);
+            }
+            // The delivery time as it is shown: 0 for an entry `XNACK`
+            // released. Its own mark (see `stream_extra::nack_time`) is
+            // from a counter of this process, so a replica or an AOF replay
+            // that applies the `XNACK` gives the entry another, and the
+            // digests of the same dataset differed (#856).
+            let delivered_at = if pending.is_released() {
+                0
+            } else {
+                pending.delivered_at
+            };
+            g.update(&delivered_at.to_le_bytes());
             g.update(&pending.delivery_count.to_le_bytes());
         }
         let consumers = group
@@ -140,14 +157,15 @@ fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) {
             h.update(b"l");
             for item in list.read().iter() {
                 h.update(&(item.len() as u64).to_le_bytes());
-                h.update(item);
+                h.update(&item);
             }
         }
         ValueRef::Hash(hash) => {
             h.update(b"h");
             let mut sum = 0u64;
             for (field, value) in hash.read().iter() {
-                sum = sum.wrapping_add(field_digest(field.as_bytes(), value, None));
+                let name = crate::hash_fields::saved_name(field);
+                sum = sum.wrapping_add(field_digest(&name, &value, None));
             }
             h.update(&sum.to_le_bytes());
         }
@@ -165,24 +183,46 @@ fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) {
             let mut sum = 0u64;
             for (field, value) in inner.fields.iter() {
                 let at = inner.expiries.get(field).copied();
-                sum = sum.wrapping_add(field_digest(field.as_bytes(), value, at));
+                let name = crate::hash_fields::saved_name(field);
+                sum = sum.wrapping_add(field_digest(&name, &value, at));
             }
             h.update(&sum.to_le_bytes());
         }
         ValueRef::Set(set) => {
             h.update(b"S");
-            let sum = set
-                .read()
-                .iter()
-                .fold(0u64, |sum, member| sum.wrapping_add(xxh3_64(member)));
+            let mut sum = 0u64;
+            set.read()
+                .for_each(|member| sum = sum.wrapping_add(xxh3_64(member)));
+            h.update(&sum.to_le_bytes());
+        }
+        // A set some of whose members have a deadline: summed as a plain set
+        // is, a member with a deadline mixed with it, in no order of their
+        // table's. A member without one adds what it adds to a plain set.
+        ValueRef::SetEx(set) => {
+            h.update(b"S");
+            let inner = set.read();
+            let mut sum = 0u64;
+            inner.members.for_each(|member| {
+                let one = match inner.deadline(member) {
+                    None => xxh3_64(member),
+                    Some(at) => {
+                        let mut both = Xxh3::new();
+                        both.update(member);
+                        both.update(b"@");
+                        both.update(&at.to_le_bytes());
+                        both.digest()
+                    }
+                };
+                sum = sum.wrapping_add(one);
+            });
             h.update(&sum.to_le_bytes());
         }
         ValueRef::SortedSet(zset) => {
             h.update(b"z");
-            for (score, member) in zset.read().by_score.keys() {
+            for (member, score) in zset.read().iter() {
                 h.update(&score.to_bits().to_le_bytes());
                 h.update(&(member.len() as u64).to_le_bytes());
-                h.update(member);
+                h.update(&member);
             }
         }
         ValueRef::Stream(stream) => {
@@ -241,7 +281,7 @@ pub fn value_hex(value: ValueRef<'_>) -> String {
 /// The fingerprint of the dataset. Call with nothing writing to it: at
 /// startup, or on a replica between syncs.
 pub fn dataset_digest(store: &crate::store::Store) -> u64 {
-    let threads = std::thread::available_parallelism()
+    let threads = crate::cpus::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
@@ -253,7 +293,7 @@ pub fn dataset_digest(store: &crate::store::Store) -> u64 {
             let handles: Vec<_> = shards
                 .chunks(per)
                 .map(|run| {
-                    scope.spawn(move || {
+                    scope.spawn_released(move || {
                         let mut sum = 0u64;
                         for shard in run {
                             for entry in crate::read_lock!(shard).entries() {
@@ -357,7 +397,7 @@ mod tests {
             for &i in &order {
                 inner
                     .fields
-                    .insert(format!("f{i}"), Arc::from(format!("v{i}").as_bytes()));
+                    .insert_bytes(&format!("f{i}"), format!("v{i}").as_bytes());
             }
             for &i in &order {
                 if let Some(&(_, at)) = ttls.iter().find(|(f, _)| *f == i) {
@@ -450,6 +490,77 @@ mod tests {
         // A pending entry's delivery time is part of it, as is each group.
         assert_ne!(a, hex("c", make(&forward, 1_000, 501)));
         assert_ne!(a, hex("d", make(&forward[..19], 1_000, 500)));
+    }
+
+    /// An entry `XNACK` released is shown with a delivery time of 0, and is
+    /// the same entry whatever internal mark its node gave it (#856): a
+    /// replica applying the `XNACK`, or an AOF replay, marks it from its own
+    /// counter. Whose it is, and when a consumer's was delivered, still count.
+    #[test]
+    fn a_released_entrys_digest_does_not_hold_its_nodes_mark() {
+        use crate::types::{ConsumerGroup, StreamId, StreamInner};
+        use std::sync::Arc;
+        let store = crate::store::new_store(1);
+        let make = |release: &dyn Fn(&mut ConsumerGroup)| {
+            let mut s = StreamInner::new();
+            for ms in 1..=3u64 {
+                s.entries
+                    .push_tail(StreamId::new(ms, 0), &[(&b"f"[..], &b"v"[..])]);
+            }
+            s.last_id = StreamId::new(3, 0);
+            s.entries_added = 3;
+            let mut g = ConsumerGroup {
+                name: "g".into(),
+                last_id: StreamId::new(3, 0),
+                entries_read: 3,
+                pel: Default::default(),
+                consumers: Default::default(),
+                active: Default::default(),
+            };
+            g.pel
+                .insert(StreamId::new(3, 0), b"c", 1_700_000_000_000, 1);
+            release(&mut g);
+            s.groups.insert("g".into(), g);
+            KiviDBValue::Stream(Arc::new(parking_lot::RwLock::new(s)))
+        };
+        let hex = |k: &str, v: KiviDBValue| {
+            let shard = crate::store::get_shard(&store[0], k);
+            crate::write_lock!(shard).insert(k, v);
+            let map = crate::read_lock!(shard);
+            value_hex(map.get(k).unwrap())
+        };
+        let released = |mark: u64| {
+            move |g: &mut ConsumerGroup| {
+                g.pel.insert_released(StreamId::new(1, 0), mark, 1);
+                g.pel.insert_released(StreamId::new(2, 0), mark + 1, 2);
+            }
+        };
+        // The same dataset, released with marks of two counters.
+        let a = hex("a", make(&released(1)));
+        assert_eq!(a, hex("b", make(&released(7_000))));
+        // What a Redis RDB gives (0) is the same too.
+        assert_eq!(a, hex("c", make(&released(0))));
+        // One consumer's own is not: its owner, its time, its count count.
+        assert_ne!(
+            a,
+            hex(
+                "d",
+                make(&|g: &mut ConsumerGroup| {
+                    g.pel.insert(StreamId::new(1, 0), b"c", 0, 1);
+                    g.pel.insert_released(StreamId::new(2, 0), 1, 2);
+                })
+            )
+        );
+        assert_ne!(
+            a,
+            hex(
+                "e",
+                make(&|g: &mut ConsumerGroup| {
+                    g.pel.insert_released(StreamId::new(1, 0), 1, 2);
+                    g.pel.insert_released(StreamId::new(2, 0), 2, 2);
+                })
+            )
+        );
     }
 
     /// A HyperLogLog's cached count is each node's own: two that differ only

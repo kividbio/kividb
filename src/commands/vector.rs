@@ -80,6 +80,21 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     if !name.starts_with("FT.") {
         return None;
     }
+    let reply = handle_ft(ctx, name)?;
+    // valkey-search names a missing index in its own words (the clients that
+    // look for `not found in database` read them); Redis's are the default.
+    if reply.starts_with(b"-SEARCH_INDEX_NOT_FOUND ")
+        && crate::commands::search::valkey_wording(ctx)
+    {
+        return Some(crate::commands::search::valkey_missing_index(
+            reply,
+            *ctx.selected_db,
+        ));
+    }
+    Some(reply)
+}
+
+fn handle_ft(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     // An index, or an alias, of another database is not there.
     for &(at, elsewhere) in index_name_positions(name, &ctx.cmd) {
         let Some(given) = ctx.cmd.get(at).copied() else {
@@ -161,12 +176,15 @@ fn ft_list(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // The selected database's indexes, not the aliases that point at them.
     // Those of every database used to be listed (#447).
     let db = *ctx.selected_db;
+    // Simple strings in every shape, as Redis and valkey-search send them:
+    // a set over RESP3, an array over RESP2.
+    let (resp, _) = crate::commands::search::search_shape(ctx);
     let items: Vec<Vec<u8>> = store
         .iter()
         .filter(|(key, def)| !crate::vector::is_alias(key, def) && def.db_index == db)
-        .map(|(key, _)| resp_bulk_str(key))
+        .map(|(key, _)| crate::commands::search::reply_name(key, true))
         .collect();
-    Some(resp_array(items))
+    Some(resp_set_for(resp, items))
 }
 
 fn ft_dropindex(ctx: &mut Ctx) -> Option<Vec<u8>> {
@@ -506,16 +524,19 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let mut newly_added_text_fields: Vec<String> = Vec::new();
     let added_filter_fields: Vec<crate::vector::SchemaField> = new_fields
         .iter()
-        .filter(|f| matches!(f.field_type, FieldType::Tag | FieldType::Numeric))
+        .filter(|f| {
+            matches!(
+                f.field_type,
+                FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. }
+            )
+        })
         .cloned()
         .collect();
     for field in &new_fields {
         match &field.field_type {
             FieldType::Vector { algo, .. } => {
                 let live = match algo {
-                    VectorAlgo::Flat => {
-                        LiveIndex::Flat(Arc::new(crate::vector::VectorIndex::new()))
-                    }
+                    VectorAlgo::Flat => LiveIndex::Flat(crate::vector::VectorIndex::new_shared()),
                     VectorAlgo::Hnsw {
                         m, ef_construction, ..
                     } => LiveIndex::Hnsw(Arc::new(crate::vector::HnswIndex::new(
@@ -534,6 +555,14 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
     }
     let kept_keys = !def.gives_ids();
     def.fields.extend(new_fields);
+    def.has_geo = def
+        .fields
+        .iter()
+        .any(|f| matches!(f.field_type, FieldType::Geo));
+    def.has_shape = def
+        .fields
+        .iter()
+        .any(|f| matches!(f.field_type, FieldType::GeoShape { .. }));
     // An index of vectors alone that is given its first TEXT, TAG or
     // NUMERIC field counts its documents by their ids from here on: each
     // is given one below, whatever was added and with SKIPINITIALSCAN too.
@@ -600,6 +629,58 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
 type Row = ahash::AHashMap<String, String>;
 
+/// The key a row of a document holds (`__key`), as the row holds it.
+fn row_key(row: &Row) -> &str {
+    row.get("__key").map_or("", String::as_str)
+}
+
+/// Rows of the documents of `def`, in the order the documents were written
+/// (as Redis gives them, by its document ids); by key where they are
+/// numbered alike, and for an index that numbers none (of vector fields
+/// only).
+fn rows_as_written(def: &crate::vector::IndexDef, rows: &mut Vec<Row>) {
+    if rows.len() < 2 {
+        return;
+    }
+    if !def.gives_ids() {
+        rows.sort_unstable_by(|a, b| row_key(a).cmp(row_key(b)));
+        return;
+    }
+    // Each row's number, and its place: sorted, then the rows moved there.
+    let mut order: Vec<(u64, u32)> = {
+        let p = def.postings.read();
+        rows.iter()
+            .enumerate()
+            .map(|(at, row)| {
+                let key = crate::commands::aggregate_pipeline::text_of(row_key(row));
+                let number = p.id(&key).map_or(u64::MAX, |id| p.written(id));
+                (number, at as u32)
+            })
+            .collect()
+    };
+    order.sort_unstable();
+    // Those numbered alike, by key.
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && order[end].0 == order[start].0 {
+            end += 1;
+        }
+        if end - start > 1 {
+            order[start..end].sort_unstable_by(|a, b| {
+                row_key(&rows[a.1 as usize]).cmp(row_key(&rows[b.1 as usize]))
+            });
+        }
+        start = end;
+    }
+    let mut taken: Vec<Option<Row>> = std::mem::take(rows).into_iter().map(Some).collect();
+    rows.extend(
+        order
+            .into_iter()
+            .filter_map(|(_, at)| taken[at as usize].take()),
+    );
+}
+
 pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
 
@@ -644,6 +725,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     };
     drop(index_store);
 
+    // Every count a clause gives is checked before a clause is stepped
+    // over or run: a count past the arguments there are is refused.
+    if let Err(e) = crate::commands::aggregate_pipeline::check(cmd, 3) {
+        return Some(resp_error(&e));
+    }
+
     // PARAMS, wherever in the command they are.
     let mut params = crate::vector::filter::Params::new();
     if let Some(at) = cmd.iter().position(|a| a.eq_ignore_ascii_case(b"PARAMS")) {
@@ -665,6 +752,23 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let mut options = crate::vector::filter::QueryOptions {
         verbatim: option("VERBATIM").is_some(),
         language: None,
+        dialect: crate::commands::search_tools::dialect_or_default(
+            option("DIALECT")
+                .and_then(value_of)
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|n| (1..=4).contains(n))
+                .unwrap_or(0),
+        ),
+        // A GEOSHAPE clause measures the shapes as the query is read: by
+        // the query's `TIMEOUT`.
+        deadline: crate::commands::search::search_deadline(
+            crate::commands::aggregate_pipeline::option_at(cmd, 3, "TIMEOUT")
+                .and_then(|at| cmd.get(at + 1))
+                .and_then(|a| std::str::from_utf8(a).ok())
+                .and_then(|s| s.parse::<u64>().ok()),
+        ),
+        skip_shapes: false,
+        shape_allowance: Default::default(),
     };
     if let Some(at) = option("LANGUAGE") {
         match value_of(at).and_then(crate::vector::stem::Language::parse) {
@@ -715,6 +819,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
     }
     let deadline = crate::commands::search::search_deadline(timeout_ms);
+    // One moment for the whole query to judge field deadlines by.
+    let clock = crate::types::QueryClock::new();
+    let now = &clock;
 
     // ── Stage 0: Collect all matching rows ────────────────────────────────────
     //
@@ -736,9 +843,98 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         })
     };
     let json = matches!(def.on, crate::vector::IndexOn::Json);
+    // The rows of hashes the query does not see the KNN field of: one past
+    // its deadline, left out of what the first read of the hash shows. The
+    // KNN below skips these, as it skipped what a second read of each hash
+    // found hidden.
+    let mut unseen: ahash::AHashSet<String> = ahash::AHashSet::new();
+    // No field has a deadline anywhere: none is past it, as `field_hidden`
+    // knew.
+    let watching = crate::field_expiry::any_watched();
+    // Steps that begin with a GROUPBY that can take a document at a time
+    // (`aggregate_pipeline::StreamGroups`): each document goes into its
+    // group as it is read, and is never a row. Not with a KNN clause or
+    // scores, which are of the rows; not in a cluster, whose masters send
+    // their rows to be grouped together; not for JSON, whose rows name
+    // fields by their schema's attribute.
+    //
+    // The NUMERIC fields of the index, by the name a row gives them: their
+    // values are numbers in a row (see `aggregate_pipeline::number_value`).
+    // A group by one, or a count of its distinct values, is by the number
+    // (1.50 is 1.5): the stream is told which fields they are.
+    let numeric: ahash::AHashSet<String> = def
+        .fields
+        .iter()
+        .filter(|f| matches!(f.field_type, FieldType::Numeric))
+        .map(|f| {
+            if json {
+                f.attribute().to_string()
+            } else {
+                f.name.clone()
+            }
+        })
+        .collect();
+    // From postings, if they narrow the filter (see `search::plan`); else
+    // every document is read.
+    let plan = crate::commands::search::plan(ctx, &def, &filter, None, now);
+    // The query's `VECTOR_RANGE` clause, if it names its distance with
+    // `$YIELD_DISTANCE_AS`: each row holds the distance it measures, as a
+    // number, under that name, for the steps (`@dist` in a REDUCE, an APPLY,
+    // a FILTER or a SORTBY), as FT.SEARCH gives it with each document.
+    let range_yield = match filter.vector_range() {
+        Some(
+            clause @ crate::vector::filter::Filter::VectorRange {
+                yield_as: Some(name),
+                ..
+            },
+        ) => Some((clause, name.clone())),
+        _ => None,
+    };
+    // A GROUPBY that takes the documents as they are read needs each one's
+    // number (its groups come out in the order of their first documents
+    // written): an index that numbers its documents. Reading every document
+    // (no postings to plan from) meets them in no order, which only a
+    // GROUPBY whose groups add up the same in any order takes.
+    let mut stream = if knn.is_none()
+        && !addscores
+        && range_yield.is_none()
+        && !json
+        && def.gives_ids()
+        && !crate::cluster::search::is_forwarded(ctx)
+        && !crate::cluster::search::coordinates(ctx)
+    {
+        crate::commands::aggregate_pipeline::StreamGroups::plan(cmd, 3)
+            .map(|stream| stream.with_numeric(&numeric))
+            .filter(|stream| plan.is_some() || stream.order_free())
+    } else {
+        None
+    };
+    // Rows the steps read in their order: in the order their documents were
+    // written. A GROUPBY that groups them as they are read, of values that
+    // add up the same in any order (`COUNT`, `MIN`, `MAX`,
+    // `COUNT_DISTINCT`), reads them in any (by id): its groups come out in
+    // the order of their first documents written all the same.
+    let in_order = !stream.as_ref().is_some_and(|stream| stream.order_free());
+    let numbered = stream.is_some();
     let mut add_row = |key: &str,
+                       number: u64,
                        inner: &crate::vector::Fields,
-                       json_doc: Option<&serde_json::Value>| {
+                       json_doc: Option<&crate::json_tree::Value>| {
+        if let Some(stream) = stream.as_mut() {
+            // What the row would hold: each field that is text, and the
+            // key as `__key` unless the hash has a field of that name.
+            stream.add(number, |name| {
+                match inner
+                    .get_bytes(name)
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                {
+                    Some(v) => Some(v),
+                    None if name == "__key" => Some(key),
+                    None => None,
+                }
+            });
+            return;
+        }
         // ── Build row ─────────────────────────────────────────────────
         // Only rows that passed the filter reach here.
         let mut row: Row = ahash::AHashMap::new();
@@ -750,37 +946,75 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             }
             row.insert(
                 "__score".to_string(),
-                crate::commands::search::number_text(score),
+                crate::commands::aggregate_pipeline::number_value(score),
             );
         }
 
         // Always include the key itself as a special field.
         // Prefixed with __ so it doesn't collide with user field names.
-        row.insert("__key".to_string(), key.to_string());
+        row.insert(
+            "__key".to_string(),
+            crate::commands::aggregate_pipeline::escaped(key).into_owned(),
+        );
+        if let Some(knn) = &knn
+            && watching
+            && !json
+            && inner.get(knn.field.as_str()).is_none()
+        {
+            unseen.insert(key.to_string());
+        }
         for (field, val) in inner.iter() {
             // Text only: a vector's bytes are not a value a row can show
             // or a pipeline can compute with.
-            let Ok(s) = std::str::from_utf8(val) else {
+            let Ok(s) = std::str::from_utf8(&val) else {
                 continue;
             };
+            // A row's names are text (`key_bytes::text_of`).
+            let field = crate::key_bytes::text_of(field);
+            let field: &str = &field;
             // A field of a JSON document goes by the name the schema
             // gives its path.
-            let shown = match def.fields.iter().find(|f| json && &f.name == field) {
+            let shown = match def.fields.iter().find(|f| json && f.name == field) {
                 Some(f) => f.attribute().to_string(),
-                None => field.clone(),
+                None => field.to_string(),
             };
-            row.insert(shown, s.to_string());
+            // A NUMERIC field's value is a number in the row, and written
+            // as Redis writes one.
+            if !numeric.is_empty()
+                && numeric.contains(&shown)
+                && let Ok(x) = s.trim().parse::<f64>()
+            {
+                row.insert(shown, crate::commands::aggregate_pipeline::number_value(x));
+                continue;
+            }
+            row.insert(
+                shown,
+                crate::commands::aggregate_pipeline::escaped(s).into_owned(),
+            );
+        }
+        if let Some((clause, name)) = &range_yield
+            && let Some(distance) = crate::vector::filter::range_distance(clause, inner)
+        {
+            row.insert(
+                name.clone(),
+                crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
+            );
         }
 
         rows.push(row);
     };
-    // From postings, if they narrow the filter (see `search::plan`); else
-    // every document, the deadline kept between runs of them (`scan_docs`).
-    let timed_out_scan = match crate::commands::search::plan(ctx, &def, &filter, None) {
+    // From postings, if they narrow the filter; else every document, the
+    // deadline kept between runs of them (`scan_docs`).
+    let mut scanned = false;
+    let timed_out_scan = match plan {
         Some(plan) => {
             let mut seen = 0u32;
-            let mut cut = false;
-            for key in crate::commands::search::keys_of(&def, &plan.ids) {
+            // Each document tried against the filter where the ids are not
+            // exactly the matches (any more: see `search::plan_keys`). In
+            // the order they were written, as Redis gives its rows.
+            let (keys, exact, mut cut) =
+                crate::commands::search::plan_keys_for(&def, &plan, in_order, deadline);
+            for (key, number) in keys {
                 if crate::commands::search::deadline_due(deadline, &mut seen) {
                     cut = true;
                     break;
@@ -788,33 +1022,58 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 if not_served(&key) {
                     continue;
                 }
-                crate::commands::search::with_doc(db_ref, &def, &key, |inner, json| {
-                    if plan.exact || crate::vector::filter::eval(&filter, inner) {
-                        add_row(&key, inner, json);
+                crate::commands::search::with_doc(db_ref, &def, &key, now, |inner, json| {
+                    if exact || crate::vector::filter::eval(&filter, inner) {
+                        add_row(&key, number, inner, json);
                     }
                 });
             }
             cut
         }
-        None => crate::commands::search::scan_docs(db_ref, deadline, |key, value| {
-            if !def.covers(&crate::key_bytes::bytes_of(key)) {
-                return;
-            }
-            if not_served(key) {
-                return;
-            }
-            let Some(inner) = crate::vector::query_doc_fields(&def.on, &def.fields, value) else {
-                return;
-            };
-            // The filter on the raw fields, before anything is turned into
-            // strings.
-            if crate::vector::filter::eval(&filter, &*inner) {
-                let json = inner.json();
-                add_row(key, &inner, json);
-            }
-        }),
+        None => {
+            scanned = true;
+            crate::commands::search::scan_docs(db_ref, deadline, |key, value| {
+                // A document the index left out (a GEO field holding no point)
+                // is not one of its rows.
+                if !def.covers(&crate::key_bytes::bytes_of(key)) || def.refusals.refused(key) {
+                    return;
+                }
+                if not_served(key) {
+                    return;
+                }
+                let Some(inner) = crate::vector::query_doc_fields(&def.on, &def.fields, value, now)
+                else {
+                    return;
+                };
+                if !crate::vector::matches_filter_doc(&def, key, &inner) {
+                    return;
+                }
+                // The filter on the raw fields, before anything is turned into
+                // strings.
+                if crate::vector::filter::eval(&filter, &*inner) {
+                    let json = inner.json();
+                    // A GROUPBY's groups go by their first documents' numbers.
+                    let number = if numbered {
+                        let p = def.postings.peek();
+                        p.id(key).map_or(u64::MAX, |id| p.written(id))
+                    } else {
+                        0
+                    };
+                    add_row(key, number, &inner, json);
+                }
+            })
+        }
     };
+    // Found in no order: put in the order they were written, if there is
+    // time for it.
     let mut timed_out = timed_out_scan;
+    if scanned && in_order {
+        if crate::commands::search::no_time_for(deadline, rows.len()) {
+            timed_out = true;
+        } else {
+            rows_as_written(&def, &mut rows);
+        }
+    }
 
     // ── A KNN clause: the nearest `k` of what the filter left ────────────────
     //
@@ -835,7 +1094,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         let candidates = rows
             .iter()
             .filter_map(|row| row.get("__key").map(String::as_str))
-            .filter(|key| !crate::commands::search::field_hidden(db_ref, key, &knn.field));
+            .filter(|key| !unseen.contains(*key));
         let (nearest, cut) = knn_filtered(live, &knn.vector, knn.k, metric, candidates, deadline);
         timed_out |= cut;
         let rank: ahash::AHashMap<String, (usize, f32)> = nearest
@@ -848,7 +1107,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             let (_, distance) = rank[&row["__key"]];
             row.insert(
                 knn.alias.clone(),
-                crate::commands::search::distance_text(distance),
+                crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
             );
         }
         rows.sort_by_key(|row| rank[&row["__key"]].0);
@@ -861,18 +1120,34 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // other master too, before any step, then `ON_TIMEOUT`.
     if crate::cluster::search::is_forwarded(ctx) {
         let flag = crate::cluster::search::wants_timeout_flag(cmd).then_some(timed_out);
-        return Some(crate::cluster::search::encode_rows(&rows, flag));
+        return Some(crate::cluster::search::encode_rows(
+            &rows,
+            flag,
+            crate::cluster::search::wants_held_numbers(cmd),
+        ));
     }
     if crate::cluster::search::coordinates(ctx) {
         let mut owned: Vec<Vec<u8>> = cmd.iter().map(|a| a.to_vec()).collect();
+        // Every master reads the query in the dialect this node does.
+        if option("DIALECT").is_none() {
+            owned.push(b"DIALECT".to_vec());
+            owned.push(options.dialect.to_string().into_bytes());
+        }
+        crate::cluster::search::ask_for_held_numbers(&mut owned);
         crate::cluster::search::ask_for_timeout_flag(&mut owned);
         match crate::cluster::search::fan_out(ctx, &owned) {
             Ok(replies) => {
+                // Each master's rows in its order: of two at the same place
+                // in theirs, the one whose key sorts first. The same order
+                // whichever node coordinates.
+                let mut placed: Vec<(usize, Row)> = rows.drain(..).enumerate().collect();
                 for reply in replies {
                     let (more, shard_timed_out) = crate::cluster::search::decode_rows(reply);
-                    rows.extend(more);
+                    placed.extend(more.into_iter().enumerate());
                     timed_out |= shard_timed_out;
                 }
+                placed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| row_key(&a.1).cmp(row_key(&b.1))));
+                rows = placed.into_iter().map(|(_, row)| row).collect();
             }
             Err(e) => return Some(resp_error(&e)),
         }
@@ -880,7 +1155,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         if let Some(knn) = &knn {
             let distance = |row: &Row| {
                 row.get(&knn.alias)
-                    .and_then(|d| d.parse::<f64>().ok())
+                    .and_then(|d| crate::commands::aggregate_pipeline::as_number(d))
                     .unwrap_or(f64::INFINITY)
             };
             rows.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
@@ -894,7 +1169,25 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // ── Parse and execute pipeline clauses ────────────────────────────────────
     // To the same deadline: GROUPBY, APPLY, FILTER and SORTBY over a large
     // scan cost as much as the scan.
-    let (rows, cut) = crate::commands::aggregate_pipeline::run_within(rows, cmd, 3, deadline);
+    let (rows, cut, groups) = match stream {
+        // The GROUPBY ran with the scan: its groups go on to the steps
+        // after it, which stop at the deadline as they do after grouped rows.
+        // A scan cut short is reported through `timed_out` below.
+        Some(stream) => {
+            let end = stream.end();
+            let grouped = stream.finish();
+            let n = grouped.len();
+            crate::commands::aggregate_pipeline::run_from(
+                grouped,
+                cmd,
+                end,
+                deadline,
+                false,
+                Some(n),
+            )
+        }
+        None => crate::commands::aggregate_pipeline::run_counted(rows, cmd, 3, deadline),
+    };
     timed_out |= cut;
     if cut && crate::commands::search::on_timeout_fails() {
         return Some(resp_error("Timeout limit was reached"));
@@ -920,14 +1213,33 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             })
             .unwrap_or_default()
     };
-    let count = |i: usize| -> usize { word(i).parse::<usize>().unwrap_or(0) };
+    // `i + 2 + count(i + 1)`, no further than the end of the command.
+    let clause_end = |i: usize| -> usize {
+        (i + 2)
+            .saturating_add(word(i + 1).parse::<usize>().unwrap_or(0))
+            .min(cmd.len())
+    };
     let mut everything = false;
     let mut grouped = false;
+    // After a GROUPBY, the order of a group's columns: the properties it
+    // groups by, its reducers' names, then what APPLY made after it.
+    let mut group_order: Vec<String> = Vec::new();
     // (the row's field, the name to show it under). `ADDSCORES` shows the
     // score first in every row, whatever else is asked for, as Redis does:
     // it showed only when a `SORTBY` or `LOAD` named it, and a plain
     // `ADDSCORES` gave empty rows (#234).
     let mut shown: Vec<(String, String)> = Vec::new();
+    // The distances the query yields, a `KNN` clause's (`AS d`) and a
+    // `VECTOR_RANGE` clause's (`$YIELD_DISTANCE_AS`), come first in a
+    // document's row, before the score, as in Redis.
+    let yielded: Vec<String> = knn
+        .iter()
+        .map(|knn| knn.alias.clone())
+        .chain(range_yield.iter().map(|(_, name)| name.clone()))
+        .collect();
+    for name in &yielded {
+        shown.push((name.clone(), name.clone()));
+    }
     if addscores {
         shown.push(("__score".to_string(), "__score".to_string()));
     }
@@ -939,7 +1251,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 i += 2;
             }
             "LOAD" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 let mut at = i + 2;
                 while at < end {
                     let field = name(at);
@@ -955,6 +1267,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             }
             "GROUPBY" => {
                 grouped = true;
+                group_order = crate::commands::aggregate_pipeline::group_columns(cmd, i);
                 i += 1;
             }
             "APPLY" => {
@@ -965,11 +1278,14 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                         .map(|a| String::from_utf8_lossy(a).into_owned())
                         .unwrap_or_default()
                 };
+                if grouped {
+                    group_order.push(label.clone());
+                }
                 shown.push((label.clone(), label));
                 i += 2;
             }
             "SORTBY" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 for arg in &cmd[(i + 2).min(end)..end] {
                     if let Some(field) = arg.strip_prefix(b"@") {
                         let field = String::from_utf8_lossy(field).into_owned();
@@ -984,28 +1300,59 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     let rows_out: Vec<crate::commands::search_tools::ShownRow> = rows
         .into_iter()
-        .map(|row| {
-            let mut pairs: Vec<(String, String)> = Vec::new();
+        .map(|mut row| {
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(row.len());
             if everything || grouped {
-                // A group is not a document, and has no score.
-                if let Some(score) = row.get("__score").filter(|_| addscores && !grouped) {
-                    pairs.push(("__score".to_string(), score.clone()));
+                // A group is not a document: it has no score, and what it
+                // holds of a distance is what it groups or reduces.
+                let first: &[String] = if grouped { &[] } else { &yielded };
+                // What is shown is moved out of the row, not copied.
+                for name in first {
+                    if let Some(pair) = row.remove_entry(name) {
+                        pairs.push(pair);
+                    } else if let Some(pair) = pairs.iter().find(|p| &p.0 == name).cloned() {
+                        // A name asked for twice is shown twice.
+                        pairs.push(pair);
+                    }
                 }
-                let mut fields: Vec<(&String, &String)> =
-                    row.iter().filter(|(k, _)| !k.starts_with("__")).collect();
-                fields.sort();
-                for (k, v) in fields {
-                    pairs.push((k.clone(), v.clone()));
+                if addscores && !grouped {
+                    if let Some(score) = row.remove("__score") {
+                        pairs.push(("__score".to_string(), score));
+                    } else if let Some(pair) = pairs.iter().find(|p| p.0 == "__score").cloned() {
+                        // A distance yielded under this name is shown here too.
+                        pairs.push(pair);
+                    }
                 }
+                let mut fields: Vec<(String, String)> = row
+                    .into_iter()
+                    .filter(|(k, _)| !k.starts_with("__"))
+                    .collect();
+                let place = |k: &String| group_order.iter().position(|c| c == k);
+                fields.sort_by(|(a, _), (b, _)| {
+                    (place(a).unwrap_or(usize::MAX), a).cmp(&(place(b).unwrap_or(usize::MAX), b))
+                });
+                pairs.extend(fields);
             } else {
                 let mut seen: Vec<&str> = Vec::new();
-                for (field, label) in &shown {
+                for (at, (field, label)) in shown.iter().enumerate() {
                     if seen.contains(&label.as_str()) {
                         continue;
                     }
-                    if let Some(value) = row.get(field) {
+                    // A field shown once is moved out of the row, one shown
+                    // under more than one name is copied.
+                    let again = shown[at + 1..].iter().any(|(f, _)| f == field);
+                    if again {
+                        if let Some(value) = row.get(field) {
+                            seen.push(label);
+                            pairs.push((label.clone(), value.clone()));
+                        }
+                    } else if let Some((key, value)) = row.remove_entry(field) {
                         seen.push(label);
-                        pairs.push((label.clone(), value.clone()));
+                        if key == *label {
+                            pairs.push((key, value));
+                        } else {
+                            pairs.push((label.clone(), value));
+                        }
                     }
                 }
             }
@@ -1013,38 +1360,30 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         })
         .collect();
 
-    // `WITHCURSOR`: the first rows now, the rest as they are asked for.
+    // `WITHCURSOR`: the first rows now, the rest as they are asked for. The
+    // first chunk of a grouped aggregation reports its groups; a sorted one
+    // with no `GROUPBY` reports the rows of the chunk.
     if let Some((count, max_idle)) = cursor {
+        let groups = groups.filter(|_| grouped);
         return Some(crate::commands::search_tools::open_cursor(
-            ctx.resp,
+            crate::commands::search::search_shape(ctx),
             &index_name,
             rows_out,
             count,
             max_idle,
             timed_out,
+            groups,
         ));
     }
+    // A grouped aggregation reports how many groups there were, and a sorted
+    // one how many rows reached the sort, not how many are on this page; any
+    // other reports the page.
+    let total = groups.unwrap_or(rows_out.len());
+    let (resp, valkey) = crate::commands::search::search_shape(ctx);
     Some(crate::commands::search_tools::rows_reply(
-        ctx.resp,
-        rows_out.len(),
-        &rows_out,
-        timed_out,
+        resp, valkey, total, &rows_out, timed_out,
     ))
 }
-// ── format_f64 ────────────────────────────────────────────────────────────────
-//
-// Format a float for aggregate output.
-// Integers display without decimal point; floats show up to 6 sig digits.
-// This matches Redis's behaviour for numeric aggregate results.
-
-pub(crate) fn format_f64(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{:.6}", v)
-    }
-}
-
 // ── FT.TAGVALS ────────────────────────────────────────────────────────────────
 //
 // FT.TAGVALS index field_name
@@ -1133,7 +1472,7 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 continue;
             };
             let Some(s) = inner
-                .get(&stored_as)
+                .get_bytes(&stored_as)
                 .and_then(|v| std::str::from_utf8(v).ok())
             else {
                 continue;
@@ -1170,7 +1509,9 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
     values.sort_unstable();
 
     let items: Vec<Vec<u8>> = values.iter().map(|v| resp_bulk_str(v)).collect();
-    Some(resp_array(items))
+    // A set over RESP3, as Redis sends it, in every `search-resp3-reply`.
+    let resp = crate::commands::search::search_resp(ctx);
+    Some(resp_set_for(resp, items))
 }
 
 // ── FT.SYNUPDATE ─────────────────────────────────────────────────────────────
@@ -1285,8 +1626,11 @@ fn ft_syndump(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
     };
 
+    // A map of each term to its groups over RESP3, as Redis sends it, in
+    // every `search-resp3-reply`.
+    let resp = crate::commands::search::search_resp(ctx);
     if def.synonyms.is_empty() {
-        return Some(resp_array(vec![]));
+        return Some(resp_map_for(resp, vec![]));
     }
 
     // Invert: group_id → [term] becomes term → [group_id]
@@ -1313,7 +1657,7 @@ fn ft_syndump(ctx: &mut Ctx) -> Option<Vec<u8>> {
         out.push(resp_array(group_items));
     }
 
-    Some(resp_array(out))
+    Some(resp_map_for(resp, out))
 }
 
 // ── FT.SPELLCHECK ─────────────────────────────────────────────────────────────
@@ -1509,7 +1853,7 @@ fn ft_spellcheck(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // A suggestion's score is the share of the index's documents that hold
     // it (`spell_check.c`), best first, written as Redis writes a double; a
     // word only in an INCLUDE dictionary scores 0.
-    let resp3 = ctx.resp == 3;
+    let resp3 = crate::commands::handler::effective_resp_for_reply(ctx) == 3;
     let score = |docs: usize| -> Vec<u8> {
         let digits = crate::commands::helpers::format_score(docs as f64 / total_docs);
         if resp3 {
@@ -1575,28 +1919,127 @@ fn ft_spellcheck(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
 // ── Helpers for filtered search ──────────────────────────────────────────────
 
-/// The nearest `k` an index search finds, less the documents whose `field`
-/// a query is not to see ([`crate::commands::search::field_hidden`]).
-/// `search(n)` is the nearest `n`; while hits were left out and the search
-/// found all it was asked for, it is asked for more.
+/// [`nearest_shown`] asks an HNSW search for at most one vector in this
+/// many; past that it measures every vector instead. An HNSW search for that
+/// many costs about what measuring every vector does.
+pub(crate) const SEARCH_SHARE: usize = 16;
+
+/// The nearest `k` an index search finds, less the hits a query leaves out
+/// ([`crate::commands::search::hit_left_out`]: a document past its `field`'s
+/// deadline, or one deleted or written over whose vector is still in the
+/// index), nearest first, and whether `deadline` passed first.
+///
+/// `search(n)` is the nearest `n`. While hits were left out and the search
+/// found all it was asked for, an HNSW search is asked for more, at least
+/// twice as many each round, up to one [`SEARCH_SHARE`]th of the index. Then
+/// (on a FLAT index, after the first search: each of its searches measures
+/// every vector) every vector of `live` is measured, exactly, keeping the
+/// nearest twice as many as the search would have been asked for next, and
+/// four times as many again each pass, until `k` of them are shown. The
+/// search used to be asked for more until it was asked for the whole index
+/// (an HNSW search with as many candidates), past the query's `TIMEOUT`.
+///
+/// Cut short by the deadline, it is the shown ones found so far, nearest
+/// first.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn nearest_shown(
     db: &crate::store::Db,
+    on: &crate::vector::IndexOn,
     field: &str,
     k: usize,
+    now: &crate::types::QueryClock,
+    deadline: Option<std::time::Instant>,
+    live: &LiveIndex,
+    query: &[f32],
+    metric: &crate::vector::DistanceMetric,
+    search: impl FnMut(usize) -> Vec<crate::vector::KnnResult>,
+) -> (Vec<crate::vector::KnnResult>, bool) {
+    // How many more an index search may be asked for: none on FLAT; on HNSW
+    // a share of the index, read only once a search has left hits out.
+    let room = || match live {
+        LiveIndex::Flat(_) => 0,
+        LiveIndex::Hnsw(idx) => idx.live_count.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    let measure = |n: usize| {
+        let mut scorer = FilteredKnn::new(live, query, n, metric);
+        let cut = scorer.offer_every(deadline);
+        (scorer.nearest(), cut)
+    };
+    shown_of(k, room, deadline, search, measure, |key| {
+        crate::commands::search::hit_left_out(db, on, key, field, now)
+    })
+}
+
+/// [`nearest_shown`], with the search asked for at most `room()` /
+/// [`SEARCH_SHARE`], the exact nearest `n` of every vector, nearest first,
+/// as `measure(n)`, and what is hidden as `hidden`. The first search reads
+/// no clock (a query with nothing hidden is that search alone); every round
+/// and pass after it reads it once before it starts, and a pass every
+/// [`DEADLINE_EVERY`] documents it looks at.
+///
+/// [`DEADLINE_EVERY`]: crate::commands::search::DEADLINE_EVERY
+fn shown_of(
+    k: usize,
+    room: impl Fn() -> usize,
+    deadline: Option<std::time::Instant>,
     mut search: impl FnMut(usize) -> Vec<crate::vector::KnnResult>,
-) -> Vec<crate::vector::KnnResult> {
+    mut measure: impl FnMut(usize) -> (Vec<crate::vector::KnnResult>, bool),
+    hidden: impl Fn(&str) -> bool,
+) -> (Vec<crate::vector::KnnResult>, bool) {
+    use crate::commands::search::{deadline_due, past_deadline};
     let mut want = k;
     loop {
         let mut found = search(want);
         let all = found.len() >= want;
         let before = found.len();
-        found.retain(|hit| !crate::commands::search::field_hidden(db, &hit.key, field));
-        let hidden = before - found.len();
-        if hidden == 0 || found.len() >= k || !all {
+        found.retain(|hit| !hidden(&hit.key));
+        let left_out = before - found.len();
+        if left_out == 0 || found.len() >= k || !all {
             found.truncate(k);
-            return found;
+            return (found, false);
         }
-        want = want.saturating_add(hidden.max(want));
+        want = want.saturating_add(left_out.max(want));
+        if past_deadline(deadline) {
+            return (found, true);
+        }
+        if want.saturating_mul(SEARCH_SHARE) > room() {
+            break;
+        }
+    }
+    // A pass measures again what the last one did: a write between them can
+    // change their order, so each key is judged once, by key, not by place.
+    let mut judged = ahash::AHashSet::new();
+    let (mut shown, mut seen) = (Vec::new(), 0u32);
+    let mut keep = want.saturating_mul(2);
+    loop {
+        let (measured, cut) = measure(keep);
+        let had = measured.len();
+        for hit in measured {
+            if judged.contains(hit.key.as_str()) {
+                continue;
+            }
+            if deadline_due(deadline, &mut seen) {
+                shown.sort_by(|a: &crate::vector::KnnResult, b| a.score.total_cmp(&b.score));
+                return (shown, true);
+            }
+            judged.insert(hit.key.clone());
+            if !hidden(&hit.key) {
+                shown.push(hit);
+                if shown.len() >= k {
+                    break;
+                }
+            }
+        }
+        // Nearest first, though a write may have moved a hit between passes.
+        shown.sort_by(|a, b| a.score.total_cmp(&b.score));
+        if shown.len() >= k || cut || had < keep {
+            shown.truncate(k);
+            return (shown, cut);
+        }
+        keep = keep.saturating_mul(4);
+        if past_deadline(deadline) {
+            return (shown, true);
+        }
     }
 }
 
@@ -1616,6 +2059,8 @@ pub(crate) struct FilteredKnn<'a> {
     live: &'a LiveIndex,
     query: crate::vector::PreparedQuery<'a>,
     best: Best,
+    /// The nearest of a FLAT index, from [`FilteredKnn::offer_every`].
+    found: Option<Vec<crate::vector::KnnResult>>,
 }
 
 impl<'a> FilteredKnn<'a> {
@@ -1629,6 +2074,7 @@ impl<'a> FilteredKnn<'a> {
             live,
             query: crate::vector::PreparedQuery::new(metric, query),
             best: Best::new(k),
+            found: None,
         }
     }
 
@@ -1638,13 +2084,21 @@ impl<'a> FilteredKnn<'a> {
         let dim = self.query.vector().len();
         let distance = match self.live {
             LiveIndex::Flat(idx) => {
-                let vectors = idx.vectors.read();
-                match vectors.get(key) {
-                    Some(v) if v.len() == dim => self.query.to_raw(v),
+                match idx.with_vector(key, |v| (v.len() == dim).then(|| self.query.to_raw(v))) {
+                    Some(Some(d)) => d,
                     _ => return,
                 }
             }
             LiveIndex::Hnsw(idx) => {
+                // A vector waiting to be linked is the key's latest.
+                if let Some(d) = idx.backlog.with_waiting(key, |w| {
+                    (w.vector.len() == dim).then(|| self.query.to_unit(&w.vector))
+                }) {
+                    if let Some(d) = d {
+                        self.best.offer(d, key);
+                    }
+                    return;
+                }
                 let Some(id) = idx.key_to_id.read().get(key).copied() else {
                     return;
                 };
@@ -1658,9 +2112,72 @@ impl<'a> FilteredKnn<'a> {
         self.best.offer(distance, key);
     }
 
+    /// Measure every vector the index holds, each key's latest (on HNSW, a
+    /// vector waiting to be linked in place of the graph's), until
+    /// `deadline` has passed (the clock read every [`DEADLINE_EVERY`]
+    /// vectors): then true.
+    ///
+    /// The index's locks are held for the whole walk, so the caller must not
+    /// hold a shard's lock (see [`FilteredKnn`]).
+    ///
+    /// [`DEADLINE_EVERY`]: crate::commands::search::DEADLINE_EVERY
+    pub(crate) fn offer_every(&mut self, deadline: Option<std::time::Instant>) -> bool {
+        let dim = self.query.vector().len();
+        let mut seen = 0u32;
+        match self.live {
+            LiveIndex::Flat(idx) => {
+                // The blocks in order, the lock let go between runs.
+                let (found, cut) = idx.nearest(&self.query, self.best.k, deadline);
+                self.found = Some(found);
+                return cut;
+            }
+            LiveIndex::Hnsw(idx) => {
+                // A vector waiting to be linked is the key's latest: it is
+                // measured as it waits, and what the graph holds for its key
+                // is left out. Taken before the graph's locks, and the
+                // backlog not held while the graph is walked (see
+                // `Backlog::snapshot`).
+                let waiting = idx.backlog.snapshot();
+                let mut measured: ahash::AHashSet<&str> =
+                    ahash::AHashSet::with_capacity(waiting.len());
+                for (key, vector, _) in &waiting {
+                    if crate::commands::search::deadline_due(deadline, &mut seen) {
+                        return true;
+                    }
+                    measured.insert(&**key);
+                    if vector.len() == dim {
+                        self.best.offer(self.query.to_unit(vector), key);
+                    }
+                }
+                // `nodes` before `key_to_id`, as the graph search and
+                // `hnsw_insert` take them: the other way round, a query and
+                // an insert can each hold one and wait for the other.
+                let nodes = idx.nodes.read();
+                let ids = idx.key_to_id.read();
+                for (key, &id) in ids.iter() {
+                    if crate::commands::search::deadline_due(deadline, &mut seen) {
+                        return true;
+                    }
+                    if measured.contains(&**key) {
+                        continue;
+                    }
+                    if let Some(v) = idx.vector_of(&nodes, id, key)
+                        && v.len() == dim
+                    {
+                        self.best.offer(self.query.to_unit(v), key);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// The nearest, nearest first.
     pub(crate) fn nearest(self) -> Vec<crate::vector::KnnResult> {
-        self.best.into_sorted()
+        match self.found {
+            Some(found) => found,
+            None => self.best.into_sorted(),
+        }
     }
 }
 
@@ -1692,7 +2209,7 @@ impl Ord for Far {
 }
 
 impl Best {
-    fn new(k: usize) -> Self {
+    pub(crate) fn new(k: usize) -> Self {
         Self {
             k,
             heap: std::collections::BinaryHeap::with_capacity(k.min(4096) + 1),
@@ -1700,7 +2217,7 @@ impl Best {
     }
 
     #[inline]
-    fn offer(&mut self, distance: f32, key: &str) {
+    pub(crate) fn offer(&mut self, distance: f32, key: &str) {
         if self.heap.len() < self.k {
             self.heap.push(Far(distance, key.to_string()));
         } else if let Some(mut top) = self.heap.peek_mut()
@@ -1713,7 +2230,15 @@ impl Best {
         }
     }
 
-    fn into_sorted(self) -> Vec<crate::vector::KnnResult> {
+    #[inline]
+    pub(crate) fn kth(&self) -> Option<f32> {
+        if self.k == 0 || self.heap.len() < self.k {
+            return None;
+        }
+        self.heap.peek().map(|top| top.0)
+    }
+
+    pub(crate) fn into_sorted(self) -> Vec<crate::vector::KnnResult> {
         self.heap
             .into_sorted_vec()
             .into_iter()
@@ -1772,12 +2297,15 @@ pub(crate) fn knn_planned(
     knn: &crate::vector::filter::Knn,
     field: &crate::vector::SchemaField,
     deadline: Option<std::time::Instant>,
+    now: &crate::types::QueryClock,
 ) -> Option<(Vec<crate::vector::KnnResult>, bool)> {
     let FieldType::Vector { metric, algo, .. } = &field.field_type else {
         return None;
     };
     let live = def.indexes.get(&knn.field)?;
-    let mut plan = crate::commands::search::plan(ctx, def, filter, only)?;
+    let mut plan = crate::commands::search::plan(ctx, def, filter, only, now)?;
+    #[cfg(test)]
+    crate::test_hooks::at("knn_planned: planned");
     if !plan.exact {
         return None;
     }
@@ -1785,7 +2313,7 @@ pub(crate) fn knn_planned(
         .ef_runtime
         .unwrap_or(match algo {
             VectorAlgo::Hnsw { ef_runtime, .. } => *ef_runtime,
-            VectorAlgo::Flat => knn.k * 2,
+            VectorAlgo::Flat => knn.k.saturating_mul(2),
         })
         .max(knn.k)
         .max(50);
@@ -1810,15 +2338,33 @@ pub(crate) fn knn_planned(
         // query's plan, not out of the index.
         let hidden: Vec<String> = nearest
             .iter()
-            .filter(|r| crate::commands::search::field_hidden(db, &r.key, &knn.field))
+            .filter(|r| crate::commands::search::field_hidden(db, &r.key, &knn.field, now))
             .map(|r| r.key.clone())
             .collect();
-        if (gone.is_empty() && hidden.is_empty()) || cut {
+        // Ids given back while the query ran may have been given out again,
+        // to documents the filter was not worked out for: then each hit is
+        // tried against the filter on its own document, and one that does
+        // not match is left out of the plan. Otherwise this is one compare.
+        let others: Vec<String> = if def.postings.peek().given_back() == plan.given_back {
+            Vec::new()
+        } else {
+            nearest
+                .iter()
+                .filter(|r| {
+                    only.is_some_and(|only| !only.contains(&r.key))
+                        || crate::commands::search::with_doc(db, def, &r.key, now, |fields, _| {
+                            crate::vector::filter::eval(filter, fields)
+                        }) == Some(false)
+                })
+                .map(|r| r.key.clone())
+                .collect()
+        };
+        if (gone.is_empty() && hidden.is_empty() && others.is_empty()) || cut {
             let mut nearest = nearest;
-            nearest.retain(|r| !hidden.contains(&r.key));
+            nearest.retain(|r| !hidden.contains(&r.key) && !others.contains(&r.key));
             return Some((nearest, cut));
         }
-        for key in &hidden {
+        for key in hidden.iter().chain(&others) {
             if let Some(id) = def.postings.peek().id(key) {
                 plan.ids.unset(id);
             }
@@ -1864,6 +2410,15 @@ fn knn_among(
                 n
             };
             let prepared = crate::vector::PreparedQuery::new(metric, &knn.vector);
+            // The graph tests every node it reaches against the set: a
+            // list of ids is made a bitmap once, a bit test each.
+            let bitmap;
+            let ids = if ids.is_list() {
+                bitmap = ids.to_bitmap();
+                &bitmap
+            } else {
+                ids
+            };
             let mut admit = |node: &crate::vector::HnswNode| {
                 let mut doc = node.doc.load(Relaxed);
                 if doc == crate::vector::postings::NO_DOC {
@@ -1899,7 +2454,7 @@ fn knn_among(
 }
 
 /// The nearest `knn.k` of the documents `ids`, each measured.
-fn knn_measured(
+pub(crate) fn knn_measured(
     def: &crate::vector::IndexDef,
     ids: &crate::vector::postings::Bits,
     knn: &crate::vector::filter::Knn,
@@ -1907,8 +2462,16 @@ fn knn_measured(
     metric: &crate::vector::DistanceMetric,
     deadline: Option<std::time::Instant>,
 ) -> (Vec<crate::vector::KnnResult>, bool) {
-    let keys = crate::commands::search::keys_of(def, ids);
     let query = crate::vector::PreparedQuery::new(metric, &knn.vector);
+    let graph = match live {
+        // From each id to its slot, in the order of the ids, as the keys
+        // were before: see `vector::flat`.
+        LiveIndex::Flat(idx) => {
+            return idx.nearest_of_docs(&query, knn.k, ids, &def.postings, deadline);
+        }
+        LiveIndex::Hnsw(graph) => graph,
+    };
+    let keys = crate::commands::search::keys_of(def, ids);
     let dim = knn.vector.len();
     let mut best = Best::new(knn.k);
     // The index's locks are let go between runs, for writers.
@@ -1919,35 +2482,35 @@ fn knn_measured(
             cut = true;
             break;
         }
-        match live {
-            LiveIndex::Flat(idx) => {
-                let vectors = idx.vectors.read();
-                for key in run {
-                    if let Some(v) = vectors.get(&**key)
-                        && v.len() == dim
-                    {
-                        best.offer(query.to_raw(v), key);
+        // A vector waiting to be linked is the key's latest: it is measured
+        // where it waits, and the graph not asked.
+        let mut run: Vec<&Arc<str>> = run.iter().collect();
+        if !graph.backlog.is_empty() {
+            let waiting = graph.backlog.read();
+            run.retain(|key| match waiting.get(&***key) {
+                Some(w) => {
+                    if w.vector.len() == dim {
+                        best.offer(query.to_unit(&w.vector), key);
                     }
+                    false
                 }
-            }
-            LiveIndex::Hnsw(graph) => {
-                // The two locks one after the other, never together: an
-                // insert takes the ids' for writing while it holds the
-                // nodes'.
-                let found: Vec<(usize, &Arc<str>)> = {
-                    let key_to_id = graph.key_to_id.read();
-                    run.iter()
-                        .filter_map(|key| key_to_id.get(&**key).map(|&id| (id, key)))
-                        .collect()
-                };
-                let nodes = graph.nodes.read();
-                for (id, key) in found {
-                    if let Some(v) = graph.vector_of(&nodes, id, key)
-                        && v.len() == dim
-                    {
-                        best.offer(query.to_unit(v), key);
-                    }
-                }
+                None => true,
+            });
+        }
+        // The two locks one after the other, never together: an insert
+        // takes the ids' for writing while it holds the nodes'.
+        let found: Vec<(usize, &Arc<str>)> = {
+            let key_to_id = graph.key_to_id.read();
+            run.into_iter()
+                .filter_map(|key| key_to_id.get(&**key).map(|&id| (id, key)))
+                .collect()
+        };
+        let nodes = graph.nodes.read();
+        for (id, key) in found {
+            if let Some(v) = graph.vector_of(&nodes, id, key)
+                && v.len() == dim
+            {
+                best.offer(query.to_unit(v), key);
             }
         }
     }
@@ -2060,11 +2623,17 @@ fn backfill_new_vector_fields(ctx: &Ctx, index_name: &str, new_field_names: &[St
     // a search of the new field finds them from here on.
     let keeps_keys = !def.gives_ids();
     crate::vector::walk_documents(&ctx.store[def.db_index], &def, |key, inner| {
+        // A document the index left out stays out.
+        if def.refusals.refused(key) || !crate::vector::matches_filter_doc(&def, key, &inner) {
+            return;
+        }
         if keeps_keys {
             def.docs.add(key);
         }
+        // The id a FLAT index records for the document's slot.
+        let mut doc = None;
         for w in &work {
-            let raw_bytes = match inner.get(&w.name) {
+            let raw_bytes = match inner.get_bytes(&w.name) {
                 Some(b) => b,
                 None => continue,
             };
@@ -2073,7 +2642,19 @@ fn backfill_new_vector_fields(ctx: &Ctx, index_name: &str, new_field_names: &[St
             };
 
             match &w.live {
-                LiveIndex::Flat(idx) => idx.insert(key.to_string(), vec),
+                LiveIndex::Flat(idx) => {
+                    let doc = *doc.get_or_insert_with(|| {
+                        if keeps_keys {
+                            crate::vector::postings::NO_DOC
+                        } else {
+                            def.postings
+                                .peek()
+                                .id(key)
+                                .unwrap_or(crate::vector::postings::NO_DOC)
+                        }
+                    });
+                    idx.insert_doc(key, &vec, doc);
+                }
                 LiveIndex::Hnsw(idx) => {
                     crate::vector::hnsw_insert(idx, key.to_string(), vec, &w.metric);
                 }
@@ -2490,6 +3071,390 @@ mod filtered_knn_tests {
                     assert!(got.windows(2).all(|w| w[0].score <= w[1].score));
                 }
             }
+        }
+    }
+
+    /// Every vector of the index measured: the exact order of them all,
+    /// from a FLAT index and an HNSW graph; past the deadline, it says so.
+    #[test]
+    fn every_vector_measured_is_the_exact_order_of_the_index() {
+        use crate::vector::{DistanceMetric, HnswIndex, VectorIndex};
+        let dim = 37;
+        let data: Vec<(String, Vec<f32>)> = (0..3000)
+            .map(|i| (format!("doc:{i}"), vector(dim, i as u64 + 1)))
+            .collect();
+        let all: Vec<&str> = data.iter().map(|(k, _)| k.as_str()).collect();
+        for metric in [DistanceMetric::Cosine, DistanceMetric::L2] {
+            let flat = Arc::new(VectorIndex::new());
+            let graph = Arc::new(HnswIndex::new(16, 64));
+            for (key, v) in &data {
+                flat.insert(key.clone(), v.clone());
+                crate::vector::hnsw_insert(&graph, key.clone(), v.clone(), &metric);
+            }
+            let q = vector(dim, 9_999);
+            let want = exact(&data, &all, &q, all.len(), &metric);
+            for live in [
+                LiveIndex::Flat(flat.clone()),
+                LiveIndex::Hnsw(graph.clone()),
+            ] {
+                let mut scorer = FilteredKnn::new(&live, &q, usize::MAX, &metric);
+                assert!(!scorer.offer_every(None));
+                let got = scorer.nearest();
+                assert_eq!(got.len(), want.len(), "{metric:?}");
+                assert!(got.windows(2).all(|w| w[0].score <= w[1].score));
+                let got_keys: Vec<&str> = got.iter().map(|r| r.key.as_str()).collect();
+                assert_eq!(
+                    got_keys[..10],
+                    want[..10].iter().map(String::as_str).collect::<Vec<_>>()[..],
+                    "{metric:?}"
+                );
+
+                let past = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+                let mut scorer = FilteredKnn::new(&live, &q, usize::MAX, &metric);
+                assert!(scorer.offer_every(past));
+                assert!(scorer.nearest().len() < all.len());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod nearest_shown_tests {
+    use super::*;
+    use crate::vector::KnnResult;
+    use std::time::{Duration, Instant};
+
+    /// `n` hits `d:0` .. at distance 0, 1, ...: the nearest `want` of them.
+    fn index(n: usize) -> impl Fn(usize) -> Vec<KnnResult> {
+        move |want| {
+            (0..want.min(n))
+                .map(|i| KnnResult {
+                    key: format!("d:{i}"),
+                    score: i as f32,
+                })
+                .collect()
+        }
+    }
+
+    fn key_number(key: &str) -> usize {
+        key[2..].parse().unwrap()
+    }
+
+    fn keys(found: &[KnnResult]) -> Vec<usize> {
+        found.iter().map(|hit| key_number(&hit.key)).collect()
+    }
+
+    /// `shown_of` over `index(n)` with `room` (n: HNSW, 0: FLAT), each pass
+    /// taking `pass` -> (what it returned, the sizes the search was asked
+    /// for, the passes made).
+    fn run(
+        n: usize,
+        room: usize,
+        k: usize,
+        deadline: Option<Instant>,
+        pass: Duration,
+        hidden: impl Fn(&str) -> bool,
+    ) -> ((Vec<usize>, bool), Vec<usize>, usize) {
+        let search = index(n);
+        let mut asked = Vec::new();
+        let mut passes = 0;
+        let (found, cut) = shown_of(
+            k,
+            || room,
+            deadline,
+            |want| {
+                asked.push(want);
+                search(want)
+            },
+            |keep| {
+                passes += 1;
+                std::thread::sleep(pass);
+                (search(keep.min(n)), false)
+            },
+            hidden,
+        );
+        ((keys(&found), cut), asked, passes)
+    }
+
+    const NONE: Duration = Duration::ZERO;
+
+    /// Nothing hidden: one search, of `k`, as before, on either index.
+    #[test]
+    fn nothing_hidden_is_one_search() {
+        for room in [1000, 0] {
+            let (found, asked, passes) = run(1000, room, 10, None, NONE, |_| false);
+            assert_eq!(found, ((0..10).collect(), false));
+            assert_eq!(asked, [10]);
+            assert_eq!(passes, 0);
+        }
+    }
+
+    /// A few of the nearest hidden on HNSW: more asked for, and the nearest
+    /// `k` shown, nearest first.
+    #[test]
+    fn a_few_hidden_are_made_up_for() {
+        let (found, asked, passes) = run(1000, 1000, 10, None, NONE, |key| {
+            key_number(key).is_multiple_of(3)
+        });
+        let want: Vec<usize> = (0..100usize)
+            .filter(|i| !i.is_multiple_of(3))
+            .take(10)
+            .collect();
+        assert_eq!(found, (want, false));
+        assert_eq!(asked, [10, 20]);
+        assert_eq!(passes, 0);
+    }
+
+    /// On FLAT every search measures every vector: after the first, the
+    /// measured pass, not more searches.
+    #[test]
+    fn flat_goes_to_the_pass_after_one_search() {
+        let hidden = |key: &str| key_number(key).is_multiple_of(3);
+        let (found, asked, passes) = run(1000, 0, 10, None, NONE, hidden);
+        let want: Vec<usize> = (0..100usize)
+            .filter(|i| !i.is_multiple_of(3))
+            .take(10)
+            .collect();
+        assert_eq!(found, (want, false));
+        assert_eq!(asked, [10]);
+        assert_eq!(passes, 1);
+    }
+
+    /// Most of the nearest hidden on HNSW: searches, each at least twice the
+    /// last, up to a SEARCH_SHAREth of the index, then the measured passes,
+    /// and the nearest `k` shown, nearest first.
+    #[test]
+    fn mostly_hidden_measures_every_vector_past_a_share_of_the_index() {
+        let n = 1_000_000;
+        let (found, asked, passes) = run(n, n, 10, None, NONE, |key| key_number(key) < 100_000);
+        assert_eq!(found, ((100_000..100_010).collect(), false));
+        assert!(asked.windows(2).all(|w| w[1] >= 2 * w[0]), "{asked:?}");
+        assert!(asked.iter().all(|&a| a * SEARCH_SHARE <= n), "{asked:?}");
+        assert!(passes > 0);
+    }
+
+    /// The index holds fewer than `k` shown: what it has.
+    #[test]
+    fn an_index_with_fewer_than_k_shown_ends() {
+        let (found, _, _) = run(5, 5, 10, None, NONE, |key| key_number(key) < 2);
+        assert_eq!(found, (vec![2, 3, 4], false));
+        for room in [1000, 0] {
+            let (found, _, passes) = run(1000, room, 10, None, NONE, |_| true);
+            assert_eq!(found, (vec![], false));
+            assert!(passes > 0);
+        }
+    }
+
+    /// Past the deadline: no round or pass after the first search, and what
+    /// was found is only the shown ones, nearest first.
+    #[test]
+    fn the_deadline_stops_every_round_after_the_first() {
+        let past = Some(Instant::now() - Duration::from_secs(1));
+        let hidden = |key: &str| key_number(key) < 15 || key_number(key).is_multiple_of(2);
+        for room in [1_000_000, 0] {
+            let (found, asked, passes) = run(1_000_000, room, 10, past, NONE, hidden);
+            assert_eq!(found, (vec![], true));
+            assert_eq!(asked, [10]);
+            assert_eq!(passes, 0);
+        }
+        let (found, asked, _) = run(1_000_000, 1_000_000, 10, past, NONE, |key| {
+            key_number(key) < 5
+        });
+        assert_eq!(found, ((5..10).collect(), true));
+        assert_eq!(asked, [10]);
+    }
+
+    /// The deadline passing while a pass looks at what it measured: the
+    /// shown ones before it, nearest first.
+    #[test]
+    fn the_deadline_stops_a_pass() {
+        // 600 hidden of the nearest 1,200 (every other one): one search, then
+        // a pass keeping 2,400, which outlasts the deadline.
+        let deadline = Some(Instant::now() + Duration::from_millis(50));
+        let hidden = |key: &str| key_number(key).is_multiple_of(2) || key_number(key) < 2000;
+        let (found, asked, passes) = run(
+            1_000_000,
+            0,
+            600,
+            deadline,
+            Duration::from_millis(100),
+            hidden,
+        );
+        let (shown, cut) = found;
+        assert!(cut);
+        assert_eq!(asked, [600]);
+        assert_eq!(passes, 1);
+        assert!(shown.len() < 600, "{}", shown.len());
+        assert!(shown.iter().all(|&i| !hidden(&format!("d:{i}"))));
+        assert!(shown.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// A pass whose order differs from the last one's (a write between
+    /// them) shows each key once.
+    #[test]
+    fn a_key_is_shown_once_across_passes() {
+        let mut pass = 0;
+        let (found, _) = shown_of(
+            4,
+            || 0,
+            None,
+            |want| index(100)(want),
+            |keep| {
+                pass += 1;
+                let mut hits = index(100)(keep);
+                if pass == 2 {
+                    hits.swap(7, 20);
+                }
+                (hits, false)
+            },
+            |key| key_number(key) != 7 && key_number(key) < 90,
+        );
+        assert_eq!(keys(&found), [7, 90, 91, 92]);
+    }
+}
+
+/// A document deleted, and another written, between a filtered KNN's plan
+/// and its search: the new one takes the id the old one gave back (postings
+/// give the last id given back first), and the slot. It does not match the
+/// filter, and it is the nearest of all: it must not be among the hits.
+#[cfg(test)]
+mod id_given_back_tests {
+    use crate::commands::ctx::{Ctx, NoopAofSender};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_document_that_took_a_given_back_id_is_not_a_hit_of_the_filter() {
+        let _pause = crate::pause::TEST_LOCK.lock();
+        fn leak<T>(value: T) -> &'static T {
+            Box::leak(Box::new(value))
+        }
+        let store = leak(crate::store::new_store(1));
+        let lastsave = leak(Arc::new(parking_lot::RwLock::new(0i64)));
+        let hub = leak(crate::replication::HubTx::channel());
+        let config = leak(Arc::new(crate::config::Config::default()));
+        let started_at = leak(std::time::Instant::now());
+        let index_store = leak(crate::vector::new_index_store());
+        // As a server pairs them: a key that leaves its shard leaves its indexes.
+        crate::vector::register_index_store(store, index_store);
+        let dict_store = leak(crate::vector::new_dict_store());
+        let wait_table = leak(Arc::new(crate::wait_table::WaitTable::new()));
+        let ts_index = leak(crate::store::new_ts_index());
+        let pubsub = leak(crate::pubsub::PubSubHub::new());
+        let repl_state = leak(Arc::new(crate::replication::ReplState::new_master()));
+        let acl_store = leak(crate::acl::new_acl_store(""));
+        let acl_log = leak(crate::acl::new_acl_log());
+        let slowlog = leak(crate::slowlog::new_slowlog(u64::MAX, 0));
+        let latency = leak(crate::latency::new_latency_tracker());
+        let compaction = leak(crate::vector::new_compaction_channel());
+        let cluster = leak(Arc::new(crate::cluster::ClusterState::new_disabled()));
+        let client_registry = leak(crate::client_registry::new_client_registry());
+        let monitor_registry = leak(crate::monitor::new_monitor_registry());
+        let tracking_table = leak(crate::tracking::new_tracking_table());
+        let run: &'static dyn Fn(&[&[u8]]) -> Vec<u8> = leak(move |args: &[&[u8]]| {
+            let mut selected_db = 0usize;
+            crate::commands::execute_command(Ctx {
+                cmd: args.to_vec(),
+                store,
+                lastsave,
+                selected_db: &mut selected_db,
+                aof_tx: &NoopAofSender,
+                aof_enabled: false,
+                config,
+                started_at,
+                index_store,
+                dict_store,
+                wait_table,
+                ts_index,
+                pubsub,
+                hub_tx: &hub.0,
+                repl_state,
+                watch_registry: &crate::watch::NoopWatchRegistry,
+                client_id: 0,
+                client_registry,
+                resp: 2,
+                acl_store,
+                acl_log,
+                slowlog,
+                latency,
+                compaction_tx: &compaction.0,
+                cluster,
+                bypass_cluster_check: false,
+                apply_replication: false,
+                skip_write_side_effects: false,
+                peer_addr: "127.0.0.1:1",
+                peer_ipv6: false,
+                monitor_registry,
+                authenticated_user: "default",
+                tracking_table,
+                blocking: None,
+            })
+        });
+        let blob = |v: [f32; 4]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let ok = run(&[
+            b"FT.CREATE",
+            b"reuse",
+            b"ON",
+            b"HASH",
+            b"PREFIX",
+            b"1",
+            b"d:",
+            b"SCHEMA",
+            b"t",
+            b"TAG",
+            b"v",
+            b"VECTOR",
+            b"FLAT",
+            b"6",
+            b"TYPE",
+            b"FLOAT32",
+            b"DIM",
+            b"4",
+            b"DISTANCE_METRIC",
+            b"L2",
+        ]);
+        assert_eq!(ok, b"+OK\r\n");
+        for i in 0..10u8 {
+            let key = format!("d:a:{i}");
+            let v = blob([1.0 + f32::from(i); 4]);
+            run(&[b"HSET", key.as_bytes(), b"t", b"a", b"v", &v]);
+        }
+        let q = blob([0.0; 4]);
+        let search = || -> String {
+            let reply = run(&[
+                b"FT.SEARCH",
+                b"reuse",
+                b"(@t:{a})=>[KNN 3 @v $q]",
+                b"PARAMS",
+                b"2",
+                b"q",
+                &q,
+                b"NOCONTENT",
+                b"DIALECT",
+                b"2",
+            ]);
+            String::from_utf8_lossy(&reply).into_owned()
+        };
+        assert!(search().contains("d:a:0"));
+        // Between the plan and the search: d:a:9 leaves, and d:new:9, t=b,
+        // at the query's own vector, takes its id and its slot.
+        let at_q = q.clone();
+        crate::test_hooks::set("knn_planned: planned", move || {
+            run(&[b"DEL", b"d:a:9"]);
+            run(&[b"HSET", b"d:new:9", b"t", b"b", b"v", &at_q]);
+            // What the postings queued meanwhile (their merging thread can
+            // hold their lock), applied.
+            let def = index_store.read().get("reuse").cloned().unwrap();
+            let postings = def.postings.write();
+            def.postings.done(postings);
+        });
+        let reply = search();
+        crate::test_hooks::clear("knn_planned: planned");
+        assert!(
+            !reply.contains("d:new:"),
+            "a hit (@t:{{a}}) does not match: {reply:?}"
+        );
+        for i in 0..3 {
+            assert!(reply.contains(&format!("d:a:{i}\r\n")), "{reply:?}");
         }
     }
 }

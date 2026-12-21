@@ -1,4 +1,6 @@
+pub use crate::list_values::ListValues;
 pub use crate::shared_bytes::SharedBytes;
+pub use crate::sorted_set::{SortedSetInner, ZMember};
 use crate::vector::DistanceMetric;
 use ahash::AHashMap;
 use ordered_float::OrderedFloat;
@@ -209,91 +211,6 @@ impl Default for StreamInner {
     }
 }
 
-/// A member name stored as a cheaply-cloneable Arc'd byte slice.
-/// Using Arc<[u8]> means cloning the key between the BTreeMap and AHashMap
-/// costs only an atomic refcount increment, not a heap allocation.
-pub type ZMember = Arc<[u8]>;
-
-/// The inner data for a Sorted Set key.
-///
-/// Dual-representation for O(log N) score-ordered iteration AND O(1) member lookup:
-///
-///   members:  AHashMap<ZMember, f64>
-///             → "what is this member's score?" — O(1) average
-///
-///   by_score: BTreeMap<(OrderedFloat<f64>, ZMember), ()>
-///             → "give me all members with scores in [lo, hi]" — O(log N) seek + O(M) scan
-///
-/// The composite key (score, member) in by_score ensures that members with
-/// equal scores are ordered lexicographically — matching Redis semantics exactly.
-///
-/// INVARIANT: members and by_score are always in sync. Every write path must
-/// update both atomically (they live inside a single RwLock, so this is safe).
-#[derive(Clone)]
-pub struct SortedSetInner {
-    pub members: AHashMap<ZMember, f64>,
-    pub by_score: BTreeMap<(OrderedFloat<f64>, ZMember), ()>,
-}
-
-impl SortedSetInner {
-    pub fn new() -> Self {
-        Self {
-            members: AHashMap::new(),
-            by_score: BTreeMap::new(),
-        }
-    }
-
-    /// Insert or update a member. Returns true if the member is new.
-    /// This is the ONLY place both maps should be written — keeps the invariant.
-    ///
-    /// A score of -0 is kept as 0, as Redis keeps it in the listpack that
-    /// holds a sorted set of up to 128 members: `ZADD z -0 m` then
-    /// `ZSCORE z m` is `0` (#422).
-    pub fn insert(&mut self, member: ZMember, score: f64) -> bool {
-        // -0 + 0 is 0; any other score is itself.
-        let score = score + 0.0;
-        if let Some(&old_score) = self.members.get(&member) {
-            // Member exists — remove old position in the score index first
-            self.by_score
-                .remove(&(OrderedFloat(old_score), member.clone()));
-            self.members.insert(member.clone(), score);
-            self.by_score.insert((OrderedFloat(score), member), ());
-            false // not new
-        } else {
-            self.members.insert(member.clone(), score);
-            self.by_score.insert((OrderedFloat(score), member), ());
-            true // new member
-        }
-    }
-
-    /// Remove a member. Returns true if it existed.
-    pub fn remove(&mut self, member: &[u8]) -> bool {
-        // Retrieve the owned key directly, avoiding a linear scan of the member map.
-        match self.members.remove_entry(member) {
-            Some((arc_member, score)) => {
-                let indexed = self.by_score.remove(&(OrderedFloat(score), arc_member));
-                debug_assert!(indexed.is_some(), "member missing from by_score");
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.members.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-}
-
-impl Default for SortedSetInner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// A borrowed key for BTreeMap range queries on by_score.
 /// Avoids the Arc allocation that would be needed to construct an owned key.
 /// Implements Ord identically to (OrderedFloat<f64>, Arc<[u8]>).
@@ -319,13 +236,15 @@ impl<'a> Ord for ZScoreKey<'a> {
 
 #[derive(Clone)]
 pub struct VSetEntry {
-    pub vector: crate::vector::quant::StoredVector,
+    /// The element's vector, or None while the set's graph holds it, as
+    /// the set stores it (`Q8` and `BIN`): `VectorSetInner::vector_of`
+    /// reads it from either.
+    pub vector: Option<crate::vector::quant::StoredVector>,
     pub attrs: Option<Box<str>>, // JSON string, stored raw
 }
 
 /// The inner data for a VectorSet key.
 /// All vectors must share the same dimension and quantization.
-#[derive(Clone)]
 pub struct VectorSetInner {
     pub dim: usize,
     pub entries: AHashMap<crate::key_bytes::KeyBytes, VSetEntry>,
@@ -333,6 +252,21 @@ pub struct VectorSetInner {
     pub quant: crate::vector::quant::Quant,
     /// Unchosen and legacy sets accept any quantization option and stay f32.
     pub quant_chosen: bool,
+    /// The graph's `M` and the `EF` its inserts explore, from the `VADD`
+    /// that made the set (Redis's 16 and 200 otherwise). Not saved: a set
+    /// loaded, restored or copied has the defaults.
+    pub m: usize,
+    pub ef_construction: usize,
+    /// `m` is the one the set was made with (a `VADD` in this process), not
+    /// the default a loaded set takes: a `VADD` asking for another `M` is
+    /// then refused, as Redis refuses it.
+    pub m_known: bool,
+    /// The graph `VSIM` searches once the set is large enough
+    /// (`vector::vset_graph`): made from the elements, never saved.
+    pub graph: crate::vector::vset_graph::GraphCell,
+    /// `VINFO`'s `vset-uid`: this set's number among those made since the
+    /// server started.
+    pub uid: u64,
 }
 
 impl VectorSetInner {
@@ -348,6 +282,88 @@ impl VectorSetInner {
             metric,
             quant: crate::vector::quant::Quant::F32,
             quant_chosen: false,
+            m: crate::vector::vset_graph::DEFAULT_M,
+            ef_construction: crate::vector::vset_graph::DEFAULT_BUILD_EF,
+            m_known: false,
+            graph: Default::default(),
+            uid: next_vset_uid(),
+        }
+    }
+
+    /// `name`'s vector (`entry` its entry): the entry's own, or the one the
+    /// set's graph holds for it.
+    pub fn vector_of(
+        &self,
+        name: &[u8],
+        entry: &'_ VSetEntry,
+    ) -> Option<std::borrow::Cow<'_, crate::vector::quant::StoredVector>> {
+        match &entry.vector {
+            Some(v) => Some(std::borrow::Cow::Owned(v.clone())),
+            None => self
+                .graph
+                .get()
+                .and_then(|g| g.stored(name))
+                .map(std::borrow::Cow::Owned),
+        }
+    }
+
+    /// `name`'s vector, by reference when the entry holds it.
+    pub fn with_vector<R>(
+        &self,
+        name: &[u8],
+        entry: &VSetEntry,
+        f: impl FnOnce(&crate::vector::quant::StoredVector) -> R,
+    ) -> Option<R> {
+        match &entry.vector {
+            Some(v) => Some(f(v)),
+            None => self.graph.get().and_then(|g| g.stored(name)).map(|v| f(&v)),
+        }
+    }
+}
+
+/// `VINFO`'s `vset-uid` of the next set made: sets are numbered from 0 as
+/// a process makes them (loads, restores and copies included).
+fn next_vset_uid() -> u64 {
+    static UIDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    UIDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A copy holds every vector itself (its graph, made again from them, is
+/// its own).
+impl Clone for VectorSetInner {
+    fn clone(&self) -> Self {
+        let entries = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                let vector = match &entry.vector {
+                    Some(v) => v.clone(),
+                    None => self
+                        .graph
+                        .get()
+                        .and_then(|g| g.stored(name.as_bytes()))
+                        .expect("a vector set element is in neither its entry nor its graph"),
+                };
+                let vector = Some(vector);
+                let entry = VSetEntry {
+                    vector,
+                    attrs: entry.attrs.clone(),
+                };
+                (name.clone(), entry)
+            })
+            .collect();
+        Self {
+            dim: self.dim,
+            entries,
+            metric: self.metric.clone(),
+            quant: self.quant,
+            quant_chosen: self.quant_chosen,
+            m: self.m,
+            ef_construction: self.ef_construction,
+            m_known: self.m_known,
+            graph: Default::default(),
+            // A copy is another set (`COPY`), with a number of its own.
+            uid: next_vset_uid(),
         }
     }
 }
@@ -550,6 +566,32 @@ pub struct CompactionRule {
     pub align_timestamp: u64, // ms, default 0
 }
 
+/// Time series labels: insertion-ordered, so the order they were given in
+/// survives replication, snapshots and DUMP (it was a hash map, whose order
+/// differs per process, #612).
+pub type Labels = indexmap::IndexMap<String, String, ahash::RandomState>;
+
+/// The outcome of adding a sample to a time series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddResult {
+    /// The sample was inserted or upserted with this timestamp.
+    Added(u64),
+    /// The sample was suppressed by the IGNORE filter; holds the series' last timestamp.
+    Ignored(u64),
+}
+
+impl AddResult {
+    pub fn timestamp(&self) -> u64 {
+        match *self {
+            AddResult::Added(ts) | AddResult::Ignored(ts) => ts,
+        }
+    }
+
+    pub fn is_ignored(&self) -> bool {
+        matches!(self, AddResult::Ignored(_))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TsInner {
     /// All samples: timestamp_ms → value.
@@ -565,8 +607,9 @@ pub struct TsInner {
     /// Chunk size hint (we store it but use the BTreeMap regardless).
     pub chunk_size: usize,
 
-    /// User-defined label pairs: label_name → label_value.
-    pub labels: AHashMap<String, String>,
+    /// User-defined label pairs, in the order they were given (TS.INFO,
+    /// WITHLABELS, snapshots and DUMP keep it).
+    pub labels: Labels,
 
     /// Compaction rules sourced from this series.
     pub rules: Vec<CompactionRule>,
@@ -578,6 +621,12 @@ pub struct TsInner {
     /// in `TS.INFO`, and where `LATEST` finds the bucket still open (#128).
     /// By name: `key_bytes::text_of` of its key.
     pub source: Option<String>,
+
+    /// Maximum time difference in milliseconds for the IGNORE filter.
+    pub ignore_max_time_diff: u64,
+
+    /// Maximum absolute value difference for the IGNORE filter.
+    pub ignore_max_val_diff: f64,
 }
 
 impl TsInner {
@@ -587,21 +636,46 @@ impl TsInner {
             retention: 0,
             duplicate_policy: DuplicatePolicy::Last,
             chunk_size: 4096,
-            labels: AHashMap::new(),
+            labels: Labels::default(),
             rules: Vec::new(),
             last_ts: None,
             source: None,
+            ignore_max_time_diff: 0,
+            ignore_max_val_diff: 0.0,
+        }
+    }
+
+    /// Checks whether an incoming sample should be ignored (suppressed) by the IGNORE filter.
+    /// Returns `Some(max_timestamp)` if ignored, or `None` if it should be added.
+    pub fn should_ignore(&self, ts: u64, value: f64, policy: &DuplicatePolicy) -> Option<u64> {
+        if self.source.is_some() || *policy != DuplicatePolicy::Last {
+            return None;
+        }
+        if self.ignore_max_time_diff == 0 && self.ignore_max_val_diff == 0.0 {
+            return None;
+        }
+        let (&max_ts, &max_val) = self.samples.iter().next_back()?;
+        if ts >= max_ts
+            && (ts - max_ts) <= self.ignore_max_time_diff
+            && (value - max_val).abs() <= self.ignore_max_val_diff
+        {
+            Some(max_ts)
+        } else {
+            None
         }
     }
 
     /// Add a sample, respecting duplicate policy and retention.
     /// Returns the timestamp actually stored, or an error string.
-    pub fn add_sample(&mut self, ts: u64, value: f64) -> Result<u64, &'static str> {
+    pub fn add_sample(&mut self, ts: u64, value: f64) -> Result<AddResult, &'static str> {
         // Refused before anything changes: the trim below is a change too.
         if self.duplicate_policy == DuplicatePolicy::Block && self.samples.contains_key(&ts) {
             return Err(BLOCKED_DUPLICATE);
         }
         let policy = self.duplicate_policy.clone();
+        if let Some(existing_ts) = self.should_ignore(ts, value, &policy) {
+            return Ok(AddResult::Ignored(existing_ts));
+        }
         self.add_sample_as(ts, value, &policy)
     }
 
@@ -613,7 +687,7 @@ impl TsInner {
         ts: u64,
         value: f64,
         policy: &DuplicatePolicy,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<AddResult, &'static str> {
         // Refused before anything changes: the trim below is a change too.
         if *policy == DuplicatePolicy::Block && self.samples.contains_key(&ts) {
             return Err(BLOCKED_DUPLICATE);
@@ -661,7 +735,7 @@ impl TsInner {
         if self.last_ts.map(|l| ts > l).unwrap_or(true) {
             self.last_ts = Some(ts);
         }
-        Ok(ts)
+        Ok(AddResult::Added(ts))
     }
 
     /// Current wall-clock time in milliseconds.
@@ -692,26 +766,7 @@ impl Default for TsInner {
 //
 // Expiry: `field_expiry::expire_due` is the one place a field past its
 //   deadline is removed, and its removal propagated.
-/// The fields of a hash, in the order they were first set — which is the
-/// order `HGETALL`, `HKEYS`, `HVALS` and `HSCAN` give them in. Redis keeps
-/// that order for a hash small enough for a listpack, and clients have come
-/// to rely on it (BullMQ's tests among them).
-pub type HashFields = indexmap::IndexMap<String, std::sync::Arc<[u8]>, ahash::RandomState>;
-
-/// Up to this many fields, removing one keeps the others in order, as in a
-/// Redis listpack (`hash-max-listpack-entries`). A larger hash is a hash
-/// table in Redis too, with no order to keep: there the last field takes the
-/// removed one's place, which costs nothing.
-pub const HASH_ORDERED_FIELDS: usize = 512;
-
-/// Remove `field` from `fields` (see `HASH_ORDERED_FIELDS`).
-pub fn hash_remove(fields: &mut HashFields, field: &str) -> Option<std::sync::Arc<[u8]>> {
-    if fields.len() <= HASH_ORDERED_FIELDS {
-        fields.shift_remove(field)
-    } else {
-        fields.swap_remove(field)
-    }
-}
+pub use crate::hash_fields::HashFields;
 
 /// A hash field's deadline: milliseconds since the Unix epoch, by the wall
 /// clock, as Redis keeps it and as every file, payload and stream carries it.
@@ -740,6 +795,32 @@ pub fn field_now() -> FieldDeadline {
     crate::script_clock::wall_ms_now()
 }
 
+/// The moment one query judges hash field deadlines by: [`field_now`], read
+/// the first time a document needs it and kept, so that every document of
+/// the query is seen at the same moment (one whose field ends mid-query is
+/// not shown to half of it), and so that a query over hashes with no field
+/// TTL reads no clock at all.
+#[derive(Default)]
+pub struct QueryClock(std::cell::Cell<FieldDeadline>);
+
+impl QueryClock {
+    pub const fn new() -> Self {
+        Self(std::cell::Cell::new(0))
+    }
+
+    #[inline]
+    pub fn get(&self) -> FieldDeadline {
+        match self.0.get() {
+            0 => {
+                let now = field_now();
+                self.0.set(now);
+                now
+            }
+            now => now,
+        }
+    }
+}
+
 /// Whether a field whose deadline is `at` is due at `now`: past it, not at
 /// it. A field lives through the millisecond it ends in, as a key does
 /// (`helpers::is_past`) and as Redis's `hashTypeGetValue` has it, so never
@@ -764,7 +845,8 @@ pub fn field_due(at: FieldDeadline, now: FieldDeadline) -> bool {
 /// missed. Read through `Deref`; written only through the methods here,
 /// which keep the bound.
 pub struct Expiries {
-    times: ahash::AHashMap<String, FieldDeadline>,
+    /// By field name: its bytes, as the hash keeps it.
+    times: ahash::AHashMap<Box<[u8]>, FieldDeadline>,
     /// The bound, [`deadline_bound`] of a moment no deadline is earlier
     /// than, shifted up one bit, and in the lowest bit whether some field's
     /// deadline is that moment. One word, so that the two are read and
@@ -804,10 +886,15 @@ impl Expiries {
     }
 
     /// Set `field`'s deadline.
-    pub fn insert(&mut self, field: String, at: FieldDeadline) -> Option<FieldDeadline> {
+    pub fn insert(&mut self, field: impl AsRef<[u8]>, at: FieldDeadline) -> Option<FieldDeadline> {
+        let field = field.as_ref();
         let (bound, exact) = unpack(*self.earliest.get_mut());
         let new = deadline_bound(at);
-        let old = self.times.insert(field, at);
+        // A deadline set again takes no new name.
+        let old = match self.times.get_mut(field) {
+            Some(kept) => Some(std::mem::replace(kept, at)),
+            None => self.times.insert(Box::from(field), at),
+        };
         let moved_the_bound = old.is_some_and(|old| deadline_bound(old) == bound);
         *self.earliest.get_mut() = if new <= bound {
             // Exact unless the deadline is past what the bound holds.
@@ -818,9 +905,21 @@ impl Expiries {
         old
     }
 
+    /// `field`'s deadline, if it has one.
+    #[inline]
+    pub fn get(&self, field: &(impl AsRef<[u8]> + ?Sized)) -> Option<&FieldDeadline> {
+        self.times.get(field.as_ref())
+    }
+
+    /// Whether `field` has a deadline.
+    #[inline]
+    pub fn contains_key(&self, field: &(impl AsRef<[u8]> + ?Sized)) -> bool {
+        self.times.contains_key(field.as_ref())
+    }
+
     /// Take `field`'s deadline away.
-    pub fn remove(&mut self, field: &str) -> Option<FieldDeadline> {
-        let old = self.times.remove(field)?;
+    pub fn remove(&mut self, field: &(impl AsRef<[u8]> + ?Sized)) -> Option<FieldDeadline> {
+        let old = self.times.remove(field.as_ref())?;
         let (bound, exact) = unpack(*self.earliest.get_mut());
         if exact && deadline_bound(old) == bound {
             *self.earliest.get_mut() = pack(bound, false);
@@ -884,10 +983,19 @@ impl Clone for Expiries {
 }
 
 impl std::ops::Deref for Expiries {
-    type Target = ahash::AHashMap<String, FieldDeadline>;
+    type Target = ahash::AHashMap<Box<[u8]>, FieldDeadline>;
 
     fn deref(&self) -> &Self::Target {
         &self.times
+    }
+}
+
+impl std::ops::Index<&str> for Expiries {
+    type Output = FieldDeadline;
+
+    /// The deadline of the field named `field`, which must have one.
+    fn index(&self, field: &str) -> &FieldDeadline {
+        self.get(field).expect("no deadline")
     }
 }
 
@@ -897,11 +1005,11 @@ impl std::fmt::Debug for Expiries {
     }
 }
 
-impl FromIterator<(String, FieldDeadline)> for Expiries {
-    fn from_iter<I: IntoIterator<Item = (String, FieldDeadline)>>(iter: I) -> Self {
+impl<F: AsRef<[u8]>> FromIterator<(F, FieldDeadline)> for Expiries {
+    fn from_iter<I: IntoIterator<Item = (F, FieldDeadline)>>(iter: I) -> Self {
         let mut out = Self::new();
         for (field, at) in iter {
-            out.insert(field, at);
+            out.insert(field.as_ref(), at);
         }
         out
     }
@@ -936,8 +1044,8 @@ impl HashInner {
     /// (`expiry::fields_held`): the writes that follow were made while the
     /// field lived, and the `HDEL` that follows says when it went.
     #[inline]
-    pub fn is_field_expired(&self, field: &str) -> bool {
-        match self.expiries.get(field) {
+    pub fn is_field_expired(&self, field: &(impl AsRef<[u8]> + ?Sized)) -> bool {
+        match self.expiries.get(field.as_ref()) {
             Some(exp) => {
                 field_due(*exp, field_now())
                     && !crate::expiry::replaying()
@@ -958,15 +1066,24 @@ impl HashInner {
     /// is shown of a hash whose due fields are left in place.
     #[cold]
     pub fn live_fields(&self, now: FieldDeadline) -> HashFields {
-        self.fields
-            .iter()
-            .filter(|(field, _)| {
-                self.expiries
-                    .get(*field)
-                    .is_none_or(|at| !field_due(*at, now))
-            })
-            .map(|(field, value)| (field.clone(), std::sync::Arc::clone(value)))
-            .collect()
+        // Room for those that stay, and no more: a table is made a table
+        // at once, and not with room for fields it will not hold.
+        let due = self
+            .expiries
+            .values()
+            .filter(|at| field_due(**at, now))
+            .count();
+        let mut live = HashFields::with_capacity(self.fields.len().saturating_sub(due));
+        for (field, value) in self.fields.iter() {
+            if self
+                .expiries
+                .get(field)
+                .is_none_or(|at| !field_due(*at, now))
+            {
+                live.insert_bytes(field, &value);
+            }
+        }
+        live
     }
 
     /// The fields a reader is shown at `now`: those due left out, unless
@@ -983,20 +1100,30 @@ impl HashInner {
 
     /// Whether [`Self::shown`] leaves `field` out at `now`.
     #[inline]
-    pub fn hides(&self, field: &str, now: FieldDeadline) -> bool {
+    pub fn hides(&self, field: &(impl AsRef<[u8]> + ?Sized), now: FieldDeadline) -> bool {
         self.has_due(now)
             && !crate::field_expiry::due_fields_kept()
             && self
                 .expiries
-                .get(field)
+                .get(field.as_ref())
                 .is_some_and(|at| field_due(*at, now))
     }
 
-    /// Remove a field's value AND its expiry entry. Returns the removed
-    /// value if the field existed.
-    pub fn evict_field(&mut self, field: &str) -> Option<std::sync::Arc<[u8]>> {
+    /// Remove a field's value AND its expiry entry. Whether the field
+    /// existed.
+    pub fn evict_field(&mut self, field: &(impl AsRef<[u8]> + ?Sized)) -> bool {
         self.expiries.remove(field);
-        hash_remove(&mut self.fields, field)
+        self.fields.remove(field)
+    }
+
+    /// [`Self::evict_field`], handing the value to `f` on its way out.
+    pub fn take_field_with<R>(
+        &mut self,
+        field: &(impl AsRef<[u8]> + ?Sized),
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        self.expiries.remove(field);
+        self.fields.take_with(field, f)
     }
 
     /// Remove every field past its deadline, telling no one. For tests: a
@@ -1007,14 +1134,14 @@ impl HashInner {
             return 0;
         }
         let now = field_now();
-        let due: Vec<String> = self
+        let due: Vec<Box<[u8]>> = self
             .expiries
             .iter()
             .filter(|(_, at)| field_due(**at, now))
             .map(|(field, _)| field.clone())
             .collect();
         for field in &due {
-            self.evict_field(field);
+            self.evict_field(&field[..]);
         }
         due.len()
     }
@@ -1031,6 +1158,157 @@ impl HashInner {
 impl Default for HashInner {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ── SetInner — set with per-member TTLs ───────────────────────────────────────
+//
+// This backs `KiviDBValue::SetEx`, the set of Redis 8.12's member expiration
+// (`SEXPIRE`, `SPEXPIRE`, `SEXPIREAT`, `SPEXPIREAT`, `SPERSIST`, `SADDEX`).
+// As with `HashEx`, a set that never has a member TTL is a plain `Set`: same
+// memory, same snapshot bytes, same code. A set becomes a `SetEx` when a
+// member first gets a TTL, and stays one until the key goes, as Redis's
+// keeps its `listpackex` encoding after `SPERSIST`.
+//
+// The deadlines are kept as a hash field's are ([`FieldDeadline`], Unix
+// milliseconds as given), and `field_expiry::expire_due` is the one place a
+// member past its deadline is removed and its removal propagated.
+
+/// A set whose members may have their own deadlines.
+pub struct SetInner {
+    pub members: crate::member_set::MemberSet,
+    /// By member: its bytes, as the set holds them.
+    pub expiries: Expiries,
+}
+
+impl SetInner {
+    pub fn new() -> Self {
+        Self::from_members(crate::member_set::MemberSet::new())
+    }
+
+    /// A set of `members`, none of them with a deadline (a plain set given
+    /// its first member TTL).
+    pub fn from_members(members: crate::member_set::MemberSet) -> Self {
+        Self {
+            members,
+            expiries: Expiries::new(),
+        }
+    }
+
+    /// Every member, due or not.
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// Whether a member's deadline is due at `now` ([`field_due`]). Only the
+    /// clock: what is done about it is `field_expiry::policy`'s to say.
+    #[inline]
+    pub fn has_due(&self, now: FieldDeadline) -> bool {
+        self.expiries.has_due(now)
+    }
+
+    /// Whether `member` has a deadline that is due at `now`.
+    #[inline]
+    pub fn is_due(&self, member: &[u8], now: FieldDeadline) -> bool {
+        self.expiries
+            .get(member)
+            .is_some_and(|at| field_due(*at, now))
+    }
+
+    /// The members due at `now`.
+    pub fn due_members(&self, now: FieldDeadline) -> Vec<Box<[u8]>> {
+        self.expiries
+            .iter()
+            .filter(|(_, at)| field_due(**at, now))
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+
+    /// The members not due at `now`: what a reader is shown of a set whose
+    /// due members are left in place.
+    #[cold]
+    pub fn live_members(&self, now: FieldDeadline) -> crate::member_set::MemberSet {
+        let due = self
+            .expiries
+            .values()
+            .filter(|at| field_due(**at, now))
+            .count();
+        let mut live =
+            crate::member_set::MemberSet::with_capacity(self.members.len().saturating_sub(due));
+        self.members.for_each(|member| {
+            if !self.is_due(member, now) {
+                live.insert_bytes(member);
+            }
+        });
+        live
+    }
+
+    /// The members a reader is shown at `now`: those due left out, unless
+    /// this thread keeps them (`field_expiry::policy` is `Keep`). Nothing is
+    /// removed, and the members are copied only when one is due.
+    #[inline]
+    pub fn shown(&self, now: FieldDeadline) -> std::borrow::Cow<'_, crate::member_set::MemberSet> {
+        if self.has_due(now) && !crate::field_expiry::due_fields_kept() {
+            std::borrow::Cow::Owned(self.live_members(now))
+        } else {
+            std::borrow::Cow::Borrowed(&self.members)
+        }
+    }
+
+    /// How many members [`Self::shown`] shows at `now`.
+    pub fn shown_len(&self, now: FieldDeadline) -> usize {
+        if self.has_due(now) && !crate::field_expiry::due_fields_kept() {
+            let due = self
+                .expiries
+                .values()
+                .filter(|at| field_due(**at, now))
+                .count();
+            self.members.len().saturating_sub(due)
+        } else {
+            self.members.len()
+        }
+    }
+
+    /// Whether [`Self::shown`] leaves `member` out at `now`.
+    #[inline]
+    pub fn hides(&self, member: &[u8], now: FieldDeadline) -> bool {
+        self.has_due(now) && !crate::field_expiry::due_fields_kept() && self.is_due(member, now)
+    }
+
+    /// Remove a member and its deadline. Whether the member was there.
+    pub fn remove(&mut self, member: &[u8]) -> bool {
+        self.expiries.remove(member);
+        self.members.remove(member)
+    }
+
+    /// The deadline of the member `member`, if it has one.
+    #[inline]
+    pub fn deadline(&self, member: &[u8]) -> Option<FieldDeadline> {
+        self.expiries.get(member).copied()
+    }
+
+    /// The earliest deadline of a member, if any has one.
+    pub fn earliest(&self) -> Option<FieldDeadline> {
+        self.expiries.values().min().copied()
+    }
+}
+
+impl Default for SetInner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for SetInner {
+    fn clone(&self) -> Self {
+        Self {
+            members: self.members.clone(),
+            expiries: self.expiries.clone(),
+        }
     }
 }
 
@@ -1391,9 +1669,9 @@ impl ArrayInner {
 #[derive(Clone)]
 pub enum KiviDBValue {
     String(SharedBytes),
-    List(Arc<RwLock<VecDeque<Arc<[u8]>>>>),
+    List(Arc<RwLock<ListValues>>),
     Hash(Arc<RwLock<HashFields>>),
-    Json(Arc<RwLock<serde_json::Value>>),
+    Json(Arc<RwLock<crate::json_tree::Value>>),
     Set(Arc<RwLock<crate::member_set::MemberSet>>),
     VectorSet(Arc<RwLock<VectorSetInner>>),
     SortedSet(Arc<RwLock<SortedSetInner>>),
@@ -1403,6 +1681,8 @@ pub enum KiviDBValue {
     Array(Arc<RwLock<ArrayInner>>),
     /// The probabilistic types (`BF.*`; see [`crate::sketch`]).
     Sketch(Arc<RwLock<crate::sketch::Sketch>>),
+    /// A set whose members may have their own TTLs ([`SetInner`]).
+    SetEx(Arc<RwLock<SetInner>>),
 }
 
 impl KiviDBValue {
@@ -1417,22 +1697,34 @@ impl KiviDBValue {
             Arc::new(RwLock::new(shared.read().clone()))
         }
         match self {
-            // The bytes of a string are never changed in place.
+            // Shared: bytes are written in place only by their one holder
+            // (`SharedBytes::is_unique`), so a write to either key copies them.
             KiviDBValue::String(bytes) => KiviDBValue::String(bytes.clone()),
             KiviDBValue::List(list) => KiviDBValue::List(fresh(list)),
-            KiviDBValue::Hash(hash) => KiviDBValue::Hash(fresh(hash)),
+            // Through `hash_fields::shared`, as every hash made whole: a
+            // copy's table is handed to the background if it needs it.
+            KiviDBValue::Hash(hash) => {
+                KiviDBValue::Hash(crate::hash_fields::shared(hash.read().clone()))
+            }
             KiviDBValue::Json(json) => KiviDBValue::Json(fresh(json)),
-            KiviDBValue::Set(set) => KiviDBValue::Set(fresh(set)),
+            // Through `member_set::shared`, as every set made whole: a
+            // copy's table is handed to the background if it needs it.
+            KiviDBValue::Set(set) => {
+                KiviDBValue::Set(crate::member_set::shared(set.read().clone()))
+            }
             KiviDBValue::VectorSet(set) => KiviDBValue::VectorSet(fresh(set)),
-            KiviDBValue::SortedSet(zset) => KiviDBValue::SortedSet(fresh(zset)),
+            // Through `sorted_set::shared`, as every sorted set made whole.
+            KiviDBValue::SortedSet(zset) => {
+                KiviDBValue::SortedSet(crate::sorted_set::shared(zset.read().clone()))
+            }
             KiviDBValue::Stream(stream) => KiviDBValue::Stream(fresh(stream)),
             KiviDBValue::TimeSeries(series) => KiviDBValue::TimeSeries(fresh(series)),
             KiviDBValue::HashEx(hash) => {
                 let hash = hash.read();
-                KiviDBValue::HashEx(Arc::new(RwLock::new(HashInner {
+                KiviDBValue::HashEx(crate::hash_fields::shared_ex(HashInner {
                     fields: hash.fields.clone(),
                     expiries: hash.expiries.clone(),
-                })))
+                }))
             }
             KiviDBValue::Array(array) => KiviDBValue::Array(fresh(array)),
             // A filter of its own whose layers share their bytes with the
@@ -1440,6 +1732,9 @@ impl KiviDBValue {
             // layer it writes, with memory asked for, not assumed: a copy of
             // a large filter costs nothing here, and cannot abort.
             KiviDBValue::Sketch(sketch) => KiviDBValue::Sketch(fresh(sketch)),
+            KiviDBValue::SetEx(set) => {
+                KiviDBValue::SetEx(crate::member_set::shared_ex(set.read().clone()))
+            }
         }
     }
 
@@ -1454,6 +1749,7 @@ impl KiviDBValue {
             KiviDBValue::SortedSet(zset) => zset.read().is_empty(),
             KiviDBValue::Hash(hash) => hash.read().is_empty(),
             KiviDBValue::HashEx(hash) => hash.read().is_empty(),
+            KiviDBValue::SetEx(set) => set.read().is_empty(),
             KiviDBValue::VectorSet(vset) => vset.read().entries.is_empty(),
             KiviDBValue::String(_)
             | KiviDBValue::Json(_)
@@ -1481,6 +1777,7 @@ impl KiviDBValue {
             (HashEx(a), HashEx(b)) => Arc::ptr_eq(a, b),
             (Array(a), Array(b)) => Arc::ptr_eq(a, b),
             (Sketch(a), Sketch(b)) => Arc::ptr_eq(a, b),
+            (SetEx(a), SetEx(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -1499,85 +1796,8 @@ impl KiviDBValue {
             KiviDBValue::HashEx(_) => "hash",
             KiviDBValue::Array(_) => "array",
             KiviDBValue::Sketch(sketch) => sketch.read().type_name(),
+            KiviDBValue::SetEx(_) => "set",
         }
-    }
-}
-
-#[cfg(test)]
-mod sorted_set_tests {
-    use super::*;
-
-    fn m(name: &[u8]) -> ZMember {
-        Arc::from(name)
-    }
-
-    /// `members` and `by_score` hold exactly the same (member, score) pairs.
-    /// (By value: after a score update the two keys can be different Arcs of
-    /// the same bytes, as `insert` keeps the old key in `members`.)
-    fn assert_in_sync(zs: &SortedSetInner) {
-        assert_eq!(zs.members.len(), zs.by_score.len());
-        for (score, member) in zs.by_score.keys() {
-            assert_eq!(zs.members.get(member.as_ref()), Some(&score.0));
-        }
-    }
-
-    fn order(zs: &SortedSetInner) -> Vec<(&[u8], f64)> {
-        zs.by_score.keys().map(|(s, m)| (m.as_ref(), s.0)).collect()
-    }
-
-    #[test]
-    fn remove_keeps_both_indexes_in_sync() {
-        let mut zs = SortedSetInner::new();
-        assert!(!zs.remove(b"a"), "empty set");
-        assert!(zs.insert(m(b"a"), 1.0));
-        assert!(zs.insert(m(b"b"), 2.0));
-        assert!(zs.insert(m(b"c"), 2.0)); // ties b: ordered by name
-        assert!(zs.insert(m(b"\xff\x00z"), 0.5)); // not UTF-8
-        assert_in_sync(&zs);
-
-        assert!(zs.remove(b"b"));
-        assert!(!zs.remove(b"b"), "already removed");
-        assert!(!zs.remove(b"missing"));
-        assert_in_sync(&zs);
-        assert_eq!(
-            order(&zs),
-            [(&b"\xff\x00z"[..], 0.5), (b"a", 1.0), (b"c", 2.0)]
-        );
-
-        assert!(zs.remove(b"\xff\x00z"));
-        assert_in_sync(&zs);
-        assert_eq!(order(&zs), [(&b"a"[..], 1.0), (b"c", 2.0)]);
-    }
-
-    #[test]
-    fn update_remove_and_reinsert_keep_both_indexes_in_sync() {
-        let mut zs = SortedSetInner::new();
-        zs.insert(m(b"a"), 1.0);
-        zs.insert(m(b"b"), 2.0);
-        assert!(!zs.insert(m(b"a"), 3.0), "score update is not new");
-        assert_in_sync(&zs);
-        assert_eq!(order(&zs), [(&b"b"[..], 2.0), (b"a", 3.0)]);
-
-        assert!(zs.remove(b"a"));
-        assert!(zs.insert(m(b"a"), -1.0), "reinsertion is new");
-        assert_in_sync(&zs);
-        assert_eq!(order(&zs), [(&b"a"[..], -1.0), (b"b", 2.0)]);
-
-        assert!(zs.remove(b"a"));
-        assert!(zs.remove(b"b"));
-        assert!(zs.is_empty());
-        assert!(zs.by_score.is_empty());
-    }
-
-    /// Removal drops the member's last reference: neither index keeps it.
-    #[test]
-    fn remove_releases_the_member() {
-        let mut zs = SortedSetInner::new();
-        let a = m(b"a");
-        zs.insert(Arc::clone(&a), 1.0);
-        assert_eq!(Arc::strong_count(&a), 3); // ours, members, by_score
-        assert!(zs.remove(b"a"));
-        assert_eq!(Arc::strong_count(&a), 1);
     }
 }
 
@@ -1597,20 +1817,20 @@ mod expiries_tests {
         let mut times = Expiries::new();
         assert!(!times.has_due(now), "none");
 
-        times.insert("a".into(), later(10_000));
-        times.insert("b".into(), later(20_000));
+        times.insert("a", later(10_000));
+        times.insert("b", later(20_000));
         assert!(!times.has_due(now));
         assert!(!times.has_due(later(10_000)), "lives through its deadline");
         assert!(times.has_due(later(10_001)), "past its deadline");
 
         // Brought nearer, then past.
-        times.insert("b".into(), later(5_000));
+        times.insert("b", later(5_000));
         assert!(times.has_due(later(5_001)));
-        times.insert("b".into(), now - 1);
+        times.insert("b", now - 1);
         assert!(times.has_due(now));
 
         // Put off: the bound is left early, and the next look puts it right.
-        times.insert("b".into(), later(30_000));
+        times.insert("b", later(30_000));
         assert!(!times.has_due(now));
         assert!(!times.has_due(later(10_000)));
         assert!(times.has_due(later(10_001)));
@@ -1623,10 +1843,10 @@ mod expiries_tests {
         assert!(!times.has_due(later(1_000_000)));
 
         // Cleared, then set again (a field's last deadline gone, a new one).
-        times.insert("c".into(), later(1));
+        times.insert("c", later(1));
         times.clear();
         assert!(!times.has_due(later(2)));
-        times.insert("c".into(), later(1));
+        times.insert("c", later(1));
         assert!(times.has_due(later(2)));
 
         // Built from deadlines (a load), one long past and one past what
@@ -1649,7 +1869,7 @@ mod expiries_tests {
     fn a_deadline_is_kept_as_it_was_given() {
         let mut times = Expiries::new();
         for at in [0, 1, NOW, NOW + 1, (1 << 46) - 1, u64::MAX] {
-            times.insert("f".into(), at);
+            times.insert("f", at);
             assert_eq!(times.get("f"), Some(&at));
         }
         assert!(!field_due(NOW, NOW));
@@ -1699,13 +1919,13 @@ mod expiries_tests {
         for i in 0..1_000u64 {
             times.insert(format!("f{i}"), now + (60 + i) * 1_000);
         }
-        times.insert("due".into(), now);
-        times.insert("due".into(), now + 30_000);
+        times.insert("due", now);
+        times.insert("due", now + 30_000);
         let lock = std::sync::Arc::new(parking_lot::RwLock::new(times));
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 let lock = std::sync::Arc::clone(&lock);
-                std::thread::spawn(move || {
+                crate::cpus::spawn(move || {
                     for _ in 0..1_000 {
                         let times = lock.read();
                         assert!(!times.has_due(now + 30_000));

@@ -45,6 +45,7 @@ use super::{
     CLUSTER_SLOTS, ClusterState, HANDOVER_FAILOVER_GRACE, MigrationState, NodeFlags, NodeId,
     key_hash_slot, node_id_str,
 };
+use crate::cpus::BuilderExt as _;
 use crate::replication::ReplState;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::Ordering;
@@ -615,7 +616,7 @@ pub(crate) fn drop_orphans(env: &Env, wanted: Option<Vec<u16>>) -> Result<u64, S
     let env = env.clone();
     let spawned = std::thread::Builder::new()
         .name("kividb-drop-orphans".into())
-        .spawn(move || run_drop(&env, &slots, &owners));
+        .spawn_released(move || run_drop(&env, &slots, &owners));
     if let Err(e) = spawned {
         let why = format!("could not start the thread that deletes the keys: {e}");
         cluster.orphans.finish_drop("stopped", 0, 0, &why);
@@ -947,7 +948,7 @@ fn by_owner<T: Copy>(items: impl IntoIterator<Item = (NodeId, T)>) -> Vec<(NodeI
 /// whether it owns the slot in its own table and is not moving it. Any slot
 /// it does not, or an owner that cannot be asked (unreachable, or of a
 /// version without the command), refuses the lot.
-fn confirm_with_owners(
+pub(crate) fn confirm_with_owners(
     env: &Env,
     asker: &mut migration::NodeAsker,
     owners: &[(u16, NodeId)],
@@ -986,7 +987,7 @@ fn confirm_with_owners(
 /// owner in this node's slot table is no longer the one asked at the start
 /// (`owner_of`), when the owner no longer owns one of the slots or is
 /// moving it, or cannot be asked.
-fn confirm_keys(
+pub(crate) fn confirm_keys(
     env: &Env,
     asker: &mut migration::NodeAsker,
     owner_of: &ahash::AHashMap<u16, NodeId>,
@@ -1081,7 +1082,7 @@ pub(crate) fn start_watching(cluster: &Arc<ClusterState>) {
     let orphans = Arc::clone(&cluster.orphans);
     let spawned = std::thread::Builder::new()
         .name("kividb-orphans".into())
-        .spawn(move || watch(&weak, &orphans));
+        .spawn_released(move || watch(&weak, &orphans));
     if let Err(e) = spawned {
         log_error!(
             "Cluster: could not start the thread that looks for keys of slots this node does \

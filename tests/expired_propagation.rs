@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // A key that goes for its time, as the AOF and replicas see it.
 //
 // Only the master deletes a key for its time, and it sends the deletion on
@@ -18,6 +19,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod common;
+use common::{free_port, restart_verified};
 
 #[derive(Debug, Clone, PartialEq)]
 enum V {
@@ -77,13 +81,45 @@ impl Conn {
         buf
     }
 
+    /// One command. A server that answers `LOADING` (its dataset or indexes
+    /// are still being loaded after a start or restart) did not run it, so it
+    /// is asked again, for at most 10 seconds.
     fn cmd(&mut self, args: &[&str]) -> V {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = self.cmd_once(args);
+            match &reply {
+                V::Error(e) if e.starts_with("LOADING") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => return reply,
+            }
+        }
+    }
+
+    fn cmd_once(&mut self, args: &[&str]) -> V {
         self.stream.write_all(&Self::encode(args)).unwrap();
         self.read()
     }
 
-    /// Several commands in one write, and their replies.
+    /// Several commands in one write, and their replies. Sent again when
+    /// every reply is `LOADING`: none of them ran. A mix means the load
+    /// ended inside the pipeline and the replies stand.
     fn pipeline(&mut self, commands: &[Vec<&str>]) -> Vec<V> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let replies = self.pipeline_once(commands);
+            let loading = replies
+                .iter()
+                .all(|r| matches!(r, V::Error(e) if e.starts_with("LOADING")));
+            if !loading || Instant::now() >= deadline {
+                return replies;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pipeline_once(&mut self, commands: &[Vec<&str>]) -> Vec<V> {
         let mut buf = Vec::new();
         for args in commands {
             buf.extend_from_slice(&Self::encode(args));
@@ -150,29 +186,6 @@ impl Conn {
     }
 }
 
-fn port_is_free(port: u16) -> bool {
-    let Ok(probe) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None) else {
-        return false;
-    };
-    let _ = probe.set_reuse_address(true);
-    probe
-        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
-        .is_ok()
-}
-
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let step = NEXT.fetch_add(1, Ordering::Relaxed);
-        let from = (std::process::id() as u16).wrapping_mul(41);
-        let port = 10_000 + from.wrapping_add(step) % 20_000;
-        if port_is_free(port) {
-            return port;
-        }
-    }
-}
-
 /// A server process in a directory of its own, which outlives it, for a
 /// restart to replay.
 struct Server {
@@ -214,38 +227,36 @@ impl Server {
 
     fn run(&mut self) {
         let io_model = std::env::var("KIVIDB_TEST_IO_MODEL").ok();
-        let child = Command::new(env!("CARGO_BIN_EXE_kividb"))
-            .current_dir(&self.dir)
-            .args([
-                "--port",
-                &self.port.to_string(),
-                "--bind",
-                "127.0.0.1",
-                "--threads",
-                "4",
-                "--configfile",
-                "kividb.conf",
-            ])
-            .args(io_model.iter().flat_map(|m| ["--io-model", m.as_str()]))
-            .args(&self.extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(self.dir.join("server.log")).unwrap())
-            .spawn()
-            .expect("could not start kividb");
+        let (dir, extra) = (self.dir.clone(), self.extra.clone());
+        // Accepted only when the server answering on the port is the process
+        // started (it can be another test's, started on the port while it was
+        // free); if not, started again on another port. See tests/common/mod.rs.
+        let (child, port, _) = restart_verified(
+            |port| {
+                Command::new(env!("CARGO_BIN_EXE_kividb"))
+                    .current_dir(&dir)
+                    .args([
+                        "--port",
+                        &port.to_string(),
+                        "--bind",
+                        "127.0.0.1",
+                        "--threads",
+                        "4",
+                        "--configfile",
+                        "kividb.conf",
+                    ])
+                    .args(io_model.iter().flat_map(|m| ["--io-model", m.as_str()]))
+                    .args(&extra)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(std::fs::File::create(dir.join("server.log")).unwrap())
+                    .spawn()
+                    .expect("could not start kividb")
+            },
+            self.port,
+        );
         self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            let exited = self.child.as_mut().unwrap().try_wait().unwrap();
-            if exited.is_some() || Instant::now() > deadline {
-                let log = std::fs::read_to_string(self.dir.join("server.log")).unwrap_or_default();
-                panic!(
-                    "the server on {} did not start ({exited:?}):\n{log}",
-                    self.port
-                );
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        self.port = port;
         assert_eq!(self.conn().cmd(&["PING"]), V::Simple("PONG".into()));
     }
 
@@ -481,13 +492,17 @@ fn a_replay_after_the_deadline_has_what_the_master_had() {
 fn the_sweep_logs_each_deletion_once_and_a_replay_follows_it() {
     let mut s = Server::with_aof();
     let mut c = s.conn();
-    let t = now_ms() + 300;
-    let at = t.to_string();
     let keys: Vec<String> = (0..100).map(|i| format!("swept:{i}")).collect();
     let active_before = c.info("expired_keys_active");
     for key in &keys {
-        c.ok(&["SET", key, "5", "PXAT", &at]);
+        c.ok(&["SET", key, "5"]);
         assert_eq!(c.cmd(&["INCR", key]).int(), 6);
+    }
+    // The times to live once every write is in: the writes are logged before
+    // their deletions however slow the machine (a TTL set with the first
+    // write could pass before the last write was sent).
+    for key in &keys {
+        assert_eq!(c.cmd(&["PEXPIRE", key, "300"]).int(), 1);
     }
     wait_for("the sweep", || c.cmd(&["DBSIZE"]).int() == 0);
     assert_eq!(
@@ -676,19 +691,47 @@ fn a_replica_held_back_past_the_deadline_converges() {
     caught_up(&mut m, &mut r);
 
     assert!(replica.signal("-STOP"));
-    let t = now_ms() + 300;
+    // Every write below must find its key alive. They go out in one
+    // pipeline (400 round trips, each one a chance to be descheduled past
+    // the deadline on a busy machine, otherwise) with seconds to spare; the
+    // test waits for the deadline anyway, below.
+    let t = now_ms() + 3_000;
     let at = t.to_string();
     let later = (now_ms() + 600_000).to_string();
+    let mut writes: Vec<Vec<String>> = Vec::new();
     for i in 0..100 {
         let kept = format!("kept:{i}");
         let gone = format!("gone:{i}");
-        m.ok(&["SET", &kept, "5", "PXAT", &at]);
-        assert_eq!(m.cmd(&["INCR", &kept]).int(), 6);
-        assert_eq!(m.cmd(&["PEXPIREAT", &kept, &later]).int(), 1);
-        m.ok(&["SET", &gone, "5", "PXAT", &at]);
-        assert_eq!(m.cmd(&["INCR", &gone]).int(), 6);
+        for args in [
+            vec!["SET", &kept, "5", "PXAT", &at],
+            vec!["INCR", &kept],
+            vec!["PEXPIREAT", &kept, &later],
+            vec!["SET", &gone, "5", "PXAT", &at],
+            vec!["INCR", &gone],
+        ] {
+            writes.push(args.into_iter().map(String::from).collect());
+        }
     }
-    assert!(now_ms() < t);
+    let commands: Vec<Vec<&str>> = writes
+        .iter()
+        .map(|c| c.iter().map(String::as_str).collect())
+        .collect();
+    let replies = m.pipeline(&commands);
+    let sent_by = now_ms();
+    let want = [
+        V::Simple("OK".into()),
+        V::Int(6),
+        V::Int(1),
+        V::Simple("OK".into()),
+        V::Int(6),
+    ];
+    for (i, reply) in replies.chunks(5).enumerate() {
+        assert_eq!(reply, want, "kept:{i} and gone:{i}");
+    }
+    assert!(
+        sent_by < t,
+        "the writes took until {sent_by}, past the deadline {t}"
+    );
     // The master deletes `gone:*` meanwhile; the replica has not even seen
     // them yet.
     // 100 kept, and caught-up.
@@ -1216,7 +1259,7 @@ fn deleted_before_anything_else(aof: &[Vec<String>], key: &str, made_by: usize) 
 /// of it, and a replay has none of the keys.
 #[test]
 fn a_write_that_finds_its_key_past_its_time_reaches_no_replica_as_a_change() {
-    let mut master = Server::with_aof();
+    let mut master = Server::start(&["--aof", "--enable-debug-command", "yes"]);
     let replica = Server::replica_of(&master);
     let (mut m, mut r) = (master.conn(), replica.conn());
     m.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
@@ -1268,7 +1311,7 @@ fn a_write_that_finds_its_key_past_its_time_reaches_no_replica_as_a_change() {
 /// The same from a transaction and, with Lua, from a script.
 #[test]
 fn a_write_in_a_transaction_or_a_script_that_finds_its_key_past_its_time() {
-    let master = Server::with_aof();
+    let master = Server::start(&["--aof", "--enable-debug-command", "yes"]);
     let replica = Server::replica_of(&master);
     let (mut m, mut r) = (master.conn(), replica.conn());
     m.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
@@ -1411,4 +1454,233 @@ fn a_write_that_changed_nothing_is_not_sent_on() {
             "{command} in the AOF: {aof:?}"
         );
     }
+}
+
+/// SETs over strings at their length, which write each one's block in place
+/// (#240): 20 KB strings in slabs, 40 KB ones in the system allocator's
+/// blocks. The replica, and a replay of the AOF, hold what the master does.
+#[test]
+fn strings_written_in_place_converge_on_the_replica_and_the_aof() {
+    let mut master = Server::with_aof();
+    let replica = Server::replica_of(&master);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    let value = |len: usize, round: usize, k: usize| -> String {
+        (0..len)
+            .map(|i| (b'a' + ((i * 7 + round * 13 + k) % 26) as u8) as char)
+            .collect()
+    };
+    let keys = 40;
+    for round in 0..10 {
+        for k in 0..keys {
+            let len = if k % 2 == 0 { 20_000 } else { 40_000 };
+            m.ok(&["SET", &format!("big:{k}"), &value(len, round, k)]);
+        }
+    }
+    caught_up(&mut m, &mut r);
+    let want = dataset(&mut m);
+    assert_eq!(want.len(), keys);
+    assert_eq!(dataset(&mut r), want, "the replica");
+    for k in 0..keys {
+        let key = format!("big:{k}");
+        assert_eq!(m.cmd(&["DIGEST", &key]), r.cmd(&["DIGEST", &key]), "{key}");
+    }
+    aof_holds(&master, "SET", keys * 10 + 1);
+    master.restart();
+    let mut m = master.conn();
+    assert_eq!(dataset(&mut m), want, "the AOF replayed");
+}
+
+// ── FT.SEARCH counts beside keys with a time to live ─────────────────────────
+//
+// `FT.SEARCH` without a KNN clause counts and pages its matches from the
+// postings (`page_from_postings`). The keys past their time that nothing
+// has deleted yet are found in the expiry lists, gone through only as far
+// as a key may be due (`ShardMap::due_looks`): after a sweep, the near list
+// alone, until its horizon; before the first one, all of them. Where that is
+// more keys than there are matches, the documents are read instead. Either
+// way the count is exact. No counter says which way a search went: these
+// tests check what it answers.
+
+/// An index `idx` of the hashes `doc:*`, with a TAG field `t`.
+fn tag_index(c: &mut Conn) {
+    c.ok(&[
+        "FT.CREATE",
+        "idx",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "doc:",
+        "SCHEMA",
+        "t",
+        "TAG",
+    ]);
+}
+
+/// `@t:{a}`: the count of `LIMIT 0 0`, and the keys of a page that holds
+/// every match, sorted.
+fn tagged(c: &mut Conn) -> (i64, Vec<String>) {
+    let count = match c.cmd(&["FT.SEARCH", "idx", "@t:{a}", "LIMIT", "0", "0"]) {
+        V::Array(parts) => parts[0].int(),
+        other => panic!("FT.SEARCH: {other:?}"),
+    };
+    let page = c.cmd(&[
+        "FT.SEARCH",
+        "idx",
+        "@t:{a}",
+        "NOCONTENT",
+        "LIMIT",
+        "0",
+        "100000",
+    ]);
+    let parts = match page {
+        V::Array(parts) => parts,
+        other => panic!("FT.SEARCH: {other:?}"),
+    };
+    assert_eq!(parts[0].int(), count, "the count of the page");
+    let mut keys: Vec<String> = parts[1..].iter().map(|k| k.text().unwrap()).collect();
+    keys.sort();
+    (count, keys)
+}
+
+/// `doc:{i}` for each `i`, sorted as [`tagged`] sorts them.
+fn doc_keys(ids: impl Iterator<Item = usize>) -> Vec<String> {
+    let mut keys: Vec<String> = ids.map(|i| format!("doc:{i}")).collect();
+    keys.sort();
+    keys
+}
+
+/// Every command of `commands`, in pipelines, none of them refused.
+fn write_all(c: &mut Conn, commands: &[Vec<String>]) {
+    for chunk in commands.chunks(500) {
+        let args: Vec<Vec<&str>> = chunk
+            .iter()
+            .map(|command| command.iter().map(String::as_str).collect())
+            .collect();
+        for (reply, args) in c.pipeline(&args).iter().zip(&args) {
+            assert!(!matches!(reply, V::Error(_)), "{args:?}: {reply:?}");
+        }
+    }
+}
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+/// `count` keys `pad:*` (not documents) set to live an hour.
+fn hour_pads(count: usize) -> Vec<Vec<String>> {
+    (0..count)
+        .map(|i| owned(&["SET", &format!("pad:{i}"), "x", "EX", "3600"]))
+        .collect()
+}
+
+/// More keys set to live an hour than the search has matches, every
+/// document among them. Past the first sweep none of them may come due
+/// before the horizon, so the lists are not gone through and the count and
+/// the page come from the postings; they are exact. A matching document
+/// past its time (active expiry off, so nothing deletes it) is neither
+/// counted nor shown.
+#[test]
+fn a_search_counts_its_matches_among_keys_set_to_live_an_hour() {
+    let s = Server::start(&["--enable-debug-command", "yes"]);
+    let mut c = s.conn();
+    tag_index(&mut c);
+    let mut writes = Vec::new();
+    for i in 0..150 {
+        let key = format!("doc:{i}");
+        let tag = if i % 3 == 2 { "b" } else { "a" };
+        writes.push(owned(&["HSET", &key, "t", tag]));
+        writes.push(owned(&["EXPIRE", &key, "3600"]));
+    }
+    writes.extend(hour_pads(3_000));
+    write_all(&mut c, &writes);
+    let want = doc_keys((0..150).filter(|i| i % 3 != 2));
+    assert_eq!(want.len(), 100);
+    // The expiry cycle runs ten times a second, and sweeps each shard's
+    // lists on its first pass over keys with a time to live.
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(tagged(&mut c), (100, want.clone()));
+
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    assert_eq!(c.cmd(&["HSET", "doc:gone", "t", "a"]).int(), 1);
+    assert_eq!(c.cmd(&["PEXPIRE", "doc:gone", "50"]).int(), 1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(tagged(&mut c), (100, want.clone()));
+    // A document set to live an hour that matches comes in.
+    assert_eq!(c.cmd(&["HSET", "doc:new", "t", "a"]).int(), 1);
+    assert_eq!(c.cmd(&["EXPIRE", "doc:new", "3600"]).int(), 1);
+    let mut with_new = want;
+    with_new.push("doc:new".into());
+    with_new.sort();
+    assert_eq!(tagged(&mut c), (101, with_new));
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]);
+}
+
+/// On a replica, which deletes nothing for its time and sweeps no lists: a
+/// matching document past its time is neither counted nor shown, with fewer
+/// keys with a time to live than there are matches (the lists gone through)
+/// and with more (the documents read). Then on the master, whose sweep is
+/// off: the replica is asked first, as a read of the document on the master
+/// would delete it and send the deletion on.
+#[test]
+fn a_replica_counts_no_match_past_its_time() {
+    let master = Server::start(&["--enable-debug-command", "yes"]);
+    let replica = Server::replica_of(&master);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    m.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    tag_index(&mut m);
+    let mut writes: Vec<Vec<String>> = (0..60)
+        .map(|i| owned(&["HSET", &format!("doc:{i}"), "t", "a"]))
+        .collect();
+    writes.push(owned(&["HSET", "doc:gone", "t", "a"]));
+    writes.push(owned(&["PEXPIRE", "doc:gone", "200"]));
+    write_all(&mut m, &writes);
+    caught_up(&mut m, &mut r);
+    thread::sleep(Duration::from_millis(400));
+    let want = doc_keys(0..60);
+    assert_eq!(tagged(&mut r), (60, want.clone()), "the replica");
+
+    write_all(&mut m, &hour_pads(2_000));
+    caught_up(&mut m, &mut r);
+    assert_eq!(tagged(&mut r), (60, want.clone()), "the replica, many keys");
+    assert_eq!(tagged(&mut m), (60, want), "the master");
+}
+
+/// Right after a start, before any sweep has sorted the keys with a time to
+/// live (active expiry off from the first command, before any key has one),
+/// and right after a restart that loads them: the count is exact, with
+/// fewer keys with a time to live than there are matches and with more.
+#[test]
+fn a_search_right_after_start_counts_exactly() {
+    let mut s = Server::start(&["--aof", "--enable-debug-command", "yes"]);
+    let mut c = s.conn();
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    tag_index(&mut c);
+    let mut writes: Vec<Vec<String>> = (0..60)
+        .map(|i| owned(&["HSET", &format!("doc:{i}"), "t", "a"]))
+        .collect();
+    writes.push(owned(&["HSET", "doc:gone", "t", "a"]));
+    writes.push(owned(&["PEXPIRE", "doc:gone", "100"]));
+    write_all(&mut c, &writes);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        tagged(&mut c),
+        (60, doc_keys(0..60)),
+        "few keys with a time"
+    );
+
+    let mut writes = Vec::new();
+    for i in 60..120 {
+        let key = format!("doc:{i}");
+        writes.push(owned(&["HSET", &key, "t", "a"]));
+        writes.push(owned(&["EXPIRE", &key, "3600"]));
+    }
+    writes.extend(hour_pads(2_000));
+    write_all(&mut c, &writes);
+    let want = doc_keys(0..120);
+    assert_eq!(tagged(&mut c), (120, want.clone()), "many keys with a time");
+
+    s.restart();
+    let mut c = s.conn();
+    assert_eq!(tagged(&mut c), (120, want), "after a restart");
 }

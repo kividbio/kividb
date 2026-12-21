@@ -1,12 +1,20 @@
+pub mod backlog;
 pub mod doc_keys;
 pub mod filter;
+pub mod flat;
+pub mod flat_int8;
+pub mod geo;
+pub mod phonetic;
 pub mod postings;
 pub mod quant;
 pub mod score;
+pub mod shape;
 pub mod simd;
 pub mod slots;
 pub mod stem;
 pub mod text;
+pub mod vset_graph;
+use crate::cpus::BuilderExt as _;
 use crate::store::ValueRef;
 use ahash::AHashMap;
 use parking_lot::RwLock;
@@ -147,6 +155,43 @@ impl VectorType {
         })
     }
 
+    /// [`VectorType::decode`] of `blob` into `out`, the same floats, each
+    /// of `out` written, for a blob of `out.len()` elements (see
+    /// [`VectorType::fits`]): a FLAT index decodes a vector into its slot.
+    pub fn decode_into(self, blob: &[u8], out: &mut [std::mem::MaybeUninit<f32>]) {
+        assert!(self.fits(blob, out.len()), "a blob of another length");
+        match self {
+            Self::Float32 => {
+                for (o, b) in out.iter_mut().zip(blob.as_chunks::<4>().0) {
+                    o.write(f32::from_le_bytes(*b));
+                }
+            }
+            Self::Float64 => {
+                for (o, b) in out.iter_mut().zip(blob.as_chunks::<8>().0) {
+                    o.write(f64::from_le_bytes(*b) as f32);
+                }
+            }
+            Self::Float16 => {
+                for (o, b) in out.iter_mut().zip(blob.as_chunks::<2>().0) {
+                    o.write(crate::commands::json_fpha::f16_bits_to_f32(
+                        u16::from_le_bytes(*b),
+                    ));
+                }
+            }
+            Self::BFloat16 => {
+                for (o, b) in out.iter_mut().zip(blob.as_chunks::<2>().0) {
+                    o.write(f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16));
+                }
+            }
+        }
+    }
+
+    /// Whether `blob` is `dim` elements: what [`VectorType::decode`] takes.
+    #[inline]
+    pub fn fits(self, blob: &[u8], dim: usize) -> bool {
+        blob.len() == dim * self.size()
+    }
+
     /// One element as this type's little-endian bytes: a JSON document's
     /// number array is turned into the blob a hash would hold.
     pub fn encode(self, value: f64, out: &mut Vec<u8>) {
@@ -169,6 +214,13 @@ pub enum FieldType {
     Text,
     Tag,
     Numeric,
+    /// A point, `"lon,lat"` (#1004): on JSON, a string or an array of them.
+    Geo,
+    /// A WKT `POINT` or `POLYGON` (#1096), in the plane (`FLAT`) or on the
+    /// sphere (`SPHERICAL`, the default): see `shape`.
+    GeoShape {
+        flat: bool,
+    },
     Vector {
         algo: VectorAlgo,
         dim: usize,
@@ -198,6 +250,8 @@ impl SchemaField {
             FieldType::Text => "TEXT",
             FieldType::Tag => "TAG",
             FieldType::Numeric => "NUMERIC",
+            FieldType::Geo => "GEO",
+            FieldType::GeoShape { .. } => "GEOSHAPE",
             FieldType::Vector { .. } => "VECTOR",
         }
     }
@@ -339,7 +393,10 @@ impl FieldOptions {
                     out.push("CASESENSITIVE".into());
                 }
             }
-            FieldType::Numeric | FieldType::Vector { .. } => {}
+            FieldType::Numeric
+            | FieldType::Geo
+            | FieldType::GeoShape { .. }
+            | FieldType::Vector { .. } => {}
         }
         if self.with_suffix_trie {
             out.push("WITHSUFFIXTRIE".into());
@@ -398,6 +455,13 @@ impl IndexDef {
             a.push("SCORE_FIELD".into());
             a.push(field.clone());
         }
+        if self.nofreqs {
+            a.push("NOFREQS".into());
+        }
+        if let Some(filter) = &self.filter {
+            a.push("FILTER".into());
+            a.push(filter.clone());
+        }
         a.push("SCHEMA".into());
         for field in &self.fields {
             a.push(field.name.clone());
@@ -406,6 +470,9 @@ impl IndexDef {
                 a.push(alias.clone());
             }
             a.push(field.type_name().into());
+            if let FieldType::GeoShape { flat } = field.field_type {
+                a.push(if flat { "FLAT" } else { "SPHERICAL" }.into());
+            }
             if let FieldType::Vector {
                 algo,
                 dim,
@@ -671,6 +738,17 @@ pub struct IndexDef {
     /// `SCORE_FIELD`: the document field whose number multiplies its
     /// relevance. A document without it scores [`IndexDef::default_score`].
     pub score_field: Option<String>,
+    /// `NOFREQS`: a word counts once in a document however often it is in it,
+    /// when relevance is worked out. What the TEXT index holds is unchanged.
+    pub nofreqs: bool,
+    /// `FILTER <expr>`: index-time filter expression restricting which
+    /// documents are included in this index.
+    pub filter: Option<String>,
+    /// Parsed AST of [`IndexDef::filter`].
+    pub filter_expr: Option<Arc<crate::commands::expr::Expr>>,
+    /// Keeps [`FILTERED_ANYWHERE`] in sync with the number of live filtered indexes.
+    #[allow(dead_code)]
+    filter_count: Option<Arc<FilterCount>>,
     /// With `LANGUAGE_FIELD`: the documents whose words were stemmed in a
     /// language other than the index's, and that language. For a write of
     /// some fields of a hash that leaves its language field as it was.
@@ -688,6 +766,158 @@ pub struct IndexDef {
     /// ([`IndexDef::gives_ids`]) are under: how it knows how many it holds
     /// (see [`doc_keys`]).
     pub docs: Arc<doc_keys::DocKeys>,
+    /// The documents left out of the index because a field's value could
+    /// not be indexed (a GEO field that holds no point, #1004), and the
+    /// indexing failures counted, for FT.INFO.
+    pub refusals: Arc<Refusals>,
+    /// Whether the schema has a GEO field: the only kind that refuses a
+    /// document. Without one, a write pays one branch for refusals.
+    pub has_geo: bool,
+    /// Whether the schema has a GEOSHAPE field (#1096), whose values are
+    /// parsed before the postings are written (see `index_fields`). On JSON
+    /// one refuses a document that holds no string there, as in Redis.
+    pub has_shape: bool,
+}
+
+/// Documents left out, over every index: while there are none, a write of
+/// some fields of a hash looks at no index's refusals
+/// (`refused_given_geo`).
+static REFUSED_ANYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of live indexes created with `FILTER`: while 0, partial hash
+/// writes never inspect `store` for missing filter fields.
+static FILTERED_ANYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct FilterCount;
+
+impl FilterCount {
+    fn new() -> Arc<Self> {
+        FILTERED_ANYWHERE.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Arc::new(Self)
+    }
+}
+
+impl Drop for FilterCount {
+    fn drop(&mut self) {
+        FILTERED_ANYWHERE.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What [`IndexDef::refusals`] keeps. As Redis 8.10 counts them: each write
+/// of a document that is refused is a failure, the document's first and
+/// every one after, until a write makes it one the index can hold.
+#[derive(Debug, Default)]
+pub struct Refusals {
+    /// By key, why the document is left out.
+    keys: parking_lot::Mutex<AHashMap<String, String>>,
+    /// How many keys `keys` holds, read without its lock: while it is 0,
+    /// [`Refusals::refused`] takes no lock.
+    count: std::sync::atomic::AtomicUsize,
+    failures: std::sync::atomic::AtomicU64,
+    /// The last failure's error and key.
+    last: parking_lot::Mutex<Option<(String, String)>>,
+}
+
+impl Refusals {
+    /// Whether the document at `key` is left out.
+    #[inline]
+    pub fn refused(&self, key: &str) -> bool {
+        // A key's writes are ordered by its write order, so a refusal of
+        // this key happened before, or happens after, this read of it.
+        if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.keys.lock().contains_key(key)
+    }
+
+    /// Whether no document is left out.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many documents are left out.
+    pub fn len(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The bytes the keys left out take, for FT.INFO's sizes.
+    pub fn bytes(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let keys = self.keys.lock();
+        keys.capacity() * (std::mem::size_of::<(String, String)>() + 1)
+            + keys
+                .iter()
+                .map(|(k, why)| k.capacity() + why.capacity())
+                .sum::<usize>()
+    }
+
+    /// A write of the document at `key` whose GEOSHAPE value could not be
+    /// read, for `why`: a failure, counted, as Redis 8.10 counts it. The
+    /// document stays in the index, without a shape in that field.
+    pub fn fail(&self, key: &str, why: String) {
+        self.failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.last.lock() = Some((why, key.to_string()));
+    }
+
+    /// A write of only some fields of the document at `key`, which is left
+    /// out: refused again, for the reason it was.
+    pub fn refuse_again(&self, key: &str) {
+        let why = self.keys.lock().get(key).cloned();
+        if let Some(why) = why {
+            self.refuse(key, why);
+        }
+    }
+
+    /// A write of the document at `key` was refused, for `why`.
+    pub fn refuse(&self, key: &str, why: String) {
+        if self
+            .keys
+            .lock()
+            .insert(key.to_string(), why.clone())
+            .is_none()
+        {
+            self.count
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            REFUSED_ANYWHERE.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        self.failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.last.lock() = Some((why, key.to_string()));
+    }
+
+    /// The document at `key` is indexed, or gone: no longer left out.
+    pub fn admit(&self, key: &str) {
+        if self.is_empty() {
+            return;
+        }
+        if self.keys.lock().remove(key).is_some() {
+            self.count
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            REFUSED_ANYWHERE.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The failures counted, and the last one's error and key.
+    pub fn report(&self) -> (u64, Option<(String, String)>) {
+        (
+            self.failures.load(std::sync::atomic::Ordering::Relaxed),
+            self.last.lock().clone(),
+        )
+    }
+}
+
+impl Drop for Refusals {
+    /// The index is gone: its documents are no longer left out anywhere.
+    fn drop(&mut self) {
+        let n = *self.count.get_mut();
+        if n > 0 {
+            REFUSED_ANYWHERE.fetch_sub(n, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl IndexDef {
@@ -721,7 +951,9 @@ impl IndexDef {
     #[inline]
     pub fn gives_ids(&self) -> bool {
         self.fields.iter().any(|f| match f.field_type {
-            FieldType::Tag | FieldType::Numeric => true,
+            FieldType::Tag | FieldType::Numeric | FieldType::Geo | FieldType::GeoShape { .. } => {
+                true
+            }
             FieldType::Text => !f.options.noindex,
             _ => false,
         })
@@ -776,7 +1008,7 @@ impl IndexDef {
     fn text_write(
         &self,
         mut changes: Vec<(u16, Vec<String>)>,
-        restemmed: Vec<(u16, bool)>,
+        restemmed: Vec<(u16, bool, bool)>,
         language: stem::Language,
     ) -> Option<postings::WithId> {
         if changes.is_empty() && restemmed.is_empty() {
@@ -784,10 +1016,10 @@ impl IndexDef {
         }
         let text = Arc::clone(&self.text);
         let units = self.text_units();
-        Some(Box::new(move |doc| {
+        Some(Box::new(move |_, doc| {
             let mut text = text.write();
-            for (number, stems) in restemmed {
-                if let Some(tokens) = restem(&text, doc, number, stems, language) {
+            for (number, stems, phonetic) in restemmed {
+                if let Some(tokens) = restem(&text, doc, number, stems, phonetic, language) {
                     changes.push((number, tokens));
                 }
             }
@@ -806,7 +1038,7 @@ impl IndexDef {
         self.text_fields().next()?;
         let text = Arc::clone(&self.text);
         let units = self.text_units();
-        Some(Box::new(move |doc| {
+        Some(Box::new(move |_, doc| {
             text.write()
                 .remove(doc, |f| units.get(f as usize).copied().unwrap_or(1));
         }))
@@ -856,7 +1088,7 @@ impl IndexDef {
         let Some(name) = &self.language.field else {
             return self.language.language;
         };
-        let language = self.language.of(doc.get(name.as_str()).map(|v| &**v));
+        let language = self.language.of(doc.get_bytes(name.as_str()));
         let mut languages = self.doc_languages.write();
         if language == self.language.language {
             languages.remove(key);
@@ -866,13 +1098,23 @@ impl IndexDef {
         language
     }
 
-    /// Whether the index has a TAG or a NUMERIC field: whether it keeps
-    /// postings (see [`postings`]).
+    /// Whether the index has a TAG, NUMERIC or GEOSHAPE field: whether it
+    /// keeps postings a query reads (see [`postings`]).
     #[inline]
     pub fn keeps_postings(&self) -> bool {
-        self.fields
-            .iter()
-            .any(|f| matches!(f.field_type, FieldType::Tag | FieldType::Numeric))
+        self.fields.iter().any(|f| {
+            matches!(
+                f.field_type,
+                FieldType::Tag | FieldType::Numeric | FieldType::GeoShape { .. }
+            )
+        })
+    }
+
+    /// Whether a write's values may keep its document out of the index: a
+    /// GEO field's, or on JSON a GEOSHAPE field's (see `refusal`).
+    #[inline]
+    pub fn refuses(&self) -> bool {
+        self.has_geo || (self.has_shape && matches!(self.on, IndexOn::Json))
     }
 
     /// Whether `key` is under one of the index's prefixes.
@@ -1173,6 +1415,8 @@ pub fn set_alias(store: &mut AHashMap<String, IndexDef>, alias: &str, index: &In
         language: Default::default(),
         default_score: 1.0,
         score_field: None,
+        nofreqs: false,
+        filter: None,
     }
     .into_def();
     store.insert(alias.to_string(), marker);
@@ -1233,6 +1477,10 @@ pub struct IndexSchema {
     pub default_score: f64,
     /// See [`IndexDef::score_field`].
     pub score_field: Option<String>,
+    /// See [`IndexDef::nofreqs`].
+    pub nofreqs: bool,
+    /// See [`IndexDef::filter`].
+    pub filter: Option<String>,
 }
 
 impl IndexSchema {
@@ -1243,7 +1491,7 @@ impl IndexSchema {
         for f in &self.fields {
             if let FieldType::Vector { algo, .. } = &f.field_type {
                 let live = match algo {
-                    VectorAlgo::Flat => LiveIndex::Flat(Arc::new(VectorIndex::new())),
+                    VectorAlgo::Flat => LiveIndex::Flat(VectorIndex::new_shared()),
                     VectorAlgo::Hnsw {
                         m, ef_construction, ..
                     } => LiveIndex::Hnsw(Arc::new(HnswIndex::new(*m, *ef_construction))),
@@ -1251,8 +1499,27 @@ impl IndexSchema {
                 indexes.insert(f.name.clone(), live);
             }
         }
-        let postings = postings::PostingsLock::new(postings::Postings::new(&self.fields));
+        let postings = postings::PostingsLock::new(postings::Postings::new_for(
+            &self.fields,
+            matches!(self.on, IndexOn::Json),
+        ));
+        let has_geo = self
+            .fields
+            .iter()
+            .any(|f| matches!(f.field_type, FieldType::Geo));
+        let has_shape = self
+            .fields
+            .iter()
+            .any(|f| matches!(f.field_type, FieldType::GeoShape { .. }));
+        let filter_expr = self
+            .filter
+            .as_deref()
+            .and_then(|s| crate::commands::expr::parse_strict(s).ok())
+            .map(Arc::new);
+        let filter_count = filter_expr.as_ref().map(|_| FilterCount::new());
         IndexDef {
+            has_geo,
+            has_shape,
             name: self.name,
             db_index: self.db_index,
             on: self.on,
@@ -1264,10 +1531,74 @@ impl IndexSchema {
             language: self.language,
             default_score: self.default_score,
             score_field: self.score_field,
+            nofreqs: self.nofreqs,
+            filter: self.filter,
+            filter_expr,
+            filter_count,
             doc_languages: Arc::new(RwLock::new(AHashMap::new())),
             text: Arc::new(RwLock::new(text::TextIndex::new())),
             postings,
             docs: Arc::default(),
+            refusals: Arc::default(),
+        }
+    }
+}
+
+/// Why the GEOSHAPE fields among `fields` of a JSON document keep it out
+/// of the index, if they do: a value that is no string (`shape::json_bytes`).
+fn json_shape_refusal(fields: &[SchemaField], doc: &Fields, json: bool) -> Option<String> {
+    if !json {
+        return None;
+    }
+    fields
+        .iter()
+        .filter(|f| matches!(f.field_type, FieldType::GeoShape { .. }))
+        .find_map(|f| shape::json_refusal(doc.get_bytes(&f.name)?))
+}
+
+/// The shapes the GEOSHAPE fields among `fields` hold in document `key`,
+/// whose fields are `doc`, each parsed (`None` where it holds none, or one
+/// that cannot be read, which is counted as a failure). Parsed outside any
+/// lock of the index, for the postings to take as they are.
+fn doc_shapes(
+    def: &IndexDef,
+    fields: &[SchemaField],
+    key: &str,
+    doc: &Fields,
+) -> Vec<(String, Option<Arc<shape::Kept>>)> {
+    fields
+        .iter()
+        .filter_map(|f| match f.field_type {
+            FieldType::GeoShape { flat } => Some((
+                f.name.clone(),
+                keep_shape(def, f, key, doc.get_bytes(&f.name), flat),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`shape::keep`] of a GEOSHAPE field's value, a failure counted if it
+/// cannot be read. Nothing is kept for a `NOINDEX` field.
+fn keep_shape(
+    def: &IndexDef,
+    field: &SchemaField,
+    key: &str,
+    raw: Option<&[u8]>,
+    flat: bool,
+) -> Option<Arc<shape::Kept>> {
+    let raw = raw?;
+    if field.options.noindex {
+        return None;
+    }
+    match shape::keep(raw, flat) {
+        Ok(kept) => Some(kept),
+        Err(why) => {
+            def.refusals.fail(
+                key,
+                format!("SEARCH_VALUE_BAD Error indexing geoshape: {why}"),
+            );
+            None
         }
     }
 }
@@ -1278,10 +1609,17 @@ impl IndexSchema {
 /// written after the field was added.
 pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[String]) {
     walk_documents(db, def, |key, inner| {
+        // A document the index left out stays out.
+        if def.refusals.refused(key) || !matches_filter_doc(def, key, &inner) {
+            return;
+        }
         let language = def.language_of(key, &inner);
         let mut changes = Vec::new();
         for field in fields {
-            let Some(text) = inner.get(field).and_then(|b| std::str::from_utf8(b).ok()) else {
+            let Some(text) = inner
+                .get_bytes(field)
+                .and_then(|b| std::str::from_utf8(b).ok())
+            else {
                 continue;
             };
             let Some(schema) = def.fields.iter().find(|f| &f.name == field) else {
@@ -1307,10 +1645,42 @@ pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[Str
 /// field `added`, for an index that gave its documents no ids until now.
 pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaField], scan: bool) {
     def.postings.write().add_fields(added);
+    let json = matches!(def.on, IndexOn::Json);
     walk_documents(db, def, |key, inner| {
+        if !matches_filter_doc(def, key, &inner) {
+            return;
+        }
+        // A GEO field added whose value is no point: the document leaves the
+        // index, as one written with it would (see `index_fields`).
+        if scan {
+            let refused = added
+                .iter()
+                .filter(|f| matches!(f.field_type, FieldType::Geo))
+                .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err())
+                .or_else(|| json_shape_refusal(added, &inner, json));
+            if let Some(why) = refused {
+                unindex_from(def, key);
+                def.refusals.refuse(key, why);
+                return;
+            }
+        }
+        // A document the index left out stays out: no postings, and no id
+        // for `*` to find it by, with SKIPINITIALSCAN too.
+        if def.refusals.refused(key) {
+            return;
+        }
+        // Parsed before the postings' lock is taken.
+        let shapes = if scan {
+            doc_shapes(def, added, key, &inner)
+        } else {
+            Vec::new()
+        };
         let mut postings = def.postings.write();
         if scan {
-            postings.write_doc(key, &inner);
+            let id = postings.write_doc(key, &inner);
+            for (field, kept) in shapes {
+                postings.set_shape(&field, id, kept);
+            }
         } else {
             postings.ensure(key);
         }
@@ -1345,11 +1715,27 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
 pub fn walk_documents(
     db: &crate::store::Db,
     def: &IndexDef,
-    mut visit: impl FnMut(&str, DocFields<'_>),
+    visit: impl FnMut(&str, DocFields<'_>),
 ) {
     if indexing_deferred() {
         return;
     }
+    // The documents the walk puts in come after those written before it,
+    // in the order of their keys (see `postings::Postings::begin_walk`).
+    let numbered = def.gives_ids();
+    if numbered {
+        def.postings.write().begin_walk();
+    }
+    walk_keys(db, def, visit);
+    if numbered {
+        let mut postings = def.postings.write();
+        postings.end_walk();
+        def.postings.done(postings);
+    }
+}
+
+/// [`walk_documents`]'s walk.
+fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, DocFields<'_>)) {
     for shard in db.iter() {
         // The keys themselves, for their order and for reading them; the
         // visit is given the document's name (`key_bytes::text_of`).
@@ -1404,6 +1790,8 @@ pub fn rebuild_indexes(index_store: &IndexStore, store: &crate::store::Store) {
                 language: def.language.clone(),
                 default_score: def.default_score,
                 score_field: def.score_field.clone(),
+                nofreqs: def.nofreqs,
+                filter: def.filter.clone(),
             }
             .into_def();
             indexes.insert(name, fresh.clone());
@@ -1490,6 +1878,12 @@ pub fn backfill_from_db_progress(
 
     let text_fields: Vec<&SchemaField> = def.text_fields().collect();
     let gives_ids = def.gives_ids();
+    let geo_fields: Vec<&SchemaField> = def
+        .fields
+        .iter()
+        .filter(|f| matches!(f.field_type, FieldType::Geo))
+        .collect();
+    let json = matches!(def.on, IndexOn::Json);
 
     let mut keys_matched: usize = 0;
 
@@ -1505,9 +1899,32 @@ pub fn backfill_from_db_progress(
                 keys_matched
             );
         }
+        if !matches_filter_doc(def, key, &inner) {
+            return;
+        }
+        // A GEO field whose value is no point: the document is left out, as
+        // one written with it is (see `index_fields`).
+        if let Some(why) = geo_fields
+            .iter()
+            .find_map(|f| geo::points(inner.get_bytes(&f.name)?, json).err())
+            .or_else(|| json_shape_refusal(&def.fields, &inner, json))
+        {
+            def.refusals.refuse(key, why);
+            return;
+        }
+        // A GEOSHAPE field's values, parsed before the postings' lock is
+        // taken.
+        let shapes = if def.has_shape {
+            doc_shapes(def, &def.fields, key, &inner)
+        } else {
+            Vec::new()
+        };
         let doc = if gives_ids {
             let mut postings = def.postings.write();
             let doc = postings.write_doc(key, &inner);
+            for (field, kept) in shapes {
+                postings.set_shape(&field, doc, kept);
+            }
             def.postings.done(postings);
             doc
         } else {
@@ -1516,22 +1933,32 @@ pub fn backfill_from_db_progress(
         };
 
         for w in &vec_work {
-            let raw_bytes = match inner.get(&w.name) {
-                Some(b) => b.clone(),
+            let raw_bytes = match inner.get_bytes(&w.name) {
+                Some(b) => b,
                 None => continue,
             };
-            let Some(vec) = w.data_type.decode(&raw_bytes, w.dim) else {
+            if !w.data_type.fits(raw_bytes, w.dim) {
+                continue;
+            }
+            let idx = match &w.live {
+                LiveIndex::Flat(idx) => {
+                    // Decoded into its slot.
+                    idx.insert_with(key, w.dim, doc, |slot| {
+                        w.data_type.decode_into(raw_bytes, slot)
+                    });
+                    continue;
+                }
+                LiveIndex::Hnsw(idx) => idx,
+            };
+            let Some(vec) = w.data_type.decode(raw_bytes, w.dim) else {
                 continue;
             };
-            match &w.live {
-                LiveIndex::Flat(idx) => idx.insert(key.to_string(), vec),
-                LiveIndex::Hnsw(idx) => {
-                    if w.loaded && holds_vector(idx, key, &vec, &w.metric) {
-                        continue;
-                    }
-                    hnsw_insert_doc(idx, key.to_string(), vec, &w.metric, doc);
-                }
+            if w.loaded && holds_vector(idx, key, &vec, &w.metric) {
+                continue;
             }
+            // Linked by the helpers, as a write's is: the walk holds the
+            // key's order, so what it read is the key's latest.
+            backlog::write(idx, key, vec, &w.metric, doc);
         }
 
         if text_fields.is_empty() {
@@ -1540,7 +1967,7 @@ pub fn backfill_from_db_progress(
         let language = def.language_of(key, &inner);
         let mut changes = Vec::new();
         for (number, field) in text_fields.iter().enumerate() {
-            if let Some(raw) = inner.get(&field.name)
+            if let Some(raw) = inner.get_bytes(&field.name)
                 && let Ok(s) = std::str::from_utf8(raw)
             {
                 changes.push((number as u16, stem::index_words(def, field, language, s)));
@@ -1562,13 +1989,19 @@ pub fn backfill_from_db_progress(
             // A document's key is kept as text (`key_bytes::text_of`).
             let raw = crate::key_bytes::bytes_of(&key);
             let map = crate::store::get_shard(db, &*raw).read();
+            // A document left out (a GEO field that holds no point, written
+            // after the checkpoint) holds nothing the index keeps.
             let holds = def.covers(&raw)
+                && !def.refusals.refused(&key)
                 && map
                     .peek(&*raw)
                     .and_then(|value| doc_fields(&def.on, &def.fields, value))
                     .and_then(|inner| {
+                        if !matches_filter_doc(def, &key, &inner) {
+                            return None;
+                        }
                         inner
-                            .get(&w.name)
+                            .get_bytes(&w.name)
                             .map(|raw| w.data_type.decode(raw, w.dim).is_some())
                     })
                     .unwrap_or(false);
@@ -1582,6 +2015,12 @@ pub fn backfill_from_db_progress(
 /// Whether `index` holds `vector` for `key`, as an insert of it would have
 /// stored it (a cosine vector at unit length, by the same arithmetic).
 fn holds_vector(index: &HnswIndex, key: &str, vector: &[f32], metric: &DistanceMetric) -> bool {
+    if let Some(same) = index
+        .backlog
+        .with_waiting(key, |w| *w.vector == *as_stored(metric, vector.to_vec()))
+    {
+        return same;
+    }
     let Some(id) = index.key_to_id.read().get(key).copied() else {
         return false;
     };
@@ -1698,22 +2137,8 @@ pub fn drop_all_dicts(dict_store: &DictStore) {
     *g = AHashMap::new();
 }
 
-#[derive(Debug, Default)]
-pub struct VectorIndex {
-    pub vectors: RwLock<AHashMap<String, Vec<f32>>>,
-}
-
-impl VectorIndex {
-    pub fn new() -> Self {
-        Self {
-            vectors: RwLock::new(AHashMap::new()),
-        }
-    }
-
-    pub fn insert(&self, key: String, vec: Vec<f32>) {
-        self.vectors.write().insert(key, vec);
-    }
-}
+/// A FLAT index's vectors: see [`flat`].
+pub use flat::VectorIndex;
 
 /// One node in the HNSW graph: its key, its document id, and its links
 /// above layer 0. Its vector, its layer-0 links and whether it is live are
@@ -1810,11 +2235,39 @@ pub struct HnswIndex {
     /// it kept may name another node now, and it measures its results again
     /// before it answers.
     reused: AtomicU64,
+
+    /// Vectors written and not linked into the graph yet: the helper
+    /// threads link them, and a search measures each meanwhile (see
+    /// [`backlog`]).
+    pub(crate) backlog: backlog::Backlog,
+
+    /// The graph a compaction is building to replace this one, once it has
+    /// begun: every write to this graph is made to it too (see
+    /// [`compact_hnsw`]). Kept after the swap, for writes that found this
+    /// graph before it.
+    shadow: parking_lot::Mutex<Option<Arc<HnswIndex>>>,
+
+    /// Keys written to this graph while it is a compaction's copy in the
+    /// making: the copy leaves them as those writes left them.
+    touched: parking_lot::Mutex<Option<ahash::AHashSet<String>>>,
+
+    /// How the slots lay out the vectors: f32 for FT.SEARCH, a vector set's
+    /// own quantization for its graph (`quant::Encoding`).
+    pub(crate) encoding: quant::Encoding,
+
+    /// A vector set's graph: the keys whose vectors have been linked since
+    /// the set last looked (see `vset_graph`); None for every other graph.
+    pub(crate) linked: Option<parking_lot::Mutex<Vec<Arc<str>>>>,
 }
 
 impl HnswIndex {
     pub fn new(m: usize, ef_construction: usize) -> Self {
         Self {
+            encoding: quant::Encoding::F32,
+            linked: None,
+            backlog: backlog::Backlog::default(),
+            shadow: parking_lot::Mutex::new(None),
+            touched: parking_lot::Mutex::new(None),
             nodes: RwLock::new(HnswNodes::new()),
             slots: std::sync::OnceLock::new(),
             key_to_id: RwLock::new(AHashMap::new()),
@@ -1945,22 +2398,140 @@ impl HnswIndex {
         }
     }
 
+    /// The links of node `id` at `layer` as a snapshot keeps them, appended
+    /// to `out`: only to nodes below `count`, and to live ones. A snapshot
+    /// keeps no deleted node, so each link to one is kept as a link to one
+    /// of its stand-ins (see [`SavedLinks`]): the first that is not `id`
+    /// and not linked yet, or none. A graph read back walks where this one
+    /// walks through deleted nodes (see [`HnswIndex::delete`]), with no
+    /// more links than this one has. `saved` is kept across the nodes of
+    /// one graph written. The caller holds the graph for reading.
+    pub fn saved_links(
+        &self,
+        nodes: &HnswNodes,
+        id: usize,
+        layer: usize,
+        count: usize,
+        saved: &mut SavedLinks,
+        out: &mut Vec<u32>,
+    ) {
+        let start = out.len();
+        let mut raw = std::mem::take(&mut saved.raw);
+        raw.clear();
+        self.links(nodes, id, layer, &mut raw);
+        let usable = |x: u32| (x as usize) < count && x as usize != id;
+        let Some(slots) = self.slots() else {
+            saved.raw = raw;
+            return;
+        };
+        saved.read_live(slots, count);
+        if layer == 0 && saved.at_zero.len() < count {
+            saved.at_zero.resize(count, UNSEEN);
+        }
+        let mut dead = std::mem::take(&mut saved.dead);
+        dead.clear();
+        for &x in raw.iter().filter(|&&x| usable(x)) {
+            if saved.is_live(x) {
+                out.push(x);
+            } else {
+                // Asked for ahead: the entries of the deleted nodes a node
+                // links to lie anywhere, and are read one after the other.
+                if layer == 0 {
+                    slots::prefetch(saved.at_zero[x as usize..].as_ptr().cast());
+                }
+                dead.push(x);
+            }
+        }
+        let mut ats = std::mem::take(&mut saved.ats);
+        ats.clear();
+        for &d in &dead {
+            let (from, len) = saved.stand_ins(self, nodes, d, layer, count);
+            slots::prefetch(saved.all[from as usize..].as_ptr().cast());
+            ats.push((from, len));
+        }
+        for &(from, len) in &ats {
+            if let Some(&x) = saved.all[from as usize..(from + len) as usize]
+                .iter()
+                .find(|&&x| x as usize != id && !out[start..].contains(&x))
+            {
+                out.push(x);
+            }
+        }
+        saved.raw = raw;
+        saved.dead = dead;
+        saved.ats = ats;
+    }
+
+    /// The compaction's new graph this graph's writes are made to as well,
+    /// if one is being built.
+    fn shadow(&self) -> Option<Arc<HnswIndex>> {
+        self.shadow.lock().clone()
+    }
+
+    /// `vector` (as the graph stores it; None: the key's vector is gone)
+    /// written to this graph as a compaction's copy in the making: the key
+    /// is marked under its lock first, and what the copy then finds for it
+    /// is left alone. The write goes through this graph's backlog as any
+    /// other does, so a write made during a compaction links its vector
+    /// once in the write at most, not into both graphs.
+    fn mirror(
+        self: &Arc<Self>,
+        key: &str,
+        vector: Option<Arc<[f32]>>,
+        metric: &DistanceMetric,
+        doc: u32,
+    ) {
+        {
+            let _key = self.backlog.lock_key(key);
+            if let Some(touched) = self.touched.lock().as_mut() {
+                touched.insert(key.to_string());
+            }
+        }
+        match vector {
+            Some(v) => backlog::write_one(self, key, v, metric, doc),
+            None => self.unlink(key),
+        }
+    }
+
+    /// Take `key` out of the graph, and a vector of its waiting in the
+    /// backlog once the graph no longer holds the key.
+    fn unlink(&self, key: &str) {
+        let _key = self.backlog.lock_key(key);
+        let seen = self.backlog.ticket(key);
+        let node_id = self.key_to_id.write().remove(key);
+        if let Some(node_id) = node_id {
+            let mut nodes = self.nodes.write();
+            if nodes.get(node_id).is_some_and(|n| n.key == key) {
+                self.delete(&mut nodes, node_id);
+            }
+        }
+        #[cfg(test)]
+        crate::test_hooks::at("unlink: deleted");
+        self.backlog.forget(key, seen);
+    }
+
     /// Bytes the slots take: the vectors, layer-0 links and flags.
     pub fn slot_bytes(&self) -> usize {
         self.slots.get().map_or(0, |s| s.bytes())
     }
 
-    /// Delete node `id`: its slot is emptied and kept for the next insert.
-    /// Under the graph's write lock.
+    /// Delete node `id`: it leaves the results, and its slot is kept for the
+    /// next insert. Under the graph's write lock.
+    ///
+    /// Its vector, level and links stay until the slot is filled again (or
+    /// a compaction rebuilds the graph): a search walks through it as
+    /// through any node and never returns it. Nodes whose links lead
+    /// through deleted ones, as those inserted beside a group of documents
+    /// that later leave, are reached that way.
     fn delete(&self, nodes: &mut HnswNodes, id: usize) {
         if !self.is_live(id) {
             return;
         }
         let Some(s) = self.slots.get() else { return };
         s.flag(id).store(0, Release);
-        s.write_links(id, std::iter::empty());
         if let Some(node) = nodes.get_mut(id) {
-            *node = HnswNode::empty();
+            node.key = String::new();
+            *node.doc.get_mut() = postings::NO_DOC;
         }
         self.free.lock().push(id as u32);
         self.tombstone_count.fetch_add(1, Relaxed);
@@ -1987,6 +2558,173 @@ impl HnswIndex {
         } else {
             tomb as f64 / total as f64
         }
+    }
+}
+
+/// Deleted nodes [`SavedLinks`] looks through from each deleted node.
+const LOOKED_THROUGH: usize = 256;
+
+/// Stand-ins kept for each deleted node: enough that a node linking to it,
+/// which may be one of them, and its other links leave one over.
+const STAND_INS: usize = 8;
+
+/// What [`HnswIndex::saved_links`] finds for the deleted nodes of one graph
+/// written, by layer: each one's stand-ins, the first live nodes met from
+/// it at that layer, at most [`STAND_INS`] (see `look_through`). Each
+/// deleted node is looked through once a layer, however many links lead to
+/// it, so a snapshot's cost grows with the deleted nodes, not with the
+/// links to them.
+#[derive(Default)]
+pub struct SavedLinks {
+    /// Where in `all` the stand-ins of each deleted node at layer 0 are, by
+    /// id: the first and how many, or `UNSEEN`. A slot each, made once a
+    /// graph written meets a link to a deleted node: an array index where
+    /// each live node's links are written.
+    at_zero: Vec<(u32, u32)>,
+    /// The same above layer 0, by layer and id: few nodes have those layers.
+    above: AHashMap<(u32, u32), (u32, u32)>,
+    /// Which of the nodes below the count written are live, a bit each,
+    /// read from the slots once a graph: a node is deleted only under the
+    /// graph's write lock, which the writer of a snapshot holds off, so a
+    /// node live here stays so. A bit is in the cache where the slots'
+    /// flags, read a link at a time, are not.
+    live: Vec<u64>,
+    all: Vec<u32>,
+    raw: Vec<u32>,
+    dead: Vec<u32>,
+    ats: Vec<(u32, u32)>,
+    seen: ahash::AHashSet<u32>,
+    queue: std::collections::VecDeque<u32>,
+    next: Vec<u32>,
+}
+
+/// A deleted node at layer 0 not looked through yet ([`SavedLinks`]).
+const UNSEEN: (u32, u32) = (u32::MAX, 0);
+
+impl SavedLinks {
+    /// Whether node `x` (below the count written) is live: see `live`.
+    #[inline]
+    fn is_live(&self, x: u32) -> bool {
+        self.live
+            .get(x as usize / 64)
+            .is_some_and(|w| (w >> (x % 64)) & 1 == 1)
+    }
+
+    /// `live` for the nodes below `count`, made the first time.
+    fn read_live(&mut self, slots: &slots::Slots, count: usize) {
+        if !self.live.is_empty() || count == 0 {
+            return;
+        }
+        self.live = vec![0; count.div_ceil(64)];
+        for id in (0..count).filter(|&id| slots.has(id) && slots.is_live(id)) {
+            self.live[id / 64] |= 1 << (id % 64);
+        }
+    }
+
+    /// Where in `all` the stand-ins of deleted node `dead` at `layer` are,
+    /// among the nodes below `count` (`dead` is one of them): the first and
+    /// how many.
+    fn stand_ins(
+        &mut self,
+        index: &HnswIndex,
+        nodes: &HnswNodes,
+        dead: u32,
+        layer: usize,
+        count: usize,
+    ) -> (u32, u32) {
+        if layer == 0 {
+            if self.at_zero.len() < count {
+                self.at_zero.resize(count, UNSEEN);
+            }
+            match self.at_zero[dead as usize] {
+                UNSEEN => {
+                    let at = self.look_through(index, nodes, dead, layer, count);
+                    self.at_zero[dead as usize] = at;
+                    at
+                }
+                at => at,
+            }
+        } else {
+            let key = (layer as u32, dead);
+            match self.above.get(&key) {
+                Some(&at) => at,
+                None => {
+                    let at = self.look_through(index, nodes, dead, layer, count);
+                    self.above.insert(key, at);
+                    at
+                }
+            }
+        }
+    }
+
+    /// The first [`STAND_INS`] live nodes met from `dead`, put in `all`:
+    /// its own live links in the order it keeps them (nearest first, as an
+    /// insert writes them), then, breadth first, those of the deleted nodes
+    /// it links to, until [`LOOKED_THROUGH`] deleted nodes are looked
+    /// through. No vector is read: under the graph's read lock, which a
+    /// write waits on, a snapshot reads only the links. Most deleted nodes
+    /// have enough live links of their own, and are done with no walk.
+    fn look_through(
+        &mut self,
+        index: &HnswIndex,
+        nodes: &HnswNodes,
+        dead: u32,
+        layer: usize,
+        count: usize,
+    ) -> (u32, u32) {
+        let from = self.all.len();
+        let enough = |all: &Vec<u32>| all.len() - from >= STAND_INS;
+        self.next.clear();
+        index.links(nodes, dead as usize, layer, &mut self.next);
+        self.queue.clear();
+        for &x in &self.next {
+            if x as usize >= count || x == dead || self.all[from..].contains(&x) {
+                continue;
+            }
+            if self.is_live(x) {
+                self.all.push(x);
+                if enough(&self.all) {
+                    return (from as u32, STAND_INS as u32);
+                }
+            } else if !self.queue.contains(&x) {
+                self.queue.push_back(x);
+            }
+        }
+        if self.queue.is_empty() {
+            return (from as u32, (self.all.len() - from) as u32);
+        }
+        // Too few: on through the deleted nodes it links to.
+        self.seen.clear();
+        self.seen.insert(dead);
+        self.seen.extend(self.next.iter().copied());
+        let mut looked = 1;
+        'walk: while let Some(d) = self.queue.pop_front() {
+            looked += 1;
+            if looked > LOOKED_THROUGH {
+                break;
+            }
+            self.next.clear();
+            index.links(nodes, d as usize, layer, &mut self.next);
+            for &x in &self.next {
+                if x as usize >= count || !self.seen.insert(x) {
+                    continue;
+                }
+                if self.is_live(x) {
+                    self.all.push(x);
+                    if enough(&self.all) {
+                        break 'walk;
+                    }
+                } else {
+                    self.queue.push_back(x);
+                }
+            }
+        }
+        // A walk that went far leaves a large table, which each `clear`
+        // would sweep whole.
+        if self.seen.capacity() > 4 * LOOKED_THROUGH {
+            self.seen = ahash::AHashSet::new();
+        }
+        (from as u32, (self.all.len() - from) as u32)
     }
 }
 
@@ -2040,6 +2778,25 @@ pub fn register_index_schemas(
     }
 }
 
+/// The order of the documents of each index, from a snapshot (its document
+/// order section): index name, then the documents' keys, first written
+/// first. The walk that puts them in gives them that order. After
+/// [`register_index_schemas`].
+pub fn restore_document_orders(index_store: &IndexStore, orders: Vec<(String, postings::KeyList)>) {
+    if orders.is_empty() {
+        return;
+    }
+    let idx = index_store.read();
+    for (name, keys) in orders {
+        if let Some(def) = idx.get(&name)
+            && !is_alias(&name, def)
+            && def.gives_ids()
+        {
+            def.postings.write().set_loaded_order(keys);
+        }
+    }
+}
+
 // ── Documents ─────────────────────────────────────────────────────────────────
 //
 // An index is `ON HASH` or `ON JSON`. Everything that reads a document for
@@ -2065,13 +2822,13 @@ pub enum DocFields<'a> {
     Shown(Fields),
     Json {
         fields: Fields,
-        doc: parking_lot::RwLockReadGuard<'a, serde_json::Value>,
+        doc: parking_lot::RwLockReadGuard<'a, crate::json_tree::Value>,
     },
 }
 
 impl DocFields<'_> {
     /// The document itself, for a JSON document.
-    pub fn json(&self) -> Option<&serde_json::Value> {
+    pub fn json(&self) -> Option<&crate::json_tree::Value> {
         match self {
             DocFields::Json { doc, .. } => Some(doc),
             _ => None,
@@ -2135,10 +2892,11 @@ pub fn query_doc_fields<'a>(
     on: &IndexOn,
     schema: &[SchemaField],
     value: crate::store::ValueRef<'a>,
+    now: &crate::types::QueryClock,
 ) -> Option<DocFields<'a>> {
     match doc_fields(on, schema, value)? {
         DocFields::HashEx(hash) => {
-            let shown = match hash.shown(crate::types::field_now()) {
+            let shown = match hash.shown(now.get()) {
                 // Every field due: no document, as HGETALL shows it empty.
                 // A hash emptied by removal is no key at all.
                 std::borrow::Cow::Owned(fields) if fields.is_empty() => return None,
@@ -2175,15 +2933,17 @@ fn json_path(path: &str) -> Option<Arc<crate::commands::json_path::Query>> {
 
 /// What a JSON document holds for each field of `schema`, keyed by the
 /// field's path.
-pub fn project_json(schema: &[SchemaField], doc: &serde_json::Value) -> Fields {
-    let mut fields = Fields::with_capacity_and_hasher(schema.len(), Default::default());
+pub fn project_json(schema: &[SchemaField], doc: &crate::json_tree::Value) -> Fields {
+    // A table from the start: a vector field is longer than a block takes,
+    // and a block would be filled only to be moved.
+    let mut fields = Fields::table_with_capacity(schema.len());
     for field in schema {
         let Some(query) = json_path(&field.name) else {
             continue;
         };
         let values = query.values(doc);
         if let Some(bytes) = json_field_bytes(field, &values) {
-            fields.insert(field.name.clone(), bytes);
+            fields.insert_owned(field.name.clone(), bytes);
         }
     }
     fields
@@ -2191,10 +2951,10 @@ pub fn project_json(schema: &[SchemaField], doc: &serde_json::Value) -> Fields {
 
 /// The strings among `values`, with those inside arrays.
 fn json_strings<'a>(
-    values: &'a [std::borrow::Cow<'a, serde_json::Value>],
+    values: &'a [std::borrow::Cow<'a, crate::json_tree::Value>],
     booleans: bool,
 ) -> Vec<std::borrow::Cow<'a, str>> {
-    use serde_json::Value;
+    use crate::json_tree::Value;
     use std::borrow::Cow;
     let mut out = Vec::new();
     let mut take = |value: &'a Value| match value {
@@ -2204,7 +2964,8 @@ fn json_strings<'a>(
     };
     for value in values {
         match value.as_ref() {
-            Value::Array(items) => items.iter().for_each(&mut take),
+            // A packed array holds numbers only, none of which is taken.
+            Value::Array(items) => items.items().unwrap_or_default().iter().for_each(&mut take),
             other => take(other),
         }
     }
@@ -2213,9 +2974,9 @@ fn json_strings<'a>(
 
 fn json_field_bytes(
     field: &SchemaField,
-    values: &[std::borrow::Cow<'_, serde_json::Value>],
+    values: &[std::borrow::Cow<'_, crate::json_tree::Value>],
 ) -> Option<Arc<[u8]>> {
-    use serde_json::Value;
+    use crate::json_tree::{Array, Value};
     let first = values.first()?;
     match &field.field_type {
         FieldType::Text => {
@@ -2230,15 +2991,20 @@ fn json_field_bytes(
         FieldType::Numeric => {
             // The first number the path selects.
             let number = values.iter().find_map(|value| match value.as_ref() {
-                Value::Number(n) => Some(n),
-                Value::Array(items) => items.iter().find_map(|item| match item {
-                    Value::Number(n) => Some(n),
+                Value::Number(n) => Some(n.clone()),
+                Value::Array(Array::Items(items)) => items.iter().find_map(|item| match item {
+                    Value::Number(n) => Some(n.clone()),
                     _ => None,
                 }),
+                Value::Array(Array::Packed(packed)) => {
+                    (!packed.is_empty()).then(|| packed.number(0))
+                }
                 _ => None,
             })?;
             Some(Arc::from(number.to_string().into_bytes()))
         }
+        FieldType::Geo => geo::json_bytes(values),
+        FieldType::GeoShape { .. } => shape::json_bytes(values),
         // The blob a hash would hold, in the field's type, so that one
         // decoder reads both.
         FieldType::Vector { dim, data_type, .. } => {
@@ -2249,8 +3015,18 @@ fn json_field_bytes(
                 return None;
             }
             let mut bytes = Vec::with_capacity(dim * data_type.size());
-            for item in items {
-                data_type.encode(item.as_f64()?, &mut bytes);
+            match items {
+                // Read from the buffer: no node is made for an element.
+                Array::Packed(packed) => {
+                    for at in 0..packed.len() {
+                        data_type.encode(packed.f64_at(at), &mut bytes);
+                    }
+                }
+                Array::Items(items) => {
+                    for item in items {
+                        data_type.encode(item.as_f64()?, &mut bytes);
+                    }
+                }
             }
             Some(Arc::from(bytes))
         }
@@ -2258,10 +3034,10 @@ fn json_field_bytes(
 }
 
 /// The number at `path` in a JSON document, as `SCORE_FIELD` reads it.
-pub(crate) fn json_score_field_number(path: &str, doc: &serde_json::Value) -> Option<f64> {
+pub(crate) fn json_score_field_number(path: &str, doc: &crate::json_tree::Value) -> Option<f64> {
     let query = json_path(path)?;
     let values = query.values(doc);
-    let serde_json::Value::Number(number) = values.first()?.as_ref() else {
+    let crate::json_tree::Value::Number(number) = values.first()?.as_ref() else {
         return None;
     };
     number.as_f64()
@@ -2269,11 +3045,11 @@ pub(crate) fn json_score_field_number(path: &str, doc: &serde_json::Value) -> Op
 
 /// What `FT.SEARCH … RETURN` shows for `path` of a JSON document: a string
 /// as it is, anything else as JSON. `None` if the path selects nothing.
-pub fn json_return_value(doc: &serde_json::Value, path: &str) -> Option<Vec<u8>> {
+pub fn json_return_value(doc: &crate::json_tree::Value, path: &str) -> Option<Vec<u8>> {
     let query = json_path(path)?;
     let values = query.values(doc);
     Some(match values.first()?.as_ref() {
-        serde_json::Value::String(s) => s.clone().into_bytes(),
+        crate::json_tree::Value::String(s) => s.clone().into_bytes(),
         other => crate::commands::json::json_bytes(other),
     })
 }
@@ -2284,10 +3060,14 @@ pub fn maybe_index_json(
     index_store: &IndexStore,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
-    doc: &serde_json::Value,
+    doc: &crate::json_tree::Value,
 ) {
     let key = key.as_ref();
-    if indexing_deferred() || index_store.none() {
+    if index_store.none() {
+        return;
+    }
+    if indexing_deferred() {
+        note_replayed(index_store, db, key, IndexOn::Json, |_| true);
         return;
     }
     let store = index_store.read();
@@ -2299,8 +3079,14 @@ pub fn maybe_index_json(
         {
             continue;
         }
-        let fields: Vec<(String, Arc<[u8]>)> = project_json(&def.fields, doc).into_iter().collect();
-        index_fields(def, &crate::key_bytes::text_of(key), &fields, Write::Whole);
+        let fields = schema_names(project_json(&def.fields, doc));
+        index_fields(
+            def,
+            &crate::key_bytes::text_of(key),
+            &fields,
+            Write::Whole,
+            &[],
+        );
     }
 }
 
@@ -2317,13 +3103,16 @@ pub fn reindex_json_key(
     key: &(impl AsRef<[u8]> + ?Sized),
 ) {
     let key = key.as_ref();
-    if indexing_deferred()
-        || index_store.none()
+    if index_store.none()
         || !index_store
             .read()
             .values()
             .any(|def| matches!(def.on, IndexOn::Json))
     {
+        return;
+    }
+    if indexing_deferred() {
+        note_replayed(index_store, db, key, IndexOn::Json, |_| true);
         return;
     }
     let Some(db_ref) = store.get(db) else {
@@ -2353,8 +3142,35 @@ pub fn reindex_key(
     key: &(impl AsRef<[u8]> + ?Sized),
     how: Write,
 ) {
-    let key = key.as_ref();
-    if indexing_deferred() || index_store.none() {
+    reindex_key_naming(index_store, store, db, key.as_ref(), how, &[]);
+}
+
+/// [`reindex_key`] after a command that wrote the fields `named` of the hash
+/// (`HDEL`, `HINCRBY`, a field that expired): one of an index's makes the
+/// document the last written in its order (see [`moves`]).
+pub fn reindex_key_naming(
+    index_store: &IndexStore,
+    store: &crate::store::Store,
+    db: usize,
+    key: &[u8],
+    how: Write,
+    named: &[&[u8]],
+) {
+    if index_store.none() {
+        return;
+    }
+    if indexing_deferred() {
+        // A key that holds nothing now (the old name of a `RENAME`) was
+        // not written.
+        let there = store
+            .get(db)
+            .is_some_and(|d| crate::store::get_shard(d, key).read().peek(key).is_some());
+        if there {
+            note_replayed(index_store, db, key, IndexOn::Hash, |def| {
+                moves(def, &[], how, named)
+            });
+            note_replayed(index_store, db, key, IndexOn::Json, |_| how == Write::Whole);
+        }
         return;
     }
     let indexes = index_store.read();
@@ -2380,23 +3196,32 @@ pub fn reindex_key(
                 let pairs: Vec<(String, Arc<[u8]>)> = hash
                     .read()
                     .iter()
-                    .map(|(field, value)| (field.to_string(), Arc::clone(value)))
+                    .filter_map(|(field, value)| {
+                        Some((
+                            std::str::from_utf8(field).ok()?.to_owned(),
+                            value.to_shared(),
+                        ))
+                    })
                     .collect();
-                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how);
+                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named);
             }
             (IndexOn::Hash, Some(crate::types::KiviDBValue::HashEx(hash))) => {
                 let pairs: Vec<(String, Arc<[u8]>)> = hash
                     .read()
                     .fields
                     .iter()
-                    .map(|(field, value)| (field.to_string(), Arc::clone(value)))
+                    .filter_map(|(field, value)| {
+                        Some((
+                            std::str::from_utf8(field).ok()?.to_owned(),
+                            value.to_shared(),
+                        ))
+                    })
                     .collect();
-                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how);
+                index_fields(def, &crate::key_bytes::text_of(key), &pairs, how, named);
             }
             (IndexOn::Json, Some(crate::types::KiviDBValue::Json(doc))) => {
-                let fields: Vec<(String, Arc<[u8]>)> =
-                    project_json(&def.fields, &doc.read()).into_iter().collect();
-                index_fields(def, &crate::key_bytes::text_of(key), &fields, how);
+                let fields = schema_names(project_json(&def.fields, &doc.read()));
+                index_fields(def, &crate::key_bytes::text_of(key), &fields, how, named);
             }
             _ => unindex_from(def, &crate::key_bytes::text_of(key)),
         }
@@ -2421,6 +3246,7 @@ pub enum Write {
 /// Some fields of a hash in database `db` were written: bring the `ON HASH`
 /// indexes of that database that cover its key up to date with them. `how`
 /// is [`Write::Whole`] for a hash the write created.
+#[cfg(test)]
 pub fn maybe_index(
     index_store: &IndexStore,
     db: usize,
@@ -2428,11 +3254,69 @@ pub fn maybe_index(
     fields: &[(String, Arc<[u8]>)],
     how: Write,
 ) {
+    maybe_index_in(index_store, None, db, key, fields, how);
+}
+
+fn read_hash_fields(
+    store: &crate::store::Store,
+    db: usize,
+    key: &[u8],
+) -> Option<Vec<(String, Arc<[u8]>)>> {
+    let db_ref = store.get(db)?;
+    let value = crate::store::get_shard(db_ref, key)
+        .read()
+        .get(key)
+        .map(ValueRef::to_value)?;
+    match value {
+        crate::types::KiviDBValue::Hash(hash) => Some(
+            hash.read()
+                .iter()
+                .filter_map(|(field, value)| {
+                    Some((
+                        std::str::from_utf8(field).ok()?.to_owned(),
+                        value.to_shared(),
+                    ))
+                })
+                .collect(),
+        ),
+        crate::types::KiviDBValue::HashEx(hash) => Some(
+            hash.read()
+                .fields
+                .iter()
+                .filter_map(|(field, value)| {
+                    Some((
+                        std::str::from_utf8(field).ok()?.to_owned(),
+                        value.to_shared(),
+                    ))
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn maybe_index_in(
+    index_store: &IndexStore,
+    db_store: Option<&crate::store::Store>,
+    db: usize,
+    key: &(impl AsRef<[u8]> + ?Sized),
+    fields: &[(String, Arc<[u8]>)],
+    how: Write,
+) {
     let key = key.as_ref();
-    if indexing_deferred() || index_store.none() {
+    if index_store.none() {
+        return;
+    }
+    if indexing_deferred() {
+        note_replayed(index_store, db, key, IndexOn::Hash, |def| {
+            moves(def, fields, how, &[])
+        });
         return;
     }
     let store = index_store.read();
+    let key_text = crate::key_bytes::text_of(key);
+    let mut full_fields: Option<Vec<(String, Arc<[u8]>)>> = None;
+    let mut full_loaded = false;
 
     for (name, def) in store.iter() {
         if is_alias(name, def)
@@ -2442,16 +3326,255 @@ pub fn maybe_index(
         {
             continue;
         }
-        index_fields(def, &crate::key_bytes::text_of(key), fields, how);
+        if def.filter_expr.is_some()
+            && how == Write::Fields
+            && FILTERED_ANYWHERE.load(std::sync::atomic::Ordering::Acquire) > 0
+            && let Some(s) = db_store
+        {
+            if !full_loaded {
+                full_fields = read_hash_fields(s, db, key);
+                full_loaded = true;
+            }
+            if let Some(all_fields) = &full_fields {
+                let wrote_vector = def.fields.iter().any(|f| {
+                    matches!(f.field_type, FieldType::Vector { .. })
+                        && fields.iter().any(|(n, _)| n == &f.name)
+                });
+                let named: Vec<&[u8]> = fields.iter().map(|(n, _)| n.as_bytes()).collect();
+                let eff_how = if wrote_vector {
+                    Write::Whole
+                } else {
+                    Write::Refresh
+                };
+                index_fields(def, &key_text, all_fields, eff_how, &named);
+                continue;
+            }
+        }
+        index_fields(def, &key_text, fields, how, &[]);
     }
 }
 
+thread_local! {
+    /// The numbers the document under the old name of a `RENAME` had, by
+    /// its indexes' postings ([`renaming`]), for [`renamed`] to give the
+    /// document under the new name. Set and taken by one command on its
+    /// thread.
+    static RENAMING: std::cell::RefCell<Vec<(postings::SharedPostings, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A `RENAME` is about to take the document at `from` (database `db`) out:
+/// the number it has in each index is kept for [`renamed`]. Called by the
+/// command, which holds the order of both keys, before it moves the value.
+pub fn renaming(index_store: &IndexStore, db: usize, from: &[u8]) {
+    RENAMING.with(|numbers| numbers.borrow_mut().clear());
+    if indexing_deferred() || index_store.none() {
+        return;
+    }
+    let text = crate::key_bytes::text_of(from);
+    let store = index_store.read();
+    let mut numbers = Vec::new();
+    for (name, def) in store.iter() {
+        if is_alias(name, def) || def.db_index != db || !def.gives_ids() || !def.covers(from) {
+            continue;
+        }
+        if let Some(number) = def.postings.read().number_of(&text) {
+            numbers.push((Arc::clone(&def.postings), number));
+        }
+    }
+    RENAMING.with(|kept| *kept.borrow_mut() = numbers);
+}
+
+/// `from` was renamed to `to` in database `db` (`RENAME`): each index of
+/// the new key gives its document the number the old key's had there
+/// ([`renaming`]), so that it keeps its place in the index's order; in a
+/// replay that puts indexing off, the walk after it does so.
+pub fn renamed(index_store: &IndexStore, db: usize, from: &[u8], to: &[u8]) {
+    let numbers = RENAMING.with(|kept| std::mem::take(&mut *kept.borrow_mut()));
+    if index_store.none() {
+        return;
+    }
+    let (from, to_text) = (
+        crate::key_bytes::text_of(from),
+        crate::key_bytes::text_of(to),
+    );
+    let deferred = indexing_deferred();
+    let store = index_store.read();
+    for (name, def) in store.iter() {
+        if is_alias(name, def) || def.db_index != db || !def.gives_ids() || !def.covers(to) {
+            continue;
+        }
+        if deferred {
+            let mut postings = def.postings.write();
+            postings.replayed_rename(&from, &to_text);
+            def.postings.done(postings);
+        } else if let Some((_, number)) = numbers
+            .iter()
+            .find(|(postings, _)| Arc::ptr_eq(postings, &def.postings))
+        {
+            let mut postings = def.postings.write();
+            postings.carry(&to_text, *number);
+            def.postings.done(postings);
+        }
+    }
+}
+
+/// Whether a write makes the document the last written in `def`'s order of
+/// its documents (see `postings::KeyOrder`), as in Redis: one put under its
+/// key whole, or one that names a field of the index (`fields` written, or
+/// `named` by the command), even with the value it had. A write of other
+/// fields of a hash leaves it where it is.
+fn moves(def: &IndexDef, fields: &[(String, Arc<[u8]>)], how: Write, named: &[&[u8]]) -> bool {
+    match how {
+        Write::Whole => true,
+        Write::Fields => fields
+            .iter()
+            .any(|(name, _)| def.fields.iter().any(|f| f.name == *name)),
+        Write::Refresh => named
+            .iter()
+            .any(|name| def.fields.iter().any(|f| f.name.as_bytes() == *name)),
+    }
+}
+
+/// A replay that puts indexing off wrote the document at `key` (of an index
+/// `on`): each index of it that the write `moves` in notes it, for the walk
+/// after the replay to put the documents in in the order of their writes.
+fn note_replayed(
+    index_store: &IndexStore,
+    db: usize,
+    key: &[u8],
+    on: IndexOn,
+    moves: impl Fn(&IndexDef) -> bool,
+) {
+    let store = index_store.read();
+    for (name, def) in store.iter() {
+        if is_alias(name, def)
+            || def.on != on
+            || def.db_index != db
+            || !def.gives_ids()
+            || !def.covers(key)
+            || !moves(def)
+        {
+            continue;
+        }
+        def.postings
+            .write()
+            .replayed(&crate::key_bytes::text_of(key));
+    }
+}
+
+/// The fields of a JSON document's projection, by the names the schema
+/// gives them, which are text.
+fn schema_names(projected: Fields) -> Vec<(String, Arc<[u8]>)> {
+    projected
+        .into_iter()
+        .filter_map(|(name, value)| Some((String::from_utf8(name).ok()?, value)))
+        .collect()
+}
+
+/// Whether an `ON HASH` index of database `db` left the document at `key`
+/// out, and `pairs` write one of that index's GEO fields.
+fn refused_given_geo(
+    index_store: &IndexStore,
+    db: usize,
+    key: &[u8],
+    pairs: &[[&[u8]; 2]],
+) -> bool {
+    if REFUSED_ANYWHERE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let indexes = index_store.read();
+    let text = crate::key_bytes::text_of(key);
+    indexes.iter().any(|(name, def)| {
+        def.has_geo
+            && !def.refusals.is_empty()
+            && !is_alias(name, def)
+            && def.db_index == db
+            && def.covers(key)
+            && def.refusals.refused(&text)
+            && def
+                .fields
+                .iter()
+                .filter(|f| matches!(f.field_type, FieldType::Geo))
+                .any(|f| pairs.iter().any(|[field, _]| *field == f.name.as_bytes()))
+    })
+}
+
+/// [`maybe_index`] of a command's own `[field, value]` pairs (`HSET`,
+/// `HSETEX`, `HIMPORT SET`), each field its bytes: copied only when an index
+/// may cover the key. A schema names its fields in UTF-8, so a field whose
+/// name is not UTF-8 is no field of any index, and is not passed on.
+pub fn maybe_index_pairs(
+    index_store: &IndexStore,
+    store: &crate::store::Store,
+    db: usize,
+    key: &(impl AsRef<[u8]> + ?Sized),
+    pairs: &[[&[u8]; 2]],
+    how: Write,
+) {
+    if index_store.none() {
+        return;
+    }
+    // A document an index left out (a GEO field that held no point), given
+    // a value for that field: it may be one the index can hold now, and
+    // then all its fields are to be indexed, not only those written. So the
+    // whole document is read, for every index of its key.
+    if how == Write::Fields && refused_given_geo(index_store, db, key.as_ref(), pairs) {
+        reindex_key(index_store, store, db, key, Write::Whole);
+        return;
+    }
+    let fields: Vec<(String, Arc<[u8]>)> = pairs
+        .iter()
+        .filter_map(|[field, value]| {
+            let name = std::str::from_utf8(field).ok()?;
+            Some((name.to_owned(), Arc::from(*value)))
+        })
+        .collect();
+    maybe_index_in(index_store, Some(store), db, key, &fields, how);
+}
+
 /// Index `fields` of the document at `key` in `def`: the words of its TEXT
-/// fields, its TAG and NUMERIC values, and its vectors.
-fn index_fields(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)], how: Write) {
+/// fields, its TAG and NUMERIC values, and its vectors. `named`: the fields
+/// a [`Write::Refresh`] names (see [`moves`]).
+fn index_fields(
+    def: &IndexDef,
+    key: &str,
+    fields: &[(String, Arc<[u8]>)],
+    how: Write,
+    named: &[&[u8]],
+) {
     #[cfg(test)]
     crate::test_hooks::at("index_fields: fields read");
     let whole = how != Write::Fields;
+
+    if !matches_filter_pairs(def, key, fields) {
+        unindex_from(def, key);
+        return;
+    }
+
+    // ── A document the index cannot hold ────────────────────────────────────
+    //
+    // A GEO field whose value is no point keeps the whole document out, as
+    // in Redis: it is taken out of everything and counted as a failure. A
+    // document left out stays out until a write makes it whole again; a
+    // write of its other fields alone is refused again, and counted
+    // (`maybe_index_pairs` indexes the whole document when a write gives it
+    // a GEO field's value). The check is general: a NUMERIC field could be
+    // made to refuse its document the same way.
+    if def.refuses() {
+        if let Some(why) = refusal(def, fields) {
+            unindex_from(def, key);
+            def.refusals.refuse(key, why);
+            return;
+        }
+        if def.refusals.refused(key) {
+            if !whole {
+                def.refusals.refuse_again(key);
+                return;
+            }
+            def.refusals.admit(key);
+        }
+    }
 
     // ── The words of the TEXT fields written ────────────────────────────────
     //
@@ -2459,7 +3582,7 @@ fn index_fields(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)], how: 
     // stopwords left out, with their stems (see `IndexDef::write_text`).
     // Read before any lock is taken.
     let mut changes: Vec<(u16, Vec<String>)> = Vec::new();
-    let mut restemmed: Vec<(u16, bool)> = Vec::new();
+    let mut restemmed: Vec<(u16, bool, bool)> = Vec::new();
     let mut language = def.language.language;
     if def.text_fields().next().is_some() {
         let before = (def.language.field.is_some() && !whole).then(|| {
@@ -2478,7 +3601,7 @@ fn index_fields(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)], how: 
                 } else if before.is_some_and(|before| before != language) {
                     // The document's language changed and this field did
                     // not: its words are stemmed again in the new one.
-                    restemmed.push((number, !f.options.nostem));
+                    restemmed.push((number, !f.options.nostem, f.options.phonetic.is_some()));
                 }
                 continue;
             };
@@ -2500,8 +3623,12 @@ fn index_fields(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)], how: 
     // with it: the postings write them with the id they give it, under their
     // lock, at once or when the queue is applied (see `postings::WithId`).
     let doc = if def.gives_ids() {
-        let words = def.text_write(changes, restemmed, language);
-        def.postings.write_fields(key, fields, whole, words)
+        let mut words = def.text_write(changes, restemmed, language);
+        if def.has_shape {
+            words = with_shapes(def, key, fields, words);
+        }
+        let moves = moves(def, fields, how, named);
+        def.postings.write_fields(key, fields, whole, moves, words)
     } else {
         def.docs.add(key);
         postings::NO_DOC
@@ -2526,28 +3653,74 @@ fn index_fields(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)], how: 
             let Some(live) = def.indexes.get(&f.name) else {
                 continue;
             };
-            let vec = fields
+            let blob = fields
                 .iter()
                 .find(|(n, _)| n == &f.name)
-                .and_then(|(_, b)| data_type.decode(b, dim));
-            let Some(vec) = vec else {
+                .map(|(_, b)| &**b)
+                .filter(|b| data_type.fits(b, dim));
+            let Some(blob) = blob else {
                 // The document holds no vector there (any more).
                 if whole {
                     unindex_vector(live, key);
                 }
                 continue;
             };
-            match live {
-                LiveIndex::Flat(idx) => idx.insert(key.to_string(), vec),
-                LiveIndex::Hnsw(idx) => {
-                    if how == Write::Refresh && idx.key_to_id.read().contains_key(key) {
-                        continue;
-                    }
-                    hnsw_insert_doc(idx, key.to_string(), vec, &metric, doc);
+            let idx = match live {
+                LiveIndex::Flat(idx) => {
+                    // Decoded into its slot.
+                    idx.insert_with(key, dim, doc, |slot| data_type.decode_into(blob, slot));
+                    continue;
                 }
+                LiveIndex::Hnsw(idx) => idx,
+            };
+            let Some(vec) = data_type.decode(blob, dim) else {
+                continue;
+            };
+            if how == Write::Refresh
+                && (idx.backlog.holds(key) || idx.key_to_id.read().contains_key(key))
+            {
+                continue;
             }
+            // Once per command, whatever it writes to how many indexes; the
+            // walks over the keys do not come here.
+            backlog::count_write();
+            backlog::write(idx, key, vec, &metric, doc);
         }
     }
+}
+
+/// `then` and, after it, the shapes of the GEOSHAPE fields among `fields`
+/// put in the postings with the document's id, in the same hold of their
+/// lock. Each is parsed here, before the lock is taken; one that cannot be
+/// read is counted as a failure, and the field holds no shape.
+fn with_shapes(
+    def: &IndexDef,
+    key: &str,
+    fields: &[(String, Arc<[u8]>)],
+    then: Option<postings::WithId>,
+) -> Option<postings::WithId> {
+    let shapes: Vec<(String, Option<Arc<shape::Kept>>)> = def
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let FieldType::GeoShape { flat } = f.field_type else {
+                return None;
+            };
+            let (_, raw) = fields.iter().find(|(name, _)| *name == f.name)?;
+            Some((f.name.clone(), keep_shape(def, f, key, Some(raw), flat)))
+        })
+        .collect();
+    if shapes.is_empty() {
+        return then;
+    }
+    Some(Box::new(move |postings, id| {
+        if let Some(then) = then {
+            then(postings, id);
+        }
+        for (field, kept) in shapes {
+            postings.set_shape(&field, id, kept);
+        }
+    }))
 }
 
 /// The words TEXT field `number` of document `doc` holds in `text`, stemmed
@@ -2557,9 +3730,15 @@ fn restem(
     doc: u32,
     number: u16,
     stems: bool,
+    phonetic: bool,
     language: stem::Language,
 ) -> Option<Vec<String>> {
     let words = text.field_words(doc, number)?;
+    let min_phonetic = if phonetic {
+        crate::commands::search_tools::config_number("MIN_PHONETIC_TERM_LEN", 3) as usize
+    } else {
+        0
+    };
     let mut tokens = Vec::with_capacity(words.len() * 2);
     for word in words {
         let stemmed = if stems {
@@ -2567,7 +3746,13 @@ fn restem(
         } else {
             None
         };
+        let code = if phonetic {
+            phonetic::term_of(&word, min_phonetic)
+        } else {
+            None
+        };
         tokens.push(word);
+        tokens.extend(code);
         if let Some(s) = stemmed {
             tokens.push(format!("{}{s}", stem::STEM_PREFIX));
         }
@@ -2579,19 +3764,90 @@ fn restem(
 /// FLAT index, at once; from a graph, by deleting its node in place.
 fn unindex_vector(live: &LiveIndex, key: &str) {
     match live {
-        LiveIndex::Flat(idx) => {
-            idx.vectors.write().remove(key);
-        }
+        LiveIndex::Flat(idx) => idx.remove(key),
         LiveIndex::Hnsw(idx) => {
-            let node_id = idx.key_to_id.write().remove(key);
-            if let Some(node_id) = node_id {
-                let mut nodes = idx.nodes.write();
-                if nodes.get(node_id).is_some_and(|n| n.key == key) {
-                    idx.delete(&mut nodes, node_id);
-                }
+            idx.unlink(key);
+            if let Some(shadow) = idx.shadow() {
+                shadow.mirror(key, None, &DistanceMetric::L2, postings::NO_DOC);
             }
         }
     }
+}
+
+/// Why `fields` keep their document out of `def`, if they do: a GEO field
+/// whose value is no point (`geo::points`).
+fn bytes_to_expr_value(bytes: &[u8], json: bool) -> crate::commands::expr::Value {
+    match std::str::from_utf8(bytes) {
+        Ok("true") if json => crate::commands::expr::Value::Bool(true),
+        Ok("false") if json => crate::commands::expr::Value::Bool(false),
+        Ok(s) => crate::commands::expr::Value::Str(s.to_owned()),
+        Err(_) => crate::commands::expr::Value::Nil,
+    }
+}
+
+/// Whether `doc` satisfies `def.filter_expr` (always `true` when no `FILTER` is set).
+pub fn matches_filter_doc(def: &IndexDef, key: &str, doc: &DocFields<'_>) -> bool {
+    let Some(expr) = &def.filter_expr else {
+        return true;
+    };
+    let json = matches!(def.on, IndexOn::Json);
+    crate::commands::expr::eval_index_filter(expr, &|name| {
+        if name == "__key" {
+            return crate::commands::expr::Value::Str(key.to_owned());
+        }
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            return match doc.get_bytes(&field.name) {
+                Some(bytes) => bytes_to_expr_value(bytes, json),
+                None => crate::commands::expr::Value::Nil,
+            };
+        }
+        if !json && let Some(bytes) = doc.get_bytes(name) {
+            return bytes_to_expr_value(bytes, false);
+        }
+        crate::commands::expr::Value::Nil
+    })
+}
+
+fn matches_filter_pairs(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)]) -> bool {
+    let Some(expr) = &def.filter_expr else {
+        return true;
+    };
+    let json = matches!(def.on, IndexOn::Json);
+    crate::commands::expr::eval_index_filter(expr, &|name| {
+        if name == "__key" {
+            return crate::commands::expr::Value::Str(key.to_owned());
+        }
+        if let Some(field) = def.fields.iter().find(|f| f.attribute() == name) {
+            return match fields.iter().find(|(n, _)| n == &field.name) {
+                Some((_, bytes)) => bytes_to_expr_value(bytes, json),
+                None => crate::commands::expr::Value::Nil,
+            };
+        }
+        if !json && let Some((_, bytes)) = fields.iter().find(|(n, _)| n == name) {
+            return bytes_to_expr_value(bytes, false);
+        }
+        crate::commands::expr::Value::Nil
+    })
+}
+
+fn refusal(def: &IndexDef, fields: &[(String, Arc<[u8]>)]) -> Option<String> {
+    if !def.refuses() {
+        return None;
+    }
+    let json = matches!(def.on, IndexOn::Json);
+    def.fields.iter().find_map(|f| {
+        let raw = || {
+            fields
+                .iter()
+                .find(|(name, _)| name == &f.name)
+                .map(|(_, raw)| raw)
+        };
+        match f.field_type {
+            FieldType::Geo => geo::points(raw()?, json).err(),
+            FieldType::GeoShape { .. } if json => shape::json_refusal(raw()?),
+            _ => None,
+        }
+    })
 }
 
 /// The document at `key` has left `def`: its vectors, then its words, then
@@ -2608,6 +3864,7 @@ fn unindex_from(def: &IndexDef, key: &str) {
         def.docs.remove(key);
     }
     def.forget_language(key);
+    def.refusals.admit(key);
 }
 
 // ── Keys that expire on being read ───────────────────────────────────────────
@@ -2806,6 +4063,8 @@ mod indexes_tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
@@ -2859,7 +4118,7 @@ mod indexes_tests {
         let added = Arc::new(AtomicBool::new(false));
         let adder = {
             let (store, added) = (Arc::clone(&store), Arc::clone(&added));
-            std::thread::spawn(move || {
+            crate::cpus::spawn(move || {
                 store
                     .write_to_add()
                     .unwrap()
@@ -2886,7 +4145,7 @@ mod indexes_tests {
 
         let writing = crate::write_order::lock_key_shared(0, b"doc:570");
         let more = Arc::clone(&store);
-        std::thread::spawn(move || {
+        crate::cpus::spawn(move || {
             more.write_to_add()
                 .unwrap()
                 .insert("other".into(), schema("other"));
@@ -2972,6 +4231,10 @@ impl<'a> PreparedQuery<'a> {
         Self { metric, vector }
     }
 
+    pub fn metric(&self) -> &DistanceMetric {
+        self.metric
+    }
+
     /// The query as it is measured: of unit length for a cosine.
     pub fn vector(&self) -> &[f32] {
         &self.vector
@@ -3041,36 +4304,11 @@ pub fn knn_flat(
     k: usize,
     metric: &DistanceMetric,
 ) -> Vec<KnnResult> {
-    // Collect all distances first, then partial-sort.
-    // Avoids the heap tie-breaking problem entirely.
-    let vectors = index.vectors.read();
+    // The blocks read in order, the nearest `k` kept as they come: see
+    // `flat`. Which of equal distances are kept, and their order, follow
+    // the slots; before the slots, a hash map's order decided.
     let prepared = PreparedQuery::new(metric, query);
-
-    let mut scored: Vec<(f32, &str)> = vectors
-        .iter()
-        .filter(|(_, vec)| vec.len() == query.len())
-        .map(|(key, vec)| (prepared.to_raw(vec), key.as_str()))
-        .collect();
-
-    // partial_sort_unstable would be ideal but isn't in std.
-    // select_nth_unstable partitions so that element k is in its sorted position
-    // and everything before it is <= it — O(n) average, no full sort needed.
-    // This is the standard competitive KNN trick for FLAT search.
-    if scored.len() > k {
-        scored.select_nth_unstable_by(k, |a, b| a.0.total_cmp(&b.0));
-        scored.truncate(k);
-    }
-
-    // Now sort the kept k results ascending by distance
-    scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
-    scored
-        .into_iter()
-        .map(|(score, key)| KnnResult {
-            key: key.to_string(),
-            score,
-        })
-        .collect()
+    index.nearest(&prepared, k, None).0
 }
 
 /// Algorithm 4 from the HNSW paper — heuristic neighbor selection.
@@ -3099,6 +4337,7 @@ fn select_neighbors_heuristic(
     let mut result: Vec<(f32, u32)> = Vec::with_capacity(m_max);
     let mut discarded: Vec<(f32, u32)> = Vec::new();
     let next_lines = PREFETCH_NEXT;
+    let measure = slots.measure(metric);
 
     'cand: for (i, &(d_to_q, cand_id)) in candidates.iter().enumerate() {
         if result.len() >= m_max {
@@ -3120,7 +4359,7 @@ fn select_neighbors_heuristic(
         // to the candidate than q is, the candidate is "dominated" — the
         // result neighbor already covers that direction better.
         for &(_, sel_id) in &result {
-            let d_cand_to_sel = distance_prenorm(metric, cand_vec, slots.vector(sel_id as usize));
+            let d_cand_to_sel = measure.dist(cand_vec, slots.vector(sel_id as usize));
             if d_cand_to_sel < d_to_q {
                 discarded.push((d_to_q, cand_id));
                 continue 'cand;
@@ -3161,7 +4400,7 @@ fn nearest_of(
             if !slots.is_live(id as usize) {
                 continue;
             }
-            scored.push((distance_prenorm(metric, of, slots.vector(id as usize)), id));
+            scored.push((slots.dist(metric, of, slots.vector(id as usize)), id));
         }
         scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         scored.truncate(m_max);
@@ -3181,8 +4420,37 @@ pub fn hnsw_insert(index: &Arc<HnswIndex>, key: String, vector: Vec<f32>, metric
 type PrecomputedBacklink = (u32, usize, Vec<u32>, Vec<u32>);
 const NEW_NODE: u32 = u32::MAX;
 
-/// [`hnsw_insert`] of the vector of the document whose id is `doc`.
+/// [`hnsw_insert`] of the vector of the document whose id is `doc`, here and
+/// now: a vector of the key's waiting in the backlog is dropped, this one
+/// being the later.
 pub fn hnsw_insert_doc(
+    index: &Arc<HnswIndex>,
+    key: String,
+    vector: Vec<f32>,
+    metric: &DistanceMetric,
+    doc: u32,
+) {
+    let _key = index.backlog.lock_key(&key);
+    let seen = index.backlog.ticket(&key);
+    insert_unit(index, key.clone(), as_stored(metric, vector), metric, doc);
+    index.backlog.forget(&key, seen);
+}
+
+/// A vector as a graph stores it: cosine vectors at unit length, so that
+/// every distance after is a dot product with no square roots.
+fn as_stored(metric: &DistanceMetric, vector: Vec<f32>) -> Vec<f32> {
+    if matches!(metric, DistanceMetric::Cosine) {
+        normalize_to_unit(vector)
+    } else {
+        vector
+    }
+}
+
+/// Insert `vector`, already as the graph stores it ([`as_stored`]), for
+/// `key`, replacing the key's node if it has one. The caller holds the
+/// key's lock in the backlog ([`backlog::Backlog::lock_key`]), so that
+/// inserts and deletes of one key do not cross.
+fn insert_unit(
     index: &Arc<HnswIndex>,
     key: String,
     vector: Vec<f32>,
@@ -3199,18 +4467,11 @@ pub fn hnsw_insert_doc(
         }
     }
 
-    // Cosine vectors are stored as unit-length so that all distance calls can
-    // skip the expensive sqrt/divide and use pure dot product instead.
-    let vector = if matches!(metric, DistanceMetric::Cosine) {
-        normalize_to_unit(vector)
-    } else {
-        vector
-    };
     // The first vector sets the graph's dimension; one of another (which
     // the schema rules out) has nowhere to go.
-    let slots = index
-        .slots
-        .get_or_init(|| slots::Slots::new(vector.len(), index.m0 + slack(index.m0)));
+    let slots = index.slots.get_or_init(|| {
+        slots::Slots::with_encoding(vector.len(), index.m0 + slack(index.m0), index.encoding)
+    });
     if vector.len() != slots.dim() {
         return;
     }
@@ -3247,23 +4508,20 @@ pub fn hnsw_insert_doc(
             match k2id.values().next().copied() {
                 Some(id) => ep = id,
                 None => {
-                    // No live nodes at all — we become the entry point
+                    // No live nodes at all: we become the entry point, unless
+                    // a racing insert already has (see `enter_empty`).
                     drop(k2id);
-                    let mut links: Vec<Vec<u32>> = (0..=level).map(|_| Vec::new()).collect();
-                    let new_id = publish(
+                    return enter_empty(
                         index,
                         slots,
-                        &mut nodes,
-                        key.clone(),
-                        &vector,
-                        level,
+                        nodes,
+                        ep_snapshot,
+                        key,
+                        vector,
+                        metric,
                         doc,
-                        &mut links,
+                        level,
                     );
-                    index.key_to_id.write().insert(key, new_id);
-                    index.live_count.fetch_add(1, Relaxed);
-                    *index.entry_point.write() = Some(new_id);
-                    return;
                 }
             }
         }
@@ -3314,6 +4572,9 @@ pub fn hnsw_insert_doc(
         // pruned list in. Pruning reads up to M x 4 vectors from all over the
         // graph, for some 32 neighbours an insert.
         let mut seen: Vec<u32> = Vec::with_capacity(index.m0);
+        let measure = slots.measure(metric);
+        // One list for every neighbour's scores, not one allocation each.
+        let mut scored: Vec<(f32, u32)> = Vec::with_capacity(index.m0 + 8);
         for (lc, forward_neighbors) in per_layer.iter().enumerate() {
             let m_max = if lc == 0 { index.m0 } else { index.m };
             for &nb_id in forward_neighbors {
@@ -3334,17 +4595,13 @@ pub fn hnsw_insert_doc(
                         slots.vector(id as usize)
                     }
                 };
-                let mut scored: Vec<(f32, u32)> = seen
-                    .iter()
-                    .filter(|&&id| slots.is_live(id as usize))
-                    .map(|&id| {
-                        (
-                            distance_prenorm(metric, nb_vec, slots.vector(id as usize)),
-                            id,
-                        )
-                    })
-                    .collect();
-                scored.push((distance_prenorm(metric, nb_vec, &vector), NEW_NODE));
+                scored.clear();
+                scored.extend(
+                    seen.iter()
+                        .filter(|&&id| slots.is_live(id as usize))
+                        .map(|&id| (measure.dist(nb_vec, slots.vector(id as usize)), id)),
+                );
+                scored.push((measure.dist(nb_vec, &vector), NEW_NODE));
                 scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
                 // Bounded Algorithm-4 heuristic: check each candidate
@@ -3358,7 +4615,7 @@ pub fn hnsw_insert_doc(
                         if d_j.is_infinite() {
                             continue;
                         }
-                        if distance_prenorm(metric, vec_i, vector_of(id_j)) < d_i {
+                        if measure.dist(vec_i, vector_of(id_j)) < d_i {
                             scored[i].0 = f32::INFINITY;
                             break;
                         }
@@ -3379,8 +4636,8 @@ pub fn hnsw_insert_doc(
 
         per_layer
     } else {
-        // First node ever — empty neighbor lists
-        (0..=level).map(|_| vec![]).collect()
+        // First node ever, unless a racing insert is (see `enter_empty`).
+        return enter_empty(index, slots, nodes, None, key, vector, metric, doc, level);
     };
 
     // Append the node. Nothing finds it until a neighbour links back to it
@@ -3394,20 +4651,27 @@ pub fn hnsw_insert_doc(
         level,
         doc,
         &mut neighbors_per_layer,
+        metric,
     );
     index.key_to_id.write().insert(key, new_id);
     index.live_count.fetch_add(1, Relaxed);
 
-    // Entry point bump if the new node has higher level.
+    // Entry point bump if the new node has higher level. Looked at under the
+    // read lock first, and taken for writing (and looked at again) only to
+    // change it: nearly every insert leaves it as it is, and with seven
+    // helpers each insert's write lock had them queue on its cache line.
     {
-        let mut ep = index.entry_point.write();
-        match *ep {
-            None => *ep = Some(new_id),
+        let bump = |ep: Option<usize>| match ep {
+            None => true,
             Some(current_ep) => {
                 let current_level = nodes.get(current_ep).map_or(0, |n| n.level);
-                if level > current_level || !index.is_live(current_ep) {
-                    *ep = Some(new_id);
-                }
+                level > current_level || !index.is_live(current_ep)
+            }
+        };
+        if bump(*index.entry_point.read()) {
+            let mut ep = index.entry_point.write();
+            if bump(*ep) {
+                *ep = Some(new_id);
             }
         }
     }
@@ -3469,6 +4733,53 @@ pub fn hnsw_insert_doc(
     }
 }
 
+/// The insert of a node into a graph with no live node, as `seen` (its entry
+/// point as the insert found it) said. One such insert at a time: the node
+/// becomes the entry point, with no links, if the entry point is still
+/// `seen`; if a racing insert got there first, this insert starts again and
+/// links to it. The turn is what lets a second insert see the first as the
+/// entry point: every node but the first then has links, and is found by
+/// the inserts and searches that come after.
+///
+/// The graph's read lock is let go before the turn is waited for: the
+/// insert holding the turn may need the write lock (a slot used again).
+#[allow(clippy::too_many_arguments)]
+fn enter_empty(
+    index: &Arc<HnswIndex>,
+    slots: &slots::Slots,
+    nodes: NodesGuard<'_>,
+    seen: Option<usize>,
+    key: String,
+    vector: Vec<f32>,
+    metric: &DistanceMetric,
+    doc: u32,
+    level: usize,
+) {
+    static ENTERING: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    drop(nodes);
+    let turn = ENTERING.lock();
+    if *index.entry_point.read() != seen {
+        drop(turn);
+        return insert_unit(index, key, vector, metric, doc);
+    }
+    let mut nodes = index.nodes.read();
+    let mut links: Vec<Vec<u32>> = (0..=level).map(|_| Vec::new()).collect();
+    let new_id = publish(
+        index,
+        slots,
+        &mut nodes,
+        key.clone(),
+        &vector,
+        level,
+        doc,
+        &mut links,
+        metric,
+    );
+    index.key_to_id.write().insert(key, new_id);
+    index.live_count.fetch_add(1, Relaxed);
+    *index.entry_point.write() = Some(new_id);
+}
+
 /// How many links past its most a node's list may take before it is pruned
 /// back to its most, so that a pruning is paid once for several back-links
 /// rather than for each.
@@ -3505,6 +4816,7 @@ fn publish(
     level: usize,
     doc: u32,
     links: &mut [Vec<u32>],
+    metric: &DistanceMetric,
 ) -> usize {
     let reuse = index.free.lock().pop();
     if let Some(id) = reuse {
@@ -3516,6 +4828,7 @@ fn publish(
         let layer0 = &links[0];
         parking_lot::RwLockReadGuard::unlocked(nodes, || {
             let mut graph = index.nodes.write();
+            hand_over(slots, metric, id);
             // SAFETY: the graph is held for writing, so no one reads the
             // slot; it was deleted, so no one writes it.
             unsafe { slots.write_vector(id, vector) };
@@ -3542,14 +4855,129 @@ fn publish(
     }
 }
 
+/// Before the slot `id` of a deleted node is filled again, under the
+/// graph's write lock: each node it links to at layer 0 that links back to
+/// it links instead to the deleted node's nearest neighbour that it does
+/// not link to yet. A walk that went on from the deleted node (see
+/// [`HnswIndex::delete`]) goes on from that neighbour, rather than from the
+/// new node, which may be anywhere.
+fn hand_over(slots: &slots::Slots, metric: &DistanceMetric, id: usize) {
+    let mut old: Vec<u32> = Vec::new();
+    slots.read_links(id, &mut old);
+    if old.is_empty() {
+        return;
+    }
+    let measure = slots.measure(metric);
+    let of = slots.vector(id);
+    let mut near: Vec<(f32, u32)> = old
+        .iter()
+        .filter(|&&x| x as usize != id && slots.has(x as usize))
+        .map(|&x| (measure.dist(of, slots.vector(x as usize)), x))
+        .collect();
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut list: Vec<u32> = Vec::new();
+    for &(_, n) in &near {
+        list.clear();
+        slots.read_links(n as usize, &mut list);
+        let Some(at) = list.iter().position(|&x| x as usize == id) else {
+            continue;
+        };
+        match near.iter().find(|&&(_, c)| c != n && !list.contains(&c)) {
+            Some(&(_, c)) => list[at] = c,
+            None => {
+                list.remove(at);
+            }
+        }
+        slots.write_links(n as usize, list.iter().copied());
+    }
+}
+
 thread_local! {
     static BACKLINK_SCRATCH: std::cell::RefCell<Vec<(f32, u32)>> =
         std::cell::RefCell::new(Vec::with_capacity(64));
 }
 
-type MinHeap =
-    std::collections::BinaryHeap<std::cmp::Reverse<(ordered_float::OrderedFloat<f32>, u32)>>;
-type MaxHeap = std::collections::BinaryHeap<(ordered_float::OrderedFloat<f32>, u32)>;
+type MinHeap = std::collections::BinaryHeap<std::cmp::Reverse<(DistKey, u32)>>;
+type MaxHeap = std::collections::BinaryHeap<(DistKey, u32)>;
+
+/// A distance as a search's heaps order it: in the order and with the ties
+/// of `OrderedFloat` (-0 as 0, NaN after everything), compared as one
+/// integer where `OrderedFloat` takes branches for NaN. Measured on 200,000
+/// 64-d inserts with seven helpers: 3 % of the build.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DistKey(u32);
+
+impl DistKey {
+    #[inline(always)]
+    fn of(d: f32) -> Self {
+        if d.is_nan() {
+            return DistKey(u32::MAX);
+        }
+        let b = (d + 0.0).to_bits();
+        DistKey(if b >> 31 == 1 { !b } else { b | 0x8000_0000 })
+    }
+
+    #[inline(always)]
+    fn get(self) -> f32 {
+        if self.0 & 0x8000_0000 != 0 {
+            f32::from_bits(self.0 & 0x7FFF_FFFF)
+        } else {
+            f32::from_bits(!self.0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod dist_key_tests {
+    use super::DistKey;
+    use ordered_float::OrderedFloat;
+
+    /// Keys order and tie as `OrderedFloat` does, and give the distance
+    /// back (-0 as 0, NaN as a NaN).
+    #[test]
+    fn keys_order_as_ordered_floats() {
+        let mut xs = vec![
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            2.0,
+            1.0 - 1.0,
+        ];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            xs.push(f32::from_bits(x as u32));
+            xs.push((x % 20_001) as f32 / 10_000.0 - 0.5);
+        }
+        for &a in &xs {
+            let back = DistKey::of(a).get();
+            assert!(
+                back.is_nan() == a.is_nan() && (a.is_nan() || back == a),
+                "{a}"
+            );
+            for &b in xs.iter().take(200) {
+                assert_eq!(
+                    DistKey::of(a).cmp(&DistKey::of(b)),
+                    OrderedFloat(a).cmp(&OrderedFloat(b)),
+                    "{a} {b}"
+                );
+            }
+        }
+    }
+}
 
 /// Per-thread scratch buffers for HNSW search.
 /// Allocated once per thread, reused across every search call.
@@ -3600,6 +5028,48 @@ const EXPANSIONS_PER_YIELD: usize = 4;
 const PREFETCH_FIRST: usize = 4;
 const PREFETCH_NEXT: usize = 8;
 
+/// Deleted nodes a search walks through, per `ef` (see
+/// [`HnswIndex::delete`]); past them it expands live nodes only. Without a
+/// bound, a graph most of whose nodes are deleted (a compaction not done
+/// yet) is walked whole by every search, which keeps too few live nodes to
+/// stop sooner.
+const DELETED_HOPS_PER_EF: usize = 4;
+
+/// The fewest deleted nodes a search walks through, whatever its `ef`: the
+/// descent through the upper layers searches with an `ef` of 1.
+const DELETED_HOPS_MIN: usize = 256;
+
+/// The deleted nodes a search with `ef` walks through at most.
+fn deleted_hops(ef: usize) -> usize {
+    ef.saturating_mul(DELETED_HOPS_PER_EF).max(DELETED_HOPS_MIN)
+}
+
+/// The fewest deleted nodes a filtered search walks through. A filtered
+/// walk goes on until it holds `ef` of the nodes let in, so it meets many
+/// more deleted nodes than an unfiltered one, and each one walked through
+/// costs the distances to its links: with 15% of 100,000 32-d vectors
+/// deleted and a filter letting in a tenth, 256 of them cost the filtered
+/// KNN some 40% of its throughput, 64 cost none measurable.
+const FILTERED_DELETED_HOPS_MIN: usize = 64;
+
+/// The deleted nodes a filtered search with `ef` walks through at most.
+fn filtered_deleted_hops(ef: usize) -> usize {
+    ef.max(FILTERED_DELETED_HOPS_MIN)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deleted nodes this thread's walks of one layer (`search_layer`)
+    /// queued to walk through, for the tests of [`deleted_hops`].
+    static DELETED_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Deleted nodes this thread's filtered walks of layer 0 queued to walk
+    /// through, for the tests of [`filtered_deleted_hops`].
+    static FILTERED_DELETED_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The node and level this thread's last graph search descended from.
+    static DESCENT_FROM: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Search one layer of the graph from `ep`, the graph held for reading.
 /// Returns up to `ef` candidates as (distance, node_id), sorted ascending.
 ///
@@ -3624,13 +5094,13 @@ fn search_layer(
     layer: usize,
     metric: &DistanceMetric,
 ) -> Vec<(f32, u32)> {
-    use ordered_float::OrderedFloat;
     use std::cmp::Reverse;
     let ep_id = ep as usize;
-    if !slots.has(ep_id) || !slots.is_live(ep_id) {
+    if !slots.has(ep_id) {
         return vec![];
     }
-    let ep_dist = distance_prenorm(metric, query, slots.vector(ep_id));
+    let measure = slots.measure(metric);
+    let ep_dist = measure.dist(query, slots.vector(ep_id));
     let (first, next) = (PREFETCH_FIRST, PREFETCH_NEXT);
 
     SEARCH_BUFFERS.with(|cell| {
@@ -3638,15 +5108,26 @@ fn search_layer(
         let bufs = &mut *guard;
         bufs.clear(nodes.count());
 
-        let of_ep = OrderedFloat(ep_dist);
+        // A deleted node is walked through (its links are kept until its
+        // slot is filled again) and never kept: see `HnswIndex::delete`.
+        // Up to `deleted_left` of them, so that a graph most of whose nodes
+        // are deleted is not walked whole while the search keeps too few.
+        let mut deleted_left = deleted_hops(ef);
+        let of_ep = DistKey::of(ep_dist);
         bufs.visited.insert(ep);
         bufs.candidates.push(Reverse((of_ep, ep)));
-        bufs.dynamic.push((of_ep, ep));
+        if slots.is_live(ep_id) {
+            bufs.dynamic.push((of_ep, ep));
+        }
 
         let mut expanded = 0usize;
         while let Some(Reverse((c_dist, c_id))) = bufs.candidates.pop() {
-            let worst = bufs.dynamic.peek().map(|(d, _)| d.0).unwrap_or(f32::MAX);
-            if bufs.dynamic.len() >= ef && c_dist.0 > worst {
+            let worst = bufs
+                .dynamic
+                .peek()
+                .map(|(d, _)| d.get())
+                .unwrap_or(f32::MAX);
+            if bufs.dynamic.len() >= ef && c_dist.get() > worst {
                 break;
             }
             expanded += 1;
@@ -3655,31 +5136,74 @@ fn search_layer(
             }
 
             // The neighbours not met yet, each asked for ahead of its turn.
+            // Layer 0's are read off the slot as they are looked at.
             bufs.neighbor_scratch.clear();
-            index.links(nodes, c_id as usize, layer, &mut bufs.neighbor_scratch);
-            let mut fresh = 0;
-            for i in 0..bufs.neighbor_scratch.len() {
-                let id = bufs.neighbor_scratch[i];
-                if bufs.visited.insert(id) {
-                    bufs.neighbor_scratch[fresh] = id;
-                    fresh += 1;
-                    slots.prefetch(id as usize, first);
+            let fresh = if layer == 0 {
+                if slots.has(c_id as usize) {
+                    let (visited, scratch) = (&mut bufs.visited, &mut bufs.neighbor_scratch);
+                    slots.each_link(c_id as usize, |id| {
+                        if visited.insert(id) {
+                            scratch.push(id);
+                            slots.prefetch(id as usize, first);
+                        }
+                    });
                 }
-            }
+                bufs.neighbor_scratch.len()
+            } else {
+                index.links(nodes, c_id as usize, layer, &mut bufs.neighbor_scratch);
+                let mut fresh = 0;
+                for i in 0..bufs.neighbor_scratch.len() {
+                    let id = bufs.neighbor_scratch[i];
+                    if bufs.visited.insert(id) {
+                        bufs.neighbor_scratch[fresh] = id;
+                        fresh += 1;
+                        slots.prefetch(id as usize, first);
+                    }
+                }
+                fresh
+            };
 
             for i in 0..fresh {
                 if i + 1 < fresh {
                     slots.prefetch(bufs.neighbor_scratch[i + 1] as usize, next);
                 }
                 let nb_id = bufs.neighbor_scratch[i];
-                if !slots.is_live(nb_id as usize) {
-                    continue;
-                }
-                let nb_dist = distance_prenorm(metric, query, slots.vector(nb_id as usize));
+                // Measured before its live flag is read, and the flag read
+                // only for a node the search would keep: the flag is a byte
+                // on a cache line of its own, apart from the vector asked
+                // for above, and most neighbours are farther than the worst
+                // kept. Reading the vector first is safe: a deleted node's
+                // slot is filled again only under the graph's write lock
+                // (`publish`), which this search's read lock keeps out, so
+                // the slot holds a whole vector, its old one; and a new
+                // node's slot, filled under the read lock, is reached only
+                // through a link stored after its vector was written (the
+                // link count's Release, read with Acquire in `each_link`),
+                // or through the entry point, set after it. So the vector
+                // read is the node's, and the nodes kept are those kept if
+                // the flag is read first. Read for every neighbour, the
+                // flag is the costliest load of an insert with seven
+                // helpers linking 64-d vectors.
+                let nb_dist = measure.dist(query, slots.vector(nb_id as usize));
 
-                let worst = bufs.dynamic.peek().map(|(d, _)| d.0).unwrap_or(f32::MAX);
+                let worst = bufs
+                    .dynamic
+                    .peek()
+                    .map(|(d, _)| d.get())
+                    .unwrap_or(f32::MAX);
                 if nb_dist < worst || bufs.dynamic.len() < ef {
-                    let of = OrderedFloat(nb_dist);
+                    // Expanded either way, kept only if live: the nodes
+                    // past a deleted one are reached through it.
+                    let of = DistKey::of(nb_dist);
+                    if !slots.is_live(nb_id as usize) {
+                        if deleted_left > 0 {
+                            deleted_left -= 1;
+                            #[cfg(test)]
+                            DELETED_QUEUED.set(DELETED_QUEUED.get() + 1);
+                            bufs.candidates.push(Reverse((of, nb_id)));
+                        }
+                        continue;
+                    }
                     bufs.candidates.push(Reverse((of, nb_id)));
                     bufs.dynamic.push((of, nb_id));
                     if bufs.dynamic.len() > ef {
@@ -3689,7 +5213,8 @@ fn search_layer(
             }
         }
 
-        let mut result: Vec<(f32, u32)> = bufs.dynamic.drain().map(|(d, id)| (d.0, id)).collect();
+        let mut result: Vec<(f32, u32)> =
+            bufs.dynamic.drain().map(|(d, id)| (d.get(), id)).collect();
         result.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         result
     })
@@ -3714,17 +5239,21 @@ fn into_results(
         for r in found.iter_mut() {
             let id = r.1 as usize;
             r.0 = if slots.is_live(id) {
-                distance_prenorm(metric, query, slots.vector(id))
+                slots.dist(metric, query, slots.vector(id))
             } else {
                 f32::INFINITY
             };
         }
         found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     }
+    // A node deleted while the search let a writer in is left out before
+    // the cut, so that the next nearest takes its place: the cut first gave
+    // one fewer than asked for, which a KNN beside deletes returned as all
+    // there was. No node is deleted while `nodes` is held.
+    found.retain(|(_, id)| slots.is_live(*id as usize));
     found.truncate(k);
     found
         .into_iter()
-        .filter(|(_, id)| slots.is_live(*id as usize))
         .filter_map(|(score, id)| {
             nodes.get(id as usize).map(|n| KnnResult {
                 key: n.key.clone(),
@@ -3744,15 +5273,46 @@ pub fn knn_hnsw(
 ) -> Vec<KnnResult> {
     let ef = ef.max(k).max(50);
 
-    // Normalize the query for cosine so distances match the pre-normalized stored vectors.
+    // Normalize the query for cosine so distances match the pre-normalized
+    // stored vectors (a quantized graph's query comes laid out as its own).
     let query_buf: Vec<f32>;
-    let query: &[f32] = if matches!(metric, DistanceMetric::Cosine) {
-        query_buf = normalize_to_unit(query.to_vec());
-        &query_buf
-    } else {
-        query
-    };
+    let query: &[f32] =
+        if matches!(metric, DistanceMetric::Cosine) && index.encoding == quant::Encoding::F32 {
+            query_buf = normalize_to_unit(query.to_vec());
+            &query_buf
+        } else {
+            query
+        };
 
+    // Vectors written and not linked yet are measured too, each in place of
+    // what the graph holds for its key; the graph is asked for as many more
+    // as may be left out for that.
+    //
+    // They are taken before the graph is searched, and the backlog is not
+    // held while it is (a write waits on it, and every later search behind
+    // that write): a helper that links a key's vector meanwhile takes it
+    // out of the backlog only after the graph has it, so a key the copy
+    // lacks is one the graph is right about (see `Backlog::snapshot`).
+    let waiting = index.backlog.snapshot();
+    #[cfg(test)]
+    crate::test_hooks::at("knn: backlog taken");
+    if waiting.is_empty() {
+        return knn_graph(index, query, k, k, ef, metric);
+    }
+    let found = knn_graph(index, query, k, k.saturating_add(waiting.len()), ef, metric);
+    backlog::merge(&waiting, query, metric, index.encoding, found, k, None)
+}
+
+/// [`knn_hnsw`] over the graph alone, `query` as the graph holds vectors:
+/// the `keep` nearest (at least `k`) of what a search for `k` finds.
+fn knn_graph(
+    index: &HnswIndex,
+    query: &[f32],
+    k: usize,
+    keep: usize,
+    ef: usize,
+    metric: &DistanceMetric,
+) -> Vec<KnnResult> {
     let Some(slots) = index.slots() else {
         return vec![];
     };
@@ -3768,8 +5328,9 @@ pub fn knn_hnsw(
     let mut nodes = index.nodes.read();
     let reused = index.reused.load(Acquire);
 
-    // Handle tombstoned entry point
-    if !index.is_live(ep_id) {
+    // A deleted entry point keeps its level and links (see
+    // `HnswIndex::delete`): the walk starts from it all the same.
+    if !slots.has(ep_id) {
         let k2id = index.key_to_id.read();
         match k2id.values().next().copied() {
             Some(id) => ep_id = id,
@@ -3784,14 +5345,16 @@ pub fn knn_hnsw(
         let mut scored: Vec<(f32, u32)> = nodes
             .iter()
             .filter(|(i, _)| slots.is_live(*i))
-            .map(|(i, _)| (distance_prenorm(metric, query, slots.vector(i)), i as u32))
+            .map(|(i, _)| (slots.dist(metric, query, slots.vector(i)), i as u32))
             .collect();
         scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        return into_results(index, slots, &nodes, query, metric, scored, k, reused);
+        return into_results(index, slots, &nodes, query, metric, scored, keep, reused);
     }
 
     // Large graph: HNSW traversal
     let ep_level = nodes.get(ep_id).map_or(0, |n| n.level);
+    #[cfg(test)]
+    DESCENT_FROM.set(Some((ep_id, ep_level)));
     let mut curr_ep = ep_id as u32;
 
     for lc in (1..=ep_level).rev() {
@@ -3821,7 +5384,7 @@ pub fn knn_hnsw(
         results.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     }
 
-    into_results(index, slots, &nodes, query, metric, results, k, reused)
+    into_results(index, slots, &nodes, query, metric, results, keep, reused)
 }
 
 /// KNN over the graph, among only the nodes `admit` lets in: the search
@@ -3832,7 +5395,11 @@ pub fn knn_hnsw(
 /// `query` is as the graph holds vectors: of unit length for a cosine (see
 /// [`PreparedQuery::vector`]). After `budget` distances the search gives up
 /// and returns `None`: a filter that lets few nodes in makes the walk long,
-/// and measuring the few it lets in is then the cheaper way.
+/// and measuring the few it lets in is then the cheaper way. It returns
+/// `None` as well when it holds fewer than `k` of the nodes let in and
+/// passed by deleted nodes past its allowance of them
+/// ([`filtered_deleted_hops`]): the nodes let in that it did not reach may
+/// lie beyond them.
 ///
 /// When `deadline` has passed, the search stops with the nearest of the
 /// nodes let in so far, and the second value is true: a query's `TIMEOUT`
@@ -3843,6 +5410,53 @@ pub fn knn_hnsw_admitting(
     index: &HnswIndex,
     query: &[f32],
     k: usize,
+    ef: usize,
+    metric: &DistanceMetric,
+    admit: &mut dyn FnMut(&HnswNode) -> bool,
+    budget: usize,
+    deadline: Option<std::time::Instant>,
+) -> Option<(Vec<KnnResult>, bool)> {
+    // As in `knn_hnsw`: the backlog's vectors let in are measured too,
+    // taken before the walk, which a filter that lets few in makes long.
+    let waiting = index.backlog.snapshot();
+    #[cfg(test)]
+    crate::test_hooks::at("knn: backlog taken");
+    if waiting.is_empty() {
+        return admitting_graph(index, query, k, k, ef, metric, admit, budget, deadline);
+    }
+    let (found, cut) = admitting_graph(
+        index,
+        query,
+        k,
+        k.saturating_add(waiting.len()),
+        ef,
+        metric,
+        admit,
+        budget,
+        deadline,
+    )?;
+    Some((
+        backlog::merge(
+            &waiting,
+            query,
+            metric,
+            index.encoding,
+            found,
+            k,
+            Some(admit),
+        ),
+        cut,
+    ))
+}
+
+/// [`knn_hnsw_admitting`] over the graph alone: the `keep` nearest (at
+/// least `k`) of what a search for `k` finds.
+#[allow(clippy::too_many_arguments)]
+fn admitting_graph(
+    index: &HnswIndex,
+    query: &[f32],
+    k: usize,
+    keep: usize,
     ef: usize,
     metric: &DistanceMetric,
     admit: &mut dyn FnMut(&HnswNode) -> bool,
@@ -3861,12 +5475,15 @@ pub fn knn_hnsw_admitting(
     let mut ep_id = (*index.entry_point.read())?;
     let mut nodes = index.nodes.read();
     let reused = index.reused.load(Acquire);
-    if !index.is_live(ep_id) {
+    // A deleted entry point is walked from, as in `knn_graph`.
+    if !slots.has(ep_id) {
         ep_id = index.key_to_id.read().values().next().copied()?;
     }
 
     // Down to layer 1, nearest first, as an unfiltered search goes.
     let ep_level = nodes.get(ep_id).map_or(0, |n| n.level);
+    #[cfg(test)]
+    DESCENT_FROM.set(Some((ep_id, ep_level)));
     let mut curr = ep_id as u32;
     for lc in (1..=ep_level).rev() {
         let found = search_layer(index, slots, &mut nodes, query, curr, 1, lc, metric);
@@ -3878,20 +5495,26 @@ pub fn knn_hnsw_admitting(
     // Layer 0, keeping only what is let in.
     let (first, next) = (PREFETCH_FIRST, PREFETCH_NEXT);
     let mut spent = 0usize;
+    let mut deleted_left = filtered_deleted_hops(ef);
     let mut visited = slots::Visited::default();
     visited.reset(nodes.count());
     let mut candidates: BinaryHeap<Reverse<(OrderedFloat<f32>, u32)>> = BinaryHeap::new();
     let mut results: BinaryHeap<(OrderedFloat<f32>, u32)> = BinaryHeap::new();
     let mut neighbors: Vec<u32> = Vec::with_capacity(64);
 
-    if !index.is_live(curr as usize) {
+    // The node the descent ends on may be deleted: as the entry point, or
+    // by a writer let in while the descent yielded its read lock. Its
+    // vector and links stay until its slot is filled again, so the walk
+    // starts from it all the same, and does not let it in.
+    if !slots.has(curr as usize) {
         return Some((Vec::new(), false));
     }
-    let d = OrderedFloat(distance_prenorm(metric, query, slots.vector(curr as usize)));
+    let d = OrderedFloat(slots.dist(metric, query, slots.vector(curr as usize)));
     spent += 1;
     visited.insert(curr);
     candidates.push(Reverse((d, curr)));
-    if let Some(n) = nodes.get(curr as usize)
+    if slots.is_live(curr as usize)
+        && let Some(n) = nodes.get(curr as usize)
         && admit(n)
     {
         results.push((d, curr));
@@ -3904,6 +5527,8 @@ pub fn knn_hnsw_admitting(
 
     let mut expanded = 0usize;
     let mut cut = false;
+    // Whether a deleted node was passed by for want of `deleted_left`.
+    let mut passed_by = false;
     while let Some(Reverse((d, id))) = candidates.pop() {
         if d.0 > bound && results.len() >= ef {
             break;
@@ -3936,15 +5561,29 @@ pub fn knn_hnsw_admitting(
                 slots.prefetch(neighbors[i + 1] as usize, next);
             }
             let nb = neighbors[i];
-            if !slots.is_live(nb as usize) {
+            // A deleted node is walked through, never let in (see
+            // `HnswIndex::delete`). It is not charged to `budget`, which
+            // weighs the walk against measuring the documents let in, but
+            // to `deleted_left` (see `filtered_deleted_hops`).
+            let live = slots.is_live(nb as usize);
+            if live {
+                spent += 1;
+                if spent > budget {
+                    return None;
+                }
+            } else if deleted_left == 0 {
+                passed_by = true;
                 continue;
             }
-            spent += 1;
-            if spent > budget {
-                return None;
-            }
-            let dist = distance_prenorm(metric, query, slots.vector(nb as usize));
+            let dist = slots.dist(metric, query, slots.vector(nb as usize));
             if results.len() < ef || dist < bound {
+                if !live {
+                    deleted_left -= 1;
+                    #[cfg(test)]
+                    FILTERED_DELETED_QUEUED.set(FILTERED_DELETED_QUEUED.get() + 1);
+                    candidates.push(Reverse((OrderedFloat(dist), nb)));
+                    continue;
+                }
                 candidates.push(Reverse((OrderedFloat(dist), nb)));
                 if let Some(n) = nodes.get(nb as usize)
                     && admit(n)
@@ -3961,6 +5600,12 @@ pub fn knn_hnsw_admitting(
         }
     }
 
+    // The walk passed by deleted nodes it had no allowance left for, and
+    // holds fewer than `k` of the nodes let in: those may lie past them.
+    // The caller measures the documents let in instead.
+    if passed_by && !cut && results.len() < k {
+        return None;
+    }
     let mut found: Vec<(f32, u32)> = results.into_iter().map(|(d, id)| (d.0, id)).collect();
     found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     if index.reused.load(Acquire) != reused {
@@ -3971,7 +5616,7 @@ pub fn knn_hnsw_admitting(
             None => false,
         });
     }
-    let nearest = into_results(index, slots, &nodes, query, metric, found, k, reused);
+    let nearest = into_results(index, slots, &nodes, query, metric, found, keep, reused);
     Some((nearest, cut))
 }
 
@@ -4019,22 +5664,22 @@ pub fn maybe_unindex(index_store: &IndexStore, db: usize, key: &(impl AsRef<[u8]
 //   4. Old Arc has its refcount drop to zero once all in-flight searches
 //      finish their reads. Memory is reclaimed automatically.
 //
-// Writes (HSET) that arrived during step 2 went into the OLD graph. After
-// the swap they are visible to no-one — this is the only correctness gotcha
-// of shadow-index. We mitigate by re-checking after swap: any keys present
-// in the IndexStore's data hashes but missing from the new graph get
-// re-inserted in a "catch-up" pass.
+// Writes made while the new graph is built go to both graphs: the old one
+// is given the new one as its shadow before the copy (`HnswIndex::mirror`).
+// Before, they went to the old graph only and a pass after the swap took in
+// the keys the copy lacked: a key the copy had and a write changed or
+// deleted meanwhile kept, in the new graph, what the copy had.
 
 pub fn compact_hnsw(
     index_store: &IndexStore,
-    db_store: &crate::store::Store,
+    _db_store: &crate::store::Store,
     index_name: &str,
     field_name: &str,
 ) -> Result<usize, &'static str> {
     use std::sync::atomic::Ordering;
 
     // ── Step 1: snapshot the Arc<HnswIndex> for the named field ──────────
-    let (old_arc, metric, dim, data_type, prefixes, m, ef_construction) = {
+    let (old_arc, metric, m, ef_construction) = {
         let store = index_store.read();
         let def = match store.get(index_name) {
             Some(d) => d,
@@ -4065,13 +5710,8 @@ pub fn compact_hnsw(
             }
         };
 
-        let (dim, data_type, metric) = match &vf.field_type {
-            FieldType::Vector {
-                dim,
-                data_type,
-                metric,
-                ..
-            } => (*dim, *data_type, metric.clone()),
+        let metric = match &vf.field_type {
+            FieldType::Vector { metric, .. } => metric.clone(),
             _ => {
                 old_arc
                     .compaction_in_progress
@@ -4082,16 +5722,7 @@ pub fn compact_hnsw(
 
         let m = old_arc.m;
         let ef_construction = old_arc.ef_construction;
-        let prefixes = def.prefixes.clone();
-        (
-            old_arc,
-            metric,
-            dim,
-            data_type,
-            prefixes,
-            m,
-            ef_construction,
-        )
+        (old_arc, metric, m, ef_construction)
     };
 
     struct CompactionGuard<'a>(&'a HnswIndex);
@@ -4105,81 +5736,79 @@ pub fn compact_hnsw(
     let _guard = CompactionGuard(&old_arc);
 
     // ── Step 2: build the new index from live nodes only ──────────────────
-    let live_pairs: Vec<(String, Vec<f32>)> = {
-        let nodes = old_arc.nodes.read();
-        nodes
-            .iter()
-            .filter_map(|(id, n)| Some((n.key.clone(), old_arc.vector(id)?.to_vec())))
-            .collect()
-    };
-
+    //
+    // The new graph is made first and given to the old one as its shadow:
+    // from here on every write to the old graph is made to the new one too,
+    // under the key's lock in the new graph, and marks the key there. The
+    // copy below then leaves a marked key as its write left it. A write
+    // either reaches the old graph before the copy reads it (and is copied)
+    // or finds the shadow (and is made to the new graph itself), so the new
+    // graph misses none, and holds no vector older than the old one's.
     let new_index = Arc::new(HnswIndex::new(m, ef_construction));
-    for (key, vec) in &live_pairs {
-        hnsw_insert(&new_index, key.clone(), vec.clone(), &metric);
+    *new_index.touched.lock() = Some(ahash::AHashSet::new());
+    *old_arc.shadow.lock() = Some(Arc::clone(&new_index));
+    let live_pairs: Vec<(String, Vec<f32>)> = {
+        // A vector waiting in the backlog is its key's latest. The
+        // backlog's lock and the graph's are never held together.
+        let waiting: AHashMap<String, Vec<f32>> = old_arc
+            .backlog
+            .read()
+            .iter()
+            .map(|(k, w)| (k.to_string(), w.vector.to_vec()))
+            .collect();
+        let nodes = old_arc.nodes.read();
+        let mut pairs: Vec<(String, Vec<f32>)> = nodes
+            .iter()
+            .filter(|(_, n)| !waiting.contains_key(&n.key))
+            .filter_map(|(id, n)| Some((n.key.clone(), old_arc.vector(id)?.to_vec())))
+            .collect();
+        drop(nodes);
+        pairs.extend(waiting);
+        pairs
+    };
+    let mut copied = 0usize;
+    for (key, vec) in live_pairs {
+        let _key = new_index.backlog.lock_key(&key);
+        if new_index
+            .touched
+            .lock()
+            .as_ref()
+            .is_some_and(|t| t.contains(&key))
+        {
+            continue;
+        }
+        insert_unit(&new_index, key, vec, &metric, postings::NO_DOC);
+        copied += 1;
     }
+    *new_index.touched.lock() = None;
+    #[cfg(test)]
+    crate::test_hooks::at("compact: rebuilt");
 
     // ── Step 3: swap into the named slot in `indexes` ─────────────────────
-    let (doc_on, doc_schema) = {
+    // The old graph keeps its shadow: a write that found the old graph
+    // before the swap still reaches the new one. When the old graph is not
+    // the index's any more, the new one is let go at once.
+    let swapped = {
         let mut store = index_store.write();
-        let def = match store.get_mut(index_name) {
-            Some(d) => d,
-            None => return Err("index dropped during compaction"),
-        };
-        match def.indexes.get(field_name) {
-            Some(LiveIndex::Hnsw(current)) => {
-                if !Arc::ptr_eq(current, &old_arc) {
-                    return Err("index was replaced during compaction");
+        match store.get_mut(index_name) {
+            None => Err("index dropped during compaction"),
+            Some(def) => match def.indexes.get(field_name) {
+                Some(LiveIndex::Hnsw(current)) if Arc::ptr_eq(current, &old_arc) => {
+                    def.indexes.insert(
+                        field_name.to_string(),
+                        LiveIndex::Hnsw(Arc::clone(&new_index)),
+                    );
+                    Ok(())
                 }
-            }
-            _ => return Err("field changed type during compaction"),
+                Some(LiveIndex::Hnsw(_)) => Err("index was replaced during compaction"),
+                _ => Err("field changed type during compaction"),
+            },
         }
-        def.indexes.insert(
-            field_name.to_string(),
-            LiveIndex::Hnsw(Arc::clone(&new_index)),
-        );
-        (def.on.clone(), def.fields.clone())
     };
-
-    // ── Step 4: catch-up pass for writes that landed in old_arc ───────────
-    let mut catchup = 0usize;
-    {
-        let already: ahash::AHashSet<String> = {
-            let kti = new_index.key_to_id.read();
-            kti.keys().cloned().collect()
-        };
-
-        let db_ref = &db_store[0];
-        for shard in db_ref.iter() {
-            #[cfg(target_os = "linux")]
-            let map = shard.read();
-            #[cfg(not(target_os = "linux"))]
-            let map = shard.read();
-
-            for (key, value) in map.iter() {
-                let matches =
-                    prefixes.is_empty() || prefixes.iter().any(|p| key.starts_with(p.as_bytes()));
-                let key = crate::key_bytes::text_of(key);
-                let key: &str = &key;
-                if !matches || already.contains(key) {
-                    continue;
-                }
-                let Some(inner) = doc_fields(&doc_on, &doc_schema, value) else {
-                    continue;
-                };
-                let raw = match inner.get(field_name) {
-                    Some(b) => b,
-                    None => continue,
-                };
-                let Some(v) = data_type.decode(raw, dim) else {
-                    continue;
-                };
-                hnsw_insert(&new_index, key.to_string(), v, &metric);
-                catchup += 1;
-            }
-        }
+    if swapped.is_err() {
+        *old_arc.shadow.lock() = None;
     }
-
-    Ok(live_pairs.len() + catchup)
+    swapped.map(|()| copied)
 }
 
 /// Spawn the dedicated compaction worker thread.
@@ -4191,31 +5820,98 @@ pub fn spawn_compaction_worker(
 ) {
     std::thread::Builder::new()
         .name("hnsw-compaction".into())
-        .spawn(move || {
+        .spawn_released(move || {
             // Serial processing: one compaction at a time across all indexes.
             // If parallel compaction is ever needed (multiple busy indexes),
             // the fix is a thread pool here — not a tokio runtime.
-            while let Ok(req) = rx.recv() {
-                match compact_hnsw(&index_store, &db_store, &req.index_name, &req.field_name) {
-                    Ok(n) => {
-                        log_info!(
-                            "HNSW compaction complete for '{}' field '{}': {n} live vectors",
-                            req.index_name,
-                            req.field_name
-                        );
-                    }
-                    Err(e) => {
-                        log_warn!(
-                            "HNSW compaction skipped for '{}' field '{}': {e}",
-                            req.index_name,
-                            req.field_name
-                        );
-                    }
+            use std::sync::mpsc::RecvTimeoutError;
+            loop {
+                match rx.recv_timeout(COMPACTION_SWEEP) {
+                    Ok(req) => compact_logged(&index_store, &db_store, &req),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // Channel closed — shutdown.
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                for req in past_threshold(&index_store) {
+                    compact_logged(&index_store, &db_store, &req);
                 }
             }
-            // Channel closed — shutdown.
         })
         .expect("failed to spawn HNSW compaction worker");
+}
+
+/// How often the compaction worker looks for a graph past the compaction
+/// threshold itself. Documents leave a graph by expiry, by a write that
+/// takes them out of the index's filter, and by other paths that send no
+/// request (as `DEL` does, see [`maybe_request_compaction`]); the look is
+/// a read of the index store and two counters a graph, off the paths that
+/// delete.
+const COMPACTION_SWEEP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`compact_hnsw`] for `req`, logged.
+fn compact_logged(
+    index_store: &IndexStore,
+    db_store: &crate::store::Store,
+    req: &CompactionRequest,
+) {
+    match compact_hnsw(index_store, db_store, &req.index_name, &req.field_name) {
+        Ok(n) => {
+            log_info!(
+                "HNSW compaction complete for '{}' field '{}': {n} live vectors",
+                req.index_name,
+                req.field_name
+            );
+        }
+        Err(e) => {
+            log_warn!(
+                "HNSW compaction skipped for '{}' field '{}': {e}",
+                req.index_name,
+                req.field_name
+            );
+        }
+    }
+}
+
+/// The graphs of `index_store` past the thresholds a `DEL` asks for a
+/// compaction at ([`wants_compaction`]). None while a load defers indexing.
+fn past_threshold(index_store: &IndexStore) -> Vec<CompactionRequest> {
+    if indexing_deferred() {
+        return Vec::new();
+    }
+    graphs_past_threshold(index_store)
+}
+
+/// [`past_threshold`] whatever a load defers.
+fn graphs_past_threshold(index_store: &IndexStore) -> Vec<CompactionRequest> {
+    if index_store.none() {
+        return Vec::new();
+    }
+    let store = index_store.read();
+    let mut out = Vec::new();
+    for (name, def) in store.iter() {
+        if is_alias(name, def) {
+            continue;
+        }
+        for (field_name, live) in def.indexes.iter() {
+            if let LiveIndex::Hnsw(idx) = live
+                && wants_compaction(idx)
+            {
+                out.push(CompactionRequest {
+                    index_name: name.clone(),
+                    field_name: field_name.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Whether graph `idx` is past the compaction thresholds and no compaction
+/// of it is under way.
+fn wants_compaction(idx: &HnswIndex) -> bool {
+    idx.tombstone_count.load(Relaxed) >= COMPACTION_MIN_TOMBSTONES
+        && idx.tombstone_ratio() >= COMPACTION_THRESHOLD
+        && !idx.compaction_in_progress.load(Relaxed)
 }
 
 /// Check tombstone ratio for any indexes touched by this key delete and,
@@ -4224,15 +5920,14 @@ pub fn spawn_compaction_worker(
 /// Called immediately after `maybe_unindex` from the command handlers.
 /// `try_send` never blocks — if the channel is full (32 pending requests)
 /// or no receiver exists yet (during startup), we silently drop. The next
-/// delete will re-check and re-queue.
+/// delete will re-check and re-queue, and the worker finds the graph on its
+/// own look ([`COMPACTION_SWEEP`]).
 pub fn maybe_request_compaction(
     index_store: &IndexStore,
     compaction_tx: &CompactionTx,
     deleted_key: &(impl AsRef<[u8]> + ?Sized),
 ) {
     let deleted_key = deleted_key.as_ref();
-    use std::sync::atomic::Ordering::Relaxed;
-
     if index_store.none() {
         return;
     }
@@ -4257,14 +5952,7 @@ pub fn maybe_request_compaction(
                 LiveIndex::Hnsw(i) => i,
                 _ => continue,
             };
-            let tomb = idx.tombstone_count.load(Relaxed);
-            if tomb < COMPACTION_MIN_TOMBSTONES {
-                continue;
-            }
-            if idx.tombstone_ratio() < COMPACTION_THRESHOLD {
-                continue;
-            }
-            if idx.compaction_in_progress.load(Relaxed) {
+            if !wants_compaction(idx) {
                 continue;
             }
             let _ = compaction_tx.try_send(CompactionRequest {
@@ -4385,6 +6073,8 @@ mod flush_index_tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         }
         .into_def();
         let graph = match def.indexes.get("vec") {
@@ -4422,6 +6112,8 @@ mod flush_index_tests {
             language: Default::default(),
             default_score: 0.5,
             score_field: Some("rank".into()),
+            nofreqs: false,
+            filter: None,
         }
         .into_def();
         let args: Vec<String> = def
@@ -4455,6 +6147,8 @@ mod flush_index_tests {
                 language: Default::default(),
                 default_score: 1.0,
                 score_field: None,
+                nofreqs: false,
+                filter: None,
             }
             .into_def()
         };
@@ -4488,6 +6182,8 @@ mod alias_tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         }
         .into_def()
     }
@@ -4550,6 +6246,8 @@ mod alias_tests {
             language: Default::default(),
             default_score: 1.0,
             score_field: None,
+            nofreqs: false,
+            filter: None,
         };
         register_index_schemas(&store, &[schema], &Default::default());
         let g = store.read();
@@ -4646,6 +6344,39 @@ mod concurrent_insert_tests {
         }
         let total = THREADS * PER_THREAD;
         assert!(found * 100 >= total * 98, "found {found} of {total}");
+    }
+
+    /// Inserts racing into an empty graph: one becomes the entry point and
+    /// the others link to it, so that no node is left with no links.
+    #[test]
+    fn inserts_racing_into_an_empty_graph_all_link() {
+        const THREADS: usize = 4;
+        let metric = DistanceMetric::Cosine;
+        for round in 0..300u64 {
+            let index = Arc::new(HnswIndex::new(8, 50));
+            let vectors = random_vectors(THREADS * 2, 8, round);
+            let start = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let (index, metric, start, vectors) = (&index, &metric, &start, &vectors);
+                    s.spawn(move || {
+                        start.wait();
+                        for i in 0..2 {
+                            let v = vectors[t * 2 + i].clone();
+                            hnsw_insert(index, format!("k:{t}:{i}"), v, metric);
+                        }
+                    });
+                }
+            });
+            assert_eq!(index.live_count.load(Relaxed), THREADS * 2);
+            let nodes = index.nodes.read();
+            let mut list = Vec::new();
+            for (id, _) in nodes.iter() {
+                list.clear();
+                index.links(&nodes, id, 0, &mut list);
+                assert!(!list.is_empty(), "round {round}: node {id} has no links");
+            }
+        }
     }
 }
 
@@ -4798,5 +6529,719 @@ mod slot_reuse_tests {
             index.nodes.read().count(),
             1000 + index.tombstone_count.load(Relaxed)
         );
+    }
+}
+
+#[cfg(test)]
+mod compaction_catch_up_tests {
+    use super::*;
+    use crate::types::KiviDBValue;
+
+    fn blob(v: &[f32]) -> Arc<[u8]> {
+        v.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<u8>>()
+            .into()
+    }
+
+    /// `HSET key v <v>` as the command does it: the store, then the index.
+    fn hset(store: &crate::store::Store, indexes: &IndexStore, key: &str, v: &[f32]) {
+        let pairs: Vec<(String, Arc<[u8]>)> = vec![("v".into(), blob(v))];
+        let hash: crate::types::HashFields = pairs.iter().cloned().collect();
+        crate::store::get_shard(&store[0], key)
+            .write()
+            .insert(key, KiviDBValue::Hash(Arc::new(RwLock::new(hash))));
+        maybe_index(indexes, 0, key, &pairs, Write::Whole);
+    }
+
+    fn del(store: &crate::store::Store, indexes: &IndexStore, key: &str) {
+        crate::store::get_shard(&store[0], key).write().remove(key);
+        maybe_unindex(indexes, 0, key);
+    }
+
+    fn point(i: usize) -> Vec<f32> {
+        vec![(i % 37) as f32, (i / 37) as f32, (i % 11) as f32, 1.0]
+    }
+
+    fn graph(indexes: &IndexStore) -> Arc<HnswIndex> {
+        match indexes.read().get("cmp").unwrap().indexes.get("v") {
+            Some(LiveIndex::Hnsw(g)) => Arc::clone(g),
+            _ => unreachable!(),
+        }
+    }
+
+    /// A key written over, and one deleted, while a compaction rebuilds the
+    /// graph (after it copied them, before the new graph replaces the old)
+    /// are found as they are now in the new graph: the catch-up pass used
+    /// to skip every key the rebuild had copied.
+    #[test]
+    fn writes_during_the_rebuild_are_in_the_compacted_graph() {
+        let store = crate::store::new_store(1);
+        let indexes = new_index_store();
+        let def = IndexSchema {
+            name: "cmp".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec!["cmp:".into()],
+            fields: vec![SchemaField {
+                name: "v".into(),
+                field_type: FieldType::Vector {
+                    algo: VectorAlgo::Hnsw {
+                        m: 16,
+                        ef_construction: 64,
+                        ef_runtime: 10,
+                    },
+                    dim: 4,
+                    metric: DistanceMetric::L2,
+                    data_type: VectorType::Float32,
+                },
+                options: FieldOptions::default(),
+            }],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        indexes.write().insert("cmp".into(), def);
+        for i in 0..600 {
+            hset(&store, &indexes, &format!("cmp:{i}"), &point(i));
+        }
+        let far = [1000.0, 1000.0, 1000.0, 1000.0];
+        {
+            let (store, indexes) = (Arc::clone(&store), indexes.clone());
+            crate::test_hooks::set("compact: rebuilt", move || {
+                hset(&store, &indexes, "cmp:5", &far);
+                del(&store, &indexes, "cmp:6");
+            });
+        }
+        compact_hnsw(&indexes, &store, "cmp", "v").unwrap();
+        crate::test_hooks::clear("compact: rebuilt");
+        let g = graph(&indexes);
+        let metric = DistanceMetric::L2;
+        let near = knn_hnsw(&g, &far, 1, 64, &metric);
+        assert_eq!(near[0].key, "cmp:5", "cmp:5 kept the vector it had before");
+        let at_old = knn_hnsw(&g, &point(5), 3, 64, &metric);
+        assert!(at_old.iter().all(|r| r.key != "cmp:5"));
+        assert!(
+            !g.key_to_id.read().contains_key("cmp:6"),
+            "a deleted key stayed"
+        );
+        assert_eq!(g.live_count.load(Relaxed), 599);
+    }
+}
+
+#[cfg(test)]
+mod removal_reach_tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    /// 1,200 random 4-d vectors, then 150 within 0.001 of one point, then
+    /// six more at that point: the six are linked mostly through the 150.
+    fn group(round: u64) -> (Arc<HnswIndex>, Vec<Vec<f32>>, rand::rngs::StdRng) {
+        group_in(&DistanceMetric::L2, round)
+    }
+
+    /// [`group`] in a graph of `metric`. For an inner product the vectors
+    /// are of unit length, so that each is its own nearest.
+    fn group_in(
+        metric: &DistanceMetric,
+        round: u64,
+    ) -> (Arc<HnswIndex>, Vec<Vec<f32>>, rand::rngs::StdRng) {
+        let shape = |v: Vec<f32>| match metric {
+            DistanceMetric::InnerProduct => normalize_to_unit(v),
+            _ => v,
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(round);
+        let index = Arc::new(HnswIndex::new(16, 200));
+        for i in 0..1200 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&index, format!("r{i}"), shape(v), metric);
+        }
+        let p: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+        for i in 0..150 {
+            let v: Vec<f32> = p
+                .iter()
+                .map(|c| c + rng.gen_range(-0.001f32..0.001))
+                .collect();
+            hnsw_insert(&index, format!("c{i}"), shape(v), metric);
+        }
+        let six: Vec<Vec<f32>> = (0..6)
+            .map(|i| shape(p.iter().map(|c| c + 0.0001 * (i + 1) as f32).collect()))
+            .collect();
+        for (i, v) in six.iter().enumerate() {
+            hnsw_insert(&index, format!("s{i}"), v.clone(), metric);
+        }
+        (index, six, rng)
+    }
+
+    /// Each of the six finds itself and the other five, and none of the 150.
+    fn six_found(index: &HnswIndex, six: &[Vec<f32>], round: u64) {
+        six_found_in(index, six, round, &DistanceMetric::L2);
+    }
+
+    /// [`six_found`] in a graph of `metric`.
+    fn six_found_in(index: &HnswIndex, six: &[Vec<f32>], round: u64, metric: &DistanceMetric) {
+        for (i, v) in six.iter().enumerate() {
+            let hits = knn_hnsw(index, v, 10, 4000, metric);
+            let own = format!("s{i}");
+            assert!(
+                hits.iter().any(|h| h.key == own),
+                "round {round}: {own} not among {:?}",
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>()
+            );
+            let found = hits.iter().filter(|h| h.key.starts_with('s')).count();
+            assert_eq!(found, 6, "round {round} {metric:?}: {found} of the six");
+            // None of the 150 where they were (an overwritten one may be
+            // among the ten, from where it is now).
+            assert!(
+                hits.iter()
+                    .all(|h| !h.key.starts_with('c') || h.score > 1e-4),
+                "round {round}: one of the 150 at its old place"
+            );
+        }
+    }
+
+    /// The group of 150 leaves the graph; an unfiltered KNN for each of the
+    /// six finds it, walking through the deleted nodes.
+    #[test]
+    fn knn_finds_nodes_linked_through_a_deleted_group() {
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            assert_eq!(index.tombstone_count.load(Relaxed), 150);
+            six_found(&index, &six, round);
+        }
+    }
+
+    /// The 150 are written again with vectors elsewhere: each overwrite
+    /// fills the slot it empties, and the nodes that linked to it link to
+    /// its nearest neighbour instead.
+    #[test]
+    fn knn_finds_nodes_linked_through_an_overwritten_group() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, mut rng) = group(round);
+            let slots_before = index.nodes.read().count();
+            for i in 0..150 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("c{i}"), v, &metric);
+            }
+            assert_eq!(index.nodes.read().count(), slots_before);
+            assert_eq!(index.tombstone_count.load(Relaxed), 0);
+            six_found(&index, &six, round);
+        }
+    }
+
+    /// A graph read back from what a snapshot keeps of it (no deleted node)
+    /// finds the six as well.
+    #[test]
+    fn a_graph_read_back_finds_nodes_linked_through_a_deleted_group() {
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            let nodes = index.nodes.read();
+            let count = nodes.count();
+            let mut memo = SavedLinks::default();
+            let saved: Vec<Option<RestoredNode>> = (0..count)
+                .map(|id| {
+                    let (node, vector) = (nodes.get(id)?, index.vector(id)?);
+                    let neighbors = (0..node.layer_count())
+                        .map(|layer| {
+                            let mut out = Vec::new();
+                            index.saved_links(&nodes, id, layer, count, &mut memo, &mut out);
+                            out.into_iter().map(|x| x as usize).collect()
+                        })
+                        .collect();
+                    Some(RestoredNode {
+                        key: node.key.clone(),
+                        vector: vector.to_vec(),
+                        neighbors,
+                    })
+                })
+                .collect();
+            let entry_point = *index.entry_point.read();
+            drop(nodes);
+            let back = HnswIndex::restore(16, 200, saved, entry_point);
+            assert_eq!(back.tombstone_count.load(Relaxed), 150);
+            six_found(&back, &six, round);
+        }
+    }
+
+    /// The 150 leave the graph, and 150 new documents elsewhere fill their
+    /// slots.
+    #[test]
+    fn knn_finds_nodes_after_the_group_is_deleted_and_its_slots_filled() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, mut rng) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            for i in 0..150 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("n{i}"), v, &metric);
+            }
+            assert_eq!(index.tombstone_count.load(Relaxed), 0);
+            six_found(&index, &six, round);
+        }
+    }
+
+    fn keys_of(hits: Vec<KnnResult>) -> Vec<String> {
+        let mut keys: Vec<String> = hits.into_iter().map(|h| h.key).collect();
+        keys.sort();
+        keys
+    }
+
+    /// The keys of the `k` live nodes nearest `q`, each measured, sorted.
+    fn nearest_measured(index: &HnswIndex, q: &[f32], k: usize) -> Vec<String> {
+        let nodes = index.nodes.read();
+        let mut all: Vec<(f32, String)> = nodes
+            .iter()
+            .filter_map(|(id, n)| {
+                let v = index.vector(id)?;
+                Some((distance(&DistanceMetric::L2, q, v), n.key.clone()))
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut keys: Vec<String> = all.into_iter().take(k).map(|(_, key)| key).collect();
+        keys.sort();
+        keys
+    }
+
+    /// A filtered KNN for each of the six finds the six through the deleted
+    /// group: one that lets in only the six, with an `ef` of 200 (it walks
+    /// through up to that many deleted nodes), and one that lets in every
+    /// node.
+    #[test]
+    fn a_filtered_knn_walks_through_a_deleted_group() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            for v in &six {
+                let mut only_six = |n: &HnswNode| n.key.starts_with('s');
+                let (hits, cut) =
+                    knn_hnsw_admitting(&index, v, 6, 200, &metric, &mut only_six, usize::MAX, None)
+                        .expect("a walk with no budget");
+                assert!(!cut);
+                let keys = keys_of(hits);
+                assert_eq!(keys, ["s0", "s1", "s2", "s3", "s4", "s5"], "round {round}");
+                let mut every = |_: &HnswNode| true;
+                let (hits, _) =
+                    knn_hnsw_admitting(&index, v, 10, 4000, &metric, &mut every, usize::MAX, None)
+                        .expect("a walk with no budget");
+                let keys = keys_of(hits);
+                let found = keys.iter().filter(|k| k.starts_with('s')).count();
+                assert_eq!(found, 6, "round {round}: {keys:?}");
+                assert!(keys.iter().all(|k| !k.starts_with('c')), "round {round}");
+            }
+        }
+    }
+
+    /// The entry point and every other node above layer 0 are deleted: a
+    /// search starts from the deleted entry point, at its level (not from
+    /// another node at layer 0), at an `ef` of 4000 or of 10, and finds the
+    /// nearest live nodes, filtered or not.
+    #[test]
+    fn a_search_starts_from_a_deleted_entry_point() {
+        let metric = DistanceMetric::L2;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(100 + round);
+            let index = Arc::new(HnswIndex::new(16, 200));
+            for i in 0..1200 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let ep = index.entry_point.read().expect("an entry point");
+            let upper: Vec<String> = {
+                let nodes = index.nodes.read();
+                assert!(nodes.get(ep).is_some_and(|n| n.level > 0), "round {round}");
+                nodes
+                    .iter()
+                    .filter(|(_, n)| n.level > 0)
+                    .map(|(_, n)| n.key.clone())
+                    .collect()
+            };
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for key in &upper {
+                unindex_vector(&live, key);
+            }
+            assert!(!index.is_live(ep));
+            assert_eq!(*index.entry_point.read(), Some(ep));
+            assert!(
+                index.live_count.load(Relaxed) >= 500,
+                "a graph walk, not a scan"
+            );
+            let ep_level = index.nodes.read().get(ep).map_or(0, |n| n.level);
+            let descent = || DESCENT_FROM.take();
+            for _ in 0..20 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                let want = nearest_measured(&index, &q, 10);
+                let got = keys_of(knn_hnsw(&index, &q, 10, 4000, &metric));
+                assert_eq!(got, want, "round {round}");
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}");
+                let mut every = |_: &HnswNode| true;
+                let (hits, _) =
+                    knn_hnsw_admitting(&index, &q, 10, 4000, &metric, &mut every, usize::MAX, None)
+                        .expect("a walk with no budget");
+                assert_eq!(keys_of(hits), want, "round {round}, filtered");
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}, filtered");
+                // A small `ef` starts from the same place, and keeps live
+                // nodes only.
+                let hits = knn_hnsw(&index, &q, 10, 10, &metric);
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}, ef 10");
+                assert_eq!(hits.len(), 10, "round {round}, ef 10");
+                assert!(hits.iter().all(|h| !upper.contains(&h.key)));
+                if let Some((hits, _)) =
+                    knn_hnsw_admitting(&index, &q, 10, 10, &metric, &mut every, usize::MAX, None)
+                {
+                    assert!(hits.iter().all(|h| !upper.contains(&h.key)));
+                }
+                assert_eq!(
+                    descent(),
+                    Some((ep, ep_level)),
+                    "round {round}, filtered ef 10"
+                );
+            }
+        }
+    }
+
+    /// What `write_hnsw_graph` writes of a graph the group of 150 left, read
+    /// back by `read_hnsw_graphs`, finds the six: in an L2, a cosine and an
+    /// inner-product graph. Each node read back has no more links than it
+    /// had, none to itself, none twice and none to a deleted node.
+    #[test]
+    fn a_snapshot_of_a_graph_finds_nodes_linked_through_a_deleted_group() {
+        let metrics = [
+            DistanceMetric::L2,
+            DistanceMetric::Cosine,
+            DistanceMetric::InnerProduct,
+        ];
+        for metric in &metrics {
+            for round in 0..4u64 {
+                let (index, six, _) = group_in(metric, round);
+                let live = LiveIndex::Hnsw(Arc::clone(&index));
+                for i in 0..150 {
+                    unindex_vector(&live, &format!("c{i}"));
+                }
+                let mut buf: Vec<u8> = 1u32.to_le_bytes().to_vec();
+                crate::snapshot::write_hnsw_graph(&mut buf, "i", "v", &index).unwrap();
+                let graphs =
+                    crate::snapshot::read_hnsw_graphs(&mut std::io::Cursor::new(buf)).unwrap();
+                let back = Arc::clone(&graphs["i"]["v"]);
+                assert_eq!(back.tombstone_count.load(Relaxed), 150);
+                {
+                    let (was, now) = (index.nodes.read(), back.nodes.read());
+                    for id in 0..was.count() {
+                        if !index.is_live(id) {
+                            assert!(!back.is_live(id));
+                            continue;
+                        }
+                        let layers = was.get(id).map_or(0, |n| n.layer_count());
+                        for layer in 0..layers {
+                            let (mut before, mut after) = (Vec::new(), Vec::new());
+                            index.links(&was, id, layer, &mut before);
+                            back.links(&now, id, layer, &mut after);
+                            assert!(after.len() <= before.len(), "{id} at {layer}");
+                            assert!(
+                                after
+                                    .iter()
+                                    .all(|&x| x as usize != id && back.is_live(x as usize)),
+                                "{id} at {layer}: {after:?}"
+                            );
+                            let mut once = after.clone();
+                            once.sort_unstable();
+                            once.dedup();
+                            assert_eq!(once.len(), after.len(), "{id} at {layer}");
+                        }
+                    }
+                }
+                six_found_in(&back, &six, round, metric);
+            }
+        }
+    }
+
+    /// Half the nodes above layer 0 are deleted, and a third of the others:
+    /// what a snapshot keeps of each layer links only to live nodes that
+    /// have that layer. A deleted node's stand-ins are its own at each
+    /// layer: those found at layer 0 (most of them at layer 0 only) are not
+    /// taken for a link at layer 1.
+    #[test]
+    fn a_snapshot_links_each_layer_to_nodes_of_that_layer() {
+        let metric = DistanceMetric::L2;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(200 + round);
+            let index = Arc::new(HnswIndex::new(16, 200));
+            for i in 0..1500 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let doomed: Vec<String> = {
+                let nodes = index.nodes.read();
+                nodes
+                    .iter()
+                    .filter(|(id, n)| {
+                        if n.level > 0 {
+                            id % 2 == 0
+                        } else {
+                            id % 3 == 0
+                        }
+                    })
+                    .map(|(_, n)| n.key.clone())
+                    .collect()
+            };
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for key in &doomed {
+                unindex_vector(&live, key);
+            }
+            // The case looked for: live nodes link above layer 0 to deleted
+            // nodes that live nodes link to at layer 0 as well.
+            let mut above = 0;
+            {
+                let nodes = index.nodes.read();
+                let mut at_zero = ahash::AHashSet::new();
+                let mut list = Vec::new();
+                for (id, _) in nodes.iter().filter(|(id, _)| index.is_live(*id)) {
+                    list.clear();
+                    index.links(&nodes, id, 0, &mut list);
+                    at_zero.extend(list.iter().copied().filter(|&x| !index.is_live(x as usize)));
+                }
+                for (id, n) in nodes.iter().filter(|(id, _)| index.is_live(*id)) {
+                    for layer in 1..n.layer_count() {
+                        list.clear();
+                        index.links(&nodes, id, layer, &mut list);
+                        above += list.iter().filter(|x| at_zero.contains(*x)).count();
+                    }
+                }
+            }
+            assert!(above > 0, "round {round}");
+            let mut buf: Vec<u8> = 1u32.to_le_bytes().to_vec();
+            crate::snapshot::write_hnsw_graph(&mut buf, "i", "v", &index).unwrap();
+            let graphs = crate::snapshot::read_hnsw_graphs(&mut std::io::Cursor::new(buf)).unwrap();
+            let back = Arc::clone(&graphs["i"]["v"]);
+            let now = back.nodes.read();
+            let mut after = Vec::new();
+            let mut checked = 0;
+            for id in (0..now.count()).filter(|&id| back.is_live(id)) {
+                let layers = now.get(id).map_or(0, |n| n.layer_count());
+                for layer in 0..layers {
+                    after.clear();
+                    back.links(&now, id, layer, &mut after);
+                    for &x in &after {
+                        let level = now.get(x as usize).map_or(0, |n| n.level);
+                        assert!(back.is_live(x as usize), "round {round}: {id} at {layer}");
+                        assert!(
+                            level >= layer,
+                            "round {round}: {id} links at layer {layer} to {x}, of level {level}"
+                        );
+                        checked += usize::from(layer > 0);
+                    }
+                }
+            }
+            assert!(checked > 0, "round {round}");
+        }
+    }
+
+    /// Most of an index leaves it, with no `DEL` and so no compaction
+    /// request; the compaction worker's look ([`graphs_past_threshold`])
+    /// finds the graph. A KNN finds the nearest live documents before the
+    /// compaction and after it. The documents leave by [`unindex_vector`],
+    /// which does not read the process-wide [`DEFER_INDEXING`] another
+    /// test may hold.
+    #[test]
+    fn expiry_of_most_of_an_index_brings_a_compaction() {
+        let metric = DistanceMetric::L2;
+        let store = crate::store::new_store(1);
+        let indexes = new_index_store();
+        let def = IndexSchema {
+            name: "exp".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec!["exp:".into()],
+            fields: vec![SchemaField {
+                name: "v".into(),
+                field_type: FieldType::Vector {
+                    algo: VectorAlgo::Hnsw {
+                        m: 16,
+                        ef_construction: 200,
+                        ef_runtime: 10,
+                    },
+                    dim: 4,
+                    metric: DistanceMetric::L2,
+                    data_type: VectorType::Float32,
+                },
+                options: FieldOptions::default(),
+            }],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        indexes.write().insert("exp".into(), def);
+        let graph = || match indexes.read().get("exp").unwrap().indexes.get("v") {
+            Some(LiveIndex::Hnsw(g)) => Arc::clone(g),
+            _ => unreachable!(),
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        let g = graph();
+        for i in 0..3000 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&g, format!("exp:{i}"), v, &metric);
+        }
+        assert!(graphs_past_threshold(&indexes).is_empty());
+        let live = LiveIndex::Hnsw(Arc::clone(&g));
+        for i in (0..3000).filter(|i| i % 5 != 0) {
+            unindex_vector(&live, &format!("exp:{i}"));
+        }
+        assert_eq!(g.live_count.load(Relaxed), 600);
+        assert_eq!(g.tombstone_count.load(Relaxed), 2400);
+        let wanted = graphs_past_threshold(&indexes);
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(
+            (wanted[0].index_name.as_str(), wanted[0].field_name.as_str()),
+            ("exp", "v")
+        );
+        let queries: Vec<Vec<f32>> = (0..20)
+            .map(|_| (0..4).map(|_| rng.r#gen::<f32>()).collect())
+            .collect();
+        for q in &queries {
+            let want = nearest_measured(&g, q, 10);
+            assert_eq!(keys_of(knn_hnsw(&g, q, 10, 4000, &metric)), want);
+        }
+        compact_hnsw(&indexes, &store, "exp", "v").unwrap();
+        let compacted = graph();
+        assert!(!Arc::ptr_eq(&g, &compacted));
+        assert_eq!(compacted.live_count.load(Relaxed), 600);
+        assert_eq!(compacted.tombstone_count.load(Relaxed), 0);
+        assert!(graphs_past_threshold(&indexes).is_empty());
+        for q in &queries {
+            let want = nearest_measured(&compacted, q, 10);
+            assert_eq!(keys_of(knn_hnsw(&compacted, q, 10, 4000, &metric)), want);
+        }
+    }
+
+    /// 99% of a graph's nodes are deleted. A walk of layer 0 queues at most
+    /// `deleted_hops(ef)` of them to walk through, a filtered one at most
+    /// `filtered_deleted_hops(ef)`; with fewer live nodes than `ef` to hold,
+    /// each walk goes on to its bound.
+    #[test]
+    fn a_walk_through_a_mostly_deleted_graph_queues_at_most_its_bound() {
+        let metric = DistanceMetric::L2;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+        let index = Arc::new(HnswIndex::new(16, 64));
+        for i in 0..4000 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&index, format!("r{i}"), v, &metric);
+        }
+        let live = LiveIndex::Hnsw(Arc::clone(&index));
+        for i in (0..4000).filter(|i| i % 100 != 0) {
+            unindex_vector(&live, &format!("r{i}"));
+        }
+        assert_eq!(index.live_count.load(Relaxed), 40);
+        let slots = index.slots().expect("slots");
+        let ep = index.entry_point.read().expect("an entry point") as u32;
+        let queued = || DELETED_QUEUED.replace(0);
+        let filtered_queued = || FILTERED_DELETED_QUEUED.replace(0);
+        for ef in [1usize, 10, 64, 100, 400] {
+            for _ in 0..5 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                queued();
+                let found = {
+                    let mut nodes = index.nodes.read();
+                    search_layer(&index, slots, &mut nodes, &q, ep, ef, 0, &metric)
+                };
+                let n = queued();
+                assert!(n <= deleted_hops(ef), "ef {ef}: {n} queued");
+                if ef > 40 {
+                    assert_eq!(n, deleted_hops(ef), "ef {ef}");
+                }
+                assert!(found.iter().all(|&(_, id)| index.is_live(id as usize)));
+
+                let mut every = |_: &HnswNode| true;
+                let k = ef.min(10);
+                filtered_queued();
+                let _ =
+                    knn_hnsw_admitting(&index, &q, k, ef, &metric, &mut every, usize::MAX, None);
+                let n = filtered_queued();
+                assert!(
+                    n <= filtered_deleted_hops(ef),
+                    "filtered ef {ef}: {n} queued"
+                );
+                if ef > 40 {
+                    assert_eq!(n, filtered_deleted_hops(ef), "filtered ef {ef}");
+                }
+            }
+        }
+    }
+
+    /// A filtered walk over a graph most of whose nodes are deleted runs out
+    /// of its allowance of deleted nodes before it holds `k` of the nodes
+    /// let in, the others lying past deleted ones: it leaves the query to
+    /// the caller, which measures each document let in. Whichever answers,
+    /// the result is the exact nearest `k`.
+    #[test]
+    fn a_filtered_walk_short_of_k_past_its_deleted_allowance_leaves_the_query_to_a_scan() {
+        let metric = DistanceMetric::L2;
+        let mut scanned = 0;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(300 + round);
+            let index = Arc::new(HnswIndex::new(16, 64));
+            for i in 0..3000 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in (0..3000).filter(|i| i % 250 != 0) {
+                unindex_vector(&live, &format!("r{i}"));
+            }
+            assert_eq!(index.live_count.load(Relaxed), 12);
+            for _ in 0..10 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                let want = nearest_measured(&index, &q, 10);
+                let mut every = |_: &HnswNode| true;
+                let got = match knn_hnsw_admitting(
+                    &index,
+                    &q,
+                    10,
+                    10,
+                    &metric,
+                    &mut every,
+                    usize::MAX,
+                    None,
+                ) {
+                    Some((hits, cut)) => {
+                        assert!(!cut);
+                        keys_of(hits)
+                    }
+                    // What the caller's scan finds: each live node measured.
+                    None => {
+                        scanned += 1;
+                        nearest_measured(&index, &q, 10)
+                    }
+                };
+                assert_eq!(got, want, "round {round}");
+            }
+        }
+        assert!(scanned > 0, "no walk left a query to the scan");
     }
 }

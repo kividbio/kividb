@@ -151,14 +151,17 @@ fn kdb_list_basic() {
         Arc::from(b"gamma".as_slice()),
     ]
     .into();
-    let v = roundtrip_one("lst", KiviDBValue::List(Arc::new(RwLock::new(deque))));
+    let v = roundtrip_one(
+        "lst",
+        KiviDBValue::List(Arc::new(RwLock::new(deque.into_iter().collect()))),
+    );
     match v {
         KiviDBValue::List(l) => {
             let inner = l.read();
             assert_eq!(inner.len(), 3);
-            assert_eq!(inner[0].as_ref(), b"alpha");
-            assert_eq!(inner[1].as_ref(), b"beta");
-            assert_eq!(inner[2].as_ref(), b"gamma");
+            assert_eq!(&*inner.get(0).unwrap(), b"alpha");
+            assert_eq!(&*inner.get(1).unwrap(), b"beta");
+            assert_eq!(&*inner.get(2).unwrap(), b"gamma");
         }
         _ => panic!("wrong type"),
     }
@@ -171,13 +174,16 @@ fn kdb_list_order_preserved() {
         .map(|i| Arc::from(i.to_string().as_bytes()))
         .collect();
     let deque: VecDeque<Arc<[u8]>> = items.clone().into();
-    let v = roundtrip_one("ordered", KiviDBValue::List(Arc::new(RwLock::new(deque))));
+    let v = roundtrip_one(
+        "ordered",
+        KiviDBValue::List(Arc::new(RwLock::new(deque.into_iter().collect()))),
+    );
     match v {
         KiviDBValue::List(l) => {
             let inner = l.read();
             assert_eq!(inner.len(), 100);
             for (i, item) in inner.iter().enumerate() {
-                assert_eq!(item.as_ref(), i.to_string().as_bytes());
+                assert_eq!(&*item, i.to_string().as_bytes());
             }
         }
         _ => panic!("wrong type"),
@@ -188,7 +194,7 @@ fn kdb_list_order_preserved() {
 fn kdb_list_empty() {
     let v = roundtrip_one(
         "empty_list",
-        KiviDBValue::List(Arc::new(RwLock::new(VecDeque::new()))),
+        KiviDBValue::List(Arc::new(RwLock::new(Default::default()))),
     );
     match v {
         KiviDBValue::List(l) => assert!(l.read().is_empty()),
@@ -203,18 +209,18 @@ fn kdb_list_empty() {
 #[test]
 fn kdb_hash_basic() {
     let mut hmap = kividb::types::HashFields::default();
-    hmap.insert("name".to_string(), Arc::from(b"alice".as_slice()));
-    hmap.insert("age".to_string(), Arc::from(b"30".as_slice()));
-    hmap.insert("city".to_string(), Arc::from(b"london".as_slice()));
+    hmap.insert_bytes("name", b"alice");
+    hmap.insert_bytes("age", b"30");
+    hmap.insert_bytes("city", b"london");
 
     let v = roundtrip_one("h", KiviDBValue::Hash(Arc::new(RwLock::new(hmap))));
     match v {
         KiviDBValue::Hash(h) => {
             let inner = h.read();
             assert_eq!(inner.len(), 3);
-            assert_eq!(inner["name"].as_ref(), b"alice");
-            assert_eq!(inner["age"].as_ref(), b"30");
-            assert_eq!(inner["city"].as_ref(), b"london");
+            assert_eq!(&inner["name"], b"alice");
+            assert_eq!(&inner["age"], b"30");
+            assert_eq!(&inner["city"], b"london");
         }
         _ => panic!("wrong type"),
     }
@@ -224,10 +230,7 @@ fn kdb_hash_basic() {
 fn kdb_hash_many_fields() {
     let mut hmap = kividb::types::HashFields::default();
     for i in 0..500 {
-        hmap.insert(
-            format!("field:{i}"),
-            Arc::from(format!("val:{i}").as_bytes()),
-        );
+        hmap.insert_bytes(&format!("field:{i}"), format!("val:{i}").as_bytes());
     }
     let v = roundtrip_one("bigmap", KiviDBValue::Hash(Arc::new(RwLock::new(hmap))));
     match v {
@@ -237,7 +240,7 @@ fn kdb_hash_many_fields() {
             for i in 0..500 {
                 let key = format!("field:{i}");
                 let expected = format!("val:{i}");
-                assert_eq!(inner[&key].as_ref(), expected.as_bytes());
+                assert_eq!(&inner[key.as_str()], expected.as_bytes());
             }
         }
         _ => panic!("wrong type"),
@@ -298,9 +301,9 @@ fn kdb_sorted_set_basic() {
         KiviDBValue::SortedSet(s) => {
             let inner = s.read();
             assert_eq!(inner.len(), 3);
-            assert_eq!(*inner.members.get(b"a".as_slice()).unwrap(), 1.0);
-            assert_eq!(*inner.members.get(b"b".as_slice()).unwrap(), 2.5);
-            assert_eq!(*inner.members.get(b"c".as_slice()).unwrap(), -1.0);
+            assert_eq!(inner.score(b"a").unwrap(), 1.0);
+            assert_eq!(inner.score(b"b").unwrap(), 2.5);
+            assert_eq!(inner.score(b"c").unwrap(), -1.0);
         }
         _ => panic!("wrong type"),
     }
@@ -317,7 +320,7 @@ fn kdb_sorted_set_score_precision() {
     match v {
         KiviDBValue::SortedSet(s) => {
             let inner = s.read();
-            let loaded_score = *inner.members.get(b"pi".as_slice()).unwrap();
+            let loaded_score = inner.score(b"pi").unwrap();
             assert_eq!(loaded_score.to_bits(), score.to_bits()); // exact bit equality
         }
         _ => panic!("wrong type"),
@@ -339,22 +342,10 @@ fn kdb_sorted_set_extreme_scores() {
     match v {
         KiviDBValue::SortedSet(s) => {
             let inner = s.read();
-            assert_eq!(
-                inner.members.get(b"min".as_slice()).unwrap().to_bits(),
-                f64::MIN.to_bits()
-            );
-            assert_eq!(
-                inner.members.get(b"max".as_slice()).unwrap().to_bits(),
-                f64::MAX.to_bits()
-            );
-            assert!(inner.members.get(b"inf".as_slice()).unwrap().is_infinite());
-            assert!(
-                inner
-                    .members
-                    .get(b"neg_inf".as_slice())
-                    .unwrap()
-                    .is_infinite()
-            );
+            assert_eq!(inner.score(b"min").unwrap().to_bits(), f64::MIN.to_bits());
+            assert_eq!(inner.score(b"max").unwrap().to_bits(), f64::MAX.to_bits());
+            assert!(inner.score(b"inf").unwrap().is_infinite());
+            assert!(inner.score(b"neg_inf").unwrap().is_infinite());
         }
         _ => panic!("wrong type"),
     }
@@ -374,8 +365,8 @@ fn kdb_sorted_set_score_order_preserved() {
     match v {
         KiviDBValue::SortedSet(s) => {
             let inner = s.read();
-            // by_score must be in ascending order after load
-            let scores: Vec<f64> = inner.by_score.keys().map(|(score, _)| score.0).collect();
+            // Scores must be in ascending order after load
+            let scores: Vec<f64> = inner.iter().map(|(_, score)| score).collect();
             assert_eq!(scores, vec![1.0, 2.0, 3.0]);
         }
         _ => panic!("wrong type"),
@@ -514,11 +505,68 @@ fn kdb_stream_consumer_groups_and_meta() {
             assert_eq!(g.entries_read, 1);
             assert_eq!(g.pel.len(), 1);
             let pel = g.pel.get(&StreamId::new(1000, 1)).unwrap();
-            assert_eq!(*pel.consumer(), "c1");
+            assert_eq!(pel.shown_consumer(), &b"c1"[..]);
             assert_eq!(g.pel.consumer_len(b"c1"), 1);
             g.pel.check().unwrap();
             assert_eq!(pel.delivery_count, 2);
             assert_eq!(g.consumers.get(&b"c1"[..]), Some(&1_700_000_000_100));
+        }
+        _ => panic!("wrong type"),
+    }
+}
+
+/// A snapshot keeps the entries `XNACK` released apart from those of a
+/// consumer named "" (#833): the first have no name and a delivery time
+/// below the one `XNACK` gives, which a real delivery never has.
+#[test]
+fn kdb_stream_released_entries_are_not_the_empty_named_consumers() {
+    use kividb::types::{ConsumerGroup, Pel};
+
+    let mut stream = StreamInner::new();
+    stream.last_id = StreamId::new(10, 0);
+    for ms in 1..=5 {
+        stream.entries.push_tail(
+            StreamId::new(ms, 0),
+            &[(Arc::from(b"f".as_slice()), Arc::from(b"v".as_slice()))],
+        );
+    }
+    let mut pel = Pel::new();
+    pel.insert(StreamId::new(1, 0), b"", 1_700_000_000_000, 1);
+    // A delivery time set by hand (XCLAIM ... TIME 5) as low as the mark.
+    pel.insert(StreamId::new(2, 0), b"", 5, 1);
+    pel.insert(StreamId::new(3, 0), b"alice", 1_700_000_000_000, 1);
+    pel.release(&StreamId::new(3, 0)).unwrap().delivered_at = 7;
+    pel.insert_released(StreamId::new(4, 0), 8, 0);
+    pel.insert_released(StreamId::new(5, 0), 0, 3);
+    pel.check().unwrap();
+    let mut consumers = AHashMap::new();
+    consumers.insert("".into(), 1_700_000_000_100);
+    consumers.insert("alice".into(), 1_700_000_000_100);
+    stream.groups.insert(
+        "g".into(),
+        ConsumerGroup {
+            name: "g".into(),
+            last_id: StreamId::new(5, 0),
+            entries_read: 5,
+            pel,
+            consumers,
+            active: Default::default(),
+        },
+    );
+    match roundtrip_one("st", KiviDBValue::Stream(Arc::new(RwLock::new(stream)))) {
+        KiviDBValue::Stream(s) => {
+            let inner = s.read();
+            let g = inner.groups.get(&b"g"[..]).unwrap();
+            g.pel.check().unwrap();
+            assert_eq!(g.pel.len(), 5);
+            assert_eq!(g.pel.consumer_len(b""), 2, "the empty-named consumer's");
+            assert_eq!(g.pel.consumer_len(b"alice"), 0);
+            assert_eq!(g.pel.released_len(), 3);
+            for (ms, released) in [(1, false), (2, false), (3, true), (4, true), (5, true)] {
+                let entry = g.pel.get(&StreamId::new(ms, 0)).unwrap();
+                assert_eq!(entry.is_released(), released, "{ms}-0");
+            }
+            assert_eq!(g.pel.get(&StreamId::new(5, 0)).unwrap().delivery_count, 3);
         }
         _ => panic!("wrong type"),
     }
@@ -565,7 +613,7 @@ fn kdb_json_basic() {
     });
     let v = roundtrip_one(
         "doc",
-        KiviDBValue::Json(Arc::new(RwLock::new(json.clone()))),
+        KiviDBValue::Json(Arc::new(RwLock::new(json.clone().into()))),
     );
     match v {
         KiviDBValue::Json(j) => {
@@ -580,7 +628,7 @@ fn kdb_json_basic() {
 fn kdb_json_null() {
     let v = roundtrip_one(
         "null_doc",
-        KiviDBValue::Json(Arc::new(RwLock::new(serde_json::Value::Null))),
+        KiviDBValue::Json(Arc::new(RwLock::new(serde_json::Value::Null.into()))),
     );
     match v {
         KiviDBValue::Json(j) => assert_eq!(*j.read(), serde_json::Value::Null),
@@ -597,7 +645,7 @@ fn kdb_json_deeply_nested() {
     }
     let v = roundtrip_one(
         "deep",
-        KiviDBValue::Json(Arc::new(RwLock::new(obj.clone()))),
+        KiviDBValue::Json(Arc::new(RwLock::new(obj.clone().into()))),
     );
     match v {
         KiviDBValue::Json(j) => assert_eq!(*j.read(), obj),
@@ -691,14 +739,14 @@ fn kdb_vectorset_basic() {
     vs.entries.insert(
         "vec_a".into(),
         VSetEntry {
-            vector: vec![1.0f32, 2.0, 3.0].into(),
+            vector: Some(vec![1.0f32, 2.0, 3.0].into()),
             attrs: None,
         },
     );
     vs.entries.insert(
         "vec_b".into(),
         VSetEntry {
-            vector: vec![4.0f32, 5.0, 6.0].into(),
+            vector: Some(vec![4.0f32, 5.0, 6.0].into()),
             attrs: Some(r#"{"label":"b"}"#.into()),
         },
     );
@@ -711,11 +759,17 @@ fn kdb_vectorset_basic() {
             assert_eq!(inner.entries.len(), 2);
 
             let a = inner.entries.get(&b"vec_a"[..]).unwrap();
-            assert_eq!(a.vector.as_f32().unwrap(), [1.0f32, 2.0, 3.0]);
+            assert_eq!(
+                a.vector.as_ref().unwrap().as_f32().unwrap(),
+                [1.0f32, 2.0, 3.0]
+            );
             assert!(a.attrs.is_none());
 
             let b = inner.entries.get(&b"vec_b"[..]).unwrap();
-            assert_eq!(b.vector.as_f32().unwrap(), [4.0f32, 5.0, 6.0]);
+            assert_eq!(
+                b.vector.as_ref().unwrap().as_f32().unwrap(),
+                [4.0f32, 5.0, 6.0]
+            );
             assert_eq!(b.attrs.as_deref().unwrap(), r#"{"label":"b"}"#);
         }
         _ => panic!("wrong type"),
@@ -735,7 +789,7 @@ fn quantized_set(quant: kividb::vector::quant::Quant, chosen: bool) -> VectorSet
         vs.entries.insert(
             format!("e{n}").as_str().into(),
             VSetEntry {
-                vector: StoredVector::quantize(quant, v).unwrap(),
+                vector: Some(StoredVector::quantize(quant, v).unwrap()),
                 attrs: (n == 2).then(|| "{}".into()),
             },
         );
@@ -844,7 +898,7 @@ fn kdb_vectorset_legacy_wrong_length_is_refused() {
         set.entries.insert(
             (*name).into(),
             VSetEntry {
-                vector: vector(n).into(),
+                vector: Some(vector(n).into()),
                 attrs: Some(format!("{{\"n\":{n}}}").into()),
             },
         );
@@ -953,7 +1007,7 @@ fn kdb_vectorset_impossible_metadata_is_refused() {
         let v: Vec<f32> = (0..dim)
             .map(|i| if i % 2 == 0 { 1.0 } else { -2.0 })
             .collect();
-        let vector = StoredVector::quantize(quant, v).unwrap();
+        let vector = Some(StoredVector::quantize(quant, v).unwrap());
         set.entries.insert(
             "a".into(),
             VSetEntry {
@@ -1024,7 +1078,7 @@ fn kdb_vectorset_high_dim() {
     vs.entries.insert(
         "embedding".into(),
         VSetEntry {
-            vector: vec.clone().into(),
+            vector: Some(vec.clone().into()),
             attrs: None,
         },
     );
@@ -1034,7 +1088,12 @@ fn kdb_vectorset_high_dim() {
         KiviDBValue::VectorSet(vs) => {
             let inner = vs.read();
             assert_eq!(inner.dim, dim);
-            let loaded_vec = inner.entries[&b"embedding"[..]].vector.as_f32().unwrap();
+            let loaded_vec = inner.entries[&b"embedding"[..]]
+                .vector
+                .as_ref()
+                .unwrap()
+                .as_f32()
+                .unwrap();
             assert_eq!(loaded_vec.len(), dim);
             // f32 bit-exact check
             for (orig, loaded) in vec.iter().zip(loaded_vec.iter()) {
@@ -1052,7 +1111,7 @@ fn kdb_vectorset_f32_precision() {
     vs.entries.insert(
         "edge".into(),
         VSetEntry {
-            vector: vec![f32::INFINITY, f32::NEG_INFINITY, f32::MIN, f32::MAX].into(),
+            vector: Some(vec![f32::INFINITY, f32::NEG_INFINITY, f32::MIN, f32::MAX].into()),
             attrs: None,
         },
     );
@@ -1064,7 +1123,12 @@ fn kdb_vectorset_f32_precision() {
     match v {
         KiviDBValue::VectorSet(vs) => {
             let inner = vs.read();
-            let vec = inner.entries[&b"edge"[..]].vector.as_f32().unwrap();
+            let vec = inner.entries[&b"edge"[..]]
+                .vector
+                .as_ref()
+                .unwrap()
+                .as_f32()
+                .unwrap();
             assert!(vec[0].is_infinite() && vec[0] > 0.0);
             assert!(vec[1].is_infinite() && vec[1] < 0.0);
             assert_eq!(vec[2].to_bits(), f32::MIN.to_bits());
@@ -1164,12 +1228,17 @@ fn kdb_all_types_together() {
     map.insert(
         "list".to_string(),
         KiviDBValue::List(Arc::new(RwLock::new(
-            vec![Arc::from(b"a".as_slice()), Arc::from(b"b".as_slice())].into(),
+            vec![
+                Arc::<[u8]>::from(b"a".as_slice()),
+                Arc::from(b"b".as_slice()),
+            ]
+            .into_iter()
+            .collect(),
         ))),
     );
 
     let mut hmap = kividb::types::HashFields::default();
-    hmap.insert("f".to_string(), Arc::from(b"v".as_slice()));
+    hmap.insert_bytes("f", b"v");
     map.insert(
         "hash".to_string(),
         KiviDBValue::Hash(Arc::new(RwLock::new(hmap))),
@@ -1191,7 +1260,7 @@ fn kdb_all_types_together() {
 
     map.insert(
         "json".to_string(),
-        KiviDBValue::Json(Arc::new(RwLock::new(serde_json::json!({"x": 1})))),
+        KiviDBValue::Json(Arc::new(RwLock::new(serde_json::json!({"x": 1}).into()))),
     );
 
     let mut ts = TsInner::new();
@@ -1216,7 +1285,7 @@ fn kdb_all_types_together() {
     vs.entries.insert(
         "e".into(),
         VSetEntry {
-            vector: vec![1.0, 2.0].into(),
+            vector: Some(vec![1.0, 2.0].into()),
             attrs: None,
         },
     );
@@ -1448,8 +1517,8 @@ fn rdb_hash_basic() {
         KiviDBValue::Hash(h) => {
             let inner = h.read();
             assert_eq!(inner.len(), 2);
-            assert_eq!(inner["name"].as_ref(), b"alice");
-            assert_eq!(inner["age"].as_ref(), b"30");
+            assert_eq!(&inner["name"], b"alice");
+            assert_eq!(&inner["age"], b"30");
         }
         _ => panic!("wrong type"),
     }
@@ -1477,9 +1546,9 @@ fn rdb_list_basic() {
         KiviDBValue::List(l) => {
             let inner = l.read();
             assert_eq!(inner.len(), 3);
-            assert_eq!(inner[0].as_ref(), b"alpha");
-            assert_eq!(inner[1].as_ref(), b"beta");
-            assert_eq!(inner[2].as_ref(), b"gamma");
+            assert_eq!(&*inner.get(0).unwrap(), b"alpha");
+            assert_eq!(&*inner.get(1).unwrap(), b"beta");
+            assert_eq!(&*inner.get(2).unwrap(), b"gamma");
         }
         _ => panic!("wrong type"),
     }
@@ -1544,8 +1613,8 @@ fn rdb_zset_v1_basic() {
         KiviDBValue::SortedSet(s) => {
             let inner = s.read();
             assert_eq!(inner.len(), 2);
-            assert!((inner.members.get(b"a".as_slice()).unwrap() - 1.5).abs() < 1e-10);
-            assert!((inner.members.get(b"b".as_slice()).unwrap() - 2.5).abs() < 1e-10);
+            assert!((inner.score(b"a").unwrap() - 1.5).abs() < 1e-10);
+            assert!((inner.score(b"b").unwrap() - 2.5).abs() < 1e-10);
         }
         _ => panic!("wrong type"),
     }
@@ -1575,8 +1644,8 @@ fn rdb_zset_v2_basic() {
     match &loaded[0]["zv2"] {
         KiviDBValue::SortedSet(s) => {
             let inner = s.read();
-            assert!((inner.members.get(b"x".as_slice()).unwrap() - 10.0).abs() < 1e-10);
-            assert!((inner.members.get(b"y".as_slice()).unwrap() - (-3.15)).abs() < 1e-10);
+            assert!((inner.score(b"x").unwrap() - 10.0).abs() < 1e-10);
+            assert!((inner.score(b"y").unwrap() - (-3.15)).abs() < 1e-10);
         }
         _ => panic!("wrong type"),
     }
@@ -1782,12 +1851,8 @@ fn kdb_hashex_basic_no_ttls() {
     use kividb::types::HashInner;
 
     let mut inner = HashInner::new();
-    inner
-        .fields
-        .insert("a".to_string(), Arc::from(b"1".as_slice()));
-    inner
-        .fields
-        .insert("b".to_string(), Arc::from(b"2".as_slice()));
+    inner.fields.insert_bytes("a", b"1");
+    inner.fields.insert_bytes("b", b"2");
 
     let v = roundtrip_one("hx", KiviDBValue::HashEx(Arc::new(RwLock::new(inner))));
     match v {
@@ -1795,8 +1860,8 @@ fn kdb_hashex_basic_no_ttls() {
             let read = h.read();
             assert_eq!(read.fields.len(), 2);
             assert_eq!(read.expiries.len(), 0);
-            assert_eq!(read.fields["a"].as_ref(), b"1");
-            assert_eq!(read.fields["b"].as_ref(), b"2");
+            assert_eq!(&read.fields["a"], b"1");
+            assert_eq!(&read.fields["b"], b"2");
         }
         _ => panic!("wrong variant after round-trip"),
     }
@@ -1807,15 +1872,11 @@ fn kdb_hashex_with_field_ttls() {
     use kividb::types::HashInner;
 
     let mut inner = HashInner::new();
-    inner
-        .fields
-        .insert("a".to_string(), Arc::from(b"1".as_slice()));
-    inner
-        .fields
-        .insert("b".to_string(), Arc::from(b"2".as_slice()));
+    inner.fields.insert_bytes("a", b"1");
+    inner.fields.insert_bytes("b", b"2");
     // Set field "a" to expire 5 minutes from now.
     let at = unix_ms_now() + 300_000;
-    inner.expiries.insert("a".to_string(), at);
+    inner.expiries.insert("a", at);
 
     let v = roundtrip_one("hxttl", KiviDBValue::HashEx(Arc::new(RwLock::new(inner))));
     match v {
@@ -1838,13 +1899,9 @@ fn kdb_hashex_already_expired_ttl_is_dropped_on_load() {
     use kividb::types::HashInner;
 
     let mut inner = HashInner::new();
-    inner
-        .fields
-        .insert("a".to_string(), Arc::from(b"1".as_slice()));
+    inner.fields.insert_bytes("a", b"1");
     // An expiry ten seconds in the past.
-    inner
-        .expiries
-        .insert("a".to_string(), unix_ms_now() - 10_000);
+    inner.expiries.insert("a", unix_ms_now() - 10_000);
 
     let mut map = HashMap::new();
     map.insert(
@@ -1933,18 +1990,18 @@ fn rdb_files_written_by_redis_7_4_and_8_10_load() {
         match &db["z"] {
             KiviDBValue::SortedSet(z) => {
                 let z = z.read();
-                let score = |m: &[u8]| z.members.get(m).copied();
+                let score = |m: &[u8]| z.score(m);
                 assert_eq!(score(b"a"), Some(1.0), "Redis {label}");
                 assert_eq!(score(b"b"), Some(2.5), "Redis {label}");
-                assert_eq!(z.members.len(), 2, "Redis {label}");
+                assert_eq!(z.len(), 2, "Redis {label}");
             }
             _ => panic!("Redis {label} z: wrong type"),
         }
         match &db["h"] {
             KiviDBValue::Hash(h) => {
                 let h = h.read();
-                assert_eq!(h.get("f").map(|v| &v[..]), Some(&b"v"[..]), "Redis {label}");
-                assert_eq!(h.get("g").map(|v| &v[..]), Some(&b"7"[..]), "Redis {label}");
+                assert_eq!(h.get_bytes("f"), Some(&b"v"[..]), "Redis {label}");
+                assert_eq!(h.get_bytes("g"), Some(&b"7"[..]), "Redis {label}");
                 assert_eq!(h.len(), 2, "Redis {label}");
             }
             _ => panic!("Redis {label} h: wrong type"),
@@ -1979,7 +2036,10 @@ fn an_rdb_file_with_streams_json_and_field_ttls_from_redis_8_10_loads() {
     assert_eq!((first.ms, first.seq), (1, 1));
     let group = &st.groups[&b"g"[..]];
     assert_eq!(group.pel.len(), 1);
-    assert_eq!(*group.pel.values().next().unwrap().consumer(), "alice");
+    assert_eq!(
+        group.pel.values().next().unwrap().shown_consumer(),
+        &b"alice"[..]
+    );
     assert_eq!(group.pel.consumer_len(b"alice"), 1);
     group.pel.check().unwrap();
     assert!(group.consumers.contains_key(&b"alice"[..]));
@@ -1998,7 +2058,7 @@ fn an_rdb_file_with_streams_json_and_field_ttls_from_redis_8_10_loads() {
         panic!("h2 is not a hash with field TTLs");
     };
     let h = h.read();
-    assert_eq!(h.fields.get("a").map(|v| &v[..]), Some(&b"b"[..]));
+    assert_eq!(h.fields.get_bytes("a"), Some(&b"b"[..]));
     assert!(h.expiries.contains_key("a"), "the field's TTL was lost");
 }
 
@@ -2280,13 +2340,18 @@ fn rdb_files_with_function_libraries_from_redis_7_4_and_8_10_load() {
 }
 
 // An opcode the reader does not handle is refused by what it is, not read
-// as a key's type (#71).
+// as a key's type (#71). Redis 8.12's 0xF1 (a key blessed NO-EVICT) and
+// 0xF2 (a hash template) are read from RDB 16 on, and refused in a file of
+// an older version (`rdb_file` writes RDB 11), 0xF2 by name.
 #[test]
 fn rdb_opcodes_kividb_does_not_read_are_refused_by_name() {
     for (opcode, named) in [
         (0xF6, "pre-release"),
         (0xF3, "key metadata"),
-        (0xF2, "hash templates"),
+        (
+            0xF2,
+            "a hash template, which Redis writes from RDB version 16 on",
+        ),
         (0xF1, "0xf1"),
         (0xF0, "0xf0"),
     ] {
@@ -2295,6 +2360,16 @@ fn rdb_opcodes_kividb_does_not_read_are_refused_by_name() {
             .expect("the opcode is refused");
         assert!(err.to_string().contains(named), "{opcode:#04x}: {err}");
     }
+    // From RDB 16 on, followed by what Redis 8.12 writes after them: a
+    // string key, and a template of one field named "a".
+    let at_16 = |payload: Vec<u8>| {
+        let mut file = rdb_file(0, payload);
+        file[5..9].copy_from_slice(b"0016");
+        kividb::snapshot::load_redis_rdb_from(&file[..])
+    };
+    let (dbs, _, _) = at_16(vec![0xF1, 0, 1, b'k', 1, b'v']).expect("0xF1 at RDB 16");
+    assert!(matches!(&texted_all(dbs)[0]["k"], KiviDBValue::String(v) if v.as_ref() == b"v"));
+    assert!(at_16(vec![0xF2, 1, 1, 1, b'a']).is_ok(), "0xF2 at RDB 16");
 }
 
 // A Dragonfly snapshot in Dragonfly's own format is a summary file and a

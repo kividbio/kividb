@@ -14,7 +14,7 @@
 //! 0   u32  holders (low 24 bits) | form (top 8)
 //! 4   u32  access word: when last used, or how often (`eviction::Access`)
 //! 8   u8   key length, or LONG_KEY: the length is a u32 after the header
-//! 9   u8   flags: HAS_TTL
+//! 9   u8   flags: HAS_TTL, BLESSED
 //! 10  u16  length of an inline string
 //! 12  [u32 position, u64 expiry time]   only with a time to live
 //!     [u32 key length]   only for a long key
@@ -44,7 +44,8 @@
 //! value, the time to live) is never written while anybody but the table
 //! holds it: a time to
 //! live, or an inline string, is changed in place only when the table's is
-//! the only hold, and otherwise in a new entry. The position is the table's
+//! the only hold, and otherwise in a new entry; a string of its own, only
+//! when the entry is also its bytes' only holder. The position is the table's
 //! own, written only with the shard locked for writing, and read by nothing
 //! else. Compaction moves a block whole, and only when the table's is the
 //! only hold.
@@ -53,9 +54,13 @@
 //! shrunk in its own block when the new length keeps the block's size in
 //! the same slab class: the block is freed by its size, which says its
 //! class, so a length that would say another one needs a new block. The
-//! slot's size hint does not change either: a class never spans two
-//! counts of cache lines (its sizes are within one 16-, 32- or 64-byte
-//! step, and lines are 64 bytes).
+//! slot's size hint does not change either: up to 2 KiB a class never
+//! spans two counts of cache lines (its sizes are within one 16- or
+//! 32-byte step, and lines are 64 bytes), and above, where a class is up
+//! to 2.5 % of its size, the hint is past the 8 lines asked for ahead
+//! ([`PREFETCH_LINES`]). A SET or SETBIT over a string of its own writes
+//! its block in place the same way (`SharedBytes::write_in_place`,
+//! `write_at_in_place`), the entry left as it is.
 //!
 //! **The access word is the exception.** When a key was last used, or how
 //! often (Redis's `robj.lru`), is written in place with the shard locked
@@ -108,6 +113,12 @@ const WHOLE: u32 = 2;
 /// The key has a time to live: its position and expiry time follow the
 /// header.
 const HAS_TTL: u8 = 1;
+/// The key is kept out of eviction (`BLESS SET key NO-EVICT`). A bit of the
+/// flags byte every entry has: a key pays nothing for it. Part of the key,
+/// as its time to live is: changed in place only while the table's is the
+/// only hold, otherwise in a new entry ([`Entry::remade`]), so that a
+/// frozen snapshot reads the mark it captured.
+const BLESSED: u8 = 2;
 /// What a time to live takes in an entry: the position, then the time.
 const TTL_ROOM: usize = 12;
 /// Where the position in the shard's list of keys with a time to live is.
@@ -125,9 +136,10 @@ const LONG_KEY: u8 = u8::MAX;
 /// are asked to be.
 const ALIGN: usize = 16;
 
-/// The longest entry a string's bytes are kept inline in: the largest block
-/// a slab holds.
-pub const INLINE_MAX: usize = value_slab::MAX_BLOCK;
+/// The longest entry a string's bytes are kept inline in. A longer string
+/// has a block of its own (`SharedBytes`), in a slab up to
+/// `value_slab::MAX_BLOCK`; the entry stays small.
+pub const INLINE_MAX: usize = 4096;
 
 /// Where a long key's length is, in an entry with (`ttl`) or without a time
 /// to live.
@@ -326,6 +338,51 @@ impl Entry {
         self.header().flags & HAS_TTL != 0
     }
 
+    /// Whether the key is kept out of eviction ([`BLESSED`]).
+    #[inline]
+    pub(super) fn blessed(self) -> bool {
+        self.header().flags & BLESSED != 0
+    }
+
+    /// Mark the key as kept out of eviction, or not, in place.
+    ///
+    /// # Safety
+    /// The caller holds the shard for writing, and the table's is the only
+    /// hold (or the entry is new, and nobody else has it).
+    pub(super) unsafe fn set_blessed(self, on: bool) {
+        debug_assert!(self.holders() == 1);
+        // SAFETY: as the caller promises; read and written through the
+        // block's own pointer, with no reference to the header alive.
+        unsafe {
+            let flags = std::ptr::addr_of_mut!((*self.0.as_ptr()).flags);
+            let was = flags.read();
+            flags.write(if on { was | BLESSED } else { was & !BLESSED });
+        }
+    }
+
+    /// A new entry written over this one's key goes on from it: its access
+    /// word (a value written over keeps the count of an LFU policy, as in
+    /// Redis), and its mark against eviction (Redis keeps it on the key
+    /// whatever is written to it). A key that is not marked pays a test of
+    /// the flag; the mark itself is set out of line.
+    ///
+    /// The new entry is the caller's alone.
+    #[inline(always)]
+    pub(super) fn goes_on_from(self, old: Entry) {
+        self.set_access(old.access());
+        if old.blessed() {
+            self.marked_as_before();
+        }
+    }
+
+    /// [`Entry::goes_on_from`] a marked key: the new entry marked too.
+    #[cold]
+    #[inline(never)]
+    fn marked_as_before(self) {
+        // SAFETY: the new entry is nobody else's yet.
+        unsafe { self.set_blessed(true) };
+    }
+
     #[inline(always)]
     fn klen(&self) -> usize {
         let short = self.header().klen;
@@ -373,7 +430,8 @@ impl Entry {
         let klen = self.klen();
         if self.form() == INLINE {
             let vlen = self.header().vlen as usize;
-            // SAFETY: `vlen` bytes follow the key, never written again.
+            // SAFETY: `vlen` bytes follow the key, written again only in
+            // place: with the shard locked for writing, and no other hold.
             let bytes = unsafe {
                 std::slice::from_raw_parts(
                     self.base().add(key_at(klen, self.has_ttl()) + klen),
@@ -448,7 +506,7 @@ impl Entry {
     /// A new entry with the same key and value, and `expires` for its time
     /// to live: what changes whether a key has one, or changes it when the
     /// entry is held. One hold, the caller's; this entry is left as it was,
-    /// and the new one has its access word.
+    /// and the new one has its access word and its mark against eviction.
     pub(super) fn remade(self, expires: Option<u64>) -> Entry {
         let new = match self.value() {
             ValueRef::String(bytes) if bytes.shared().is_none() => {
@@ -457,7 +515,7 @@ impl Entry {
             // Another handle on the same value: a collection is not copied.
             other => Self::new(self.key(), other.to_value(), expires),
         };
-        new.header().lru.store(self.access(), Ordering::Relaxed);
+        new.goes_on_from(self);
         new
     }
 
@@ -495,13 +553,19 @@ impl Entry {
         (self.form() == INLINE).then(|| self.header().vlen as usize)
     }
 
-    /// Whether an inline string of `vlen` bytes can take this entry's value's
-    /// place in its own block: the value is an inline string, the table's is
-    /// the only hold, and the block's size stays in its slab class (see the
-    /// module). Whether the key has a time to live stays as it is.
+    /// Whether a string of `vlen` bytes can take this entry's value's place
+    /// in its block: the value is an inline string, the table's is the only
+    /// hold, and the block's size stays in its slab class (see the module);
+    /// or the value is a string of its own whose only holder is this entry,
+    /// and its block's size stays in its class (the system allocator's
+    /// block: its length stays). Whether the key has a time to live stays as
+    /// it is.
     #[inline]
     pub(super) fn fits_in_place(self, vlen: usize) -> bool {
-        if self.form() != INLINE || self.holders() != 1 {
+        if self.form() != INLINE {
+            return self.form() == WHOLE && self.own_fits_in_place(vlen);
+        }
+        if self.holders() != 1 {
             return false;
         }
         let klen = self.klen();
@@ -511,18 +575,31 @@ impl Entry {
         value_slab::class_of(inline_size(klen, vlen, ttl)) == value_slab::class_of(now)
     }
 
+    /// [`fits_in_place`](Self::fits_in_place) of a [`WHOLE`] entry: out of
+    /// the inline string's way, which every SET of a short value takes.
+    #[inline(never)]
+    fn own_fits_in_place(self, vlen: usize) -> bool {
+        self.holders() == 1
+            && matches!(self.whole(), KiviDBValue::String(b) if b.is_unique() && b.fits(vlen))
+    }
+
     /// Where an inline string's bytes start.
     #[inline]
     fn inline_at(self) -> usize {
         key_at(self.klen(), self.has_ttl()) + self.klen()
     }
 
-    /// The inline string made `bytes`, in this block.
+    /// The string made `bytes`, in this block, or in its own block if it has
+    /// one.
     ///
     /// # Safety
     /// The caller holds the shard for writing, and `fits_in_place(bytes.len())`.
     pub(super) unsafe fn write_in_place(self, bytes: &[u8]) {
         debug_assert!(self.fits_in_place(bytes.len()));
+        if self.form() == WHOLE {
+            // SAFETY: as this function's.
+            return unsafe { self.write_own_in_place(bytes) };
+        }
         // SAFETY: nothing but the table holds the entry and the shard is
         // locked for writing: nothing reads the bytes or the length while
         // they change, and the block has room up to its class's size.
@@ -533,26 +610,141 @@ impl Entry {
         }
     }
 
-    /// `patch` written over the inline string from `offset`, which may be
-    /// past its end: the gap is filled with zero bytes. The string grows to
-    /// reach the patch's end, and never shrinks.
+    /// [`write_in_place`](Self::write_in_place) of a [`WHOLE`] entry's
+    /// string of its own.
+    ///
+    /// # Safety
+    /// As `write_in_place`'s.
+    #[inline(never)]
+    unsafe fn write_own_in_place(self, bytes: &[u8]) {
+        if let KiviDBValue::String(b) = self.whole() {
+            // SAFETY: `fits_in_place`: the entry is the bytes' only holder,
+            // the table the entry's, and the shard is locked for writing.
+            unsafe { b.write_in_place(bytes) };
+        }
+    }
+
+    /// `patch` written over the string from `offset`, which may be past its
+    /// end: the gap is filled with zero bytes. The string grows to reach the
+    /// patch's end, and never shrinks. In this block, or in the string's own.
     ///
     /// # Safety
     /// As [`Entry::write_in_place`], for the string's length after it:
-    /// `fits_in_place(max(len, offset + patch.len()))`.
+    /// `fits_in_place(max(len, offset + patch.len()))`. `patch` is not in the
+    /// block written.
     pub(super) unsafe fn write_at_in_place(self, offset: usize, patch: &[u8]) {
+        if self.form() == WHOLE {
+            // SAFETY: as this function's.
+            return unsafe { self.write_own_at_in_place(offset, patch) };
+        }
         let vlen = self.header().vlen as usize;
         let len = vlen.max(offset + patch.len());
         debug_assert!(self.fits_in_place(len));
         // SAFETY: as in `write_in_place`.
         unsafe {
             let at = (self.0.as_ptr() as *mut u8).add(self.inline_at());
-            if offset > vlen {
-                std::ptr::write_bytes(at.add(vlen), 0, offset - vlen);
-            }
-            std::ptr::copy_nonoverlapping(patch.as_ptr(), at.add(offset), patch.len());
+            crate::shared_bytes::write_at(at, vlen, offset, patch);
             self.set_vlen(len);
         }
+    }
+
+    /// [`write_at_in_place`](Self::write_at_in_place) of a [`WHOLE`]
+    /// entry's string of its own.
+    ///
+    /// # Safety
+    /// As `write_at_in_place`'s.
+    #[inline(never)]
+    unsafe fn write_own_at_in_place(self, offset: usize, patch: &[u8]) {
+        if let KiviDBValue::String(b) = self.whole() {
+            // SAFETY: as in `write_own_in_place`.
+            unsafe { b.write_at_in_place(offset, patch) };
+        }
+    }
+
+    /// A new entry for the string `old` with `patch` written from `offset`,
+    /// as [`write_at_in_place`](Self::write_at_in_place) leaves it: `old` is
+    /// copied once, into the entry if the result fits, else into bytes of
+    /// its own.
+    pub(super) fn string_written_at(
+        key: &[u8],
+        old: &[u8],
+        offset: usize,
+        patch: &[u8],
+        expires: Option<u64>,
+    ) -> Entry {
+        let klen = key.len();
+        let ttl = expires.is_some();
+        let len = old.len().max(offset.saturating_add(patch.len()));
+        if !fits_inline(klen, len, ttl) {
+            let bytes = SharedBytes::written_at(old, offset, patch);
+            return Self::new(key, KiviDBValue::String(bytes), expires);
+        }
+        let at = Self::begin(key, inline_size(klen, len, ttl), INLINE, len, expires);
+        // SAFETY: the block has room for `len` bytes after the key, and
+        // nothing else has it yet; `old` and `write_at` initialize them all.
+        unsafe {
+            let to = (at.as_ptr() as *mut u8).add(key_at(klen, ttl) + klen);
+            std::ptr::copy_nonoverlapping(old.as_ptr(), to, old.len());
+            crate::shared_bytes::write_at(to, old.len(), offset, patch);
+        }
+        Entry(at)
+    }
+
+    /// A new entry for the string `old` with `gap` zero bytes and then
+    /// `extra` after it: copied once, into the entry if it fits, else into
+    /// bytes of their own with the room an append leaves
+    /// (`SharedBytes::appended`).
+    pub(super) fn string_appended(
+        key: &[u8],
+        old: &[u8],
+        gap: usize,
+        extra: &[u8],
+        expires: Option<u64>,
+    ) -> Entry {
+        let len = old.len().saturating_add(gap).saturating_add(extra.len());
+        if fits_inline(key.len(), len, expires.is_some()) {
+            return Self::string_written_at(key, old, old.len() + gap, extra, expires);
+        }
+        let bytes = SharedBytes::appended(old, gap, extra);
+        Self::new(key, KiviDBValue::String(bytes), expires)
+    }
+
+    /// `gap` zero bytes and then `extra` added to the end of the string of
+    /// its own this entry holds, if the table's is the only hold of the
+    /// entry and the entry the only holder of the bytes: in their block, or
+    /// in the block `SharedBytes::append` grows or makes for them (the
+    /// entry stays where it is, its value pointing to the bytes wherever
+    /// they are). Returns whether it was, and if so whether the bytes
+    /// stayed where they were; `None` leaves everything as it was.
+    ///
+    /// # Safety
+    /// The caller holds the shard for writing, the table holds the entry,
+    /// and the string's length after it is at most `shared_bytes::MAX_LEN`.
+    pub(super) unsafe fn append_own(self, gap: usize, extra: &[u8]) -> Option<bool> {
+        // Both counts read through the shared view first: on the copy path
+        // (`None`) no `&mut` to the value is ever made, while the caller
+        // still borrows its bytes.
+        if self.form() != WHOLE || self.holders() != 1 {
+            return None;
+        }
+        // Every new holder of the bytes starts from one that exists, and
+        // this entry is the only one: none can start before this ends.
+        if !matches!(self.whole(), KiviDBValue::String(bytes) if bytes.is_unique()) {
+            return None;
+        }
+        // SAFETY: the only hold is the table's and the shard is locked for
+        // writing: nothing else reads the value, or can reach it, while it
+        // changes (as in `relocate`).
+        let value = unsafe {
+            &mut *(self.base().add(whole_at(self.klen(), self.has_ttl())) as *mut KiviDBValue)
+        };
+        let KiviDBValue::String(bytes) = value else {
+            unreachable!("a string, as read just above")
+        };
+        // SAFETY: the bytes' only holder, out of everybody else's reach, and
+        // nothing keeps their address: a reply copies them, and whatever
+        // keeps them holds them.
+        Some(unsafe { bytes.append(gap, extra) })
     }
 
     /// # Safety
@@ -657,6 +849,11 @@ impl Entry {
     #[cold]
     #[inline(never)]
     fn left_held(self, bytes: bool) {
+        // A test that has a snapshot's hold counted, as before #284: memory
+        // evicting keys does not give back, for eviction to stop at.
+        if crate::aof::test_behaves_as_before("snapshot-held-counted") {
+            return;
+        }
         let bytes = bytes && self.string_bytes().is_some_and(SharedBytes::is_unique);
         crate::memory_use::not_counted_add(self.held_size(bytes));
         let flags = LEFT_HELD | if bytes { LEFT_HELD_BYTES } else { 0 };
@@ -806,6 +1003,13 @@ impl Drop for Moving {
 /// An entry's block left behind by compaction, freed when dropped.
 pub struct Left(NonNull<u8>, usize);
 
+impl Left {
+    /// The size of the block left.
+    pub fn size(&self) -> usize {
+        self.1
+    }
+}
+
 // SAFETY: nothing but this knows the block.
 unsafe impl Send for Left {}
 
@@ -844,6 +1048,11 @@ impl EntryRef {
         self.0.expires()
     }
 
+    /// Whether the key was kept out of eviction when this was taken.
+    pub fn blessed(&self) -> bool {
+        self.0.blessed()
+    }
+
     /// Whether `entry` is this one.
     pub(super) fn is(&self, entry: Entry) -> bool {
         self.0 == entry
@@ -870,6 +1079,13 @@ impl Drop for EntryRef {
 pub struct Taken(Entry);
 
 impl Taken {
+    /// Whether the value is a string kept in the entry itself, freed with
+    /// it at once.
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        self.0.form() == INLINE
+    }
+
     /// # Safety
     /// The caller gives this the table's hold.
     pub(super) unsafe fn new(entry: Entry) -> Self {
@@ -887,6 +1103,11 @@ impl Taken {
     /// When the key's time to live ended, if it had one.
     pub fn expires(&self) -> Option<u64> {
         self.0.expires()
+    }
+
+    /// Whether the key was kept out of eviction.
+    pub fn blessed(&self) -> bool {
+        self.0.blessed()
     }
 
     /// The entry, and with it the hold this had: for the table to take it
@@ -952,8 +1173,12 @@ const HINT_LINES: [u8; 16] = [1, 1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 48
 pub(super) const PREFETCH_LINES: usize = 8;
 
 impl Slot {
+    /// A slot that is no entry's: what an array of slots is filled with
+    /// before the places are taken. Never turned into an entry.
+    pub(super) const NONE: Slot = Slot(0);
+
     #[inline]
-    fn fragment(hash: u64) -> u64 {
+    pub(super) fn fragment(hash: u64) -> u64 {
         // Bits hashbrown uses for neither the bucket (the low bits) nor its
         // tag (the top seven).
         (hash >> 32) & 0xfff
@@ -1042,6 +1267,18 @@ impl Slot {
     #[inline(always)]
     pub(super) fn prefetch_header(self) {
         prefetch((self.0 & ADDRESS) as *const u8, 1);
+    }
+
+    /// Ask for the lines the entry's header and the start of its key are
+    /// in: the key starts at most 28 bytes in (a time to live and a long
+    /// key's length before it), so the line 32 bytes in is the next one
+    /// only when the key may start there. What a walk that matches keys
+    /// reads of each entry (`ShardMap::scan`).
+    #[inline(always)]
+    pub(super) fn prefetch_key(self) {
+        let at = (self.0 & ADDRESS) as *const u8;
+        prefetch(at, 1);
+        prefetch(at.wrapping_add(32), 1);
     }
 }
 

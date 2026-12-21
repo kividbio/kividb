@@ -323,9 +323,10 @@ fn find_option(cmd: &[&[u8]], from: usize, option: &[u8]) -> Option<usize> {
 
 /// How a command's keys are found. Each command [`COMMANDS`] names has
 /// one; any other has [`Shape::NoKeys`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Shape {
     /// Connection, server, pub/sub, cluster, index and multi-series
+    #[default]
     /// commands, and names that are no command.
     NoKeys,
     /// The first argument.
@@ -365,6 +366,8 @@ enum Shape {
     HimportSet,
     /// `MEMORY USAGE key`.
     MemoryUsage,
+    /// `BLESS SET | CLEAR | GET key ...`; `BLESS SCAN` names no key.
+    BlessKey,
 }
 
 const FIRST: &[&str] = &[
@@ -395,6 +398,7 @@ const FIRST: &[&str] = &[
     "GETBIT",
     "BITCOUNT",
     "BITPOS",
+    "BITRANGEINTARRAY",
     "BITFIELD",
     "BITFIELD_RO",
     "PFADD",
@@ -468,6 +472,16 @@ const FIRST: &[&str] = &[
     "SADD",
     "SREM",
     "SPOP",
+    "SADDEX",
+    "SEXPIRE",
+    "SPEXPIRE",
+    "SEXPIREAT",
+    "SPEXPIREAT",
+    "STTL",
+    "SPTTL",
+    "SEXPIRETIME",
+    "SPEXPIRETIME",
+    "SPERSIST",
     // Sorted sets
     "ZCARD",
     "ZRANGE",
@@ -601,6 +615,9 @@ const SOURCE_AND_DESTINATION: &[&str] = &[
     "BLMOVEM",
     "GEOSEARCHSTORE",
     "ZRANGESTORE",
+    "ZMOVE",
+    "BZMOVE",
+    "ZMOVEMEMBER",
     "LCS",
     "TS.CREATERULE",
     "TS.DELETERULE",
@@ -691,7 +708,53 @@ const SKETCHES: &[&str] = &[
     "BF.SCANDUMP",
     "BF.LOADCHUNK",
     "BF.DEBUG",
+    "CMS.INCRBY",
+    "CMS.INFO",
+    "CMS.INITBYDIM",
+    "CMS.INITBYPROB",
+    "CMS.QUERY",
+    "TOPK.ADD",
+    "TOPK.COUNT",
+    "TOPK.INCRBY",
+    "TOPK.INFO",
+    "TOPK.LIST",
+    "TOPK.QUERY",
+    "TOPK.RESERVE",
+    "CF.ADD",
+    "CF.ADDNX",
+    "CF.COMPACT",
+    "CF.COUNT",
+    "CF.DEBUG",
+    "CF.DEL",
+    "CF.EXISTS",
+    "CF.INFO",
+    "CF.INSERT",
+    "CF.INSERTNX",
+    "CF.LOADCHUNK",
+    "CF.MEXISTS",
+    "CF.RESERVE",
+    "CF.SCANDUMP",
+    "TDIGEST.ADD",
+    "TDIGEST.BYRANK",
+    "TDIGEST.BYREVRANK",
+    "TDIGEST.CDF",
+    "TDIGEST.CREATE",
+    "TDIGEST.INFO",
+    "TDIGEST.MAX",
+    "TDIGEST.MIN",
+    "TDIGEST.QUANTILE",
+    "TDIGEST.RANK",
+    "TDIGEST.RESET",
+    "TDIGEST.REVRANK",
+    "TDIGEST.TRIMMED_MEAN",
 ];
+
+/// The probabilistic types' merges: `destination numkeys source ...`,
+/// after [`SKETCHES`] for the same reason.
+const SKETCH_MERGES: &[&str] = &["CMS.MERGE", "TDIGEST.MERGE"];
+
+/// `BLESS` (Redis 8.12), last for the same reason.
+const BLESS_KEY: &[&str] = &["BLESS"];
 
 const COMMANDS: &[(&[&str], Shape)] = &[
     (FIRST, Shape::First),
@@ -713,6 +776,8 @@ const COMMANDS: &[(&[&str], Shape)] = &[
     (HIMPORT_SET, Shape::HimportSet),
     (MEMORY_USAGE, Shape::MemoryUsage),
     (SKETCHES, Shape::First),
+    (SKETCH_MERGES, Shape::DestinationAndCount),
+    (BLESS_KEY, Shape::BlessKey),
 ];
 
 /// [`COMMANDS`] by name: open addressing over [`SLOTS`] slots, built when
@@ -739,8 +804,8 @@ struct Slot {
     shape: Shape,
 }
 
-/// A power of two, and about four times the number of names.
-const SLOTS: usize = 1024;
+/// A power of two, and more than three times the number of names.
+const SLOTS: usize = 2048;
 
 /// How many names [`COMMANDS`] has.
 #[cfg(test)]
@@ -795,7 +860,9 @@ const fn key_of(name: &[u8]) -> u64 {
 /// Where a name with `key` and `len` bytes is looked for first.
 #[inline(always)]
 const fn slot_of(key: u64, len: usize) -> usize {
-    ((key ^ (len as u64) << 58).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & (SLOTS - 1)
+    ((key ^ (len as u64) << 58).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        >> (64 - SLOTS.trailing_zeros())) as usize
+        & (SLOTS - 1)
 }
 
 const fn same(a: &[u8], b: &[u8]) -> bool {
@@ -878,8 +945,10 @@ const _: () = assert!(
     "the table's slots bunch up: change the hash"
 );
 
-/// How `name`'s keys are found.
-#[inline]
+/// How `name`'s keys are found. Always inline: called on its own, from the
+/// command path's look for tags (`regular_key_positions`), it cost a GET 57
+/// instructions, nearly what `key_positions` around it costs (#889).
+#[inline(always)]
 fn shape(name: &[u8]) -> Shape {
     let len = name.len();
     if len == 0 || len > LONGEST {
@@ -1001,7 +1070,69 @@ pub fn key_positions(name: &str, cmd: &[&[u8]]) -> Keys {
                 None
             }
         }
+        Shape::BlessKey => {
+            let sub = |name: &[u8]| cmd[1].eq_ignore_ascii_case(name);
+            if cmd.len() >= 3 && (sub(b"SET") || sub(b"CLEAR") || sub(b"GET")) {
+                One(2)
+            } else {
+                None
+            }
+        }
     }
+}
+
+/// The keys of `cmd` as `(first, last, step)`: every `step`-th argument from
+/// `first` to `last`, none when `first > last`. That is where most commands
+/// name their keys, and this finds them without building a [`Keys`]: for
+/// the command path, where every command from a client asks (the tags'
+/// locks, `tag_locks`, #889). `None` for a command whose keys are found
+/// another way (a count of keys, an option, a subcommand): ask
+/// [`key_positions`]. Where it answers, it answers as `key_positions` does
+/// (`tests::regular_positions_are_key_positions`). Always inline: called on
+/// its own it costs what `key_positions` does.
+#[inline(always)]
+pub fn regular_key_positions(name: &str, cmd: &[&[u8]]) -> Option<(usize, usize, usize)> {
+    regular_positions_of(shape(name.as_bytes()), cmd)
+}
+
+/// How the keys of the command named `name` are found: what
+/// [`regular_positions_of`] takes. For a table that is looked up anyway on
+/// the command path (`arity`), so that the look for tags need not look
+/// again (#889).
+pub(crate) fn shape_of(name: &str) -> Shape {
+    shape(name.as_bytes())
+}
+
+/// [`regular_key_positions`], for a command whose [`Shape`] is known.
+#[inline(always)]
+pub(crate) fn regular_positions_of(shape: Shape, cmd: &[&[u8]]) -> Option<(usize, usize, usize)> {
+    const NO_KEYS: Option<(usize, usize, usize)> = Some((1, 0, 1));
+    let len = cmd.len();
+    if len < 2 {
+        return NO_KEYS;
+    }
+    match shape {
+        Shape::NoKeys => NO_KEYS,
+        Shape::First => Some((1, 1, 1)),
+        Shape::SourceAndDestination if len >= 3 => Some((1, 2, 1)),
+        Shape::SourceAndDestination => NO_KEYS,
+        Shape::All => Some((1, len - 1, 1)),
+        Shape::Pairs => Some((1, len - 1, 2)),
+        Shape::Triples => Some((1, len - 1, 3)),
+        Shape::AllButLast if len >= 3 => Some((1, len - 2, 1)),
+        Shape::AllButLast => NO_KEYS,
+        Shape::AfterOperation => Some((2, len - 1, 1)),
+        _ => None,
+    }
+}
+
+/// Every name in [`COMMANDS`], for the tests here and in `tag_locks`.
+#[cfg(test)]
+pub(crate) fn table_names() -> Vec<&'static str> {
+    COMMANDS
+        .iter()
+        .flat_map(|(names, _)| names.iter().copied())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1022,7 +1153,8 @@ mod tests {
             | "APPEND" | "STRLEN" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
             | "INCREX" | "SETRANGE" | "GETRANGE" | "SUBSTR" | "DELEX" | "DIGEST"
             // Bitmaps / HyperLogLog (single-key forms)
-            | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD" | "BITFIELD_RO" | "PFADD"
+            | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITRANGEINTARRAY" | "BITFIELD"
+            | "BITFIELD_RO" | "PFADD"
             // Generic
             | "TTL" | "PTTL" | "TYPE" | "PERSIST" | "DUMP" | "RESTORE" | "RESTORE-ASKING"
             | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "EXPIRETIME" | "PEXPIRETIME"
@@ -1038,7 +1170,8 @@ mod tests {
             | "LPOP" | "RPOP" | "LSET" | "LINSERT" | "LREM" | "LTRIM"
             // Sets
             | "SCARD" | "SMEMBERS" | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN"
-            | "SADD" | "SREM" | "SPOP"
+            | "SADD" | "SREM" | "SPOP" | "SADDEX" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT"
+            | "SPEXPIREAT" | "STTL" | "SPTTL" | "SEXPIRETIME" | "SPEXPIRETIME" | "SPERSIST"
             // Sorted sets
             | "ZCARD" | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE"
             | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX" | "ZRANK" | "ZREVRANK" | "ZSCORE" | "ZMSCORE"
@@ -1069,12 +1202,52 @@ mod tests {
             // Bloom filters
             | "BF.RESERVE" | "BF.ADD" | "BF.MADD" | "BF.INSERT" | "BF.EXISTS" | "BF.MEXISTS"
             | "BF.INFO" | "BF.CARD" | "BF.SCANDUMP" | "BF.LOADCHUNK" | "BF.DEBUG"
+            | "CMS.INCRBY"
+            | "CMS.INFO"
+            | "CMS.INITBYDIM"
+            | "CMS.INITBYPROB"
+            | "CMS.QUERY"
+            | "TOPK.ADD"
+            | "TOPK.COUNT"
+            | "TOPK.INCRBY"
+            | "TOPK.INFO"
+            | "TOPK.LIST"
+            | "TOPK.QUERY"
+            | "TOPK.RESERVE"
+            | "CF.ADD"
+            | "CF.ADDNX"
+            | "CF.COMPACT"
+            | "CF.COUNT"
+            | "CF.DEBUG"
+            | "CF.DEL"
+            | "CF.EXISTS"
+            | "CF.INFO"
+            | "CF.INSERT"
+            | "CF.INSERTNX"
+            | "CF.LOADCHUNK"
+            | "CF.MEXISTS"
+            | "CF.RESERVE"
+            | "CF.SCANDUMP"
+            | "TDIGEST.ADD"
+            | "TDIGEST.BYRANK"
+            | "TDIGEST.BYREVRANK"
+            | "TDIGEST.CDF"
+            | "TDIGEST.CREATE"
+            | "TDIGEST.INFO"
+            | "TDIGEST.MAX"
+            | "TDIGEST.MIN"
+            | "TDIGEST.QUANTILE"
+            | "TDIGEST.RANK"
+            | "TDIGEST.RESET"
+            | "TDIGEST.REVRANK"
+            | "TDIGEST.TRIMMED_MEAN"
             // Sharded pub/sub: the channel is hashed to a slot exactly like a key.
             | "SPUBLISH" => One(1),
 
             // ── Two keys: source, destination ────────────────────────────────
             "RENAME" | "RENAMENX" | "COPY" | "LMOVE" | "RPOPLPUSH" | "SMOVE" | "BRPOPLPUSH"
-            | "BLMOVE" | "LMOVEM" | "BLMOVEM" | "GEOSEARCHSTORE" | "ZRANGESTORE" | "LCS"
+            | "BLMOVE" | "LMOVEM" | "BLMOVEM" | "GEOSEARCHSTORE" | "ZRANGESTORE" | "ZMOVE"
+            | "BZMOVE" | "ZMOVEMEMBER" | "LCS"
             | "TS.CREATERULE" | "TS.DELETERULE" => {
                 if cmd.len() >= 3 {
                     Two(1, 2)
@@ -1150,7 +1323,7 @@ mod tests {
                 numkeys(cmd, 2, 3)
             }
             // dest numkeys key [key ...]
-            "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" => match numkeys(cmd, 2, 3) {
+            "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" | "CMS.MERGE" | "TDIGEST.MERGE" => match numkeys(cmd, 2, 3) {
                 Range { first, last, .. } => {
                     let mut keys = vec![1];
                     keys.extend(first..=last);
@@ -1202,6 +1375,15 @@ mod tests {
             }
             "MEMORY" => {
                 if cmd.len() >= 3 && cmd[1].eq_ignore_ascii_case(b"USAGE") {
+                    One(2)
+                } else {
+                    None
+                }
+            }
+            // BLESS SET | CLEAR | GET key ...; BLESS SCAN names no key.
+            "BLESS" => {
+                let sub = |name: &[u8]| cmd[1].eq_ignore_ascii_case(name);
+                if cmd.len() >= 3 && (sub(b"SET") || sub(b"CLEAR") || sub(b"GET")) {
                     One(2)
                 } else {
                     None
@@ -1287,6 +1469,9 @@ mod tests {
             b"set",
             b"USAGE",
             b"usage",
+            b"CLEAR",
+            b"get",
+            b"SCAN",
             b"$",
         ];
         // A small generator of our own: the same lists on every run.
@@ -1376,6 +1561,10 @@ mod tests {
         assert_eq!(keys(&["OBJECT", "ENCODING", "k"]), ["k"]);
         assert_eq!(keys(&["JSON.DEBUG", "MEMORY", "k", "$"]), ["k"]);
         assert_eq!(keys(&["MEMORY", "USAGE", "k"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "SET", "k", "NO-EVICT"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "clear", "k", "NO-EVICT"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "GET", "k"]), ["k"]);
+        assert!(keys(&["BLESS", "SCAN", "0", "NO-EVICT"]).is_empty());
         assert!(keys(&["MEMORY", "STATS"]).is_empty());
         assert!(keys(&["XGROUP", "HELP"]).is_empty());
         assert_eq!(
@@ -1389,6 +1578,12 @@ mod tests {
         );
         assert_eq!(
             keys(&["LMOVEM", "a", "b", "LEFT", "LEFT", "COUNT", "2", "OBO"]),
+            ["a", "b"]
+        );
+        assert_eq!(keys(&["ZMOVE", "a", "b", "MIN", "COUNT", "2"]), ["a", "b"]);
+        assert_eq!(keys(&["BZMOVE", "a", "b", "MAX", "0"]), ["a", "b"]);
+        assert_eq!(
+            keys(&["ZMOVEMEMBER", "a", "b", "NX", "MEMBERS", "1", "m"]),
             ["a", "b"]
         );
     }
@@ -1591,6 +1786,68 @@ mod tests {
                 .map(|i| cmd[i as usize])
                 .collect();
             assert_eq!(keys(&cmd), expected, "{cmd:?}");
+        }
+    }
+
+    /// The command path's look for keys (`regular_key_positions`, #889)
+    /// finds what `key_positions` finds, for every command of the table,
+    /// a few without keys, and argument lists of every length up to 12 made
+    /// of words its parsers look for; and it answers for the commonest
+    /// shapes.
+    #[test]
+    fn regular_positions_are_key_positions() {
+        let mut names = table_names();
+        names.extend(["PING", "MULTI", "EXEC", "EVALSHA", "FCALL", "X", ""]);
+        let words: &[&[u8]] = &[
+            b"a", b"", b"0", b"1", b"2", b"3", b"-1", b"STREAMS", b"STORE", b"KEYS", b"HELP",
+            b"SET", b"USAGE", b"$", b"{t}:k",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let mut answered = 0usize;
+        for name in &names {
+            for len in 0..=12 {
+                for _ in 0..30 {
+                    let mut cmd: Vec<&[u8]> = (0..len).map(|_| words[next(words.len())]).collect();
+                    if let Some(first) = cmd.first_mut() {
+                        *first = name.as_bytes();
+                    }
+                    let Some((first, last, step)) = regular_key_positions(name, &cmd) else {
+                        continue;
+                    };
+                    answered += 1;
+                    let regular: Vec<usize> = (first..=last).step_by(step).collect();
+                    let general: Vec<usize> = key_positions(name, &cmd).iter().collect();
+                    assert_eq!(regular, general, "{name} {cmd:?}");
+                }
+            }
+        }
+        assert!(answered > 50_000, "{answered}");
+        for name in [
+            "GET",
+            "SET",
+            "INCR",
+            "HGET",
+            "MGET",
+            "DEL",
+            "MSET",
+            "RENAME",
+            "BLPOP",
+            "BITOP",
+            "JSON.MSET",
+            "BF.ADD",
+            "PING",
+            "MULTI",
+        ] {
+            assert!(
+                regular_key_positions(name, &[name.as_bytes(), b"k", b"v", b"w"]).is_some(),
+                "{name}"
+            );
         }
     }
 }

@@ -166,6 +166,7 @@ pub enum QuantError {
 }
 
 /// In f64: the same bits on every CPU, without f32 overflow or underflow.
+#[inline(always)]
 fn norm_of(v: &[f32]) -> f64 {
     v.iter()
         .map(|&x| (x as f64) * (x as f64))
@@ -174,6 +175,7 @@ fn norm_of(v: &[f32]) -> f64 {
 }
 
 /// Normalizes in place; a zero vector gets norm 1, like Redis.
+#[inline(always)]
 fn to_unit(v: &mut [f32]) -> Result<f32, QuantError> {
     if v.iter().any(|x| !x.is_finite()) {
         return Err(QuantError::NotFinite);
@@ -195,6 +197,7 @@ fn to_unit(v: &mut [f32]) -> Result<f32, QuantError> {
 }
 
 /// Redis's formula and rounding; the f64 norm can change the last bit.
+#[inline(always)]
 fn q8_of_unit(unit: &[f32]) -> (Box<[i8]>, f32) {
     let max_abs = unit.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
     if max_abs == 0.0 {
@@ -209,6 +212,7 @@ fn q8_of_unit(unit: &[f32]) -> (Box<[i8]>, f32) {
 }
 
 /// Bit set only for values above zero, so 0 and -0 read as -1.
+#[inline(always)]
 fn bin_of(v: &[f32]) -> Box<[u64]> {
     let mut bits = vec![0u64; bin_words(v.len())].into_boxed_slice();
     for (i, &x) in v.iter().enumerate() {
@@ -234,7 +238,46 @@ impl StoredVector {
     }
 
     /// Takes ownership to reuse the allocation instead of copying.
-    pub fn quantize(quant: Quant, mut v: Vec<f32>) -> Result<StoredVector, QuantError> {
+    ///
+    /// On x86_64 with AVX2 the same code runs compiled for AVX2 (#793): the
+    /// default target has no SSE4.1, so each `round` was a call into libm,
+    /// and the loops ran a lane at a time. Rust does not fuse or reorder
+    /// float operations for a target feature, so the result is the same
+    /// bits; a test compares the two.
+    pub fn quantize(quant: Quant, v: Vec<f32>) -> Result<StoredVector, QuantError> {
+        Self::quantize_at(super::simd::int_level(), quant, v)
+    }
+
+    /// [`Self::quantize`] compiled for the given level's instruction set.
+    /// Panics if this machine cannot run `level`.
+    pub(crate) fn quantize_at(
+        level: super::simd::IntLevel,
+        quant: Quant,
+        v: Vec<f32>,
+    ) -> Result<StoredVector, QuantError> {
+        use super::simd::IntLevel;
+        match level {
+            IntLevel::Portable => Self::quantize_portable(quant, v),
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: both levels need AVX2, which `has_int` saw on this CPU.
+            IntLevel::Avx2 | IntLevel::Avx512 if super::simd::has_int(level) => unsafe {
+                Self::quantize_avx2(quant, v)
+            },
+            #[allow(unreachable_patterns)]
+            other => panic!("this CPU cannot run {other:?} quantization"),
+        }
+    }
+
+    /// # Safety
+    /// The CPU has AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn quantize_avx2(quant: Quant, v: Vec<f32>) -> Result<StoredVector, QuantError> {
+        Self::quantize_portable(quant, v)
+    }
+
+    #[inline(always)]
+    fn quantize_portable(quant: Quant, mut v: Vec<f32>) -> Result<StoredVector, QuantError> {
         match quant {
             Quant::F32 => Ok(StoredVector::F32(v.into_boxed_slice())),
             Quant::Q8 => {
@@ -357,27 +400,189 @@ fn from_unit_dot(metric: &DistanceMetric, dot: f32, na: f32, nb: f32) -> f32 {
     }
 }
 
-/// Chunked so the i32 accumulator never overflows; the loop auto-vectorizes.
+/// Exact int8 dot product: AVX-512BW or AVX2 picked at run time on x86_64.
 #[inline]
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i64 {
-    const PIECE: usize = 1 << 16;
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let mut total = 0i64;
-    for (pa, pb) in a.chunks(PIECE).zip(b.chunks(PIECE)) {
-        let mut sum = 0i32;
-        for (x, y) in pa.iter().zip(pb) {
-            sum += *x as i32 * *y as i32;
-        }
-        total += sum as i64;
-    }
-    total
+    super::simd::dot_i8(a, b)
 }
 
-/// Count of components with opposite signs.
+/// Count of components with opposite signs: POPCNT when the CPU has it.
 #[inline]
 pub fn hamming(a: &[u64], b: &[u64]) -> u32 {
-    a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
+    super::simd::hamming(a, b)
+}
+
+// ── Vectors as an HNSW graph holds them ──────────────────────────────────────
+//
+// A vector set's graph keeps each element's vector as the set stores it: for
+// `Q8` and `BIN`, the quantized bytes, laid out in the graph's f32 slots
+// (`Encoding`), and measured by the same arithmetic as
+// `StoredVector::distance`, so a distance the graph gives is the one a scan
+// of the set gives, to the bit. The slots hold the bytes unchanged:
+//
+//   Q8   [norm, range, the dim int8 values packed four to a float]
+//   BIN  [norm, the 64-bit words as pairs of 32-bit halves, low first]
+//   F32  [1 / norm (0 for a zero vector), the dim floats as given]: the
+//        graph walks by the inverse norm; a reply's score is measured on the
+//        floats as a scan measures them (`Encoding::exact_distance`)
+
+/// How a graph's slots hold its vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encoding {
+    /// f32, as an FT.SEARCH vector field's graph holds them (a cosine one
+    /// at unit length).
+    #[default]
+    F32,
+    /// [`StoredVector::Q8`] of `dim` components.
+    Q8 { dim: usize },
+    /// [`StoredVector::Bin`] of `dim` components.
+    Bin { dim: usize },
+    /// [`StoredVector::F32`] of `dim` components, as given, after the
+    /// inverse of its norm.
+    F32Raw { dim: usize },
+}
+
+impl Encoding {
+    /// The encoding of a set quantized as `quant`, of `dim` components.
+    pub fn of(quant: Quant, dim: usize) -> Self {
+        match quant {
+            Quant::F32 => Encoding::F32Raw { dim },
+            Quant::Q8 => Encoding::Q8 { dim },
+            Quant::Bin => Encoding::Bin { dim },
+        }
+    }
+
+    /// Floats an encoded vector takes (None: f32, the vector's own length).
+    pub fn floats(self) -> Option<usize> {
+        match self {
+            Encoding::F32 => None,
+            Encoding::Q8 { dim } => Some(2 + dim.div_ceil(4)),
+            Encoding::Bin { dim } => Some(1 + 2 * bin_words(dim)),
+            Encoding::F32Raw { dim } => Some(1 + dim),
+        }
+    }
+
+    /// Whether [`Encoding::distance`] is the scan's own distance, to the bit
+    /// (an f32 vector's cosine walked by inverse norms is not).
+    pub fn scores_exact(self) -> bool {
+        matches!(self, Encoding::Q8 { .. } | Encoding::Bin { .. })
+    }
+
+    /// The distance between an encoded query and an encoded vector as a
+    /// scan measures it: [`StoredVector::distance`] of the two, to the bit.
+    #[inline]
+    pub fn exact_distance(self, metric: &DistanceMetric, query: &[f32], stored: &[f32]) -> f32 {
+        match self {
+            Encoding::F32Raw { .. } => super::distance(metric, &query[1..], &stored[1..]),
+            other => other.distance(metric, query, stored),
+        }
+    }
+
+    /// `v` laid out for the graph (None for f32, or a vector of another
+    /// quantization or length).
+    pub fn encode(self, v: &StoredVector) -> Option<Vec<f32>> {
+        let n = self.floats()?;
+        let mut out = vec![0f32; n];
+        match (self, v) {
+            (
+                Encoding::Q8 { dim },
+                StoredVector::Q8 {
+                    norm,
+                    range,
+                    values,
+                },
+            ) if values.len() == dim => {
+                out[0] = *norm;
+                out[1] = *range;
+                for (i, chunk) in values.chunks(4).enumerate() {
+                    let mut b = [0u8; 4];
+                    for (j, &x) in chunk.iter().enumerate() {
+                        b[j] = x as u8;
+                    }
+                    out[2 + i] = f32::from_bits(u32::from_le_bytes(b));
+                }
+            }
+            (Encoding::F32Raw { dim }, StoredVector::F32(v)) if v.len() == dim => {
+                let norm = super::simd::norm_sq(v).sqrt();
+                out[0] = if norm > 0.0 { 1.0 / norm } else { 0.0 };
+                out[1..].copy_from_slice(v);
+            }
+            (Encoding::Bin { dim }, StoredVector::Bin { norm, bits })
+                if bits.len() == bin_words(dim) =>
+            {
+                out[0] = *norm;
+                for (i, w) in bits.iter().enumerate() {
+                    out[1 + 2 * i] = f32::from_bits(*w as u32);
+                    out[2 + 2 * i] = f32::from_bits((*w >> 32) as u32);
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    /// The vector `encode` laid out, back as the set stores it.
+    pub fn decode(self, buf: &[f32]) -> Option<StoredVector> {
+        match self {
+            Encoding::F32 => None,
+            Encoding::F32Raw { dim } => Some(StoredVector::F32(buf[1..1 + dim].into())),
+            Encoding::Q8 { dim } => Some(StoredVector::Q8 {
+                norm: buf[0],
+                range: buf[1],
+                values: q8_bytes(buf, dim).into(),
+            }),
+            Encoding::Bin { dim } => Some(StoredVector::Bin {
+                norm: buf[0],
+                bits: (0..bin_words(dim))
+                    .map(|i| {
+                        u64::from(buf[1 + 2 * i].to_bits())
+                            | u64::from(buf[2 + 2 * i].to_bits()) << 32
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    /// The distance between two encoded vectors: what
+    /// [`StoredVector::distance`] gives between the two it encodes.
+    #[inline]
+    pub fn distance(self, metric: &DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
+        match self {
+            Encoding::F32 => super::distance_prenorm(metric, a, b),
+            Encoding::Q8 { dim } => {
+                let dot = dot_i8(q8_bytes(a, dim), q8_bytes(b, dim)) as f32
+                    * (a[1] / 127.0)
+                    * (b[1] / 127.0);
+                from_unit_dot(metric, dot.clamp(-1.0, 1.0), a[0], b[0])
+            }
+            Encoding::Bin { dim } => {
+                let halves = 2 * bin_words(dim);
+                let opposite: u32 = a[1..1 + halves]
+                    .iter()
+                    .zip(&b[1..1 + halves])
+                    .map(|(x, y)| (x.to_bits() ^ y.to_bits()).count_ones())
+                    .sum();
+                let dot = 1.0 - 2.0 * opposite as f32 / dim.max(1) as f32;
+                from_unit_dot(metric, dot, a[0], b[0])
+            }
+            Encoding::F32Raw { .. } => match metric {
+                // A zero vector is at 1, as `dist_cosine` has it.
+                DistanceMetric::Cosine if a[0] == 0.0 || b[0] == 0.0 => 1.0,
+                DistanceMetric::Cosine => 1.0 - super::simd::dot(&a[1..], &b[1..]) * a[0] * b[0],
+                DistanceMetric::L2 => super::dist_l2_sq(&a[1..], &b[1..]),
+                DistanceMetric::InnerProduct => super::dist_ip(&a[1..], &b[1..]),
+            },
+        }
+    }
+}
+
+/// The int8 values of an encoded Q8 vector.
+#[inline(always)]
+fn q8_bytes(buf: &[f32], dim: usize) -> &[i8] {
+    let values = &buf[2..];
+    assert!(values.len() * 4 >= dim);
+    // SAFETY: `values` holds at least `dim` bytes, and any byte is an i8.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<i8>(), dim) }
 }
 
 #[cfg(test)]
@@ -677,22 +882,27 @@ mod tests {
                 f();
             }
             let ns = t.elapsed().as_nanos() as f64 / rounds as f64;
-            println!("{dim:>5} {what:<16} {ns:>9.1} ns");
+            println!("{dim:>5} {what:<24} {ns:>9.1} ns");
         };
         for dim in [128usize, 768, 1536] {
             let a: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.37).sin()).collect();
             let b: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.11).cos()).collect();
             let n = 200_000;
             for quant in [Quant::F32, Quant::Q8, Quant::Bin] {
-                let v = a.clone();
-                time(
-                    &format!("quantize {}", quant.name()),
-                    dim,
-                    n,
-                    Box::new(move || {
-                        black_box(StoredVector::quantize(quant, black_box(v.clone())).unwrap());
-                    }),
-                );
+                for level in crate::vector::simd::available_int() {
+                    let v = a.clone();
+                    time(
+                        &format!("quantize {} {level:?}", quant.name()),
+                        dim,
+                        n,
+                        Box::new(move || {
+                            black_box(
+                                StoredVector::quantize_at(level, quant, black_box(v.clone()))
+                                    .unwrap(),
+                            );
+                        }),
+                    );
+                }
                 let (x, y) = (q(quant, &a), q(quant, &b));
                 time(
                     &format!("distance {}", quant.name()),
@@ -725,6 +935,127 @@ mod tests {
     #[test]
     fn entry_size() {
         assert_eq!(std::mem::size_of::<crate::types::VSetEntry>(), 48);
+    }
+
+    /// Quantizing compiled for AVX2 (#793) keeps every bit: random vectors
+    /// of many lengths and scales, ties at .5 that `round` takes away from
+    /// zero, zeros, signed zeros, subnormals and huge values.
+    #[test]
+    fn quantize_is_the_same_at_every_level() {
+        use crate::vector::simd::{IntLevel, available_int};
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+        };
+        let mut cases: Vec<Vec<f32>> = Vec::new();
+        for dim in [
+            1usize, 2, 3, 7, 8, 15, 16, 17, 31, 33, 64, 65, 128, 768, 1536, 4096,
+        ] {
+            for scale in [1e-30f32, 1e-3, 1.0, 10.0, 1e20] {
+                cases.push((0..dim).map(|_| next() * scale).collect());
+            }
+        }
+        // Components that land on .5 steps, and the edges `to_unit` handles.
+        cases.push(vec![
+            1.0,
+            0.5 / 127.0,
+            1.5 / 127.0,
+            -2.5 / 127.0,
+            63.5 / 127.0,
+        ]);
+        cases.push(vec![0.0; 9]);
+        cases.push(vec![-0.0, 0.0, -0.0]);
+        cases.push(vec![1e-45, -1e-45, 0.0, 2e-45]);
+        cases.push(vec![1e30, -1e30, 3e29]);
+        cases.push(vec![f32::NAN, 1.0]);
+        cases.push(vec![f32::INFINITY, 1.0]);
+        cases.push(vec![f32::MAX, f32::MAX]);
+        for v in &cases {
+            for quant in [Quant::Q8, Quant::Bin] {
+                let want = StoredVector::quantize_at(IntLevel::Portable, quant, v.clone());
+                for level in available_int() {
+                    let got = StoredVector::quantize_at(level, quant, v.clone());
+                    // Compare bits, so that -0 and NaN count too.
+                    let bits = |r: &Result<StoredVector, QuantError>| match r {
+                        Ok(StoredVector::Q8 {
+                            norm,
+                            range,
+                            values,
+                        }) => Ok((norm.to_bits(), range.to_bits(), values.to_vec(), vec![])),
+                        Ok(StoredVector::Bin { norm, bits }) => {
+                            Ok((norm.to_bits(), 0, vec![], bits.to_vec()))
+                        }
+                        Ok(StoredVector::F32(_)) => unreachable!(),
+                        Err(e) => Err(format!("{e:?}")),
+                    };
+                    assert_eq!(bits(&got), bits(&want), "{level:?} {quant:?} {v:?}");
+                }
+            }
+        }
+    }
+
+    /// Distances through the dispatched kernels are the portable ones, bit
+    /// for bit, for every metric.
+    #[test]
+    fn q8_and_bin_distances_are_the_portable_ones() {
+        use crate::vector::simd::{IntLevel, dot_i8_at, hamming_at};
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+        };
+        for dim in [3usize, 100, 768, 1536, 4096] {
+            for _ in 0..10 {
+                let a: Vec<f32> = (0..dim).map(|_| next()).collect();
+                let b: Vec<f32> = (0..dim).map(|_| next()).collect();
+                for metric in [
+                    DistanceMetric::Cosine,
+                    DistanceMetric::L2,
+                    DistanceMetric::InnerProduct,
+                ] {
+                    let (qa, qb) = (q(Quant::Q8, &a), q(Quant::Q8, &b));
+                    let (
+                        StoredVector::Q8 {
+                            norm: na,
+                            range: ra,
+                            values: va,
+                        },
+                        StoredVector::Q8 {
+                            norm: nb,
+                            range: rb,
+                            values: vb,
+                        },
+                    ) = (&qa, &qb)
+                    else {
+                        panic!()
+                    };
+                    let dot =
+                        dot_i8_at(IntLevel::Portable, va, vb) as f32 * (ra / 127.0) * (rb / 127.0);
+                    let want = from_unit_dot(&metric, dot.clamp(-1.0, 1.0), *na, *nb);
+                    let got = qa.distance(&qb, &metric, dim);
+                    assert_eq!(got.to_bits(), want.to_bits(), "q8 {dim} {metric:?}");
+
+                    let (ba, bb) = (q(Quant::Bin, &a), q(Quant::Bin, &b));
+                    let (
+                        StoredVector::Bin { norm: na, bits: xa },
+                        StoredVector::Bin { norm: nb, bits: xb },
+                    ) = (&ba, &bb)
+                    else {
+                        panic!()
+                    };
+                    let opposite = hamming_at(IntLevel::Portable, xa, xb) as f32;
+                    let dot = 1.0 - 2.0 * opposite / dim as f32;
+                    let want = from_unit_dot(&metric, dot, *na, *nb);
+                    let got = ba.distance(&bb, &metric, dim);
+                    assert_eq!(got.to_bits(), want.to_bits(), "bin {dim} {metric:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 use crate::replication::{ReplState, start_hub};
 
 use config::Config;
@@ -7,30 +8,41 @@ use std::net::SocketAddr;
 use std::{sync::Arc, time::Instant};
 #[allow(unused_imports)]
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 
 // First, so its logging macros are in scope in every module after it.
 #[macro_use]
 pub mod loglevel;
 mod acl;
 mod aof;
+mod cli_directives;
 pub mod client_registry;
 pub mod cluster;
 pub mod cmdstats;
+// The large form of hashes and sets (#764); nothing uses it yet.
+#[cfg(target_pointer_width = "64")]
+mod collection_table;
 pub mod command_gate;
 mod commands;
 mod compaction;
 mod config;
+mod counted_btree;
+mod cpus;
+mod deferred;
+mod element;
 pub mod eviction;
 pub mod expiry;
 pub mod field_expiry;
+mod geohash;
 mod give_back;
+mod hash_fields;
+mod json_tree;
 pub mod key_bytes;
 pub mod key_moves;
 pub mod keyspace_events;
 pub mod keyspec;
 pub mod latency;
 pub mod lazyfree;
+mod list_values;
 pub mod listen;
 #[cfg(feature = "lua")]
 mod lua_vm_blocking;
@@ -39,11 +51,17 @@ pub mod memory_use;
 pub mod monitor;
 pub mod node_tls;
 pub mod output_limits;
+mod packed_hash;
+mod packed_list;
+mod packed_set;
+mod packed_zset;
 pub mod pause;
+mod ping;
 pub mod protected_mode;
 mod pubsub;
 pub mod redis_settings;
 pub mod replication;
+mod resize_background;
 mod resp;
 mod script_clock;
 mod server;
@@ -52,6 +70,7 @@ pub mod shutdown;
 mod sketch;
 pub mod slowlog;
 mod snapshot;
+mod sorted_set;
 mod stats;
 mod store;
 pub mod tag_locks;
@@ -66,6 +85,7 @@ pub mod wait_table;
 pub mod watch;
 pub mod write_gate;
 pub mod write_order;
+mod zset_table;
 
 #[cfg(feature = "tls")]
 mod tls;
@@ -93,9 +113,8 @@ fn print_banner(threads: usize, config: &Arc<Config>) {
     let version = env!("CARGO_PKG_VERSION");
 
     // get system info
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(0);
+    let cpus = cpus::detect();
+    let available = cpus::available(&cpus);
 
     let mem_gb = {
         // read from /proc/meminfo on linux, fallback on mac
@@ -174,7 +193,14 @@ fn print_banner(threads: usize, config: &Arc<Config>) {
     if mem_gb > 0 {
         println!("  * Memory         : {mem_gb}GiB available");
     }
-    println!("  * CPUs           : {cores} cores detected");
+    if available.cpus == cpus.online {
+        println!("  * CPUs           : {} online", cpus.online);
+    } else {
+        println!(
+            "  * CPUs           : {} online, {} available ({})",
+            cpus.online, available.cpus, available.reason
+        );
+    }
     if port == 0 {
         println!("  * Listening on   : no plaintext port (port 0): TLS only");
     } else {
@@ -200,7 +226,10 @@ fn print_banner(threads: usize, config: &Arc<Config>) {
         println!("  * Node ID        : (printed after cluster init)");
     }
 
-    println!("  * Worker threads : {threads}");
+    println!(
+        "  * Worker threads : {threads} ({})",
+        config.threads_reason()
+    );
     println!("  * AOF            : {aof_status}");
     // Name the source recovery will actually use. This line used to read
     // "KDB snapshot (SAVE / BGSAVE)" unconditionally, which was true even with
@@ -276,6 +305,12 @@ fn is_uring_available() -> bool {
 
 // Entry point
 fn main() {
+    // `kividb kdb-decompress <in> <out>` and `kividb kdb-compress <in> <out>`
+    // (#879): tools, not a server. For images with no shell, as `--ping` is.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(code) = snapshot::blocks::subcommand(&args) {
+        std::process::exit(code);
+    }
     // An error that ends the server is logged like any other line, rather
     // than printed as a Rust `Debug` dump.
     if let Err(e) = run() {
@@ -284,18 +319,88 @@ fn main() {
     }
 }
 
+/// Exit on a command line clap refused, as clap does (usage, exit 2), except
+/// under `--ping`: Docker reserves a health check's exit code 2, so the
+/// check fails with 1 like any other failure. `--help` and `--version` are
+/// left to clap.
+fn bad_arguments(e: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    let shown = matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion);
+    if !shown && std::env::args_os().any(|a| a == "--ping") {
+        let _ = e.print();
+        std::process::exit(1);
+    }
+    e.exit()
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Parsed by hand rather than with `Config::parse()`, to keep the matches:
     // the config file must not override an option given on the command line,
     // and only the matches know which those are.
-    let matches = <Config as clap::CommandFactory>::command().get_matches();
-    let mut cfg =
-        <Config as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    //
+    // The flags KiviDB has go to clap; every other `--<directive> <values>`
+    // is held back and applied after the config file, as `redis-server` does
+    // (#390). See `src/cli_directives.rs`.
+    let command = <Config as clap::CommandFactory>::command();
+    let split =
+        cli_directives::split(&command, std::env::args_os().collect()).unwrap_or_else(|e| {
+            // As for clap's refusals: a health check fails with 1, not 2.
+            if std::env::args_os().any(|a| a == "--ping") {
+                eprintln!("kividb --ping: {e}");
+            } else {
+                log_fatal!("Bad command line: {e}");
+            }
+            std::process::exit(1)
+        });
+    let matches = command
+        .clone()
+        .try_get_matches_from(split.native.iter())
+        .unwrap_or_else(|e| bad_arguments(e));
+    let mut cfg = <Config as clap::FromArgMatches>::from_arg_matches(&matches)
+        .unwrap_or_else(|e| bad_arguments(e));
     let from_cli =
         |option: &str| matches.value_source(option) == Some(clap::parser::ValueSource::CommandLine);
     cfg.bind_explicit =
         matches.value_source("bind") == Some(clap::parser::ValueSource::CommandLine);
-    match cfg.apply_config_file(&from_cli) {
+    // Config file, then the text on standard input (`-`, as in Redis; not for
+    // a health check, which must not wait for it), then the directives of the
+    // command line: each over the one before, and none over a flag.
+    let mut config_file = cfg.apply_config_file(&from_cli);
+    if let Ok(warnings) = &mut config_file
+        && split.stdin
+        && !cfg.ping
+    {
+        let mut text = String::new();
+        let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
+        let applied = read
+            .map_err(|e| format!("can't read the config from standard input: {e}"))
+            .and_then(|_| {
+                cfg.apply_config_text(&text, &from_cli)
+                    .map_err(|e| format!("standard input: {e}"))
+            });
+        match applied {
+            Ok(more) => warnings.extend(more.into_iter().map(|w| format!("standard input: {w}"))),
+            Err(e) => config_file = Err(e),
+        }
+    }
+    if let Ok(warnings) = &mut config_file {
+        match cli_directives::apply(&mut cfg, &command, &split.directives, &from_cli) {
+            Ok(more) => warnings.extend(more),
+            Err(e) => config_file = Err(e),
+        }
+    }
+    // `--ping` is a client: it needs the ports, TLS files and password the
+    // command line and config file give, and nothing a server does after
+    // this. It prints no warnings about the file: health checks run every few
+    // seconds, and the server has already logged them.
+    if cfg.ping {
+        if let Err(e) = config_file {
+            eprintln!("kividb --ping: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(ping::run(&cfg));
+    }
+    match config_file {
         Ok(warnings) => {
             for w in warnings {
                 log_warn!("{w}");
@@ -331,6 +436,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     }
+    // Before the threads that serve start: none of their memory is faulted
+    // in as huge pages.
+    let thp = crate::memory_use::disable_thp(cfg.disable_thp);
+    #[cfg(target_os = "linux")]
+    log_info!("{}", thp.reason());
+    #[cfg(not(target_os = "linux"))]
+    let _ = thp;
     if let Err(e) = crate::node_tls::init(&cfg) {
         log_fatal!("TLS between nodes: {e}");
         std::process::exit(1);
@@ -345,12 +457,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let _ = crate::commands::server::config_set_global("appendfsync", &cfg.appendfsync);
+    crate::commands::search::set_resp3_reply(&cfg.search_resp3_reply);
     let threads = cfg.resolve_threads();
+    #[cfg(feature = "lua")]
+    crate::lua_vm_blocking::workers_are(threads);
+    crate::vector::backlog::configure(cfg.search_index_threads);
     let config = Arc::new(cfg);
     RUNTIME_MAXMEMORY.store(config.maxmemory, std::sync::atomic::Ordering::Relaxed);
     // Without Lua there are no scripts to run beside each other, and the
     // commands are spared looking for a tag to wait on.
-    tag_locks::set_enabled(cfg!(feature = "lua") && config.lua_parallel_scripts);
+    tag_locks::set_mode(if cfg!(feature = "lua") {
+        config.lua_parallel_scripts
+    } else {
+        config::ParallelScripts::No
+    });
+    vector::flat_int8::set_enabled(config.search_flat_int8);
     eviction::configure(&config);
     compaction::configure(&config);
     give_back::set_enabled(config.allocator_give_back);
@@ -559,7 +680,7 @@ fn spawn_snapshot_index_backfill_thread(
     index_store: vector::IndexStore,
     index_names: Vec<String>,
 ) {
-    std::thread::spawn(move || {
+    crate::cpus::spawn(move || {
         backfill_snapshot_search_indexes(&store, &index_store, &index_names);
         vector::SNAPSHOT_INDEX_REBUILD.store(false, std::sync::atomic::Ordering::Release);
         log_info!("Search index startup complete — full command set is available");
@@ -604,61 +725,73 @@ fn start_configured_replication(
     let Some(master_id) = cluster_state.my_master_id() else {
         return;
     };
-    let master_addr = cluster_state
-        .nodes
-        .read()
-        .get(&master_id)
-        .map(|m| (m.ip.clone(), m.client_port));
-    match master_addr {
-        Some((ip, port)) if !ip.is_empty() && port != 0 => {
-            log_info!(
-                "Cluster: Restored replica role of master {} → restarting replication client",
-                cluster::node::node_id_str(&master_id)
-            );
-            starter.start(ip, port);
-        }
-        _ => {
-            // Still a replica as far as the cluster is concerned: mark the
-            // role so this node stays read-only, and let gossip supply the
-            // master's address (see `cluster::bus` — it re-points us once the
-            // master is known).
-            log_info!(
-                "Cluster: Recorded master {} has no known address yet — waiting for gossip \
-                 before replicating",
-                cluster::node::node_id_str(&master_id)
-            );
-            starter.repl_state.become_slave();
-        }
+    // Still a replica as far as the cluster is concerned: mark the role so
+    // this node stays read-only. The bus starts the replication client
+    // (`ClusterState::reconcile_replication`) once it knows the master's
+    // address, and, for this first sync after a start, once enough of the
+    // masters have answered that it is not to complete a promotion, or a
+    // node timeout has passed: a node restarted before its promotion was
+    // saved learns from them that it is the owner, and completes the
+    // promotion (`ClusterState::first_sync_may_begin`).
+    log_info!(
+        "Cluster: Restored replica role of master {}: replicating once the masters have \
+         answered (at most one node timeout)",
+        cluster::node::node_id_str(&master_id)
+    );
+    starter.repl_state.become_slave();
+}
+
+/// Whether this node starts as a master that links the compactions it loaded
+/// as 1.1 kept them, before it serves a client: not a replica by
+/// `replicaof`, nor by its cluster config, and without a saved resync point.
+/// A replica takes its links from its master's stream or full sync, and
+/// links what it holds itself once it is promoted. A node with a saved point
+/// keeps it, to be continued by a master it is pointed at: it links once it
+/// is promoted, or after its first write of its own as a master.
+fn starts_as_master(
+    config: &Config,
+    cluster_state: &cluster::ClusterState,
+    repl_state: &crate::replication::ReplState,
+) -> bool {
+    config.replicaof_addr().is_none()
+        && cluster_state.my_master_id().is_none()
+        && !repl_state
+            .has_resync_point
+            .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Give `repl_state` what links the compactions the node holds as 1.1 kept
+/// them (`snapshot::link_compactions`), and on a node that starts as a
+/// master (`master`) link them now, with the write stream and the AOF in
+/// place and writes held. Called once, at startup, before a client is
+/// served.
+fn link_compactions(
+    store: &store::Store,
+    repl_state: &Arc<crate::replication::ReplState>,
+    hub_tx: &crate::replication::HubTx,
+    master: bool,
+) {
+    repl_state.install_compaction_linker(crate::replication::CompactionLinker::new(
+        store.clone(),
+        hub_tx.clone(),
+        repl_state,
+    ));
+    if master {
+        repl_state.link_compactions_now();
     }
 }
 
 fn run_tokio(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std::error::Error>> {
     let threads = config.resolve_threads();
+    if let Some(line) = crate::cpus::not_pinned_here(config.worker_cpu_affinity, true) {
+        log_info!("Worker CPUs    : {line}");
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .thread_keep_alive(commands::helpers::RUNTIME_THREAD_KEEP_ALIVE)
         .enable_all()
         .build()?
         .block_on(async_main_tokio(config, started_at))
-}
-
-/// What to tell the operator when the client port cannot be listened on.
-fn cant_listen(addr: &SocketAddr, e: &std::io::Error) -> String {
-    let hint = match e.kind() {
-        std::io::ErrorKind::AddrInUse => {
-            "Another process — often another KiviDB or Redis — is using the port. Stop it, or \
-             start this server with another --port"
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            "Ports below 1024 need privileges; use a higher --port, or grant \
-             CAP_NET_BIND_SERVICE"
-        }
-        std::io::ErrorKind::AddrNotAvailable => {
-            "The bind address is not an address of this machine; check --bind"
-        }
-        _ => "Check --bind and --port",
-    };
-    format!("Can't listen on {addr}: {e}. {hint}")
 }
 
 /// Make sure nothing else is listening on `addr`, and keep other KiviDBs off
@@ -699,13 +832,9 @@ fn claim_port(addr: &SocketAddr) -> std::io::Result<Option<std::os::unix::net::U
     };
     let started = Instant::now();
     loop {
-        let probe = socket2::Socket::new(
-            socket2::Domain::for_address(*addr),
-            socket2::Type::STREAM,
-            None,
-        )?;
-        // As the workers' sockets: a port in TIME_WAIT after a restart is free.
-        probe.set_reuse_address(true)?;
+        // As the workers' sockets: a port in TIME_WAIT after a restart is
+        // free, and an IPv6 one takes IPv6 only.
+        let probe = crate::listen::socket(*addr)?;
         match probe.bind(&(*addr).into()) {
             Ok(()) => return Ok(claim),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && started.elapsed() < patience => {
@@ -716,22 +845,16 @@ fn claim_port(addr: &SocketAddr) -> std::io::Result<Option<std::os::unix::net::U
     }
 }
 
-/// Log that clients are taken on `addr`, or with port 0 that they are not.
-fn ready(addr: &SocketAddr) {
-    if addr.port() == 0 {
+/// Log that clients are taken on each of `addrs`, or with port 0 that they
+/// are not.
+fn ready(addrs: &[SocketAddr], port: u16) {
+    if port == 0 {
         log_info!("No plaintext port (port 0): accepting TLS connections only");
     } else {
-        log_info!("Ready to accept connections on {addr}");
+        for addr in addrs {
+            log_info!("Ready to accept connections on {addr}");
+        }
     }
-}
-
-/// The client listener, or a fatal error that says what to do about it.
-#[allow(dead_code)]
-async fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    TcpListener::bind(addr).await.map_err(|e| {
-        let message = cant_listen(&addr, &e);
-        std::io::Error::new(e.kind(), message)
-    })
 }
 
 #[cfg(target_os = "linux")]
@@ -791,12 +914,19 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
             }
         }
     }
+    // Never together with `aclfile` (`Config::validate`).
+    if !config.users.is_empty()
+        && let Err(e) = acl::load_config_users(&config.users, &acl_store, &config.requirepass)
+    {
+        log_fatal!("Can't load {e}");
+        std::process::exit(1);
+    }
     // start_hub needs a tokio runtime — give it its own single-thread runtime
     // just like the AOF writer, so it never competes with the io_uring workers.
     let hub_tx = {
         let repl_state_hub = Arc::clone(&repl_state);
         let (tx, rx) = std::sync::mpsc::sync_channel::<crate::replication::HubTx>(1);
-        std::thread::spawn(move || {
+        crate::cpus::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -835,10 +965,15 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     let watch_registry = crate::watch::new_watch_registry();
     crate::watch::register_for(&store, &watch_registry);
     let client_registry = crate::client_registry::new_client_registry();
+    crate::client_registry::start_idle_sweep(&client_registry);
     crate::tracking::register_for(&store, &tracking_table, &client_registry, &acl_store);
 
     log_info!("Shards per DB  : {}", store::num_shards());
-    log_info!("I/O model      : io_uring");
+    if server_uring::coop_taskrun() {
+        log_info!("I/O model      : io_uring (completions taken at the worker's next system call)");
+    } else {
+        log_info!("I/O model      : io_uring");
+    }
 
     // Local recovery runs on replicas too. A full resync loads into a staging
     // store and swaps it in, so there is nothing to merge with; and a replica
@@ -907,7 +1042,14 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
-            repl_state.resume_as_master(repl_id, offset, &hub_tx);
+            // Without the AOF, nothing this process writes moves the dump
+            // on: the point is true of the dataset only until its first
+            // write. Taken now, before anything is served, so that a start
+            // after a crash does not resume from it a second time.
+            if !config.aof {
+                crate::replication::consume_saved_point();
+            }
+            repl_state.resume_saved_stream(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
             && store
@@ -947,7 +1089,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     let signal_snapshot_index_store = Arc::clone(&index_store);
     let signal_repl_state = Arc::clone(&repl_state);
     let signal_hub_tx = hub_tx.clone();
-    std::thread::spawn(move || {
+    crate::cpus::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -956,18 +1098,32 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 // Wait for OS signal OR SHUTDOWN command (polled every 100ms).
                 // The poll arm is the only addition — OS signal behaviour is
                 // identical to before.
+                // Streams, made once: a signal that arrives while a shutdown
+                // runs is kept, and starts one when that shutdown is aborted
+                // or fails. A `ctrl_c()` made afresh each time round missed
+                // a SIGINT that came in between.
                 #[cfg(unix)]
-                {
+                let (mut sigterm, mut sigint) = {
                     use tokio::signal::unix::{SignalKind, signal};
-                    let mut sigterm = signal(SignalKind::terminate()).unwrap();
+                    (
+                        signal(SignalKind::terminate()).unwrap(),
+                        signal(SignalKind::interrupt()).unwrap(),
+                    )
+                };
+                loop {
+                    // Whether it was a signal, and not a client's SHUTDOWN.
+                    let from_signal;
                     loop {
+                        #[cfg(unix)]
                         tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {
+                            _ = sigint.recv() => {
                                 log_info!("SIGINT received — shutting down gracefully");
+                                from_signal = true;
                                 break;
                             }
                             _ = sigterm.recv() => {
                                 log_info!("SIGTERM received — shutting down gracefully");
+                                from_signal = true;
                                 break;
                             }
                             _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
@@ -975,123 +1131,60 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                 // One atomic load per 100ms — negligible cost.
                                 if crate::shutdown::SHUTDOWN_PENDING.load(Ordering::Relaxed) {
                                     log_info!("SHUTDOWN command received — shutting down");
+                                    from_signal = false;
                                     break;
                                 }
                             }
                         }
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    loop {
+                        #[cfg(not(unix))]
                         tokio::select! {
                             _ = tokio::signal::ctrl_c() => {
                                 log_info!("Ctrl+C received — shutting down gracefully");
+                                from_signal = true;
                                 break;
                             }
                             _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
                                 if crate::shutdown::SHUTDOWN_PENDING.load(Ordering::Relaxed) {
                                     log_info!("SHUTDOWN command received — shutting down");
+                                    from_signal = false;
                                     break;
                                 }
                             }
                         }
                     }
+
+                    // Read the mode the SHUTDOWN command (or OS signal) requested.
+                    // OS signals leave SHUTDOWN_MODE at its default (SAVE), which is correct.
+                    let m = crate::shutdown::SHUTDOWN_MODE.load(Ordering::Relaxed);
+                    // A client's SHUTDOWN that fails is answered with an error
+                    // and the server runs on (as is an aborted one); from a
+                    // signal, or with FORCE, a failed save ends the process.
+                    let by_command =
+                        !from_signal && !crate::shutdown::SHUTDOWN_FORCE.load(Ordering::Relaxed);
+                    let ended = crate::shutdown::Final {
+                        store: &signal_snapshot_store,
+                        index_store: &signal_snapshot_index_store,
+                        repl_state: &signal_repl_state,
+                        hub_tx: &signal_hub_tx,
+                    }
+                    .run(m, by_command);
+                    if ended == crate::shutdown::Ended::KeepRunning {
+                        // Given up, and undone: back to waiting.
+                        continue;
+                    }
+
+                    // Only now, with the final save written: the connections
+                    // stay open, and so does the port, until here, so that a
+                    // client that asked is answered an error if it failed.
+                    // Signal the io_uring accept workers to stop their loop.
+                    shutdown_signal.store(true, Ordering::SeqCst);
+                    // And stop their ports, after the flag: the accept each
+                    // worker is waiting in ends, and the worker sees the flag.
+                    // Left listening, a port went on taking connections after
+                    // the process had exited (see `listen::stop_uring_ports`).
+                    crate::listen::stop_uring_ports();
+                    std::process::exit(0);
                 }
-
-                // Signal the io_uring accept workers to stop their loop.
-                shutdown_signal.store(true, Ordering::SeqCst);
-                // And stop their ports, after the flag: the accept each
-                // worker is waiting in ends, and the worker sees the flag.
-                // Left listening, a port went on taking connections after
-                // the process had exited (see `listen::stop_uring_ports`).
-                crate::listen::stop_uring_ports();
-
-                // Read the mode the SHUTDOWN command (or OS signal) requested.
-                // OS signals leave SHUTDOWN_MODE at its default (SAVE), which is correct.
-                let m = crate::shutdown::SHUTDOWN_MODE.load(Ordering::Relaxed);
-
-                if m != crate::shutdown::mode::NOSAVE {
-                    // Before the gate below: the clients are paused, the
-                    // write stream ends here, and the replicas are given the
-                    // time to receive all of it, so that the restart can
-                    // continue them from the offset saved below (#306). The
-                    // worker threads go on serving the replicas meanwhile.
-                    // `SHUTDOWN NOW` does not wait.
-                    let started = std::time::Instant::now();
-                    let deadline = if m != crate::shutdown::mode::NOW {
-                        crate::replication::drain_replicas_for_shutdown(
-                            &signal_repl_state,
-                            &signal_hub_tx,
-                        )
-                    } else {
-                        started
-                    };
-                    // No command runs from here to the exit: the snapshot is
-                    // cut at one moment (#148), and a write a connection
-                    // already open made after that moment was acknowledged
-                    // and then lost with the process. Taken alone, the gate
-                    // waits for the commands running now and lets no other
-                    // start; it is never let go. Forgotten, not kept in a
-                    // binding: one dropped at the end of this block opened
-                    // the gate again before `process::exit` below, and the
-                    // writes that ran in between were acknowledged and lost.
-                    // What the final save takes is taken before the gate:
-                    // a replica's applier holds it while it waits at the
-                    // gate (#308).
-                    let hold = match crate::replication::hold_for_final_save(&signal_repl_state) {
-                        Ok(hold) => hold,
-                        Err(e) => {
-                            log_error!("Final snapshot failed: {e}");
-                            std::process::exit(1);
-                        }
-                    };
-                    crate::replication::end_stream_for_shutdown(&signal_repl_state);
-                    if m != crate::shutdown::mode::NOW {
-                        crate::replication::report_replicas_at_shutdown(
-                            &signal_repl_state,
-                            &signal_hub_tx,
-                            started,
-                            deadline,
-                        );
-                    }
-                    // Not over the last good dump with a dataset a full
-                    // sync is still replacing.
-                    let Some(_settled) =
-                        crate::replication::dataset_for_final_save(&signal_repl_state)
-                    else {
-                        log_warn!("{}", crate::replication::FINAL_SAVE_SKIPPED);
-                        std::process::exit(0);
-                    };
-                    log_info!("Writing final snapshot...");
-                    // With the replica's position in its master's stream
-                    // beside it, so that the restart can ask to continue.
-                    let result = crate::replication::save_dataset_held(
-                        &hold,
-                        &signal_snapshot_store,
-                        &signal_snapshot_index_store,
-                        &signal_repl_state,
-                    );
-                    if result.is_ok() {
-                        crate::replication::note_clean_exit();
-                    }
-                    if let Err(e) = result {
-                        // Not a clean exit: whatever restarts this node
-                        // should know its last writes are not on disk.
-                        log_error!(
-                            "Final snapshot failed: {e}. Writes since the last successful save \
-                             are not in dump.kdb (they are in the AOF, if appendonly is on). \
-                             Check free disk space and write permission on the data directory"
-                        );
-                        std::process::exit(1);
-                    }
-                    log_info!("Goodbye.");
-                    std::mem::forget(hold);
-                } else {
-                    log_info!("SHUTDOWN NOSAVE — skipping snapshot. Goodbye.");
-                }
-
-                std::process::exit(0);
             });
     });
 
@@ -1106,14 +1199,20 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     // sleeps, which on a one-CPU machine is the worker's own time. Under
     // BullMQ on one CPU it was about a sixth of every script call, and more
     // than half of the server's system time.
-    let (aof_tx, tokio_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (aof_tx, tokio_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
+    link_compactions(
+        &store,
+        &repl_state,
+        &hub_tx,
+        starts_as_master(&config, &cluster_state, &repl_state),
+    );
     // The keys active expiry deletes are logged from here on.
     drop(starting);
     let aof_writer = aof::start_aof_writer(tokio_rx);
-    std::thread::spawn(move || {
+    crate::cpus::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1159,24 +1258,40 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     );
     start_configured_replication(&config, &cluster_state, &replica_starter);
 
-    let addr: SocketAddr = config.addr().parse::<SocketAddr>()?;
-
     // The workers share the port with SO_REUSEPORT, and so could a second
     // KiviDB started on it by mistake: it would come up "ready", and the
     // kernel would hand each of the two a share of the clients. Claim the
-    // port first, and refuse to start if it is taken — as Redis would.
+    // port first, at each address of `bind`, and refuse to start if it is
+    // taken — as Redis would. An optional address the host does not have is
+    // passed over here, once, and the workers listen on the others.
     // Port 0: no plaintext port, until `CONFIG SET port` opens one.
-    let _port_claim = if addr.port() == 0 {
-        None
-    } else {
-        match claim_port(&addr) {
-            Ok(claim) => claim,
-            Err(e) => {
-                log_fatal!("{}", cant_listen(&addr, &e));
-                std::process::exit(1);
+    let mut addrs: Vec<(SocketAddr, bool)> = Vec::new();
+    let mut _port_claims = Vec::new();
+    for each in config.bind_addrs()? {
+        let addr = SocketAddr::new(each.ip, config.port);
+        if config.port != 0 {
+            match claim_port(&addr) {
+                Ok(claim) => _port_claims.push(claim),
+                Err(e) if each.optional && crate::listen::is_unavailable(&e) => {
+                    crate::listen::passed_over(&addr, &e);
+                    continue;
+                }
+                Err(e) => {
+                    log_fatal!("{}", crate::listen::cant_listen(&addr, &e));
+                    std::process::exit(1);
+                }
             }
         }
-    };
+        addrs.push((addr, each.optional));
+    }
+    if addrs.is_empty() {
+        log_fatal!(
+            "Can't listen on any address of bind '{}': each was passed over",
+            config.bind
+        );
+        std::process::exit(1);
+    }
+    let addrs = Arc::new(addrs);
 
     // Spawn one OS thread per worker. Each thread runs its own
     // tokio_uring runtime — single-threaded, no cross-thread task stealing.
@@ -1200,8 +1315,29 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
         })
         .unzip();
     let inboxes = Arc::new(inboxes);
+    // `worker-cpu-affinity auto`: each worker on a CPU of its own, when they
+    // are as many as the CPUs this process may use (src/cpus.rs).
+    let pinned = {
+        let pinning = crate::cpus::pinning(
+            config.worker_cpu_affinity,
+            threads,
+            crate::cpus::allowed_cpu_ids().as_deref(),
+            crate::cpus::detect().quota,
+        );
+        match pinning {
+            // Said once every worker has tried: what happened, not the plan.
+            crate::cpus::Pinning::Pin(cpus) => Some(Arc::new(crate::cpus::PinReport::new(cpus))),
+            crate::cpus::Pinning::Not(_) => {
+                if config.worker_cpu_affinity != crate::cpus::WorkerCpuAffinity::Off {
+                    log_info!("Worker CPUs    : {}", pinning.describe());
+                }
+                None
+            }
+        }
+    };
     let handles: Vec<_> = (0..threads)
         .map(|worker| {
+            let pinned = pinned.clone();
             let loads = Arc::clone(&loads);
             let inboxes = Arc::clone(&inboxes);
             let mut inbox = inbox_ends[worker].take().expect("one inbox a worker");
@@ -1228,31 +1364,46 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
             let cluster_state = Arc::clone(&cluster_state);
             let monitor_registry = Arc::clone(&monitor_registry);
             let tracking_table = Arc::clone(&tracking_table);
-            std::thread::spawn(move || {
+            let addrs = Arc::clone(&addrs);
+            crate::cpus::spawn(move || {
+                // Its connections wait for long work sent off it (#762).
+                crate::deferred::mark_ring_thread();
+                if let Some(report) = &pinned {
+                    let bound = crate::cpus::pin_this_thread(report.cpu(worker), report.cpus());
+                    if let Some(line) = report.tried(worker, &bound) {
+                        log_info!("Worker CPUs    : {line}");
+                    }
+                }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tokio_uring::start(async move {
-                        // Port 0: none, until `CONFIG SET port` opens one.
-                        let listener = (addr.port() != 0).then(|| {
-                            let socket =
-                                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                                    .unwrap();
-                            socket.set_reuse_address(true).unwrap();
-                            socket.set_reuse_port(true).unwrap();
-                            socket.set_nonblocking(true).unwrap();
-                            if let Err(e) = socket.bind(&addr.into()).and_then(|()| socket.listen(1024)) {
-                                log_fatal!("{}", cant_listen(&addr, &e));
-                                std::process::exit(1);
-                            }
-                            tokio_uring::net::TcpListener::from_std(socket.into())
-                        });
-                        // `CONFIG SET port` moves it.
-                        let mut listener = crate::listen::UringListener::new(
-                            listener,
-                            crate::listen::server_of(&config),
-                            addr,
-                        );
+                    server_uring::worker_runtime().start(async move {
+                        // A socket of this worker's at each address. Port 0:
+                        // none, until `CONFIG SET port` opens one, which moves
+                        // them.
+                        let listeners: Vec<_> = addrs
+                            .iter()
+                            .map(|&(addr, optional)| {
+                                let socket = (addr.port() != 0).then(|| {
+                                    match crate::listen::open(addr, true) {
+                                        Ok(socket) => tokio_uring::net::TcpListener::from_std(socket),
+                                        Err(e) => {
+                                            log_fatal!("{}", crate::listen::cant_listen(&addr, &e));
+                                            std::process::exit(1);
+                                        }
+                                    }
+                                });
+                                crate::listen::UringListener::new(
+                                    socket,
+                                    crate::listen::server_of(&config),
+                                    addr,
+                                    optional,
+                                )
+                            })
+                            .collect();
                         static READY: std::sync::Once = std::sync::Once::new();
-                        READY.call_once(|| ready(&addr));
+                        READY.call_once(|| {
+                            let listed: Vec<SocketAddr> = addrs.iter().map(|&(addr, _)| addr).collect();
+                            ready(&listed, config.port);
+                        });
 
                         /// One connection in a worker's count, until it is dropped.
                         struct Counted(Arc<Vec<std::sync::atomic::AtomicUsize>>, usize);
@@ -1348,82 +1499,107 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                 }
                             });
                         }
+                        // The builds with mimalloc: this worker's free pages
+                        // back once the server has gone idle (`give_back`).
+                        if crate::give_back::ON_WORKERS {
+                            tokio_uring::spawn(crate::give_back::hand_back_on_this_worker());
+                        }
 
-                        loop {
-                            // Shutting down: accept nothing more, and keep
-                            // serving the connections this worker has until
-                            // the process ends. Returning ended this worker's
-                            // runtime and every connection on it, a replica's
-                            // among them, before the shutdown had sent that
-                            // replica the end of the stream (#306).
-                            if shutdown.load(Ordering::Relaxed) {
-                                std::future::pending::<()>().await;
-                                return;
-                            }
+                        // One accept loop for each address of `bind`: the first
+                        // runs here, the others beside it on this worker. Each
+                        // has a socket of its own on the port (SO_REUSEPORT).
+                        let accept_on = move |mut listener: crate::listen::UringListener| {
+                            let shutdown = Arc::clone(&shutdown);
+                            let admitting = Arc::clone(&admitting);
+                            let loads = Arc::clone(&loads);
+                            let inboxes = Arc::clone(&inboxes);
+                            let start_client = std::rc::Rc::clone(&start_client);
+                            async move {
+                                loop {
+                                    // Shutting down: accept nothing more, and keep
+                                    // serving the connections this worker has until
+                                    // the process ends. Returning ended this worker's
+                                    // runtime and every connection on it, a replica's
+                                    // among them, before the shutdown had sent that
+                                    // replica the end of the stream (#306).
+                                    if shutdown.load(Ordering::Relaxed) {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
 
-                            let (stream, peer_addr) = match listener.accept().await {
-                                Ok(v) => v,
-                                // Its port was stopped for the shutdown.
-                                // The connections open here are served, as
-                                // the final snapshot lets them, until the
-                                // process ends.
-                                Err(_) if shutdown.load(Ordering::Relaxed) => {
-                                    std::future::pending::<()>().await;
-                                    return;
-                                }
-                                Err(e) => {
-                                    log_throttled!(10, crate::loglevel::WARN, "Accept error: {e} — if this is \"Too many open files\", raise the open-file limit (ulimit -n, or LimitNOFILE= under systemd)");
-                                    continue;
-                                }
-                            };
-                            let Some(mut slot) = crate::client_registry::admit(&admitting) else {
-                                tokio_uring::spawn(async move {
-                                    let _ = stream
-                                        .write_all(crate::client_registry::TOO_MANY_CLIENTS.to_vec())
-                                        .await;
-                                });
-                                continue;
-                            };
-                            crate::stats::TOTAL_CONNECTIONS_RECEIVED
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let (stream, peer_addr) = match listener.accept().await {
+                                        Ok(v) => v,
+                                        // Its port was stopped for the shutdown.
+                                        // The connections open here are served, as
+                                        // the final snapshot lets them, until the
+                                        // process ends.
+                                        Err(_) if shutdown.load(Ordering::Relaxed) => {
+                                            std::future::pending::<()>().await;
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            log_throttled!(10, crate::loglevel::WARN, "Accept error: {e} — if this is \"Too many open files\", raise the open-file limit (ulimit -n, or LimitNOFILE= under systemd)");
+                                            continue;
+                                        }
+                                    };
+                                    let Some(mut slot) = crate::client_registry::admit(&admitting) else {
+                                        tokio_uring::spawn(async move {
+                                            let _ = stream
+                                                .write_all(crate::client_registry::TOO_MANY_CLIENTS.to_vec())
+                                                .await;
+                                        });
+                                        continue;
+                                    };
+                                    crate::stats::TOTAL_CONNECTIONS_RECEIVED
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                            if shutdown.load(Ordering::Relaxed) {
-                                std::future::pending::<()>().await;
-                                return;
-                            }
+                                    if shutdown.load(Ordering::Relaxed) {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
 
-                            let mut peer_addr_str = peer_addr.to_string();
-                            let mine = loads[worker].fetch_add(1, Ordering::Relaxed) + 1;
-                            let (least, fewest) = loads
-                                .iter()
-                                .map(|load| load.load(Ordering::Relaxed))
-                                .enumerate()
-                                .min_by_key(|(_, load)| *load)
-                                .unwrap_or((worker, mine));
-                            if least != worker && fewest + 1 < mine {
-                                use std::os::fd::{AsRawFd, FromRawFd};
-                                // The other worker is given a second handle
-                                // on the socket, and this one's is closed.
-                                // SAFETY: the stream's descriptor is open, and
-                                // the copy is owned by nothing else.
-                                let copy = unsafe { libc::dup(stream.as_raw_fd()) };
-                                if copy >= 0 {
-                                    let passed = unsafe { std::net::TcpStream::from_raw_fd(copy) };
-                                    loads[worker].fetch_sub(1, Ordering::Relaxed);
-                                    loads[least].fetch_add(1, Ordering::Relaxed);
-                                    match inboxes[least].send((passed, peer_addr_str, slot)) {
-                                        Ok(()) => continue,
-                                        Err(tokio::sync::mpsc::error::SendError((_, peer, back))) => {
-                                            // That worker has gone: it stays here.
-                                            loads[least].fetch_sub(1, Ordering::Relaxed);
-                                            loads[worker].fetch_add(1, Ordering::Relaxed);
-                                            peer_addr_str = peer;
-                                            slot = back;
+                                    let mut peer_addr_str = peer_addr.to_string();
+                                    let mine = loads[worker].fetch_add(1, Ordering::Relaxed) + 1;
+                                    let (least, fewest) = loads
+                                        .iter()
+                                        .map(|load| load.load(Ordering::Relaxed))
+                                        .enumerate()
+                                        .min_by_key(|(_, load)| *load)
+                                        .unwrap_or((worker, mine));
+                                    if least != worker && fewest + 1 < mine {
+                                        use std::os::fd::{AsRawFd, FromRawFd};
+                                        // The other worker is given a second handle
+                                        // on the socket, and this one's is closed.
+                                        // SAFETY: the stream's descriptor is open, and
+                                        // the copy is owned by nothing else.
+                                        let copy = unsafe { libc::dup(stream.as_raw_fd()) };
+                                        if copy >= 0 {
+                                            let passed = unsafe { std::net::TcpStream::from_raw_fd(copy) };
+                                            loads[worker].fetch_sub(1, Ordering::Relaxed);
+                                            loads[least].fetch_add(1, Ordering::Relaxed);
+                                            match inboxes[least].send((passed, peer_addr_str, slot)) {
+                                                Ok(()) => continue,
+                                                Err(tokio::sync::mpsc::error::SendError((_, peer, back))) => {
+                                                    // That worker has gone: it stays here.
+                                                    loads[least].fetch_sub(1, Ordering::Relaxed);
+                                                    loads[worker].fetch_add(1, Ordering::Relaxed);
+                                                    peer_addr_str = peer;
+                                                    slot = back;
+                                                }
+                                            }
                                         }
                                     }
+                                    start_client(stream, peer_addr_str, slot);
                                 }
                             }
-                            start_client(stream, peer_addr_str, slot);
+                        };
+                        let mut listeners = listeners.into_iter();
+                        let first = listeners.next();
+                        for other in listeners {
+                            tokio_uring::spawn(accept_on(other));
+                        }
+                        if let Some(first) = first {
+                            accept_on(first).await;
                         }
                     });
                 }));
@@ -1486,7 +1662,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
         let tls_aof_enabled = aof_enabled;
 
         let server = crate::listen::server_of(&config);
-        std::thread::spawn(move || {
+        crate::cpus::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -1619,7 +1795,7 @@ async fn async_main_tokio(
     started_at: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     log_info!("Shards per DB  : {}", store::num_shards());
-    log_info!("Bind address   : {}", config.addr());
+    log_info!("Bind address   : {} (port {})", config.bind, config.port);
 
     // Before the store holds a key: from here on a key's shard is its slot's.
     if config.cluster_enabled {
@@ -1638,7 +1814,7 @@ async fn async_main_tokio(
     let ts_index = store::new_ts_index();
     let pubsub = crate::pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
     // Unbounded: a bounded AOF queue drops durability records under load.
-    let (aof_tx, aof_rx) = mpsc::unbounded_channel();
+    let (aof_tx, aof_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
@@ -1656,9 +1832,11 @@ async fn async_main_tokio(
     );
     crate::compaction::spawn(Arc::clone(&store));
     crate::give_back::start();
+    crate::give_back::hand_back_on_tokio_workers(config.resolve_threads());
     let watch_registry = crate::watch::new_watch_registry();
     crate::watch::register_for(&store, &watch_registry);
     let client_registry = crate::client_registry::new_client_registry();
+    crate::client_registry::start_idle_sweep(&client_registry);
     let acl_store = acl::new_acl_store(&config.requirepass);
     let acl_log = acl::new_acl_log();
     acl_log.set_max_len(config.acllog_max_len);
@@ -1701,9 +1879,16 @@ async fn async_main_tokio(
             }
         }
     }
+    // Never together with `aclfile` (`Config::validate`).
+    if !config.users.is_empty()
+        && let Err(e) = acl::load_config_users(&config.users, &acl_store, &config.requirepass)
+    {
+        log_fatal!("Can't load {e}");
+        std::process::exit(1);
+    }
 
-    let addr: SocketAddr = config.addr().parse()?;
-    let mut listener_early: Option<TcpListener> = None;
+    let bind = config.bind_addrs()?;
+    let mut listener_early: Option<Vec<crate::listen::Opened>> = None;
 
     // Try native KDB format first, fall back to Redis RDB. Replicas load
     // too — see the note at the same point in `run_uring`.
@@ -1769,7 +1954,14 @@ async fn async_main_tokio(
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
-            repl_state.resume_as_master(repl_id, offset, &hub_tx);
+            // Without the AOF, nothing this process writes moves the dump
+            // on: the point is true of the dataset only until its first
+            // write. Taken now, before anything is served, so that a start
+            // after a crash does not resume from it a second time.
+            if !config.aof {
+                crate::replication::consume_saved_point();
+            }
+            repl_state.resume_saved_stream(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
             && store
@@ -1778,18 +1970,31 @@ async fn async_main_tokio(
         {
             repl_state.fingerprint_at_start(&store, &hub_tx);
         }
+        link_compactions(
+            &store,
+            &repl_state,
+            &hub_tx,
+            starts_as_master(&config, &cluster_state, &repl_state),
+        );
         if !loaded.index_names.is_empty() {
             vector::SNAPSHOT_INDEX_REBUILD.store(true, std::sync::atomic::Ordering::Release);
-            if addr.port() != 0 {
-                listener_early = Some(bind_listener(addr).await?);
+            let mut listening = String::new();
+            if config.port != 0 {
+                let opened = crate::listen::open_all(&bind, config.port)?;
+                listening = opened
+                    .iter()
+                    .map(|each| each.addr.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                listener_early = Some(opened);
             }
             if loaded.hnsw_loaded {
                 log_info!(
-                    "Listening on {addr} — HNSW graph(s) loaded from snapshot; running text/numeric index pass in background"
+                    "Listening on {listening} — HNSW graph(s) loaded from snapshot; running text/numeric index pass in background"
                 );
             } else {
                 log_info!(
-                    "Listening on {addr} — rebuilding {} search index(es) in the background (most commands return LOADING until rebuild finishes; see INFO logs for progress)",
+                    "Listening on {listening} — rebuilding {} search index(es) in the background (most commands return LOADING until rebuild finishes; see INFO logs for progress)",
                     loaded.index_names.len()
                 );
             }
@@ -1817,7 +2022,7 @@ async fn async_main_tokio(
         config.aof_rewrite_min_size,
     );
     let aof_writer = aof::start_aof_writer(aof_rx);
-    std::thread::spawn(move || {
+    crate::cpus::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1855,19 +2060,19 @@ async fn async_main_tokio(
 
     // ONE listener — tokio's multi-thread runtime handles distribution
     // Port 0: none, until `CONFIG SET port` opens one.
-    let listener = match listener_early {
-        Some(l) => Some(l),
-        None if addr.port() == 0 => None,
-        None => Some(bind_listener(addr).await?),
+    // A socket at each address of `bind`.
+    let opened = match listener_early {
+        Some(opened) => opened,
+        None => crate::listen::open_all(&bind, config.port)?,
     };
-    // `CONFIG SET port` moves it.
-    let mut listener = crate::listen::Listener::new(
-        listener,
-        addr,
+    let listed: Vec<SocketAddr> = opened.iter().map(|each| each.addr).collect();
+    // `CONFIG SET port` moves them.
+    let mut listener = crate::listen::Listeners::new(
+        opened,
         crate::listen::server_of(&config),
         crate::listen::Kind::Plain,
-    );
-    ready(&addr);
+    )?;
+    ready(&listed, config.port);
 
     // Also with no TLS port: `CONFIG SET tls-port` opens one.
     #[cfg(feature = "tls")]
@@ -2008,10 +2213,15 @@ async fn async_main_tokio(
 
     // Set up signal handlers before entering the accept loop.
     // Both SIGTERM (systemd/kill) and SIGINT (Ctrl+C) trigger shutdown.
+    // Streams, made once: a signal is kept until it is taken (see
+    // `signal_pending` below).
     #[cfg(unix)]
-    let mut sigterm = {
+    let (mut sigterm, mut sigint) = {
         use tokio::signal::unix::{SignalKind, signal};
-        signal(SignalKind::terminate())?
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
     };
 
     let snapshot_store = Arc::clone(&store);
@@ -2022,11 +2232,21 @@ async fn async_main_tokio(
     // inside select!, which resets every iteration and never fires if
     // listener.accept() always completes first.
     let mut shutdown_check = tokio::time::interval(tokio::time::Duration::from_millis(50));
+    // A shutdown is under way (see where the loop starts one).
+    let attempting = Arc::new(std::sync::atomic::AtomicBool::new(false));
     shutdown_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the first tick which fires immediately.
     shutdown_check.tick().await;
+    // Not polled again once it has completed (that panics): made afresh
+    // instead.
+    #[cfg(not(unix))]
     let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(not(unix))]
     tokio::pin!(ctrl_c);
+    // A signal has asked for a shutdown that has not yet begun: one arrived
+    // while another shutdown was under way, which may still be aborted or
+    // fail. Taken when the next one begins.
+    let mut signal_pending = false;
     loop {
         #[cfg(unix)]
         let shutdown = tokio::select! {
@@ -2112,12 +2332,14 @@ async fn async_main_tokio(
                     }
                 }
             }
-            _ = &mut ctrl_c => {
+            _ = sigint.recv() => {
                 log_info!("SIGINT received — shutting down gracefully");
+                signal_pending = true;
                 true
             }
             _ = sigterm.recv() => {
                 log_info!("SIGTERM received — shutting down gracefully");
+                signal_pending = true;
                 true
             }
             // NEW: poll for command-issued SHUTDOWN every 50 ms.
@@ -2215,6 +2437,8 @@ async fn async_main_tokio(
             }
             _ = &mut ctrl_c => {
                 log_info!("Ctrl+C received — shutting down gracefully");
+                ctrl_c.set(tokio::signal::ctrl_c());
+                signal_pending = true;
                 true
             }
             _ = shutdown_check.tick() => {
@@ -2222,84 +2446,72 @@ async fn async_main_tokio(
             }
         };
 
-        if shutdown {
-            break;
+        // Not again while one is under way (the tick above sees the flag
+        // until the shutdown ends or fails), and not waited for here: the
+        // loop goes on accepting, so that a client can `SHUTDOWN ABORT` a
+        // shutdown that waits for the replicas.
+        // A signal that came while one was under way is not dropped: it is
+        // taken here once that one has been aborted or has failed (the tick
+        // comes round every 50 ms).
+        if (shutdown || signal_pending) && !attempting.swap(true, Relaxed) {
+            // The mode the SHUTDOWN command (or OS signal) requested. A
+            // client's SHUTDOWN that fails is answered with an error and the
+            // server runs on, as does an aborted one; from a signal, or with
+            // FORCE, a failed save ends the process.
+            let from_signal = std::mem::take(&mut signal_pending);
+            let m = SHUTDOWN_MODE.load(Relaxed);
+            let by_command = !from_signal
+                && SHUTDOWN_PENDING.load(Relaxed)
+                && !crate::shutdown::SHUTDOWN_FORCE.load(Relaxed);
+            let store_c = Arc::clone(&snapshot_store);
+            let index_c = Arc::clone(&snapshot_index_store);
+            let repl_c = Arc::clone(&snapshot_repl_state);
+            let hub_c = hub_tx.clone();
+            let attempting = Arc::clone(&attempting);
+            tokio::spawn(async move {
+                if m & mode::NOW == 0 {
+                    // Give the AOF writer a moment to flush pending entries.
+                    // SHUTDOWN NOW skips this wait.
+                    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                }
+                if m & mode::NOSAVE == 0 {
+                    log_info!("Stopping — writing final snapshot...");
+                }
+                // The same sequence as on io_uring (`shutdown::Final`): with
+                // the replica's position in its master's stream beside the
+                // dataset, so that the restart can ask to continue, and no
+                // command run from the clients' pause to the exit: the
+                // connections already open keep running, and a write one made
+                // after the snapshot's cut was acknowledged and then lost.
+                let ended = crate::cpus::spawn_blocking(move || {
+                    crate::shutdown::Final {
+                        store: &store_c,
+                        index_store: &index_c,
+                        repl_state: &repl_c,
+                        hub_tx: &hub_c,
+                    }
+                    .run(m, by_command)
+                })
+                .await;
+                match ended {
+                    Ok(crate::shutdown::Ended::Exit) => unsafe { libc::_exit(0) },
+                    // Aborted, or failed at a client's request: undone, and
+                    // the server runs on.
+                    Ok(crate::shutdown::Ended::KeepRunning) => attempting.store(false, Relaxed),
+                    Err(e) => {
+                        log_error!("Snapshot task panicked: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            });
         }
     }
-    // After breaking out of the loop, read the mode to decide how to exit:
-    let m = SHUTDOWN_MODE.load(Relaxed);
-    drop(aof_tx);
-    if m != mode::NOW {
-        // Give the AOF writer a moment to flush pending entries.
-        // SHUTDOWN NOW skips this wait.
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    }
 
-    if m != mode::NOSAVE {
-        log_info!("Stopping — writing final snapshot...");
-        let store_c = Arc::clone(&snapshot_store);
-        let index_c = Arc::clone(&snapshot_index_store);
-        let repl_c = Arc::clone(&snapshot_repl_state);
-        let hub_c = hub_tx.clone();
-        // With the replica's position in its master's stream beside it, so
-        // that the restart can ask to continue.
-        let result = tokio::task::spawn_blocking(move || {
-            // No command runs from here to the exit, as on io_uring above:
-            // the connections already open keep running, and a write one
-            // made after the snapshot's cut was acknowledged and then lost.
-            // The guard is this thread's, and is never let go.
-            // First the clients are paused, the stream ends and the
-            // replicas are given the time to receive it all, as on io_uring
-            // above (#306).
-            let started = std::time::Instant::now();
-            let deadline = if m != mode::NOW {
-                crate::replication::drain_replicas_for_shutdown(&repl_c, &hub_c)
-            } else {
-                started
-            };
-            // What the final save takes is taken before the gate, as on
-            // io_uring above (#308).
-            let hold = crate::replication::hold_for_final_save(&repl_c)?;
-            crate::replication::end_stream_for_shutdown(&repl_c);
-            if m != mode::NOW {
-                crate::replication::report_replicas_at_shutdown(&repl_c, &hub_c, started, deadline);
-            }
-            // Not over the last good dump with a dataset a full sync is
-            // still replacing.
-            let Some(_settled) = crate::replication::dataset_for_final_save(&repl_c) else {
-                log_warn!("{}", crate::replication::FINAL_SAVE_SKIPPED);
-                std::process::exit(0);
-            };
-            let saved = crate::replication::save_dataset_held(&hold, &store_c, &index_c, &repl_c);
-            std::mem::forget(hold);
-            saved
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => {
-                crate::replication::note_clean_exit();
-                log_info!("Goodbye.");
-            }
-            // Not a clean exit: whatever restarts this node should know its
-            // last writes are not on disk.
-            Ok(Err(e)) => {
-                log_error!(
-                    "Final snapshot failed: {e}. Writes since the last successful save \
-                             are not in dump.kdb (they are in the AOF, if appendonly is on). \
-                             Check free disk space and write permission on the data directory"
-                );
-                std::process::exit(1);
-            }
-            Err(e) => {
-                log_error!("Snapshot task panicked: {e}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        log_info!("SHUTDOWN NOSAVE — skipping snapshot. Goodbye.");
-    }
-
-    unsafe { libc::_exit(0) };
+    // Left only by the shutdown's own `_exit`, above.
+    #[allow(unreachable_code)]
+    unsafe {
+        libc::_exit(0)
+    };
     #[allow(unreachable_code)]
     Ok(())
 }

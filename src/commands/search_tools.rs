@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::commands::aggregate_pipeline::value_reply;
 use crate::commands::ctx::Ctx;
 use crate::resp::write::*;
 use crate::vector::filter::{self, Filter, Knn, Params, TextMatch};
@@ -31,61 +30,88 @@ pub(crate) type ShownRow = Vec<(String, String)>;
 
 /// The reply of an aggregation: `total`, then the rows. `timed_out` is
 /// whether the scan stopped because `TIMEOUT` ran out (`ON_TIMEOUT return`).
-pub(crate) fn rows_reply(resp: u8, total: usize, rows: &[ShownRow], timed_out: bool) -> Vec<u8> {
-    let fields = |row: &ShownRow| -> Vec<Vec<u8>> {
-        row.iter()
-            .flat_map(|(name, value)| {
-                // A document's key, loaded as `@__key`, is a name
-                // (`key_bytes::text_of`): its reply is the key's bytes.
-                let value = if name == "__key" {
-                    resp_bulk(&crate::key_bytes::bytes_of(value))
-                } else {
-                    value_reply(value, resp)
-                };
-                [resp_bulk_str(name), value]
-            })
-            .collect()
+///
+/// `valkey`: valkey-search's reply, which is RESP2's layout with a name a
+/// simple string (`resp` is 2 then).
+pub(crate) fn rows_reply(
+    resp: u8,
+    valkey: bool,
+    total: usize,
+    rows: &[ShownRow],
+    timed_out: bool,
+) -> Vec<u8> {
+    use crate::resp::write::push_header;
+    let mut out: Vec<u8> = Vec::with_capacity(64 + rows.len() * 96);
+    let mut scratch = String::new();
+    // A name: a simple string for valkey-search (`reply_name`), else a bulk
+    // string.
+    let name = |out: &mut Vec<u8>, name: &str| {
+        if valkey && !name.contains(['\r', '\n']) {
+            out.push(b'+');
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        } else {
+            push_header(out, b'$', name.len());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
     };
-    let warning = if timed_out {
-        vec![resp_bulk_str("Timeout limit was reached")]
-    } else {
-        vec![]
+    // The names and values of a row, in order.
+    let mut fields = |out: &mut Vec<u8>, row: &ShownRow| {
+        for (field, value) in row {
+            name(out, field);
+            // A document's key, loaded as `@__key`, is a name
+            // (`key_bytes::text_of`): its reply is the key's bytes.
+            if field == "__key" {
+                let bytes = crate::key_bytes::bytes_of(value);
+                push_header(out, b'$', bytes.len());
+                out.extend_from_slice(&bytes);
+                out.extend_from_slice(b"\r\n");
+            } else {
+                crate::commands::aggregate_pipeline::write_value_reply(
+                    out,
+                    value,
+                    resp,
+                    &mut scratch,
+                );
+            }
+        }
+    };
+    let warning = |out: &mut Vec<u8>| {
+        if timed_out {
+            push_header(out, b'*', 1);
+            out.extend_from_slice(b"+Timeout limit was reached\r\n");
+        } else {
+            push_header(out, b'*', 0);
+        }
     };
     if resp == 3 {
-        return resp_map_for(
-            3,
-            vec![
-                resp_bulk_str("attributes"),
-                resp_array(vec![]),
-                resp_bulk_str("format"),
-                resp_bulk_str("STRING"),
-                resp_bulk_str("results"),
-                resp_array(
-                    rows.iter()
-                        .map(|row| {
-                            resp_map_for(
-                                3,
-                                vec![
-                                    resp_bulk_str("extra_attributes"),
-                                    resp_map_for(3, fields(row)),
-                                    resp_bulk_str("values"),
-                                    resp_array(vec![]),
-                                ],
-                            )
-                        })
-                        .collect(),
-                ),
-                resp_bulk_str("total_results"),
-                resp_integer(total as i64),
-                resp_bulk_str("warning"),
-                resp_array(warning),
-            ],
-        );
+        push_header(&mut out, b'%', 5);
+        out.extend_from_slice(b"+attributes\r\n*0\r\n+format\r\n+STRING\r\n+results\r\n");
+        push_header(&mut out, b'*', rows.len());
+        for row in rows {
+            push_header(&mut out, b'%', 2);
+            out.extend_from_slice(b"+extra_attributes\r\n");
+            push_header(&mut out, b'%', row.len());
+            fields(&mut out, row);
+            out.extend_from_slice(b"+values\r\n*0\r\n");
+        }
+        out.extend_from_slice(b"+total_results\r\n");
+        out.push(b':');
+        crate::resp::write::push_decimal(&mut out, total as u64);
+        out.extend_from_slice(b"\r\n+warning\r\n");
+        warning(&mut out);
+        return out;
     }
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(rows.len() + 1);
-    out.push(resp_integer(total as i64));
-    out.extend(rows.iter().map(|row| resp_array(fields(row))));
-    resp_array(out)
+    push_header(&mut out, b'*', rows.len() + 1);
+    out.push(b':');
+    crate::resp::write::push_decimal(&mut out, total as u64);
+    out.extend_from_slice(b"\r\n");
+    for row in rows {
+        push_header(&mut out, b'*', row.len() * 2);
+        fields(&mut out, row);
+    }
+    out
 }
 
 // ── Cursors ───────────────────────────────────────────────────────────────────
@@ -108,6 +134,9 @@ struct Cursor {
     /// Whether the aggregation ran out of time: every page of a partial
     /// result says so, not only the first.
     timed_out: bool,
+    /// Whether the rows are groups: Redis reports their number with the
+    /// first page and 0 with the pages after it.
+    grouped: bool,
 }
 
 static CURSORS: LazyLock<Mutex<AHashMap<u64, Cursor>>> =
@@ -119,9 +148,16 @@ const MAX_CURSORS: usize = 1024;
 const DEFAULT_COUNT: usize = 1000;
 
 /// `[rows, cursor]`.
-fn cursor_reply(resp: u8, rows: &[ShownRow], cursor: u64, timed_out: bool) -> Vec<u8> {
+fn cursor_reply(
+    resp: u8,
+    valkey: bool,
+    total: usize,
+    rows: &[ShownRow],
+    cursor: u64,
+    timed_out: bool,
+) -> Vec<u8> {
     resp_array(vec![
-        rows_reply(resp, rows.len(), rows, timed_out),
+        rows_reply(resp, valkey, total, rows, timed_out),
         resp_integer(cursor as i64),
     ])
 }
@@ -164,17 +200,19 @@ pub(crate) fn cursor_options(cmd: &[&[u8]]) -> Result<Option<(usize, Duration)>,
 
 /// Answer with the first rows, and keep the rest under a cursor.
 pub(crate) fn open_cursor(
-    resp: u8,
+    (resp, valkey): (u8, bool),
     index: &str,
     rows: Vec<ShownRow>,
     count: usize,
     max_idle: Duration,
     timed_out: bool,
+    groups: Option<usize>,
 ) -> Vec<u8> {
     let mut rows: VecDeque<ShownRow> = rows.into();
     let first: Vec<ShownRow> = rows.drain(..count.min(rows.len())).collect();
+    let total = groups.unwrap_or(first.len());
     if rows.is_empty() {
-        return cursor_reply(resp, &first, 0, timed_out);
+        return cursor_reply(resp, valkey, total, &first, 0, timed_out);
     }
     let mut cursors = CURSORS.lock();
     forget_idle(&mut cursors);
@@ -197,9 +235,10 @@ pub(crate) fn open_cursor(
             max_idle,
             used: Instant::now(),
             timed_out,
+            grouped: groups.is_some(),
         },
     );
-    cursor_reply(resp, &first, id, timed_out)
+    cursor_reply(resp, valkey, total, &first, id, timed_out)
 }
 
 /// `FT.CURSOR READ index cursor [COUNT n]` / `FT.CURSOR DEL index cursor`.
@@ -280,11 +319,15 @@ pub(crate) fn ft_cursor(ctx: &mut Ctx) -> Option<Vec<u8>> {
     cursor.used = Instant::now();
     let left = !cursor.rows.is_empty();
     let timed_out = cursor.timed_out;
+    let total = if cursor.grouped { 0 } else { rows.len() };
     if !left {
         cursors.remove(&id);
     }
+    let (resp, valkey) = crate::commands::search::search_shape(ctx);
     Some(cursor_reply(
-        ctx.resp,
+        resp,
+        valkey,
+        total,
         &rows,
         if left { id } else { 0 },
         timed_out,
@@ -352,19 +395,24 @@ pub(crate) fn config_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// `ON_TIMEOUT fail` and `return_strict` error when a query runs out of
-/// time, instead of returning what was found.
+/// The dialect a query is read in: the one it names (`given`, 0 if it names
+/// none), or the engine's `FT.CONFIG DEFAULT_DIALECT` (1 unless set).
+pub(crate) fn dialect_or_default(given: u8) -> u8 {
+    if given != 0 {
+        given
+    } else {
+        config_number("DEFAULT_DIALECT", 1).clamp(1, 4) as u8
+    }
+}
+
+/// `ON_TIMEOUT fail` errors when a query runs out of time; `return` and
+/// `return-strict` reply with what was found.
 pub(crate) fn on_timeout_fails() -> bool {
     CONFIG
         .lock()
         .iter()
         .find(|(n, _)| *n == "ON_TIMEOUT")
-        .is_some_and(|(_, value)| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "fail" | "return_strict"
-            )
-        })
+        .is_some_and(|(_, value)| matches!(value.to_ascii_lowercase().as_str(), "fail"))
 }
 
 /// What a setting holds now. The server settings `search-timeout` and
@@ -470,7 +518,7 @@ fn config_value_ok(name: &str, value: &str) -> bool {
     match name {
         "ON_TIMEOUT" => matches!(
             value.to_ascii_lowercase().as_str(),
-            "return" | "fail" | "return_strict"
+            "return" | "fail" | "return-strict" | "return_strict"
         ),
         "NOGC" | "PARTIAL_INDEXED_DOCS" => {
             matches!(value.to_ascii_lowercase().as_str(), "true" | "false")
@@ -507,12 +555,23 @@ pub(crate) fn ft_config(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 .iter()
                 .filter(|(name, _)| crate::commands::helpers::glob_match(&pattern, name))
                 .collect();
-            if ctx.resp == 3 {
+            if crate::commands::handler::effective_resp_for_reply(ctx) == 3 {
+                // The Valkey shape keeps the names as bulk strings.
+                let valkey = crate::commands::search::valkey_shape(ctx);
                 return Some(resp_map_for(
                     3,
                     found
                         .iter()
-                        .flat_map(|(name, value)| [resp_bulk_str(name), resp_bulk_str(value)])
+                        .flat_map(|(name, value)| {
+                            [
+                                if valkey {
+                                    resp_bulk_str(name)
+                                } else {
+                                    resp_simple(name)
+                                },
+                                resp_bulk_str(value),
+                            ]
+                        })
                         .collect(),
                 ));
             }
@@ -622,7 +681,7 @@ fn term_text(term: &TextMatch) -> String {
             crate::vector::stem::STEM_PREFIX,
             stem.stem
         ),
-        TextMatch::Expanded(word) => format!("{word}(expanded)"),
+        TextMatch::Expanded(word) | TextMatch::Phonetic(word) => format!("{word}(expanded)"),
         TextMatch::Prefix(start) => format!("PREFIX{{{start}*}}"),
         TextMatch::Suffix(end) => format!("SUFFIX{{*{end}}}"),
         TextMatch::Infix(part) => format!("INFIX{{*{part}*}}"),
@@ -666,7 +725,18 @@ fn explain_filter(filter: &Filter, text_fields: usize, depth: usize, out: &mut V
                 _ => String::new(),
             };
             let open = format!("{fields}{} {{", if and { "INTERSECT" } else { "UNION" });
-            block(&open, &children, out);
+            out.push(format!("{pad}{open}"));
+            for child in &children {
+                match child {
+                    // A phonetic code is in the scope of the word it is of.
+                    Filter::Text {
+                        term: term @ TextMatch::Phonetic(_),
+                        ..
+                    } => out.push(format!("{pad}  {fields}{}", term_text(term))),
+                    other => explain_filter(other, text_fields, depth + 1, out),
+                }
+            }
+            out.push(format!("{pad}}}"));
         }
         Filter::Not(inner) => block("NOT{", &[inner], out),
         Filter::Optional(inner) => block("OPTIONAL{", &[inner], out),
@@ -710,6 +780,22 @@ fn explain_filter(filter: &Filter, text_fields: usize, depth: usize, out: &mut V
             if *hi_exclusive { "<" } else { "<=" },
             bound(*hi)
         )),
+        // As Redis writes it, the radius in the unit it was given in.
+        Filter::Geo {
+            field,
+            lon,
+            lat,
+            radius_m,
+            unit,
+            ..
+        } => out.push(format!(
+            "{pad}GEO {field}:{{{lon:.6},{lat:.6} --> {:.6} {unit}}}",
+            crate::geohash::from_meters(*radius_m, unit)
+        )),
+        // As Redis writes it: the predicate's number, and the shape.
+        Filter::GeoShape { predicate, wkt, .. } => {
+            out.push(format!("{pad}GEOSHAPE{{{} {wkt}}}", predicate.code()))
+        }
         Filter::NumericNot { field, value } => {
             out.push(format!("{pad}NOT{{"));
             out.push(format!(
@@ -765,6 +851,19 @@ fn query_options(cmd: &[&[u8]]) -> Result<filter::QueryOptions, String> {
     let mut options = filter::QueryOptions {
         verbatim: cmd.iter().skip(3).any(|a| is(a, "VERBATIM")),
         language: None,
+        dialect: dialect_or_default(
+            cmd.iter()
+                .skip(3)
+                .position(|a| is(a, "DIALECT"))
+                .and_then(|at| cmd.get(at + 4))
+                .and_then(|n| text(n).parse::<u8>().ok())
+                .filter(|n| (1..=4).contains(n))
+                .unwrap_or(0),
+        ),
+        // Read to be shown, not run: a GEOSHAPE clause measures nothing.
+        deadline: None,
+        skip_shapes: true,
+        shape_allowance: Default::default(),
     };
     if let Some(at) = cmd.iter().skip(3).position(|a| is(a, "LANGUAGE")) {
         let name = cmd.get(at + 4).map(|a| text(a)).unwrap_or_default();
@@ -881,6 +980,10 @@ fn iterator_profile(filter: &Filter, reads: i64) -> Vec<u8> {
             node("NUMERIC", Some(format!("!= {}", bound(*value))), vec![])
         }
         Filter::VectorRange { .. } => node("VECTOR", None, vec![]),
+        Filter::GeoShape { wkt, .. } => node("GEOSHAPE", Some(wkt.clone()), vec![]),
+        Filter::Geo { lon, lat, .. } => {
+            node("GEO", Some(format!("{lon},{lat} - {lon},{lat}")), vec![])
+        }
         Filter::MatchAll => node("WILDCARD", None, vec![]),
         Filter::MatchNone => node("EMPTY", None, vec![]),
     }
@@ -923,6 +1026,10 @@ pub(crate) fn ft_profile(ctx: &mut Ctx) -> Option<Vec<u8>> {
         return Some(resp_error("The QUERY keyword is expected"));
     }
     let index = text(cmd[1]).to_string();
+    // A GLIDE client (or `search-resp3-reply valkey`) gets the layout its
+    // converter reads: the search's reply in valkey-search's shape, then a
+    // flat list of names and numbers.
+    let valkey = crate::commands::search::valkey_shape(ctx);
 
     // The query's plan, for the profile. Parsed here as the command itself
     // will parse it; a query that does not parse fails there, with its error.
@@ -932,7 +1039,18 @@ pub(crate) fn ft_profile(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .flatten()
         .and_then(|def| {
             let options = query_options(&cmd[at - 1..]).unwrap_or_default();
-            filter::parse_query_with(text(cmd[at + 1]), &params_of(cmd), &def, options).ok()
+            let mut query =
+                filter::parse_query_with(text(cmd[at + 1]), &params_of(cmd), &def, options).ok()?;
+            // The plan of the query as FT.SEARCH runs it: narrowed by
+            // `INFIELDS`.
+            if kind == "SEARCH"
+                && let Some(names) = crate::commands::search::infields_arg(cmd, at + 2)
+            {
+                query.filter = query
+                    .filter
+                    .in_fields(&filter::text_fields_named(&def, &names));
+            }
+            Some(query)
         });
     let parsing = parse_started.elapsed();
 
@@ -943,11 +1061,14 @@ pub(crate) fn ft_profile(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .chain(saved[at + 1..].iter().copied())
         .collect();
     let started = Instant::now();
+    // The search inside keeps the Redis shape, unless it is the valkey one.
+    let profiling = (!valkey).then(crate::commands::search::Profiling::start);
     let reply = match kind.as_str() {
         "SEARCH" => crate::commands::search::ft_search(ctx),
         "AGGREGATE" => crate::commands::vector::ft_aggregate(ctx),
         _ => crate::commands::hybrid::ft_hybrid(ctx),
     };
+    drop(profiling);
     let total = started.elapsed();
     ctx.cmd = saved;
     let reply = reply?;
@@ -956,6 +1077,20 @@ pub(crate) fn ft_profile(ctx: &mut Ctx) -> Option<Vec<u8>> {
     }
 
     let results = total_of(&reply);
+    if valkey {
+        let names = |items: Vec<Vec<u8>>| crate::commands::search::simple_names(items, true);
+        return Some(resp_array(vec![
+            reply,
+            resp_array(names(vec![
+                resp_bulk_str("parse.time"),
+                millis(parsing),
+                resp_bulk_str("total.time"),
+                millis(total + parsing),
+                resp_bulk_str("all.count"),
+                resp_bulk_str(&results.to_string()),
+            ])),
+        ]));
+    }
     let processor = |kind: &str| -> Vec<u8> {
         resp_array(vec![
             resp_bulk_str("Type"),
@@ -1000,47 +1135,51 @@ pub(crate) fn ft_profile(ctx: &mut Ctx) -> Option<Vec<u8>> {
         None => resp_array(vec![]),
     };
 
+    let effective_resp = crate::commands::handler::effective_resp_for_reply(ctx);
+    let name = |n: &str| crate::commands::search::map_name(effective_resp, n);
     let shard = resp_map_for(
-        ctx.resp,
+        crate::commands::handler::effective_resp_for_reply(ctx),
         vec![
-            resp_bulk_str("Total profile time"),
+            name("Total profile time"),
             millis(total + parsing),
-            resp_bulk_str("Parsing time"),
+            name("Parsing time"),
             millis(parsing),
-            resp_bulk_str("Pipeline creation time"),
+            name("Pipeline creation time"),
             resp_bulk_str("0"),
-            resp_bulk_str("Total GIL time"),
+            name("Total GIL time"),
             millis(total),
-            resp_bulk_str("Warning"),
+            name("Warning"),
             resp_bulk_str("None"),
-            resp_bulk_str("Iterators profile"),
+            name("Iterators profile"),
             iterators,
-            resp_bulk_str("Result processors profile"),
+            name("Result processors profile"),
             resp_array(processors),
         ],
     );
     let profile = resp_map_for(
-        ctx.resp,
+        crate::commands::handler::effective_resp_for_reply(ctx),
         vec![
-            resp_bulk_str("Shards"),
+            name("Shards"),
             resp_array(vec![shard]),
-            resp_bulk_str("Coordinator"),
+            name("Coordinator"),
             resp_array(vec![]),
         ],
     );
-    Some(if ctx.resp == 3 {
-        resp_map_for(
-            3,
-            vec![
-                resp_bulk_str("Results"),
-                reply,
-                resp_bulk_str("Profile"),
-                profile,
-            ],
-        )
-    } else {
-        resp_array(vec![reply, profile])
-    })
+    Some(
+        if crate::commands::handler::effective_resp_for_reply(ctx) == 3 {
+            resp_map_for(
+                3,
+                vec![
+                    resp_simple("Results"),
+                    reply,
+                    resp_simple("Profile"),
+                    profile,
+                ],
+            )
+        } else {
+            resp_array(vec![reply, profile])
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1116,12 +1255,13 @@ mod tests {
             .map(|n| vec![("n".to_string(), n.to_string())])
             .collect();
         let first = open_cursor(
-            2,
+            (2, false),
             "cursor-test-index",
             rows.clone(),
             2,
             Duration::from_secs(60),
             false,
+            None,
         );
         // [[2, row, row], cursor]
         assert!(first.starts_with(b"*2\r\n*3\r\n:2\r\n"), "{first:?}");
@@ -1129,12 +1269,13 @@ mod tests {
 
         // Everything in one go: no cursor is left open.
         let all = open_cursor(
-            2,
+            (2, false),
             "cursor-test-index",
             rows,
             10,
             Duration::from_secs(60),
             false,
+            None,
         );
         assert!(all.starts_with(b"*2\r\n*6\r\n:5\r\n"), "{all:?}");
         assert!(all.ends_with(b":0\r\n"));

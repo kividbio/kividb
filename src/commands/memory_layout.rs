@@ -18,7 +18,6 @@
 //! what no other holds.
 
 use std::alloc::Layout;
-use std::sync::Arc;
 
 use crate::types::HashFields;
 
@@ -88,6 +87,7 @@ pub fn arc_of<T>() -> usize {
 /// Plain arithmetic, as it is done for every member `SAMPLES 0` looks at;
 /// `an_arc_is_its_counts_and_its_value` holds it to what is allocated. A
 /// slice is at most `isize::MAX` bytes, so the sum cannot overflow.
+#[cfg(test)]
 #[inline]
 pub fn arc_slice(len: usize) -> usize {
     const COUNTS: usize = 2 * std::mem::size_of::<usize>();
@@ -124,59 +124,40 @@ where
     (total as u128 * len as u128 / samples as u128) as usize
 }
 
-/// A hash's fields (`IndexMap`): its table of indexes, its vector of
-/// entries (hash, name, value), both with room for as many as it reports,
-/// and each name's and each value's block, sampled.
-///
-/// What it reports is the lesser room of the two. That is the vector's for
-/// a hash made with room for its fields (as a snapshot loads one) and both's
-/// for one that grew; but deleting fields can leave the table fewer free
-/// buckets (hashbrown keeps a deleted bucket marked until it is rebuilt),
-/// and then part of the vector's room is not seen and not counted.
+/// A hash's fields: see [`HashFields::layout_bytes`].
 pub fn hash_fields(fields: &HashFields, samples: usize) -> usize {
-    let capacity = fields.capacity();
-    let indexes = hash_table(
-        capacity,
-        std::mem::size_of::<usize>(),
-        std::mem::align_of::<usize>(),
-    );
-    let entries = capacity.saturating_mul(std::mem::size_of::<(usize, String, Arc<[u8]>)>());
-    let len = fields.len();
-    // The fields are in the order they were set. An `IndexMap` gets to its
-    // n-th entry at once, so the sample is spread over the hash rather than
-    // taken from its first fields only.
-    let bytes = |(name, value): (&String, &Arc<[u8]>)| name.capacity() + arc_slice(value.len());
-    let each = if samples >= len {
-        sampled(len, samples, || fields.iter().map(bytes))
-    } else {
-        let step = (len / samples.max(1)).max(1);
-        sampled(len, samples, || fields.iter().step_by(step).map(bytes))
-    };
-    indexes + entries + each
+    fields.layout_bytes(samples)
 }
 
 /// Keys a node of the standard library's `BTreeMap` has room for (its B is
 /// 6): a leaf is made with room for this many, however many it holds.
+#[cfg(test)]
 const BTREE_KEYS: usize = 11;
 
 /// A leaf of a `BTreeMap<K, ()>`: its parent, its place in the parent and
 /// its length, and room for its keys.
+#[cfg(test)]
 fn btree_leaf<K>() -> Layout {
     Layout::new::<(*const (), u16, u16, [K; BTREE_KEYS])>()
 }
 
-/// A sorted set's score index (`BTreeMap<K, ()>`) of `len` keys: one leaf
-/// up to eleven of them, and past that leaves and the nodes above them.
+/// The reference score index's (`zset_table::BTreeOrder`, a `BTreeMap<K,
+/// ()>`) size at `len` keys: one leaf up to eleven of them, and past that
+/// leaves and the nodes above them. The large form's own index counts its
+/// nodes exactly.
 ///
 /// How full the nodes are is not seen from outside the map (and is not
 /// worth a walk of it): it depends on the order the keys came in. Keys that
-/// come in order (ascending or descending scores, and every sorted set a
-/// snapshot loads) leave nodes about 6/11 full, 7 children a node; keys
-/// that come at random about 7.6/11, 8.6 children. This counts 7.75, as
-/// many nodes as the keys need (fractionally), so that either order is
-/// within 12% from about a thousand keys up. Fewer keys come to whole
-/// nodes, and the tree can be a leaf off: measured from -18% to +42% at
-/// the worst sizes (a few dozen keys, at random).
+/// come in order one at a time (ascending or descending scores) leave nodes
+/// about 6/11 full, 7 children a node; keys that come at random about
+/// 7.6/11, 8.6 children. This counts 7.75, as many nodes as the keys need
+/// (fractionally), so that either order is within 12% from about a
+/// thousand keys up. Fewer keys come to whole nodes, and the tree can be a
+/// leaf off: measured from -18% to +42% at the worst sizes (a few dozen
+/// keys, at random). A sorted set built whole (a load, `RESTORE`, a block
+/// made large, a `*STORE` result) has its index built in one go, its nodes
+/// full: this counts about 40% more than it holds then.
+#[cfg(test)]
 pub fn score_index<K>(len: usize) -> usize {
     const CHILDREN: f64 = 7.75;
     let leaf = btree_leaf::<K>();
@@ -204,6 +185,7 @@ mod tests {
     use super::*;
     use crate::member_set::MemberSet;
     use crate::memory_use::allocated_by_this_thread;
+    use std::sync::Arc;
 
     /// Runs `check` where this thread has an allocation counter of its own:
     /// here if it has, or else in a new process of this test binary running
@@ -282,19 +264,38 @@ mod tests {
     #[test]
     fn a_set_is_what_it_allocates() {
         with_own_counter("a_set_is_what_it_allocates", || {
-            for members in [1usize, 7, 8, 64, 65, 1000] {
-                let (set, bytes) = allocated(|| {
-                    let mut set = MemberSet::new();
-                    for i in 0..members {
-                        set.insert_bytes(format!("member:{i}").as_bytes());
-                    }
-                    set
-                });
-                let estimate = set.allocation_size()
-                    + sampled(set.len(), usize::MAX, || {
-                        set.iter().map(|m| arc_slice(m.len()))
+            // A table's members come from the entry pool's slabs. The first
+            // blocks a thread takes of a class make that thread's slab
+            // bookkeeping, which this thread's counter counts, but which is
+            // the thread's and not the set's: made here first, before
+            // anything is measured.
+            let mut warm = MemberSet::new();
+            for i in 0..20_000 {
+                warm.insert_bytes(format!("member:{i}").as_bytes());
+            }
+            drop(warm);
+            for members in [1usize, 7, 8, 64, 65, 129, 1000, 5000] {
+                for ints in [false, true] {
+                    let (set, bytes) = allocated(|| {
+                        let mut set = MemberSet::new();
+                        for i in 0..members {
+                            if ints {
+                                set.insert_bytes(i.to_string().as_bytes());
+                            } else {
+                                set.insert_bytes(format!("member:{i}").as_bytes());
+                            }
+                        }
+                        set
                     });
-                assert_eq!(estimate, bytes, "{members} members");
+                    // A block (up to 128 members) or an array is the one
+                    // allocation; a table (#764) counts its groups and its
+                    // members' entries, mid-resize too.
+                    assert_eq!(
+                        set.allocation_size(),
+                        bytes,
+                        "{members} members, integers {ints}"
+                    );
+                }
             }
         });
     }
@@ -302,18 +303,35 @@ mod tests {
     #[test]
     fn a_hash_is_what_it_allocates() {
         with_own_counter("a_hash_is_what_it_allocates", || {
-            for fields in [1usize, 3, 4, 8, 15, 64, 65, 513, 1000] {
-                let (hash, bytes) = allocated(|| {
-                    let mut hash = HashFields::default();
-                    for i in 0..fields {
-                        hash.insert(
-                            format!("field:{i}"),
-                            Arc::from(format!("value:{i}").as_bytes()),
-                        );
-                    }
-                    hash
-                });
-                assert_eq!(hash_fields(&hash, usize::MAX), bytes, "{fields} fields");
+            // A table's entries come from the entry pool's slabs: the first
+            // blocks a thread takes of a class make that thread's slab
+            // bookkeeping, which is the thread's and not the hash's. Made
+            // here first, before anything is measured (as for sets).
+            let mut warm = HashFields::default();
+            for i in 0..20_000 {
+                warm.insert_bytes(&format!("field:{i}"), format!("value:{i}").as_bytes());
+                warm.insert_bytes(&format!("long:{i}"), &[b'v'; 100]);
+            }
+            drop(warm);
+            for fields in [1usize, 3, 4, 8, 15, 64, 65, 513, 1000, 5000] {
+                for long in [false, true] {
+                    let (hash, bytes) = allocated(|| {
+                        let mut hash = HashFields::default();
+                        for i in 0..fields {
+                            let value = format!("value:{i}");
+                            let value = if long { value.repeat(12) } else { value };
+                            hash.insert_bytes(&format!("field:{i}"), value.as_bytes());
+                        }
+                        hash
+                    });
+                    // A block is its one allocation; a table (#764) counts
+                    // its box, groups and entries, mid-resize too.
+                    assert_eq!(
+                        hash_fields(&hash, usize::MAX),
+                        bytes,
+                        "{fields} fields, long values {long}"
+                    );
+                }
             }
         });
     }
@@ -409,5 +427,110 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// The counted score index allocates what it counts (`heap_bytes`), and
+    /// no more a member than a `BTreeMap` of 16-byte keys (the reference
+    /// index's): inserted in order, in reverse, at random, built whole, and
+    /// after every other key is removed. Run with `--nocapture` for the
+    /// bytes a member.
+    #[test]
+    fn a_counted_score_index_allocates_what_it_counts() {
+        use crate::counted_btree::{CountedTree, Member};
+        use ordered_float::OrderedFloat;
+        use std::collections::BTreeMap;
+
+        /// An 8-byte reference never 0, as `EntryRef` is; scores never tie.
+        #[derive(PartialEq)]
+        struct Id(std::num::NonZeroU64);
+        let id = |k: u64| Id(std::num::NonZeroU64::new(k + 1).unwrap());
+        impl Member for Id {
+            fn member(&self) -> &[u8] {
+                &[]
+            }
+        }
+        type Map = BTreeMap<(OrderedFloat<f64>, u64), ()>;
+
+        with_own_counter("a_counted_score_index_allocates_what_it_counts", || {
+            let mut seed = 0x2545_F491_4F6C_DD1Du64;
+            let mut random = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed >> 12
+            };
+            for len in [1_000usize, 10_000, 100_000] {
+                let mut ascending: Vec<u64> = (0..len as u64).collect();
+                let orders: [(&str, Vec<u64>); 4] = [
+                    ("ascending", ascending.clone()),
+                    ("descending", (0..len as u64).rev().collect()),
+                    ("random", (0..len).map(|_| random()).collect()),
+                    ("built whole", Vec::new()),
+                ];
+                for (order, keys) in orders {
+                    let whole = keys.is_empty();
+                    let keys = if whole {
+                        std::mem::take(&mut ascending)
+                    } else {
+                        keys
+                    };
+                    let (mut tree, counted) = allocated(|| {
+                        if whole {
+                            let sorted = keys.iter().map(|&k| (k as f64, id(k))).collect();
+                            let Ok(tree) = CountedTree::from_sorted(sorted) else {
+                                panic!("keys in order");
+                            };
+                            return tree;
+                        }
+                        let mut tree = CountedTree::default();
+                        for &k in &keys {
+                            let _ = tree.insert(k as f64, id(k));
+                        }
+                        tree
+                    });
+                    let (mut map, mapped) = allocated(|| {
+                        let key = |k: u64| ((OrderedFloat(k as f64), k), ());
+                        if whole {
+                            return keys.iter().map(|&k| key(k)).collect::<Map>();
+                        }
+                        let mut map = Map::new();
+                        for &k in &keys {
+                            map.extend([key(k)]);
+                        }
+                        map
+                    });
+                    let n = map.len();
+                    assert_eq!(tree.len(), n);
+                    assert_eq!(counted, tree.heap_bytes(), "{len}, {order}");
+                    let (_, freed) = allocated(|| {
+                        for &k in keys.iter().step_by(2) {
+                            assert!(tree.remove(k as f64, &id(k)).is_some());
+                        }
+                    });
+                    let (_, map_freed) = allocated(|| {
+                        for &k in keys.iter().step_by(2) {
+                            map.remove(&(OrderedFloat(k as f64), k));
+                        }
+                    });
+                    let half = (counted as isize + freed as isize) as usize;
+                    let map_half = (mapped as isize + map_freed as isize) as usize;
+                    assert_eq!(half, tree.heap_bytes(), "{len}, {order}, half gone");
+                    let per = |bytes: usize, n: usize| bytes as f64 / n as f64;
+                    let left = map.len();
+                    eprintln!(
+                        "{len} {order}: counted {:.1} B a member, BTreeMap {:.1}; \
+                         half gone: {:.1}, {:.1}",
+                        per(counted, n),
+                        per(mapped, n),
+                        per(half, left),
+                        per(map_half, left)
+                    );
+                    assert!(counted <= mapped, "{len}, {order}: {counted} > {mapped}");
+                    // Every node at least half full: a 520-byte leaf to 16
+                    // members, and the levels above.
+                    assert!(per(half, left) < 36.0, "{len}, {order}, half gone");
+                }
+            }
+        });
     }
 }

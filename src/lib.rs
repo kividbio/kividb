@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 // src/lib.rs
 //! The internals of the KiviDB server, a Redis-compatible in-memory database.
 //!
@@ -19,18 +20,28 @@ pub mod acl;
 pub mod aof;
 pub mod cluster;
 pub mod cmdstats;
+#[cfg(target_pointer_width = "64")]
+pub mod collection_table;
 pub mod command_gate;
 pub mod commands;
 pub mod compaction;
 pub mod config;
+mod counted_btree;
+pub mod cpus;
+pub mod deferred;
+pub mod element;
 pub mod eviction;
 pub mod expiry;
 pub mod field_expiry;
+pub mod geohash;
 pub mod give_back;
+pub mod hash_fields;
+pub mod json_tree;
 pub mod key_bytes;
 pub mod key_moves;
 pub mod latency;
 pub mod lazyfree;
+pub mod list_values;
 pub mod listen;
 #[cfg(feature = "lua")]
 mod lua_vm_blocking;
@@ -39,11 +50,16 @@ pub mod memory_use;
 pub mod monitor;
 pub mod node_tls;
 pub mod output_limits;
+pub mod packed_hash;
+pub mod packed_list;
+pub mod packed_set;
+pub mod packed_zset;
 pub mod pause;
 pub mod protected_mode;
 pub mod pubsub;
 pub mod redis_settings;
 pub mod replication;
+pub mod resize_background;
 pub mod resp;
 pub mod script_clock;
 pub mod server;
@@ -52,6 +68,7 @@ pub mod shutdown;
 pub mod sketch;
 pub mod slowlog;
 pub mod snapshot;
+pub mod sorted_set;
 pub mod stats;
 pub mod store;
 pub mod tag_locks;
@@ -66,6 +83,7 @@ pub mod wait_table;
 pub mod watch;
 pub mod write_gate;
 pub mod write_order;
+pub mod zset_table;
 use crate::replication::{ReplState, start_hub};
 pub mod client_registry;
 pub mod keyspace_events;
@@ -91,8 +109,8 @@ pub fn run_for_test(config: config::Config) {
     let cfg = std::sync::Arc::new(config);
     crate::RUNTIME_MAXMEMORY.store(cfg.maxmemory, std::sync::atomic::Ordering::Relaxed);
     // Only ever switched on here: the servers of one test process share it.
-    if cfg!(feature = "lua") && cfg.lua_parallel_scripts {
-        crate::tag_locks::set_enabled(true);
+    if cfg!(feature = "lua") && cfg.lua_parallel_scripts != config::ParallelScripts::No {
+        crate::tag_locks::set_mode(cfg.lua_parallel_scripts);
     }
     crate::eviction::configure(&cfg);
     crate::compaction::configure(&cfg);
@@ -123,10 +141,7 @@ async fn server_tokio(
     started_at: std::time::Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use parking_lot::RwLock;
-    use std::net::SocketAddr;
     use std::sync::Arc;
-    use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
 
     // Never `store::shard_by_slot()` here, even with `cluster_enabled`: the
     // switch is the whole process's, and the in-process servers of one test
@@ -144,7 +159,7 @@ async fn server_tokio(
     let ts_index = store::new_ts_index();
     let pubsub = pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
     // Unbounded: a bounded AOF queue drops durability records under load.
-    let (aof_tx, aof_rx) = mpsc::unbounded_channel();
+    let (aof_tx, aof_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
@@ -162,9 +177,12 @@ async fn server_tokio(
     );
     crate::compaction::spawn(Arc::clone(&store));
     crate::give_back::start();
+    // The runtime of `run_for_test`, two workers.
+    crate::give_back::hand_back_on_tokio_workers(2);
     let watch_registry = crate::watch::new_watch_registry();
     crate::watch::register_for(&store, &watch_registry);
     let client_registry = crate::client_registry::new_client_registry();
+    crate::client_registry::start_idle_sweep(&client_registry);
     let acl_store = acl::new_acl_store(&config.requirepass);
     let acl_log = acl::new_acl_log();
     acl_log.set_max_len(config.acllog_max_len);
@@ -202,6 +220,13 @@ async fn server_tokio(
             }
         }
     }
+    // Never together with `aclfile` (`Config::validate`).
+    if !config.users.is_empty()
+        && let Err(e) = acl::load_config_users(&config.users, &acl_store, &config.requirepass)
+    {
+        log_fatal!("Can't load {e}");
+        std::process::exit(1);
+    }
     // The AOF writer gets a dedicated single-thread runtime rather than a task on
     // the shared one. `rewrite_aof` quiesces by holding every shard lock and then
     // waits for the writer to perform the swap; if the writer were a task here,
@@ -210,7 +235,7 @@ async fn server_tokio(
     // server would hang holding all locks. A dedicated runtime makes that
     // impossible. (The io_uring path already does this for its own reasons.)
     let aof_writer = aof::start_aof_writer(aof_rx);
-    std::thread::spawn(move || {
+    crate::cpus::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -249,25 +274,15 @@ async fn server_tokio(
     );
     if let Some((host, port)) = config.replicaof_addr() {
         replica_starter.start(host, port);
-    } else if let Some(master_id) = cluster_state.my_master_id() {
-        // A cluster replica restarting: resume following its master.
-        let addr = cluster_state
-            .nodes
-            .read()
-            .get(&master_id)
-            .map(|m| (m.ip.clone(), m.client_port));
-        if let Some((ip, port)) = addr {
-            replica_starter.start(ip, port);
-        }
+    } else if cluster_state.my_master_id().is_some() {
+        // A cluster replica restarting: read-only, and following its master
+        // once the bus says it may (`ClusterState::first_sync_may_begin`).
+        replica_starter.repl_state.become_slave();
     }
 
-    let addr: SocketAddr = config.addr().parse()?;
-    // Port 0: no plaintext port, until `CONFIG SET port` opens one.
-    let listener = if addr.port() == 0 {
-        None
-    } else {
-        Some(TcpListener::bind(addr).await?)
-    };
+    // A socket at each address of `bind`. Port 0: no plaintext port, until
+    // `CONFIG SET port` opens one.
+    let opened = crate::listen::open_all(&config.bind_addrs()?, config.port)?;
 
     // Also with no TLS port: `CONFIG SET tls-port` opens one.
     #[cfg(feature = "tls")]
@@ -391,12 +406,11 @@ async fn server_tokio(
         });
     }
 
-    let mut listener = crate::listen::Listener::new(
-        listener,
-        addr,
+    let mut listener = crate::listen::Listeners::new(
+        opened,
         crate::listen::server_of(&config),
         crate::listen::Kind::Plain,
-    );
+    )?;
     loop {
         let (socket, peer_addr) = match listener.accept().await {
             Ok(v) => v,

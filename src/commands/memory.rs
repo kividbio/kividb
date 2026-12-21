@@ -6,8 +6,7 @@ use crate::read_lock;
 use crate::resp::write::*;
 use crate::store;
 use crate::store::ValueRef;
-use crate::types::{HashFields, HashInner, SortedSetInner, StreamInner, ZMember};
-use ordered_float::OrderedFloat;
+use crate::types::{HashFields, HashInner, ListValues, SortedSetInner, StreamInner};
 use parking_lot::RwLock;
 
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
@@ -84,10 +83,7 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let samples = match &cmd[3..] {
         [] => 5,
         [opt, count] if opt.eq_ignore_ascii_case(b"SAMPLES") => {
-            match std::str::from_utf8(count)
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-            {
+            match crate::commands::login::strict_integer(count) {
                 None => return Some(resp_error("ERR value is not an integer or out of range")),
                 Some(n) if n < 0 => return Some(resp_error("ERR syntax error")),
                 Some(0) => usize::MAX,
@@ -121,7 +117,18 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
         // key and the value, as the allocator rounds it. Redis's suite
         // holds it to that (at least the three, at most twice them or 64),
         // which a share of the table's entries does not fit.
-        ValueRef::String(b) => size_class(16 + key.len() + 2 + b.len() + 2),
+        // A long string an APPEND grew counts the room it keeps for the
+        // next appends too: memory it holds.
+        ValueRef::String(b) => size_class(16 + key.len() + 2 + b.len() + 2) + b.spare(),
+
+        // Chunks of packed elements are counted as allocated, room to spare
+        // included.
+        ValueRef::List(arc) if arc.read().is_packed() => {
+            let inner = arc.read();
+            entry()
+                + layout::arc_of::<RwLock<ListValues>>()
+                + inner.packed_bytes().unwrap_or_default()
+        }
 
         ValueRef::List(arc) => {
             let inner = arc.read();
@@ -148,39 +155,28 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
 
         ValueRef::Set(arc) => {
-            let inner = arc.read();
-            // The table's one allocation is known from its buckets; each
-            // member is a block of its own, sampled as Redis samples them:
-            // the first members the table holds, which are in no order of
-            // their own. Spreading the sample over the table walked all of
-            // it, as a hash table's iterator skips ahead one bucket at a time.
-            let members = layout::sampled(inner.len(), samples, || {
-                inner.iter().map(|m| layout::arc_slice(m.len()))
-            });
-            entry() + layout::arc_of::<RwLock<MemberSet>>() + inner.allocation_size() + members
+            // Exact in every form, and in O(1), whatever SAMPLES says: an
+            // array of integers or a block of members (#297) is one
+            // allocation, counted as allocated, room to spare included; the
+            // table (#764) counts its groups and its members' entries as it
+            // makes them, at their pool class's size.
+            entry() + layout::arc_of::<RwLock<MemberSet>>() + arc.read().allocation_size()
         }
 
         ValueRef::SortedSet(arc) => {
             let inner = arc.read();
-            // Each member is one block, held by both indexes. One whose score
-            // was changed has two: the member map keeps the block it had and
-            // the score index takes the command's, so the map's is then held
-            // by the map alone. Sampled as a set's members are.
-            let members = layout::sampled(inner.members.len(), samples, || {
-                inner.members.keys().map(|m| {
-                    let block = layout::arc_slice(m.len());
-                    if std::sync::Arc::strong_count(m) == 1 {
-                        2 * block
-                    } else {
-                        block
-                    }
-                })
-            });
-            entry()
-                + layout::arc_of::<RwLock<SortedSetInner>>()
-                + layout::std_hash_map::<ZMember, f64>(inner.members.capacity())
-                + layout::score_index::<(OrderedFloat<f64>, ZMember)>(inner.by_score.len())
-                + members
+            if let Some(block) = inner.packed_bytes() {
+                // A block of entries (#297) is one allocation, counted as
+                // allocated, room to spare included.
+                entry() + layout::arc_of::<RwLock<SortedSetInner>>() + block
+            } else {
+                // In O(1), whatever SAMPLES says: the table (#875) counts its
+                // groups and its members' entries (score and bytes, one
+                // pool block each) as it makes them, and the index of
+                // their order its nodes (`CountedOrder::heap_bytes`).
+                let _ = samples;
+                entry() + layout::arc_of::<RwLock<SortedSetInner>>() + inner.allocation_size()
+            }
         }
 
         ValueRef::Stream(arc) => {
@@ -191,8 +187,9 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
 
         ValueRef::Json(arc) => {
-            let s = arc.read().to_string();
-            key_overhead + s.len() + 64
+            entry()
+                + layout::arc_of::<RwLock<crate::json_tree::Value>>()
+                + crate::commands::json::allocated_heap(&arc.read())
         }
 
         ValueRef::TimeSeries(arc) => {
@@ -207,9 +204,17 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
             let elements = layout::sampled(inner.entries.len(), samples, || {
                 inner.entries.iter().map(|(name, entry)| {
                     crate::key_bytes::KeyBytes::heap_bytes_of(name.as_bytes())
-                        + entry.vector.heap_bytes()
+                        + entry.vector.as_ref().map_or(0, |v| v.heap_bytes())
                         + entry.attrs.as_ref().map_or(0, |a| a.len())
                 })
+            });
+            // The graph, once the set has one: f32 vectors and links, and
+            // each name twice more (the name's heap bytes, sampled).
+            let graph = inner.graph.get().map_or(0, |graph| {
+                let names = layout::sampled(inner.entries.len(), samples, || {
+                    inner.entries.keys().map(|name| name.as_bytes().len())
+                });
+                graph.bytes(names)
             });
             entry()
                 + layout::arc_of::<RwLock<crate::types::VectorSetInner>>()
@@ -217,6 +222,7 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
                     inner.entries.capacity(),
                 )
                 + elements
+                + graph
         }
 
         ValueRef::Array(arc) => {
@@ -256,7 +262,7 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
             // the key of `expiries`, and the hash is on the list of hashes
             // whose fields expire (`field_expiry`): one entry for the hash.
             let names = layout::sampled(expiring, samples, || {
-                inner.expiries.keys().map(String::capacity)
+                inner.expiries.keys().map(|name| name.len())
             });
             let watched = if expiring == 0 {
                 0
@@ -266,7 +272,30 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
             entry()
                 + layout::arc_of::<RwLock<HashInner>>()
                 + layout::hash_fields(&inner.fields, samples)
-                + layout::std_hash_map::<String, crate::types::FieldDeadline>(
+                + layout::std_hash_map::<Box<[u8]>, crate::types::FieldDeadline>(
+                    inner.expiries.capacity(),
+                )
+                + names
+                + watched
+        }
+        // A set with member TTLs: its members as a plain set's, and as for a
+        // hash's fields, a second copy of the name of each member with a
+        // deadline, and one entry on the list `field_expiry` watches.
+        ValueRef::SetEx(arc) => {
+            let inner = arc.read();
+            let expiring = inner.expiries.len();
+            let names = layout::sampled(expiring, samples, || {
+                inner.expiries.keys().map(|name| name.len())
+            });
+            let watched = if expiring == 0 {
+                0
+            } else {
+                crate::field_expiry::watch_entry_size(key)
+            };
+            entry()
+                + layout::arc_of::<RwLock<crate::types::SetInner>>()
+                + inner.members.allocation_size()
+                + layout::std_hash_map::<Box<[u8]>, crate::types::FieldDeadline>(
                     inner.expiries.capacity(),
                 )
                 + names
@@ -625,6 +654,8 @@ pub(crate) fn purge_allocator() {
 
 fn memory_purge() -> Vec<u8> {
     purge_allocator();
+    // mimalloc (the builds with Lua): every worker's heap (`give_back`).
+    crate::give_back::hand_back_everywhere();
     resp_simple("OK")
 }
 

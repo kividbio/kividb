@@ -60,6 +60,43 @@ pub fn applying_stream(ctx: &crate::commands::ctx::Ctx) -> bool {
     ctx.apply_replication || crate::expiry::replaying()
 }
 
+/// An integer argument of a command that writes, as Redis reads one
+/// (`string2ll`): digits with a `-` before them at most, no `+`, no leading
+/// zero, no space. From a master's stream or the AOF (`stream`) `+5`, `007`
+/// and `-0` are numbers too, so that a record that is there is applied as it
+/// is.
+#[inline]
+pub fn integer_arg(raw: &[u8], stream: bool) -> Option<i64> {
+    if stream {
+        std::str::from_utf8(raw).ok()?.parse().ok()
+    } else {
+        crate::commands::login::strict_integer(raw)
+    }
+}
+
+/// [`integer_arg`] for a number our own records may write past `i64::MAX`
+/// (a delivery count, a limit, an entries count): from a stream or the AOF
+/// anything from `i64::MIN` to `u64::MAX`; from a client a `long long`.
+#[inline]
+pub fn integer_arg_wide(raw: &[u8], stream: bool) -> Option<i128> {
+    if stream {
+        std::str::from_utf8(raw)
+            .ok()?
+            .parse::<i128>()
+            .ok()
+            .filter(|n| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(n))
+    } else {
+        crate::commands::login::strict_integer(raw).map(i128::from)
+    }
+}
+
+/// A database number as Redis's `getIntFromObjectOrReply` reads it: an
+/// integer, and one that fits 32 bits. See [`integer_arg`] for `stream`.
+#[inline]
+pub fn db_index_arg(raw: &[u8], stream: bool) -> Option<i64> {
+    integer_arg(raw, stream).filter(|n| i32::try_from(*n).is_ok())
+}
+
 /// The deadline, in Unix milliseconds, of the time `n` a command gave a key,
 /// checked as Redis's `getExpireMillisecondsOrReply` and
 /// `expireGenericCommand` check it: past `i64::MAX` milliseconds,
@@ -110,6 +147,9 @@ pub fn deadline_ms_of(
 /// looked at. From a stream, up to `u64::MAX`, which 1.2.0 wrote.
 #[inline]
 pub fn time_arg_of(arg: &[u8], lenient: bool) -> Result<i128, &'static str> {
+    if !lenient && crate::commands::login::strict_integer(arg).is_none() {
+        return Err(ERR_VALUE_NOT_INTEGER);
+    }
     match parse_bytes_as_i128(arg) {
         Some(n) if i64::try_from(n).is_ok() => Ok(n),
         Some(n) if lenient && (0..=u64::MAX as i128).contains(&n) => Ok(n),
@@ -352,7 +392,7 @@ impl ExpireCursor {
 /// the server was killed. Each rests 100 ms between cycles when it is not
 /// behind, so the threads cost next to nothing when there is little to do.
 fn expiry_threads() -> usize {
-    std::thread::available_parallelism()
+    crate::cpus::available_parallelism()
         .map(|n| n.get() / 4)
         .unwrap_or(1)
         .max(1)
@@ -391,6 +431,39 @@ pub fn active_expire_cycle(
     cursor: &mut ExpireCursor,
     target: Option<&crate::expiry::Target>,
 ) -> bool {
+    let started = std::time::Instant::now();
+    let mut tally = CycleTally::default();
+    let behind = expire_cycle(store, index_store, cursor, target, &mut tally);
+    // For `INFO`: once a cycle, never by a command.
+    if tally.ran {
+        crate::stats::note_expire_cycle(
+            started.elapsed().as_micros() as u64,
+            tally.capped,
+            tally.seen,
+            tally.due,
+        );
+    }
+    behind
+}
+
+/// What one [`active_expire_cycle`] did, for `INFO`: whether it looked at
+/// any shard, whether its time ran out, the keys it looked at and those
+/// past their time.
+#[derive(Default)]
+struct CycleTally {
+    ran: bool,
+    capped: bool,
+    seen: usize,
+    due: usize,
+}
+
+fn expire_cycle(
+    store: &Store,
+    index_store: &IndexStore,
+    cursor: &mut ExpireCursor,
+    target: Option<&crate::expiry::Target>,
+    tally: &mut CycleTally,
+) -> bool {
     // A replica expires nothing itself: its master's `DEL`s say what has
     // gone (see `expiry`). Its clients are told a key past its time is not
     // there all the same. Unless its master sends no `DEL`s (before 1.1.3).
@@ -407,10 +480,9 @@ pub fn active_expire_cycle(
     if shards == 0 {
         return false;
     }
+    tally.ran = true;
     let started = std::time::Instant::now();
     let mut visited = 0usize;
-    // Keys looked at, and of them those past their time.
-    let (mut seen, mut due_total) = (0usize, 0usize);
     let behind = stale;
     while visited < shards {
         if cursor.db >= store.len() {
@@ -443,12 +515,13 @@ pub fn active_expire_cycle(
             // the thread spent its time copying and deleted 5,000 a second.
             loop {
                 let (looked, due) = expire_pass(store, index_store, db, shard, now, told);
-                seen += looked;
-                due_total += due;
+                tally.seen += looked;
+                tally.due += due;
                 if started.elapsed() >= ACTIVE_EXPIRE_BUDGET {
                     // This shard is gone through again next time: what is
                     // left of it, and what has come due since.
-                    return behind(seen, due_total);
+                    tally.capped = true;
+                    return behind(tally.seen, tally.due);
                 }
                 if due < ACTIVE_EXPIRE_BATCH {
                     break;
@@ -458,7 +531,8 @@ pub fn active_expire_cycle(
         cursor.shard += 1;
         visited += 1;
         if visited.is_multiple_of(64) && started.elapsed() >= ACTIVE_EXPIRE_BUDGET {
-            return visited < shards && behind(seen, due_total);
+            tally.capped = visited < shards;
+            return visited < shards && behind(tally.seen, tally.due);
         }
     }
     false
@@ -722,7 +796,7 @@ pub fn spawn_active_expire_task(
         // The first thread also reports the latency event and sweeps the
         // hash fields' times.
         let latency = (part == 0).then(|| latency.clone());
-        std::thread::spawn(move || {
+        crate::cpus::spawn(move || {
             let mut cursor = ExpireCursor::part(part, parts);
             let target = crate::expiry::of(&store);
             // Every 100 ms, as Redis's `hz 10`; straight after a cycle that
@@ -732,7 +806,15 @@ pub fn spawn_active_expire_task(
             let mut wait = Duration::from_millis(100);
             let mut shrunk_at = std::time::Instant::now();
             loop {
-                std::thread::sleep(wait);
+                // The first thread also finishes the resizes of large sets
+                // that their writes left part-way (#764), in the time it
+                // would sleep, whatever stops the expiry below: a replica's
+                // and a paused server's sets resize too.
+                if part == 0 {
+                    sleep_finishing_resizes(wait);
+                } else {
+                    std::thread::sleep(wait);
+                }
                 // Nothing expires while writes are paused, as in Redis: the
                 // keys and fields that come due meanwhile go once the pause
                 // is over. Nor while a dataset is being loaded: the load
@@ -773,6 +855,42 @@ pub fn spawn_active_expire_task(
                 crate::field_expiry::sweep(&store, &index_store);
             }
         });
+    }
+}
+
+/// Of each [`RESIZE_SLICE`] of an expiry thread's sleep, the time it works
+/// on the large sets and hashes handed to the background
+/// (`member_set::after_write`, `hash_fields::after_write`).
+const RESIZE_WORK: Duration = Duration::from_millis(1);
+const RESIZE_SLICE: Duration = Duration::from_millis(2);
+/// How often an expiry thread with nothing to resize looks again.
+const RESIZE_IDLE_SLICE: Duration = Duration::from_millis(10);
+
+/// Sleep for `wait`, working on the large sets' and hashes' resizes
+/// meanwhile, if any are waiting: [`RESIZE_WORK`] of every
+/// [`RESIZE_SLICE`], a step at a time under each one's lock
+/// (`resize_background::step_background`), so that no writer waits on it
+/// for longer than a step, and the thread gets back to expiring when it
+/// would have.
+fn sleep_finishing_resizes(wait: Duration) {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return;
+        }
+        if !crate::resize_background::background_pending() {
+            // In slices, so that a set handed over meanwhile is worked on
+            // within one, not after the whole wait.
+            std::thread::sleep(RESIZE_IDLE_SLICE.min(until - now));
+            continue;
+        }
+        crate::resize_background::step_background(RESIZE_WORK);
+        let now = std::time::Instant::now();
+        if now >= until {
+            return;
+        }
+        std::thread::sleep((RESIZE_SLICE - RESIZE_WORK).min(until - now));
     }
 }
 
@@ -1023,18 +1141,27 @@ pub fn delete_key(store: &Store, db: usize, key: &(impl AsRef<[u8]> + ?Sized)) -
     take_key(store, db, key).is_some()
 }
 
-/// [`delete_key`], saying about how much memory the key took: what
-/// deleting it gives back, or leaves to a snapshot that still holds it
-/// (`store::Taken::footprint`). For eviction to see that it gets anywhere.
-pub fn delete_key_sized(
+/// [`delete_key`] for eviction, handing back the key's entry, for eviction
+/// to say about how much memory it took (`store::Taken::footprint`) and
+/// then free it, or leave it to a snapshot that still holds it, with the
+/// shard unlocked; and what `held` made of the entry while the shard was
+/// still held, before any other thread could find the key gone. `key` is
+/// taken only if it is still the entry eviction chose (`id`), not kept out
+/// of eviction, and under a `volatile-*` policy (`volatile`) still has a
+/// time to live (`ShardMap::remove_chosen`). None if it is gone or is not.
+pub fn take_chosen_entry<R>(
     store: &Store,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
-) -> Option<usize> {
+    id: usize,
+    volatile: bool,
+    held: impl FnOnce(&store::Taken) -> R,
+) -> Option<(store::Taken, R)> {
     let value_shard = store::get_shard(&store[db], key);
-    let removed = write_lock!(value_shard).remove(key)?;
-    // Freed (or left to what holds it) with the shard unlocked.
-    Some(removed.footprint())
+    let mut map = write_lock!(value_shard);
+    let taken = map.remove_chosen(key, id, volatile)?;
+    let made = held(&taken);
+    Some((taken, made))
 }
 
 /// [`delete_key`], handing back the value, for `UNLINK` to free: after the
@@ -1250,12 +1377,12 @@ pub fn parse_mpop(
     cmd: &[&[u8]],
     at: usize,
     words: [&str; 2],
+    stream: bool,
 ) -> Result<(usize, bool, usize), Vec<u8>> {
     use crate::resp::write::resp_error;
     let num_keys =
         cmd.get(at)
-            .and_then(|raw| std::str::from_utf8(raw).ok())
-            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|raw| integer_arg(raw, stream))
             .filter(|n| *n > 0)
             .ok_or_else(|| resp_error("ERR numkeys should be greater than 0"))? as usize;
     let which = at + 1 + num_keys;
@@ -1271,9 +1398,7 @@ pub fn parse_mpop(
     };
     let count = match &cmd[which + 1..] {
         [] => 1,
-        [option, n] if option.eq_ignore_ascii_case(b"COUNT") => std::str::from_utf8(n)
-            .ok()
-            .and_then(|s| s.parse::<i64>().ok())
+        [option, n] if option.eq_ignore_ascii_case(b"COUNT") => integer_arg(n, stream)
             .filter(|n| *n > 0)
             .ok_or_else(|| resp_error("ERR count should be greater than 0"))?
             as usize,
@@ -1311,6 +1436,53 @@ pub fn scan_position(element: &[u8]) -> u64 {
     HASHER.hash_one(element) >> (64 - SCAN_POSITION_BITS)
 }
 
+/// `elements` as they come, each one's first cache line at `addr` asked for
+/// `SCAN_AHEAD` elements before it is handed out.
+///
+/// A scan reads every element of a large collection on every page to find
+/// its position, and the elements are each in an allocation of their own:
+/// one cache miss after another, nearly all of a page's time. Asked for
+/// ahead, the misses overlap.
+pub fn prefetched<I: Iterator>(
+    elements: I,
+    addr: impl Fn(&I::Item) -> *const u8,
+) -> impl Iterator<Item = I::Item> {
+    const SCAN_AHEAD: usize = 16;
+    let mut ahead = std::collections::VecDeque::with_capacity(SCAN_AHEAD);
+    let mut elements = elements.fuse();
+    std::iter::from_fn(move || {
+        while ahead.len() < SCAN_AHEAD {
+            let Some(element) = elements.next() else {
+                break;
+            };
+            prefetch_line(addr(&element));
+            ahead.push_back(element);
+        }
+        ahead.pop_front()
+    })
+}
+
+/// Ask for the cache line at `at`. A hint: nothing is read.
+#[inline(always)]
+fn prefetch_line(at: *const u8) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: a prefetch reads nothing and faults on nothing.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(at as *const i8, std::arch::x86_64::_MM_HINT_T0)
+    };
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{0}]",
+            in(reg) at,
+            options(nostack, readonly, preserves_flags)
+        )
+    };
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = at;
+}
+
 /// The next page of a scan of a collection of `len` elements: the elements
 /// from `cursor` on, as many as `count` asks for, and the cursor to go on
 /// from — zero when that was the last page.
@@ -1327,10 +1499,44 @@ pub fn scan_page<T>(
     pages: usize,
 ) -> (Vec<T>, u64) {
     let want = count.max(len / pages.max(1)).max(1);
-    let mut ahead: Vec<(u64, T)> = elements
-        .filter(|(position, _)| *position >= cursor)
-        .collect();
-    if ahead.len() <= want {
+    // Only the lowest `want + 1` positions from `cursor` on decide the page,
+    // so only about twice that many elements are kept: when the room fills,
+    // it is cut back to the lowest `want + 1` and what lies past them is
+    // dropped. Collecting every element ahead of the cursor instead made each
+    // call write a vector the size of the collection: once a set's member
+    // became the three-way `Member` of the packed sets (#872), three times
+    // the bytes of the reference it was, a scan of a 200,000-member set took
+    // four and a half times as long.
+    let mut room = want.saturating_mul(2).max(64);
+    let mut ahead: Vec<(u64, T)> = Vec::with_capacity(room.min(len));
+    // Every position past `limit` lies past the page.
+    let mut limit = u64::MAX;
+    let mut dropped = false;
+    for (position, element) in elements {
+        if position < cursor {
+            continue;
+        }
+        if position > limit {
+            dropped = true;
+            continue;
+        }
+        ahead.push((position, element));
+        if ahead.len() >= room {
+            // The page ends at or before the `want`-th lowest position seen so
+            // far (counting from 0), and takes whatever is at that position
+            // only when it takes nothing else: so nothing past it is wanted,
+            // now or after any element still to come.
+            ahead.select_nth_unstable_by_key(want, |(position, _)| *position);
+            limit = ahead[want].0;
+            let before = ahead.len();
+            ahead.retain(|(position, _)| *position <= limit);
+            dropped |= ahead.len() < before;
+            // (Many elements at one position, a hash collision, could keep it
+            // full: room to go on.)
+            room = room.max(ahead.len().saturating_mul(2));
+        }
+    }
+    if ahead.len() <= want && !dropped {
         return (ahead.into_iter().map(|(_, element)| element).collect(), 0);
     }
     // The page ends before the position of the first element left out: so
@@ -1344,7 +1550,8 @@ pub fn scan_page<T>(
         // (Every one of them at a single position: take that position whole.)
         boundary += 1;
     }
-    let more = ahead.iter().any(|(position, _)| *position >= boundary);
+    // What was dropped lies past `limit`, so past the page.
+    let more = dropped || ahead.iter().any(|(position, _)| *position >= boundary);
     (
         ahead
             .into_iter()
@@ -1368,25 +1575,75 @@ pub struct ScanOptions {
     pub no_scores: bool,
 }
 
-/// The cursor and the options of a scan command, from `cmd[at..]`.
-/// `extra` names the options this command takes besides `MATCH` and `COUNT`.
-pub fn scan_arguments(
-    cmd: &[&[u8]],
-    at: usize,
-    extra: &[&str],
-) -> Result<(u64, ScanOptions), Vec<u8>> {
+/// The cursor of a scan command, at `cmd[at]`.
+///
+/// Redis reads the cursor first, then looks the key up (a missing key is an
+/// empty scan, a key of another type is `WRONGTYPE`), and only then reads the
+/// options: so the `*SCAN` commands that take a key call this, look the key
+/// up, and call `scan_options` once the key is a collection of theirs.
+pub fn scan_cursor(cmd: &[&[u8]], at: usize) -> Result<u64, Vec<u8>> {
+    cmd.get(at)
+        .and_then(|raw| cursor_of(raw))
+        .ok_or_else(|| crate::resp::write::resp_error("ERR invalid cursor"))
+}
+
+/// A cursor as Redis's `string2ull` reads one: an integer in its strict form
+/// that is not negative, or else what `strtoull` takes: leading white space,
+/// a sign that may be `+` or `-`, digits, and nothing after them. A `-` takes
+/// the number the other way round in 64 bits, as `strtoull` does; one past 64
+/// bits is no cursor.
+fn cursor_of(raw: &[u8]) -> Option<u64> {
+    if let Some(n) = crate::commands::login::strict_integer(raw) {
+        return u64::try_from(n).ok();
+    }
+    let mut at = 0;
+    while raw
+        .get(at)
+        .is_some_and(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+    {
+        at += 1;
+    }
+    let negative = raw.get(at) == Some(&b'-');
+    if matches!(raw.get(at), Some(b'-' | b'+')) {
+        at += 1;
+    }
+    let digits = &raw[at..];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    })
+}
+
+/// A `COUNT` as Redis reads a 64-bit integer: no sign but `-`, no spaces, no
+/// leading zeros, no `-0`.
+fn count_integer(raw: &[u8]) -> Option<i64> {
+    let digits = raw.strip_prefix(b"-").unwrap_or(raw);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if digits[0] == b'0' && (digits.len() > 1 || raw.len() > 1) {
+        return None;
+    }
+    std::str::from_utf8(raw).ok()?.parse().ok()
+}
+
+/// `[MATCH pattern] [COUNT count]` and whatever else a scan command takes,
+/// from `cmd[from..]`, read in order as Redis does: the first fault is the
+/// one reported. `extra` names the options this command takes besides
+/// `MATCH` and `COUNT`.
+pub fn scan_options(cmd: &[&[u8]], from: usize, extra: &[&str]) -> Result<ScanOptions, Vec<u8>> {
     use crate::resp::write::resp_error;
     let syntax = || resp_error("ERR syntax error");
-    let cursor = cmd
-        .get(at)
-        .and_then(|raw| parse_utf8(raw))
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| resp_error("ERR invalid cursor"))?;
     let mut options = ScanOptions {
         count: 10,
         ..Default::default()
     };
-    let mut i = at + 1;
+    let mut i = from;
     while i < cmd.len() {
         let word = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
         let value = cmd.get(i + 1);
@@ -1396,7 +1653,7 @@ pub fn scan_arguments(
                 i += 2;
             }
             ("COUNT", Some(count)) => {
-                options.count = match parse_utf8(count).and_then(|s| s.parse::<i64>().ok()) {
+                options.count = match count_integer(count) {
                     Some(n) if n >= 1 => n as usize,
                     Some(_) => return Err(syntax()),
                     None => return Err(resp_error("ERR value is not an integer or out of range")),
@@ -1411,6 +1668,9 @@ pub fn scan_arguments(
                 options.no_values = true;
                 i += 1;
             }
+            ("NOVALUES", _) => {
+                return Err(resp_error("ERR NOVALUES option can only be used in HSCAN"));
+            }
             ("NOSCORES", _) if extra.contains(&"NOSCORES") => {
                 options.no_scores = true;
                 i += 1;
@@ -1418,7 +1678,17 @@ pub fn scan_arguments(
             _ => return Err(syntax()),
         }
     }
-    Ok((cursor, options))
+    Ok(options)
+}
+
+/// The cursor and the options of a scan command, from `cmd[at..]`.
+pub fn scan_arguments(
+    cmd: &[&[u8]],
+    at: usize,
+    extra: &[&str],
+) -> Result<(u64, ScanOptions), Vec<u8>> {
+    let cursor = scan_cursor(cmd, at)?;
+    Ok((cursor, scan_options(cmd, at + 1, extra)?))
 }
 
 #[cfg(test)]
@@ -1487,6 +1757,82 @@ mod scan_tests {
         }
     }
 
+    /// The page as it was found before the room was bounded: every element
+    /// from `cursor` on collected, then the `want`-th lowest position chosen.
+    fn page_by_collecting_all(
+        elements: &[(u64, u32)],
+        cursor: u64,
+        want: usize,
+    ) -> (Vec<u32>, u64) {
+        let mut ahead: Vec<(u64, u32)> = elements
+            .iter()
+            .copied()
+            .filter(|(p, _)| *p >= cursor)
+            .collect();
+        if ahead.len() <= want {
+            let mut all: Vec<u32> = ahead.into_iter().map(|(_, e)| e).collect();
+            all.sort_unstable();
+            return (all, 0);
+        }
+        ahead.sort_unstable();
+        let mut boundary = ahead[want].0;
+        if ahead[..want].iter().all(|(p, _)| *p == boundary) {
+            boundary += 1;
+        }
+        let more = ahead.iter().any(|(p, _)| *p >= boundary);
+        let mut page: Vec<u32> = ahead
+            .into_iter()
+            .filter(|(p, _)| *p < boundary)
+            .map(|(_, e)| e)
+            .collect();
+        page.sort_unstable();
+        (page, if more { boundary } else { 0 })
+    }
+
+    #[test]
+    fn a_bounded_room_finds_the_same_pages() {
+        // Positions drawn from a small range, so that many elements share
+        // one (collisions), and from the full range; pages small and large
+        // against the room's floor of 64.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (n, spread) in [
+            (0usize, 1u64 << 48),
+            (1, 1 << 48),
+            (500, 7),
+            (500, 40),
+            (3000, 1 << 48),
+            (5000, 300),
+            (20_000, 1 << 48),
+        ] {
+            let elements: Vec<(u64, u32)> = (0..n as u32).map(|e| (next() % spread, e)).collect();
+            for count in [1usize, 10, 31, 64, 100, 1000, 100_000] {
+                let mut cursor = 0;
+                loop {
+                    let (mut page, more) =
+                        scan_page(elements.iter().copied(), cursor, count, n, 1024);
+                    page.sort_unstable();
+                    let want = count.max(n / 1024).max(1);
+                    let expected = page_by_collecting_all(&elements, cursor, want);
+                    assert_eq!(
+                        (page, more),
+                        expected,
+                        "n {n} spread {spread} count {count} cursor {cursor}"
+                    );
+                    if more == 0 {
+                        break;
+                    }
+                    cursor = more;
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_page_is_not_smaller_than_a_scan_in_a_thousand_calls_needs() {
         let set: Vec<u32> = (0..100_000).collect();
@@ -1503,10 +1849,6 @@ mod scan_tests {
         assert_eq!((page, next), (vec!['a', 'b'], 0));
     }
 }
-
-// The escape of names that are not text lives in `key_bytes` (`text_of`,
-// `bytes_of`): keys use it too, wherever something keeps them as text.
-pub use crate::key_bytes::{bytes_of as name_to_bytes, text_of as name_from_bytes};
 
 #[cfg(test)]
 mod whole_score_tests {

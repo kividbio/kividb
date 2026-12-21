@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // Integration tests for Sorted Set (ZSET) commands.
 // Each test gets its own server on a fresh random port — fully isolated,
 // runs in parallel with other test files.
@@ -849,6 +850,109 @@ fn test_zremrangebylex() {
     let r = c.cmds(&["ZRANGE", "z", "0", "-1"]);
     let m: Vec<&str> = r.as_array().iter().map(|v| v.as_str()).collect();
     assert_eq!(m, vec!["a", "d"]);
+}
+
+/// ZREMRANGEBYLEX on sets of one score past a block (the index) and in one,
+/// binary members among them: every bound form, empty and inverted ranges,
+/// each reply and what is left against a model; the key goes when the set
+/// empties. A set of mixed scores keeps the member-by-member reply.
+#[test]
+fn test_zremrangebylex_one_score_sets() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    for (key, n) in [("big", 400usize), ("small", 60)] {
+        let mut model = std::collections::BTreeSet::new();
+        for i in 0..n {
+            let mut member = format!("m{i:04}").into_bytes();
+            match i % 5 {
+                0 => member.insert(1, 0),
+                1 => member.push(0xff),
+                2 => member[0] = 0x80,
+                _ => {}
+            }
+            assert_eq!(c.cmd(&[b"ZADD", key.as_bytes(), b"3", &member]).as_int(), 1);
+            model.insert(member);
+        }
+        let ranges: &[(&[u8], &[u8])] = &[
+            (b"(m0010", b"(m0011"),
+            (b"[m0300", b"[m0100"),
+            (b"+", b"+"),
+            (b"-", b"-"),
+            (b"+", b"-"),
+            (b"[m0010", b"[m0010"),
+            (b"(m0010", b"[m0040"),
+            (b"[m0040", b"(m0090"),
+            (b"-", b"(m0005"),
+            (b"(m0200", b"+"),
+            (b"[\x80", b"(\x81"),
+            (b"[m\x00", b"[m\x01"),
+            (b"[m0050\xff", b"[m0060\xff"),
+            (b"[", b"(m0003"),
+            (b"-", b"+"),
+        ];
+        for &(min, max) in ranges {
+            let in_range = |m: &Vec<u8>| {
+                let above = match min {
+                    b"-" => true,
+                    b"+" => false,
+                    [b'[', rest @ ..] => m.as_slice() >= rest,
+                    [b'(', rest @ ..] => m.as_slice() > rest,
+                    _ => unreachable!(),
+                };
+                let below = match max {
+                    b"+" => true,
+                    b"-" => false,
+                    [b'[', rest @ ..] => m.as_slice() <= rest,
+                    [b'(', rest @ ..] => m.as_slice() < rest,
+                    _ => unreachable!(),
+                };
+                above && below
+            };
+            let want = model.iter().filter(|m| in_range(m)).count() as i64;
+            model.retain(|m| !in_range(m));
+            let what = format!(
+                "{key} {} {}",
+                String::from_utf8_lossy(min),
+                String::from_utf8_lossy(max)
+            );
+            assert_eq!(
+                c.cmd(&[b"ZREMRANGEBYLEX", key.as_bytes(), min, max])
+                    .as_int(),
+                want,
+                "{what}"
+            );
+            let left: Vec<Vec<u8>> = c
+                .cmds(&["ZRANGE", key, "0", "-1"])
+                .as_array()
+                .iter()
+                .map(|v| match v {
+                    RespValue::Bulk(b) => b.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(left, model.iter().cloned().collect::<Vec<_>>(), "{what}");
+        }
+        assert_eq!(c.cmds(&["EXISTS", key]).as_int(), 0, "{key} emptied");
+    }
+
+    // Bounds that are not lex bounds, whatever the key.
+    assert!(c.cmds(&["ZREMRANGEBYLEX", "big", "a", "+"]).is_error());
+    assert!(c.cmds(&["ZREMRANGEBYLEX", "nokey", "-", "b"]).is_error());
+    assert_eq!(c.cmds(&["ZREMRANGEBYLEX", "nokey", "-", "+"]).as_int(), 0);
+
+    // Mixed scores: each member compared with the bounds, as Redis does.
+    for i in 0..200 {
+        let score = (i % 3).to_string();
+        c.cmds(&["ZADD", "mixed", &score, &format!("x{i:03}")]);
+    }
+    assert_eq!(
+        c.cmds(&["ZREMRANGEBYLEX", "mixed", "[x050", "(x100"])
+            .as_int(),
+        50
+    );
+    assert_eq!(c.cmds(&["ZCARD", "mixed"]).as_int(), 150);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1771,6 +1875,43 @@ fn assert_zset_holds(c: &mut Conn, key: &str, want: &[(f64, String)], gone: &[St
     }
 }
 
+/// The scores of the bound grids: infinite, signed zeros, the largest
+/// finite scores.
+const GRID_SCORES: [f64; 10] = [
+    f64::NEG_INFINITY,
+    -f64::MAX,
+    -2.0,
+    -1.0,
+    -0.0,
+    0.0,
+    1.0,
+    2.0,
+    f64::MAX,
+    f64::INFINITY,
+];
+
+/// The ends of the bound grids, open and closed, at those scores and
+/// between them.
+const GRID_ENDS: [&str; 17] = [
+    "-inf",
+    "(-inf",
+    "-1.7976931348623157e308",
+    "(-1.7976931348623157e308",
+    "-1",
+    "(-1",
+    "-0",
+    "(-0",
+    "0",
+    "(0",
+    "0.5",
+    "1",
+    "(1",
+    "1.7976931348623157e308",
+    "(1.7976931348623157e308",
+    "+inf",
+    "(+inf",
+];
+
 /// ZCOUNT and ZREMRANGEBYSCORE agree with a full scan for every pair of a
 /// set of bounds: open and closed, infinite, signed zeros, the largest
 /// finite scores, several members to a score.
@@ -1779,43 +1920,14 @@ fn zcount_and_zremrangebyscore_match_a_full_scan_at_every_bound() {
     let port = free_port();
     start_server(port);
     let mut c = Conn::connect(port);
-    let scores = [
-        f64::NEG_INFINITY,
-        -f64::MAX,
-        -2.0,
-        -1.0,
-        -0.0,
-        0.0,
-        1.0,
-        2.0,
-        f64::MAX,
-        f64::INFINITY,
-    ];
+    let scores = GRID_SCORES;
     let mut all: Vec<(f64, String)> = Vec::new();
     for (i, score) in scores.iter().enumerate() {
         for which in ["a", "b", "c"] {
             all.push((*score, format!("{which}{i}")));
         }
     }
-    let ends = [
-        "-inf",
-        "(-inf",
-        "-1.7976931348623157e308",
-        "(-1.7976931348623157e308",
-        "-1",
-        "(-1",
-        "-0",
-        "(-0",
-        "0",
-        "(0",
-        "0.5",
-        "1",
-        "(1",
-        "1.7976931348623157e308",
-        "(1.7976931348623157e308",
-        "+inf",
-        "(+inf",
-    ];
+    let ends = GRID_ENDS;
     load_zset(&mut c, "src", &all);
     assert_eq!(
         c.cmds(&["ZCOUNT", "src", "-inf", "+inf"]).as_int(),
@@ -1842,6 +1954,48 @@ fn zcount_and_zremrangebyscore_match_a_full_scan_at_every_bound() {
             assert_zset_holds(&mut c, "z", &outside, &removed);
         }
     }
+}
+
+/// ZCOUNT at the same bounds in a block and in the large form: 40 members
+/// to a score (runs of a score across the large form's leaves of 32),
+/// counted at 120 members and again past the block's 128.
+#[test]
+fn zcount_matches_a_full_scan_at_every_bound_in_the_large_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    // A member to each score at a time: the first 120 hold every score.
+    let mut all: Vec<(f64, String)> = Vec::new();
+    for j in 0..40 {
+        for (i, score) in GRID_SCORES.iter().enumerate() {
+            all.push((*score, format!("m{j:02}-{i}")));
+        }
+    }
+    let grid = |c: &mut Conn, members: &[(f64, String)]| {
+        for min in GRID_ENDS {
+            for max in GRID_ENDS {
+                let inside = members
+                    .iter()
+                    .filter(|(score, _)| score_in(*score, min, max))
+                    .count();
+                assert_eq!(
+                    c.cmds(&["ZCOUNT", "z", min, max]).as_int() as usize,
+                    inside,
+                    "ZCOUNT {min} {max}, {} members",
+                    members.len()
+                );
+            }
+        }
+    };
+    load_zset(&mut c, "z", &all[..120]);
+    assert_eq!(c.cmds(&["OBJECT", "ENCODING", "z"]).as_str(), "listpack");
+    grid(&mut c, &all[..120]);
+    for (score, member) in &all[120..] {
+        c.cmds(&["ZADD", "z", &score.to_string(), member]);
+    }
+    assert_eq!(c.cmds(&["OBJECT", "ENCODING", "z"]).as_str(), "skiplist");
+    assert_eq!(c.cmds(&["ZCARD", "z"]).as_int(), 400);
+    grid(&mut c, &all);
 }
 
 #[test]
@@ -2148,4 +2302,40 @@ fn scores_past_the_range_of_a_double_are_read_as_redis_reads_them() {
     assert_eq!(c.cmds(&["ZSCORE", "z2", "n"]).as_str(), "0");
     c.cmds(&["ZADD", "z3", "-0", "m"]);
     assert_eq!(c.cmds(&["ZSCORE", "z3", "m"]).as_str(), "0");
+}
+
+/// Runs each row's command with every form of the number that Redis does not
+/// read as one, `{}` in its arguments standing for it: the reply has to be the
+/// row's error.
+fn answers_the_error_for_each_form(c: &mut Conn, rows: &[(&[&str], &str)]) {
+    for (template, error) in rows {
+        for form in ["+1", "01", "-0"] {
+            let args: Vec<String> = template.iter().map(|a| a.replace("{}", form)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(c.cmds(&args), RespValue::Error((*error).into()), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn test_zset_pop_counts_use_redis_integer_form() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    c.cmds(&["ZADD", "z", "1", "a", "2", "b", "3", "c"]);
+    answers_the_error_for_each_form(
+        &mut c,
+        &[
+            (
+                &["ZPOPMIN", "z", "{}"],
+                "ERR value is out of range, must be positive",
+            ),
+            (
+                &["ZPOPMAX", "z", "{}"],
+                "ERR value is out of range, must be positive",
+            ),
+        ],
+    );
+    assert_eq!(c.cmds(&["ZCARD", "z"]).as_int(), 3);
 }

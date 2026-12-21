@@ -89,13 +89,81 @@ pub static EXPIRED_KEYS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 pub static EVICTED_SCRIPTS: AtomicU64 = AtomicU64::new(0);
 /// Keys deleted to get under `maxmemory` — `evicted_keys`.
 pub static EVICTED_KEYS: AtomicU64 = AtomicU64::new(0);
+/// Writes refused with OOM while more was on its way to the AOF and the
+/// replication hub than its cap (`eviction::refused`) —
+/// `oom_refused_queues_behind`. Also in `errorstat_OOM`.
+pub static OOM_REFUSED_QUEUES_BEHIND: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_INPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_ERROR_REPLIES: AtomicU64 = AtomicU64::new(0);
 pub static REJECTED_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Debug builds only, for tests: batches of replies the io_uring loop's
+/// first send (`server_uring::send_now`) took only part of, and none of
+/// (`WouldBlock`), before it went on to read while it wrote the rest.
+/// `INFO stats` shows them as `debug_sends_short` and `debug_sends_none`.
+#[cfg(debug_assertions)]
+pub static DEBUG_SENDS_SHORT: AtomicU64 = AtomicU64::new(0);
+#[cfg(debug_assertions)]
+pub static DEBUG_SENDS_NONE: AtomicU64 = AtomicU64::new(0);
 /// Clients closed for `client-output-buffer-limit`: `INFO`'s
 /// `client_output_buffer_limit_disconnections`.
 pub static OUTPUT_BUFFER_LIMIT_DISCONNECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Clients closed for holding more unread request bytes than
+/// `client-query-buffer-limit` allows: `INFO`'s
+/// `client_query_buffer_limit_disconnections`.
+pub static QUERY_BUFFER_LIMIT_DISCONNECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Refusals counted for `INFO`'s `acl_access_denied_auth`, `_cmd`, `_key`
+/// and `_channel`: bumped only where a refusal is logged (`AclLog::record`).
+pub static ACL_DENIED_AUTH: AtomicU64 = AtomicU64::new(0);
+pub static ACL_DENIED_CMD: AtomicU64 = AtomicU64::new(0);
+pub static ACL_DENIED_KEY: AtomicU64 = AtomicU64::new(0);
+pub static ACL_DENIED_CHANNEL: AtomicU64 = AtomicU64::new(0);
+/// Bytes received from the master over the replication link (a full-sync
+/// payload and the stream after it), and bytes sent to replicas over their
+/// links (the same): `INFO`'s `total_net_repl_input_bytes` and
+/// `total_net_repl_output_bytes`.
+pub static TOTAL_NET_REPL_INPUT_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static TOTAL_NET_REPL_OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
+/// What the active-expire threads have done, written once a cycle (never by
+/// a command): microseconds spent in cycles, cycles that ran out of time,
+/// and the moving average of the share of sampled keys found past their
+/// time, as the bits of an `f64` percentage. `INFO`'s
+/// `expire_cycle_cpu_milliseconds`, `expired_time_cap_reached_count` and
+/// `expired_stale_perc`.
+pub static EXPIRE_CYCLE_MICROS: AtomicU64 = AtomicU64::new(0);
+pub static EXPIRE_TIME_CAP_REACHED: AtomicU64 = AtomicU64::new(0);
+static EXPIRED_STALE_PERC_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// Fold one cycle's sample (`seen` keys looked at, `due` of them past their
+/// time) into the moving average, weighing the new cycle 5% as Redis does.
+pub fn note_expire_cycle(micros: u64, capped: bool, seen: usize, due: usize) {
+    EXPIRE_CYCLE_MICROS.fetch_add(micros, Ordering::Relaxed);
+    if capped {
+        EXPIRE_TIME_CAP_REACHED.fetch_add(1, Ordering::Relaxed);
+    }
+    if seen > 0 {
+        let now = due as f64 * 100.0 / seen as f64;
+        let before = f64::from_bits(EXPIRED_STALE_PERC_BITS.load(Ordering::Relaxed));
+        let after = now * 0.05 + before * 0.95;
+        EXPIRED_STALE_PERC_BITS.store(after.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// The moving average of the percentage of sampled keys past their time.
+pub fn expired_stale_perc() -> f64 {
+    f64::from_bits(EXPIRED_STALE_PERC_BITS.load(Ordering::Relaxed))
+}
+
+/// Clear what [`note_expire_cycle`] kept (`CONFIG RESETSTAT`).
+pub fn reset_expire_cycle_stats() {
+    EXPIRE_CYCLE_MICROS.store(0, Ordering::Relaxed);
+    EXPIRE_TIME_CAP_REACHED.store(0, Ordering::Relaxed);
+    EXPIRED_STALE_PERC_BITS.store(0, Ordering::Relaxed);
+}
+
+/// When the `BGSAVE` running now began, in milliseconds on the Unix clock;
+/// 0 when none is: `rdb_current_bgsave_time_sec`.
+pub static BGSAVE_STARTED_MS: AtomicU64 = AtomicU64::new(0);
 /// Changes to the dataset since it was last saved, a counter to each thread
 /// that has made one. See [`record_rdb_change`].
 static RDB_CHANGES: parking_lot::Mutex<Vec<std::sync::Arc<AtomicU64>>> =
@@ -203,6 +271,141 @@ macro_rules! tl_bump {
     }};
 }
 
+/// How scripts were run (`lua-parallel-scripts`, #871): beside other
+/// commands under their tags' locks, or alone, and why; and, of those, how
+/// many were handed to the script-runner thread or offloaded to the blocking
+/// pool. Counted where that is decided, and nowhere else: a command that is
+/// not a script counts nothing, and a build without Lua has none of this.
+/// `INFO stats`, from 0 again at `CONFIG RESETSTAT`.
+#[cfg(feature = "lua")]
+pub mod scripts {
+    use super::{PerThread, Slot};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Why a script ran alone: the first that applies, in this order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Alone {
+        /// `lua-parallel-scripts no`.
+        ParallelOff = 0,
+        /// Inside `MULTI`/`EXEC` (or another script): that holds the gate
+        /// alone already.
+        InTransaction,
+        /// A function (`FCALL`, `FCALL_RO`): functions always do.
+        Function,
+        /// No `KEYS`.
+        NoKeys,
+        /// A key of its `KEYS` has no hash tag.
+        NoTag,
+        /// Its `KEYS` all carry a tag, and it has not (or not yet) been seen
+        /// to be quick.
+        NotQuick,
+    }
+
+    const REASONS: usize = 6;
+    /// The `INFO` field of each [`Alone`], in its order.
+    const NAMES: [&str; REASONS] = [
+        "scripts_run_alone_parallel_off",
+        "scripts_run_alone_in_transaction",
+        "scripts_run_alone_function",
+        "scripts_run_alone_no_keys",
+        "scripts_run_alone_no_tag",
+        "scripts_run_alone_not_quick",
+    ];
+
+    /// Per thread: these run on every worker at once.
+    static BESIDE_OTHERS: PerThread = PerThread::new();
+    /// One at a time, by what they are: a shared count costs them nothing.
+    static ALONE: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
+    static HANDED_TO_RUNNER: AtomicU64 = AtomicU64::new(0);
+    static OFFLOADED_TO_POOL: AtomicU64 = AtomicU64::new(0);
+    /// Per thread, as `BESIDE_OTHERS`: scripts of many keys are run so.
+    static BY_TURN_HOLDER: PerThread = PerThread::new();
+
+    thread_local! {
+        static TL_BESIDE: std::sync::Arc<Slot> = BESIDE_OTHERS.register();
+        static TL_BY_HOLDER: std::sync::Arc<Slot> = BY_TURN_HOLDER.register();
+    }
+
+    /// A script runs beside others, under its tags' locks.
+    #[inline]
+    pub fn ran_beside_others() {
+        TL_BESIDE.with(|mine| {
+            mine.0
+                .store(mine.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed)
+        });
+    }
+
+    /// A script runs alone, for `why`.
+    pub fn ran_alone(why: Alone) {
+        ALONE[why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A quick script is queued for the thread running another script when
+    /// it came, or for the script-runner thread (`lua_vm_blocking`).
+    pub fn handed_to_runner() {
+        HANDED_TO_RUNNER.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A script queued for the turn of its tag or key was run by the script
+    /// that held the turn (`lua_vm_blocking::run_queued_for_turn`).
+    #[inline]
+    pub fn run_for_another() {
+        TL_BY_HOLDER.with(|mine| {
+            mine.0
+                .store(mine.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed)
+        });
+    }
+
+    /// A script is run on the blocking pool: it has not been seen to be quick.
+    pub fn offloaded_to_pool() {
+        OFFLOADED_TO_POOL.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `CONFIG RESETSTAT`.
+    pub fn reset() {
+        BESIDE_OTHERS.reset();
+        BY_TURN_HOLDER.reset();
+        for count in &ALONE {
+            count.store(0, Ordering::Relaxed);
+        }
+        HANDED_TO_RUNNER.store(0, Ordering::Relaxed);
+        OFFLOADED_TO_POOL.store(0, Ordering::Relaxed);
+        crate::command_gate::reset_run_counts();
+    }
+
+    /// The lines of `INFO stats`.
+    pub fn info(out: &mut String) {
+        out.push_str(&format!(
+            "scripts_run_beside_others:{}\r\n",
+            BESIDE_OTHERS.total()
+        ));
+        for (name, count) in NAMES.iter().zip(&ALONE) {
+            out.push_str(&format!("{name}:{}\r\n", count.load(Ordering::Relaxed)));
+        }
+        out.push_str(&format!(
+            "scripts_handed_to_runner:{}\r\n",
+            HANDED_TO_RUNNER.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "scripts_offloaded_to_pool:{}\r\n",
+            OFFLOADED_TO_POOL.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "scripts_run_by_turn_holder:{}\r\n",
+            BY_TURN_HOLDER.total()
+        ));
+        // The runs of quick scripts that run alone (`command_gate::for_a_run`):
+        // times the gate was closed for one, and the scripts' takes of it under those.
+        let (closes, scripts) = crate::command_gate::run_counts();
+        out.push_str(&format!(
+            "scripts_alone_runs:{closes}\r\nscripts_in_alone_runs:{scripts}\r\n"
+        ));
+        // Whether keys without a hash tag are locked, and how often that was
+        // switched (`tag_locks::lock_untagged_keys_for`).
+        crate::tag_locks::key_locks_info(out);
+    }
+}
+
 /// Stable for this process lifetime — used in INFO `run_id`.
 pub static RUN_ID: LazyLock<String> = LazyLock::new(|| {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -254,6 +457,14 @@ pub fn record_command_processed() {
     tl_bump!(TL_COMMANDS);
 }
 
+/// Commands counted on this thread ([`record_command_processed`]): the same
+/// from a command's start to its end, one more for each command the thread
+/// starts, and 0 on a thread that has run none. `CONFIG RESETSTAT` leaves
+/// it as it is.
+pub fn commands_on_this_thread() -> u64 {
+    TL_COMMANDS.with(|mine| mine.0.load(Ordering::Relaxed))
+}
+
 /// A command counted by [`record_command_processed`] did not run after all:
 /// it is dispatched again (a write a `CLIENT PAUSE` sent back to be held),
 /// and counted then. On the thread that counted it.
@@ -272,6 +483,17 @@ pub fn record_hit() {
 #[inline(always)]
 pub fn record_miss() {
     tl_bump!(TL_MISSES);
+}
+
+/// One read of a key, as Redis's `lookupKeyRead` counts it: a hit when the
+/// key is there, whatever its type, a miss when it is not.
+#[inline(always)]
+pub fn record_lookup(found: bool) {
+    if found {
+        record_hit();
+    } else {
+        record_miss();
+    }
 }
 
 /// One read from a client's connection.
@@ -337,7 +559,7 @@ pub fn reset_rdb_changes() {
 /// 1 Hz sampling for `instantaneous_ops_per_sec` in INFO, and `used_memory`'s
 /// peak every 100 ms — safe from any startup path.
 pub fn spawn_instantaneous_ops_sampler() {
-    std::thread::spawn(|| {
+    crate::cpus::spawn(|| {
         let (mut last_in, mut last_out) = (0u64, 0u64);
         let mut tick = 0u64;
         loop {

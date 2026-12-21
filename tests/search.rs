@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 // tests/search.rs
 //
 // FT.CREATE's schema, the query language, and FT.SEARCH's arguments and
@@ -2435,7 +2436,7 @@ fn collect_returns_the_documents_of_each_group() {
                     "top".to_string(),
                     V::Arr(vec![
                         entry("Alien", "8.5", "1979"),
-                        entry("Solaris", "8.0", "1972")
+                        entry("Solaris", "8", "1972")
                     ])
                 ),
             ],
@@ -2557,7 +2558,7 @@ fn the_reducers() {
     };
     assert_eq!(get("n").s(), "3");
     assert!((get("avg").s().parse::<f64>().unwrap() - 8.133333).abs() < 1e-5);
-    assert_eq!(get("max").s(), "8.500000");
+    assert_eq!(get("max").s(), "8.5");
     assert!((get("sd").s().parse::<f64>().unwrap() - 0.321455).abs() < 1e-5);
     assert_eq!(get("median").s(), "8");
     assert_eq!(get("best").s(), "Alien");
@@ -3170,6 +3171,33 @@ fn a_query_is_cut_short_when_it_runs_out_of_time() {
         first_row(&reply, "c").parse::<usize>().unwrap() < n,
         "{reply:?}"
     );
+
+    // `return-strict` (Redis spelling; `return_strict` is the same alias):
+    // SEARCH and AGGREGATE reply like `return`, not like `fail`.
+    assert!(
+        c.cmd(&["FT.CONFIG", "SET", "ON_TIMEOUT", "return-strict"])
+            .ok()
+    );
+    let reply = c.cmd(&[
+        "FT.SEARCH",
+        "to",
+        "*",
+        "NOCONTENT",
+        "LIMIT",
+        "0",
+        "0",
+        "TIMEOUT",
+        "1",
+    ]);
+    assert!(warned(&reply), "{reply:?}");
+    assert!(reply.get("total_results").i() < n as i64, "{reply:?}");
+    let reply = count(&mut c, "1");
+    assert!(warned(&reply), "{reply:?}");
+    assert!(
+        first_row(&reply, "c").parse::<usize>().unwrap() < n,
+        "{reply:?}"
+    );
+    assert!(c.cmd(&["FT.CONFIG", "SET", "ON_TIMEOUT", "return"]).ok());
 
     // A cursor over a partial result says so on every page, not only the
     // first.
@@ -4485,4 +4513,2456 @@ fn negative_document_scores_clamp_for_bm25_and_tfidf() {
     assert_eq!(tanh.iter().find(|(id, _)| id == "sn:m").unwrap().1, -1.0);
 
     c.cmd(&["FT.DROPINDEX", "sn", "DD"]);
+}
+
+/// A grouped aggregation reports how many groups there are, not how many
+/// are on the page: a client pages through the groups by that number
+/// (redis-py's `AggregateResult.total`). It reported the page, 10 for a
+/// `LIMIT 0 10` over a thousand groups, where Redis 8.10 reports the
+/// thousand. Redis's total is the groups the last `GROUPBY` made, before
+/// `LIMIT` or `SORTBY ... MAX` cut them down.
+#[test]
+fn a_grouped_aggregation_reports_the_number_of_groups() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "gtot",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "gtot:",
+            "SCHEMA",
+            "f",
+            "NUMERIC",
+            "SORTABLE",
+        ])
+        .ok()
+    );
+    // 28 documents in 7 groups of 4.
+    for i in 0..28 {
+        c.cmd(&["HSET", &format!("gtot:{i}"), "f", &(i % 7).to_string()]);
+    }
+    let group = ["*", "GROUPBY", "1", "@f", "REDUCE", "COUNT", "0", "AS", "n"];
+    let run = |c: &mut Conn, tail: &[&str]| -> V {
+        let mut cmd = vec!["FT.AGGREGATE", "gtot"];
+        cmd.extend_from_slice(&group);
+        cmd.extend_from_slice(tail);
+        c.cmd(&cmd)
+    };
+    // (the clauses after the GROUPBY, the rows on the page); the total of
+    // every one of them is 7.
+    let cases: &[(&[&str], usize)] = &[
+        (&[], 7),
+        (&["LIMIT", "0", "3"], 3),
+        (&["LIMIT", "2", "3"], 3),
+        (&["LIMIT", "0", "0"], 0),
+        (&["LIMIT", "50", "3"], 0),
+        (&["LIMIT", "0", "100"], 7),
+        (&["SORTBY", "2", "@n", "DESC", "MAX", "3"], 3),
+        (
+            &["SORTBY", "2", "@n", "DESC", "MAX", "3", "LIMIT", "1", "1"],
+            1,
+        ),
+        (&["APPLY", "@n*2", "AS", "d", "LIMIT", "0", "2"], 2),
+        (
+            &["LIMIT", "0", "3", "SORTBY", "2", "@n", "DESC", "MAX", "2"],
+            2,
+        ),
+    ];
+    let mut c3 = conn();
+    assert!(matches!(c3.cmd(&["HELLO", "3"]), V::Map(_)));
+    for (tail, page) in cases {
+        let reply = run(&mut c, tail);
+        assert_eq!(reply.arr()[0].i(), 7, "RESP2 {tail:?}");
+        assert_eq!(reply.arr().len() - 1, *page, "RESP2 page {tail:?}");
+        let reply = run(&mut c3, tail);
+        assert_eq!(reply.get("total_results").i(), 7, "RESP3 {tail:?}");
+        assert_eq!(
+            reply.get("results").arr().len(),
+            *page,
+            "RESP3 page {tail:?}"
+        );
+    }
+
+    // A later GROUPBY counts its own groups: one, here.
+    let reply = run(
+        &mut c,
+        &[
+            "LIMIT", "0", "3", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "c",
+        ],
+    );
+    assert_eq!(reply.arr()[0].i(), 1);
+
+    // A FILTER after the GROUPBY and no LIMIT: the groups that pass (f is
+    // 5 and 6), which is what Redis reports. With a LIMIT Redis's total
+    // depends on how much it read and differs between RESP2 and RESP3, so it
+    // is left as it was: the page.
+    let reply = run(&mut c, &["FILTER", "@f>4"]);
+    assert_eq!(reply.arr()[0].i(), 2);
+
+    // No GROUPBY: unchanged, the rows of the page.
+    let reply = c3.cmd(&[
+        "FT.AGGREGATE",
+        "gtot",
+        "*",
+        "LOAD",
+        "1",
+        "@f",
+        "LIMIT",
+        "0",
+        "10",
+    ]);
+    assert_eq!(reply.get("total_results").i(), 10);
+
+    // `WITHCURSOR`: the groups with the first page, 0 with the pages after
+    // it, as Redis answers.
+    let reply = run(&mut c, &["WITHCURSOR", "COUNT", "3"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 7);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 3);
+    let cursor = reply.arr()[1].i().to_string();
+    let reply = c.cmd(&["FT.CURSOR", "READ", "gtot", &cursor, "COUNT", "3"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 0);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 3);
+    let cursor = reply.arr()[1].i().to_string();
+    let reply = c.cmd(&["FT.CURSOR", "READ", "gtot", &cursor, "COUNT", "3"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 0);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 1);
+    assert_eq!(reply.arr()[1].i(), 0);
+    let reply = run(&mut c, &["LIMIT", "0", "2", "WITHCURSOR", "COUNT", "3"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 7);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+
+    c.cmd(&["FT.DROPINDEX", "gtot", "DD"]);
+}
+
+/// A sorted aggregation with no `GROUPBY` reports the rows that reached the
+/// sort as `total_results`, whatever `LIMIT` or `MAX` keep of them, as Redis
+/// 8.10 does: a client pages through it by that number. A `FILTER` or `APPLY`
+/// before the `SORTBY` changes what reaches it; after a `GROUPBY` the total
+/// is still the number of groups; a `SORTBY` with no keys, a `FILTER` after
+/// the `SORTBY`, and a query with no `SORTBY` report their page.
+#[test]
+fn a_sorted_aggregation_reports_the_rows_that_reached_the_sort() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "stot",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "stot:",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+            "SORTABLE",
+            "t",
+            "TAG",
+        ])
+        .ok()
+    );
+    for i in 1..=5 {
+        let t = if i % 2 == 1 { "red" } else { "blue" };
+        c.cmd(&["HSET", &format!("stot:{i}"), "n", &i.to_string(), "t", t]);
+    }
+    let mut c3 = conn();
+    assert!(matches!(c3.cmd(&["HELLO", "3"]), V::Map(_)));
+    // (the query after the index name, the total, the rows on the page)
+    let cases: &[(&str, usize, usize)] = &[
+        ("* SORTBY 2 @n ASC", 5, 5),
+        ("* SORTBY 2 @n ASC MAX 2", 5, 2),
+        ("* SORTBY 2 @n ASC LIMIT 0 2", 5, 2),
+        ("* SORTBY 2 @n ASC LIMIT 3 2", 5, 2),
+        ("* LOAD 1 @n SORTBY 2 @n DESC LIMIT 0 1", 5, 1),
+        ("* APPLY @n*2 AS m SORTBY 2 @m ASC LIMIT 0 1", 5, 1),
+        ("* FILTER @n>2 SORTBY 2 @n ASC LIMIT 0 1", 3, 1),
+        ("@n:[2~4] SORTBY 2 @n ASC LIMIT 0 1", 3, 1),
+        // After a GROUPBY: the groups (2), and those that reach the sort
+        // after a FILTER.
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c SORTBY 2 @c DESC LIMIT 0 1",
+            2,
+            1,
+        ),
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c SORTBY 2 @c DESC MAX 1",
+            2,
+            1,
+        ),
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c FILTER @c>2 SORTBY 2 @c DESC LIMIT 0 1",
+            1,
+            1,
+        ),
+        // Not counted: the page.
+        ("* SORTBY 0 LIMIT 0 2", 2, 2),
+        ("* SORTBY 2 @n ASC FILTER @n>2", 3, 3),
+    ];
+    for (query, total, page) in cases {
+        let words: Vec<String> = query.split(' ').map(|w| w.replace('~', " ")).collect();
+        let mut cmd = vec!["FT.AGGREGATE", "stot"];
+        cmd.extend(words.iter().map(|w| w.as_str()));
+        let reply = c.cmd(&cmd);
+        assert_eq!(reply.arr()[0].i(), *total as i64, "RESP2 {query}");
+        assert_eq!(reply.arr().len() - 1, *page, "RESP2 page {query}");
+        let reply = c3.cmd(&cmd);
+        assert_eq!(
+            reply.get("total_results").i(),
+            *total as i64,
+            "RESP3 {query}"
+        );
+        assert_eq!(
+            reply.get("results").arr().len(),
+            *page,
+            "RESP3 page {query}"
+        );
+    }
+    // `WITHCURSOR`: the first chunk of a sorted aggregation reports the rows
+    // of the chunk, a grouped one its groups.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "SORTBY",
+        "2",
+        "@n",
+        "ASC",
+        "WITHCURSOR",
+        "COUNT",
+        "2",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let cursor = reply.arr()[1].i().to_string();
+    let reply = c.cmd(&["FT.CURSOR", "READ", "stot", &cursor, "COUNT", "2"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "GROUPBY",
+        "1",
+        "@t",
+        "REDUCE",
+        "COUNT",
+        "0",
+        "AS",
+        "c",
+        "SORTBY",
+        "2",
+        "@c",
+        "DESC",
+        "WITHCURSOR",
+        "COUNT",
+        "1",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 1);
+
+    // No SORTBY: the page, as it was.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "LOAD",
+        "1",
+        "@n",
+        "LIMIT",
+        "0",
+        "2",
+    ]);
+    assert_eq!(reply.arr()[0].i(), 2);
+
+    c.cmd(&["FT.DROPINDEX", "stot", "DD"]);
+}
+
+/// An aggregation over hashes that begins with a `GROUPBY` whose reducers
+/// keep a running value groups the documents as it reads them, without
+/// making each one a row first (#761). What it answers is what grouping the
+/// rows answers: the same query with an `APPLY` ahead of its `GROUPBY`,
+/// which keeps the rows, gives the same reply, for hashes and hashes with
+/// fields that have a TTL (and JSON documents, still grouped from their
+/// rows), with reducers that keep a running value and some that do not,
+/// and the steps after the `GROUPBY`.
+#[test]
+fn a_groupby_read_document_by_document_answers_as_grouping_rows_does() {
+    let mut c = conn();
+    let hash = [
+        "FT.CREATE",
+        "gstr",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "gstr:",
+        "SCHEMA",
+        "g",
+        "NUMERIC",
+        "h",
+        "TAG",
+        "n",
+        "NUMERIC",
+        "t",
+        "TEXT",
+    ];
+    assert!(c.cmd(&hash).ok());
+    let json = [
+        "FT.CREATE",
+        "gstj",
+        "ON",
+        "JSON",
+        "PREFIX",
+        "1",
+        "gstj:",
+        "SCHEMA",
+        "$.g",
+        "AS",
+        "g",
+        "NUMERIC",
+        "$.h",
+        "AS",
+        "h",
+        "TAG",
+        "$.n",
+        "AS",
+        "n",
+        "NUMERIC",
+        "$.t",
+        "AS",
+        "t",
+        "TEXT",
+    ];
+    assert!(c.cmd(&json).ok());
+    for i in 0..400 {
+        let (g, h, n) = (
+            (i % 7).to_string(),
+            ["a", "b", ""][i % 3],
+            // The same number as text that differs: 1.50 and 1.5, 003 and 3.
+            if i % 6 == 0 {
+                format!("{}.{}0", i % 13, i % 4)
+            } else if i % 10 == 3 {
+                format!("00{}", i % 13)
+            } else {
+                format!("{}.{}", i % 13, i % 4)
+            },
+        );
+        let key = format!("gstr:{i}");
+        let mut args = vec!["HSET", &key, "g", &g, "h", h, "n", &n, "t", "some words"];
+        let m = ((i * 31) % 17).to_string();
+        if !i.is_multiple_of(5) {
+            args.extend_from_slice(&["m", &m]);
+        }
+        if i.is_multiple_of(11) {
+            args.extend_from_slice(&["n", "not a number"]);
+        }
+        c.cmd(&args);
+        // Fields with a TTL: one far off, one that has passed.
+        if i.is_multiple_of(9) {
+            c.cmd(&["HPEXPIRE", &key, "100000", "FIELDS", "1", "h"]);
+        }
+        if i.is_multiple_of(23) {
+            c.cmd(&["HPEXPIRE", &key, "1", "FIELDS", "1", "g"]);
+        }
+        let doc = if !i.is_multiple_of(5) {
+            format!(
+                r#"{{"g":{g},"h":"{h}","n":{},"m":{m},"t":"some words"}}"#,
+                i % 13
+            )
+        } else {
+            format!(r#"{{"g":{g},"h":"{h}","n":"{n}","t":"some words"}}"#)
+        };
+        c.cmd(&["JSON.SET", &format!("gstj:{i}"), "$", &doc]);
+    }
+    thread::sleep(Duration::from_millis(50));
+    let tails: &[&[&str]] = &[
+        &["GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c"],
+        &[
+            "GROUPBY", "2", "@g", "@h", "REDUCE", "SUM", "1", "@n", "AS", "s", "REDUCE", "AVG",
+            "1", "@n", "AS", "a", "REDUCE", "MIN", "1", "@m", "AS", "lo", "REDUCE", "MAX", "1",
+            "@m",
+        ],
+        &[
+            "GROUPBY",
+            "1",
+            "@h",
+            "REDUCE",
+            "COUNT_DISTINCT",
+            "1",
+            "@m",
+            "AS",
+            "d",
+            "REDUCE",
+            "TOLIST",
+            "1",
+            "@g",
+            "AS",
+            "l",
+            "REDUCE",
+            "STDDEV",
+            "1",
+            "@n",
+            "REDUCE",
+            "QUANTILE",
+            "2",
+            "@m",
+            "0.5",
+            "AS",
+            "q",
+        ],
+        &[
+            "GROUPBY", "1", "@__key", "REDUCE", "COUNT", "0", "LIMIT", "0", "5",
+        ],
+        &[
+            "GROUPBY", "1", "@g", "REDUCE", "SUM", "1", "@m", "AS", "s", "SORTBY", "2", "@s",
+            "DESC", "LIMIT", "1", "3",
+        ],
+        // By a NUMERIC field whose values are the same number as different
+        // text (`1.50`, `1.5`, `003`).
+        &[
+            "GROUPBY", "1", "@n", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@n", "ASC",
+            "LIMIT", "0", "100",
+        ],
+        &[
+            "GROUPBY",
+            "1",
+            "@h",
+            "REDUCE",
+            "COUNT_DISTINCT",
+            "1",
+            "@n",
+            "AS",
+            "d",
+            "REDUCE",
+            "SUM",
+            "1",
+            "@n",
+            "AS",
+            "s",
+        ],
+        &[
+            "GROUPBY", "1", "@g", "REDUCE", "SUM", "1", "@m", "AS", "s", "FILTER", "@s>200",
+        ],
+        &[
+            "GROUPBY", "1", "@h", "REDUCE", "COUNT", "0", "AS", "c", "GROUPBY", "1", "@c",
+            "REDUCE", "COUNT", "0", "AS", "cc",
+        ],
+        &[
+            "GROUPBY",
+            "1",
+            "@g",
+            "REDUCE",
+            "COUNT",
+            "0",
+            "AS",
+            "c",
+            "WITHCURSOR",
+            "COUNT",
+            "2",
+        ],
+    ];
+    let mut c3 = conn();
+    assert!(matches!(c3.cmd(&["HELLO", "3"]), V::Map(_)));
+    for index in ["gstr", "gstj"] {
+        for query in ["*", "@t:words"] {
+            for tail in tails {
+                let mut streamed = vec!["FT.AGGREGATE", index, query];
+                streamed.extend_from_slice(tail);
+                let mut rows = vec!["FT.AGGREGATE", index, query, "APPLY", "1", "AS", "zz"];
+                rows.extend_from_slice(tail);
+                for c in [&mut c, &mut c3] {
+                    let (a, b) = (c.cmd(&streamed), c.cmd(&rows));
+                    // A cursor's id differs; its first page does not.
+                    let (a, b) = if tail.contains(&"WITHCURSOR") {
+                        (a.arr()[0].clone(), b.arr()[0].clone())
+                    } else {
+                        (a, b)
+                    };
+                    assert_eq!(a, b, "{index} {query} {tail:?}");
+                    assert!(!matches!(a, V::Err(_)), "{a:?}");
+                }
+            }
+        }
+    }
+    c.cmd(&["FT.DROPINDEX", "gstr", "DD"]);
+    c.cmd(&["FT.DROPINDEX", "gstj", "DD"]);
+}
+
+// ── Scores and replies as Redis gives them (#247) ─────────────────────────────
+//
+// The values below are what Redis 8.10.2 (the `redis:8.10.2` image) replied
+// to the same commands on the same index and documents, to the last digit.
+
+/// A query, the options after it, and the (id, score) pairs Redis gave.
+type ScoreCase<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, f64)]);
+/// A query, its dialect, and the pairs Redis gave.
+type DialectCase<'a> = (&'a str, u8, &'a [(&'a str, f64)]);
+/// A query, its dialect, the pairs Redis gave, and the scorer.
+type ScorerCase<'a> = (&'a str, u8, &'a [(&'a str, f64)], &'a str);
+
+/// FT.SEARCH . WITHSCORES NOCONTENT in `dialect`: the (id, score) pairs
+/// against what Redis gave (order apart: ties have no fixed order).
+fn assert_scores_in(
+    c: &mut Conn,
+    index: &str,
+    query: &str,
+    dialect: u8,
+    extra: &[&str],
+    want: &[(&str, f64)],
+) {
+    let dialect = dialect.to_string();
+    let mut args = vec![
+        "FT.SEARCH",
+        index,
+        query,
+        "WITHSCORES",
+        "NOCONTENT",
+        "LIMIT",
+        "0",
+        "100",
+        "DIALECT",
+        &dialect,
+    ];
+    args.extend_from_slice(extra);
+    let reply = c.cmd(&args);
+    let mut got = reply.scores();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut want: Vec<(String, f64)> = want.iter().map(|(k, s)| (k.to_string(), *s)).collect();
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got.iter().map(|g| &g.0).collect::<Vec<_>>(),
+        want.iter().map(|w| &w.0).collect::<Vec<_>>(),
+        "{query} (dialect {dialect}) {extra:?}: {reply:?}"
+    );
+    for ((id, g), (_, w)) in got.iter().zip(&want) {
+        assert!(
+            (g - w).abs() <= 1e-9 * w.abs().max(1.0),
+            "{query} (dialect {dialect}) {extra:?}: {id} scored {g}, Redis {w}"
+        );
+    }
+}
+
+/// `NOFREQS`: a word counts once in a document, however often it is in it
+/// (the document's length, and the most frequent word's frequency of
+/// TFIDF's norm, are the real ones).
+#[test]
+fn nofreqs_counts_each_word_once_as_redis_does() {
+    let mut c = conn();
+    for (index, prefix, nofreqs) in [("nf247", "nf:", true), ("wf247", "wf:", false)] {
+        let mut create = vec!["FT.CREATE", index, "ON", "HASH", "PREFIX", "1", prefix];
+        if nofreqs {
+            create.push("NOFREQS");
+        }
+        create.extend(["SCHEMA", "t", "TEXT", "u", "TEXT"]);
+        assert!(c.cmd(&create).ok());
+        for (id, t, u) in [
+            ("1", "apple apple apple banana", "apple cherry"),
+            ("2", "apple banana banana banana banana", "banana banana"),
+            ("3", "cherry cherry apple", "apple apple apple apple"),
+            ("4", "banana", "cherry cherry cherry"),
+            ("5", "apple apple", "zzz"),
+            ("6", "plum plum plum plum plum plum", "plum"),
+        ] {
+            c.cmd(&["HSET", &format!("{prefix}{id}"), "t", t, "u", u]);
+        }
+    }
+    let info = c.cmd(&["FT.INFO", "nf247"]);
+    assert!(
+        matches!(info.get("index_options"), V::Arr(o) if o.len() == 1 && o[0].s() == "NOFREQS"),
+        "{info:?}"
+    );
+    let info = c.cmd(&["FT.INFO", "wf247"]);
+    assert!(
+        matches!(info.get("index_options"), V::Arr(o) if o.is_empty()),
+        "{info:?}"
+    );
+
+    #[rustfmt::skip]
+    let nofreqs: &[ScoreCase] = &[
+        ("apple", &[], &[("nf:5", 1.0943407289002423), ("nf:1", 0.8629005184450389), ("nf:2", 0.8060753614160611), ("nf:3", 0.8060753614160611)]),
+        ("banana", &[], &[("nf:4", 0.7879545476287585), ("nf:1", 0.6768591264213853), ("nf:2", 0.632285475898261)]),
+        ("apple banana", &[], &[("nf:1", 1.5397596448664244), ("nf:2", 1.4383608373143222)]),
+        ("apple | cherry", &[], &[("nf:1", 2.2166187712878096), ("nf:3", 2.070646313212583), ("nf:4", 1.575909095257517), ("nf:5", 1.0943407289002423), ("nf:2", 0.8060753614160611)]),
+        ("@t:apple", &[], &[("nf:5", 1.0943407289002423), ("nf:1", 0.8629005184450389), ("nf:2", 0.8060753614160611), ("nf:3", 0.8060753614160611)]),
+        ("@u:apple", &[], &[("nf:1", 0.8629005184450389), ("nf:3", 0.8060753614160611)]),
+        ("@t:apple @u:apple", &[], &[("nf:1", 1.7258010368900778), ("nf:3", 1.6121507228321221)]),
+        ("plum", &[], &[("nf:6", 1.4051864497574047)]),
+        ("ap*", &[], &[("nf:5", 0.5471703644501211), ("nf:1", 0.43145025922251945), ("nf:2", 0.40303768070803053), ("nf:3", 0.40303768070803053)]),
+        ("\"apple banana\"", &[], &[("nf:1", 1.1083093856439048), ("nf:2", 1.0353231566062915)]),
+        ("apple", &["SCORER", "TFIDF"], &[("nf:5", 1.0), ("nf:1", 0.5), ("nf:3", 0.4), ("nf:2", 0.3333333333333333)]),
+        ("apple", &["SCORER", "TFIDF.DOCNORM"], &[("nf:5", 0.6666666666666666), ("nf:1", 0.3333333333333333), ("nf:2", 0.2857142857142857), ("nf:3", 0.2857142857142857)]),
+        ("apple", &["SCORER", "BM25"], &[("nf:1", 0.39999998728434283), ("nf:2", 0.39999998728434283), ("nf:3", 0.39999998728434283), ("nf:5", 0.39999998728434283)]),
+        ("apple", &["SCORER", "DISMAX"], &[("nf:1", 1.0), ("nf:2", 1.0), ("nf:3", 1.0), ("nf:5", 1.0)]),
+        ("apple banana", &["SCORER", "TFIDF"], &[("nf:1", 0.75), ("nf:2", 0.5)]),
+        ("plum", &["SCORER", "BM25"], &[("nf:6", 0.5999999809265143)]),
+    ];
+    for (query, extra, want) in nofreqs {
+        assert_scores_in(&mut c, "nf247", query, 2, extra, want);
+    }
+    // The same documents in an index without it: frequencies count.
+    #[rustfmt::skip]
+    let counted: &[ScoreCase] = &[
+        ("apple", &[], &[("wf:3", 1.5160133164052878), ("wf:1", 1.480362386273343), ("wf:5", 1.4003851787934847), ("wf:2", 0.8060753614160611)]),
+        ("plum", &[], &[("wf:6", 2.820199424975209)]),
+        ("apple", &["SCORER", "TFIDF"], &[("wf:1", 2.0), ("wf:3", 2.0), ("wf:5", 2.0), ("wf:2", 0.3333333333333333)]),
+    ];
+    for (query, extra, want) in counted {
+        assert_scores_in(&mut c, "wf247", query, 2, extra, want);
+    }
+}
+
+/// Dialect 1: `~` and `-` take the rest of the query as their operand (up to
+/// a `)`; a later `~` starts a clause of its own), as in Redis; dialects 2
+/// and later take the next clause only.
+#[test]
+fn dialect_1_prefix_operators_take_the_rest_of_the_query_as_redis_does() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "op247",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "op:",
+            "SCHEMA",
+            "t",
+            "TEXT",
+            "n",
+            "NUMERIC",
+            "g",
+            "TAG",
+        ])
+        .ok()
+    );
+    for (id, t, n, g) in [
+        ("1", "red apple pie", "1", "a"),
+        ("2", "green apple tart", "2", "b"),
+        ("3", "red cherry pie", "3", "a"),
+        ("4", "blue plum cake", "4", "b"),
+        ("5", "apple", "5", "a"),
+        ("6", "red green blue", "6", "c"),
+        ("7", "pie", "7", "c"),
+    ] {
+        c.cmd(&["HSET", &format!("op:{id}"), "t", t, "n", n, "g", g]);
+    }
+
+    #[rustfmt::skip]
+    let cases: &[DialectCase] = &[
+        ("~red apple", 1, &[("op:1", 2.262276482053579), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("red ~apple pie", 1, &[("op:1", 3.016368642738105), ("op:3", 0.7540921606845262), ("op:6", 0.7540921606845262)]),
+        ("~red apple pie", 1, &[("op:1", 3.016368642738105), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("apple ~red pie", 1, &[("op:1", 3.016368642738105), ("op:5", 2.1773083671879347), ("op:2", 1.5081843213690524)]),
+        ("~red ~apple pie", 1, &[("op:1", 3.016368642738105), ("op:3", 0.7540921606845262), ("op:6", 0.7540921606845262), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)]),
+        ("~green blue plum", 1, &[("op:1", 0.0), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~cherry pie", 1, &[("op:3", 3.8080784297718657), ("op:1", 0.0), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~zzz apple", 1, &[("op:1", 0.0), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("red pie ~zzz", 1, &[("op:1", 1.5081843213690524), ("op:3", 1.5081843213690524)]),
+        ("~red apple | pie", 1, &[("op:1", 3.016368642738105), ("op:7", 1.0886541835939674), ("op:3", 0.7540921606845262), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0)]),
+        ("(~red apple) pie", 1, &[("op:1", 3.016368642738105), ("op:7", 1.0886541835939674), ("op:3", 0.7540921606845262)]),
+        ("~(red apple) pie", 1, &[("op:1", 3.016368642738105), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~red -apple", 1, &[("op:3", 0.7540921606845262), ("op:6", 0.7540921606845262), ("op:1", 0.0), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)]),
+        ("-apple ~red", 1, &[("op:3", 0.7540921606845262), ("op:6", 0.7540921606845262), ("op:4", 0.0), ("op:7", 0.0)]),
+        ("-apple red", 1, &[("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("red -apple pie", 1, &[("op:3", 0.7540921606845262), ("op:6", 0.7540921606845262)]),
+        ("~@t:red apple", 1, &[("op:1", 2.262276482053579), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~@n:[1 3] apple", 1, &[("op:1", 1.5081843213690524), ("op:2", 1.5081843213690524), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("@g:{a} ~red pie", 1, &[("op:1", 2.262276482053579), ("op:3", 2.262276482053579), ("op:5", 1.0886541835939674)]),
+        ("apple ~red ~pie cake", 1, &[("op:1", 2.262276482053579), ("op:5", 2.1773083671879347), ("op:2", 1.5081843213690524)]),
+        ("~red apple ~pie", 1, &[("op:1", 3.016368642738105), ("op:7", 1.0886541835939674), ("op:3", 0.7540921606845262), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0)]),
+        ("~~red apple", 1, &[("op:1", 2.262276482053579), ("op:5", 1.3169014159884864), ("op:7", 1.3169014159884864), ("op:2", 0.9121951205045392), ("op:3", 0.9121951205045392), ("op:4", 0.9121951205045392), ("op:6", 0.9121951205045392)]),
+        ("~the apple", 1, &[("op:5", 2.1773083671879347), ("op:1", 1.5081843213690524), ("op:2", 1.5081843213690524), ("op:3", 0.0), ("op:4", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~red the", 1, &[("op:1", 0.7540921606845262), ("op:3", 0.7540921606845262), ("op:6", 0.7540921606845262), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)]),
+        ("~red apple", 2, &[("op:1", 2.262276482053579), ("op:5", 2.1773083671879347), ("op:2", 1.5081843213690524)]),
+        ("red ~apple pie", 2, &[("op:1", 3.016368642738105), ("op:3", 1.5081843213690524)]),
+        ("~red apple pie", 2, &[("op:1", 3.016368642738105)]),
+        ("~red apple | pie", 2, &[("op:1", 3.016368642738105), ("op:5", 2.1773083671879347), ("op:2", 1.5081843213690524), ("op:7", 1.0886541835939674), ("op:3", 0.7540921606845262)]),
+        ("-apple red", 2, &[("op:3", 0.7540921606845262), ("op:6", 0.7540921606845262)]),
+        ("~~red apple", 2, &[("op:5", 3.494209783176421), ("op:2", 2.4203794418735916), ("op:1", 2.262276482053579)]),
+        ("-(red -apple)", 1, &[("op:1", 0.0), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)]),
+        ("-(@g:{a} -@g:{b})", 1, &[("op:2", 0.0), ("op:4", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~red (apple ~pie)", 1, &[("op:1", 3.016368642738105), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("-red (apple ~pie)", 1, &[("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~red @t:(apple ~pie)", 1, &[("op:1", 3.016368642738105), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("~(red ~apple) pie", 1, &[("op:1", 3.016368642738105), ("op:3", 1.5081843213690524), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("-(red | ~apple) pie", 1, &[("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0)]),
+        ("~(red -apple) pie", 1, &[("op:3", 1.5081843213690524), ("op:1", 0.0), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+        ("-red (apple -pie)", 1, &[("op:1", 0.0), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)]),
+    ];
+    for (query, dialect, want) in cases {
+        assert_scores_in(&mut c, "op247", query, *dialect, &[], want);
+    }
+    #[rustfmt::skip]
+    let scorers: &[ScorerCase] = &[
+        ("~red apple", 1, &[("op:1", 3.0), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)], "TFIDF"),
+        ("red ~apple pie", 1, &[("op:1", 4.0), ("op:3", 1.0), ("op:6", 1.0)], "TFIDF"),
+        ("~red ~apple pie", 1, &[("op:1", 4.0), ("op:3", 1.0), ("op:6", 1.0), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)], "TFIDF"),
+        ("~red apple", 1, &[("op:1", 0.9813083849762074), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)], "BM25"),
+        ("red ~apple pie", 1, &[("op:1", 1.3084111799682765), ("op:3", 0.3271027949920691), ("op:6", 0.3271027949920691)], "BM25"),
+        ("~red ~apple pie", 1, &[("op:1", 1.3084111799682765), ("op:3", 0.3271027949920691), ("op:6", 0.3271027949920691), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)], "BM25"),
+        ("~red apple", 1, &[("op:1", 2.0), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)], "DISMAX"),
+        ("red ~apple pie", 1, &[("op:1", 3.0), ("op:3", 1.0), ("op:6", 1.0)], "DISMAX"),
+        ("~red ~apple pie", 1, &[("op:1", 3.0), ("op:3", 1.0), ("op:6", 1.0), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)], "DISMAX"),
+        ("~red apple", 1, &[("op:1", 1.0), ("op:2", 0.0), ("op:3", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:6", 0.0), ("op:7", 0.0)], "TFIDF.DOCNORM"),
+        ("red ~apple pie", 1, &[("op:1", 1.3333333333333333), ("op:3", 0.3333333333333333), ("op:6", 0.3333333333333333)], "TFIDF.DOCNORM"),
+        ("~red ~apple pie", 1, &[("op:1", 1.3333333333333333), ("op:3", 0.3333333333333333), ("op:6", 0.3333333333333333), ("op:2", 0.0), ("op:4", 0.0), ("op:5", 0.0), ("op:7", 0.0)], "TFIDF.DOCNORM"),
+    ];
+    for (query, dialect, want, scorer) in scorers {
+        assert_scores_in(&mut c, "op247", query, *dialect, &["SCORER", scorer], want);
+    }
+}
+
+/// A query that names no `DIALECT` is read in the engine's default, 1 unless
+/// `FT.CONFIG SET DEFAULT_DIALECT` says otherwise (a server of its own: the
+/// setting is the process's).
+#[test]
+fn a_query_with_no_dialect_is_read_in_the_default_dialect() {
+    let mut c = own_conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "dd",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "dd:",
+            "SCHEMA",
+            "t",
+            "TEXT",
+        ])
+        .ok()
+    );
+    for (id, t) in [("1", "red apple"), ("2", "red cherry"), ("3", "apple")] {
+        c.cmd(&["HSET", &format!("dd:{id}"), "t", t]);
+    }
+    let ids = |c: &mut Conn, extra: &[&str]| {
+        let mut args = vec!["FT.SEARCH", "dd", "-apple red", "NOCONTENT"];
+        args.extend_from_slice(extra);
+        c.cmd(&args).id_set()
+    };
+    // Dialect 1: not (apple and red). Dialect 2: red, and not apple.
+    assert_eq!(ids(&mut c, &[]), ["dd:2", "dd:3"]);
+    assert_eq!(ids(&mut c, &["DIALECT", "1"]), ["dd:2", "dd:3"]);
+    assert_eq!(ids(&mut c, &["DIALECT", "2"]), ["dd:2"]);
+    assert!(c.cmd(&["FT.CONFIG", "SET", "DEFAULT_DIALECT", "2"]).ok());
+    assert_eq!(ids(&mut c, &[]), ["dd:2"]);
+    assert_eq!(ids(&mut c, &["DIALECT", "1"]), ["dd:2", "dd:3"]);
+    // The server setting of Redis 8 is the same value.
+    assert_eq!(
+        c.cmd(&["CONFIG", "GET", "search-default-dialect"]).arr()[1].s(),
+        "2"
+    );
+    assert!(
+        c.cmd(&["CONFIG", "SET", "search-default-dialect", "1"])
+            .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.CONFIG", "GET", "DEFAULT_DIALECT"]).arr()[0].arr()[1].s(),
+        "1"
+    );
+    assert_eq!(ids(&mut c, &[]), ["dd:2", "dd:3"]);
+    assert!(
+        c.cmd(&["CONFIG", "SET", "search-default-dialect", "5"])
+            .err()
+            .contains("search-default-dialect")
+    );
+    assert!(
+        c.cmd(&["CONFIG", "SET", "search-default-dialect", "2"])
+            .ok()
+    );
+    assert_eq!(ids(&mut c, &[]), ["dd:2"]);
+}
+
+/// The rows of an FT.AGGREGATE reply, RESP2 or RESP3: each as its name and
+/// value pairs, flat.
+fn aggregate_rows(reply: &V) -> Vec<Vec<String>> {
+    match reply {
+        V::Map(_) => reply
+            .get("results")
+            .arr()
+            .iter()
+            .map(|row| match row.get("extra_attributes") {
+                V::Map(pairs) => pairs
+                    .iter()
+                    .flat_map(|(k, v)| [k.s().to_string(), v.s().to_string()])
+                    .collect(),
+                other => panic!("not a map: {other:?}"),
+            })
+            .collect(),
+        V::Arr(rows) => rows[1..]
+            .iter()
+            .map(|row| row.arr().iter().map(|v| v.s().to_string()).collect())
+            .collect(),
+        other => panic!("not an FT.AGGREGATE reply: {other:?}"),
+    }
+}
+
+/// Numbers an FT.AGGREGATE computes, or reads from a NUMERIC field, are
+/// written as Redis writes a double: an integer when it is one, else with 12
+/// significant digits. Under RESP2 and RESP3 alike (Redis sends strings in
+/// both).
+#[test]
+fn aggregate_numbers_are_written_as_redis_writes_them() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "ag247",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "ag:",
+            "SCHEMA",
+            "t",
+            "TEXT",
+            "SORTABLE",
+            "g",
+            "TAG",
+            "n",
+            "NUMERIC",
+            "m",
+            "NUMERIC",
+            "SORTABLE",
+            "s",
+            "TEXT",
+        ])
+        .ok()
+    );
+    let values = [
+        "1",
+        "2",
+        "3.5",
+        "-7.25",
+        "1.20376952202345",
+        "123456789012345",
+        "0.000001234567",
+        "1e20",
+        "-1e-7",
+        "1234567.891",
+        "0",
+        "-0.5",
+        "100",
+        "0.1",
+        "3.14159265358979",
+        "99999999999.5",
+        "12345678901234567890",
+        "0.30000000000000004",
+    ];
+    for (i, v) in values.iter().enumerate() {
+        let (key, t, g) = (format!("ag:{i}"), format!("w{i:02}"), ["b", "a"][i % 2]);
+        c.cmd(&["HSET", &key, "t", &t, "g", g, "n", v, "m", v, "s", v]);
+    }
+
+    #[rustfmt::skip]
+    let cases: &[(&str, &[&[&str]])] = &[
+        ("LOAD 2 @n @m SORTBY 2 @t ASC LIMIT 0 6", &[&["n", "1", "m", "1", "t", "w00"], &["n", "2", "m", "2", "t", "w01"], &["n", "3.5", "m", "3.5", "t", "w02"], &["n", "-7.25", "m", "-7.25", "t", "w03"], &["n", "1.20376952202", "m", "1.20376952202", "t", "w04"], &["n", "123456789012345", "m", "123456789012345", "t", "w05"]]),
+        ("LOAD 3 @t @n @s SORTBY 2 @t ASC LIMIT 6 4", &[&["t", "w06", "n", "1.234567e-06", "s", "0.000001234567"], &["t", "w07", "n", "1e+20", "s", "1e20"], &["t", "w08", "n", "-1e-07", "s", "-1e-7"], &["t", "w09", "n", "1234567.891", "s", "1234567.891"]]),
+        ("LOAD 2 @t @n APPLY \"@n*1\" AS x APPLY \"@x*3\" AS y SORTBY 2 @t ASC LIMIT 0 18", &[&["t", "w00", "n", "1", "x", "1", "y", "3"], &["t", "w01", "n", "2", "x", "2", "y", "6"], &["t", "w02", "n", "3.5", "x", "3.5", "y", "10.5"], &["t", "w03", "n", "-7.25", "x", "-7.25", "y", "-21.75"], &["t", "w04", "n", "1.20376952202", "x", "1.20376952202", "y", "3.61130856607"], &["t", "w05", "n", "123456789012345", "x", "123456789012345", "y", "370370367037035"], &["t", "w06", "n", "1.234567e-06", "x", "1.234567e-06", "y", "3.703701e-06"], &["t", "w07", "n", "1e+20", "x", "1e+20", "y", "3e+20"], &["t", "w08", "n", "-1e-07", "x", "-1e-07", "y", "-3e-07"], &["t", "w09", "n", "1234567.891", "x", "1234567.891", "y", "3703703.673"], &["t", "w10", "n", "0", "x", "0", "y", "0"], &["t", "w11", "n", "-0.5", "x", "-0.5", "y", "-1.5"], &["t", "w12", "n", "100", "x", "100", "y", "300"], &["t", "w13", "n", "0.1", "x", "0.1", "y", "0.3"], &["t", "w14", "n", "3.14159265359", "x", "3.14159265359", "y", "9.42477796077"], &["t", "w15", "n", "99999999999.5", "x", "99999999999.5", "y", "299999999998"], &["t", "w16", "n", "1.23456789012e+19", "x", "1.23456789012e+19", "y", "3.70370367037e+19"], &["t", "w17", "n", "0.3", "x", "0.3", "y", "0.9"]]),
+        ("LOAD 2 @t @n APPLY \"@n/3\" AS x APPLY \"@x*3\" AS y SORTBY 2 @t ASC LIMIT 0 18", &[&["t", "w00", "n", "1", "x", "0.333333333333", "y", "1"], &["t", "w01", "n", "2", "x", "0.666666666667", "y", "2"], &["t", "w02", "n", "3.5", "x", "1.16666666667", "y", "3.5"], &["t", "w03", "n", "-7.25", "x", "-2.41666666667", "y", "-7.25"], &["t", "w04", "n", "1.20376952202", "x", "0.401256507341", "y", "1.20376952202"], &["t", "w05", "n", "123456789012345", "x", "41152263004115", "y", "123456789012345"], &["t", "w06", "n", "1.234567e-06", "x", "4.11522333333e-07", "y", "1.234567e-06"], &["t", "w07", "n", "1e+20", "x", "3.33333333333e+19", "y", "1e+20"], &["t", "w08", "n", "-1e-07", "x", "-3.33333333333e-08", "y", "-1e-07"], &["t", "w09", "n", "1234567.891", "x", "411522.630333", "y", "1234567.891"], &["t", "w10", "n", "0", "x", "0", "y", "0"], &["t", "w11", "n", "-0.5", "x", "-0.166666666667", "y", "-0.5"], &["t", "w12", "n", "100", "x", "33.3333333333", "y", "100"], &["t", "w13", "n", "0.1", "x", "0.0333333333333", "y", "0.1"], &["t", "w14", "n", "3.14159265359", "x", "1.0471975512", "y", "3.14159265359"], &["t", "w15", "n", "99999999999.5", "x", "33333333333.2", "y", "99999999999.5"], &["t", "w16", "n", "1.23456789012e+19", "x", "4115226300411522560", "y", "1.23456789012e+19"], &["t", "w17", "n", "0.3", "x", "0.1", "y", "0.3"]]),
+        ("LOAD 2 @t @n APPLY \"abs(@n)\" AS a APPLY \"floor(@n)\" AS f APPLY \"ceil(@n)\" AS c SORTBY 2 @t ASC LIMIT 0 18", &[&["t", "w00", "n", "1", "a", "1", "f", "1", "c", "1"], &["t", "w01", "n", "2", "a", "2", "f", "2", "c", "2"], &["t", "w02", "n", "3.5", "a", "3.5", "f", "3", "c", "4"], &["t", "w03", "n", "-7.25", "a", "7.25", "f", "-8", "c", "-7"], &["t", "w04", "n", "1.20376952202", "a", "1.20376952202", "f", "1", "c", "2"], &["t", "w05", "n", "123456789012345", "a", "123456789012345", "f", "123456789012345", "c", "123456789012345"], &["t", "w06", "n", "1.234567e-06", "a", "1.234567e-06", "f", "0", "c", "1"], &["t", "w07", "n", "1e+20", "a", "1e+20", "f", "1e+20", "c", "1e+20"], &["t", "w08", "n", "-1e-07", "a", "1e-07", "f", "-1", "c", "0"], &["t", "w09", "n", "1234567.891", "a", "1234567.891", "f", "1234567", "c", "1234568"], &["t", "w10", "n", "0", "a", "0", "f", "0", "c", "0"], &["t", "w11", "n", "-0.5", "a", "0.5", "f", "-1", "c", "0"], &["t", "w12", "n", "100", "a", "100", "f", "100", "c", "100"], &["t", "w13", "n", "0.1", "a", "0.1", "f", "0", "c", "1"], &["t", "w14", "n", "3.14159265359", "a", "3.14159265359", "f", "3", "c", "4"], &["t", "w15", "n", "99999999999.5", "a", "99999999999.5", "f", "99999999999", "c", "100000000000"], &["t", "w16", "n", "1.23456789012e+19", "a", "1.23456789012e+19", "f", "1.23456789012e+19", "c", "1.23456789012e+19"], &["t", "w17", "n", "0.3", "a", "0.3", "f", "0", "c", "1"]]),
+        ("LOAD 2 @t @n APPLY \"sqrt(@n)\" AS r SORTBY 2 @n DESC LIMIT 0 8", &[&["t", "w07", "n", "1e+20", "r", "10000000000"], &["t", "w16", "n", "1.23456789012e+19", "r", "3513641828.82"], &["t", "w05", "n", "123456789012345", "r", "11111111.0611"], &["t", "w15", "n", "99999999999.5", "r", "316227.766016"], &["t", "w09", "n", "1234567.891", "r", "1111.11110651"], &["t", "w12", "n", "100", "r", "10"], &["t", "w02", "n", "3.5", "r", "1.87082869339"], &["t", "w14", "n", "3.14159265359", "r", "1.77245385091"]]),
+        ("LOAD 2 @t @n APPLY \"exp(@n)\" AS r SORTBY 2 @n DESC LIMIT 0 8", &[&["t", "w07", "n", "1e+20", "r", "inf"], &["t", "w16", "n", "1.23456789012e+19", "r", "inf"], &["t", "w05", "n", "123456789012345", "r", "inf"], &["t", "w15", "n", "99999999999.5", "r", "inf"], &["t", "w09", "n", "1234567.891", "r", "inf"], &["t", "w12", "n", "100", "r", "2.68811714182e+43"], &["t", "w02", "n", "3.5", "r", "33.1154519587"], &["t", "w14", "n", "3.14159265359", "r", "23.1406926328"]]),
+        ("LOAD 2 @t @n APPLY \"log(@n)\" AS r SORTBY 2 @n DESC LIMIT 0 8", &[&["t", "w07", "n", "1e+20", "r", "46.0517018599"], &["t", "w16", "n", "1.23456789012e+19", "r", "43.9598377892"], &["t", "w05", "n", "123456789012345", "r", "32.4469123242"], &["t", "w15", "n", "99999999999.5", "r", "25.3284360229"], &["t", "w09", "n", "1234567.891", "r", "14.026231581"], &["t", "w12", "n", "100", "r", "4.60517018599"], &["t", "w02", "n", "3.5", "r", "1.2527629685"], &["t", "w14", "n", "3.14159265359", "r", "1.14472988585"]]),
+        ("LOAD 2 @t @n APPLY \"log2(@n)\" AS r SORTBY 2 @n DESC LIMIT 0 8", &[&["t", "w07", "n", "1e+20", "r", "66.4385618977"], &["t", "w16", "n", "1.23456789012e+19", "r", "63.4206399768"], &["t", "w05", "n", "123456789012345", "r", "46.8109995023"], &["t", "w15", "n", "99999999999.5", "r", "36.5412090438"], &["t", "w09", "n", "1234567.891", "r", "20.2355747443"], &["t", "w12", "n", "100", "r", "6.64385618977"], &["t", "w02", "n", "3.5", "r", "1.80735492206"], &["t", "w14", "n", "3.14159265359", "r", "1.65149612947"]]),
+        ("LOAD 2 @t @n APPLY \"@n/0\" AS r SORTBY 2 @n DESC LIMIT 0 10", &[&["t", "w07", "n", "1e+20", "r", "inf"], &["t", "w16", "n", "1.23456789012e+19", "r", "inf"], &["t", "w05", "n", "123456789012345", "r", "inf"], &["t", "w15", "n", "99999999999.5", "r", "inf"], &["t", "w09", "n", "1234567.891", "r", "inf"], &["t", "w12", "n", "100", "r", "inf"], &["t", "w02", "n", "3.5", "r", "inf"], &["t", "w14", "n", "3.14159265359", "r", "inf"], &["t", "w01", "n", "2", "r", "inf"], &["t", "w04", "n", "1.20376952202", "r", "inf"]]),
+        ("LOAD 2 @t @n APPLY \"@n*@n\" AS r SORTBY 2 @n DESC LIMIT 0 18", &[&["t", "w07", "n", "1e+20", "r", "1e+40"], &["t", "w16", "n", "1.23456789012e+19", "r", "1.52415787532e+38"], &["t", "w05", "n", "123456789012345", "r", "1.52415787532e+28"], &["t", "w15", "n", "99999999999.5", "r", "9.9999999999e+21"], &["t", "w09", "n", "1234567.891", "r", "1.52415787749e+12"], &["t", "w12", "n", "100", "r", "10000"], &["t", "w02", "n", "3.5", "r", "12.25"], &["t", "w14", "n", "3.14159265359", "r", "9.86960440109"], &["t", "w01", "n", "2", "r", "4"], &["t", "w04", "n", "1.20376952202", "r", "1.44906106215"], &["t", "w00", "n", "1", "r", "1"], &["t", "w17", "n", "0.3", "r", "0.09"], &["t", "w13", "n", "0.1", "r", "0.01"], &["t", "w06", "n", "1.234567e-06", "r", "1.52415567749e-12"], &["t", "w10", "n", "0", "r", "0"], &["t", "w08", "n", "-1e-07", "r", "1e-14"], &["t", "w11", "n", "-0.5", "r", "0.25"], &["t", "w03", "n", "-7.25", "r", "52.5625"]]),
+        ("LOAD 2 @t @s APPLY \"@s*2\" AS r SORTBY 2 @t ASC LIMIT 0 18", &[&["t", "w00", "s", "1", "r", "2"], &["t", "w01", "s", "2", "r", "4"], &["t", "w02", "s", "3.5", "r", "7"], &["t", "w03", "s", "-7.25", "r", "-14.5"], &["t", "w04", "s", "1.20376952202345", "r", "2.40753904405"], &["t", "w05", "s", "123456789012345", "r", "246913578024690"], &["t", "w06", "s", "0.000001234567", "r", "2.469134e-06"], &["t", "w07", "s", "1e20", "r", "2e+20"], &["t", "w08", "s", "-1e-7", "r", "-2e-07"], &["t", "w09", "s", "1234567.891", "r", "2469135.782"], &["t", "w10", "s", "0", "r", "0"], &["t", "w11", "s", "-0.5", "r", "-1"], &["t", "w12", "s", "100", "r", "200"], &["t", "w13", "s", "0.1", "r", "0.2"], &["t", "w14", "s", "3.14159265358979", "r", "6.28318530718"], &["t", "w15", "s", "99999999999.5", "r", "199999999999"], &["t", "w16", "s", "12345678901234567890", "r", "2.46913578025e+19"], &["t", "w17", "s", "0.30000000000000004", "r", "0.6"]]),
+        ("LOAD 2 @t @s APPLY \"to_number(@s)\" AS r SORTBY 2 @t ASC LIMIT 0 18", &[&["t", "w00", "s", "1", "r", "1"], &["t", "w01", "s", "2", "r", "2"], &["t", "w02", "s", "3.5", "r", "3.5"], &["t", "w03", "s", "-7.25", "r", "-7.25"], &["t", "w04", "s", "1.20376952202345", "r", "1.20376952202"], &["t", "w05", "s", "123456789012345", "r", "123456789012345"], &["t", "w06", "s", "0.000001234567", "r", "1.234567e-06"], &["t", "w07", "s", "1e20", "r", "1e+20"], &["t", "w08", "s", "-1e-7", "r", "-1e-07"], &["t", "w09", "s", "1234567.891", "r", "1234567.891"], &["t", "w10", "s", "0", "r", "0"], &["t", "w11", "s", "-0.5", "r", "-0.5"], &["t", "w12", "s", "100", "r", "100"], &["t", "w13", "s", "0.1", "r", "0.1"], &["t", "w14", "s", "3.14159265358979", "r", "3.14159265359"], &["t", "w15", "s", "99999999999.5", "r", "99999999999.5"], &["t", "w16", "s", "12345678901234567890", "r", "1.23456789012e+19"], &["t", "w17", "s", "0.30000000000000004", "r", "0.3"]]),
+        ("LOAD 2 @t @s APPLY \"to_str(@s)\" AS r SORTBY 2 @t ASC LIMIT 0 18", &[&["t", "w00", "s", "1", "r", "1"], &["t", "w01", "s", "2", "r", "2"], &["t", "w02", "s", "3.5", "r", "3.5"], &["t", "w03", "s", "-7.25", "r", "-7.25"], &["t", "w04", "s", "1.20376952202345", "r", "1.20376952202345"], &["t", "w05", "s", "123456789012345", "r", "123456789012345"], &["t", "w06", "s", "0.000001234567", "r", "0.000001234567"], &["t", "w07", "s", "1e20", "r", "1e20"], &["t", "w08", "s", "-1e-7", "r", "-1e-7"], &["t", "w09", "s", "1234567.891", "r", "1234567.891"], &["t", "w10", "s", "0", "r", "0"], &["t", "w11", "s", "-0.5", "r", "-0.5"], &["t", "w12", "s", "100", "r", "100"], &["t", "w13", "s", "0.1", "r", "0.1"], &["t", "w14", "s", "3.14159265358979", "r", "3.14159265358979"], &["t", "w15", "s", "99999999999.5", "r", "99999999999.5"], &["t", "w16", "s", "12345678901234567890", "r", "12345678901234567890"], &["t", "w17", "s", "0.30000000000000004", "r", "0.30000000000000004"]]),
+        ("GROUPBY 0 REDUCE SUM 1 @n AS sum", &[&["sum", "1.12345802458e+20"]]),
+        ("GROUPBY 0 REDUCE AVG 1 @n AS avg", &[&["avg", "6241433469890267136"]]),
+        ("GROUPBY 0 REDUCE MIN 1 @n AS min REDUCE MAX 1 @n AS max", &[&["min", "-7.25", "max", "1e+20"]]),
+        ("GROUPBY 0 REDUCE STDDEV 1 @n AS dev", &[&["dev", "2.35786754803e+19"]]),
+        ("GROUPBY 0 REDUCE QUANTILE 2 @n 0.5 AS q50 REDUCE QUANTILE 2 @n 0.9 AS q90", &[&["q50", "1.20376952202", "q90", "1.23456789012e+19"]]),
+        ("GROUPBY 1 @g REDUCE SUM 1 @n AS sum REDUCE AVG 1 @n AS avg REDUCE COUNT 0 AS count SORTBY 2 @g ASC", &[&["g", "a", "sum", "1.00000123557e+20", "avg", "1.11111248396e+19", "count", "9"], &["g", "b", "sum", "1.23456789012e+19", "avg", "1371742100137174016", "count", "9"]]),
+        ("GROUPBY 1 @g REDUCE MIN 1 @s AS lo REDUCE MAX 1 @s AS hi REDUCE STDDEV 1 @s AS dev SORTBY 2 @g ASC", &[&["g", "a", "lo", "-7.25", "hi", "1e+20", "dev", "3.33333281852e+19"], &["g", "b", "lo", "-1e-07", "hi", "1.23456789012e+19", "dev", "4115226300411522048"]]),
+        ("GROUPBY 1 @g REDUCE QUANTILE 2 @n 0.25 AS q1 REDUCE QUANTILE 2 @n 0.75 AS q3 SORTBY 2 @g ASC", &[&["g", "a", "q1", "0.1", "q3", "99999999999.5"], &["g", "b", "q1", "1.234567e-06", "q3", "3.5"]]),
+        ("GROUPBY 1 @g REDUCE FIRST_VALUE 1 @n AS first REDUCE FIRST_VALUE 1 @s AS text SORTBY 2 @g ASC", &[&["g", "a", "first", "2", "text", "2"], &["g", "b", "first", "1", "text", "1"]]),
+        ("GROUPBY 1 @g REDUCE SUM 1 @n AS total APPLY \"@total/7\" AS share SORTBY 2 @g ASC", &[&["g", "a", "total", "1.00000123557e+20", "share", "1.42857319367e+19"], &["g", "b", "total", "1.23456789012e+19", "share", "1763668414462081024"]]),
+        ("LOAD 1 @n GROUPBY 1 @n REDUCE COUNT 0 AS count SORTBY 2 @n ASC LIMIT 0 20", &[&["n", "-7.25", "count", "1"], &["n", "-0.5", "count", "1"], &["n", "-1e-07", "count", "1"], &["n", "0", "count", "1"], &["n", "1.234567e-06", "count", "1"], &["n", "0.1", "count", "1"], &["n", "0.3", "count", "1"], &["n", "1", "count", "1"], &["n", "1.20376952202", "count", "1"], &["n", "2", "count", "1"], &["n", "3.14159265359", "count", "1"], &["n", "3.5", "count", "1"], &["n", "100", "count", "1"], &["n", "1234567.891", "count", "1"], &["n", "99999999999.5", "count", "1"], &["n", "123456789012345", "count", "1"], &["n", "1.23456789012e+19", "count", "1"], &["n", "1e+20", "count", "1"]]),
+        ("ADDSCORES LOAD 1 @t SORTBY 2 @t ASC LIMIT 0 2", &[&["__score", "1.10588235506", "t", "w00"], &["__score", "1.10588235506", "t", "w01"]]),
+    ];
+    let mut c3 = conn();
+    assert!(matches!(c3.cmd(&["HELLO", "3"]), V::Map(_)));
+    for (tail, want) in cases {
+        let mut args = vec!["FT.AGGREGATE", "ag247", "*"];
+        let words = split_words(tail);
+        args.extend(words.iter().map(String::as_str));
+        for (version, c) in [(2, &mut c), (3, &mut c3)] {
+            let rows = aggregate_rows(&c.cmd(&args));
+            let want: Vec<Vec<String>> = want
+                .iter()
+                .map(|row| row.iter().map(|s| s.to_string()).collect())
+                .collect();
+            assert_eq!(rows, want, "RESP{version}: {tail}");
+        }
+    }
+
+    // A number that is not a number (text in a TEXT field) is left as it is,
+    // and a reducer with no number to work on says so as Redis does.
+    let rows = aggregate_rows(&c.cmd(&[
+        "FT.AGGREGATE",
+        "ag247",
+        "@t:w01",
+        "GROUPBY",
+        "0",
+        "REDUCE",
+        "SUM",
+        "1",
+        "@t",
+        "AS",
+        "sum",
+        "REDUCE",
+        "AVG",
+        "1",
+        "@t",
+        "AS",
+        "avg",
+        "REDUCE",
+        "MIN",
+        "1",
+        "@t",
+        "AS",
+        "min",
+        "REDUCE",
+        "MAX",
+        "1",
+        "@t",
+        "AS",
+        "max",
+    ]));
+    assert_eq!(
+        rows,
+        [["sum", "nan", "avg", "nan", "min", "inf", "max", "-inf"]]
+    );
+}
+
+/// The words of an argument list written as one line, `"` quoting a word
+/// (and `\"` a quote in it), for the cases above.
+fn split_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut chars) = (false, line.chars().peekable());
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if quoted && chars.peek() == Some(&'"') => {
+                word.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ' ' if !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            other => word.push(other),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// A stored value that looks like a number a row holds (a marker byte and 16
+/// hex digits), or starts with one of the markers, is text, and comes back
+/// as it was stored.
+#[test]
+fn a_stored_value_that_looks_like_a_held_number_is_text() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "hn247",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "hn:",
+            "SCHEMA",
+            "t",
+            "TEXT",
+            "s",
+            "TEXT",
+        ])
+        .ok()
+    );
+    let values = [
+        "\u{2}4008000000000000",
+        "\u{2}",
+        "\u{1}[\"x\"]",
+        "\u{3}\u{2}4008000000000000",
+        "plain",
+    ];
+    for (i, v) in values.iter().enumerate() {
+        c.cmd(&["HSET", &format!("hn:{i}"), "t", &format!("w{i}"), "s", v]);
+    }
+    let want: Vec<Vec<String>> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| vec!["t".into(), format!("w{i}"), "s".into(), (*v).into()])
+        .collect();
+    let rows = aggregate_rows(&c.cmd(&[
+        "FT.AGGREGATE",
+        "hn247",
+        "*",
+        "LOAD",
+        "2",
+        "@t",
+        "@s",
+        "SORTBY",
+        "2",
+        "@t",
+        "ASC",
+    ]));
+    assert_eq!(rows, want);
+    // Grouped (read as the documents are), and with a step that makes rows.
+    for extra in [&[][..], &["APPLY", "1", "AS", "one"][..]] {
+        let mut args = vec!["FT.AGGREGATE", "hn247", "*"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
+            "GROUPBY", "1", "@s", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@s", "ASC",
+        ]);
+        let rows = aggregate_rows(&c.cmd(&args));
+        let mut got: Vec<String> = rows.iter().map(|r| r[1].clone()).collect();
+        got.sort();
+        let mut sorted: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+        sorted.sort();
+        assert_eq!(got, sorted, "{extra:?}");
+    }
+}
+
+/// `PHONETIC`: a field made with it indexes a term `<CODE` (Double Metaphone)
+/// with each word of three bytes or more, and a query word on it is looked
+/// for as the word, as `<CODE` and as its stem. Scores and `FT.EXPLAIN` as
+/// Redis 8.10.2 gives them.
+#[test]
+fn phonetic_fields_match_and_score_as_redis_does() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "ph247",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "ph:",
+            "SCHEMA",
+            "p",
+            "TEXT",
+            "PHONETIC",
+            "dm:en",
+            "q",
+            "TEXT",
+            "t",
+            "TEXT",
+            "WEIGHT",
+            "2",
+        ])
+        .ok()
+    );
+    let names = [
+        "john",
+        "jon",
+        "jonathan",
+        "smith",
+        "smyth",
+        "schmidt",
+        "catherine",
+        "katherine",
+        "stephen",
+        "steven",
+        "philip",
+        "filip",
+        "knight",
+        "night",
+        "thomas",
+        "tomas",
+        "wright",
+        "right",
+        "mary",
+        "marie",
+        "meyer",
+        "myers",
+        "cohen",
+        "cohn",
+        "zhang",
+        "ab",
+        "app",
+        "abc",
+    ];
+    for (i, n) in names.iter().enumerate() {
+        let said = format!("the {n} says hello to {}", names[(i * 7 + 3) % names.len()]);
+        c.cmd(&["HSET", &format!("ph:{i:02}"), "p", n, "q", n, "t", &said]);
+    }
+    for (id, p, q, t) in [
+        ("90", "john smith john", "smyth", "x y"),
+        ("91", "jon and mary", "jon", "plain words here"),
+        ("93", "Smith Smyth Schmidt", "none", "none"),
+    ] {
+        c.cmd(&["HSET", &format!("ph:{id}"), "p", p, "q", q, "t", t]);
+    }
+    // The attribute is not in FT.INFO, as in Redis.
+    let info = c.cmd(&["FT.INFO", "ph247"]);
+    assert!(!format!("{info:?}").contains("PHONETIC"), "{info:?}");
+
+    #[rustfmt::skip]
+    let scores: &[ScoreCase] = &[
+        ("@p:john", &[], &[("ph:90", 6.536467200173622), ("ph:00", 6.240555774592154), ("ph:91", 2.0273512572188883), ("ph:01", 1.9432925544569841)]),
+        ("@q:john", &[], &[("ph:00", 4.29726322013517)]),
+        ("john", &[], &[("ph:90", 6.536467200173622), ("ph:00", 6.240555774592154), ("ph:91", 2.0273512572188883), ("ph:01", 1.9432925544569841)]),
+        ("@p:jon", &[], &[("ph:01", 6.240555774592154), ("ph:91", 5.612710251757983), ("ph:90", 2.84239011133434), ("ph:00", 1.9432925544569841)]),
+        ("@q:jon", &[], &[("ph:01", 4.29726322013517), ("ph:91", 3.585358994539095)]),
+        ("jon", &[], &[("ph:01", 6.240555774592154), ("ph:91", 5.612710251757983), ("ph:90", 2.84239011133434), ("ph:00", 1.9432925544569841)]),
+        ("@p:smith", &[], &[("ph:93", 4.3493123721351035), ("ph:03", 3.8216232089343283), ("ph:90", 3.3227586606176214), ("ph:04", 1.9432925544569841)]),
+        ("@q:smith", &[], &[("ph:03", 1.878330654477344)]),
+        ("smith", &[], &[("ph:93", 4.3493123721351035), ("ph:03", 3.8216232089343283), ("ph:04", 3.4656469171855915), ("ph:90", 3.3227586606176214), ("ph:00", 1.5223543627286074), ("ph:08", 1.5223543627286074), ("ph:12", 1.5223543627286074), ("ph:16", 1.5223543627286074), ("ph:20", 1.5223543627286074), ("ph:24", 1.5223543627286074)]),
+        ("@p:smyth", &[], &[("ph:04", 5.673408936716044), ("ph:93", 5.6540245654499675), ("ph:90", 2.1190107956729483), ("ph:03", 1.9432925544569841)]),
+        ("@q:smyth", &[], &[("ph:04", 3.7301163822590597), ("ph:90", 2.390484135706603)]),
+        ("smyth", &[], &[("ph:04", 5.673408936716044), ("ph:93", 5.6540245654499675), ("ph:90", 4.509494931379551), ("ph:03", 1.9432925544569841)]),
+        ("@p:schmidt", &[], &[("ph:05", 6.822839309675367), ("ph:93", 6.055443280589705)]),
+        ("@q:schmidt", &[], &[("ph:05", 4.29726322013517)]),
+        ("schmidt", &[], &[("ph:05", 6.822839309675367), ("ph:93", 6.055443280589705)]),
+        ("@p:katherine", &[], &[("ph:07", 12.469178010732534), ("ph:06", 2.5255760895401975)]),
+        ("@q:katherine", &[], &[("ph:07", 9.943601921192336)]),
+        ("katherine", &[], &[("ph:07", 12.469178010732534), ("ph:06", 2.5255760895401975)]),
+        ("@p:stefan", &[], &[("ph:08", 2.5255760895401975), ("ph:09", 2.5255760895401975)]),
+        ("@q:stefan", &[], &[]),
+        ("stefan", &[], &[("ph:08", 2.5255760895401975), ("ph:09", 2.5255760895401975)]),
+        ("@p:philip", &[], &[("ph:10", 4.760082592257698), ("ph:11", 2.5255760895401975)]),
+        ("@q:philip", &[], &[("ph:10", 2.2345065027175006)]),
+        ("philip", &[], &[("ph:10", 4.760082592257698), ("ph:11", 2.5255760895401975), ("ph:01", 1.8110286997919303), ("ph:05", 1.8110286997919303), ("ph:09", 1.8110286997919303), ("ph:13", 1.8110286997919303), ("ph:17", 1.8110286997919303), ("ph:21", 1.8110286997919303), ("ph:25", 1.8110286997919303)]),
+        ("@p:night", &[], &[("ph:13", 7.68387063913724), ("ph:12", 2.5255760895401975)]),
+        ("@q:night", &[], &[("ph:13", 5.158294549597042)]),
+        ("night", &[], &[("ph:13", 7.68387063913724), ("ph:12", 2.5255760895401975)]),
+        ("@p:thomas", &[], &[("ph:14", 12.469178010732534), ("ph:15", 2.5255760895401975)]),
+        ("@q:thomas", &[], &[("ph:14", 9.943601921192336)]),
+        ("thomas", &[], &[("ph:14", 12.469178010732534), ("ph:15", 2.5255760895401975)]),
+        ("@p:mary", &[], &[("ph:18", 9.700954022367096), ("ph:91", 6.949254994996408), ("ph:19", 5.403690802231926), ("ph:20", 1.9432925544569841)]),
+        ("@q:mary", &[], &[("ph:18", 7.757661467910112), ("ph:19", 3.4603982477749424)]),
+        ("mary", &[], &[("ph:18", 9.700954022367096), ("ph:91", 6.949254994996408), ("ph:19", 5.403690802231926), ("ph:20", 1.9432925544569841)]),
+        ("@p:meyer", &[], &[("ph:20", 7.101587104054026), ("ph:91", 2.0273512572188883), ("ph:18", 1.9432925544569841), ("ph:19", 1.9432925544569841)]),
+        ("@q:meyer", &[], &[("ph:20", 5.158294549597042)]),
+        ("meyer", &[], &[("ph:20", 7.101587104054026), ("ph:91", 2.0273512572188883), ("ph:18", 1.9432925544569841), ("ph:19", 1.9432925544569841)]),
+        ("@p:cohen", &[], &[("ph:22", 8.189913677842585)]),
+        ("@q:cohen", &[], &[("ph:22", 5.158294549597042)]),
+        ("cohen", &[], &[("ph:22", 8.189913677842585)]),
+        ("@p:zhang", &[], &[("ph:24", 5.266125630963042)]),
+        ("@q:zhang", &[], &[("ph:24", 2.2345065027175006)]),
+        ("zhang", &[], &[("ph:24", 5.266125630963042), ("ph:03", 1.8110286997919303), ("ph:07", 1.8110286997919303), ("ph:11", 1.8110286997919303), ("ph:15", 1.8110286997919303), ("ph:19", 1.8110286997919303), ("ph:23", 1.8110286997919303), ("ph:27", 1.8110286997919303)]),
+        ("@p:ab", &[], &[("ph:25", 5.158294549597042), ("ph:26", 3.031619128245542)]),
+        ("@q:ab", &[], &[("ph:25", 5.158294549597042)]),
+        ("ab", &[], &[("ph:25", 5.158294549597042), ("ph:26", 3.031619128245542)]),
+        ("@p:app", &[], &[("ph:26", 8.189913677842585)]),
+        ("@q:app", &[], &[("ph:26", 5.158294549597042)]),
+        ("app", &[], &[("ph:26", 8.189913677842585)]),
+        ("@p:abc", &[], &[("ph:27", 8.189913677842585)]),
+        ("@q:abc", &[], &[("ph:27", 5.158294549597042)]),
+        ("abc", &[], &[("ph:27", 8.189913677842585)]),
+        ("@p:jonathan", &[], &[("ph:02", 8.189913677842585)]),
+        ("@q:jonathan", &[], &[("ph:02", 5.158294549597042)]),
+        ("jonathan", &[], &[("ph:02", 8.189913677842585)]),
+        ("@p:(john smith)", &[], &[("ph:90", 9.859225860791243)]),
+        ("@p:(john smith)", &["SCORER", "TFIDF"], &[("ph:90", 9.5)]),
+        ("@p:(john smith)", &["SCORER", "BM25"], &[("ph:90", 2.3237991235847537)]),
+        ("@p:(john smith)", &["SCORER", "DISMAX"], &[("ph:90", 3.0)]),
+        ("@p:(john smith)", &["SCORER", "TFIDF.DOCNORM"], &[("ph:90", 2.375)]),
+        ("@p:(john smith)", &["SCORER", "BM25STD.TANH"], &[("ph:90", 0.9856451733969455)]),
+        ("@p:(jon | smyth)", &[], &[("ph:01", 6.240555774592154), ("ph:04", 5.673408936716044), ("ph:93", 5.6540245654499675), ("ph:91", 5.612710251757983), ("ph:90", 4.961400907007288), ("ph:00", 1.9432925544569841), ("ph:03", 1.9432925544569841)]),
+        ("@p:(jon | smyth)", &["SCORER", "TFIDF"], &[("ph:91", 5.5), ("ph:01", 4.75), ("ph:90", 4.5), ("ph:04", 3.75), ("ph:93", 3.0), ("ph:00", 0.75), ("ph:03", 0.75)]),
+        ("@p:(jon | smyth)", &["SCORER", "BM25"], &[("ph:01", 1.930877990087295), ("ph:04", 1.5486338564371072), ("ph:91", 1.3470233780239806), ("ph:90", 1.1107428973896212), ("ph:93", 1.1107428973896212), ("ph:00", 0.40190145548654344), ("ph:03", 0.40190145548654344)]),
+        ("@p:(jon | smyth)", &["SCORER", "DISMAX"], &[("ph:01", 4.0), ("ph:04", 4.0), ("ph:90", 2.0), ("ph:91", 2.0), ("ph:93", 2.0), ("ph:00", 1.0), ("ph:03", 1.0)]),
+        ("@p:(jon | smyth)", &["SCORER", "TFIDF.DOCNORM"], &[("ph:01", 1.9), ("ph:04", 1.5), ("ph:93", 1.5), ("ph:91", 1.2222222222222223), ("ph:90", 1.125), ("ph:00", 0.3), ("ph:03", 0.3)]),
+        ("@p:(jon | smyth)", &["SCORER", "BM25STD.TANH"], &[("ph:01", 0.915442963072744), ("ph:04", 0.8892546735121925), ("ph:93", 0.8882363639451106), ("ph:91", 0.8860365571129476), ("ph:90", 0.8455554525180802), ("ph:00", 0.4508950282438057), ("ph:03", 0.4508950282438057)]),
+        ("@p:john @q:jon", &[], &[("ph:01", 6.240555774592154), ("ph:91", 5.612710251757983)]),
+        ("@p:john @q:jon", &["SCORER", "TFIDF"], &[("ph:91", 5.5), ("ph:01", 4.75)]),
+        ("@p:john @q:jon", &["SCORER", "BM25"], &[("ph:01", 1.930877990087295), ("ph:91", 1.3470233780239806)]),
+        ("@p:john @q:jon", &["SCORER", "DISMAX"], &[("ph:01", 5.0), ("ph:91", 3.0)]),
+        ("@p:john @q:jon", &["SCORER", "TFIDF.DOCNORM"], &[("ph:01", 1.9), ("ph:91", 1.2222222222222223)]),
+        ("@p:john @q:jon", &["SCORER", "BM25STD.TANH"], &[("ph:01", 0.915442963072744), ("ph:91", 0.8860365571129476)]),
+        ("@p:(smith) @q:smyth", &[], &[("ph:90", 5.7132427963242245), ("ph:04", 5.673408936716044)]),
+        ("@p:(smith) @q:smyth", &["SCORER", "TFIDF"], &[("ph:04", 3.75), ("ph:90", 2.0)]),
+        ("@p:(smith) @q:smyth", &["SCORER", "BM25"], &[("ph:04", 1.5486338564371072), ("ph:90", 0.5358686073153913)]),
+        ("@p:(smith) @q:smyth", &["SCORER", "DISMAX"], &[("ph:04", 5.0), ("ph:90", 2.0)]),
+        ("@p:(smith) @q:smyth", &["SCORER", "TFIDF.DOCNORM"], &[("ph:04", 1.5), ("ph:90", 0.5)]),
+        ("@p:(smith) @q:smyth", &["SCORER", "BM25STD.TANH"], &[("ph:90", 0.8913198875386024), ("ph:04", 0.8892546735121925)]),
+        ("@p:\"john smith\"", &[], &[("ph:90", 4.897824953783956)]),
+        ("@p:\"john smith\"", &["SCORER", "TFIDF"], &[("ph:90", 5.0)]),
+        ("@p:\"john smith\"", &["SCORER", "BM25"], &[("ph:90", 1.2130562261951328)]),
+        ("@p:\"john smith\"", &["SCORER", "DISMAX"], &[("ph:90", 3.0)]),
+        ("@p:\"john smith\"", &["SCORER", "TFIDF.DOCNORM"], &[("ph:90", 1.25)]),
+        ("@p:\"john smith\"", &["SCORER", "BM25STD.TANH"], &[("ph:90", 0.8409637719431037)]),
+        ("@p:john*", &[], &[("ph:00", 4.29726322013517), ("ph:90", 3.694077088839282)]),
+        ("@p:john*", &["SCORER", "TFIDF"], &[("ph:00", 4.0), ("ph:90", 4.0)]),
+        ("@p:john*", &["SCORER", "BM25"], &[("ph:00", 1.5289765346007516), ("ph:90", 0.9451219225374371)]),
+        ("@p:john*", &["SCORER", "DISMAX"], &[("ph:00", 4.0), ("ph:90", 2.0)]),
+        ("@p:john*", &["SCORER", "TFIDF.DOCNORM"], &[("ph:00", 1.6), ("ph:90", 1.0)]),
+        ("@p:john*", &["SCORER", "BM25STD.TANH"], &[("ph:00", 0.7910816735302957), ("ph:90", 0.7275580381760854)]),
+        ("@p:john=>{$phonetic:false}", &[], &[("ph:00", 4.29726322013517), ("ph:90", 3.694077088839282)]),
+        ("@p:john=>{$phonetic:false}", &["SCORER", "TFIDF"], &[("ph:00", 4.0), ("ph:90", 4.0)]),
+        ("@p:john=>{$phonetic:false}", &["SCORER", "BM25"], &[("ph:00", 1.5289765346007516), ("ph:90", 0.9451219225374371)]),
+        ("@p:john=>{$phonetic:false}", &["SCORER", "DISMAX"], &[("ph:00", 4.0), ("ph:90", 2.0)]),
+        ("@p:john=>{$phonetic:false}", &["SCORER", "TFIDF.DOCNORM"], &[("ph:00", 1.6), ("ph:90", 1.0)]),
+        ("@p:john=>{$phonetic:false}", &["SCORER", "BM25STD.TANH"], &[("ph:00", 0.7910816735302957), ("ph:90", 0.7275580381760854)]),
+        ("@p:john", &[], &[("ph:90", 6.536467200173622), ("ph:00", 6.240555774592154), ("ph:91", 2.0273512572188883), ("ph:01", 1.9432925544569841)]),
+        ("@p:john", &["SCORER", "TFIDF"], &[("ph:90", 7.0), ("ph:00", 4.75), ("ph:91", 1.5), ("ph:01", 0.75)]),
+        ("@p:john", &["SCORER", "BM25"], &[("ph:00", 1.930877990087295), ("ph:90", 1.6539633644405147), ("ph:01", 0.40190145548654344), ("ph:91", 0.40190145548654344)]),
+        ("@p:john", &["SCORER", "DISMAX"], &[("ph:00", 4.0), ("ph:90", 2.0), ("ph:01", 1.0), ("ph:91", 1.0)]),
+        ("@p:john", &["SCORER", "TFIDF.DOCNORM"], &[("ph:00", 1.9), ("ph:90", 1.75), ("ph:91", 0.3333333333333333), ("ph:01", 0.3)]),
+        ("@p:john", &["SCORER", "BM25STD.TANH"], &[("ph:90", 0.9266456247720228), ("ph:00", 0.915442963072744), ("ph:91", 0.4674777185891131), ("ph:01", 0.4508950282438057)]),
+        ("@p:john", &["VERBATIM"], &[("ph:00", 4.29726322013517), ("ph:90", 3.694077088839282)]),
+    ];
+    for (query, extra, want) in scores {
+        assert_scores_in(&mut c, "ph247", query, 2, extra, want);
+    }
+    #[rustfmt::skip]
+    let plans: &[(&str, &str)] = &[
+        ("@p:john", "@p:UNION {\n  @p:john\n  @p:<JN(expanded)\n  @p:+john(expanded)\n}\n"),
+        ("@q:john", "@q:UNION {\n  @q:john\n  @q:+john(expanded)\n}\n"),
+        ("john | mary", "UNION {\n  UNION {\n    john\n    <JN(expanded)\n    +john(expanded)\n  }\n  UNION {\n    mary\n    <MR(expanded)\n    +mari(expanded)\n    mari(expanded)\n  }\n}\n"),
+        ("@p:john=>{$phonetic:false}", "@p:UNION {\n  @p:john\n  @p:+john(expanded)\n}\n"),
+        ("ab", "UNION {\n  ab\n  <AP(expanded)\n  +ab(expanded)\n}\n"),
+        ("x", "UNION {\n  x\n  <S(expanded)\n  +x(expanded)\n}\n"),
+    ];
+    for (query, want) in plans {
+        assert_eq!(c.cmd(&["FT.EXPLAIN", "ph247", query]).s(), *want, "{query}");
+    }
+
+    // A document written again, or deleted, is in the index as it is now.
+    c.cmd(&["HSET", "ph:00", "p", "zzz yyy"]);
+    c.cmd(&["DEL", "ph:90"]);
+    let ids = |c: &mut Conn, q: &str| {
+        c.cmd(&["FT.SEARCH", "ph247", q, "NOCONTENT", "DIALECT", "2"])
+            .id_set()
+    };
+    assert_eq!(ids(&mut c, "@p:john"), ["ph:01", "ph:91"]);
+    assert_eq!(ids(&mut c, "@p:zzz"), ["ph:00"]);
+    // The shortest word given a code is `MIN_PHONETIC_TERM_LEN` bytes (3).
+    c.cmd(&["HSET", "ph:94", "p", "ab", "q", "zz"]);
+    assert_eq!(ids(&mut c, "@p:app"), ["ph:26"]);
+}
+
+// `search-flat-int8` is one switch for every server in this process: this keeps the int8 tests
+// apart, and other tests' FLAT indexes of 256+ dimensions may get a `flat_int8_indexes` entry.
+static FLAT_INT8: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn flat_int8_skipped(c: &mut Conn, index: &str) -> Option<u64> {
+    let info = c.cmd(&["FT.INFO", index]);
+    match info
+        .arr()
+        .chunks(2)
+        .find(|p| matches!(&p[0], V::Str(k) if k == "flat_int8_indexes"))
+        .map(|p| p[1].clone())
+    {
+        Some(V::Arr(copies)) => copies[0].get("skipped").s().parse().ok(),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_flat_int8_pass_gives_the_same_replies() {
+    let _one = FLAT_INT8.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = own_conn();
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "i8",
+            "PREFIX",
+            "1",
+            "i8:",
+            "SCHEMA",
+            "c",
+            "TAG",
+            "v",
+            "VECTOR",
+            "FLAT",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "300",
+            "DISTANCE_METRIC",
+            "COSINE",
+        ])
+        .ok()
+    );
+    let mut seed = 0x1033u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let centers: Vec<Vec<f32>> = (0..6)
+        .map(|_| {
+            (0..300)
+                .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
+                .collect()
+        })
+        .collect();
+    let mut near = move |i: usize| -> Vec<f32> {
+        centers[i % 6]
+            .iter()
+            .map(|x| x + ((next() % 2001) as f32 - 1000.0) / 5000.0)
+            .collect()
+    };
+    for i in 0..3_000 {
+        let tag = if i % 3 == 0 { "red" } else { "blue" };
+        hset_vector(&mut c, &format!("i8:{i}"), &[("c", tag)], "v", &near(i));
+    }
+    let queries: Vec<Vec<f32>> = (0..12).map(&mut near).collect();
+    let run = |c: &mut Conn| -> Vec<V> {
+        let mut out = Vec::new();
+        for q in &queries {
+            for query in [
+                "*=>[KNN 10 @v $q]",
+                "*=>[KNN 100 @v $q]",
+                "(@c:{blue})=>[KNN 10 @v $q]",
+            ] {
+                out.push(search_with_vector(c, "i8", query, q, &["NOCONTENT"]));
+            }
+        }
+        out
+    };
+    let exact = run(&mut c);
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "yes"]).ok());
+    let until = Instant::now() + Duration::from_secs(30);
+    let skipped = loop {
+        let with_pass = run(&mut c);
+        assert_eq!(with_pass, exact);
+        let info = c.cmd(&["FT.INFO", "i8"]);
+        if let Some(V::Arr(copies)) = info
+            .arr()
+            .chunks(2)
+            .find(|p| matches!(&p[0], V::Str(k) if k == "flat_int8_indexes"))
+            .map(|p| p[1].clone())
+        {
+            let skipped: u64 = copies[0].get("skipped").s().parse().unwrap();
+            if skipped > 0 {
+                break skipped;
+            }
+        }
+        assert!(Instant::now() < until, "the pass never skipped: {info:?}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(skipped > 0);
+    assert_eq!(
+        c.cmd(&["CONFIG", "GET", "search-flat-int8"]).arr()[1].s(),
+        "yes"
+    );
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
+    assert_eq!(run(&mut c), exact);
+}
+
+#[test]
+fn the_flat_int8_pass_keeps_the_order_of_exact_duplicates() {
+    let _one = FLAT_INT8.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = own_conn();
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
+    let mut seed = 0x1033_d0d0u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let distinct: Vec<Vec<f32>> = (0..40)
+        .map(|_| {
+            (0..256)
+                .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
+                .collect()
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..2_000).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, (next() % (i as u64 + 1)) as usize);
+    }
+    let metrics = ["L2", "IP", "COSINE"];
+    for metric in metrics {
+        let index = format!("dup{metric}");
+        assert!(
+            c.cmd(&[
+                "FT.CREATE",
+                &index,
+                "PREFIX",
+                "1",
+                &format!("{index}:"),
+                "SCHEMA",
+                "v",
+                "VECTOR",
+                "FLAT",
+                "6",
+                "TYPE",
+                "FLOAT32",
+                "DIM",
+                "256",
+                "DISTANCE_METRIC",
+                metric,
+            ])
+            .ok()
+        );
+        for &i in &order {
+            hset_vector(&mut c, &format!("{index}:{i}"), &[], "v", &distinct[i % 40]);
+        }
+    }
+    let run = |c: &mut Conn| -> Vec<V> {
+        let mut out = Vec::new();
+        for metric in metrics {
+            for q in distinct.iter().take(4) {
+                for k in [1, 10, 100] {
+                    out.push(search_with_vector(
+                        c,
+                        &format!("dup{metric}"),
+                        &format!("*=>[KNN {k} @v $q]"),
+                        q,
+                        &["NOCONTENT", "LIMIT", "0", "100"],
+                    ));
+                }
+            }
+        }
+        out
+    };
+    let exact = run(&mut c);
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "yes"]).ok());
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert_eq!(run(&mut c), exact);
+        if metrics
+            .iter()
+            .all(|m| flat_int8_skipped(&mut c, &format!("dup{m}")).is_some_and(|s| s > 0))
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "the pass never skipped");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(run(&mut c), exact);
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
+}
+
+#[test]
+fn drops_flushes_and_switching_right_after_the_flat_int8_build_is_set_off() {
+    let _one = FLAT_INT8.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = own_conn();
+    let mut seed = 0x1033_f1f1u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut vectors = |n: usize| -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|_| {
+                (0..512)
+                    .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
+                    .collect()
+            })
+            .collect()
+    };
+    let create = |c: &mut Conn| {
+        let _ = c.cmd(&["FT.DROPINDEX", "busy"]);
+        assert!(
+            c.cmd(&[
+                "FT.CREATE",
+                "busy",
+                "PREFIX",
+                "1",
+                "busy:",
+                "SCHEMA",
+                "v",
+                "VECTOR",
+                "FLAT",
+                "6",
+                "TYPE",
+                "FLOAT32",
+                "DIM",
+                "512",
+                "DISTANCE_METRIC",
+                "L2",
+            ])
+            .ok()
+        );
+    };
+    let data = vectors(6_000);
+    let queries = vectors(4);
+    let load = |c: &mut Conn| {
+        for (i, v) in data.iter().enumerate() {
+            hset_vector(c, &format!("busy:{i}"), &[], "v", v);
+        }
+    };
+    let search = |c: &mut Conn| -> Vec<V> {
+        queries
+            .iter()
+            .map(|q| search_with_vector(c, "busy", "*=>[KNN 10 @v $q]", q, &["NOCONTENT"]))
+            .collect()
+    };
+    for step in 0..3 {
+        assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
+        create(&mut c);
+        load(&mut c);
+        assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "yes"]).ok());
+        let _ = search(&mut c);
+        match step {
+            0 => assert!(c.cmd(&["FT.DROPINDEX", "busy", "DD"]).ok()),
+            1 => assert!(c.cmd(&["FLUSHALL"]).ok()),
+            _ => {
+                for on in ["no", "yes", "no", "yes"] {
+                    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", on]).ok());
+                }
+                assert!(c.cmd(&["FT.DROPINDEX", "busy", "DD"]).ok());
+            }
+        }
+        assert_eq!(c.cmd(&["DBSIZE"]), V::Int(0));
+    }
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
+    create(&mut c);
+    load(&mut c);
+    let exact = search(&mut c);
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "yes"]).ok());
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert_eq!(search(&mut c), exact);
+        if flat_int8_skipped(&mut c, "busy").is_some_and(|s| s > 0) {
+            break;
+        }
+        assert!(Instant::now() < until, "the pass never skipped");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(c.cmd(&["CONFIG", "SET", "search-flat-int8", "no"]).ok());
+    assert_eq!(search(&mut c), exact);
+}
+
+#[test]
+fn ft_create_filter_hash_and_json_and_vector_only() {
+    let mut c = own_conn();
+
+    // Validation errors (strict expression parsing)
+    assert!(matches!(
+        c.cmd(&["FT.CREATE", "f_bad1", "ON", "HASH", "FILTER"]),
+        V::Err(_)
+    ));
+    for bad_expr in [
+        "   ",
+        "@status = \"x\"",
+        "@a == 1 2",
+        "@a ==",
+        "(@a == 1",
+        "@a == 1)",
+    ] {
+        let reply = c.cmd(&[
+            "FT.CREATE",
+            "f_bad2",
+            "ON",
+            "HASH",
+            "FILTER",
+            bad_expr,
+            "SCHEMA",
+            "title",
+            "TEXT",
+        ]);
+        assert_eq!(
+            reply,
+            V::Err("Invalid filter expression".into()),
+            "expr={bad_expr}"
+        );
+    }
+
+    // Pre-existing hashes: only matching documents should be backfilled.
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:1",
+            "title",
+            "rust guide",
+            "status",
+            "published",
+            "views",
+            "100"
+        ]),
+        V::Int(3)
+    );
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:2",
+            "title",
+            "rust draft",
+            "status",
+            "draft",
+            "views",
+            "200"
+        ]),
+        V::Int(3)
+    );
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:3",
+            "title",
+            "rust low",
+            "status",
+            "published",
+            "views",
+            "5"
+        ]),
+        V::Int(3)
+    );
+
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_hash",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_doc:",
+            "FILTER",
+            "@status == \"published\" && @views >= 50",
+            "SCHEMA",
+            "title",
+            "TEXT",
+            "views",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+
+    // FT.INFO reports num_docs = 1 and index_definition.filter
+    let info = c.cmd(&["FT.INFO", "idx_flt_hash"]);
+    let info_text = format!("{info:?}");
+    assert!(
+        info_text.contains("filter"),
+        "FT.INFO missing filter: {info_text}"
+    );
+    assert!(
+        info_text.contains("@status == \\\"published\\\" && @views >= 50")
+            || info_text.contains("@status == \"published\" && @views >= 50"),
+        "FT.INFO missing filter expr: {info_text}"
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:1".into())])
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "@title:rust", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:1".into())])
+    );
+
+    // Partial HSET makes flt_doc:2 match -> enters index
+    assert_eq!(
+        c.cmd(&["HSET", "flt_doc:2", "status", "published"]),
+        V::Int(0)
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"])
+            .arr()[0],
+        V::Int(2)
+    );
+
+    // Partial HSET makes flt_doc:1 stop matching -> leaves index
+    assert_eq!(c.cmd(&["HSET", "flt_doc:1", "views", "10"]), V::Int(0));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:2".into())])
+    );
+
+    // ON JSON with alias and schema TAG boolean
+    assert!(
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:1",
+            "$",
+            r#"{"price": 25, "active": true}"#
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:2",
+            "$",
+            r#"{"price": 5, "active": true}"#
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "JSON.SET",
+            "flt_j:3",
+            "$",
+            r#"{"price": 30, "active": false}"#
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_json",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "flt_j:",
+            "FILTER",
+            "@price > 10 && @active == 1",
+            "SCHEMA",
+            "$.price",
+            "AS",
+            "price",
+            "NUMERIC",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_json", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_j:1".into())])
+    );
+    // JSON document leaves the index when updated so it no longer matches.
+    assert!(c.cmd(&["JSON.SET", "flt_j:1", "$.active", "false"]).ok());
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_json", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // VECTOR-only index (no postings -> exercises scan_docs fallback)
+    hset_vector(&mut c, "flt_v:1", &[("keep", "1")], "vec", &[1.0, 0.0]);
+    hset_vector(&mut c, "flt_v:2", &[("keep", "0")], "vec", &[0.9, 0.1]);
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_vec",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_v:",
+            "FILTER",
+            "@keep == 1",
+            "SCHEMA",
+            "vec",
+            "VECTOR",
+            "FLAT",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_vec", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_v:1".into())])
+    );
+    let agg = c.cmd(&["FT.AGGREGATE", "idx_flt_vec", "*"]);
+    assert_eq!(agg.arr()[0], V::Int(1));
+
+    // Missing field and non-numeric value in numeric comparison
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:4",
+            "title",
+            "no views",
+            "status",
+            "published"
+        ]),
+        V::Int(2)
+    );
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "flt_doc:5",
+            "title",
+            "bad views",
+            "status",
+            "published",
+            "views",
+            "notanumber"
+        ]),
+        V::Int(3)
+    );
+    // Neither missing nor non-numeric matches @views >= 50 (0 >= 50 is false)
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:2".into())])
+    );
+
+    // RENAME and COPY keep/remove based on filter
+    assert!(c.cmd(&["RENAME", "flt_doc:2", "flt_doc:2_renamed"]).ok());
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_doc:2_renamed".into())])
+    );
+    assert_eq!(
+        c.cmd(&["COPY", "flt_doc:2_renamed", "flt_doc:2_copy"]),
+        V::Int(1)
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"])
+            .arr()[0],
+        V::Int(2)
+    );
+
+    // FT.ALTER respects the index filter (TAG + NUMERIC + VECTOR)
+    assert!(
+        c.cmd(&["FT.ALTER", "idx_flt_hash", "SCHEMA", "ADD", "extra", "TAG"])
+            .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.ALTER",
+            "idx_flt_hash",
+            "SCHEMA",
+            "ADD",
+            "score",
+            "NUMERIC"
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_hash", "*", "NOCONTENT"])
+            .arr()[0],
+        V::Int(2)
+    );
+
+    // FT.ALTER ... SCHEMA ADD <field> VECTOR respects FILTER
+    hset_vector(&mut c, "flt_av:1", &[("keep", "1")], "v", &[1.0, 0.0]);
+    hset_vector(&mut c, "flt_av:2", &[("keep", "0")], "v", &[0.9, 0.1]);
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_alter_vec",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_av:",
+            "FILTER",
+            "@keep == 1",
+            "SCHEMA",
+            "keep",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert!(
+        c.cmd(&[
+            "FT.ALTER",
+            "idx_flt_alter_vec",
+            "SCHEMA",
+            "ADD",
+            "v",
+            "VECTOR",
+            "FLAT",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        search_with_vector(
+            &mut c,
+            "idx_flt_alter_vec",
+            "*=>[KNN 5 @v $q]",
+            &[1.0, 0.0],
+            &["NOCONTENT"],
+        ),
+        V::Arr(vec![V::Int(1), V::Str("flt_av:1".into())])
+    );
+    // Document stops matching -> leaves KNN results too
+    assert_eq!(c.cmd(&["HSET", "flt_av:1", "keep", "0"]), V::Int(0));
+    assert_eq!(
+        search_with_vector(
+            &mut c,
+            "idx_flt_alter_vec",
+            "*=>[KNN 5 @v $q]",
+            &[1.0, 0.0],
+            &["NOCONTENT"],
+        ),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // HDEL, HINCRBY, and HEXPIRE moving a document in and out
+    assert_eq!(
+        c.cmd(&["HSET", "flt_mut:1", "n", "10", "tag", "ok"]),
+        V::Int(2)
+    );
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "idx_flt_mut",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "flt_mut:",
+            "FILTER",
+            "@n >= 15 && @tag == \"ok\"",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+    // HINCRBY pushes n to 15 -> enters index
+    assert_eq!(c.cmd(&["HINCRBY", "flt_mut:1", "n", "5"]), V::Int(15));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("flt_mut:1".into())])
+    );
+    // HDEL removes tag -> leaves index
+    assert_eq!(c.cmd(&["HDEL", "flt_mut:1", "tag"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+    // Re-add tag with short HEXPIRE -> enters then expires out
+    assert_eq!(c.cmd(&["HSET", "flt_mut:1", "tag", "ok"]), V::Int(1));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]).arr()[0],
+        V::Int(1)
+    );
+    assert_eq!(
+        c.cmd(&["HEXPIRE", "flt_mut:1", "1", "FIELDS", "1", "tag"]),
+        V::Arr(vec![V::Int(1)])
+    );
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "idx_flt_mut", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // RESP3 FT.INFO: check exact values for index_definition.filter and num_docs
+    assert!(matches!(c.cmd(&["HELLO", "3"]), V::Map(_)));
+    let info3 = c.cmd(&["FT.INFO", "idx_flt_hash"]);
+    let V::Map(entries) = info3 else {
+        panic!("expected RESP3 map, got {info3:?}");
+    };
+    fn find_key<'a>(map: &'a [(V, V)], k: &str) -> Option<&'a V> {
+        map.iter()
+            .find(|(key, _)| matches!(key, V::Str(s) if s == k))
+            .map(|(_, v)| v)
+    }
+    assert_eq!(find_key(&entries, "num_docs"), Some(&V::Int(2)));
+    let Some(V::Map(def_map)) = find_key(&entries, "index_definition") else {
+        panic!("missing index_definition map");
+    };
+    assert_eq!(
+        find_key(def_map, "filter"),
+        Some(&V::Str("@status == \"published\" && @views >= 50".into()))
+    );
+    assert!(matches!(c.cmd(&["HELLO", "2"]), V::Arr(_)));
+}
+
+#[test]
+fn ft_create_filter_redis_8_10_3_edge_cases() {
+    let mut c = own_conn();
+
+    assert_eq!(
+        c.cmd(&[
+            "HSET",
+            "r8:1",
+            "status",
+            "published",
+            "views",
+            "100",
+            "title",
+            "a"
+        ]),
+        V::Int(3)
+    );
+    assert!(
+        c.cmd(&["JSON.SET", "rj:1", "$", r#"{"active": true, "n": 5}"#])
+            .ok()
+    );
+
+    let check_hash = |c: &mut Conn, idx: &str, filter: &str, expected: &[&str]| {
+        assert!(
+            c.cmd(&[
+                "FT.CREATE",
+                idx,
+                "ON",
+                "HASH",
+                "PREFIX",
+                "1",
+                "r8:",
+                "FILTER",
+                filter,
+                "SCHEMA",
+                "title",
+                "TEXT",
+            ])
+            .ok(),
+            "create {idx}"
+        );
+        let res = c.cmd(&["FT.SEARCH", idx, "*", "NOCONTENT"]);
+        let mut want = vec![V::Int(expected.len() as i64)];
+        want.extend(expected.iter().map(|k| V::Str((*k).into())));
+        assert_eq!(res, V::Arr(want), "filter={filter}");
+    };
+
+    // 1. @x != 1 when no document has x -> 0 documents; exists / !exists still work.
+    check_hash(&mut c, "r8_ne_missing", "@x != 1", &[]);
+    check_hash(&mut c, "r8_exists_missing", "exists(@x)", &[]);
+    check_hash(&mut c, "r8_not_exists_missing", "!exists(@x)", &["r8:1"]);
+
+    // 2. @status <= 50 when status holds text -> 0 documents
+    check_hash(&mut c, "r8_text_le_num", "@status <= 50", &[]);
+
+    // 3. @views > "abc" -> 0 documents
+    check_hash(&mut c, "r8_num_gt_text", "@views > \"abc\"", &[]);
+
+    // 8. @__key == "r8:1" -> r8:1
+    check_hash(&mut c, "r8_key", "@__key == \"r8:1\"", &["r8:1"]);
+
+    // 4. JSON, @active == 1, active not in the schema -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_no_schema",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == 1",
+            "SCHEMA",
+            "$.n",
+            "AS",
+            "n",
+            "NUMERIC",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_no_schema", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // 5. JSON, @active == 1, $.active AS active TAG -> rj:1
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_tag_one",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == 1",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_tag_one", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(1), V::Str("rj:1".into())])
+    );
+
+    // 6. JSON, @active == "true", active as TAG -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_tag_true_str",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@active == \"true\"",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_tag_true_str", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+
+    // 7. JSON, @n > 2, n not in the schema -> 0
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "rj_n_no_schema",
+            "ON",
+            "JSON",
+            "PREFIX",
+            "1",
+            "rj:",
+            "FILTER",
+            "@n > 2",
+            "SCHEMA",
+            "$.active",
+            "AS",
+            "active",
+            "TAG",
+        ])
+        .ok()
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "rj_n_no_schema", "*", "NOCONTENT"]),
+        V::Arr(vec![V::Int(0)])
+    );
+}
+
+// ── The distance a VECTOR_RANGE clause yields, in FT.AGGREGATE ───────────────
+//
+// `$YIELD_DISTANCE_AS` names a number each row holds for the steps after
+// the query, as RedisVL's SemanticRouter reads it: the replies are Redis
+// 8.10.2's for the same commands.
+
+/// Three routes' references: `greeting` at distance 0 and 0.292893230915
+/// (cosine, from the query `[1, 0]`), `farewell` at 1.
+fn route_index(c: &mut Conn, index: &str, prefix: &str) {
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        index,
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        prefix,
+        "SCHEMA",
+        "route_name",
+        "TAG",
+        "vector",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "COSINE",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    for (id, route, v) in [
+        ("1", "greeting", [1.0f32, 0.0]),
+        ("2", "greeting", [1.0, 1.0]),
+        ("3", "farewell", [0.0, 1.0]),
+    ] {
+        hset_vector(
+            c,
+            &format!("{prefix}{id}"),
+            &[("route_name", route)],
+            "vector",
+            &v,
+        );
+    }
+}
+
+/// FT.AGGREGATE over `route_index` with the range clause RedisVL sends,
+/// then `steps`: each row as its fields, by their names.
+fn aggregate_routes(c: &mut Conn, index: &str, steps: &[&str]) -> Vec<Vec<(String, V)>> {
+    aggregate_routes_by(
+        c,
+        index,
+        "@vector:[VECTOR_RANGE $distance_threshold $vector]=>{$YIELD_DISTANCE_AS: vector_distance}",
+        steps,
+    )
+}
+
+/// FT.AGGREGATE over `route_index` with `query`, its `$vector` `[1, 0]`.
+fn aggregate_routes_by(
+    c: &mut Conn,
+    index: &str,
+    query: &str,
+    steps: &[&str],
+) -> Vec<Vec<(String, V)>> {
+    let blob = vector(&[1.0, 0.0]);
+    let mut args: Vec<&[u8]> = vec![b"FT.AGGREGATE", index.as_bytes(), query.as_bytes()];
+    args.extend(steps.iter().map(|s| s.as_bytes()));
+    args.extend([
+        b"PARAMS".as_slice(),
+        b"4",
+        b"vector",
+        &blob,
+        b"distance_threshold",
+        b"2",
+        b"DIALECT",
+        b"2",
+    ]);
+    let reply = c.raw(&args);
+    reply.arr()[1..]
+        .iter()
+        .map(|row| {
+            row.arr()
+                .chunks(2)
+                .map(|pair| (pair[0].s().to_string(), pair[1].clone()))
+                .collect()
+        })
+        .collect()
+}
+
+/// The text of `name` in `row`.
+fn field<'a>(row: &'a [(String, V)], name: &str) -> &'a str {
+    row.iter()
+        .find(|(k, _)| k == name)
+        .unwrap_or_else(|| panic!("no {name} in {row:?}"))
+        .1
+        .s()
+}
+
+/// The row whose `route_name` is `route`.
+fn route<'a>(rows: &'a [Vec<(String, V)>], route: &str) -> &'a [(String, V)] {
+    rows.iter()
+        .find(|row| row.iter().any(|(k, v)| k == "route_name" && v.s() == route))
+        .unwrap_or_else(|| panic!("no {route} in {rows:?}"))
+}
+
+/// The names of a row's fields, in the order the reply gives them.
+fn names(row: &[(String, V)]) -> Vec<&str> {
+    row.iter().map(|(k, _)| k.as_str()).collect()
+}
+
+#[test]
+fn aggregate_rows_show_the_range_distance_first_under_its_yielded_name() {
+    let mut c = conn();
+    route_index(&mut c, "yd_rows", "yd_rows:");
+    let rows = aggregate_routes(&mut c, "yd_rows", &[]);
+    let mut distances: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    distances.sort();
+    assert_eq!(distances, ["0", "0.292893230915", "1"]);
+    assert!(
+        rows.iter().all(|row| names(row) == ["vector_distance"]),
+        "{rows:?}"
+    );
+
+    let rows = aggregate_routes(&mut c, "yd_rows", &["LOAD", "1", "@route_name"]);
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(names(row), ["vector_distance", "route_name"]);
+    }
+    let rows = aggregate_routes(&mut c, "yd_rows", &["ADDSCORES"]);
+    for row in &rows {
+        assert_eq!(names(row), ["vector_distance", "__score"]);
+    }
+    let rows = aggregate_routes(&mut c, "yd_rows", &["LOAD", "*"]);
+    for row in &rows {
+        assert_eq!(names(row)[0], "vector_distance", "{row:?}");
+        assert!(names(row).contains(&"route_name"), "{row:?}");
+    }
+}
+
+#[test]
+fn aggregate_rows_show_the_knn_distance_first_under_its_name() {
+    let mut c = conn();
+    route_index(&mut c, "yd_knn", "yd_knn:");
+    let query = "*=>[KNN 2 @vector $vector AS d]";
+    let rows = aggregate_routes_by(&mut c, "yd_knn", query, &[]);
+    let distances: Vec<&str> = rows.iter().map(|row| field(row, "d")).collect();
+    assert_eq!(distances, ["0", "0.292893230915"]);
+    assert!(rows.iter().all(|row| names(row) == ["d"]), "{rows:?}");
+
+    let rows = aggregate_routes_by(&mut c, "yd_knn", query, &["LOAD", "1", "@route_name"]);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(names(row), ["d", "route_name"]);
+    }
+    let rows = aggregate_routes_by(
+        &mut c,
+        "yd_knn",
+        query,
+        &[
+            "GROUPBY",
+            "1",
+            "@route_name",
+            "REDUCE",
+            "AVG",
+            "1",
+            "@d",
+            "AS",
+            "x",
+        ],
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(names(&rows[0]), ["route_name", "x"]);
+    assert_eq!(field(&rows[0], "x"), "0.146446615458");
+}
+
+/// SemanticRouter's route match: the average distance of each route's
+/// references, kept by a FILTER on it.
+#[test]
+fn avg_of_a_yielded_distance_is_its_mean_and_a_filter_keeps_it() {
+    let mut c = conn();
+    route_index(&mut c, "yd_avg", "yd_avg:");
+    let group = [
+        "GROUPBY",
+        "1",
+        "@route_name",
+        "REDUCE",
+        "AVG",
+        "1",
+        "vector_distance",
+        "AS",
+        "distance",
+    ];
+    let rows = aggregate_routes(&mut c, "yd_avg", &group);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        field(route(&rows, "greeting"), "distance"),
+        "0.146446615458"
+    );
+    assert_eq!(field(route(&rows, "farewell"), "distance"), "1");
+
+    let mut filtered = group.to_vec();
+    filtered.extend([
+        "FILTER",
+        "(@route_name == 'greeting' && @distance <= 0.5) || (@route_name == 'farewell' && @distance <= 0.5)",
+    ]);
+    let rows = aggregate_routes(&mut c, "yd_avg", &filtered);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(field(&rows[0], "route_name"), "greeting");
+    assert_eq!(field(&rows[0], "distance"), "0.146446615458");
+}
+
+#[test]
+fn every_reducer_reads_a_yielded_distance_as_a_number() {
+    let mut c = conn();
+    route_index(&mut c, "yd_reduce", "yd_reduce:");
+    for (reducer, args, greeting, farewell) in [
+        ("SUM", &["@vector_distance"][..], "0.292893230915", "1"),
+        ("MIN", &["@vector_distance"][..], "0", "1"),
+        ("MAX", &["@vector_distance"][..], "0.292893230915", "1"),
+        ("STDDEV", &["@vector_distance"][..], "0.207106789744", "0"),
+        ("QUANTILE", &["@vector_distance", "0.5"][..], "0", "1"),
+        ("COUNT_DISTINCT", &["@vector_distance"][..], "2", "1"),
+    ] {
+        let count = args.len().to_string();
+        let mut steps = vec!["GROUPBY", "1", "@route_name", "REDUCE", reducer, &count];
+        steps.extend(args);
+        steps.extend(["AS", "x"]);
+        let rows = aggregate_routes(&mut c, "yd_reduce", &steps);
+        assert_eq!(field(route(&rows, "greeting"), "x"), greeting, "{reducer}");
+        assert_eq!(field(route(&rows, "farewell"), "x"), farewell, "{reducer}");
+    }
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_reduce",
+        &[
+            "GROUPBY",
+            "1",
+            "@route_name",
+            "REDUCE",
+            "TOLIST",
+            "1",
+            "@vector_distance",
+            "AS",
+            "x",
+        ],
+    );
+    let listed = route(&rows, "greeting")
+        .iter()
+        .find(|(k, _)| k == "x")
+        .map(|(_, v)| {
+            v.arr()
+                .iter()
+                .map(|v| v.s().to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    let mut listed = listed;
+    listed.sort();
+    assert_eq!(listed, ["0", "0.292893230915"]);
+}
+
+#[test]
+fn apply_filter_sortby_and_groupby_read_a_yielded_distance() {
+    let mut c = conn();
+    route_index(&mut c, "yd_steps", "yd_steps:");
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &["APPLY", "@vector_distance * 2", "AS", "x"],
+    );
+    let mut doubled: Vec<&str> = rows.iter().map(|row| field(row, "x")).collect();
+    doubled.sort();
+    assert_eq!(doubled, ["0", "0.58578646183", "2"]);
+    assert!(
+        rows.iter()
+            .all(|row| names(row) == ["vector_distance", "x"]),
+        "{rows:?}"
+    );
+
+    let rows = aggregate_routes(&mut c, "yd_steps", &["FILTER", "@vector_distance < 0.5"]);
+    let mut kept: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["0", "0.292893230915"]);
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &["SORTBY", "2", "@vector_distance", "DESC"],
+    );
+    let order: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    assert_eq!(order, ["1", "0.292893230915", "0"]);
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &[
+            "GROUPBY",
+            "1",
+            "@vector_distance",
+            "REDUCE",
+            "COUNT",
+            "0",
+            "AS",
+            "c",
+        ],
+    );
+    let mut groups: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (field(row, "vector_distance"), field(row, "c")))
+        .collect();
+    groups.sort();
+    assert_eq!(groups, [("0", "1"), ("0.292893230915", "1"), ("1", "1")]);
 }

@@ -1,0 +1,51 @@
+# Metrics redis_exporter reports for Redis 8.12.2 and not for KiviDB, because KiviDB's INFO has
+# no field for them (yet). exporter_compat.py counts one of these as a skip on KiviDB, not a fail;
+# the check "Known gaps: up to date" fails once KiviDB reports one, so remove it from here then.
+# Measured on the default build.
+
+# Pub/sub, WATCH, tracking: INFO clients and INFO stats
+redis_pubsub_channels
+redis_pubsub_patterns
+redis_pubsubshard_channels
+redis_pubsub_clients
+redis_total_watched_keys
+redis_watching_clients
+redis_cluster_connections
+
+# Memory: the allocator's figures, scripts and functions
+redis_allocator_frag_bytes
+redis_allocator_frag_ratio
+redis_allocator_rss_bytes
+redis_allocator_rss_ratio
+redis_mem_overhead_db_hashtable_rehashing_bytes
+redis_memory_used_functions_bytes
+redis_memory_used_scripts_bytes
+redis_number_of_functions
+redis_number_of_libraries
+redis_defrag_key_hits
+redis_defrag_key_misses
+
+# Expiry and eviction: no field yet for the time spent over maxmemory, for a replica's expiry
+# list, or for the keys a database caches
+redis_db_keys_cached
+redis_current_eviction_exceeded_time_ms
+redis_eviction_exceeded_time_ms_total
+redis_slave_expires_tracked_keys
+
+# Persistence: the last load, and RESTORE payloads
+redis_rdb_last_load_expired_keys
+redis_rdb_last_load_loaded_keys
+redis_dump_payload_sanitizations
+
+# Threads and CPU
+redis_config_io_threads
+redis_io_threaded_reads_processed
+redis_io_threaded_writes_processed
+redis_io_threads_active
+redis_cpu_sys_main_thread_seconds_total
+redis_cpu_user_main_thread_seconds_total
+
+# Replies
+redis_reply_buffer_expands_total
+redis_reply_buffer_shrinks_total
+redis_unexpected_error_replies

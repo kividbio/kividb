@@ -3,7 +3,7 @@
 claude-mem's server runtime (Claude-Mem Server, the Docker deployment) keeps its generation job queue in
 BullMQ, on Redis or Valkey. KiviDB works as that server: jobs are enqueued, processed, retried, failed,
 cancelled and kept across restarts the same way they are on Redis 8 and on the Valkey claude-mem ships with.
-Use the **`-lua` image** (`kividb/kividb:v1.2.0-lua`): BullMQ runs its queue operations as Lua scripts, and
+Use the **`-lua` image** (`kividb/kividb:v1.3.0-lua`): BullMQ runs its queue operations as Lua scripts, and
 the default KiviDB image has no Lua.
 
 **Checked:** with claude-mem `v15.9.0` (BullMQ `5.81.5`, ioredis `5.11.1`), 18 of 18 queue checks pass on
@@ -29,7 +29,7 @@ the `valkey` service, so `CLAUDE_MEM_REDIS_URL` (`redis://valkey:6379`) stays as
 ```yaml
 services:
   valkey:
-    image: kividb/kividb:v1.2.0-lua
+    image: kividb/kividb:v1.3.0-lua
     # What claude-mem asks of Valkey: append-only file on (fsync every second) and noeviction.
     command: ["--port", "6379", "--protected-mode", "no", "--aof", "--maxmemory-policy", "noeviction"]
     volumes:
@@ -76,7 +76,7 @@ so nothing is billed:
 - with the worker stopped, 10 jobs wait; they are still there after the server restarts (append-only file
   on), and run when the worker comes back. A retry's backoff (a delayed job) survives a restart too;
 - claude-mem's server and worker restart without losing job state; two workers share 12 jobs, each run once;
-- the session-summary queue works, and nothing is left active or stalled at the end.
+- the session-summary queue works, and nothing is left active or stuck at the end.
 
 The BullMQ commands this sends include `EVALSHA` (its Lua scripts), streams (`XADD`, `XREAD`) for queue
 events, `BZPOPMIN`, sorted sets, lists and hashes.

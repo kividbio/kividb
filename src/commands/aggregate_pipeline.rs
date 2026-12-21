@@ -15,6 +15,187 @@
 
 pub type Row = ahash::AHashMap<String, String>;
 
+// ── Numbers ─────────────────────────────────────────────────────────────────
+//
+// A row's values are strings, but a number the pipeline computed, or read
+// from a NUMERIC field, is a number to the steps after it (they work on the
+// double, not on the text of it), and is written as Redis writes a double:
+// as an integer when it is one (and fits), else with 12 significant digits
+// (`1.20376952202`). So a number is held in a row as this marker and its 16
+// hex digits of bits, and written as text only where the reply is
+// (`value_reply`), or where a step takes it as text (`text_of`).
+
+pub(crate) const NUMBER: char = '\u{2}';
+
+/// `x` as a row holds a number.
+pub(crate) fn number_value(x: f64) -> String {
+    format!("{NUMBER}{:016x}", x.to_bits())
+}
+
+/// The number a row value is, if it is held as one.
+pub(crate) fn held_number(value: &str) -> Option<f64> {
+    let digits = value.strip_prefix(NUMBER)?;
+    // Exactly the 16 lower case hex digits of the bits: no sign, no space.
+    if digits.len() != 16 {
+        return None;
+    }
+    let mut bits = 0u64;
+    for b in digits.bytes() {
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => return None,
+        };
+        bits = bits << 4 | u64::from(nibble);
+    }
+    Some(f64::from_bits(bits))
+}
+
+/// What a stored text that starts with one of the row's markers is given in
+/// front of it, so that it is not taken for what the marker marks.
+pub(crate) const ESCAPE: char = '\u{3}';
+
+/// `raw`, a value as a document holds it, as a row holds it: with [`ESCAPE`]
+/// in front if it starts with a marker.
+pub(crate) fn escaped(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.starts_with([NUMBER, NESTED, ESCAPE]) {
+        std::borrow::Cow::Owned(format!("{ESCAPE}{raw}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+/// A row value as a number: one held as a number, or text that reads as one.
+pub(crate) fn as_number(value: &str) -> Option<f64> {
+    held_number(value).or_else(|| value.parse::<f64>().ok())
+}
+
+/// A row value as text: a number as Redis writes it, anything else as it is.
+pub(crate) fn text_of(value: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(text) = value.strip_prefix(ESCAPE) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    match held_number(value) {
+        Some(x) => std::borrow::Cow::Owned(redis_number_text(x)),
+        None => std::borrow::Cow::Borrowed(value),
+    }
+}
+
+/// A double as Redis writes it in an aggregate reply: an integer when it is
+/// one that fits in 64 bits (`%lld`), else `%.12g`; `nan`, `-nan`, `inf` and
+/// `-inf` for the rest, the sign of a NaN as the C library prints it.
+pub(crate) fn redis_number_text(x: f64) -> String {
+    let mut out = String::new();
+    write_redis_number(x, &mut out);
+    out
+}
+
+/// A stack buffer for the 12 significant digits of a double in exponent
+/// form (`-1.23456789012e-308`, 19 bytes at most).
+struct Digits {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl std::fmt::Write for Digits {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// [`redis_number_text`], written at the end of `out`: the 12 digits are
+/// asked for once, in exponent form, and laid out as `%.12g` lays them out
+/// (fixed for an exponent of -4 to 11, else exponent form; trailing zeros
+/// off), with no second formatting, no split and no parse.
+pub(crate) fn write_redis_number(x: f64, out: &mut String) {
+    use std::fmt::Write;
+    if x.is_nan() {
+        out.push_str(if x.is_sign_negative() { "-nan" } else { "nan" });
+        return;
+    }
+    if x.is_infinite() {
+        out.push_str(if x > 0.0 { "inf" } else { "-inf" });
+        return;
+    }
+    if x == x.trunc() && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) {
+        let _ = write!(out, "{}", x as i64);
+        return;
+    }
+    let mut buf = Digits {
+        bytes: [0; 32],
+        len: 0,
+    };
+    let _ = write!(buf, "{x:.11e}");
+    let text = &buf.bytes[..buf.len];
+    let (negative, text) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
+    };
+    // `d.ddddddddddde[-]x`: the 12 digits, then the exponent.
+    let mut digits = [0u8; 12];
+    digits[0] = text[0];
+    digits[1..].copy_from_slice(&text[2..13]);
+    let (exp_negative, exp_digits) = match text[14..].split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, &text[14..]),
+    };
+    let mut exponent = 0i32;
+    for &b in exp_digits {
+        exponent = exponent * 10 + i32::from(b - b'0');
+    }
+    if exp_negative {
+        exponent = -exponent;
+    }
+    // Trailing zeros of the digits are not written (the first is not zero).
+    let mut used = digits.len();
+    while used > 1 && digits[used - 1] == b'0' {
+        used -= 1;
+    }
+    let digits = std::str::from_utf8(&digits[..used]).unwrap_or("0");
+    if negative {
+        out.push('-');
+    }
+    if !(-4..12).contains(&exponent) {
+        out.push_str(&digits[..1]);
+        if used > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let _ = write!(
+            out,
+            "e{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        );
+    } else if exponent < 0 {
+        out.push_str("0.");
+        for _ in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    } else {
+        // The digits before the point, zeros where the digits ran out, then
+        // the rest of them after it.
+        let before = exponent as usize + 1;
+        if used <= before {
+            out.push_str(digits);
+            for _ in used..before {
+                out.push('0');
+            }
+        } else {
+            out.push_str(&digits[..before]);
+            out.push('.');
+            out.push_str(&digits[before..]);
+        }
+    }
+}
+
 // ── Values that are not strings ──────────────────────────────────────────────
 //
 // A row's values are strings, which is what nearly every stage of a
@@ -55,8 +236,30 @@ pub fn value_reply(value: &str, resp: u8) -> Vec<u8> {
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
     {
         Some(value) => write(&value, resp),
-        None => resp_bulk_str(value),
+        None => resp_bulk_str(&text_of(value)),
     }
+}
+
+/// [`value_reply`] written at the end of `out`; `scratch` holds the text of a
+/// held number and is cleared on the way in.
+pub(crate) fn write_value_reply(out: &mut Vec<u8>, value: &str, resp: u8, scratch: &mut String) {
+    use crate::resp::write::push_header;
+    if value.starts_with(NESTED) {
+        out.extend_from_slice(&value_reply(value, resp));
+        return;
+    }
+    let text: &str = if let Some(text) = value.strip_prefix(ESCAPE) {
+        text
+    } else if let Some(x) = held_number(value) {
+        scratch.clear();
+        write_redis_number(x, scratch);
+        scratch.as_str()
+    } else {
+        value
+    };
+    push_header(out, b'$', text.len());
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\r\n");
 }
 
 /// Rows in the order `keys` gives: each a field and whether ascending.
@@ -69,9 +272,9 @@ fn compare_rows(a: &Row, b: &Row, keys: &[(String, bool)]) -> std::cmp::Ordering
     for (field, ascending) in keys {
         let va = a.get(field).map(|s| s.as_str()).unwrap_or("");
         let vb = b.get(field).map(|s| s.as_str()).unwrap_or("");
-        let ord = match (va.parse::<f64>(), vb.parse::<f64>()) {
-            (Ok(na), Ok(nb)) => na.total_cmp(&nb),
-            _ => va.cmp(vb),
+        let ord = match (as_number(va), as_number(vb)) {
+            (Some(na), Some(nb)) => na.total_cmp(&nb),
+            _ => text_of(va).cmp(&text_of(vb)),
         };
         let ord = if *ascending { ord } else { ord.reverse() };
         if ord != std::cmp::Ordering::Equal {
@@ -102,51 +305,175 @@ fn parse_sort_keys(words: &[String]) -> Vec<(String, bool)> {
     keys
 }
 
-/// The number at `cmd[i]`, or 0.
+/// The number at `cmd[i]`, or 0. A count is the client's word: no more
+/// than the arguments after it.
 fn count_at(cmd: &[&[u8]], i: usize) -> usize {
     cmd.get(i)
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0)
+        .min(cmd.len())
+}
+
+/// `at + n`, and no further than the end of `cmd`.
+fn step(cmd: &[&[u8]], at: usize, n: usize) -> usize {
+    at.saturating_add(n).min(cmd.len())
 }
 
 /// Where the clause at `cmd[i]` ends: what [`run_within`] steps over for it,
-/// without running it.
+/// without running it. Always past `i`, and never past the end of `cmd`.
 fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
     let is = |at: usize, word: &str| {
         cmd.get(at)
             .is_some_and(|a| a.eq_ignore_ascii_case(word.as_bytes()))
     };
     let clause = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
-    match clause.as_str() {
-        "LOAD" if cmd.get(i + 1).is_some_and(|a| *a == b"*") => i + 2,
-        "LOAD" | "PARAMS" => i + 2 + count_at(cmd, i + 1),
+    let end = match clause.as_str() {
+        "LOAD" if cmd.get(i + 1).is_some_and(|a| *a == b"*") => step(cmd, i, 2),
+        "LOAD" | "PARAMS" => step(cmd, step(cmd, i, 2), count_at(cmd, i + 1)),
         "GROUPBY" => {
-            let mut at = i + 2 + count_at(cmd, i + 1);
+            let mut at = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             while is(at, "REDUCE") {
-                at += 3 + count_at(cmd, at + 2);
+                at = step(cmd, step(cmd, at, 3), count_at(cmd, at + 2));
                 if is(at, "AS") {
-                    at += 2;
+                    at = step(cmd, at, 2);
                 }
             }
             at
         }
-        "APPLY" if is(i + 2, "AS") => i + 4,
-        "APPLY" | "FILTER" | "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => i + 2,
+        "APPLY" if is(i + 2, "AS") => step(cmd, i, 4),
+        "APPLY" | "FILTER" | "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => step(cmd, i, 2),
         "SORTBY" => {
-            let at = i + 2 + count_at(cmd, i + 1);
-            if is(at, "MAX") { at + 2 } else { at }
+            let at = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
+            if is(at, "MAX") { step(cmd, at, 2) } else { at }
         }
-        "LIMIT" => i + 3,
+        "LIMIT" => step(cmd, i, 3),
         "WITHCURSOR" => {
             let mut at = i + 1;
             while is(at, "COUNT") || is(at, "MAXIDLE") {
-                at += 2;
+                at = step(cmd, at, 2);
             }
             at
         }
         _ => i + 1,
+    };
+    end.max(i + 1)
+}
+
+/// The clauses from `cmd[start]` on, checked before any of them is run or
+/// stepped over: every count a clause gives (`LOAD n`, `GROUPBY n`, a
+/// `REDUCE`'s `nargs`, `SORTBY n`, `PARAMS n`) is a number of the size
+/// Redis takes, and no more than the arguments left; `SORTBY`'s `MAX`,
+/// `LIMIT`'s two numbers and `WITHCURSOR`'s `COUNT` and `MAXIDLE` are
+/// numbers. The errors are Redis 8.10's, without its `SEARCH_PARSE_ARGS`
+/// code, as the other search errors here are.
+pub fn check(cmd: &[&[u8]], start: usize) -> Result<(), String> {
+    let is = |at: usize, word: &str| {
+        cmd.get(at)
+            .is_some_and(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+    };
+    let mut i = start;
+    while i < cmd.len() {
+        let clause = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
+        i = match clause.as_str() {
+            "LOAD" if cmd.get(i + 1).is_some_and(|a| *a == b"*") => i + 2,
+            "LOAD" | "PARAMS" => i + 2 + clause_count(cmd, i + 1, &clause)?,
+            "GROUPBY" => {
+                let mut at = i + 2 + clause_count(cmd, i + 1, "GROUPBY")?;
+                while is(at, "REDUCE") {
+                    let Some(function) = cmd.get(at + 1) else {
+                        return Err(none_provided("REDUCE"));
+                    };
+                    let function = String::from_utf8_lossy(function).to_ascii_uppercase();
+                    at += 3 + clause_count(cmd, at + 2, &function)?;
+                    if is(at, "AS") {
+                        at += 2;
+                    }
+                }
+                at
+            }
+            "SORTBY" => {
+                let at = i + 2 + clause_count(cmd, i + 1, "SORTBY")?;
+                if is(at, "MAX") {
+                    let max = cmd.get(at + 1).ok_or_else(|| none_provided("MAX"))?;
+                    std::str::from_utf8(max)
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or_else(|| not_converted("MAX"))?;
+                    at + 2
+                } else {
+                    at
+                }
+            }
+            "LIMIT" => {
+                let number = |at: usize| {
+                    cmd.get(at)
+                        .and_then(|a| std::str::from_utf8(a).ok())
+                        .and_then(|s| s.parse::<i64>().ok())
+                        // `strtoll`'s overflow, to Redis, as `i64::MAX` is.
+                        .is_some_and(|n| (0..i64::MAX).contains(&n))
+                };
+                if !number(i + 1) || !number(i + 2) {
+                    return Err("LIMIT needs two numeric arguments".to_string());
+                }
+                i + 3
+            }
+            "WITHCURSOR" => {
+                let mut at = i + 1;
+                while is(at, "COUNT") || is(at, "MAXIDLE") {
+                    let what = String::from_utf8_lossy(cmd[at]).to_ascii_uppercase();
+                    clause_number(cmd, at + 1, &what)?;
+                    at += 2;
+                }
+                at
+            }
+            _ => clause_end(cmd, i),
+        };
     }
+    Ok(())
+}
+
+fn none_provided(what: &str) -> String {
+    format!("Bad arguments for {what}: Expected an argument, but none provided")
+}
+
+fn not_converted(what: &str) -> String {
+    format!("Bad arguments for {what}: Could not convert argument to expected type")
+}
+
+/// The number at `cmd[at]`, as Redis reads the number of a clause: an
+/// integer, from 0 to `u32::MAX`.
+fn clause_number(cmd: &[&[u8]], at: usize, what: &str) -> Result<usize, String> {
+    let raw = cmd.get(at).ok_or_else(|| none_provided(what))?;
+    let n = std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        // Redis reads the number with `strtoll`, whose overflow it cannot
+        // tell from these two.
+        .filter(|n| *n != i64::MAX && *n != i64::MIN)
+        .ok_or_else(|| {
+            if what == "LOAD" {
+                "Bad arguments for LOAD: Expected number of fields or `*`".to_string()
+            } else {
+                not_converted(what)
+            }
+        })?;
+    if !(0..=u32::MAX as i64).contains(&n) {
+        return Err(format!(
+            "Bad arguments for {what}: Value is outside acceptable bounds"
+        ));
+    }
+    Ok(n as usize)
+}
+
+/// The count at `cmd[at]` of the clause `what`: a [`clause_number`], and no
+/// more than the arguments after it.
+fn clause_count(cmd: &[&[u8]], at: usize, what: &str) -> Result<usize, String> {
+    let n = clause_number(cmd, at, what)?;
+    if n > cmd.len().saturating_sub(at + 1) {
+        return Err(none_provided(what));
+    }
+    Ok(n)
 }
 
 /// Where the option `name` (`TIMEOUT`, ...) is in the clauses from
@@ -179,14 +506,46 @@ pub fn option_at(cmd: &[&[u8]], start: usize, name: &str) -> Option<usize> {
 ///
 /// [`DEADLINE_EVERY`]: crate::commands::search::DEADLINE_EVERY
 pub fn run_within(
-    mut rows: Vec<Row>,
+    rows: Vec<Row>,
     cmd: &[&[u8]],
     start_idx: usize,
     deadline: Option<std::time::Instant>,
 ) -> (Vec<Row>, bool) {
+    let (rows, cut, _) = run_counted(rows, cmd, start_idx, deadline);
+    (rows, cut)
+}
+
+/// [`run_within`], and the number of groups the last `GROUPBY` made, before
+/// any `LIMIT` or `SORTBY ... MAX` cut them down: it is what Redis reports
+/// as the total of a grouped aggregation, so that a client can page through
+/// the groups. With no `GROUPBY`, a `SORTBY` gives the number of rows that
+/// reached it, which is Redis's total of a sorted aggregation. `None` when
+/// there is neither, or a `FILTER` follows (Redis's total then depends on
+/// how many rows it read before the page was full, and is not the same under
+/// RESP2 and RESP3).
+pub fn run_counted(
+    rows: Vec<Row>,
+    cmd: &[&[u8]],
+    start_idx: usize,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<Row>, bool, Option<usize>) {
+    run_from(rows, cmd, start_idx, deadline, false, None)
+}
+
+/// [`run_counted`] from `cmd[start_idx]` on, given what the steps before
+/// it left: whether they were cut short (`cut`: only `LIMIT` runs then) and
+/// the number of groups the last `GROUPBY` made. [`StreamGroups`] ran a
+/// query's first `GROUPBY` with the scan; the steps after it start here.
+pub fn run_from(
+    mut rows: Vec<Row>,
+    cmd: &[&[u8]],
+    start_idx: usize,
+    deadline: Option<std::time::Instant>,
+    mut cut: bool,
+    mut groups: Option<usize>,
+) -> (Vec<Row>, bool, Option<usize>) {
     use crate::commands::search::{deadline_due, no_time_for};
     let mut i = start_idx;
-    let mut cut = false;
 
     while i < cmd.len() {
         let clause = match std::str::from_utf8(cmd[i]) {
@@ -211,17 +570,13 @@ pub fn run_within(
                     i += 1;
                     continue;
                 }
-                let count = cmd
-                    .get(i)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
-                i += 1 + count;
+                i = step(cmd, step(cmd, i, 1), count_at(cmd, i));
             }
 
             "GROUPBY" => {
                 let (consumed, new_rows) = run_groupby(rows, cmd, i, deadline, &mut cut);
                 rows = new_rows;
+                groups = Some(rows.len());
                 i = consumed;
             }
 
@@ -260,7 +615,7 @@ pub fn run_within(
                                 cut = true;
                                 break;
                             }
-                            let value = crate::commands::expr::eval(&ast, row).to_resp_string();
+                            let value = crate::commands::expr::eval(&ast, row).row_string();
                             row.insert(alias.clone(), value);
                         }
                         rows.truncate(done);
@@ -271,6 +626,7 @@ pub fn run_within(
             }
 
             "FILTER" => {
+                groups = None;
                 i += 1;
                 if let Some(expr_bytes) = cmd.get(i) {
                     if let Ok(expr_str) = std::str::from_utf8(expr_bytes)
@@ -290,15 +646,11 @@ pub fn run_within(
 
             "SORTBY" => {
                 i += 1;
-                let nargs = cmd
-                    .get(i)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
+                let nargs = count_at(cmd, i);
                 i += 1;
 
                 let mut sort_keys: Vec<(String, bool)> = Vec::new();
-                let end = i + nargs;
+                let end = step(cmd, i, nargs);
                 while i < end && i < cmd.len() {
                     let field = match std::str::from_utf8(cmd[i]) {
                         Ok(s) => s.trim_start_matches('@').to_string(),
@@ -333,6 +685,19 @@ pub fn run_within(
                 if no_time_for(deadline, rows.len()) {
                     cut = true;
                 } else {
+                    // The rows that reach the sort are the total of a
+                    // query with no `GROUPBY` (Redis counts them in the
+                    // sorter), whatever `MAX` or `LIMIT` keep of them. A
+                    // `SORTBY 0` sorts nothing and counts nothing.
+                    if groups.is_none() && !sort_keys.is_empty() {
+                        groups = Some(rows.len());
+                    }
+                    // Rows level on every key keep their order so far (that
+                    // of their documents' writes, before a GROUPBY), or its
+                    // reverse where the last key is descending, as in Redis.
+                    if sort_keys.last().is_some_and(|(_, ascending)| !ascending) {
+                        rows.reverse();
+                    }
                     rows.sort_by(|a, b| compare_rows(a, b, &sort_keys));
                 }
 
@@ -368,12 +733,7 @@ pub fn run_within(
 
             // `PARAMS n name value …` was read by the query parser.
             "PARAMS" => {
-                let n = cmd
-                    .get(i + 1)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
-                i += 2 + n;
+                i = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             }
 
             // Read where the command is: they say nothing to the pipeline.
@@ -396,7 +756,7 @@ pub fn run_within(
         }
     }
 
-    (rows, cut)
+    (rows, cut, groups)
 }
 
 // ── GROUPBY + REDUCE ────────────────────────────────────────────────────────
@@ -404,21 +764,28 @@ pub fn run_within(
 // Extracted as its own function to keep `run` readable. Returns the
 // post-clause cursor index and the new rows.
 
-fn run_groupby(
-    rows: Vec<Row>,
-    cmd: &[&[u8]],
-    start: usize,
-    deadline: Option<std::time::Instant>,
-    cut: &mut bool,
-) -> (usize, Vec<Row>) {
-    use crate::commands::search::{DEADLINE_EVERY, deadline_due, past_deadline};
+/// One `REDUCE` of a `GROUPBY`.
+#[derive(Debug)]
+struct Reducer {
+    func: String,
+    args: Vec<String>,
+    alias: String,
+}
+
+impl Reducer {
+    /// The field the reducer reads (its first argument), or "".
+    fn field(&self) -> &str {
+        self.args.first().map(String::as_str).unwrap_or("")
+    }
+}
+
+/// The `GROUPBY` at `cmd[start]`: where it ends, the properties it groups
+/// by, and its reducers.
+fn parse_groupby(cmd: &[&[u8]], start: usize) -> (usize, Vec<String>, Vec<Reducer>) {
     let mut i = start + 1; // skip GROUPBY
 
-    let nargs = cmd
-        .get(i)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+    // Counts are the client's word: no more than the arguments there are.
+    let nargs = count_at(cmd, i);
     i += 1;
 
     let mut group_props: Vec<String> = Vec::new();
@@ -427,13 +794,6 @@ fn run_groupby(
             group_props.push(prop.trim_start_matches('@').to_string());
         }
         i += 1;
-    }
-
-    #[derive(Debug)]
-    struct Reducer {
-        func: String,
-        args: Vec<String>,
-        alias: String,
     }
 
     let mut reducers: Vec<Reducer> = Vec::new();
@@ -454,11 +814,7 @@ fn run_groupby(
         };
         i += 1;
 
-        let r_nargs = cmd
-            .get(i)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+        let r_nargs = count_at(cmd, i);
         i += 1;
 
         let mut args: Vec<String> = Vec::new();
@@ -491,6 +847,28 @@ fn run_groupby(
 
         reducers.push(Reducer { func, args, alias });
     }
+    (i, group_props, reducers)
+}
+
+/// The columns of the rows the `GROUPBY` at `cmd[start]` makes, in the order
+/// Redis shows them: the properties it groups by, then its reducers' names.
+pub(crate) fn group_columns(cmd: &[&[u8]], start: usize) -> Vec<String> {
+    let (_, props, reducers) = parse_groupby(cmd, start);
+    props
+        .into_iter()
+        .chain(reducers.into_iter().map(|reducer| reducer.alias))
+        .collect()
+}
+
+fn run_groupby(
+    rows: Vec<Row>,
+    cmd: &[&[u8]],
+    start: usize,
+    deadline: Option<std::time::Instant>,
+    cut: &mut bool,
+) -> (usize, Vec<Row>) {
+    use crate::commands::search::{DEADLINE_EVERY, deadline_due, past_deadline};
+    let (i, group_props, reducers) = parse_groupby(cmd, start);
 
     // The rows of each group, groups in the order they first appear.
     let mut index: ahash::AHashMap<Vec<String>, usize> = ahash::AHashMap::new();
@@ -543,14 +921,370 @@ fn run_groupby(
     (i, new_rows)
 }
 
+// ── GROUPBY as the documents are read ───────────────────────────────────────
+//
+// Steps that begin with a GROUPBY whose reducers each keep a running value
+// (COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT) have no use for the rows of
+// the documents: each document goes into its group as the scan reads it,
+// and is never a row. A row is a map of every field of the document, each
+// name and value a string of its own: on #761's 2,000,000 documents of four
+// fields, some 14 million allocations and over a gigabyte held until the
+// GROUPBY made its 1,000 groups of them.
+//
+// The groups, their order (that in which they first appear) and every
+// reducer's value are those `run_groupby` makes of the same documents in
+// the same order: the values a document is read for are those its row would
+// hold, and sums are added up in the same order.
+
+/// A reducer's value so far, in a group.
+#[derive(Debug)]
+enum Running {
+    Count,
+    /// The sum of the values that read as numbers, and how many there were:
+    /// SUM, and AVG, which divides it by them, as `reduce` does.
+    Sum(f64, usize),
+    Avg(f64, usize),
+    Min(Option<f64>),
+    Max(Option<f64>),
+    /// The distinct values, a missing one as "".
+    Distinct(ahash::AHashSet<Box<str>>),
+}
+
+impl Running {
+    /// What a reducer of `func` starts from, if it can run as documents
+    /// are read.
+    fn new(func: &str) -> Option<Self> {
+        Some(match func {
+            "COUNT" => Running::Count,
+            // `Iterator::sum` of f64 starts from -0.0, as `reduce` adds up.
+            "SUM" => Running::Sum(-0.0, 0),
+            "AVG" => Running::Avg(-0.0, 0),
+            "MIN" => Running::Min(None),
+            "MAX" => Running::Max(None),
+            "COUNT_DISTINCT" | "COUNT_DISTINCTISH" => Running::Distinct(Default::default()),
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn add(&mut self, value: Option<&str>) {
+        // Text of a document, never a number a row holds.
+        let number = || value.and_then(|v| v.parse::<f64>().ok());
+        match self {
+            Running::Count => {}
+            Running::Sum(sum, count) | Running::Avg(sum, count) => {
+                if let Some(n) = number() {
+                    *sum += n;
+                    *count += 1;
+                }
+            }
+            // As `Iterator::min_by` keeps the first of equal values and
+            // `max_by` the last.
+            Running::Min(least) => {
+                if let Some(n) = number()
+                    && least.is_none_or(|l| n.total_cmp(&l).is_lt())
+                {
+                    *least = Some(n);
+                }
+            }
+            Running::Max(most) => {
+                if let Some(n) = number()
+                    && most.is_none_or(|m| n.total_cmp(&m).is_ge())
+                {
+                    *most = Some(n);
+                }
+            }
+            Running::Distinct(seen) => {
+                let value = value.unwrap_or("");
+                if !seen.contains(value) {
+                    seen.insert(value.into());
+                }
+            }
+        }
+    }
+
+    /// The reducer's value for a group of `members` documents.
+    fn value(self, members: usize) -> String {
+        match self {
+            Running::Count => members.to_string(),
+            Running::Sum(sum, count) => number_value(sum_of(sum, count)),
+            Running::Avg(sum, count) => number_value(average_of(sum, count)),
+            Running::Min(n) => number_value(n.unwrap_or(f64::INFINITY)),
+            Running::Max(n) => number_value(n.unwrap_or(f64::NEG_INFINITY)),
+            Running::Distinct(seen) => seen.len().to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StreamGroup {
+    /// The group's value of each property it is grouped by.
+    key: Box<[Box<str>]>,
+    members: usize,
+    running: Box<[Running]>,
+    /// The least number (`Postings::written`) of its documents: the groups
+    /// come out in that order, that of their first documents written,
+    /// whatever the order the documents are read in.
+    first: u64,
+}
+
+/// A query's first `GROUPBY`, run as the documents are read: see above.
+#[derive(Debug)]
+pub struct StreamGroups {
+    props: Vec<String>,
+    reducers: Vec<Reducer>,
+    /// Where the steps after the `GROUPBY` start.
+    end: usize,
+    hasher: ahash::RandomState,
+    /// Group numbers, found by the hash of their key.
+    index: hashbrown::HashTable<u32>,
+    groups: Vec<StreamGroup>,
+    /// By property: it is a NUMERIC field, so its group key is the number
+    /// (1.50 and 1.5 are one group), as a row holds it.
+    numeric_props: Vec<bool>,
+    /// By reducer: a `COUNT_DISTINCT` of a NUMERIC field counts numbers.
+    numeric_distinct: Vec<bool>,
+}
+
+/// The most properties a `GROUPBY` read as the documents are may group by.
+const MAX_KEYS: usize = 8;
+
+/// A number as a row holds it (see [`number_value`]), in a buffer: the text
+/// of a group key or of a distinct value, with nothing allocated.
+fn number_key_bytes(x: f64) -> [u8; 17] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bits = x.to_bits();
+    let mut out = [0u8; 17];
+    out[0] = NUMBER as u8;
+    for (k, digit) in out[1..].iter_mut().enumerate() {
+        *digit = HEX[((bits >> (60 - 4 * k)) & 0xf) as usize];
+    }
+    out
+}
+
+impl StreamGroups {
+    /// Tell the groups which fields are NUMERIC (by the name a row gives
+    /// them).
+    pub fn with_numeric(mut self, numeric: &ahash::AHashSet<String>) -> Self {
+        self.numeric_props = self.props.iter().map(|p| numeric.contains(p)).collect();
+        self.numeric_distinct = self
+            .reducers
+            .iter()
+            .map(|r| r.func.starts_with("COUNT_DISTINCT") && numeric.contains(r.field()))
+            .collect();
+        self
+    }
+
+    /// Whether what the groups hold is the same in whatever order their
+    /// documents are added: `COUNT`, `MIN`, `MAX` and `COUNT_DISTINCT` only
+    /// (a `SUM` or `AVG` adds numbers that round in the order they come).
+    /// The groups' order is that of their first documents written either
+    /// way (see [`StreamGroup::first`]).
+    pub fn order_free(&self) -> bool {
+        self.reducers.iter().all(|r| {
+            matches!(
+                Running::new(&r.func),
+                Some(Running::Count | Running::Min(_) | Running::Max(_) | Running::Distinct(_))
+            )
+        })
+    }
+
+    /// The first `GROUPBY` of the steps from `cmd[start]` on, if it can run
+    /// as documents are read: no step before it but those that leave the
+    /// rows as they are (`LOAD`, which only says what the reply shows, and
+    /// the query's options), and only reducers that keep a running value.
+    pub fn plan(cmd: &[&[u8]], start: usize) -> Option<Self> {
+        let mut i = start;
+        while i < cmd.len() {
+            let word = cmd[i].to_ascii_uppercase();
+            match word.as_slice() {
+                b"GROUPBY" => {
+                    let (end, props, reducers) = parse_groupby(cmd, i);
+                    // A GROUPBY of no property is one group of every row.
+                    if props.is_empty()
+                        || props.len() > MAX_KEYS
+                        || reducers.iter().any(|r| Running::new(&r.func).is_none())
+                    {
+                        return None;
+                    }
+                    return Some(Self {
+                        props,
+                        reducers,
+                        end,
+                        hasher: ahash::RandomState::new(),
+                        index: hashbrown::HashTable::new(),
+                        groups: Vec::new(),
+                        numeric_props: Vec::new(),
+                        numeric_distinct: Vec::new(),
+                    });
+                }
+                b"LOAD" | b"PARAMS" | b"DIALECT" | b"SCORER" | b"TIMEOUT" | b"LANGUAGE"
+                | b"WITHCURSOR" => i = clause_end(cmd, i),
+                b"APPLY" | b"FILTER" | b"SORTBY" | b"LIMIT" => return None,
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    fn hash<'a>(hasher: &ahash::RandomState, parts: impl Iterator<Item = &'a str>) -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = hasher.build_hasher();
+        for part in parts {
+            h.write_usize(part.len());
+            h.write(part.as_bytes());
+        }
+        h.finish()
+    }
+
+    /// A document into its group: `value(name)` is what its row would hold
+    /// under `name`, and `number` the number of its last write.
+    #[inline]
+    pub fn add<'a>(&mut self, number: u64, value: impl Fn(&str) -> Option<&'a str>) {
+        let Self {
+            props,
+            reducers,
+            hasher,
+            index,
+            groups,
+            numeric_props,
+            numeric_distinct,
+            ..
+        } = self;
+        // Each key's text, read once. A NUMERIC property's is the number as
+        // a row holds it (held in a buffer on the stack: this is the
+        // per-document path); one that starts with a marker is escaped, as
+        // a row has it.
+        let mut raws: [Option<&'a str>; MAX_KEYS] = [None; MAX_KEYS];
+        let mut held = [[0u8; 17]; MAX_KEYS];
+        let mut is_held = [false; MAX_KEYS];
+        let mut escaped_keys: Vec<(usize, String)> = Vec::new();
+        for (i, p) in props.iter().enumerate() {
+            let raw = value(p);
+            raws[i] = raw;
+            if numeric_props.get(i).copied().unwrap_or(false)
+                && let Some(x) = raw.and_then(|v| v.trim().parse::<f64>().ok())
+            {
+                held[i] = number_key_bytes(x);
+                is_held[i] = true;
+            } else if let Some(v) = raw
+                && v.starts_with([NUMBER, NESTED, ESCAPE])
+            {
+                escaped_keys.push((i, escaped(v).into_owned()));
+            }
+        }
+        let of = |i: usize| -> &str {
+            if is_held[i] {
+                return std::str::from_utf8(&held[i]).unwrap_or("");
+            }
+            if !escaped_keys.is_empty()
+                && let Some((_, text)) = escaped_keys.iter().find(|(j, _)| *j == i)
+            {
+                return text;
+            }
+            raws[i].unwrap_or("")
+        };
+        let hash = Self::hash(hasher, (0..props.len()).map(of));
+        let found = index
+            .find(hash, |&g| {
+                groups[g as usize]
+                    .key
+                    .iter()
+                    .enumerate()
+                    .all(|(i, k)| **k == *of(i))
+            })
+            .copied();
+        let at = match found {
+            Some(g) => g as usize,
+            None => {
+                groups.push(StreamGroup {
+                    key: (0..props.len()).map(|i| Box::from(of(i))).collect(),
+                    members: 0,
+                    running: reducers
+                        .iter()
+                        .map(|r| Running::new(&r.func).unwrap_or(Running::Count))
+                        .collect(),
+                    first: number,
+                });
+                let g = (groups.len() - 1) as u32;
+                index.insert_unique(hash, g, |&g| {
+                    Self::hash(hasher, groups[g as usize].key.iter().map(|k| &**k))
+                });
+                g as usize
+            }
+        };
+        let group = &mut groups[at];
+        group.members += 1;
+        group.first = group.first.min(number);
+        for (at, (reducer, running)) in reducers.iter().zip(group.running.iter_mut()).enumerate() {
+            if matches!(running, Running::Count) {
+                continue;
+            }
+            let raw = value(reducer.field());
+            if numeric_distinct.get(at).copied().unwrap_or(false)
+                && let Some(x) = raw.and_then(|v| v.trim().parse::<f64>().ok())
+            {
+                let number = number_key_bytes(x);
+                running.add(std::str::from_utf8(&number).ok());
+            } else {
+                running.add(raw);
+            }
+        }
+    }
+
+    /// Where the steps after the `GROUPBY` start.
+    pub fn end(&self) -> usize {
+        self.end
+    }
+
+    /// The groups, as rows: as `run_groupby` makes them.
+    pub fn finish(self) -> Vec<Row> {
+        let Self {
+            props,
+            reducers,
+            mut groups,
+            ..
+        } = self;
+        // In the order of their first documents written (stable: groups of
+        // documents numbered alike keep the order they were met in).
+        groups.sort_by_key(|group| group.first);
+        groups
+            .into_iter()
+            .map(|group| {
+                let mut row: Row = ahash::AHashMap::new();
+                for (prop, value) in props.iter().zip(group.key.into_vec()) {
+                    row.insert(prop.clone(), value.into_string());
+                }
+                for (reducer, running) in reducers.iter().zip(group.running.into_vec()) {
+                    row.insert(reducer.alias.clone(), running.value(group.members));
+                }
+                row
+            })
+            .collect()
+    }
+}
+
+/// SUM of `count` numbers that add up to `sum`: NaN when there were none.
+fn sum_of(sum: f64, count: usize) -> f64 {
+    if count == 0 { f64::NAN } else { sum }
+}
+
+/// AVG of `count` numbers that add up to `sum`: NaN when there were none.
+fn average_of(sum: f64, count: usize) -> f64 {
+    if count == 0 {
+        f64::NAN
+    } else {
+        sum / count as f64
+    }
+}
+
 /// One reducer over the rows of one group.
 fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
-    use crate::commands::vector::format_f64;
     use serde_json::Value;
 
     let field = args.first().map(String::as_str).unwrap_or("");
     let values = || members.iter().filter_map(|row| row.get(field));
-    let numbers = || values().filter_map(|v| v.parse::<f64>().ok());
+    let numbers = || values().filter_map(|v| as_number(v));
     // In the order they first appear.
     let distinct = || {
         let mut seen: ahash::AHashSet<&String> = ahash::AHashSet::new();
@@ -559,20 +1293,26 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
 
     match func {
         "COUNT" => members.len().to_string(),
-        "SUM" => format_f64(numbers().sum()),
-        "AVG" => {
-            if members.is_empty() {
-                "0".to_string()
-            } else {
-                format_f64(numbers().sum::<f64>() / members.len() as f64)
-            }
+        // Of the values that are numbers: with none, SUM and AVG are NaN,
+        // MIN is infinity and MAX minus infinity, as in Redis.
+        "SUM" => {
+            let all: Vec<f64> = numbers().collect();
+            number_value(sum_of(all.iter().sum(), all.len()))
         }
-        "MIN" => numbers()
-            .min_by(|a, b| a.total_cmp(b))
-            .map_or("0".to_string(), format_f64),
-        "MAX" => numbers()
-            .max_by(|a, b| a.total_cmp(b))
-            .map_or("0".to_string(), format_f64),
+        "AVG" => {
+            let all: Vec<f64> = numbers().collect();
+            number_value(average_of(all.iter().sum(), all.len()))
+        }
+        "MIN" => number_value(
+            numbers()
+                .min_by(|a, b| a.total_cmp(b))
+                .unwrap_or(f64::INFINITY),
+        ),
+        "MAX" => number_value(
+            numbers()
+                .max_by(|a, b| a.total_cmp(b))
+                .unwrap_or(f64::NEG_INFINITY),
+        ),
         "COUNT_DISTINCT" | "COUNT_DISTINCTISH" => {
             let mut seen: ahash::AHashSet<&str> = ahash::AHashSet::new();
             members
@@ -585,18 +1325,19 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
             // Of a sample: n - 1 below the line.
             let all: Vec<f64> = numbers().collect();
             if all.len() < 2 {
-                return "0".to_string();
+                return number_value(0.0);
             }
             let mean = all.iter().sum::<f64>() / all.len() as f64;
             let variance =
                 all.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (all.len() - 1) as f64;
-            format_f64(variance.sqrt())
+            number_value(variance.sqrt())
         }
-        // QUANTILE field q — the value a fraction q of the way up.
+        // QUANTILE field q — the value at rank ceil(q * n) of the n numbers,
+        // in order (the first for q 0).
         "QUANTILE" => {
             let mut all: Vec<f64> = numbers().collect();
             if all.is_empty() {
-                return "0".to_string();
+                return number_value(f64::NAN);
             }
             all.sort_by(|a, b| a.total_cmp(b));
             let q = args
@@ -604,11 +1345,14 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
                 .and_then(|q| q.parse::<f64>().ok())
                 .unwrap_or(0.5)
                 .clamp(0.0, 1.0);
-            format_f64(all[(q * (all.len() - 1) as f64).round() as usize])
+            let rank = (q * all.len() as f64).ceil() as usize;
+            number_value(all[rank.saturating_sub(1).min(all.len() - 1)])
         }
         // Every distinct value, as a list.
         "TOLIST" => nested(&Value::Array(
-            distinct().map(|v| Value::String(v.clone())).collect(),
+            distinct()
+                .map(|v| Value::String(text_of(v).into_owned()))
+                .collect(),
         )),
         // RANDOM_SAMPLE field n — n of the values, picked at random.
         "RANDOM_SAMPLE" => {
@@ -620,7 +1364,7 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
             let all: Vec<&String> = values().collect();
             nested(&Value::Array(
                 all.choose_multiple(&mut rand::thread_rng(), n)
-                    .map(|v| Value::String(v.to_string()))
+                    .map(|v| Value::String(text_of(v).into_owned()))
                     .collect(),
             ))
         }
@@ -706,7 +1450,7 @@ fn collect(args: &[String], members: &[&Row]) -> String {
             Some(fields) => {
                 for field in fields {
                     if let Some(value) = row.get(field) {
-                        entry.insert(field.clone(), Value::String(value.clone()));
+                        entry.insert(field.clone(), Value::String(text_of(value).into_owned()));
                     }
                 }
             }
@@ -717,7 +1461,7 @@ fn collect(args: &[String], members: &[&Row]) -> String {
                     .collect();
                 all.sort();
                 for (name, value) in all {
-                    entry.insert(name.clone(), Value::String(value.clone()));
+                    entry.insert(name.clone(), Value::String(text_of(value).into_owned()));
                 }
             }
         }
@@ -739,8 +1483,126 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// A double as Redis 8.10.2 writes it in an FT.AGGREGATE reply (what
+    /// `APPLY "<x>*1"` replied for each): an integer when it is one that fits
+    /// in 64 bits, else 12 significant digits (`%.12g`).
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn numbers_are_written_as_redis_writes_them() {
+        for (x, text) in [
+            (1e18, "1000000000000000000"),
+            (9_223_372_036_854_775_807.0, "9.22337203685e+18"),
+            (9.3e18, "9.3e+18"),
+            (123_456_789_012_345_680.0, "123456789012345680"),
+            (123_456_789.123_456_79, "123456789.123"),
+            (0.000_099_999_999_999_999, "0.0001"),
+            (99_999_999_999.95, "99999999999.9"),
+            (999_999_999_999.5, "1e+12"),
+            (999_999_999_999.4, "999999999999"),
+            (1e11 * 1.5, "150000000000"),
+            (0.000_01, "1e-05"),
+            (12_345_678_901.234_5, "12345678901.2"),
+            (1.5e300, "1.5e+300"),
+            (5e-324, "4.94065645841e-324"),
+            (2.0 / 3.0, "0.666666666667"),
+            (0.1 * 3.0, "0.3"),
+            (1.000_000_000_000_5, "1"),
+            (1.0 / 7.0 * 1e15, "1.42857142857e+14"),
+            (1.0 / 7.0 * 1e-5, "1.42857142857e-06"),
+            (-7.25, "-7.25"),
+            (-1e-7, "-1e-07"),
+            (1.234567e-6, "1.234567e-06"),
+            (1.203_769_522_023_45, "1.20376952202"),
+            (3.141_592_653_589_79, "3.14159265359"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+            // The sign of a NaN as the C library writes it (`0.0 / 0.0` and
+            // the square root of a negative number have it set on x86).
+            (f64::from_bits(0xfff8_0000_0000_0000), "-nan"),
+        ] {
+            assert_eq!(redis_number_text(x), text, "{x:e}");
+        }
+        // Held in a row, a number is its bits: the steps after it compute with
+        // the double, and the reply writes the text.
+        let held = number_value(2.0 / 3.0);
+        assert_eq!(as_number(&held), Some(2.0 / 3.0));
+        assert_eq!(text_of(&held), "0.666666666667");
+        assert_eq!(text_of("1.50"), "1.50");
+        assert_eq!(as_number("1.50"), Some(1.5));
+    }
+
+    /// REDUCE over values that are not numbers, as Redis 8.10.2 replies
+    /// (a group of `abc` and `def`): NaN, NaN, infinity, minus infinity and
+    /// 0 for SUM, AVG, MIN, MAX and STDDEV, and NaN for QUANTILE; and a
+    /// quantile is the value at rank ceil(q n).
+    #[test]
+    fn reducers_work_on_the_values_that_are_numbers() {
+        let row = |v: &str| -> Row { [("u".to_string(), v.to_string())].into_iter().collect() };
+        let text = |members: Vec<Row>, func: &str, args: &[&str]| {
+            let members: Vec<&Row> = members.iter().collect();
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            text_of(&reduce(func, &args, &members)).into_owned()
+        };
+        let words = vec![row("abc"), row("def")];
+        for (func, want) in [
+            ("SUM", "nan"),
+            ("AVG", "nan"),
+            ("MIN", "inf"),
+            ("MAX", "-inf"),
+            ("STDDEV", "0"),
+        ] {
+            assert_eq!(text(words.clone(), func, &["u"]), want, "{func}");
+        }
+        assert_eq!(text(words, "QUANTILE", &["u", "0.5"]), "nan");
+        // 2, x, 3.5: the average is of the two that are numbers.
+        let mixed = vec![row("2"), row("x"), row("3.5")];
+        assert_eq!(text(mixed.clone(), "SUM", &["u"]), "5.5");
+        assert_eq!(text(mixed.clone(), "AVG", &["u"]), "2.75");
+        assert_eq!(text(mixed, "STDDEV", &["u"]), "1.06066017178");
+        // 1, 2, 10: rank ceil(q * 3).
+        let three = vec![row("10"), row("1"), row("2")];
+        for (q, want) in [
+            ("0", "1"),
+            ("0.1", "1"),
+            ("0.5", "2"),
+            ("0.75", "10"),
+            ("1", "10"),
+        ] {
+            assert_eq!(text(three.clone(), "QUANTILE", &["u", q]), want, "q {q}");
+        }
+    }
+
     fn words(line: &str) -> Vec<&[u8]> {
         line.split(' ').map(str::as_bytes).collect()
+    }
+
+    /// A count larger than the arguments after it: `option_at` and
+    /// `run_within` read no further than the command, and `check` refuses
+    /// the count.
+    #[test]
+    fn a_count_larger_than_the_arguments_is_refused() {
+        for count in [
+            "18446744073709551614",
+            "18446744073709551615",
+            "9223372036854775807",
+        ] {
+            for clause in ["LOAD", "PARAMS", "GROUPBY", "SORTBY"] {
+                let line = format!("FT.AGGREGATE idx * {clause} {count} @t TIMEOUT 5");
+                assert_eq!(option_at(&words(&line), 3, "TIMEOUT"), None, "{line}");
+                assert!(check(&words(&line), 3).is_err(), "{line}");
+                let rows = vec![Row::from_iter([("t".to_string(), "x".to_string())])];
+                run_within(rows, &words(&line), 3, None);
+            }
+            let line = format!("FT.AGGREGATE idx * GROUPBY 1 @t REDUCE COUNT {count} AS c");
+            assert_eq!(option_at(&words(&line), 3, "TIMEOUT"), None, "{line}");
+            assert!(check(&words(&line), 3).is_err(), "{line}");
+            run_within(Vec::new(), &words(&line), 3, None);
+        }
+        assert_eq!(
+            check(&words("FT.AGGREGATE idx * LOAD 1 @t TIMEOUT 5"), 3),
+            Ok(())
+        );
     }
 
     /// An option is found where an option can be, not inside another
@@ -786,8 +1648,109 @@ mod tests {
             .collect()
     }
 
+    /// A GROUPBY run as the documents are read makes the groups that of
+    /// their rows does: the same groups, in the same order, with the same
+    /// values, a missing or unreadable value included.
+    #[test]
+    fn groups_made_as_read_are_those_of_the_rows() {
+        let docs: Vec<Row> = (0..5000)
+            .map(|i: usize| {
+                let mut row = Row::new();
+                row.insert("__key".to_string(), format!("k:{i}"));
+                if !i.is_multiple_of(7) {
+                    row.insert("g".to_string(), (i % 13).to_string());
+                }
+                if !i.is_multiple_of(5) {
+                    let v = match i % 4 {
+                        0 => format!("{}.25", i % 17),
+                        1 => "-0".to_string(),
+                        2 => "x".to_string(),
+                        _ => format!("-{}", i % 11),
+                    };
+                    row.insert("v".to_string(), v);
+                }
+                row.insert("h".to_string(), (i % 3).to_string());
+                row
+            })
+            .collect();
+        for line in [
+            "FT.AGGREGATE idx * GROUPBY 1 @g REDUCE COUNT 0 AS n",
+            "FT.AGGREGATE idx * LOAD 1 @v GROUPBY 2 @g @h REDUCE SUM 1 @v AS s REDUCE AVG 1 @v \
+             REDUCE MIN 1 @v AS lo REDUCE MAX 1 @v AS hi REDUCE COUNT_DISTINCT 1 @v AS d \
+             SORTBY 2 @s DESC LIMIT 0 7",
+            "FT.AGGREGATE idx * GROUPBY 1 @v REDUCE COUNT_DISTINCTISH 1 @h REDUCE SUM 1 @nothing",
+            "FT.AGGREGATE idx * GROUPBY 1 @__key REDUCE COUNT 0 AS n LIMIT 10 3",
+        ] {
+            let cmd = words(line);
+            let (expect, cut, groups) = run_counted(docs.clone(), &cmd, 3, None);
+            assert!(!cut);
+            let mut stream = StreamGroups::plan(&cmd, 3).expect(line);
+            for (number, doc) in docs.iter().enumerate() {
+                stream.add(number as u64, |name| doc.get(name).map(String::as_str));
+            }
+            let end = stream.end();
+            let made = stream.finish();
+            let n = made.len();
+            let (got, cut, got_groups) = run_from(made, &cmd, end, None, false, Some(n));
+            assert!(!cut);
+            assert_eq!(got_groups, groups, "{line}");
+            assert_eq!(got, expect, "{line}");
+        }
+        // Not as the documents are read: a step before the GROUPBY that
+        // changes the rows, a reducer with no running value, no property.
+        for line in [
+            "FT.AGGREGATE idx * APPLY @v*2 AS w GROUPBY 1 @g REDUCE COUNT 0",
+            "FT.AGGREGATE idx * FILTER @v>1 GROUPBY 1 @g REDUCE COUNT 0",
+            "FT.AGGREGATE idx * GROUPBY 1 @g REDUCE TOLIST 1 @v",
+            "FT.AGGREGATE idx * GROUPBY 0 REDUCE COUNT 0 AS n",
+            "FT.AGGREGATE idx * SORTBY 1 @v",
+        ] {
+            assert!(StreamGroups::plan(&words(line), 3).is_none(), "{line}");
+        }
+    }
+
     /// Past the deadline a pipeline stops, keeping only rows it finished;
     /// under DEADLINE_EVERY rows, or with time left, it runs to the end.
+    #[test]
+    fn groups_made_as_read_come_in_the_order_of_their_first_documents() {
+        for (line, free) in [
+            ("FT.AGGREGATE idx * GROUPBY 1 @g REDUCE COUNT 0 AS n", true),
+            (
+                "FT.AGGREGATE idx * GROUPBY 1 @g REDUCE MIN 1 @v REDUCE MAX 1 @v",
+                true,
+            ),
+            (
+                "FT.AGGREGATE idx * GROUPBY 1 @g REDUCE COUNT_DISTINCT 1 @v",
+                true,
+            ),
+            ("FT.AGGREGATE idx * GROUPBY 1 @g REDUCE SUM 1 @v", false),
+            (
+                "FT.AGGREGATE idx * GROUPBY 1 @g REDUCE COUNT 0 REDUCE AVG 1 @v",
+                false,
+            ),
+        ] {
+            let cmd = words(line);
+            let mut stream = StreamGroups::plan(&cmd, 3).expect(line);
+            assert_eq!(stream.order_free(), free, "{line}");
+            // Read in another order than written: by number, g is b, a, c.
+            for (number, g) in [(7, "c"), (3, "a"), (1, "b"), (9, "a"), (5, "c")] {
+                let doc: Row = [
+                    ("g".to_string(), g.to_string()),
+                    ("v".to_string(), "1".into()),
+                ]
+                .into_iter()
+                .collect();
+                stream.add(number, |name| doc.get(name).map(String::as_str));
+            }
+            let groups: Vec<String> = stream
+                .finish()
+                .into_iter()
+                .map(|row| row["g"].clone())
+                .collect();
+            assert_eq!(groups, ["b", "a", "c"], "{line}");
+        }
+    }
+
     #[test]
     fn a_pipeline_keeps_the_deadline() {
         let gone = Some(Instant::now() - Duration::from_secs(1));
@@ -798,7 +1761,7 @@ mod tests {
         let (out, cut) = run_within(rows(10), &cmd, 3, gone);
         assert!(!cut);
         assert_eq!(out.len(), 5);
-        assert_eq!(out[0]["d"], "18");
+        assert_eq!(text_of(&out[0]["d"]), "18");
 
         let (out, cut) = run_within(rows(many), &cmd, 3, later);
         assert!(!cut);
@@ -834,5 +1797,157 @@ mod tests {
             .map(|row| row["c"].parse::<usize>().unwrap())
             .sum();
         assert_eq!(counted, many);
+    }
+}
+
+/// The reference text of a double: `%.12g` by formatting twice, splitting and
+/// parsing. [`write_redis_number`] is held to byte for byte the same text.
+#[cfg(test)]
+mod number_text_equivalence {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    fn reference(x: f64) -> String {
+        if x.is_nan() {
+            return if x.is_sign_negative() { "-nan" } else { "nan" }.to_string();
+        }
+        if x.is_infinite() {
+            return if x > 0.0 { "inf" } else { "-inf" }.to_string();
+        }
+        if x == x.trunc()
+            && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x)
+        {
+            return format!("{}", x as i64);
+        }
+        let scientific = format!("{x:.11e}");
+        let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        let trim = |text: &str| -> String {
+            if text.contains('.') {
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        if !(-4..12).contains(&exponent) {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{}e{sign}{:02}", trim(digits), exponent.abs())
+        } else {
+            let decimals = (11 - exponent) as usize;
+            trim(&format!("{x:.decimals$}"))
+        }
+    }
+
+    fn same(x: f64) {
+        let want = reference(x);
+        assert_eq!(redis_number_text(x), want, "{:#018x}", x.to_bits());
+        let mut out = String::from("keep:");
+        write_redis_number(x, &mut out);
+        assert_eq!(out, format!("keep:{want}"), "{:#018x}", x.to_bits());
+        if !x.is_nan() {
+            assert_eq!(text_of(&number_value(x)), want);
+        }
+    }
+
+    #[test]
+    fn edge_values_are_written_as_the_twice_formatted_text() {
+        let mut table = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            0.1,
+            0.25,
+            1.5,
+            9.999_999_999_995,
+            9.999_999_999_994_9,
+            99_999_999_999.95,
+            99_999_999_999.949,
+            999_999_999_999.5,
+            999_999_999_999.4,
+            1e11,
+            1e12,
+            1e12 + 0.5,
+            123_456_789_012.5,
+            1e15,
+            1e16,
+            1e21,
+            1e22,
+            1.5e21,
+            9.2e18,
+            9_223_372_036_854_775_807.0,
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_777_856.0,
+            1e300,
+            1.797_693_134_862_315_7e308,
+            -1.797_693_134_862_315_7e308,
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE / 3.0,
+            5e-324,
+            -5e-324,
+            1e-4,
+            9.999_999_999_995e-5,
+            9.999_999_999_994e-5,
+            1e-5,
+            0.000_123_456_789_012_5,
+            0.099_999_999_999_95,
+            0.999_999_999_999_5,
+            0.999_999_999_999_4,
+            2.0 / 3.0,
+            1.0 / 3.0,
+            std::f64::consts::PI,
+            -std::f64::consts::E,
+            1.203_769_522_023_45,
+            f64::MAX,
+            f64::MIN,
+            f64::EPSILON,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0xfff8_0000_0000_0000),
+            f64::from(f32::MAX),
+            f64::from(f32::MIN_POSITIVE),
+            f64::from(f32::EPSILON),
+            f64::from(1.0f32 / 3.0),
+        ];
+        // Every power of ten and of two, and the doubles next to them.
+        for e in -330..=310 {
+            let x: f64 = format!("1e{e}").parse().unwrap();
+            for y in [x, -x, 9.5 * x, 9.999_999_999_995 * x] {
+                table.extend([
+                    y,
+                    f64::from_bits(y.to_bits().wrapping_add(1)),
+                    f64::from_bits(y.to_bits().wrapping_sub(1)),
+                ]);
+            }
+        }
+        for e in -1074..=1023 {
+            table.push(2f64.powi(e));
+        }
+        for x in table {
+            same(x);
+        }
+    }
+
+    #[test]
+    fn random_values_are_written_as_the_twice_formatted_text() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5eed_d157);
+        // Any bits at all, as an f64 and as an f32.
+        for _ in 0..150_000 {
+            same(f64::from_bits(rng.r#gen::<u64>()));
+            same(f64::from(f32::from_bits(rng.r#gen::<u32>())));
+        }
+        // Ordinary sizes: distances, scores, sums.
+        for _ in 0..150_000 {
+            let unit: f64 = rng.r#gen();
+            same(unit);
+            same(unit * 2.0 - 1.0);
+            same(unit * 10f64.powi(rng.gen_range(-8..16)));
+            same(f64::from(rng.r#gen::<f32>()));
+            same((unit * 1e6).round() / 1e3);
+        }
     }
 }

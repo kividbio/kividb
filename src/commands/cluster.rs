@@ -34,14 +34,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 fn handle_cluster(ctx: &mut Ctx, sub: &str) -> Vec<u8> {
     let state: &Arc<ClusterState> = ctx.cluster;
 
-    // Subcommands that work even when cluster is disabled.
+    // Subcommands that work even when cluster is disabled: INFO reports
+    // `cluster_enabled:0` on a standalone, and KEYSLOT is a pure hash of a
+    // key — nothing about either says "cluster". The replies a client
+    // would read as one — a slot table, a node table — refuse instead
+    // (#899): an empty `CLUSTER SLOTS` answer makes the client take a
+    // standalone for a cluster.
     match sub {
-        // Read-only — work in both standalone and cluster modes
         "INFO" => return cmd_info(state),
         "KEYSLOT" => return cmd_keyslot(&ctx.cmd),
-        "NODES" => return cmd_nodes(state),
-        "SLOTS" => return cmd_slots(state),
-        "SHARDS" => return cmd_shards(state),
 
         // Mutating — require cluster mode (each handler checks via state.enabled)
         "ADDSLOTS" => return cmd_addslots(ctx),
@@ -72,7 +73,13 @@ fn handle_cluster(ctx: &mut Ctx, sub: &str) -> Vec<u8> {
 
     match sub {
         // As in Redis, these refuse on a node with cluster support disabled
-        // (#563): there is no node id, and a slot means nothing.
+        // (#563): there is no node id, and a slot means nothing — and the
+        // slot and node tables most of all (#899).
+        // A client is told the addresses for its own connection's family
+        // (#847).
+        "NODES" => cmd_nodes(state, ctx.peer_ipv6),
+        "SLOTS" => cmd_slots(state, ctx.peer_ipv6),
+        "SHARDS" => cmd_shards(state, ctx.peer_ipv6),
         "MYID" => cmd_myid(state),
         "COUNTKEYSINSLOT" => cmd_countkeysinslot(ctx),
         "GETKEYSINSLOT" => cmd_getkeysinslot(ctx),
@@ -209,6 +216,7 @@ fn cmd_info(state: &ClusterState) -> Vec<u8> {
     let (slots_assigned, slots_ok, slots_pfail, slots_fail) = state.slot_health();
     let size = state.voting_master_count();
     let current_epoch = state.current_epoch();
+    let (not_held, not_held_ranges) = state.slots_not_held();
     let nodes = state.nodes.read();
     let known_nodes = nodes.len();
 
@@ -248,6 +256,12 @@ fn cmd_info(state: &ClusterState) -> Vec<u8> {
             .load(std::sync::atomic::Ordering::Relaxed)
     ));
     out.push_str("total_cluster_links_buffer_limit_exceeded:0\r\n");
+    // On a replica: the slots of its master it does not hold yet (see
+    // `ClusterState::slots_not_held`).
+    out.push_str(&format!("cluster_slots_not_held:{not_held}\r\n"));
+    out.push_str(&format!(
+        "cluster_slots_not_held_ranges:{not_held_ranges}\r\n"
+    ));
 
     resp_bulk_str(&out)
 }
@@ -424,10 +438,7 @@ fn cmd_getkeysinslot(ctx: &Ctx) -> Vec<u8> {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let count: i64 = match std::str::from_utf8(ctx.cmd[3])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let count: i64 = match crate::commands::login::strict_integer(ctx.cmd[3]) {
         Some(n) => n,
         None => return resp_error("ERR value is not an integer or out of range"),
     };
@@ -463,7 +474,7 @@ fn cmd_getkeysinslot(ctx: &Ctx) -> Vec<u8> {
 // or clients (redis-cli, redis-py cluster client, jedis) will misparse it.
 // Reuse the same line format as nodes.conf — that's by design in Redis too.
 
-fn cmd_nodes(state: &ClusterState) -> Vec<u8> {
+fn cmd_nodes(state: &ClusterState, ipv6_client: bool) -> Vec<u8> {
     use std::fmt::Write;
 
     let nodes = state.nodes.read();
@@ -481,7 +492,7 @@ fn cmd_nodes(state: &ClusterState) -> Vec<u8> {
             out,
             "{} {}:{}@{}{}",
             node_id_str(&node.id),
-            node.ip,
+            node.client_ip(ipv6_client),
             node.client_facing_port(),
             node.cluster_port,
             crate::cluster::persist::hostname_suffix(&node.hostname)
@@ -540,7 +551,7 @@ fn cmd_nodes(state: &ClusterState) -> Vec<u8> {
 // Returns an array of [start, end, [master_ip, master_port, master_id], ...].
 // One element per contiguous range of slots owned by a single master.
 
-fn cmd_slots(state: &ClusterState) -> Vec<u8> {
+fn cmd_slots(state: &ClusterState, ipv6_client: bool) -> Vec<u8> {
     let nodes = state.nodes.read();
     let slots = state.slots.read();
 
@@ -574,14 +585,14 @@ fn cmd_slots(state: &ClusterState) -> Vec<u8> {
         let mut entry = vec![
             resp_integer(a as i64),
             resp_integer(b as i64),
-            slots_node_entry(state, owner),
+            slots_node_entry(state, owner, ipv6_client),
         ];
         // Append replicas of this master.
         for replica in nodes
             .values()
             .filter(|n| n.flags.contains(NodeFlags::REPLICA) && n.master_id == Some(owner_id))
         {
-            entry.push(slots_node_entry(state, replica));
+            entry.push(slots_node_entry(state, replica, ipv6_client));
         }
         entries.push(resp_array(entry));
     }
@@ -595,13 +606,17 @@ fn cmd_slots(state: &ClusterState) -> Vec<u8> {
 /// in place of a hostname, the hostname in place of an address. That last
 /// part is left out when there is nothing in it, which is the reply before
 /// Redis 7 and what every client reads.
-fn slots_node_entry(state: &ClusterState, node: &crate::cluster::ClusterNode) -> Vec<u8> {
+fn slots_node_entry(
+    state: &ClusterState,
+    node: &crate::cluster::ClusterNode,
+    ipv6_client: bool,
+) -> Vec<u8> {
     use crate::cluster::Endpoint;
     let preferred = state.preferred_endpoint();
     let mut fields = vec![
         match preferred {
             Endpoint::Unknown => resp_null_bulk(),
-            _ => resp_bulk_str(&state.endpoint_of(node)),
+            _ => resp_bulk_str(&state.endpoint_of(node, ipv6_client)),
         },
         resp_integer(node.client_facing_port() as i64),
         resp_bulk_str(node_id_str(&node.id)),
@@ -609,7 +624,7 @@ fn slots_node_entry(state: &ClusterState, node: &crate::cluster::ClusterNode) ->
     let mut metadata: Vec<Vec<u8>> = Vec::new();
     if preferred != Endpoint::Ip {
         metadata.push(resp_bulk_str("ip"));
-        metadata.push(resp_bulk_str(&node.ip));
+        metadata.push(resp_bulk_str(node.client_ip(ipv6_client)));
     }
     if preferred != Endpoint::Hostname && !node.hostname.is_empty() {
         metadata.push(resp_bulk_str("hostname"));
@@ -623,33 +638,26 @@ fn slots_node_entry(state: &ClusterState, node: &crate::cluster::ClusterNode) ->
 
 // ── CLUSTER SHARDS ───────────────────────────────────────────────────────────
 //
-// Redis 7+. Groups nodes by shard (master + its replicas) and returns the
-// slot ranges they cover. Each shard is a map: { slots: [...], nodes: [...] }.
+// Redis 7+. Groups nodes by shard and returns the slot ranges each covers.
+// Each shard is a map: { slots: [...], nodes: [...] }. See `shard_entries`
+// for which nodes share an entry.
 
-fn cmd_shards(state: &ClusterState) -> Vec<u8> {
+fn cmd_shards(state: &ClusterState, ipv6_client: bool) -> Vec<u8> {
     let nodes = state.nodes.read();
     let slots = state.slots.read();
 
     let mut shards: Vec<Vec<u8>> = Vec::new();
-    for master in nodes
-        .values()
-        .filter(|n| n.flags.contains(NodeFlags::MASTER))
-    {
+    for entry in shard_entries(&nodes, &slots[..]) {
         let mut slot_pairs: Vec<Vec<u8>> = Vec::new();
-        for (a, b) in compute_slot_ranges(&slots, master.id) {
+        for (a, b) in compute_slot_ranges(&slots, entry[0]) {
             slot_pairs.push(resp_integer(a as i64));
             slot_pairs.push(resp_integer(b as i64));
         }
-
-        let mut node_descs: Vec<Vec<u8>> = Vec::new();
-        node_descs.push(node_description(state, master));
-        for replica in nodes
-            .values()
-            .filter(|n| n.flags.contains(NodeFlags::REPLICA) && n.master_id == Some(master.id))
-        {
-            node_descs.push(node_description(state, replica));
-        }
-
+        let node_descs: Vec<Vec<u8>> = entry
+            .iter()
+            .filter_map(|id| nodes.get(id))
+            .map(|n| node_description(state, n, ipv6_client))
+            .collect();
         shards.push(resp_array(vec![
             resp_bulk_str("slots"),
             resp_array(slot_pairs),
@@ -659,6 +667,64 @@ fn cmd_shards(state: &ClusterState) -> Vec<u8> {
     }
 
     resp_array(shards)
+}
+
+/// The entries of `CLUSTER SHARDS`: in each, its master, then any failed
+/// master folded into it, then their replicas. Its slots are the first
+/// master's.
+///
+/// A client takes one master for an entry and sends it the entry's slots,
+/// so every master that owns slots has an entry of its own, whatever its
+/// shard id: two can share one, an old master back for a moment before it
+/// says it is a replica, or a replica reset into an empty master that keeps
+/// its id and is given slots. A master that owns none joins the entry of a
+/// slot owner of its shard only when it has failed (`FAIL`): the master a
+/// replica took over from, which Redis shows in that shard (#563). One
+/// only suspected (`PFAIL`) still reads `online` in its description, and a
+/// client that takes an entry's last online master would send it the
+/// owner's slots.
+/// Any other master has an entry of its own.
+fn shard_entries(
+    nodes: &ahash::AHashMap<crate::cluster::NodeId, crate::cluster::ClusterNode>,
+    slots: &[Option<crate::cluster::NodeId>],
+) -> Vec<Vec<crate::cluster::NodeId>> {
+    let owners: ahash::AHashSet<crate::cluster::NodeId> = slots.iter().flatten().copied().collect();
+    let masters: Vec<&crate::cluster::ClusterNode> = nodes
+        .values()
+        .filter(|n| n.flags.contains(NodeFlags::MASTER))
+        .collect();
+    let mut entries: Vec<Vec<&crate::cluster::ClusterNode>> = masters
+        .iter()
+        .filter(|m| owners.contains(&m.id))
+        .map(|m| vec![*m])
+        .collect();
+    for master in masters.iter().filter(|m| !owners.contains(&m.id)) {
+        let failed = master.flags.contains(NodeFlags::FAIL);
+        match entries
+            .iter_mut()
+            .find(|e| failed && owners.contains(&e[0].id) && e[0].shard_id == master.shard_id)
+        {
+            Some(entry) => entry.push(master),
+            None => entries.push(vec![master]),
+        }
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            let mut ids: Vec<crate::cluster::NodeId> = entry.iter().map(|m| m.id).collect();
+            for master in &entry {
+                ids.extend(
+                    nodes
+                        .values()
+                        .filter(|n| {
+                            n.flags.contains(NodeFlags::REPLICA) && n.master_id == Some(master.id)
+                        })
+                        .map(|n| n.id),
+                );
+            }
+            ids
+        })
+        .collect()
 }
 
 /// The link-state column of `CLUSTER NODES`: whether we can currently reach
@@ -675,7 +741,11 @@ fn link_state(node: &crate::cluster::ClusterNode) -> &'static str {
     }
 }
 
-fn node_description(state: &ClusterState, node: &crate::cluster::ClusterNode) -> Vec<u8> {
+fn node_description(
+    state: &ClusterState,
+    node: &crate::cluster::ClusterNode,
+    ipv6_client: bool,
+) -> Vec<u8> {
     let role = if node.flags.contains(NodeFlags::MASTER) {
         "master"
     } else if node.flags.contains(NodeFlags::REPLICA) {
@@ -696,9 +766,9 @@ fn node_description(state: &ClusterState, node: &crate::cluster::ClusterNode) ->
         resp_bulk_str("port"),
         resp_integer(node.client_facing_port() as i64),
         resp_bulk_str("ip"),
-        resp_bulk_str(&node.ip),
+        resp_bulk_str(node.client_ip(ipv6_client)),
         resp_bulk_str("endpoint"),
-        resp_bulk_str(&state.endpoint_of(node)),
+        resp_bulk_str(&state.endpoint_of(node, ipv6_client)),
     ];
     if !node.hostname.is_empty() {
         fields.push(resp_bulk_str("hostname"));
@@ -718,10 +788,8 @@ fn node_description(state: &ClusterState, node: &crate::cluster::ClusterNode) ->
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
 fn parse_slot_arg(arg: &[u8]) -> Result<u16, Vec<u8>> {
-    let s = std::str::from_utf8(arg).map_err(|_| resp_error("ERR invalid slot"))?;
-    let n: i64 = s
-        .parse()
-        .map_err(|_| resp_error("ERR value is not an integer or out of range"))?;
+    let n: i64 = crate::commands::login::strict_integer(arg)
+        .ok_or_else(|| resp_error("ERR value is not an integer or out of range"))?;
     if !(0..CLUSTER_SLOTS as i64).contains(&n) {
         return Err(resp_error(&format!(
             "ERR Invalid slot {n}, must be between 0 and {}",
@@ -729,6 +797,16 @@ fn parse_slot_arg(arg: &[u8]) -> Result<u16, Vec<u8>> {
         )));
     }
     Ok(n as u16)
+}
+
+/// A slot as Redis's `getSlotOrReply` reads it, for the commands that name
+/// slots to take or give up: an integer from 0 to 16383, or `Invalid or out
+/// of range slot`.
+fn parse_slot_of_command(arg: &[u8]) -> Result<u16, Vec<u8>> {
+    crate::commands::login::strict_integer(arg)
+        .filter(|n| (0..CLUSTER_SLOTS as i64).contains(n))
+        .map(|n| n as u16)
+        .ok_or_else(|| resp_error("ERR Invalid or out of range slot"))
 }
 
 fn format_flags_for_nodes(f: NodeFlags) -> String {
@@ -817,7 +895,7 @@ fn cmd_addslots(ctx: &mut Ctx) -> Vec<u8> {
     // state on a parse error.
     let mut slots: Vec<u16> = Vec::with_capacity(cmd.len() - 2);
     for arg in &cmd[2..] {
-        match parse_slot_arg(arg) {
+        match parse_slot_of_command(arg) {
             Ok(s) => slots.push(s),
             Err(e) => return e,
         }
@@ -853,7 +931,7 @@ fn cmd_delslots(state: &ClusterState, cmd: &[&[u8]]) -> Vec<u8> {
     }
     let mut slots: Vec<u16> = Vec::with_capacity(cmd.len() - 2);
     for arg in &cmd[2..] {
-        match parse_slot_arg(arg) {
+        match parse_slot_of_command(arg) {
             Ok(s) => slots.push(s),
             Err(e) => return e,
         }
@@ -892,11 +970,11 @@ fn cmd_addslotsrange(ctx: &mut Ctx) -> Vec<u8> {
     let mut ranges: Vec<(u16, u16)> = Vec::new();
     let mut i = 2;
     while i + 1 < cmd.len() {
-        let start = match parse_slot_arg(cmd[i]) {
+        let start = match parse_slot_of_command(cmd[i]) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let end = match parse_slot_arg(cmd[i + 1]) {
+        let end = match parse_slot_of_command(cmd[i + 1]) {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -944,11 +1022,11 @@ fn cmd_delslotsrange(state: &ClusterState, cmd: &[&[u8]]) -> Vec<u8> {
     let mut ranges: Vec<(u16, u16)> = Vec::new();
     let mut i = 2;
     while i + 1 < cmd.len() {
-        let start = match parse_slot_arg(cmd[i]) {
+        let start = match parse_slot_of_command(cmd[i]) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let end = match parse_slot_arg(cmd[i + 1]) {
+        let end = match parse_slot_of_command(cmd[i + 1]) {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -1022,7 +1100,14 @@ fn cmd_bumpepoch(state: &ClusterState) -> Vec<u8> {
     if let Some(err) = require_cluster_mode(state) {
         return err;
     }
-    let (bumped, epoch) = state.bump_config_epoch_without_consensus();
+    // Not while slots handed over from here may not be known as moved
+    // everywhere (`ClusterState::epoch_may_change`), checked with the bump
+    // under one hold.
+    let (bumped, epoch) =
+        match state.change_epoch_if_it_may(|| state.bump_config_epoch_without_consensus()) {
+            Ok(bumped) => bumped,
+            Err(why) => return resp_error(&format!("ERR BUMPEPOCH refused for now: {why}")),
+        };
     if !bumped {
         return resp_simple(&format!("STILL {epoch}"));
     }
@@ -1045,10 +1130,7 @@ fn cmd_set_config_epoch(state: &ClusterState, cmd: &[&[u8]]) -> Vec<u8> {
     if cmd.len() != 3 {
         return resp_error("ERR wrong number of arguments for 'cluster|set-config-epoch' command");
     }
-    let new_epoch: i64 = match std::str::from_utf8(cmd[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let new_epoch: i64 = match crate::commands::login::strict_integer(cmd[2]) {
         Some(n) => n,
         None => return resp_error("ERR value is not an integer or out of range"),
     };
@@ -1091,12 +1173,17 @@ fn cmd_meet(ctx: &mut Ctx) -> Vec<u8> {
         Ok(s) => s.to_string(),
         Err(_) => return resp_error("ERR invalid IP"),
     };
-    let client_port: u16 = match std::str::from_utf8(cmd[3])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(p) => p,
-        None => return resp_error("ERR invalid port"),
+    let client_port: u16 = match crate::commands::login::strict_integer(cmd[3]) {
+        Some(p) => match u16::try_from(p) {
+            Ok(p) => p,
+            Err(_) => return resp_error("ERR invalid port"),
+        },
+        None => {
+            return resp_error(&format!(
+                "ERR Invalid base port specified: {}",
+                String::from_utf8_lossy(cmd[3])
+            ));
+        }
     };
     let bus_port: u16 = if cmd.len() == 5 {
         match std::str::from_utf8(cmd[4])
@@ -1116,8 +1203,12 @@ fn cmd_meet(ctx: &mut Ctx) -> Vec<u8> {
 
     // Insert a HANDSHAKE placeholder so CLUSTER NODES immediately reflects
     // the in-flight handshake even before the PONG comes back.
-    let placed =
-        crate::cluster::bus::dialer::insert_handshake_placeholder(ctx.cluster, &ip, client_port);
+    let placed = crate::cluster::bus::dialer::insert_handshake_placeholder(
+        ctx.cluster,
+        &ip,
+        client_port,
+        bus_port,
+    );
 
     // Fire off the actual handshake. We don't await it from the command
     // handler — the command returns OK as soon as the request is queued,
@@ -1266,7 +1357,7 @@ fn cmd_replicas(ctx: &mut Ctx) -> Vec<u8> {
             out.push(resp_bulk_str(&format!(
                 "{} {}:{}@{}{} {} {} {} {} {} connected",
                 crate::cluster::node_id_str(&n.id),
-                n.ip,
+                n.client_ip(ctx.peer_ipv6),
                 n.client_facing_port(),
                 n.cluster_port,
                 crate::cluster::persist::hostname_suffix(&n.hostname),
@@ -1373,10 +1464,26 @@ fn cmd_failover(ctx: &mut Ctx) -> Vec<u8> {
         "takeover" => {
             // Bypass quorum entirely: bump epoch, claim slots, broadcast.
             let epoch = ctx.cluster.bump_epoch();
-            let claimed = ctx.cluster.promote_self(master_id, epoch);
+            let repl_state = Some(ctx.repl_state.as_ref());
+            // With the guard off the operator has accepted that a dataset
+            // only partly loaded is what this node serves.
+            let accept_partial =
+                ctx.repl_state.full_sync_guard() == crate::replication::FullSyncGuard::Off;
+            let claimed =
+                match ctx
+                    .cluster
+                    .promote_self(master_id, epoch, repl_state, accept_partial)
+                {
+                    Ok(claimed) => claimed,
+                    Err(why) => return resp_error(&format!("ERR not taking over: {why}")),
+                };
             ctx.repl_state.become_master();
             ctx.cluster.drop_slots_lost_while_promoting(&claimed);
             log_info!("Cluster: Manual TAKEOVER promoted us to master at epoch {epoch}");
+            // On disk before it is announced and answered, unless the save
+            // takes longer than `PROMOTION_SAVE_WAIT` or fails: see
+            // `ClusterState::save_promotion`.
+            let _ = ctx.cluster.save_promotion();
             // Announce it now, not on the next heartbeat.
             let state = Arc::clone(ctx.cluster);
             bus.spawn(async move {
@@ -1491,6 +1598,19 @@ fn before_slots_come(ctx: &Ctx, slots: &[u16], what: &str) -> Option<Vec<u8>> {
         .map(|e| resp_error(&e))
 }
 
+/// After `SETSLOT IMPORTING`, `MIGRATING` or `STABLE`: what the cluster
+/// serves from is brought up to date, and nodes.conf is saved in the
+/// background, not waited for. These change no slot's owner, no node and no
+/// epoch, nothing nodes.conf holds (a slot being migrated is not in it), so
+/// a save waited for here made nothing of the command's own durable. It
+/// cost the reply a save all the same, skipped as unchanged or, with another
+/// under way, written and synced: on two of the five commands a resharding
+/// sends for each slot. `SETSLOT NODE`, which changes an owner, is answered
+/// once its save is synced.
+fn migration_state_changed(ctx: &Ctx) {
+    ctx.cluster.save_soon();
+}
+
 fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
     let cmd = &ctx.cmd;
     if let Some(err) = require_cluster_mode(ctx.cluster) {
@@ -1499,7 +1619,7 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
     if cmd.len() < 4 {
         return resp_error("ERR wrong number of arguments for 'cluster|setslot' command");
     }
-    let slot: u16 = match parse_slot_arg(cmd[2]) {
+    let slot: u16 = match parse_slot_of_command(cmd[2]) {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -1507,6 +1627,16 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
         Ok(s) => s.to_ascii_uppercase(),
         Err(_) => return resp_error("ERR invalid action"),
     };
+    // Not on a slot an atomic slot migration to or from this node is moving
+    // (#755), whatever the form, as Redis: first, before anything is looked
+    // at or deleted; and again, with the tasks locked, as the change is made.
+    let known = matches!(
+        action.as_str(),
+        "IMPORTING" | "MIGRATING" | "STABLE" | "NODE"
+    );
+    if known && let Err(e) = ctx.cluster.setslot_unless_migrating(slot, || Ok(())) {
+        return resp_error(&format!("ERR {e}"));
+    }
 
     match action.as_str() {
         "MIGRATING" => {
@@ -1519,7 +1649,10 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
                 Some(id) => id,
                 None => return resp_error("ERR Invalid node id"),
             };
-            if let Err(e) = ctx.cluster.set_migrating(slot, dest) {
+            if let Err(e) = ctx
+                .cluster
+                .setslot_unless_migrating(slot, || ctx.cluster.set_migrating(slot, dest))
+            {
                 return resp_error(&format!("ERR {e}"));
             }
             slot_changed_state();
@@ -1529,7 +1662,7 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
             // `CLUSTER GETKEYSINSLOT` that comes next finds the key. One that
             // had not reached the gate is sent on with `-ASK`.
             drop(crate::write_gate::cut());
-            let _ = ctx.cluster.save_to_disk();
+            migration_state_changed(ctx);
             resp_simple("OK")
         }
         "IMPORTING" => {
@@ -1545,11 +1678,14 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
             if let Some(refused) = before_slots_come(ctx, &[slot], "SETSLOT IMPORTING") {
                 return refused;
             }
-            if let Err(e) = ctx.cluster.set_importing(slot, src) {
+            if let Err(e) = ctx
+                .cluster
+                .setslot_unless_migrating(slot, || ctx.cluster.set_importing(slot, src))
+            {
                 return resp_error(&format!("ERR {e}"));
             }
             slot_changed_state();
-            let _ = ctx.cluster.save_to_disk();
+            migration_state_changed(ctx);
             resp_simple("OK")
         }
         "STABLE" => {
@@ -1558,9 +1694,15 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
                     "ERR wrong number of arguments for 'cluster|setslot|stable' command",
                 );
             }
-            ctx.cluster.clear_migration(slot);
+            let cleared = ctx.cluster.setslot_unless_migrating(slot, || {
+                ctx.cluster.clear_migration(slot);
+                Ok(())
+            });
+            if let Err(e) = cleared {
+                return resp_error(&format!("ERR {e}"));
+            }
             slot_changed_state();
-            let _ = ctx.cluster.save_to_disk();
+            migration_state_changed(ctx);
             resp_simple("OK")
         }
         "NODE" => {
@@ -1616,7 +1758,10 @@ fn cmd_setslot(ctx: &mut Ctx) -> Vec<u8> {
             {
                 return refused;
             }
-            if let Err(e) = ctx.cluster.finalize_slot(slot, new_owner) {
+            if let Err(e) = ctx
+                .cluster
+                .setslot_unless_migrating(slot, || ctx.cluster.finalize_slot(slot, new_owner))
+            {
                 return resp_error(&format!("ERR {e}"));
             }
             slot_changed_state();
@@ -1719,6 +1864,8 @@ fn cmd_migration(ctx: &mut Ctx) -> Vec<u8> {
                             number(task.write_pause_ms),
                             text("capture_pause_ms"),
                             number(task.capture_pause_ms),
+                            text("takeover_refused"),
+                            text(&task.takeover_refused),
                         ],
                     )
                 })
@@ -1780,7 +1927,38 @@ fn cmd_syncslots(ctx: &mut Ctx) -> Vec<u8> {
             ctx.cluster.slot_migrations.cancel(Some(&task_id));
             resp_simple("OK")
         }
-        "TAKEOVER" => done(migration::take_over(ctx.cluster, &task_id, ctx.client_id)),
+        "TAKEOVER" => {
+            // It waits (see `migration::take_over`): on an io_uring worker,
+            // run on a thread of its own, while the worker serves its other
+            // connections.
+            if crate::deferred::on_ring_thread() && !crate::deferred::running_elsewhere() {
+                if crate::deferred::run_alone_elsewhere(&mut ctx.blocking, &ctx.cmd) {
+                    return crate::pause::HELD_IN_GATE.to_vec();
+                }
+                // Not where it can wait without holding up the worker's
+                // other connections: refused, and the source keeps the
+                // slots (it asks, and is told they were not taken).
+                return resp_error(
+                    "ERR the takeover cannot wait on this connection: the slots stay with \
+                     the source",
+                );
+            }
+            let pause_ms = migration::write_pause_timeout_ms(ctx.config);
+            // The source's config epoch, from a source of this release:
+            // `TAKEOVER <task-id> <epoch>`.
+            let source_epoch = ctx
+                .cmd
+                .get(4)
+                .and_then(|e| std::str::from_utf8(e).ok())
+                .and_then(|e| e.parse().ok());
+            done(migration::take_over(
+                ctx.cluster,
+                &task_id,
+                ctx.client_id,
+                pause_ms,
+                source_epoch,
+            ))
+        }
         "FAIL" => {
             let reason = ctx
                 .cmd
@@ -2003,16 +2181,12 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
     else {
         return resp_error("ERR invalid port");
     };
-    let Some(dest_db) = std::str::from_utf8(cmd[4])
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+    let Some(dest_db) =
+        crate::commands::login::strict_integer(cmd[4]).and_then(|n| usize::try_from(n).ok())
     else {
         return resp_error("ERR value is not an integer or out of range");
     };
-    let timeout = match std::str::from_utf8(cmd[5])
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-    {
+    let timeout = match crate::commands::login::strict_integer(cmd[5]) {
         // Redis treats a non-positive timeout as one second.
         Some(ms) if ms > 0 => Duration::from_millis(ms as u64),
         Some(_) => Duration::from_secs(1),
@@ -2071,11 +2245,18 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
         crate::pause::test_stall_before_the_gate(&ctx.cmd);
     }
     // From before the keys are read until they are deleted here, writes to
-    // them wait (#295). Not for `COPY`, which deletes nothing.
-    let _holding = if copy {
-        None
+    // them wait (#295). Not for `COPY`, which deletes nothing: it holds the
+    // locks of its keys' hash tags only, as a client's command does.
+    let (_holding, _tags_of_copy) = if copy {
+        match lock_tags_of_keys(ctx) {
+            Ok(tags) => (None, tags),
+            Err(sent_back) => return sent_back,
+        }
     } else {
-        hold_while_moving(db, &keys)
+        match hold_while_moving(ctx, db, &keys) {
+            Ok(holding) => (holding, None),
+            Err(sent_back) => return sent_back,
+        }
     };
     // A `CLIENT PAUSE` set since this passed its connection's pause check:
     // it would delete its keys here after the pause had been answered and
@@ -2142,7 +2323,7 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
     }
 
     // ── Send ─────────────────────────────────────────────────────────────
-    let addr = format!("{host}:{port}");
+    let addr = crate::config::host_port(host, port);
     // A connection kept from an earlier call to the same target, opened
     // with the same `AUTH` and TLS setup, and still open; else a new one
     // (#726). See `cluster::migrate_conns`: nothing written on it has been
@@ -2292,16 +2473,14 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
     let take_back = !not_deleted.kept.is_empty() && only_here(ctx, &not_deleted.kept);
     let taken_back = take_back && take_back_copies(&mut conn.reader, &not_deleted.kept);
     keep(conn, reusable && (taken_back || !take_back));
-    let written: Vec<&[u8]> = not_deleted
-        .kept
-        .iter()
-        .chain(&not_deleted.gone)
-        .copied()
-        .collect();
+    // The copies of the keys gone from here stay at the destination: a
+    // client is sent there for a key that is not here, and may have
+    // written it there since.
+    let (kept, gone) = (not_deleted.kept.clone(), not_deleted.gone.clone());
     // Their order, held until the copies are gone, is let go of.
     drop(not_deleted);
-    if failure.is_none() && !written.is_empty() {
-        failure = Some(written_while_moving(&written, &addr, taken_back));
+    if failure.is_none() && !(kept.is_empty() && gone.is_empty()) {
+        failure = Some(written_while_moving(&kept, &gone, &addr, taken_back));
     }
     match failure {
         None => resp_simple("OK"),
@@ -2311,11 +2490,14 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
 
 /// What [`migrate`] holds from before it reads its keys until it has
 /// deleted them here, so that nothing writes them meanwhile (#295). Let go
-/// of in this order: the keys' write order and the write gate, then the
-/// keys' mark (the writes that waited for them go on, and find them gone).
+/// of in this order: the keys' write order, the write gate and the locks of
+/// the keys' hash tags, then the keys' mark (the writes that waited for
+/// them go on, and find them gone). The gate is entered first by the tags'
+/// locks when there are any, and let go of last by them.
 struct MoveHold {
     _order: crate::write_order::OrderGuard,
     _gate: crate::write_gate::WriteGuard,
+    _tags: Option<crate::tag_locks::KeysGuard>,
     _marked: crate::key_moves::Marked,
 }
 
@@ -2339,28 +2521,114 @@ struct MoveHold {
 /// takes to answer, each step at most `MIGRATE`'s timeout. A real handoff
 /// under way is waited out first, as a write waits it out.
 ///
-/// What a script writes to a key it did not declare is not held back: the
-/// keys are deleted only if they still hold what was sent, and kept with
-/// `TRYAGAIN` otherwise, as before. Nothing is held, and `None` returned,
-/// from inside a transaction or a script (nothing runs beside them), or
-/// when this thread is in the write gate already (the lock of a key's hash
-/// tag, with `lua-parallel-scripts`).
-fn hold_while_moving(db: usize, keys: &[&[u8]]) -> Option<MoveHold> {
+/// A script, in the write gate already, does not wait on the mark: its
+/// write to a marked key it did not declare is refused with `TRYAGAIN`
+/// (`handler::script_key_refusal`), and its declared keys were waited for
+/// before it ran. The keys are deleted only if they still hold what was
+/// sent, and kept with `TRYAGAIN` otherwise. Nothing is held, and `None` returned,
+/// from inside a transaction or a script that runs alone (nothing runs
+/// beside them), or when this thread is in the write gate already. A script
+/// that runs beside others under its tags is refused `MIGRATE` before it
+/// gets here (`handler::run_from_script`, #340).
+///
+/// Whatever the keys' hash tags: a client's `MIGRATE` comes here holding no
+/// tag's lock (`tag_locks::migrate_keys`), so a key with a tag is marked,
+/// and waited for by the writes, scripts and transactions that come after
+/// the mark, as a key without one is. The locks of the tags are then taken
+/// here (**the tags' locks**), so that a script that runs beside others
+/// under one of them is waited for, or waits, as for a client's command.
+///
+/// The order everything is taken in, and nothing earlier in it is taken
+/// while something later is held:
+/// 1. a real handoff under way waited out (`pause::HANDOFF`, held by
+///    nothing here);
+/// 2. the keys' mark, then the cut (which cannot be taken from inside the
+///    write gate: so nothing below is held yet);
+/// 3. the write gate, entered by the tags' locks (`tag_locks`: gate, then
+///    tags, lowest first) or here;
+/// 4. the keys' write order (`write_order`), as every writer takes it after
+///    the gate and the tags.
+///
+/// A handoff that began meanwhile is found again inside the gate, as a
+/// write finds it (`pause::HANDOFF`, checked in the gate): all of it is let
+/// go of, the handoff waited out, and it is all taken again. Where a script
+/// holds one of the tags and the connection can wait for it off its thread
+/// (#882), it is let go of too and the `MIGRATE` is sent back to wait and
+/// run again: `Err` with its reply.
+fn hold_while_moving(
+    ctx: &mut Ctx,
+    db: usize,
+    keys: &[&[u8]],
+) -> Result<Option<MoveHold>, Vec<u8>> {
     if crate::command_gate::alone_on_this_thread() || crate::write_gate::held_by_this_thread() {
-        return None;
+        // Nested only from a transaction or a script that runs alone (the
+        // command gate alone), a script held to its tags, or the replication
+        // stream. A client's `MIGRATE` is not in the write gate here:
+        // `run_command` leaves it out of the gate, for this to take.
+        debug_assert!(
+            crate::command_gate::alone_on_this_thread()
+                || crate::tag_locks::in_script()
+                || ctx.apply_replication,
+            "a client's MIGRATE reached hold_while_moving in the write gate"
+        );
+        return Ok(None);
     }
-    while crate::pause::handoff() {
-        crate::pause::wait_out_handoff();
+    loop {
+        while crate::pause::handoff() {
+            crate::pause::wait_out_handoff();
+        }
+        let marked = crate::key_moves::mark(db, keys.iter().map(|key| key.to_vec()).collect());
+        drop(crate::write_gate::cut());
+        let tags = lock_tags_of_keys(ctx)?;
+        let gate = crate::write_gate::enter();
+        if crate::pause::handoff() {
+            drop(gate);
+            drop(tags);
+            drop(marked);
+            continue;
+        }
+        let order = crate::write_order::lock_keys(db, keys.iter().copied());
+        return Ok(Some(MoveHold {
+            _order: order,
+            _gate: gate,
+            _tags: tags,
+            _marked: marked,
+        }));
     }
-    let marked = crate::key_moves::mark(db, keys.iter().map(|key| key.to_vec()).collect());
-    drop(crate::write_gate::cut());
-    let gate = crate::write_gate::enter();
-    let order = crate::write_order::lock_keys(db, keys.iter().copied());
-    Some(MoveHold {
-        _order: order,
-        _gate: gate,
-        _marked: marked,
-    })
+}
+
+/// The locks of the hash tags of the keys the `MIGRATE` in `ctx.cmd` names,
+/// when commands lock the tags of their keys (`tag_locks::enabled`), as a
+/// client's command takes them before it runs (`run_command`, which leaves
+/// a `MIGRATE`'s to this): they enter the write gate. None from inside a
+/// transaction or a script, which hold the command gate alone or run under
+/// their own tags. `Err` with the reply to give when a script holds one of
+/// them and the connection waits for it off its thread (#882): nothing is
+/// held then, and the `MIGRATE` runs again once the script is done.
+fn lock_tags_of_keys(ctx: &mut Ctx) -> Result<Option<crate::tag_locks::KeysGuard>, Vec<u8>> {
+    if !crate::tag_locks::enabled()
+        || crate::command_gate::alone_on_this_thread()
+        || crate::tag_locks::in_script()
+    {
+        return Ok(None);
+    }
+    let Some(keys) = crate::tag_locks::migrate_keys(&ctx.cmd) else {
+        return Ok(None);
+    };
+    #[cfg(feature = "lua")]
+    {
+        match crate::commands::handler::lock_tags_found(ctx, keys) {
+            Ok(tags) => Ok(tags),
+            Err(busy) => {
+                crate::commands::blocking::hold_for_tags(ctx, busy);
+                Err(crate::pause::HELD_IN_GATE.to_vec())
+            }
+        }
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        Ok(crate::tag_locks::lock_found_keys(keys, &ctx.cmd))
+    }
 }
 
 /// How near its time a hash's field may be and still be on one side only of
@@ -2383,21 +2651,38 @@ const FIELD_TIME_SLACK_MS: u64 = 5;
 /// not within [`FIELD_TIME_SLACK_MS`] of its time, on either side, is on the
 /// other side too, with the same value and a time (or none) that agrees.
 fn same_hash_but_for_expired_fields(value: &crate::types::KiviDBValue, payload: &[u8]) -> bool {
-    use crate::types::{HashInner, KiviDBValue};
-    let (KiviDBValue::HashEx(now), Some(KiviDBValue::HashEx(then))) =
-        (value, crate::snapshot::restore_payload(payload))
-    else {
+    use crate::types::{HashInner, KiviDBValue, SetInner};
+    let restored = crate::snapshot::restore_payload(payload);
+    // A set with member TTLs, by the same rule: every member not about to
+    // go is on the other side too, with a time (or none) that agrees.
+    if let (KiviDBValue::SetEx(now), Some(KiviDBValue::SetEx(then))) = (value, &restored) {
+        let (now, then) = (now.read(), then.read());
+        let soon = crate::replication::unix_ms().saturating_add(FIELD_TIME_SLACK_MS);
+        let held_by = |a: &SetInner, b: &SetInner| {
+            let mut all = true;
+            a.members.for_each(|member| {
+                let time = a.deadline(member);
+                all &= time.is_some_and(|time| time <= soon)
+                    || (b.members.contains(member) && time == b.deadline(member));
+            });
+            all
+        };
+        return held_by(&now, &then) && held_by(&then, &now);
+    }
+    let (KiviDBValue::HashEx(now), Some(KiviDBValue::HashEx(then))) = (value, restored) else {
         return false;
     };
     let (now, then) = (now.read(), then.read());
-    let soon = crate::types::field_now().saturating_add(FIELD_TIME_SLACK_MS);
+    // The real clock, not the command's reading: this compares what is in
+    // memory now with a payload that went over the network meanwhile.
+    let soon = crate::replication::unix_ms().saturating_add(FIELD_TIME_SLACK_MS);
     let same_time = |a: Option<&u64>, b: Option<&u64>| a == b;
     // Every field of `a` not about to go is in `b`, the same.
     let held_by = |a: &HashInner, b: &HashInner| {
         a.fields.iter().all(|(field, val)| {
             let time = a.expiries.get(field);
             time.is_some_and(|time| *time <= soon)
-                || (b.fields.get(field.as_str()) == Some(val)
+                || (b.fields.get_bytes(field) == Some(val.bytes())
                     && same_time(time, b.expiries.get(field)))
         })
     };
@@ -2408,8 +2693,9 @@ fn same_hash_but_for_expired_fields(value: &crate::types::KiviDBValue, payload: 
 /// holds what was sent: the same value, and the same time to live (#274).
 ///
 /// [`hold_while_moving`] keeps the writes of clients off the keys while
-/// they travel (`held`). Where it holds nothing (see there), or a script
-/// writes a key it did not declare, a key can be written in the meantime: the write is acknowledged here, and
+/// they travel (`held`), and a script's commands are refused a key it
+/// did not declare that is marked (`handler::script_key_refusal`). Where it
+/// holds nothing (see there), a key can be written in the meantime: the write is acknowledged here, and
 /// the destination has the value from before it, so deleting the key would
 /// lose an acknowledged write. Such a key is kept, and returned, for
 /// `MIGRATE` to fail with: the slot then still holds it here, its newest
@@ -2561,38 +2847,64 @@ fn take_back_copies(
 }
 
 /// The error `MIGRATE` answers with when keys it moved were written while
-/// they travelled, and were kept here (see [`delete_moved`]).
+/// they travelled (see [`delete_moved`]): `kept` here, with their newest
+/// value, or `gone` from here, deleted by something other than their time
+/// running out, while their copies stay at the destination.
 ///
-/// `TRYAGAIN`: the move did not happen for those keys, and can be made
+/// `TRYAGAIN`: the move did not happen for the kept keys, and can be made
 /// again. A tool resharding a cluster (`redis-cli --cluster reshard`,
 /// `rebalance`) stops on it and says so, rather than moving on to the next
 /// keys as though the slot were empty here; run again (with `REPLACE`, or
 /// `--cluster-replace`, as the destination holds a copy) it takes the keys
 /// along with their writes.
-fn written_while_moving(keys: &[&[u8]], addr: &str, taken_back: bool) -> String {
+fn written_while_moving(kept: &[&[u8]], gone: &[&[u8]], addr: &str, taken_back: bool) -> String {
     const SHOWN: usize = 5;
-    let mut names = keys
-        .iter()
-        .take(SHOWN)
-        .map(|k| format!("'{}'", String::from_utf8_lossy(k)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if keys.len() > SHOWN {
-        names.push_str(&format!(" and {} more", keys.len() - SHOWN));
-    }
-    let copies = if taken_back {
-        format!("The copies sent to {addr} were deleted there; MIGRATE them again")
-    } else {
-        format!("The copy sent to {addr} may be older; MIGRATE them again with REPLACE")
+    let names = |keys: &[&[u8]]| {
+        let mut names = keys
+            .iter()
+            .take(SHOWN)
+            .map(|k| format!("'{}'", String::from_utf8_lossy(k)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if keys.len() > SHOWN {
+            names.push_str(&format!(" and {} more", keys.len() - SHOWN));
+        }
+        names
     };
-    format!(
-        "TRYAGAIN {} written while being migrated, and kept here: {names}. {copies}",
+    let a_key_was = |keys: &[&[u8]]| {
         if keys.len() == 1 {
             "a key was"
         } else {
             "keys were"
         }
-    )
+    };
+    let mut parts = Vec::new();
+    if !kept.is_empty() {
+        let copies = if taken_back {
+            format!("The copies sent to {addr} were deleted there; MIGRATE them again")
+        } else {
+            format!("The copy sent to {addr} may be older; MIGRATE them again with REPLACE")
+        };
+        parts.push(format!(
+            "{} written while being migrated, and kept here: {}. {copies}",
+            a_key_was(kept),
+            names(kept)
+        ));
+    }
+    if !gone.is_empty() {
+        let lead = match (parts.is_empty(), gone.len()) {
+            (true, _) => a_key_was(gone),
+            (false, 1) => "A key was",
+            (false, _) => "Keys were",
+        };
+        parts.push(format!(
+            "{lead} deleted here while being migrated: {}. The {} sent to {addr} {} still there",
+            names(gone),
+            if gone.len() == 1 { "copy" } else { "copies" },
+            if gone.len() == 1 { "is" } else { "are" },
+        ));
+    }
+    format!("TRYAGAIN {}", parts.join(". "))
 }
 
 /// Read one reply that is expected to be a status. `Ok(Ok(()))` for any `+`
@@ -2653,6 +2965,15 @@ fn cmd_reset(ctx: &mut Ctx) -> Vec<u8> {
         return resp_error("ERR wrong number of arguments for 'cluster|reset' command");
     };
 
+    // No slot takeover is under way, nor begins, while this runs: it would
+    // drop the slots and the config the takeover is saving.
+    let Some(_takeovers_held) = ctx.cluster.slot_migrations.hold_takeovers() else {
+        return resp_error(
+            "ERR a slot takeover is under way on this node; try CLUSTER RESET again once it has \
+             ended",
+        );
+    };
+
     // As in FLUSHSLOTS: no write lands between the check for keys below
     // and the reset dropping the slots.
     let cut = (!crate::command_gate::alone_on_this_thread()).then(crate::write_gate::cut);
@@ -2692,6 +3013,13 @@ fn cmd_reset(ctx: &mut Ctx) -> Vec<u8> {
     }
     drop(cut);
 
+    // The imports of the master this node followed are no longer its to
+    // settle: it is no one's replica, nor in that cluster (#741). Before it
+    // becomes a master, which would begin their cleanup.
+    ctx.cluster
+        .followed_imports
+        .forget_all(ctx.cluster, "CLUSTER RESET");
+
     // Drop our replica relationship if any.
     ctx.repl_state.become_master();
 
@@ -2700,18 +3028,15 @@ fn cmd_reset(ctx: &mut Ctx) -> Vec<u8> {
 
 // ── CLUSTER MYSHARDID ────────────────────────────────────────────────────────
 //
-// Shard ID = master node's ID. For a master that's our own ID. For a replica
-// it's our master_id. Returns the 40-hex node ID as a bulk string.
+// This node's shard id, 40 hex characters, as Redis keeps it: its master's
+// while it is a replica, and kept when a replica is promoted, so a shard's id
+// is the same before and after a failover (#563). See `ClusterNode::shard_id`.
 
 fn cmd_myshardid(ctx: &mut Ctx) -> Vec<u8> {
     if let Some(err) = require_cluster_mode(ctx.cluster) {
         return err;
     }
-    let shard_id = match ctx.cluster.my_master_id() {
-        Some(master_id) => master_id, // we're a replica
-        None => ctx.cluster.myself(), // we're a master
-    };
-    resp_bulk_str(crate::cluster::node_id_str(&shard_id))
+    resp_bulk_str(crate::cluster::node_id_str(&ctx.cluster.my_shard_id()))
 }
 
 // ── CLUSTER SLOT-STATS ───────────────────────────────────────────────────────
@@ -2886,15 +3211,75 @@ mod tests {
     use crate::types::{HashInner, KiviDBValue};
     use std::time::Instant;
 
+    /// `CLUSTER SHARDS`: a master that owns slots has an entry of its own,
+    /// even beside another of its shard id; a failed master without slots
+    /// joins its shard's slot owner, one that has not failed does not (#563).
+    #[test]
+    fn every_slot_owner_has_a_shard_entry_of_its_own() {
+        use crate::cluster::{ClusterNode, generate_node_id};
+        let shard = generate_node_id();
+        let master = |flags: NodeFlags| {
+            let mut n = ClusterNode::new(generate_node_id(), "127.0.0.1".into(), 7000, 17000);
+            n.flags = NodeFlags::MASTER | flags;
+            n.shard_id = shard;
+            n
+        };
+        let (a, b) = (master(NodeFlags::empty()), master(NodeFlags::empty()));
+        let failed = master(NodeFlags::FAIL);
+        let suspect = master(NodeFlags::PFAIL);
+        let empty = master(NodeFlags::empty());
+        let mut replica = ClusterNode::new(generate_node_id(), "127.0.0.1".into(), 7001, 17001);
+        replica.flags = NodeFlags::REPLICA;
+        replica.master_id = Some(failed.id);
+        let mut slots = vec![None; crate::cluster::slot::CLUSTER_SLOTS];
+        slots[0] = Some(a.id);
+        slots[1] = Some(b.id);
+        let ids = [a.id, b.id, failed.id, suspect.id, empty.id, replica.id];
+        let nodes: ahash::AHashMap<_, _> = [a, b, failed, suspect, empty, replica]
+            .into_iter()
+            .map(|n| (n.id, n))
+            .collect();
+        let [a, b, failed, suspect, empty, replica] = ids;
+
+        let entries = shard_entries(&nodes, &slots);
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        let of = |id| {
+            entries
+                .iter()
+                .find(|e| e[0] == id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(
+            of(b).len() == 1 || of(a).len() == 1,
+            "a and b each lead an entry"
+        );
+        let folded: Vec<_> = entries.iter().filter(|e| e.len() > 1).collect();
+        assert_eq!(folded.len(), 1, "{entries:?}");
+        let folded = folded[0];
+        assert!(folded[0] == a || folded[0] == b);
+        assert_eq!(folded.len(), 3, "the failed master and its replica");
+        assert!(folded.contains(&failed) && !folded.contains(&suspect));
+        assert_eq!(of(suspect), vec![suspect], "a suspected master is apart");
+        assert_eq!(
+            *folded.last().unwrap(),
+            replica,
+            "replicas come after the masters"
+        );
+        assert_eq!(
+            of(empty),
+            vec![empty],
+            "a master that has not failed stays apart"
+        );
+    }
+
     /// A hash of `(field, value, time)`.
     fn hash(fields: &[(&str, &str, Option<u64>)]) -> KiviDBValue {
         let mut inner = HashInner::new();
         for (field, value, time) in fields {
-            inner
-                .fields
-                .insert(field.to_string(), std::sync::Arc::from(value.as_bytes()));
+            inner.fields.insert_bytes(field, value.as_bytes());
             if let Some(time) = time {
-                inner.expiries.insert(field.to_string(), *time);
+                inner.expiries.insert(field, *time);
             }
         }
         KiviDBValue::HashEx(std::sync::Arc::new(parking_lot::RwLock::new(inner)))
@@ -2962,7 +3347,7 @@ mod tests {
     ) -> Vec<u8> {
         use crate::commands::ctx::NoopAofSender;
         let lastsave = Arc::new(parking_lot::RwLock::new(0i64));
-        let (hub_tx, _hub_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (hub_tx, _hub_rx) = crate::replication::HubTx::channel();
         let config = Arc::new(crate::config::Config::default());
         let started_at = Instant::now();
         let index_store = crate::vector::new_index_store();
@@ -3010,6 +3395,7 @@ mod tests {
             apply_replication: false,
             skip_write_side_effects: false,
             peer_addr: "127.0.0.1:1",
+            peer_ipv6: false,
             monitor_registry: &monitor_registry,
             authenticated_user: "default",
             tracking_table: &tracking_table,

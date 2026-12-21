@@ -38,10 +38,10 @@ Security fixes are made for the latest release line only.
 
 | Version | Security fixes |
 |---------|----------------|
-| 1.1.x   | Yes            |
-| < 1.1   | No             |
+| 1.3.x   | Yes            |
+| < 1.3   | No             |
 
-Upgrade to the latest 1.1.x release to receive fixes.
+Upgrade to the latest 1.3.x release to receive fixes.
 
 ## Package signing key
 
