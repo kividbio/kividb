@@ -167,25 +167,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server stayed quiet meanwhile: when a burst of connections arrives in
   that moment, what it frees is counted for the hand-back that follows
   the burst, and RSS comes down without a `MEMORY PURGE`.
-- **Replication: role changes inside `MULTI`/`EXEC` and a full sync or a
-  save on the same node.** A promotion inside a transaction (`REPLICAOF NO
-  ONE`, as Sentinel promotes, or `CLUSTER RESET`) waits at most a moment
-  for a full sync putting a dataset in place, or a save, both of which cut
-  through the write gate the transaction holds. If either is under way,
-  `EXEC` answers at once: the node reports itself a master (`ROLE`,
-  `INFO`, `CONFIG REWRITE`), applies nothing more from its old master,
-  refuses writes and `WAIT`, and a thread of its own completes the
-  promotion once the full sync or the save is done, as a promotion outside
-  a transaction waits for them; a replica that connects meanwhile is
-  refused and tries again. A later `REPLICAOF host port` supersedes it.
-  Inside a transaction, `REPLICAOF host port` and `CLUSTER REPLICATE` are
-  refused while a full sync is putting a dataset in place, and `CLUSTER
-  FAILOVER TAKEOVER` while a full sync or a save is under way, each with
-  the node left as it was (no epoch is claimed). Outside a transaction
-  each of them waits for the full sync or the save, as it does today.
-  `CLUSTER REPLICATE` and the cluster bus, which starts a session when the
-  cluster view names a master the node does not follow yet, do not each
-  start one for the same change of master.
+- **Replication: role changes inside `MULTI`/`EXEC` while a full sync or
+  a save runs on the node.** `EXEC` answers at once.
+  - `REPLICAOF NO ONE` (as Sentinel promotes) and `CLUSTER RESET` answer
+    `OK`. Until the full sync or the save is done, the node reports itself
+    a master (`ROLE`, `INFO`), applies nothing more from its old master,
+    and refuses writes (`READONLY`) and `WAIT`; a replica that connects
+    meanwhile is refused and tries again. Then the promotion completes. A
+    `CONFIG REWRITE` in that time keeps the `replicaof` line, and the file
+    is written again without it once the promotion completes, so a node
+    restarted before then starts as the replica it still is. If the full
+    sync dropped the dataset and could not load the master's, the
+    promotion is not completed: the node stays a replica and refuses
+    writes. A `REPLICAOF host port` in that time supersedes the promotion.
+  - `REPLICAOF host port` and `CLUSTER REPLICATE` answer an error while a
+    full sync is putting a dataset in place, and `CLUSTER FAILOVER
+    TAKEOVER` while a full sync or a save is under way, with the node left
+    as it was (no epoch is claimed): send them again outside the
+    transaction, or later.
+  - Outside a transaction each of these waits for the full sync or the
+    save, as it does today. `CLUSTER REPLICATE` and the cluster bus do not
+    each start a session for the same change of master.
 - **Replication: `repl-timeout` also covers a replica receiving a full
   sync.** The master writes the payload in writes of at most 4 MB and notes
   each time the replica takes part of it; a replica that takes no part of it

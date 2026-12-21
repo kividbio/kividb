@@ -3064,7 +3064,9 @@ fn cmd_reset(ctx: &mut Ctx) -> Vec<u8> {
         .forget_all(ctx.cluster, "CLUSTER RESET");
 
     // Drop our replica relationship if any.
-    ctx.repl_state.become_master();
+    if let Err(why) = ctx.repl_state.try_become_master() {
+        return resp_error(&format!("ERR {why}"));
+    }
 
     resp_simple("OK")
 }

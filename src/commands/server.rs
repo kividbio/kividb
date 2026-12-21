@@ -2678,10 +2678,10 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         }
     }
     // The master this server replicates, under both of the setting's names.
+    // While a promotion waits for its thread, the one it followed before.
     let master = ctx
         .repl_state
-        .master_addr()
-        .filter(|_| ctx.repl_state.is_slave())
+        .master_for_config()
         .map(|(host, port)| format!("{host} {port}"))
         .unwrap_or_default();
     for name in ["replicaof", "slaveof"] {
@@ -2695,6 +2695,49 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         }
     }
     rows
+}
+
+/// After `CONFIG REWRITE` wrote `rows`: if they name a master the node is
+/// no replica of any more, or one a promotion waiting for its thread still
+/// names (`ReplState::master_for_config`), the file is written again
+/// without it once the promotion completes.
+fn rewrite_once_promoted(ctx: &Ctx, rows: &[(String, String)]) {
+    if !rows
+        .iter()
+        .any(|(name, value)| name == "replicaof" && !value.is_empty())
+    {
+        return;
+    }
+    let mut rows = rows.to_vec();
+    for (name, value) in rows.iter_mut() {
+        if name == "replicaof" || name == "slaveof" {
+            value.clear();
+        }
+    }
+    let mut config = ctx.config.with_values(&rows);
+    config.users = crate::acl::config_lines(ctx.acl_store, &config.requirepass);
+    ctx.repl_state
+        .rewrite_once_promoted(Box::new(move || match config.rewrite_with(&rows) {
+            Ok(()) => log_info!(
+                "Replication: Config file rewritten without replicaof, the promotion completed"
+            ),
+            Err(e) => {
+                let why = match e {
+                    crate::config::RewriteError::NoConfigFile => "no config file".to_string(),
+                    crate::config::RewriteError::DefaultConfigFile(path) => {
+                        format!("'{path}' is the default config file")
+                    }
+                    crate::config::RewriteError::Io(e) => e.to_string(),
+                    crate::config::RewriteError::DirectorySync(e) => {
+                        format!("its directory could not be synced: {e}")
+                    }
+                };
+                log_error!(
+                    "Replication: The promotion completed, and the config file could not be \
+                     rewritten without replicaof: {why}"
+                )
+            }
+        }));
 }
 
 /// Before a flush of `db` (`None`: of every database): the watched keys
@@ -6119,7 +6162,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     let mut config = ctx.config.with_values(&rows);
                     config.users = crate::acl::config_lines(ctx.acl_store, &config.requirepass);
                     match config.rewrite_with(&rows) {
-                        Ok(()) => Some(resp_simple("OK")),
+                        Ok(()) => {
+                            rewrite_once_promoted(ctx, &rows);
+                            Some(resp_simple("OK"))
+                        }
                         Err(RewriteError::NoConfigFile) => Some(resp_error(
                             "ERR The server is running without a config file",
                         )),
@@ -6348,7 +6394,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 if !std::str::from_utf8(cmd[2]).is_ok_and(|s| s.eq_ignore_ascii_case("one")) {
                     return Some(resp_error("ERR syntax: REPLICAOF NO ONE"));
                 }
-                ctx.repl_state.become_master();
+                if let Err(why) = ctx.repl_state.try_become_master() {
+                    return Some(resp_error(&format!("ERR {why}")));
+                }
                 log_info!("Replication: Promoted to master via REPLICAOF NO ONE");
                 return Some(resp_simple("OK"));
             }

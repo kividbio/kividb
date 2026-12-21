@@ -311,6 +311,28 @@ impl Server {
         }
     }
 
+    /// [`Self::start_with_env`] with a config file (empty) for `CONFIG
+    /// REWRITE` to write.
+    fn start_with_conf(extra: &[&str], env: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap().keep();
+        std::fs::write(dir.join("kividb.conf"), "").unwrap();
+        let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let (child, mut c, port) =
+            start_verified(|port| kividb_with(&dir, port, &args, &env), free_port());
+        assert_eq!(c.cmd(&["PING"]).s(), "PONG");
+        Server {
+            port,
+            dir,
+            child,
+            args,
+            env,
+        }
+    }
+
     fn conn(&self) -> Conn {
         Conn::connect(self.port)
     }
@@ -6140,6 +6162,12 @@ fn promotion_waits(replica: &Server, io: &str) {
         matches!(r.cmd(&["WAIT", "0", "0"]), V::Err(_)),
         "{io}: WAIT on a node that is not a master yet"
     );
+    let conf = std::fs::read_to_string(replica.dir.join("kividb.conf")).unwrap_or_default();
+    assert!(
+        conf.lines().any(|l| l.starts_with("replicaof ")),
+        "{io}: the config rewritten meanwhile names no master, and a node restarted now would \
+         start as a master:\n{conf}"
+    );
 }
 
 /// After a promotion asked for inside `EXEC`: the node answers, becomes a
@@ -6150,13 +6178,15 @@ fn promoted_and_serving(replica: &Server, io: &str) {
     wait_until("the promotion to complete", || {
         r.info("replication", "role") == "master" && r.cmd(&["SET", "after", "1"]).ok()
     });
-    let conf = std::fs::read_to_string(replica.dir.join("kividb.conf")).unwrap_or_default();
-    assert!(
+    // Written again by the promotion's thread once it completes.
+    let conf_path = replica.dir.join("kividb.conf");
+    wait_until("the config to name no master", || {
+        let conf = std::fs::read_to_string(&conf_path).unwrap_or_default();
         !conf
             .lines()
-            .any(|l| l.starts_with("replicaof ") || l.starts_with("slaveof ")),
-        "{io}: the rewritten config names a master:\n{conf}"
-    );
+            .any(|l| l.starts_with("replicaof ") || l.starts_with("slaveof "))
+    });
+    let _ = io;
 }
 
 /// A promotion inside `EXEC` (as Sentinel sends it) while a full sync holds
@@ -6170,7 +6200,7 @@ fn a_promotion_in_exec_during_a_full_sync_completes_after_it() {
         let master = Server::start(&["--io-model", io]);
         let mut m = master.conn();
         assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
-        let replica = Server::start_with_env(
+        let replica = Server::start_with_conf(
             &["--io-model", io],
             &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")],
         );
@@ -6205,7 +6235,7 @@ fn replicaof_in_exec_during_a_full_sync_is_refused() {
         let other = Server::start(&["--io-model", io]);
         let mut m = master.conn();
         assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
-        let replica = Server::start_with_env(
+        let replica = Server::start_with_conf(
             &["--io-model", io],
             &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")],
         );
@@ -6247,7 +6277,7 @@ fn a_promotion_in_exec_during_a_save_completes_after_it() {
         let mut m = master.conn();
         assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
         let master_port = master.port.to_string();
-        let replica = Server::start_with_env(
+        let replica = Server::start_with_conf(
             &["--io-model", io, "--replicaof", "127.0.0.1", &master_port],
             &[("KIVIDB_TEST_FAILPOINTS", "save-applying")],
         );
@@ -6508,5 +6538,228 @@ fn a_cluster_reset_in_exec_during_a_save_completes_after_it() {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(r.info("replication", "role"), "master", "{io}");
+    }
+}
+
+// ── Around a promotion left to its thread ───────────────────────────────────────
+
+/// `CLUSTER REPLICATE`, held where it has claimed its epoch, and the bus,
+/// whose cluster view names a master this node does not follow yet: one
+/// session is started, by the command.
+#[test]
+fn cluster_replicate_and_the_bus_start_one_session() {
+    for io in io_models() {
+        let master = Server::start_cluster_node(io, &[]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]).ok());
+        let master_id = m.cmd(&["CLUSTER", "MYID"]).s().to_string();
+        let replica =
+            Server::start_cluster_node(io, &[("KIVIDB_TEST_FAILPOINTS", "replica-start")]);
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["CLUSTER", "MEET", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        wait_until("the replica to know its master", || {
+            matches!(r.cmd(&["CLUSTER", "NODES"]), V::Str(nodes)
+                if nodes.lines().any(|l| l.starts_with(&master_id)))
+        });
+        let mut tx = replica.conn();
+        tx.writer
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        send(&mut tx, &["CLUSTER", "REPLICATE", &master_id]);
+        let first = replica.dir.join("failpoint.replica-start.1");
+        wait_until("CLUSTER REPLICATE to claim its epoch", || first.exists());
+        // The bus looks at the cluster view on its ticks meanwhile.
+        std::thread::sleep(Duration::from_millis(2500));
+        std::fs::remove_file(&first).unwrap();
+        let reply = tx.read();
+        assert!(reply.ok(), "{io}: {reply:?}");
+        std::thread::sleep(Duration::from_millis(2500));
+        let second = replica.dir.join("failpoint.replica-start.2");
+        let started_twice = second.exists();
+        let _ = std::fs::remove_file(&second);
+        assert!(
+            !started_twice,
+            "{io}: the bus started a second session:\n{}",
+            replica.log()
+        );
+        wait_link_up(&mut r);
+    }
+}
+
+/// A promotion inside `EXEC` that waits for a full sync which then drops the
+/// dataset and fails to load the master's: not completed. The node reports
+/// itself the replica it is and refuses writes.
+#[test]
+fn a_promotion_in_exec_is_not_completed_on_a_dataset_the_full_sync_dropped() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+        let replica = Server::start_with_conf(
+            &["--io-model", io],
+            &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit,full-sync-load")],
+        );
+        let mut r = replica.conn();
+        // Keys of its own, which a full sync drops before it loads.
+        assert!(r.cmd(&["DEBUG", "POPULATE", "10", "local"]).ok());
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        let held = replica.dir.join("failpoint.full-sync-commit.1");
+        wait_until("the full sync to hold dataset_commit", || held.exists());
+        let mut tx = send_promotion_in_exec(&replica);
+        let replies = tx.read();
+        assert!(replies.arr()[0].ok(), "{io}: {replies:?}");
+        std::fs::remove_file(&held).unwrap();
+        wait_until("the promotion to be given up", || {
+            replica.log().contains("is not completed")
+        });
+        let mut r = replica.conn();
+        assert_eq!(r.info("replication", "role"), "slave", "{io}");
+        let set = r.cmd(&["SET", "after", "1"]);
+        assert!(
+            matches!(&set, V::Err(e) if e.starts_with("READONLY")),
+            "{io}: {set:?}"
+        );
+    }
+}
+
+/// `REPLICAOF host port`, outside a transaction, while a promotion asked for
+/// inside `EXEC` waits for a full sync: it waits for the full sync, and the
+/// node ends up following the new master, whichever of the two goes first.
+#[test]
+fn replicaof_outside_exec_while_a_promotion_waits_follows_the_new_master() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let other = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+        assert!(other.conn().cmd(&["DEBUG", "POPULATE", "50", "other"]).ok());
+        let replica = Server::start_with_conf(
+            &["--io-model", io],
+            &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")],
+        );
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        let held = replica.dir.join("failpoint.full-sync-commit.1");
+        wait_until("the full sync to hold dataset_commit", || held.exists());
+        let mut tx = send_promotion_in_exec(&replica);
+        let replies = tx.read();
+        assert!(replies.arr()[0].ok(), "{io}: {replies:?}");
+        let mut re = replica.conn();
+        re.writer
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        send(
+            &mut re,
+            &["REPLICAOF", "127.0.0.1", &other.port.to_string()],
+        );
+        std::fs::remove_file(&held).unwrap();
+        let reply = re.read();
+        assert!(reply.ok(), "{io}: {reply:?}");
+        let again = replica.dir.join("failpoint.full-sync-commit.2");
+        wait_until("the full sync from the new master", || again.exists());
+        std::fs::remove_file(&again).unwrap();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_eq!(
+            r.info("replication", "master_port"),
+            other.port.to_string(),
+            "{io}"
+        );
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 50, "{io}");
+        assert!(!r.cmd(&["SET", "after", "1"]).ok(), "{io}");
+    }
+}
+
+/// Two promotions inside `EXEC` in a row while a full sync holds
+/// `dataset_commit`: both answered, one promotion made after the full sync.
+#[test]
+fn two_promotions_in_exec_in_a_row_during_a_full_sync() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+        let replica = Server::start_with_conf(
+            &["--io-model", io],
+            &[("KIVIDB_TEST_FAILPOINTS", "full-sync-commit")],
+        );
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        let held = replica.dir.join("failpoint.full-sync-commit.1");
+        wait_until("the full sync to hold dataset_commit", || held.exists());
+        for _ in 0..2 {
+            let mut tx = send_promotion_in_exec(&replica);
+            let replies = tx.read();
+            assert!(replies.arr()[0].ok(), "{io}: {replies:?}");
+        }
+        promotion_waits(&replica, io);
+        std::fs::remove_file(&held).unwrap();
+        promoted_and_serving(&replica, io);
+        let mut r = replica.conn();
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 1001, "{io}");
+        assert_eq!(
+            replica.log().matches("Promotion completed").count(),
+            1,
+            "{io}: {}",
+            replica.log()
+        );
+    }
+}
+
+/// After a promotion inside `EXEC` that waited for a save, another replica
+/// of the old master is continued by the promoted node, and holds what it
+/// holds.
+#[test]
+fn a_replica_is_continued_by_a_node_promoted_after_a_save() {
+    for io in io_models() {
+        let master = Server::start(&["--io-model", io]);
+        let mut m = master.conn();
+        assert!(m.cmd(&["DEBUG", "POPULATE", "1000"]).ok());
+        let master_port = master.port.to_string();
+        let replica = Server::start_with_conf(
+            &["--io-model", io, "--replicaof", "127.0.0.1", &master_port],
+            &[("KIVIDB_TEST_FAILPOINTS", "save-applying")],
+        );
+        let other = Server::start(&["--io-model", io, "--replicaof", "127.0.0.1", &master_port]);
+        let mut r = replica.conn();
+        let mut o = other.conn();
+        wait_link_up(&mut r);
+        wait_link_up(&mut o);
+        assert!(m.cmd(&["SET", "streamed", "1"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "2", "10000"]).i(), 2, "{io}");
+        let held = replica.dir.join("failpoint.save-applying.1");
+        assert!(!matches!(r.cmd(&["BGSAVE"]), V::Err(_)), "{io}");
+        wait_until("the save to hold the applier's lock", || held.exists());
+        let mut tx = send_promotion_in_exec(&replica);
+        let replies = tx.read();
+        assert!(replies.arr()[0].ok(), "{io}: {replies:?}");
+        std::fs::remove_file(&held).unwrap();
+        promoted_and_serving(&replica, io);
+        let mut r = replica.conn();
+        assert!(
+            o.cmd(&["REPLICAOF", "127.0.0.1", &replica.port.to_string()])
+                .ok()
+        );
+        wait_link_up(&mut o);
+        assert!(r.cmd(&["SET", "on-the-new-master", "1"]).ok());
+        assert_eq!(r.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}");
+        assert_same_dataset(&mut r, &mut o);
+        assert_eq!(
+            r.stat("sync_partial_ok"),
+            1,
+            "{io}: continued, not sent everything"
+        );
+        assert_eq!(r.stat("sync_full"), 0, "{io}");
     }
 }
