@@ -229,6 +229,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   claims its master's slots at that epoch when it stands for election. The
   other masters, which heard the slots at that epoch, grant it their votes.
 
+### Fixed
+
+- **A hash given its first field TTL keeps every field for the commands that read it.**
+  `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HSETEX`, and `HGETEX` with a TTL,
+  on a hash without field TTLs, move its fields into the hash with field TTLs that
+  takes its place, and copy them when another command holds the hash at that moment.
+  While a hash gets its first field TTL, `DUMP` and `MIGRATE` (cluster slot migration
+  included) serialize every field, `HGETDEL` returns and removes the fields it names,
+  and `RENAMENX` gives the destination every field. A hash that no other command
+  holds is moved, not copied.
+
 ## [1.3.0] - 2026-12-16
 
 See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before upgrading.
