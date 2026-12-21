@@ -117,13 +117,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   two), and the directory is synced before any of its writes is reported synced. A
   power failure at any step leaves every log the dataset on disk goes on from under
   `appendonly.aof`, `appendonly.aof.prev` or `appendonly.aof.rewrite.tmp`. A
-  checkpoint that fails before its turn-over gives the log its name back. One more
-  directory sync per checkpoint, made with nothing held; the write path is unchanged.
-  The files are those 1.3.0 writes and reads.
+  checkpoint that fails before its turn-over gives the log its name back; if it
+  cannot, writes go on to `appendonly.aof.prev`, `aof_current_size` reads it, and the
+  next checkpoint turns the log over from there. From the move to the turn-over the
+  log is `appendonly.aof.prev` only: a copy of the data directory made then must take
+  it with `dump.kdb`. One more directory sync per checkpoint, made with nothing held;
+  the write path is unchanged. The files are those 1.3.0 writes and reads.
 - **A start with the AOF on stops on a checkpoint's new log without its old log.**
   `appendonly.aof` on a later save number than the one on disk, with no
-  `appendonly.aof.prev` beside it, stops the start also when no checkpoint has
-  finished in the data directory yet (no `dump.kdb.gen`), as it does after one has.
+  `appendonly.aof.prev` beside it, stops the start also when there is neither a save
+  number (`dump.kdb.gen`) nor a dump on disk, as at the first checkpoint in a data
+  directory, as it does after one has finished. A dump and a log without
+  `dump.kdb.gen`, as a restore leaves them, load as they are.
   The message names the files found, the length the new log records for the old log,
   and the two ways on: put `appendonly.aof.prev` back and start again, or move
   `appendonly.aof` out of the data directory and start from `dump.kdb`. The files are
