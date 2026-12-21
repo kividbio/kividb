@@ -109,6 +109,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A checkpoint's turn-over moves the log aside, and syncs the directory, before
+  the new log takes its name.** The checkpoint writes and syncs the new log, moves
+  `appendonly.aof` to `appendonly.aof.prev` and syncs the directory before writes are
+  held; the writer goes on appending to the same file. At the turn-over the new log
+  takes the name `appendonly.aof` (one rename with the log locked, in place of
+  two), and the directory is synced before any of its writes is reported synced. A
+  power failure at any step leaves every log the dataset on disk goes on from under
+  `appendonly.aof`, `appendonly.aof.prev` or `appendonly.aof.rewrite.tmp`. A
+  checkpoint that fails before its turn-over gives the log its name back. One more
+  directory sync per checkpoint, made with nothing held; the write path is unchanged.
+  The files are those 1.3.0 writes and reads.
 - **A start with the AOF on stops on a checkpoint's new log without its old log.**
   `appendonly.aof` on a later save number than the one on disk, with no
   `appendonly.aof.prev` beside it, stops the start also when no checkpoint has

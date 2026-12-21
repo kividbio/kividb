@@ -179,7 +179,14 @@ static AOF_LAST_REWRITE_OK: std::sync::atomic::AtomicBool =
 /// an operator truncating it, a restart), and a *wrong* durability metric is
 /// worse than a slightly more expensive one. `INFO` is not a hot path.
 pub fn current_size() -> u64 {
-    std::fs::metadata(AOF_PATH).map(|m| m.len()).unwrap_or(0)
+    // From a checkpoint's move of the log aside to its turn-over, the log the
+    // writer appends to is `appendonly.aof.prev` (see [`prepare_new_log`]).
+    let path = if LOG_MOVED_ASIDE.load(Ordering::Relaxed) {
+        AOF_PREV_PATH
+    } else {
+        AOF_PATH
+    };
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 /// Bytes the AOF held at the last rewrite (or at startup). See [`AOF_BASE_SIZE`].
@@ -2322,27 +2329,51 @@ const TURN_OVER_APPENDING: &str = "appendonly.aof.prev.len";
 // `appendonly.aof.prev` and no log at all, and a start that found no log
 // replayed nothing, `.prev` included — every write since the snapshot lost.
 //
-// Three steps: [`prepare_new_log`], [`move_log_aside`], and the syncs
-// ([`finish_turn_over`]). Only the second runs with the log locked.
+// Each of the two renames is on disk before the next step: the log is moved
+// aside, and the directory synced, before the checkpoint places its mark,
+// and the directory is synced again after the new log takes the log's name,
+// before any of the new log's records is reported synced. A power cut leaves
+// the names of one step or of the next, and every log the dataset on disk
+// goes on from is under a name recovery reads: `appendonly.aof`,
+// `appendonly.aof.prev` or the new log's own.
+//
+// Three steps: [`prepare_new_log`] (the new log written, the log moved
+// aside), [`move_log_aside`] (the new log takes the log's name), and the
+// syncs ([`finish_turn_over`]). Only the second runs with the log locked,
+// and it renames one file.
 
 /// The first step of a turn-over: the new, empty log for save number
-/// `generation`, written in full and synced under a name of its own.
+/// `generation`, written in full and synced under a name of its own, and the
+/// log moved aside to `appendonly.aof.prev`, the directory synced (see
+/// [`move_log_aside_now`]).
 ///
 /// Done by the checkpoint before it places its mark, with nothing locked:
-/// it waits for the disk, and on a disk running behind that is seconds.
-/// Stopped after this, the files read as they did before it: recovery
-/// removes the new log (see [`recover_turn_over`]).
+/// it waits for the disk, and on a disk running behind that is seconds. The
+/// writer goes on appending to the log through the file it has open, under
+/// its new name: what is written until the turn-over is the old log's, as it
+/// is to be. Stopped after this, the files read as those of a turn-over
+/// stopped before the new log took the log's name: recovery puts the new log
+/// in place, and replays the old log and then the new one (see
+/// [`recover_turn_over`]). A checkpoint that fails before its turn-over puts
+/// the log back (see [`put_log_back`]).
+///
+/// With an old log still needed (a checkpoint before this one did not
+/// finish), the log is not moved: the turn-over adds its records to that old
+/// log instead (see [`move_log_aside`]).
 fn prepare_new_log(generation: u64) -> std::io::Result<()> {
     use std::io::Write;
     settle_turn_over()?;
-    // The old log of a checkpoint that finished is removed by the turn-over
-    // (see [`move_log_aside`]), and may have to be kept aside first: that
-    // links or copies it, and syncs the directory, so it is done here, with
-    // nothing locked (#375). The turn is held from here to the turn-over, and
+    LOG_MOVED_ASIDE.store(false, Ordering::Release);
+    // The old log of a checkpoint that finished is replaced when the log is
+    // moved aside (see [`move_log_aside_now`]), and may have to be kept aside
+    // first: that links or copies it, and syncs the directory, so it is done
+    // here, with nothing locked (#375). The turn is held from here to the turn-over, and
     // nothing else changes the save number, the dump or the old log: the
     // turn-over sees what this saw.
     FINISHED_OLD_LOG_KEPT.store(false, Ordering::Relaxed);
-    if std::path::Path::new(AOF_PREV_PATH).exists() && checkpoint_completed(&read_head(AOF_PATH)) {
+    let finished =
+        std::path::Path::new(AOF_PREV_PATH).exists() && checkpoint_completed(&read_head(AOF_PATH));
+    if finished {
         keep_finished_old_log()?;
         FINISHED_OLD_LOG_KEPT.store(true, Ordering::Relaxed);
     }
@@ -2362,7 +2393,55 @@ fn prepare_new_log(generation: u64) -> std::io::Result<()> {
     let mut fresh = std::fs::File::create(TURN_OVER_TMP)?;
     fresh.write_all(AOF_DELTA_MAGIC)?;
     fresh.write_all(&generation.to_le_bytes())?;
-    sync_log(&fresh, true)
+    sync_log(&fresh, true)?;
+    if !finished && std::path::Path::new(AOF_PREV_PATH).exists() {
+        return Ok(());
+    }
+    move_log_aside_now()
+}
+
+/// Set by [`prepare_new_log`] once it has moved the log aside to
+/// `appendonly.aof.prev`, and cleared once the new log has the log's name,
+/// or the log has it again (see [`put_log_back`]).
+static LOG_MOVED_ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Move the log aside to `appendonly.aof.prev` (in place of the old log of a
+/// checkpoint that finished, if there is one: the dump holds its records,
+/// and it has been kept aside if it had to be), and sync the directory. The
+/// move, and the new log's name, are on disk before the new log takes the
+/// log's name at the turn-over.
+fn move_log_aside_now() -> std::io::Result<()> {
+    if std::path::Path::new(AOF_PATH).exists() {
+        std::fs::rename(AOF_PATH, AOF_PREV_PATH)?;
+        LOG_MOVED_ASIDE.store(true, Ordering::Release);
+        if noting_syncs() {
+            note_sync("moved-aside");
+        }
+    }
+    sync_dir()?;
+    failpoint("turn-over-moved-aside");
+    Ok(())
+}
+
+/// After a checkpoint that moved the log aside (see [`prepare_new_log`]) has
+/// failed before its turn-over: the log takes its name again, and the
+/// directory is synced. The writer appends to the same file all along.
+///
+/// Left as it is, should this fail, the log is replayed at the next start as
+/// the old log of a checkpoint that did not finish, and the next turn-over
+/// adds its records to it.
+fn put_log_back() {
+    if !LOG_MOVED_ASIDE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = std::fs::rename(AOF_PREV_PATH, AOF_PATH).and_then(|()| sync_dir()) {
+        log_warn!(
+            "AOF: {AOF_PREV_PATH}, the log moved aside for a checkpoint that did not turn it \
+             over, could not take the name {AOF_PATH} again: {e} — it is replayed at the next \
+             start as the old log of a checkpoint that did not finish, and the next checkpoint's \
+             turn-over goes on from it"
+        );
+    }
 }
 
 /// What [`move_log_aside`] left to sync.
@@ -2373,14 +2452,25 @@ enum MovedAside {
     Synced,
 }
 
-/// The rest of a turn-over, once [`prepare_new_log`] has run: the log is
-/// moved aside, and the new one takes its name.
+/// The rest of a turn-over, once [`prepare_new_log`] has run: the new log
+/// takes the log's name, the log having been moved aside already.
 ///
 /// Neither the old log nor the directory is synced in the usual case: that
 /// is left to the caller ([`MovedAside::ToSync`]), so that a writer holding
 /// the log's lock does not wait for the disk.
 fn move_log_aside() -> std::io::Result<MovedAside> {
     use std::io::Write;
+    if LOG_MOVED_ASIDE.load(Ordering::Acquire) {
+        if let Err(e) = std::fs::rename(TURN_OVER_TMP, AOF_PATH) {
+            // The writer goes on in the log: with its name back, it is the
+            // file opened again.
+            put_log_back();
+            return Err(e);
+        }
+        LOG_MOVED_ASIDE.store(false, Ordering::Release);
+        failpoint("turn-over-renamed");
+        return Ok(MovedAside::ToSync);
+    }
     let prev = std::path::Path::new(AOF_PREV_PATH);
     let mut current = Vec::new();
     if prev.exists() {
@@ -2425,11 +2515,18 @@ fn move_log_aside() -> std::io::Result<MovedAside> {
         std::fs::remove_file(TURN_OVER_APPENDING)?;
         Ok(MovedAside::Synced)
     } else {
+        // There was no log to move aside when the new one was prepared. One
+        // there now is moved aside, and on disk, before the new log takes
+        // its name.
         if std::path::Path::new(AOF_PATH).exists() {
             std::fs::rename(AOF_PATH, prev)?;
-            failpoint("turn-over-moved-aside");
+            if noting_syncs() {
+                note_sync("moved-aside");
+            }
+            sync_dir()?;
         }
         std::fs::rename(TURN_OVER_TMP, AOF_PATH)?;
+        failpoint("turn-over-renamed");
         Ok(MovedAside::ToSync)
     }
 }
@@ -3453,7 +3550,10 @@ fn checkpoint_inner(
     if aof_on {
         // Before writes are held, and before the log is locked to turn it
         // over: it waits for the disk.
-        prepare_new_log(generation)?;
+        if let Err(e) = prepare_new_log(generation) {
+            put_log_back();
+            return Err(e);
+        }
         // A test holds the checkpoint here to write records the old log has
         // not synced by its turn-over, as a busy server would.
         failpoint("turn-over-prepared");
@@ -3487,9 +3587,11 @@ fn checkpoint_inner(
         Ok(frozen) => frozen,
         Err(e) => {
             // Nothing turned over to the log prepared for it, which holds
-            // only its header: removed, so that a capture that failed (a
-            // spill write, #825) leaves nothing in the directory.
+            // only its header: the log takes its name back, and the new one
+            // is removed, so that a capture that failed (a spill write, #825)
+            // leaves nothing in the directory.
             if aof_on {
+                put_log_back();
                 let _ = remove_if_there(TURN_OVER_TMP);
             }
             return Err(e);
@@ -3498,6 +3600,9 @@ fn checkpoint_inner(
     if let Some(turned) = turn_over
         && let Err(e) = turned()
     {
+        // Refused before the new log took the log's name (records before
+        // the mark not written): the log takes its name back.
+        put_log_back();
         LOG_SUPERSEDED.store(true, Ordering::Relaxed);
         return Err(e);
     }

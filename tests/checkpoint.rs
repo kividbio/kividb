@@ -2879,6 +2879,10 @@ struct Synced {
     lengths: std::collections::HashMap<u64, u64>,
     /// The directory was synced after the last turn-over.
     dir_since_turn_over: bool,
+    /// The last turn-over's log was moved aside, and the directory synced,
+    /// before the turn-over: of its renames, the first was on disk before
+    /// the second was made.
+    moved_aside_ahead: bool,
 }
 
 #[cfg(unix)]
@@ -2887,19 +2891,32 @@ impl Synced {
         let notes = std::fs::read_to_string(dir.join("synced-lengths.test")).unwrap_or_default();
         let mut lengths = std::collections::HashMap::new();
         let mut dir_since_turn_over = true;
+        // The log moved aside, and not yet followed by a sync of the
+        // directory; then followed by one.
+        let (mut moved, mut moved_synced) = (false, false);
+        let mut moved_aside_ahead = false;
         for line in notes.lines() {
             match line.split(' ').collect::<Vec<_>>().as_slice() {
                 ["file", inode, len] => {
                     lengths.insert(inode.parse().unwrap(), len.parse().unwrap());
                 }
-                ["dir"] => dir_since_turn_over = true,
-                ["turned-over"] => dir_since_turn_over = false,
+                ["dir"] => {
+                    dir_since_turn_over = true;
+                    moved_synced |= std::mem::take(&mut moved);
+                }
+                ["moved-aside"] => (moved, moved_synced) = (true, false),
+                ["turned-over"] => {
+                    dir_since_turn_over = false;
+                    moved_aside_ahead = std::mem::take(&mut moved_synced);
+                    moved = false;
+                }
                 other => panic!("a sync noted as {other:?}"),
             }
         }
         Synced {
             lengths,
             dir_since_turn_over,
+            moved_aside_ahead,
         }
     }
 
@@ -2941,16 +2958,21 @@ enum Loss {
     /// under the name it was written under, with all that was written to it
     /// (written back), and the old log what was synced of it.
     NewLogsName,
+    /// Of the turn-over's renames, only the new log's on disk: the new log
+    /// under the log's name, with what was synced of it, and the old log
+    /// under no name at all.
+    OldLogsName,
 }
 
 impl Loss {
-    const ALL: [Loss; 6] = [
+    const ALL: [Loss; 7] = [
         Loss::Unsynced,
         Loss::OldLogsEnd,
         Loss::OldLogsEndAsZeros,
         Loss::NewLogsStart,
         Loss::Renames,
         Loss::NewLogsName,
+        Loss::OldLogsName,
     ];
 }
 
@@ -2961,12 +2983,21 @@ const NEW_LOG: &str = "appendonly.aof.rewrite.tmp";
 /// A copy of the data directory `dir` of a killed server, as the power
 /// failure `loss` would have left it; `None` for one that cannot happen
 /// there, or that this test does not cover (renames lost after the
-/// directory was synced; a hole inside a log).
+/// directory was synced; a hole inside a log). A rename followed by a sync
+/// of the directory is on disk; of the renames after the last such sync,
+/// any may be on disk and any not, in any combination.
 #[cfg(unix)]
 fn after_power_failure(dir: &Path, loss: Loss, renamed: bool) -> Option<PathBuf> {
     let synced = Synced::read(dir);
-    if matches!(loss, Loss::Renames | Loss::NewLogsName) && (!renamed || synced.dir_since_turn_over)
-    {
+    let renames_unsynced = renamed && !synced.dir_since_turn_over;
+    let possible = match loss {
+        Loss::NewLogsName => renames_unsynced,
+        // The old log's rename not on disk: not once the directory was
+        // synced after it, before the new log's.
+        Loss::Renames | Loss::OldLogsName => renames_unsynced && !synced.moved_aside_ahead,
+        _ => true,
+    };
+    if !possible {
         return None;
     }
     let image = tempfile::tempdir().unwrap().keep();
@@ -3042,21 +3073,119 @@ fn after_power_failure(dir: &Path, loss: Loss, renamed: bool) -> Option<PathBuf>
             cut(OLD_LOG);
             std::fs::rename(image.join(LOG), image.join(NEW_LOG)).unwrap();
         }
+        Loss::OldLogsName => {
+            if !image.join(OLD_LOG).exists() || !image.join(LOG).exists() {
+                return None;
+            }
+            cut(LOG);
+            std::fs::remove_file(image.join(OLD_LOG)).unwrap();
+        }
     }
     Some(image)
 }
 
 /// Checkpoint steps, in order, and whether the log has been turned over at
-/// each (its renames made).
-const CHECKPOINT_STEPS: [(&str, bool); 7] = [
+/// each (the new log has the log's name).
+const CHECKPOINT_STEPS: [(&str, bool); 9] = [
     ("checkpoint-cutting", false),
+    ("turn-over-moved-aside", false),
     ("turn-over-prepared", false),
-    ("turn-over-moved-aside", true),
+    ("turn-over-marked", false),
+    ("turn-over-renamed", true),
     ("turn-over-syncing", true),
     ("checkpoint-turned-over", true),
     ("dump-installing", true),
     ("checkpoint-finished", true),
 ];
+
+/// The steps of a turn-over, from the log moved aside to the sync of the
+/// directory after the new log took the log's name, in order, and whether
+/// the new log has the log's name at each.
+const TURN_OVER_STEPS: [(&str, bool); 6] = [
+    ("turn-over-moved-aside", false),
+    ("turn-over-prepared", false),
+    ("turn-over-marked", false),
+    ("turn-over-renamed", true),
+    ("turn-over-syncing", true),
+    ("checkpoint-turned-over", true),
+];
+
+/// A power failure at each step of a turn-over, with `appendfsync`
+/// `everysec` and `always`, after a checkpoint that finished and with none
+/// before (the first in the data directory), a client writing all along:
+/// whatever was not synced dropped or written back, and of the renames not
+/// followed by a sync of the directory any on disk and any not, every log
+/// the dataset on disk goes on from is under a name a start reads. The
+/// start loads every write made durable before the checkpoint, every one
+/// acknowledged under `always`, and a beginning of the writes sent.
+#[cfg(unix)]
+#[test]
+fn a_power_failure_at_any_step_of_a_turn_over_leaves_every_log_under_a_name_a_start_reads() {
+    for &io in io_models() {
+        for fsync in ["everysec", "always"] {
+            for earlier in [false, true] {
+                for (step, renamed) in TURN_OVER_STEPS {
+                    let what = format!(
+                        "{io}, appendfsync {fsync}, a checkpoint before: {earlier}, a power \
+                         failure at {step}"
+                    );
+                    let mut server = Server::start(io, &format!("note-syncs,{step}"));
+                    let mut c = server.conn();
+                    assert!(c.cmd(&["CONFIG", "SET", "appendfsync", fsync]).ok());
+                    fill(&mut c, "base", 400);
+                    let mut held = 1;
+                    if earlier {
+                        send(&mut c, &["SAVE"]);
+                        server.pass(&format!("{step}.1"));
+                        assert!(c.read().ok(), "{what}");
+                        fill(&mut c, "logged", 200);
+                        held = 2;
+                    }
+                    durable(&mut c);
+                    let writer = Writer::start(server.port);
+                    let deadline = Instant::now() + LONG;
+                    while writer.acked() < 200 {
+                        assert!(Instant::now() < deadline, "{what}: no writes acknowledged");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED, "{what}");
+                    assert!(
+                        server.reached(&format!("{step}.{held}"), LONG),
+                        "{what}: not reached"
+                    );
+                    // Writes go on, where the step lets them.
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(c);
+                    server.kill();
+                    let (acked, sent) = writer.stop();
+
+                    let mut images = 0;
+                    for loss in Loss::ALL {
+                        let Some(image) = after_power_failure(&server.dir, loss, renamed) else {
+                            continue;
+                        };
+                        images += 1;
+                        let what = format!("{what}, {loss:?}");
+                        let restarted = Server::start_in(image, io, "");
+                        let mut c = restarted.conn();
+                        assert_eq!(loaded_of(&mut c, "base", 400, &what), 400, "{what}");
+                        if earlier {
+                            assert_eq!(loaded_of(&mut c, "logged", 200, &what), 200, "{what}");
+                        }
+                        let loaded = loaded_of(&mut c, "w", sent, &what);
+                        if fsync == "always" {
+                            assert!(
+                                loaded >= acked,
+                                "{what}: {acked} writes acknowledged, {loaded} loaded"
+                            );
+                        }
+                    }
+                    assert!(images > 0, "{what}: no power failure applies");
+                }
+            }
+        }
+    }
+}
 
 /// The gap of #277, as it was made: records the old log had not synced at
 /// the turn-over (the second's sync held, as a slow disk holds it), and
