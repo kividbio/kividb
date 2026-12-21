@@ -201,6 +201,36 @@ With the tier on, reaching `maxmemory` demotes before it evicts.
   no `WATCH` invalidation, no tracking invalidation, nothing in the AOF,
   nothing to replicas. Each node tiers by its own memory.
 
+**Ordering of the swap.** Replacing an entry by its `ON_DISK` form is
+ordered as a write of that key is, the way the active expiry sweep orders a
+delete (`expire_batch`): inside the command gate (shared), the write gate,
+the key's hash-tag lock if it has one (not waited for: a key whose tag is
+held is left for the next round), and the key's write order held whole,
+then the shard's write lock. A transaction or a script, which holds the
+gate alone and takes no per-key order, and a command that names the key,
+which holds its order from before its first lookup to its end, therefore
+never see a key change form part-way (a command such as `SMOVE` looks its
+destination up twice). On a replica the applier takes the order of the keys
+it names while the tier is enabled, as it does when field TTLs are watched.
+None of this is held across the disk write, and none of it is on the path
+of a command: the demotion thread takes it.
+
+**Strings.** The demoter takes a hold on the entry, serializes it, and
+appends with nothing held. Back under the ordering above it swaps only if
+the key still maps to that same entry and nothing else holds it; otherwise
+the record is released and the key is left for a later round. While the
+hold is out a `SET` of the key makes a new entry, as it does while a
+snapshot holds one, so "the same entry" means "the same value".
+
+**Collections.** A collection changes in place under its own lock, so the
+entry does not show a change (`SADD`, `HSET`, `RPUSH`). Demoting one needs
+a write generation on the collection, read when it is serialized and
+compared, under the ordering above and the collection's read lock, before
+the swap. Neither the collection's lock nor the gate is held across the
+append. The generation is work on every collection type's write paths, and
+each command that looks a key up more than once needs its handling of an
+`ON_DISK` entry checked; both come with collection demotion.
+
 ### Slabs
 
 Demoting a value frees its block, and blocks freed across many slabs do
