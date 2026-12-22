@@ -2975,13 +2975,23 @@ fn big_sim(c: &mut Conn, key: &str, q: u64, extra: &[&str]) -> Vec<V> {
     c.cmd(&args).arr().to_vec()
 }
 
+/// A `WITHSCORES` reply with its scores at six decimals, as 1.2 writes them.
+fn six_decimals(mut reply: Vec<V>) -> Vec<V> {
+    for score in reply.iter_mut().skip(1).step_by(2) {
+        let value: f64 = score.s().parse().unwrap();
+        *score = V::Bulk(format!("{value:.6}").into_bytes());
+    }
+    reply
+}
+
 /// What the sets answer exactly (`TRUTH`, with scores), and their sizes.
 fn exact_answers(c: &mut Conn) -> Vec<Vec<V>> {
     let mut out = Vec::new();
     for (key, _) in BIG_SETS {
         out.push(vec![c.cmd(&["VCARD", key])]);
         for q in 0..20 {
-            out.push(big_sim(c, key, q, &["TRUTH", "WITHSCORES"]));
+            let exact = big_sim(c, key, q, &["TRUTH", "WITHSCORES"]);
+            out.push(six_decimals(exact));
         }
     }
     out
@@ -3149,7 +3159,8 @@ fn graph_sets_and_1_2_snapshots() {
     for (key, _) in BIG_SETS {
         want.push(vec![c.cmd(&["VCARD", key])]);
         for q in 0..20 {
-            want.push(big_sim(&mut c, key, q, &["WITHSCORES"]));
+            let scanned = big_sim(&mut c, key, q, &["WITHSCORES"]);
+            want.push(six_decimals(scanned));
         }
     }
     c.cmd(&["SAVE"]);
@@ -3169,7 +3180,8 @@ fn graph_sets_and_1_2_snapshots() {
     for (key, _) in BIG_SETS {
         got.push(vec![c.cmd(&["VCARD", key])]);
         for q in 0..20 {
-            got.push(big_sim(&mut c, key, q, &["WITHSCORES"]));
+            let scanned = big_sim(&mut c, key, q, &["WITHSCORES"]);
+            got.push(six_decimals(scanned));
         }
     }
     assert!(got == want, "1.2.2 reads this build's snapshot otherwise");
