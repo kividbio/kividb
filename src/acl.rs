@@ -985,8 +985,20 @@ fn apply_permission_rule(
         if all_keys(keys) {
             return Err(PATTERN_AFTER_ALL.to_string());
         }
-        if !keys.contains(&pattern) {
-            keys.push(pattern);
+        // One pattern is one entry, whatever the rules it came in: `%R~a`
+        // and `%W~a` make `~a`, as in Redis, whose commands that both read
+        // and write a key ask one pattern for both. `%R~*` and `%W~*` make
+        // `~*`, every key.
+        match keys.iter_mut().find(|k| k.pattern == pattern.pattern) {
+            Some(held) => {
+                held.read |= pattern.read;
+                held.write |= pattern.write;
+                if held.is_all() {
+                    keys.clear();
+                    keys.push(KeyPattern::read_write("*"));
+                }
+            }
+            None => keys.push(pattern),
         }
         Ok(())
     };
