@@ -62,6 +62,8 @@ struct Cfg {
     label: String,
     /// A+B only: a flusher syncs segments whenever this much is unsynced (0 = never).
     bg_flush: u64,
+    /// A+B only: also flush once the oldest unsynced append is this old (0 = never).
+    bg_flush_ms: u64,
     /// Offered load in appends/s across all producers; 0 = closed loop (each producer keeps
     /// `depth` appends outstanding and submits as soon as one completes).
     rate: f64,
@@ -234,6 +236,9 @@ struct Shared {
     acked: AtomicU64,
     truncated: AtomicBool,
     created: Mutex<Vec<PathBuf>>,
+    /// Completion time of the oldest unsynced append, or 0; written under `segs`.
+    oldest_unsynced_ns: AtomicU64,
+    age_flushes: AtomicU64,
 }
 
 struct Req {
@@ -314,6 +319,10 @@ fn reclaim(cfg: &Cfg, sh: &Shared) {
 
 struct AppOut {
     syncs: Vec<SyncEv>,
+    /// (completion time, records) per batch.
+    batch_ev: Vec<(u64, u64)>,
+    /// B contracts: acks sent before a sync covered the record. Must be 0.
+    acks_before_durable: u64,
     bytes_written: u64,
     record_bytes: u64,
     payload: u64,
@@ -327,6 +336,8 @@ fn appender(cfg: Cfg, sh: Arc<Shared>, rx: mpsc::Receiver<Req>, acks: Vec<Sender
     let cap = round_up(rec_max * group, cfg.align);
     let mut buf = ABuf::new(cap, cfg.align);
     let mut syncs = Vec::new();
+    let mut batch_ev = Vec::new();
+    let mut acks_before_durable = 0u64;
     let (mut bytes_written, mut payload, mut batches, mut record_bytes) = (0u64, 0u64, 0u64, 0u64);
     let mut next_id = 1u64;
     let mut active: Option<u64> = None;
@@ -389,6 +400,9 @@ fn appender(cfg: Cfg, sh: Arc<Shared>, rx: mpsc::Receiver<Req>, acks: Vec<Sender
         let lsn = {
             let mut segs = sh.segs.lock().unwrap();
             segs.iter_mut().find(|s| s.id == id).unwrap().written += len as u64;
+            if cfg.contract == Contract::AB && sh.oldest_unsynced_ns.load(Ordering::Acquire) == 0 {
+                sh.oldest_unsynced_ns.store(ns(Instant::now()).max(1), Ordering::Release);
+            }
             sh.written_lsn.fetch_add(len as u64, Ordering::AcqRel) + len as u64
         };
         if cfg.contract != Contract::AB {
@@ -404,6 +418,10 @@ fn appender(cfg: Cfg, sh: Arc<Shared>, rx: mpsc::Receiver<Req>, acks: Vec<Sender
         bytes_written += len as u64;
         record_bytes += total as u64;
         batches += 1;
+        batch_ev.push((ns(Instant::now()), batch.len() as u64));
+        if cfg.contract != Contract::AB && sh.durable_lsn.load(Ordering::Acquire) < lsn {
+            acks_before_durable += batch.len() as u64;
+        }
         for r in &batch {
             payload += r.payload as u64;
             sh.acked.fetch_add(1, Ordering::Relaxed);
@@ -415,22 +433,23 @@ fn appender(cfg: Cfg, sh: Arc<Shared>, rx: mpsc::Receiver<Req>, acks: Vec<Sender
         }
     }
     sh.appender_done.store(true, Ordering::Release);
-    AppOut { syncs, bytes_written, record_bytes, payload, batches, segments: next_id - 1 }
+    AppOut { syncs, batch_ev, acks_before_durable, bytes_written, record_bytes, payload, batches, segments: next_id - 1 }
 }
 
 /// Syncs (A+B only) everything written so far; returns the covered LSN and the bytes synced.
 fn sync_segments(cfg: &Cfg, sh: &Shared, t0: Instant, syncs: &mut Vec<SyncEv>) -> (u64, u64) {
     let ns = |t: Instant| t.duration_since(t0).as_nanos() as u64;
-    let (snap, todo, dir_dirty) = {
+    let (snap, snap_t, todo, dir_dirty) = {
         let segs = sh.segs.lock().unwrap();
         let snap = sh.written_lsn.load(Ordering::Acquire);
+        let snap_t = ns(Instant::now()).max(1);
         let todo: Vec<(u64, Arc<File>, u64, u64)> = segs
             .iter()
             .filter(|s| cfg.contract == Contract::AB && s.written > s.synced)
             .map(|s| (s.id, s.file.clone(), s.written, s.synced))
             .collect();
         let dir_dirty: Vec<u64> = segs.iter().filter(|s| !s.dir_synced).map(|s| s.id).collect();
-        (snap, todo, dir_dirty)
+        (snap, snap_t, todo, dir_dirty)
     };
     let mut bytes = 0;
     for (_, f, w, s) in &todo {
@@ -452,8 +471,11 @@ fn sync_segments(cfg: &Cfg, sh: &Shared, t0: Instant, syncs: &mut Vec<SyncEv>) -
         }
     }
     if cfg.contract == Contract::AB {
-        sh.durable_lsn.fetch_max(snap, Ordering::AcqRel);
+        let durable = sh.durable_lsn.fetch_max(snap, Ordering::AcqRel).max(snap);
+        let left = if sh.written_lsn.load(Ordering::Acquire) > durable { snap_t } else { 0 };
+        sh.oldest_unsynced_ns.store(left, Ordering::Release);
     }
+    drop(segs);
     (snap, bytes)
 }
 
@@ -477,14 +499,20 @@ fn publish_root(cfg: &Cfg, sh: &Shared, t0: Instant, syncs: &mut Vec<SyncEv>) ->
 fn flusher(cfg: Cfg, sh: Arc<Shared>, t0: Instant) -> (Vec<RootEv>, Vec<SyncEv>) {
     let mut flushes = Vec::new();
     let mut syncs = Vec::new();
-    if cfg.contract != Contract::AB || cfg.bg_flush == 0 {
+    if cfg.contract != Contract::AB || (cfg.bg_flush == 0 && cfg.bg_flush_ms == 0) {
         return (flushes, syncs);
     }
     while !sh.appender_done.load(Ordering::Acquire) {
         let unsynced = sh.written_lsn.load(Ordering::Acquire).saturating_sub(sh.durable_lsn.load(Ordering::Acquire));
-        if unsynced < cfg.bg_flush {
+        let by_size = cfg.bg_flush > 0 && unsynced >= cfg.bg_flush;
+        let oldest = sh.oldest_unsynced_ns.load(Ordering::Acquire);
+        let by_age = cfg.bg_flush_ms > 0 && oldest != 0 && (t0.elapsed().as_nanos() as u64).saturating_sub(oldest) >= cfg.bg_flush_ms * 1_000_000;
+        if !by_size && !by_age {
             std::thread::sleep(Duration::from_micros(200));
             continue;
+        }
+        if !by_size {
+            sh.age_flushes.fetch_add(1, Ordering::Relaxed);
         }
         let start = t0.elapsed().as_nanos() as u64;
         let (snap, bytes) = sync_segments(&cfg, &sh, t0, &mut syncs);
@@ -665,6 +693,8 @@ fn run(cfg: Cfg) {
         acked: AtomicU64::new(0),
         truncated: AtomicBool::new(false),
         created: Mutex::new(Vec::new()),
+        oldest_unsynced_ns: AtomicU64::new(0),
+        age_flushes: AtomicU64::new(0),
     });
     let t0 = Instant::now();
     let win = ((cfg.warmup * 1e9) as u64, ((cfg.warmup + cfg.duration) * 1e9) as u64);
@@ -739,7 +769,7 @@ fn run(cfg: Cfg) {
     }
     let stopped_at = t0.elapsed().as_nanos() as u64;
     sh.stop.store(true, Ordering::Release);
-    let AppOut { mut syncs, bytes_written, record_bytes, payload, batches, segments } = app.join().unwrap();
+    let AppOut { mut syncs, batch_ev, acks_before_durable, bytes_written, record_bytes, payload, batches, segments } = app.join().unwrap();
     let (roots, root_syncs) = roots.join().unwrap();
     let (flushes, flush_syncs) = flush.join().unwrap();
     let series = sampler.join().unwrap();
@@ -797,7 +827,7 @@ fn run(cfg: Cfg) {
             "\"syncs\":{},\"syncs_per_s\":{:.1},\"sync_ns\":{},\"mean_bytes_per_sync\":{:.0},",
             "\"roots\":{},\"root_ns\":{},\"mean_bytes_per_root\":{:.0},",
             "\"unsynced_bytes_max\":{},\"unsynced_bytes_mean\":{:.0},\"queued_max\":{},\"queued_mean\":{:.1},\"queued_bytes_max\":{},",
-            "\"bg_flush_mib\":{},\"flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"maxrss\":{}}}"
+            "\"batch_records\":{},\"acks_before_durable\":{},\"bg_flush_mib\":{},\"bg_flush_ms\":{},\"flushes\":{},\"age_flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"maxrss\":{}}}"
         ),
         cfg.label,
         cfg.contract.name(),
@@ -850,8 +880,12 @@ fn run(cfg: Cfg) {
         queued.iter().max().copied().unwrap_or(0),
         mean(&queued),
         queued.iter().max().copied().unwrap_or(0) * (cfg.value as u64 + 20),
+        dist(batch_ev.iter().filter(|b| inwin(b.0)).map(|b| b.1).collect()),
+        acks_before_durable,
         cfg.bg_flush >> 20,
+        cfg.bg_flush_ms,
         flushes.iter().filter(|r| inwin(r.start)).count(),
+        sh.age_flushes.load(Ordering::Relaxed),
         blocked as f64 / 1e9 / (cfg.producers as f64 * cfg.duration),
         resident_frac,
         resident_checked,
@@ -1033,10 +1067,11 @@ fn main() {
                 raw: m.get("raw").map(PathBuf::from),
                 label: get("label", ""),
                 bg_flush: get("bg-flush-mib", "0").parse::<u64>().unwrap() << 20,
+                bg_flush_ms: get("bg-flush-ms", "0").parse().unwrap(),
                 rate: get("rate", "0").parse().unwrap(),
                 diskstat: m.get("diskstat").filter(|d| !d.is_empty()).cloned(),
             })
         }
-        _ => eprintln!("usage: bench probe --dir D | bench run --dir D --contract bsync1|bgroup|ab [--value N --producers N --depth N --group N --queue N --root-ms N --warmup S --duration S --io buffered|direct --align N --segment-mib N --max-gib N --keep N --prealloc yes|no --raw DIR --label L --bg-flush-mib N --rate APPENDS_PER_S --diskstat DEV]"),
+        _ => eprintln!("usage: bench probe --dir D | bench run --dir D --contract bsync1|bgroup|ab [--value N --producers N --depth N --group N --queue N --root-ms N --warmup S --duration S --io buffered|direct --align N --segment-mib N --max-gib N --keep N --prealloc yes|no --raw DIR --label L --bg-flush-mib N --bg-flush-ms N --rate APPENDS_PER_S --diskstat DEV]"),
     }
 }

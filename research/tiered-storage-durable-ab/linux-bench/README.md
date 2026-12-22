@@ -44,6 +44,28 @@ cd linux-bench          # or ab-bench/ from the release tarball (check it first:
 
 Look at step 2's `summary.md` before paying for step 3.
 
+### Targeted comparison (direct I/O, ext4 and XFS)
+
+`profiles/targeted.tsv` is a small, separate session that tests whether group sync closes the gap to A+B once its batches can fill. 25 configurations, direct I/O only:
+
+| Group | Rows | Question |
+|---|---|---|
+| A | group sync and A+B (64 MiB flush) at 16×1, 64×1 and 16×8, 1 KiB and 4 KiB, closed loop | Does group sync close the gap when 64 or 128 appends are outstanding? |
+| B | the 64×1 rows with preallocated segments (`prealloc` column `yes`) | Is the per-sync filesystem journal commit caused by the growing file? |
+| C | group sync, A+B, and A+B with size+age flush at 20,000 and 50,000 appends/s (64×8, open loop) | Latency and durability at equal offered load, near group sync's knee |
+| D | A+B with size+age flush (10 ms) at saturation and at 1,000/s | The cost and benefit of an age trigger, a separate policy |
+
+Run the same profile once on each filesystem, each in its own session. The script never formats anything; prepare and mount the filesystems yourself.
+
+```sh
+# ext4, about 35 minutes
+./run.sh --target /mnt/nvme0/ab-bench --profile targeted --io direct --repeats 3 --max-gib 64
+# XFS (same device, reformatted by you, or another device of the same model), about 35 minutes
+./run.sh --target /mnt/nvme0/ab-bench --profile targeted --io direct --repeats 3 --max-gib 64
+```
+
+`--profile targeted` refuses any `--io` other than `direct`. Before every recorded run, the script waits until the device has written under 1 MiB, with nothing in flight, for three samples 0.5 s apart (`--quiesce-s`, default 60 s), and logs the wait in `order.tsv`. Each repeat begins with one unrecorded warm-up run (`--block-warmup N`, default 1), written to `warmup.jsonl`.
+
 ### Safety
 
 - `--target` must be a **new** directory, at least two levels deep, on the filesystem to test. The script creates it, writes only there, deletes only the files the benchmark created, and removes the directory at the end.
@@ -60,14 +82,18 @@ Look at step 2's `summary.md` before paying for step 3.
 
 | Option | Values |
 |---|---|
-| `--profile` | `smoke`, `short`, `standard` |
+| `--profile` | `smoke`, `short`, `standard`, `targeted` (direct only) |
 | `--io` | `buffered`, `direct`, `both` |
+| `--block-warmup N` | unrecorded warm-up runs at the start of each repeat and I/O mode; default 1 |
+| `--quiesce-s S` | longest wait for the device to go idle before each run; default 60 |
 | `--repeats N` | default 3 |
 | `--duration S`, `--warmup S` | default 10/3 for short, 20/5 for standard |
 | `--max-gib G` | caps the bytes one run writes; a run that hits it is marked `truncated` |
-| `--prealloc yes` | `fallocate` each 64 MiB segment up front |
+| `--prealloc yes` | `fallocate` each 64 MiB segment up front; a profile row's `prealloc` column overrides it |
 
 Configurations run in a fresh random order each repeat.
+
+Profile rows are `contract value producers depth group root_ms bg_flush_mib queue [rate [prealloc [bg_flush_ms]]]`. `bg_flush_ms` adds an age trigger to A+B's background flush: it also syncs once the oldest unsynced append is that many milliseconds old. Run labels include `-t<bg_flush_ms>` and `-a<prealloc>`.
 
 ## What is measured
 
@@ -102,7 +128,9 @@ Fields per run (`runs.jsonl`, one JSON object per line):
 | Sync and roots | syncs/s, sync duration, bytes per sync; roots and flushes with their duration and bytes |
 | Exposure | unsynced bytes max and mean (sampled every 2 ms; includes padding); queued appends and queued bytes |
 | Cost | producer time blocked on a full queue; CPU µs per append and cores used; max RSS |
-| Bytes | write amplification and its parts; records per write |
+| Bytes | write amplification and its parts; records per write; `batch_records` (records per segment write, p50 to max) |
+| Durability check | `acks_before_durable`: group-sync acknowledgements sent before a sync covered the record. It must be 0; `summary.md` marks any run where it isn't as invalid |
+| Flush policy | `bg_flush_mib`, `bg_flush_ms`, `flushes`, `age_flushes` |
 | I/O mode | `io`, `segment_pages_resident_fraction`, `segment_pages_checked` |
 
 Raw files per run go in `raw/<run>/`:
@@ -118,7 +146,17 @@ Raw files per run go in `raw/<run>/`:
 - `runs.jsonl`;
 - `raw/`;
 - `summary.md`;
-- `errors.txt`.
+- `errors.txt`;
+- `order.tsv`: execution order, start and end time, and the quiet-device wait before each run;
+- `warmup.jsonl` and `warmup-raw/`: the unrecorded warm-up runs;
+- `<host>-<UTC time>.tar.gz` and `.sha256` beside the directory: everything above in one archive.
+
+**Check before analysing:** `python3 -I check-results.py results/<host>-<UTC time>`. It reports:
+- `ERROR` for an incomplete result set, or a group-sync run that acknowledged before its sync (exit 1);
+- `RERUN` for runs that aren't valid measurements: truncated, or direct I/O not confirmed (exit 2);
+- `FLAG` for things to investigate: cv above 10%, overload, a device that didn't go quiet, an age trigger that never fired.
+
+Flags never mean "discard": look at `order.tsv` and the run's `raw/series.csv` first.
 
 **Please send back** the whole directory, plus the instance type and the disk you used.
 

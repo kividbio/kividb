@@ -38,12 +38,12 @@ Experiment labels in the code: X00 is the validation of the crash layers (canari
   - the crate builds and its tests pass on macOS (aarch64) and on Linux aarch64 in Docker;
   - `linux-bench/run.sh` passed its safety-refusal tests and a smoke run in Docker, with buffered and direct I/O on ext4, from both the tarball and the checkout layout;
   - direct I/O was confirmed on that ext4 volume (0 of 2,048 pages cached), and correctly *not* confirmed on tmpfs (which accepts O_DIRECT but caches every page).
+  - the `targeted` profile, its results checker and its new options passed functional runs in Docker on ext4 and XFS loop devices (not measurements).
+- **Run elsewhere:** the engine side ran the `short` profile on native Linux NVMe (Azure L8s_v3, x86-64, ext4). Those results are theirs and are not in this directory.
 - **Not checked:**
-  - any native Linux NVMe run;
-  - x86-64 at run time;
   - real power loss.
 - **The crash results are model results.** The harness enumerates crash states of a modelled filesystem and checks what recovery returns. That is not exhaustive verification, and not evidence about ext4, XFS or any device.
-- **No performance result is claimed.** The benchmark has not been run under benchmark conditions anywhere yet.
+- **No performance result is claimed in this directory.**
 
 ## Quick start (Linux)
 
@@ -52,6 +52,8 @@ cd linux-bench
 ./run.sh --target /mnt/nvme0/ab-bench --profile smoke --io both --repeats 1    # about 1 minute: does it work here?
 ./run.sh --target /mnt/nvme0/ab-bench --profile short --io both                # about 30 minutes: the four configurations
 ./run.sh --target /mnt/nvme0/ab-bench --profile standard --io both             # about 3 hours: the full matrix
+./run.sh --target /mnt/nvme0/ab-bench --profile targeted --io direct --max-gib 64   # about 35 minutes per filesystem: deeper submission, preallocation, equal load
+python3 -I check-results.py results/<host>-<UTC time>                         # completeness and validity of a results directory
 ```
 
 Everything needed is in this directory: `run.sh` builds `bench` from `../harness` with no dependencies and no network, so a Git checkout of this branch is enough. The release tarball has the same files plus checksums. `--target` must be a new directory on the filesystem to test. `linux-bench/README.md` explains what the script refuses, how direct I/O is verified, how overload is accounted for, and what each result means.

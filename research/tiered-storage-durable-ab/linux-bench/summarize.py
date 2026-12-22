@@ -7,7 +7,7 @@ import statistics
 import sys
 from collections import defaultdict
 
-KEY = ("io", "value", "producers", "depth", "group", "root_ms", "bg_flush_mib", "queue", "offered_appends_per_s")
+KEY = ("io", "value", "producers", "depth", "group", "root_ms", "bg_flush_mib", "queue", "offered_appends_per_s", "prealloc")
 
 
 def load(path):
@@ -51,8 +51,10 @@ def main():
     groups = defaultdict(lambda: defaultdict(list))
     for r in runs:
         r.setdefault("offered_appends_per_s", "closed")
+        r.setdefault("bg_flush_ms", 0)
+        r["bg"] = f'{r["bg_flush_mib"]}+{r["bg_flush_ms"]}ms' if r["bg_flush_ms"] else r["bg_flush_mib"]
         k = tuple(str(r[x]) for x in KEY)
-        groups[k][(r["contract"], r["group"], r["bg_flush_mib"])].append(r)
+        groups[k][(r["contract"], r["group"], r["bg"])].append(r)
 
     print("# X06 append-contract comparison\n")
     print(f"{len(runs)} runs. Medians across repeats; spread is min-max and coefficient of variation of append rate.")
@@ -76,17 +78,22 @@ def main():
     if late:
         print(f"**Runs with appends never covered by a root before the end ({len(late)}):** " + ", ".join(late[:10]) + "\n")
 
+    early = [f"{r['label']} ({r['acks_before_durable']})" for r in runs if r["contract"] != "ab" and r.get("acks_before_durable")]
+    if early:
+        print(f"**INVALID: B-contract runs that acknowledged records before a sync covered them ({len(early)}):** " + ", ".join(early[:10]) + "\n")
+
     print("## Throughput and latency\n")
-    print("| io | value | producers x depth | offered/s | root ms | contract | group | bg flush MiB | appends/s (median) | spread | x vs bgroup | append p50/p99/p99.9 ms | durable p50/p99/p99.9 ms | append p99 ms during / outside root | syncs/s | sync p99 ms | root p99 ms | unsynced max MiB | queued max (MiB) | blocked % | CPU us/append |")
+    print("| io | value | producers x depth | offered/s | root ms | contract | group | bg flush MiB(+age) | appends/s (median) | spread | x vs bgroup | append p50/p99/p99.9 ms | durable p50/p99/p99.9 ms | append p99 ms during / outside root | syncs/s | sync p99 ms | root p99 ms | unsynced max MiB | queued max (MiB) | blocked % | CPU us/append |")
     print("|" + "---|" * 21)
     storage = []
     unstable = []
     for k in sorted(groups):
-        io, value, producers, depth, _group, root_ms, _bg, queue, offered = k
+        io, value, producers, depth, _group, root_ms, _bg, queue, offered, prealloc = k
+        producers = f"{producers}{' prealloc' if prealloc == 'True' else ''}"
         byc = groups[k]
         base = [r["appends_per_s"] for (c, _, _), rs in byc.items() if c == "bgroup" for r in rs]
         base_med = med(base)
-        for (contract, group, bg) in sorted(byc, key=lambda x: ({"bsync1": 0, "bgroup": 1, "ab": 2}[x[0]], x[1], x[2])):
+        for (contract, group, bg) in sorted(byc, key=lambda x: ({"bsync1": 0, "bgroup": 1, "ab": 2}[x[0]], x[1], str(x[2]))):
             rs = byc[(contract, group, bg)]
             rate = [r["appends_per_s"] for r in rs]
             if cv(rate) > 10:
@@ -116,6 +123,26 @@ def main():
                 f"{m(lambda r: r['records_per_write']):.2f} | {m(lambda r: r['write_amplification']):.3f} | "
                 f"{m(lambda r: r.get('wa_record_overhead', 0)):.3f} | {m(lambda r: r.get('wa_batch_padding', 0)):.3f} | n/a |"
             )
+    print("\n## Batches, outstanding appends, syncs and durability\n")
+    print("Batch = records per segment write (window). Outstanding = appends submitted and not yet acknowledged (sampled every 2 ms).")
+    print("acks before durable = B-contract acknowledgements sent before a sync covered the record; must be 0.\n")
+    print("| io | value | producers x depth | offered/s | contract | bg flush MiB(+age) | batch p50 / p99 / max | outstanding mean / max | syncs/s | age flushes | durable p50 / p99 ms | acks before durable |")
+    print("|" + "---|" * 12)
+    for k in sorted(groups):
+        io, value, producers, depth, _group, root_ms, _bg, queue, offered, prealloc = k
+        producers = f"{producers}{' prealloc' if prealloc == 'True' else ''}"
+        for (contract, group, bg), rs in sorted(groups[k].items(), key=lambda x: ({"bsync1": 0, "bgroup": 1, "ab": 2}[x[0][0]], x[0][1], str(x[0][2]))):
+            def m(f):
+                return med([f(r) for r in rs])
+            b = lambda f: m(lambda r: r.get("batch_records", {}).get(f, 0))
+            print(
+                f"| {io} | {value} | {producers}x{depth} | {offered} | {contract} | {bg} | "
+                f"{b('p50'):.0f} / {b('p99'):.0f} / {b('max'):.0f} | {m(lambda r: r['queued_mean']):.1f} / {m(lambda r: r['queued_max']):.0f} | "
+                f"{m(lambda r: r['syncs_per_s']):.0f} | {m(lambda r: r.get('age_flushes', 0)):.0f} | "
+                f"{ms(m(lambda r: r['durable_ns']['p50'])):.3f} / {ms(m(lambda r: r['durable_ns']['p99'])):.3f} | "
+                f"{sum(r.get('acks_before_durable', 0) for r in rs) if contract != 'ab' else '-'} |"
+            )
+
     print("\n## Bytes written per payload byte\n")
     print("Segment-file bytes / payload = 1 + record overhead (header and CRC) + batch padding (alignment). Device bytes come from")
     print("/sys/class/block/<dev>/stat over the window: they add filesystem metadata and journal, checkpoint files and anything else on the device.\n")

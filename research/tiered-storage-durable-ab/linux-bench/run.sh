@@ -2,9 +2,12 @@
 # X06 append-contract benchmark. Writes only inside a new directory it creates under --target's
 # parent, and deletes only the files the benchmark created there.
 #
-#   linux-bench/run.sh --target /mnt/nvme0/ab-bench [--profile smoke|short|standard] [--io buffered|direct|both]
-#            [--repeats N] [--duration S] [--warmup S] [--max-gib G] [--prealloc yes|no]
-#            [--allow-root-fs] [--allow-fs-type TYPE] [--force-busy]
+#   linux-bench/run.sh --target /mnt/nvme0/ab-bench [--profile smoke|short|standard|targeted]
+#            [--io buffered|direct|both] [--repeats N] [--duration S] [--warmup S] [--max-gib G] [--prealloc yes|no]
+#            [--block-warmup N] [--quiesce-s S] [--allow-root-fs] [--allow-fs-type TYPE] [--force-busy]
+#
+# Profile rows: contract value producers depth group root_ms bg_flush_mib queue [rate [prealloc [bg_flush_ms]]].
+# A row's prealloc (yes|no) overrides --prealloc; "-" keeps it.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,6 +23,8 @@ PREALLOC=no
 ALLOW_ROOT_FS=no
 ALLOW_FS_TYPE=""
 FORCE_BUSY=no
+BLOCK_WARMUP=1
+QUIESCE_S=60
 MARKER=.ab-bench-target
 
 die() { echo "run.sh: $*" >&2; exit 2; }
@@ -37,6 +42,8 @@ while [ $# -gt 0 ]; do
     --allow-root-fs) ALLOW_ROOT_FS=yes; shift ;;
     --allow-fs-type) ALLOW_FS_TYPE=$2; shift 2 ;;
     --force-busy) FORCE_BUSY=yes; shift ;;
+    --block-warmup) BLOCK_WARMUP=$2; shift 2 ;;
+    --quiesce-s) QUIESCE_S=$2; shift 2 ;;
     *) die "unknown argument $1 (see the top of this file)" ;;
   esac
 done
@@ -45,7 +52,9 @@ case "$PROFILE" in
   smoke) : "${DURATION:=2}" "${WARMUP:=0.5}" ;;
   short) : "${DURATION:=10}" "${WARMUP:=3}" ;;
   standard) : "${DURATION:=20}" "${WARMUP:=5}" ;;
-  *) die "--profile must be smoke, short or standard" ;;
+  targeted) : "${DURATION:=10}" "${WARMUP:=3}"
+    [ "$IO" = direct ] || die "--profile targeted runs direct I/O only, in its own session: pass --io direct" ;;
+  *) die "--profile must be smoke, short, standard or targeted" ;;
 esac
 PROFILE_FILE=$HERE/profiles/$PROFILE.tsv
 [ -f "$PROFILE_FILE" ] || die "missing $PROFILE_FILE"
@@ -145,10 +154,13 @@ new_run_dir() {
     echo "git_commit=none (not a git checkout)"
   fi
   # A hash of every source file, so runs from a tarball and from a checkout can be matched.
-  echo "source_sha256=$(cd "$CRATE/.." && find harness/Cargo.toml harness/Cargo.lock harness/src linux-bench/run.sh linux-bench/env.sh linux-bench/summarize.py linux-bench/profiles -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)"
+  echo "source_sha256=$(cd "$CRATE/.." && find harness/Cargo.toml harness/Cargo.lock harness/src linux-bench/run.sh linux-bench/env.sh linux-bench/summarize.py linux-bench/check-results.py linux-bench/profiles -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)"
   echo "bench_binary_sha256=$(sha256sum "$BENCH" | cut -d' ' -f1)"
   echo "rustc=$(rustc --version 2>/dev/null)"
   echo "command=$0 $ORIG_ARGS"
+  echo "block_warmup=$BLOCK_WARMUP quiesce_s=$QUIESCE_S"
+  echo "ext4lazyinit_threads=$(pgrep -c ext4lazyinit 2>/dev/null || echo 0)"
+  echo "mount_options=$(findmnt -no OPTIONS -T "$PARENT")"
 } > "$OUT/config.txt"
 
 new_run_dir
@@ -158,33 +170,60 @@ if echo "$IOS" | grep -q direct && ! grep -q '^direct_io_verdict: confirmed$' "$
 fi
 
 # --- runs ----------------------------------------------------------------------------------------
+# Device bytes written and requests in flight.
+dev_counters() { [ -n "$DEV" ] && awk '{printf "%.0f %d\n", $7 * 512, $9}' "/sys/class/block/$DEV/stat" || echo "0 0"; }
+# Waits for an idle device; prints seconds waited, bytes written, and whether it timed out.
+quiesce() {
+  sync
+  local start=$SECONDS quiet=0 total=0 b0 f0 b1 f1
+  read -r b0 f0 < <(dev_counters)
+  while [ $((SECONDS - start)) -lt "$QUIESCE_S" ]; do
+    sleep 0.5
+    read -r b1 f1 < <(dev_counters)
+    total=$((total + b1 - b0))
+    if [ $((b1 - b0)) -lt 1048576 ] && [ "$f1" = 0 ]; then quiet=$((quiet + 1)); else quiet=0; fi
+    b0=$b1
+    [ "$quiet" -ge 3 ] && { echo "$((SECONDS - start)) $total no"; return; }
+  done
+  echo "$((SECONDS - start)) $total yes"
+}
+
 mapfile -t CONFIGS < <(grep -v '^#' "$PROFILE_FILE" | grep -v '^[[:space:]]*$')
 TOTAL=$(( ${#CONFIGS[@]} * REPEATS * $(echo "$IOS" | wc -w) ))
-echo "$TOTAL runs, about $(( TOTAL * ${DURATION%.*} / 60 + TOTAL / 30 )) minutes or more"
+echo "$TOTAL runs, about $(( TOTAL * (${DURATION%.*} + ${WARMUP%.*} + 8) / 60 )) minutes or more, plus block warm-ups"
+printf 'n\tid\tstart_utc\tend_utc\tquiesce_s\tquiesce_bytes\tquiesce_timed_out\trecorded\n' > "$OUT/order.tsv"
 N=0
+run_one() {  # line rep io recorded
+  local line=$1 rep=$2 io=$3 recorded=$4 contract value producers depth group root_ms bg queue rate pa bgms
+  read -r contract value producers depth group root_ms bg queue rate pa bgms <<< "$line"
+  rate=${rate:-0}; pa=${pa:--}; bgms=${bgms:-0}
+  [ "$pa" = - ] && pa=$PREALLOC
+  local id="$io-$contract-v$value-p$producers-d$depth-g$group-r$root_ms-f$bg-t$bgms-q$queue-o$rate-a$pa-rep$rep"
+  local out=$OUT/runs.jsonl raw=$OUT/raw/$id
+  if [ "$recorded" = no ]; then id="warmup-$id"; out=$OUT/warmup.jsonl; raw=$OUT/warmup-raw/$id; fi
+  local q; q=$(quiesce)
+  N=$((N + 1))
+  echo "[$N] $id (quiesced: $q)"
+  new_run_dir
+  local t0; t0=$(date -u +%FT%T.%NZ)
+  local args=(run --dir "$RUN_DIR" --contract "$contract" --value "$value" --producers "$producers" --depth "$depth"
+        --group "$group" --root-ms "$root_ms" --bg-flush-mib "$bg" --bg-flush-ms "$bgms" --warmup "$WARMUP" --duration "$DURATION"
+        --io "$io" --max-gib "$MAX_GIB" --prealloc "$pa" --raw "$raw" --label "$id"
+        --rate "$rate" --diskstat "$DEV")
+  [ "$queue" = 0 ] || args+=(--queue "$queue")
+  if ! "$BENCH" "${args[@]}" >> "$out" 2>> "$OUT/errors.txt"; then
+    echo "  failed; see $OUT/errors.txt" >&2
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$N" "$id" "$t0" "$(date -u +%FT%T.%NZ)" "$(echo "$q" | tr ' ' '\t')" "$recorded" >> "$OUT/order.tsv"
+  cleanup_run_dir
+}
 for rep in $(seq 1 "$REPEATS"); do
   for io in $IOS; do
     # A fresh random order each repeat, so drift doesn't line up with one contract.
     mapfile -t ORDER < <(printf '%s\n' "${CONFIGS[@]}" | shuf --random-source=<(yes "$rep$io"))
-    for line in "${ORDER[@]}"; do
-      read -r contract value producers depth group root_ms bg queue rate <<< "$line"
-      rate=${rate:-0}
-      N=$((N + 1))
-      id="$io-$contract-v$value-p$producers-d$depth-g$group-r$root_ms-f$bg-q$queue-o$rate-rep$rep"
-      echo "[$N/$TOTAL] $id"
-      new_run_dir
-      args=(run --dir "$RUN_DIR" --contract "$contract" --value "$value" --producers "$producers" --depth "$depth"
-            --group "$group" --root-ms "$root_ms" --bg-flush-mib "$bg" --warmup "$WARMUP" --duration "$DURATION"
-            --io "$io" --max-gib "$MAX_GIB" --prealloc "$PREALLOC" --raw "$OUT/raw/$id" --label "$id"
-            --rate "$rate" --diskstat "$DEV")
-      [ "$queue" = 0 ] || args+=(--queue "$queue")
-      if ! "$BENCH" "${args[@]}" >> "$OUT/runs.jsonl" 2>> "$OUT/errors.txt"; then
-        echo "  failed; see $OUT/errors.txt" >&2
-      fi
-      cleanup_run_dir
-      sync
-      sleep 2
-    done
+    # Unrecorded warm-up runs at the start of each block absorb first-run effects.
+    for w in $(seq 1 "$BLOCK_WARMUP"); do run_one "${ORDER[$(( (w - 1) % ${#ORDER[@]} ))]}" "$rep" "$io" no; done
+    for line in "${ORDER[@]}"; do run_one "$line" "$rep" "$io" yes; done
   done
 done
 
@@ -194,4 +233,8 @@ if command -v python3 >/dev/null; then
 else
   echo "python3 not found: summarize later with  python3 summarize.py $OUT/runs.jsonl"
 fi
-echo "results: $OUT"
+# One archive of the whole results directory, for sharing.
+tar -czf "$OUT.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+(cd "$(dirname "$OUT")" && sha256sum "$(basename "$OUT").tar.gz" > "$(basename "$OUT").tar.gz.sha256")
+echo "results: $OUT (archive $OUT.tar.gz)"
+echo "check: python3 -I $HERE/check-results.py $OUT"

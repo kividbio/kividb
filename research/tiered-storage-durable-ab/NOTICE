@@ -1,0 +1,35 @@
+KiviDB tiered storage research: durability contracts for the disk tier
+
+Copyright (c) 2026 Parikalp Bhardwaj, for the original work in this
+directory. This does not cover KiviDB or any other third-party material,
+which keep their own copyright.
+
+This directory was prepared in December 2026 so the KiviDB team can run the
+crash-consistency harness and the append-contract benchmark on their own
+Linux machines.
+
+Licenses
+--------
+
+Code: the Rust sources, Cargo.toml and Cargo.lock, and the shell and Python
+scripts are licensed under the GNU Affero General Public License, version 3
+only (AGPL-3.0-only). The full text is in LICENSE.
+
+Documentation: the README.md files are licensed under the Creative Commons
+Attribution 4.0 International License (CC BY 4.0). The full text is in
+LICENSE-CC-BY-4.0.
+
+Third-party material
+--------------------
+
+- No KiviDB source code is included or adapted. The engine simulator in
+  harness/src/engine.rs follows the order of operations of KiviDB's
+  checkpoint, AOF turn-over and recovery as read in src/aof.rs of
+  https://github.com/kividbio/kividb at commit
+  213de5f55ee7435dd783b136af2cbb076a931978 (Copyright (c) 2026 KIVIDB
+  PRIVATE LIMITED, AGPL-3.0-only); it is an independent model written from
+  that reading, not a copy.
+- The crate has no dependencies. Cargo.lock lists none.
+
+This research is independent work. It is not part of KiviDB, and nothing in
+KiviDB builds or uses it.
