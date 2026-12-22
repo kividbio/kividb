@@ -93,8 +93,8 @@ pub struct KeyPattern {
     pub pattern: Vec<u8>,
     pub read: bool,
     pub write: bool,
-    /// Both, but not from one `~pattern`: from `%R~pattern` and `%W~pattern`
-    /// (or `%RW~`). A `~*` so made does not refuse the patterns given after
+    /// Both, but not from one rule (`~pattern`, `%RW~pattern`): from
+    /// `%R~pattern` and `%W~pattern`. A `~*` so made does not refuse the patterns given after
     /// it, as an explicit `~*` does, and is written to a file as the two
     /// ([`KeyPattern::file_rule`]).
     pub made_of_two: bool,
@@ -1079,7 +1079,7 @@ fn apply_permission_rule(
                     pattern: pattern.to_vec(),
                     read,
                     write,
-                    made_of_two: read && write,
+                    made_of_two: false,
                 },
             )?;
         }
@@ -1936,6 +1936,15 @@ mod tests {
         // Undo, so the process-wide counter is left as it was found.
         let open = AclUser::default_user("");
         track_restriction_counters(&open, &mut key_restricted, &mut cmd_restricted);
+    }
+
+    #[test]
+    fn one_rule_for_reading_and_writing_is_kept_as_one_in_a_file() {
+        let line = |rules: &[&str]| String::from_utf8(user(rules).to_file_line()).unwrap();
+        let one = line(&["on", "nopass", "%RW~app:*", "+@all"]);
+        assert!(one.contains(" ~app:* "), "{one}");
+        let two = line(&["on", "nopass", "%R~app:*", "%W~app:*", "+@all"]);
+        assert!(two.contains(" %R~app:* %W~app:* "), "{two}");
     }
 
     #[test]
