@@ -1936,6 +1936,23 @@ pub(crate) fn config_set_global(param: &str, value: &str) -> Option<Vec<u8>> {
                     ))),
                 }
             }
+            // Kept, under both names, and not acted on: a replica leaves
+            // eviction to its master, always.
+            "replica-ignore-maxmemory" | "slave-ignore-maxmemory" => {
+                match value.to_ascii_lowercase().as_str() {
+                    yes_no @ ("yes" | "no") => {
+                        let mut remembered = REMEMBERED_CONFIG.lock();
+                        for name in ["replica-ignore-maxmemory", "slave-ignore-maxmemory"] {
+                            remembered.insert(name.to_string(), yes_no.to_string());
+                        }
+                        Some(resp_simple("OK"))
+                    }
+                    _ => Some(resp_error(&format!(
+                        "ERR CONFIG SET failed (possibly related to argument '{param}') - \
+                         argument must be 'yes' or 'no'"
+                    ))),
+                }
+            }
             "client-query-buffer-limit" => match memory_size(value) {
                 Some(bytes) if (1 << 20..=i64::MAX as usize).contains(&bytes) => {
                     REMEMBERED_CONFIG

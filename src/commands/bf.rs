@@ -640,7 +640,9 @@ fn reserve(ctx: &mut Ctx) -> Vec<u8> {
     let mut map = write_lock!(shard);
     TOUCHED.set(true);
     match map.get(key) {
-        Some(ValueRef::Sketch(_)) => return resp_error("ERR item exists"),
+        Some(ValueRef::Sketch(sketch)) if matches!(&*sketch.read(), Sketch::Bloom(_)) => {
+            return resp_error("ERR item exists");
+        }
         Some(_) => return resp_error(WRONGTYPE),
         None => {}
     }

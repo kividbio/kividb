@@ -15,6 +15,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
     let sub = String::from_utf8_lossy(cmd[1]).to_ascii_uppercase();
     match sub.as_str() {
+        "GET" if cmd.len() > 3 => Some(resp_error(&format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try SLOWLOG HELP.",
+            String::from_utf8_lossy(cmd[1])
+        ))),
+
         "GET" => {
             // Default is the latest ten entries; -1 means all of them.
             let count = if cmd.len() >= 3 {

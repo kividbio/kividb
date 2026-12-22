@@ -949,6 +949,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
 
             notify(ctx.pubsub, db, KS_SET, "srem", &src_key);
+            // Emptied by it: gone, and said so, before the destination's
+            // event, as in Redis.
+            crate::commands::handler::drop_if_empty(ctx, db, &src_key);
             if added {
                 notify(ctx.pubsub, db, KS_SET, "sadd", &dst_key);
             }
