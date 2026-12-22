@@ -19070,6 +19070,54 @@ fn searches_are_answered_from_every_master() {
     );
 }
 
+/// `LIMIT` and `MAX` beside `SORTBY` page the rows of every master, whichever
+/// is asked, and a `FILTER` after the sort takes the rows it drops off the
+/// cluster's total.
+#[test]
+fn aggregate_pages_beside_a_sort_are_the_clusters() {
+    let (nodes, ranges) = form_cluster(3);
+    let create = "FT.CREATE nums ON HASH PREFIX 1 num: SCHEMA n NUMERIC SORTABLE";
+    let r = nodes[0].conn().cmd(&create.split(' ').collect::<Vec<_>>());
+    assert!(r.is_ok(), "{r:?}");
+    let mut on = [0usize; 3];
+    for i in 1..=30 {
+        let (key, n) = (format!("num:{i}"), i.to_string());
+        let slot = slot_of(&key);
+        let node = ranges
+            .iter()
+            .position(|(a, b)| (*a..=*b).contains(&slot))
+            .unwrap();
+        on[node] += 1;
+        let r = nodes[node].conn().cmd(&["HSET", &key, "n", &n]);
+        assert!(matches!(r, Resp::Int(1)), "{r:?}");
+    }
+    assert!(on.iter().all(|n| *n > 0), "{on:?}");
+    for (steps, total, rows) in [
+        ("LIMIT 0 3 SORTBY 2 @n DESC", 30, &[30, 29, 28][..]),
+        ("LIMIT 28 5 SORTBY 2 @n ASC", 30, &[29, 30]),
+        ("LIMIT 0 3 SORTBY 2 @n DESC LIMIT 1 2", 30, &[29, 28]),
+        ("SORTBY 2 @n ASC MAX 2 LIMIT 0 4", 30, &[1, 2, 3, 4]),
+        ("SORTBY 2 @n ASC MAX 3", 30, &[1, 2, 3]),
+        ("SORTBY 2 @n ASC MAX 0 LIMIT 0 1", 30, &[1]),
+        ("SORTBY 2 @n ASC MAX 5 FILTER @n>3", 27, &[4, 5]),
+        ("LIMIT 0 4 SORTBY 2 @n DESC FILTER @n>28", 28, &[30, 29]),
+        ("FILTER @n>10 LIMIT 0 2 SORTBY 2 @n ASC", 20, &[11, 12]),
+        ("GROUPBY 1 @n LIMIT 0 2 SORTBY 2 @n DESC", 30, &[30, 29]),
+    ] {
+        let mut args = vec!["FT.AGGREGATE", "nums", "*"];
+        args.extend(steps.split(' '));
+        for node in &nodes {
+            let reply = node.conn().cmd(&args);
+            let got: Vec<i64> = reply.array()[1..]
+                .iter()
+                .map(|row| row.array()[1].text().parse().unwrap())
+                .collect();
+            assert_eq!(got, rows, "{steps} on port {}", node.port);
+            assert_eq!(reply.array()[0].int(), total, "{steps} on {}", node.port);
+        }
+    }
+}
+
 /// The ids of the clients a node has under `name`, by `CLIENT LIST`.
 fn clients_named(node: &Node, name: &str) -> Vec<String> {
     let list = node.conn().cmd(&["CLIENT", "LIST"]).text();

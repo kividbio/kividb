@@ -120,6 +120,10 @@ A script's error reply reads as Redis's does (since 1.3.0):
   and `error('MYERR bad', 0)` replies `-ERR MYERR bad script: <sha>, on
   @user_script:1.`. A client that reads the code of such a reply reads `ERR`.
   `redis.error_reply` and `error({err = ...})` keep the code they give.
+- What a command refuses inside a script (`redis.call('incr', 'k')` on a
+  text) is replied in the command's own words, without the `script: <sha>,
+  on @user_script:N.` that Redis puts after them. The code and the words
+  before that are Redis's.
 - `error` of a value that is not a string (`nil`, a boolean, none) replies
   `ERR nil`, `ERR true`, `ERR false` with no place of its own, then the
   script's name and the line it was raised on. A number is written as Lua

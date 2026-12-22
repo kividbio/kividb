@@ -553,6 +553,9 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
             _ => {}
         }
     }
+    // Made with SKIPINITIALSCAN: the documents it has not met, by this
+    // definition, are asked for below. A clone shares the live indexes.
+    let before = def.skipped_scan.then(|| def.clone());
     let kept_keys = !def.gives_ids();
     def.fields.extend(new_fields);
     def.has_geo = def
@@ -586,6 +589,13 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // newly added VECTOR field that has a value in the hash, insert it
     // into that field's LiveIndex. Existing fields are already populated;
     // only the new ones need this pass.
+    //
+    // An index made with SKIPINITIALSCAN meets the documents it has not met
+    // first, whole, as Redis's scan does; with SKIPINITIALSCAN here too, it
+    // goes on without them.
+    if let Some(before) = before.as_ref().filter(|_| !skip_initial_scan) {
+        crate::vector::index_unmet(&ctx.store[altered.db_index], before, &altered);
+    }
     if !skip_initial_scan && !newly_added_vector_fields.is_empty() {
         backfill_new_vector_fields(ctx, &index_name, &newly_added_vector_fields);
     }
@@ -602,6 +612,7 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
             &altered,
             &added_filter_fields,
             !skip_initial_scan,
+            before.as_ref(),
         );
     }
 
@@ -877,19 +888,16 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // From postings, if they narrow the filter (see `search::plan`); else
     // every document is read.
     let plan = crate::commands::search::plan(ctx, &def, &filter, None, now);
-    // The query's `VECTOR_RANGE` clause, if it names its distance with
-    // `$YIELD_DISTANCE_AS`: each row holds the distance it measures, as a
-    // number, under that name, for the steps (`@dist` in a REDUCE, an APPLY,
-    // a FILTER or a SORTBY), as FT.SEARCH gives it with each document.
-    let range_yield = match filter.vector_range() {
-        Some(
-            clause @ crate::vector::filter::Filter::VectorRange {
-                yield_as: Some(name),
-                ..
-            },
-        ) => Some((clause, name.clone())),
-        _ => None,
-    };
+    // The query's `VECTOR_RANGE` clauses that name their distance with
+    // `$YIELD_DISTANCE_AS`: each row holds the distances of those that
+    // matched it, as numbers, under those names, for the steps (`@dist` in a
+    // REDUCE, an APPLY, a FILTER or a SORTBY), as FT.SEARCH gives them with
+    // each document.
+    let range_yields: Vec<String> = filter
+        .yield_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     // A GROUPBY that takes the documents as they are read needs each one's
     // number (its groups come out in the order of their first documents
     // written): an index that numbers its documents. Reading every document
@@ -897,7 +905,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // GROUPBY whose groups add up the same in any order takes.
     let mut stream = if knn.is_none()
         && !addscores
-        && range_yield.is_none()
+        && range_yields.is_empty()
         && !json
         && def.gives_ids()
         && !crate::cluster::search::is_forwarded(ctx)
@@ -992,13 +1000,13 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 crate::commands::aggregate_pipeline::escaped(s).into_owned(),
             );
         }
-        if let Some((clause, name)) = &range_yield
-            && let Some(distance) = crate::vector::filter::range_distance(clause, inner)
-        {
-            row.insert(
-                name.clone(),
-                crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
-            );
+        if !range_yields.is_empty() {
+            for (name, distance) in crate::vector::filter::yielded(&filter, inner) {
+                row.insert(
+                    name,
+                    crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
+                );
+            }
         }
 
         rows.push(row);
@@ -1032,10 +1040,14 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
         None => {
             scanned = true;
+            if def.skipped_scan {
+                // The writes queued so far applied: see `IndexDef::lacks`.
+                drop(def.postings.read());
+            }
             crate::commands::search::scan_docs(db_ref, deadline, |key, value| {
-                // A document the index left out (a GEO field holding no point)
-                // is not one of its rows.
-                if !def.covers(&crate::key_bytes::bytes_of(key)) || def.refusals.refused(key) {
+                // A document the index left out (a GEO field holding no
+                // point), or has not met, is not one of its rows.
+                if !crate::commands::search::covers(&def, key) {
                     return;
                 }
                 if not_served(key) {
@@ -1235,7 +1247,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let yielded: Vec<String> = knn
         .iter()
         .map(|knn| knn.alias.clone())
-        .chain(range_yield.iter().map(|(_, name)| name.clone()))
+        .chain(range_yields.iter().cloned())
         .collect();
     for name in &yielded {
         shown.push((name.clone(), name.clone()));
@@ -1422,7 +1434,7 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // Resolve the index and the field: where its value is stored, and how it
     // is split into tags. Cloned out, so the store lock is not held while the
     // shards are scanned.
-    let (prefixes, tag_field, doc_on, doc_schema, db) = {
+    let (def, tag_field) = {
         let store = ctx.index_store.read();
         let def = match store.get(index_name) {
             Some(d) => d,
@@ -1442,13 +1454,7 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
                     f.options.case_sensitive,
                 )
             });
-        (
-            def.prefixes.clone(),
-            tag_field,
-            def.on.clone(),
-            def.fields.clone(),
-            def.db_index,
-        )
+        (def.clone(), tag_field)
     };
     let Some((stored_as, separator, case_sensitive)) = tag_field else {
         return Some(resp_error(
@@ -1458,17 +1464,19 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     // Scan all shards of the index's database and collect distinct tag values.
     let mut distinct: ahash::AHashSet<String> = ahash::AHashSet::new();
-    let db_ref = &ctx.store[db];
+    let db_ref = &ctx.store[def.db_index];
+    if def.skipped_scan {
+        // The writes queued so far applied: see `IndexDef::lacks`.
+        drop(def.postings.read());
+    }
 
     for shard in db_ref.iter() {
         let map = shard.read();
         for (key, value) in map.iter() {
-            let matches =
-                prefixes.is_empty() || prefixes.iter().any(|p| key.starts_with(p.as_bytes()));
-            if !matches {
+            if !def.covers(key) || def.lacks(&crate::key_bytes::text_of(key)) {
                 continue;
             }
-            let Some(inner) = crate::vector::doc_fields(&doc_on, &doc_schema, value) else {
+            let Some(inner) = crate::vector::doc_fields(&def.on, &def.fields, value) else {
                 continue;
             };
             let Some(s) = inner

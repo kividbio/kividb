@@ -515,6 +515,7 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
     // indexes. Added once the writes that found no index are done, if it is
     // the first (`vector::Indexes::write_to_add`, #570).
     def.name = name.clone();
+    def.skipped_scan = skip_initial_scan;
     {
         let mut store = ctx.index_store.write_to_add()?;
         if store.contains_key(&name) {
@@ -560,12 +561,11 @@ pub(crate) fn count_docs(def: &IndexDef, cluster: Option<&crate::cluster::Cluste
     def.count_docs(served.as_deref())
 }
 
-/// Whether the index covers the document named `key` (a name: see
-/// `key_bytes::text_of`).
-/// Whether the document at `key` is one of `def`'s: its key is covered,
-/// and the index did not leave it out (a GEO field that holds no point).
-fn covers(def: &IndexDef, key: &str) -> bool {
-    def.covers(&crate::key_bytes::bytes_of(key)) && !def.refusals.refused(key)
+/// Whether the document at `key` (a name: see `key_bytes::text_of`) is one
+/// of `def`'s: its key is covered, the index did not leave it out (a GEO
+/// field that holds no point), and it has met it (`SKIPINITIALSCAN`).
+pub(crate) fn covers(def: &IndexDef, key: &str) -> bool {
+    def.covers(&crate::key_bytes::bytes_of(key)) && !def.refusals.refused(key) && !def.lacks(key)
 }
 
 pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
@@ -985,6 +985,8 @@ pub(crate) struct Match {
     pub score: f64,
     /// The distance a `VECTOR_RANGE` clause measured, if the query has one.
     pub distance: Option<f32>,
+    /// The distances it is shown with, by name (`$YIELD_DISTANCE_AS`).
+    pub yields: Vec<(String, f32)>,
 }
 
 /// Documents a filter accepted, and whether the scan stopped because the
@@ -1660,6 +1662,7 @@ pub(crate) fn filter_search_scored(
 ) -> FilterHits {
     let scoring = crate::vector::score::Scoring::new(def, filter, scorer);
     let range = filter.vector_range();
+    let yields = !filter.yield_names().is_empty();
     let mut out: Vec<Match> = Vec::new();
     let timed_out = filter_each(
         ctx,
@@ -1673,6 +1676,11 @@ pub(crate) fn filter_search_scored(
                 key: key.to_string(),
                 score: relevance(def, key, fields, &scoring, json),
                 distance: range.and_then(|clause| filter::range_distance(clause, fields)),
+                yields: if yields {
+                    filter::yielded(filter, fields)
+                } else {
+                    Vec::new()
+                },
             });
         },
     );
@@ -2084,7 +2092,7 @@ fn page_from_postings(
     now: &crate::types::QueryClock,
 ) -> Option<Posted> {
     // A distance is no part of the postings.
-    if filter.vector_range().is_some() {
+    if filter.vector_range().is_some() || !filter.yield_names().is_empty() {
         return None;
     }
     let scorer = args
@@ -2789,6 +2797,13 @@ pub(crate) fn distance_text(distance: f32) -> String {
     }
 }
 
+/// Distances as a hit shows them, by name.
+fn shown_distances(yields: Vec<(String, f32)>) -> impl Iterator<Item = (String, String)> {
+    yields
+        .into_iter()
+        .map(|(name, distance)| (name, distance_text(distance)))
+}
+
 /// `text`, with each word that is one of `terms` wrapped in the two tags.
 fn highlight(
     value: &str,
@@ -3074,21 +3089,32 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 |a, b| a.score.to_bits() == b.score.to_bits(),
                 false,
             );
+            // The distances the filter's own clauses yield, after it.
+            let yields = !filter.yield_names().is_empty();
             nearest
                 .into_iter()
-                .map(|found| Hit {
-                    key: found.key,
-                    score: f64::from(found.score),
-                    extras: vec![(knn.alias.clone(), distance_text(found.score))],
-                    sort_key: None,
+                .map(|found| {
+                    let mut extras = vec![(knn.alias.clone(), distance_text(found.score))];
+                    if yields {
+                        let more = with_doc(db, &def, &found.key, now, |fields, _| {
+                            filter::yielded(&filter, fields)
+                        });
+                        // One name for both: the KNN clause's.
+                        extras.extend(
+                            shown_distances(more.unwrap_or_default())
+                                .filter(|(name, _)| *name != knn.alias),
+                        );
+                    }
+                    Hit {
+                        key: found.key,
+                        score: f64::from(found.score),
+                        extras,
+                        sort_key: None,
+                    }
                 })
                 .collect()
         }
         None => {
-            let range_alias = match filter.vector_range() {
-                Some(Filter::VectorRange { yield_as, .. }) => yield_as.clone(),
-                _ => None,
-            };
             // `by_distance` as judged before `INFIELDS` narrowed the query.
             let scorer = args
                 .scorer
@@ -3143,12 +3169,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                         Some(distance) if shard && by_distance => f64::from(distance),
                         _ => found.score,
                     },
-                    extras: match (&range_alias, found.distance) {
-                        (Some(alias), Some(distance)) => {
-                            vec![(alias.clone(), distance_text(distance))]
-                        }
-                        _ => Vec::new(),
-                    },
+                    extras: shown_distances(found.yields).collect(),
                     key: found.key,
                     sort_key: None,
                 })

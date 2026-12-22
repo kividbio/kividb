@@ -91,14 +91,6 @@ See [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md) for what to check before 
   server stayed quiet meanwhile: when a burst of connections arrives in
   that moment, what it frees is counted for the hand-back that follows
   the burst, and RSS comes down without a `MEMORY PURGE`.
-- **Replication: `repl-timeout` also covers a replica receiving a full
-  sync.** The master writes the payload in writes of at most 4 MB and notes
-  each time the replica takes part of it; a replica that takes no part of it
-  for `repl-timeout` is disconnected, with a line in the log, and the
-  payload and the writes queued for it are freed then. A replica that takes
-  the payload slowly but steadily is kept, however long the whole transfer
-  lasts. A replica that closes its connection during the transfer is
-  disconnected at once. Both I/O models.
 - **A checkpoint's turn-over moves the log aside, and syncs the directory, before
   the new log takes its name.** The checkpoint writes and syncs the new log, moves
   `appendonly.aof` to `appendonly.aof.prev` and syncs the directory before writes are
@@ -149,22 +141,6 @@ See [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md) for what to check before 
   can use more than one worker. Ranges are written in rank order, including
   ties, so the snapshot format stays the same. `aof_last_rewrite_workers`
   can now exceed one even for a database with a single key.
-- **The builds with Lua: memory freed right after an idle hand-back goes
-  back at the next one.** Two quiet seconds after a busy period the
-  workers hand their free pages back, and the gap that is left between
-  RSS and what is allocated is held as what a hand-back cannot return.
-  That gap is measured a quarter of a second later, and only if the
-  server stayed quiet meanwhile: when a burst of connections arrives in
-  that moment, what it frees is counted for the hand-back that follows
-  the burst, and RSS comes down without a `MEMORY PURGE`.
-- **Replication: `repl-timeout` also covers a replica receiving a full
-  sync.** The master writes the payload in writes of at most 4 MB and notes
-  each time the replica takes part of it; a replica that takes no part of it
-  for `repl-timeout` is disconnected, with a line in the log, and the
-  payload and the writes queued for it are freed then. A replica that takes
-  the payload slowly but steadily is kept, however long the whole transfer
-  lasts. A replica that closes its connection during the transfer is
-  disconnected at once. Both I/O models.
 
 ### Fixed
 
@@ -178,6 +154,37 @@ See [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md) for what to check before 
   character, which Redis takes; the replica then replicates all the same,
   listed by the address it connects from. `CLUSTER FAILOVER` finds the
   replica's link by its node id.
+- **Vector sets: `VSIM`'s RESP3 reply is Redis's.** With `WITHSCORES` or
+  `WITHATTRIBS` it is a map, the scores doubles and a null for an element
+  without attributes, which is what client libraries read: redis-py 8.1 fails
+  on the flat array 1.3.0 sends. Over RESP2 the reply is 1.3.0's.
+- **Vector sets: `VADD` refuses an infinite component** (`ERR invalid vector
+  specification`) into a plain set, as into a `Q8` or `BIN` one. No distance to
+  such a vector is a number, and a set that holds one can answer `VSIM`
+  with an empty array; `VREM` of the element puts that right. A replica, the
+  AOF and a snapshot still take one that is there already.
+- **Search: `SKIPINITIALSCAN` and yielded distances.** An index of TEXT fields
+  made with `SKIPINITIALSCAN` does not return the documents that were there
+  before it, nor does `FT.TAGVALS` give their tags; the first write to one,
+  whichever fields it names, indexes the whole document, and so does an
+  `FT.ALTER` without `SKIPINITIALSCAN`. Every `VECTOR_RANGE` clause with a
+  `$YIELD_DISTANCE_AS` yields its distance, under a `|` or a `~`, beside
+  another and beside a `KNN` clause. Part of #1139.
+- **`FT.AGGREGATE`: `LIMIT` and `MAX` beside `SORTBY`.** A `LIMIT` just before
+  a `SORTBY` pages the sorted rows, as one after it does; of a `LIMIT` and a
+  `MAX` the last given counts; `MAX 0` is no limit; and a `FILTER` after the
+  sort takes the rows it drops off the total. Part of #1135.
+- **ACL: `%R~p` and `%W~p` of one pattern make `~p`.** A user given both may
+  run a command that reads and writes a key (`LMOVE`, `SMOVE`, `INCR`), and
+  `ACL LIST` and `ACL GETUSER` show `~p`, as in Redis. Two different patterns
+  are still taken one at a time. `%R~*` and `%W~*` make every key, and more
+  patterns may follow them; `ACL SAVE` and `CONFIG REWRITE` write the two
+  rules, so that a file reads back to the same user, and 1.3.0 reads it.
+- **Other commands, as in Redis.** `CLUSTER SLOT-STATS` is known on a
+  standalone server, where it answers that cluster support is disabled;
+  `CONFIG GET` lists `replica-ignore-maxmemory`; and `SMOVE` announces an
+  emptied source (`del`) before the destination's `sadd`. `--aof-preamble`
+  takes `yes` and `no` as well as `true` and `false`. Part of #1200.
 
 - **A hash given its first field TTL keeps every field for the commands that read it.**
   `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HSETEX`, and `HGETEX` with a TTL,
@@ -478,8 +485,8 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
   on each release (`benchmarks/redis-exporter-compat`). It checks the
   scrape, 11 metrics against the workload's exact numbers and four more
   for a value, and which of Redis's metrics it also reports for KiviDB.
-  The exporter reports 113 of the 164 metrics it reports for Redis 8.10.3.
-  The other 51 have no `INFO` field in KiviDB yet and are listed in
+  The exporter reports 130 of the 164 metrics it reports for Redis 8.10.3.
+  The other 34 have no `INFO` field in KiviDB yet and are listed in
   `known-gaps.txt`. The check fails once KiviDB reports one of them, or
   when a name there isn't one the exporter reports for Redis. `examples/monitoring` has a Grafana dashboard for
   these metrics and a Compose file that runs it with a master, a replica,
@@ -534,7 +541,7 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
 - **A smoke suite across nine client libraries (`scripts/client_smoke`,
   the Client smoke suite workflow).** redis-py, valkey-glide, ioredis,
   node-redis, Jedis, Lettuce, go-redis, StackExchange.Redis and redis-rs
-  each send the 99 commands of `cases.json` through their own command API,
+  each send the 103 commands of `cases.json` through their own command API,
   over RESP2 and RESP3, to Redis 8.10.3 and to KiviDB. A client's replies
   from KiviDB are compared with its replies from Redis, kinds included (a
   map against an array, `true` against `1`), so a case needs no expected
@@ -741,7 +748,7 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
   flag such as `--prot` too), where it used to print clap's usage and exit 2;
   it now exits 1. `--name=value` is taken too, with spaces in the value
   (`--dir=/my dir`), which Redis does not accept. `--bind a b` lists two
-  addresses and warns that KiviDB listens on one, as the config file does.
+  addresses, both listened on, as the config file does.
   No message prints the value of a password. `kividb --ping` reads them too.
   Thanks to @mikak94 for the first implementation.
 - **`kividb --ping`, a health check that needs no shell (#433).** The images

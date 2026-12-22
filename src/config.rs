@@ -220,7 +220,7 @@ pub struct Config {
     /// Start a rewritten AOF with a KDB image of the dataset, so recovery loads
     /// the bulk at snapshot speed and replays only what came after it.
     /// Disable to emit the plain command log older builds produce.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
     pub aof_preamble: bool,
 
     /// Which scripts run beside each other instead of one at a time for the

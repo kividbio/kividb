@@ -3559,7 +3559,7 @@ fn can_leave_a_key_empty(name: &str) -> bool {
 }
 
 /// Delete `key` if it holds a collection with nothing in it.
-fn drop_if_empty(ctx: &Ctx, db: usize, key: &[u8]) -> bool {
+pub(crate) fn drop_if_empty(ctx: &Ctx, db: usize, key: &[u8]) -> bool {
     let shard = crate::store::get_shard(&ctx.store[db], key);
     if !crate::read_lock!(shard)
         .get(key)
