@@ -196,6 +196,12 @@ pub(crate) fn encoding_of(value: ValueRef<'_>) -> &'static str {
         ValueRef::List(list) => list.read().encoding().name(),
         // The form it is really kept in (#297).
         ValueRef::Set(set) => set.read().encoding().name(),
+        // With member TTLs, an array or a block is a `listpackex`, as Redis
+        // 8.12 names it.
+        ValueRef::SetEx(set) => match set.read().members.encoding() {
+            crate::member_set::Encoding::Hashtable => "hashtable",
+            _ => "listpackex",
+        },
         // The form it is really kept in: a block, or a table and a tree.
         ValueRef::SortedSet(zset) => zset.read().encoding().name(),
         // The form it is really kept in: a block, or a table. With a field
@@ -342,7 +348,6 @@ fn sort_patterns<'a>(cmd: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> + 'a
 
 /// Whether `SORT` or `SORT_RO` `cmd` reads keys it does not name: it has a
 /// `BY` or `GET` pattern with a `*` (`tag_locks::walks`).
-#[cfg(feature = "lua")]
 pub(crate) fn sort_reads_keys_it_does_not_name(cmd: &[&[u8]]) -> bool {
     sort_pattern_outside(cmd, |_| false).is_some()
 }
@@ -983,25 +988,30 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // keep its place (`vector::renamed`).
             crate::vector::renaming(ctx.index_store, db, &src);
             // Read + remove from src, with its time to live
-            let (value, expiry) = {
+            let (value, expiry, blessed) = {
                 let shard = store::get_shard(db_ref, &src);
                 let mut map = write_lock!(shard);
                 match map.remove(src.as_slice()) {
                     Some(v) => {
                         let expiry = v.expires();
-                        (v.into_value(), expiry)
+                        let blessed = v.blessed();
+                        (v.into_value(), expiry, blessed)
                     }
                     None => return Some(resp_error("ERR no such key")),
                 }
             };
 
             // Write to dst, the time to live going with the value: the one
-            // dst had, if any, goes.
+            // dst had, if any, goes. So does whether it is kept out of
+            // eviction (`BLESS`): dst is as src was, as in Redis.
             let series = matches!(value, KiviDBValue::TimeSeries(_));
             {
                 let shard = store::get_shard(db_ref, &dst);
                 let mut map = write_lock!(shard);
                 map.insert_expiring(&*dst, value, expiry);
+                if map.is_blessed(&*dst).unwrap_or(false) != blessed {
+                    map.set_blessed(&*dst, blessed);
+                }
             }
             if series {
                 crate::commands::ts::renamed(ctx, &src, &dst);
@@ -1024,11 +1034,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let db_ref = &ctx.store[db];
 
             // Check src exists
-            let (src_value, expiry) = {
+            let (src_value, expiry, blessed) = {
                 let shard = store::get_shard(db_ref, &src);
                 let map = read_lock!(shard);
                 match map.get_expiring(src.as_slice()) {
-                    Some((v, expiry)) => (v.to_value(), expiry),
+                    Some((v, expiry)) => (
+                        v.to_value(),
+                        expiry,
+                        map.is_blessed(src.as_slice()).unwrap_or(false),
+                    ),
                     None => return Some(resp_error("ERR no such key")),
                 }
             };
@@ -1052,7 +1066,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let series = matches!(src_value, KiviDBValue::TimeSeries(_));
             {
                 let shard = store::get_shard(db_ref, &dst);
-                write_lock!(shard).insert_expiring(&*dst, src_value, expiry);
+                let mut map = write_lock!(shard);
+                map.insert_expiring(&*dst, src_value, expiry);
+                // Kept out of eviction if src was (`BLESS`), as in Redis.
+                if blessed {
+                    map.set_blessed(&*dst, true);
+                }
             }
             if series {
                 crate::commands::ts::renamed(ctx, &src, &dst);
@@ -1113,7 +1132,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
 
             // Read source value, and its time to live
-            let (value, expiry) = {
+            let (value, expiry, blessed) = {
                 let db_ref = &ctx.store[src_db];
                 let shard = store::get_shard(db_ref, &src_key);
                 let map = read_lock!(shard);
@@ -1122,7 +1141,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     // value. See `deep_clone`.
                     Some((v, expiry)) => {
                         crate::stats::record_hit();
-                        (v.deep_clone(), expiry)
+                        let blessed = map.is_blessed(src_key.as_slice()).unwrap_or(false);
+                        (v.deep_clone(), expiry, blessed)
                     }
                     None => {
                         crate::stats::record_miss();
@@ -1147,9 +1167,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Write to destination, with the source's time to live (the
             // key replaced may have had one: the copy has the source's, or
             // none).
+            // The copy is kept out of eviction if the source is (`BLESS`),
+            // and only then, as in Redis.
             {
                 let shard = store::get_shard(dst_db_ref, &dst_key);
-                write_lock!(shard).insert_expiring(&*dst_key, value, expiry);
+                let mut map = write_lock!(shard);
+                map.insert_expiring(&*dst_key, value, expiry);
+                if map.is_blessed(dst_key.as_slice()).unwrap_or(false) != blessed {
+                    map.set_blessed(dst_key.as_slice(), blessed);
+                }
             }
             notify(ctx.pubsub, dst_db, KS_GENERIC, "copy_to", &dst_key);
             Some(resp_integer(1))
@@ -1732,6 +1758,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // ── Collect elements ───────────────────────────────────────────────
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
+            // A set with member TTLs whose members are due is settled first
+            // where this node removes them: the members removed, and their
+            // `SREM` sent, ahead of this command.
+            let due = matches!(
+                read_lock!(shard).get(key),
+                Some(ValueRef::SetEx(s)) if super::set_card::due_first(ctx, s)
+            );
+            if due {
+                super::set_card::expire_members(ctx, &[key]);
+            }
             let map = read_lock!(shard);
             let missing = !map.contains_key(key);
 
@@ -1743,6 +1779,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 let len = match map.get(key) {
                     Some(ValueRef::List(l)) => l.read().len(),
                     Some(ValueRef::Set(s)) => s.read().len(),
+                    Some(ValueRef::SetEx(s)) => s.read().len(),
                     Some(ValueRef::SortedSet(z)) => z.read().len(),
                     _ => 0,
                 };
@@ -1760,6 +1797,19 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 None => vec![], // ← don't return, just give empty vec
                 Some(ValueRef::List(l)) => l.read().iter().map(|e| e.to_shared()).collect(),
                 Some(ValueRef::Set(s)) => s.read().iter().map(|m| m.to_shared()).collect(),
+                // A reply leaves out the members due that this node does
+                // not show, as in Redis 8.12. `STORE` takes every member, as
+                // a replica or an AOF replay applying it finds the set.
+                Some(ValueRef::SetEx(s)) => {
+                    let inner = s.read();
+                    let now = crate::types::field_now();
+                    inner
+                        .members
+                        .iter()
+                        .filter(|m| store_dst.is_some() || !inner.hides(m, now))
+                        .map(|m| m.to_shared())
+                        .collect()
+                }
                 Some(ValueRef::SortedSet(z)) => {
                     z.read().iter().map(|(m, _)| m.to_shared()).collect()
                 }

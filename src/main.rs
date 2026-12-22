@@ -741,6 +741,46 @@ fn start_configured_replication(
     starter.repl_state.become_slave();
 }
 
+/// Whether this node starts as a master that links the compactions it loaded
+/// as 1.1 kept them, before it serves a client: not a replica by
+/// `replicaof`, nor by its cluster config, and without a saved resync point.
+/// A replica takes its links from its master's stream or full sync, and
+/// links what it holds itself once it is promoted. A node with a saved point
+/// keeps it, to be continued by a master it is pointed at: it links once it
+/// is promoted, or after its first write of its own as a master.
+fn starts_as_master(
+    config: &Config,
+    cluster_state: &cluster::ClusterState,
+    repl_state: &crate::replication::ReplState,
+) -> bool {
+    config.replicaof_addr().is_none()
+        && cluster_state.my_master_id().is_none()
+        && !repl_state
+            .has_resync_point
+            .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Give `repl_state` what links the compactions the node holds as 1.1 kept
+/// them (`snapshot::link_compactions`), and on a node that starts as a
+/// master (`master`) link them now, with the write stream and the AOF in
+/// place and writes held. Called once, at startup, before a client is
+/// served.
+fn link_compactions(
+    store: &store::Store,
+    repl_state: &Arc<crate::replication::ReplState>,
+    hub_tx: &crate::replication::HubTx,
+    master: bool,
+) {
+    repl_state.install_compaction_linker(crate::replication::CompactionLinker::new(
+        store.clone(),
+        hub_tx.clone(),
+        repl_state,
+    ));
+    if master {
+        repl_state.link_compactions_now();
+    }
+}
+
 fn run_tokio(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std::error::Error>> {
     let threads = config.resolve_threads();
     if let Some(line) = crate::cpus::not_pinned_here(config.worker_cpu_affinity, true) {
@@ -1163,6 +1203,12 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
+    link_compactions(
+        &store,
+        &repl_state,
+        &hub_tx,
+        starts_as_master(&config, &cluster_state, &repl_state),
+    );
     // The keys active expiry deletes are logged from here on.
     drop(starting);
     let aof_writer = aof::start_aof_writer(tokio_rx);
@@ -1924,6 +1970,12 @@ async fn async_main_tokio(
         {
             repl_state.fingerprint_at_start(&store, &hub_tx);
         }
+        link_compactions(
+            &store,
+            &repl_state,
+            &hub_tx,
+            starts_as_master(&config, &cluster_state, &repl_state),
+        );
         if !loaded.index_names.is_empty() {
             vector::SNAPSHOT_INDEX_REBUILD.store(true, std::sync::atomic::Ordering::Release);
             let mut listening = String::new();

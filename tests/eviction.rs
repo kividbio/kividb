@@ -1718,15 +1718,26 @@ fn writes_during_an_aof_rewrite_evict_nothing_that_fits() {
 /// took, `used_memory - mem_not_counted_for_evict` (what `maxmemory` is
 /// measured against, and what monitoring and autoscalers read) was high by
 /// the size of the encoded collections. Here the capture is held once it
-/// has laid everything out (`snapshot-captured`), with a list of about
-/// 36 MB in the dataset: the two numbers have moved together, and once the
-/// snapshot is written nothing is left uncounted. A capture for `dump.kdb`
-/// hands the list to its spill writer 1 MiB at a time (#825), so what it
-/// holds is its 8 MiB of buffers, not the list over (`snapshot-spill-waits`:
-/// a full buffer waits for the writer rather than being held, so that the
-/// bound does not depend on the disk).
+/// has laid everything out (`snapshot-captured`). The two numbers move
+/// together and once the snapshot is written nothing stays uncounted.
+/// Each spill writer has an 8 MiB buffer budget (#825). Wait for room in
+/// its queue to make that bound independent of disk speed.
 #[test]
 fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
+    // Roughly 30 MB but below the split threshold, even on a large machine.
+    check_list_capture_memory(120, 250, 1);
+}
+
+#[test]
+fn a_split_list_stays_within_the_capture_workers_buffer_budget() {
+    // This one list can use up to four workers. Its 60 MB of payload
+    // exceeds even their combined budget, catching a full extra copy.
+    let slots = kividb::cpus::available_parallelism().map_or(1, |n| n.get().min(8));
+    let workers = if slots < 4 { 1 } else { slots.div_ceil(2) };
+    check_list_capture_memory(300, 200, workers as i64);
+}
+
+fn check_list_capture_memory(batches: i64, width: usize, workers: i64) {
     let dir = tempfile::tempdir().unwrap().keep();
     let server = Server::start_in_env(
         dir,
@@ -1737,8 +1748,8 @@ fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
         )],
     );
     let mut c = server.conn();
-    let element = "e".repeat(100);
-    for batch in 1..=300 {
+    let element = "e".repeat(width);
+    for batch in 1..=batches {
         let mut args = vec!["RPUSH", "big"];
         args.extend(std::iter::repeat_n(element.as_str(), 1000));
         assert_eq!(c.cmd(&args).i(), batch * 1000);
@@ -1757,10 +1768,10 @@ fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
     let not_counted = c.not_counted();
     let counted = used - not_counted;
     // What the capture holds is in `used_memory` and in the other number:
-    // its spill buffers, at most 8 MiB (#825).
+    // its spill buffers, at most 8 MiB per worker (#825).
     assert!(
-        (MB..=8 * MB + 64 * KB).contains(&not_counted),
-        "the capture holds up to 8 MiB of the list: {not_counted} bytes are not counted"
+        (MB..=workers * 8 * MB + 64 * KB).contains(&not_counted),
+        "{not_counted} bytes excluded from eviction for {workers} capture workers"
     );
     // What is counted is what it was: the list, once, and no more than a
     // little besides. Before, it read the encoded list over.
@@ -1781,7 +1792,7 @@ fn what_a_capture_lays_out_is_not_counted_as_it_is_made() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(c.cmd(&["LLEN", "big"]).i(), 300_000);
+    assert_eq!(c.cmd(&["LLEN", "big"]).i(), batches * 1000);
 }
 
 /// The document order section of a snapshot (an index's documents' keys,
@@ -1831,7 +1842,10 @@ fn the_document_order_a_save_lays_out_is_not_counted() {
         }
     }
     assert_eq!(c.not_counted(), 0);
-    let before = c.used_memory() - c.not_counted();
+    // The index merges its NUMERIC list in the background after writes, and
+    // a merge holds the list twice (some 3 MB here) until it ends: both
+    // figures are read with the index quiet.
+    let (before, _) = c.quiet_index_memory("ix");
 
     assert_eq!(c.cmd(&["BGSAVE"]).s(), "Background saving started");
     let held = server.dir.join("failpoint.snapshot-order-section.1");
@@ -1844,17 +1858,19 @@ fn the_document_order_a_save_lays_out_is_not_counted() {
     for i in 0..1000 {
         c.cmd(&["DEL", &format!("d:{i}")]);
     }
-    let used = c.used_memory();
-    let not_counted = c.not_counted();
+    let (counted, not_counted) = c.quiet_index_memory("ix");
     // At least the sorted list: a number and a key's pointer a document.
     assert!(
         not_counted >= DOCS * 24,
         "{not_counted} bytes not counted while the order section is written"
     );
+    // Counted besides: the save's file buffer and the buffer it reads its
+    // spilled pieces back into, a megabyte each, and a little room; well
+    // short of what one structure of 16 bytes a document would add.
+    const SAVE_BUFFERS: i64 = 2 * MB;
     assert!(
-        used - not_counted < before + 2 * MB,
-        "counted {} bytes while the order section is written, {before} before",
-        used - not_counted
+        counted < before + SAVE_BUFFERS + MB / 4,
+        "counted {counted} bytes while the order section is written, {before} before"
     );
     std::fs::remove_file(held).unwrap();
     c.wait_for("persistence", "rdb_bgsave_in_progress", "0");
@@ -2166,8 +2182,9 @@ impl Server {
 
 impl Conn {
     /// A list `key` of 100,000 elements of 100 bytes, each kept apart: about
-    /// 14 MB, freed element by element once it is evicted, and at least 3.2
-    /// MB as eviction reckons it before it frees it. (Its first element,
+    /// 14 MB, freed element by element once it is evicted, and reckoned by
+    /// eviction before it frees it at what its deque and blocks take, about
+    /// 12 MB, from the elements' lengths. (Its first element,
     /// longer than a chunk of packed elements holds, keeps them apart; a
     /// packed list is reckoned at what its chunks take, exactly.)
     fn big_list(&mut self, key: &str) {
@@ -2265,10 +2282,9 @@ fn lower_limit(server: &Server, c: &mut Conn, limit: i64) -> std::thread::JoinHa
 
 /// A packed list of more than 64 KB goes through the freeing path too, and
 /// is reckoned at what its chunks take: with a limit 8 MB under what is used
-/// (more than the 3.2 MB a plain list of as many elements is reckoned at, less
-/// than the 10.4 MB these chunks take), what is being freed makes the room,
-/// so a write meanwhile is let through, and memory is under the limit once
-/// the list is freed.
+/// (less than the 10.4 MB these chunks take), what is being freed makes the
+/// room, so a write meanwhile is let through, and memory is under the limit
+/// once the list is freed.
 #[test]
 fn a_packed_list_being_freed_is_reckoned_at_its_chunks() {
     let server = Server::start_freeing_slowly("allkeys-lru");
@@ -2300,7 +2316,7 @@ fn a_write_while_the_last_key_evicted_is_being_freed_is_let_through() {
     let mut c = server.conn();
     c.big_list("big");
     let conns = ready_conns(&server, 6);
-    // 2 MB under what is used: the list's 3.2 MB at least make the room.
+    // 2 MB under what is used: the list's 12 MB or so make the room.
     let limit = c.used_memory() - 2 * MB;
     let lowered = lower_limit(&server, &mut c, limit);
     // From several clients, so that some are served by another thread than
@@ -2514,15 +2530,17 @@ fn a_backup_frees_its_base_image_before_counting_it_again() {
 }
 
 /// What is being freed is not enough to bring memory under the limit: the
-/// writes meanwhile are refused, as before.
+/// writes meanwhile are refused.
 #[test]
 fn a_write_while_too_little_is_being_freed_is_refused() {
     let server = Server::start_freeing_slowly("allkeys-lru");
     let mut c = server.conn();
-    c.big_list("big");
     let mut conn = ready_conns(&server, 1).pop().unwrap();
-    // 8 MB under what is used: more than the 3.2 MB reckoned to be freed.
-    let limit = c.used_memory() - 8 * MB;
+    let before = c.used_memory();
+    c.big_list("big");
+    // Half of what was used before the list under that: more than the list
+    // takes, and so more than it is reckoned at.
+    let limit = before / 2;
     let lowered = lower_limit(&server, &mut c, limit);
     let reply = conn.cmd(&["SET", "w", &big_value('v')]);
     assert!(
@@ -2856,6 +2874,191 @@ fn a_replica_that_stops_reading_during_its_full_sync_is_let_go_of() {
         }
         assert_eq!(m.cmd(&["DBSIZE"]).i(), 7000);
         drop(replica);
+    }
+}
+
+/// A replica made by hand that asks `port` for a full sync. Returns the
+/// connection and the offset its `+FULLRESYNC` announced; the rest of what
+/// the master sends is left unread.
+fn ask_for_a_full_sync(port: u16) -> (BufReader<TcpStream>, String) {
+    let mut replica = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    replica
+        .write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+        .unwrap();
+    let mut reader = BufReader::with_capacity(1024, replica);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let offset = line
+        .trim_end()
+        .strip_prefix("+FULLRESYNC ")
+        .and_then(|rest| rest.split(' ').nth(1))
+        .unwrap_or_else(|| panic!("not a FULLRESYNC: {line:?}"))
+        .to_string();
+    (reader, offset)
+}
+
+/// Fill `s0 ..` with `n` keys of 8 KB values.
+fn fill_with_big_values(m: &mut Conn, n: usize) {
+    let value = big_value('a');
+    for i in 0..n {
+        assert!(m.cmd(&["SET", &format!("s{i}"), &value]).ok());
+    }
+}
+
+/// A replica that takes no part of its full sync's payload (its network
+/// gone, or a process that reads nothing) is let go of after
+/// `repl-timeout`, and says so in the log: the payload and its queue are
+/// freed then, and a replica synced beside it stays in step. On both I/O
+/// models where there are two.
+#[test]
+fn a_replica_that_takes_no_part_of_its_full_sync_is_let_go_of_after_repl_timeout() {
+    for &model in io_models() {
+        let master = Server::start(&["--io-model", model, "--repl-backlog-size", "1048576"]);
+        let mut m = master.conn();
+        // 48 MB of values: a payload no pair of socket buffers holds.
+        fill_with_big_values(&mut m, 6000);
+        let replica = Server::start(&["--io-model", model]);
+        let mut r = replica.conn();
+        assert!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()])
+                .ok()
+        );
+        r.wait_for("replication", "master_link_status", "up");
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{model}");
+        let before = m.not_counted_besides_the_backlog();
+        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "2"]).ok());
+
+        // A replica that asks for a full sync and then reads nothing.
+        let (mut stuck, _) = ask_for_a_full_sync(master.port);
+        let asked = Instant::now();
+        m.wait_for("replication", "connected_slaves", "2");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while m.not_counted_besides_the_backlog() <= before + 16 * MB {
+            assert!(
+                Instant::now() < deadline,
+                "{model}: the payload is not held"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Writes meanwhile, queued for it and streamed to the other.
+        for i in 0..100 {
+            assert!(m.cmd(&["SET", &format!("w{i}"), "v"]).ok());
+        }
+
+        // Let go of within about `repl-timeout`, and what it held freed.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let held = m.not_counted_besides_the_backlog();
+            let replicas = m.info("replication", "connected_slaves");
+            if held <= before && replicas == "1" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{model}: {held} bytes still not counted (before: {before}), {replicas} replica(s) connected"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let took = asked.elapsed();
+        assert!(
+            took >= Duration::from_millis(1500) && took < Duration::from_secs(10),
+            "{model}: let go of after {took:?}, with repl-timeout 2 s"
+        );
+        let log = std::fs::read_to_string(master.dir.join("server.log")).unwrap();
+        assert!(
+            log.contains("it took no part of its full sync for 2 s (repl-timeout)"),
+            "{model}: not in the log:\n{log}"
+        );
+        // Its connection is closed.
+        stuck
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = vec![0u8; 1 << 20];
+        let closed = loop {
+            match stuck.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+                Err(_) => break false,
+            }
+        };
+        assert!(closed, "{model}: its connection is still open");
+
+        // The other replica is online and has every write.
+        assert!(m.cmd(&["SET", "last", "v"]).ok());
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{model}");
+        assert!(
+            m.info("replication", "slave0").contains("state=online"),
+            "{model}"
+        );
+        assert_eq!(r.cmd(&["DBSIZE"]).i(), 6101, "{model}");
+        assert_eq!(r.cmd(&["GET", "w99"]).s(), "v", "{model}");
+    }
+}
+
+/// A replica that takes its full sync's payload slowly, a little at a time,
+/// for longer than `repl-timeout` all told, is not let go of: it is timed
+/// out on taking none of it, not on taking all of it. On both I/O models
+/// where there are two.
+#[test]
+fn a_replica_that_takes_its_full_sync_slowly_is_not_let_go_of() {
+    for &model in io_models() {
+        let master = Server::start(&["--io-model", model, "--repl-backlog-size", "1048576"]);
+        let mut m = master.conn();
+        // 16 MB of values.
+        fill_with_big_values(&mut m, 2000);
+        assert!(m.cmd(&["CONFIG", "SET", "repl-timeout", "2"]).ok());
+
+        let (mut slow, offset) = ask_for_a_full_sync(master.port);
+        let asked = Instant::now();
+        // The payload, after any newlines the master sends while it
+        // prepares it.
+        let mut line = String::new();
+        let len = loop {
+            line.clear();
+            slow.read_line(&mut line).unwrap();
+            if let Some(len) = line.trim_end().strip_prefix('$') {
+                break len.parse::<usize>().unwrap();
+            }
+        };
+        assert!(len > 12 * MB as usize, "{model}: a payload of {len} bytes");
+        // About 2.5 MB a second: some 6 s for all of it.
+        let mut taken = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+        while taken < len {
+            let want = buf.len().min(len - taken);
+            let n = slow.read(&mut buf[..want]).unwrap();
+            assert!(n > 0, "{model}: closed after {taken} of {len} bytes");
+            taken += n;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let took = asked.elapsed();
+        assert!(
+            took > Duration::from_secs(4),
+            "{model}: the payload took only {took:?}"
+        );
+        // Loaded: it says so, and is online.
+        let ack = format!(
+            "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{offset}\r\n",
+            offset.len()
+        );
+        slow.get_mut().write_all(ack.as_bytes()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !m.info("replication", "slave0").contains("state=online") {
+            assert!(
+                Instant::now() < deadline,
+                "{model}: it never came online: {}",
+                m.info("replication", "slave0")
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(m.info("replication", "connected_slaves"), "1", "{model}");
+        let log = std::fs::read_to_string(master.dir.join("server.log")).unwrap();
+        assert!(
+            !log.contains("no part of its full sync"),
+            "{model}: let go of:\n{log}"
+        );
     }
 }
 
@@ -3513,6 +3716,45 @@ fn io_models() -> &'static [&'static str] {
 }
 
 impl Conn {
+    /// What is counted against `maxmemory` and what is not, read once the
+    /// TAG and NUMERIC postings of `index` and the counted figure have not
+    /// changed for a second: the merging those postings do after writes
+    /// (each `QUIET` pause starts one) is over.
+    fn quiet_index_memory(&mut self, index: &str) -> (i64, i64) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last: Option<(Vec<i64>, i64)> = None;
+        let mut since = Instant::now();
+        loop {
+            let V::Arr(info) = self.cmd(&["FT.INFO", index]) else {
+                panic!("no FT.INFO {index}");
+            };
+            let postings: Vec<i64> = info
+                .chunks(2)
+                .filter_map(|pair| match pair {
+                    [V::Str(name), V::Int(bytes)] if name.starts_with("postings_") => Some(*bytes),
+                    _ => None,
+                })
+                .collect();
+            assert!(!postings.is_empty(), "no postings in FT.INFO {index}");
+            let fields = self.memory_fields(&["used_memory", "mem_not_counted_for_evict"]);
+            let (counted, not_counted) = (fields[0] - fields[1], fields[1]);
+            let same = last
+                .as_ref()
+                .is_some_and(|(p, c)| *p == postings && (counted - c).abs() < 64 * KB);
+            if !same {
+                last = Some((postings, counted));
+                since = Instant::now();
+            } else if since.elapsed() >= Duration::from_secs(1) {
+                return (counted, not_counted);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the postings of {index} did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Fields of one `INFO memory` reply.
     fn memory_fields(&mut self, names: &[&str]) -> Vec<i64> {
         let reply = self.cmd(&["INFO", "memory"]);

@@ -1143,3 +1143,282 @@ fn a_script_pushes_and_pops_on_a_packed_list() {
     m.push_back(b"x".to_vec());
     check(&mut c, "s", &m, "after the script");
 }
+
+/// A distinct element of a plain list, over 1,024 bytes.
+fn big(i: usize) -> Vec<u8> {
+    vec![b'A' + (i % 26) as u8; 1_500 + i]
+}
+
+fn bulks(items: &[Vec<u8>]) -> Resp {
+    Resp::Array(items.iter().map(|e| Resp::Bulk(e.clone())).collect())
+}
+
+/// `LMOVE`, `RPOPLPUSH`, `BLMOVE`, `LMOVEM`, `LMPOP` and `BLMPOP` on lists
+/// that keep their elements apart: to another list, to the same list (the
+/// rotation), from a plain list to a packed one with a short element, and
+/// refused for a destination of another type with the source left whole.
+#[test]
+fn moves_of_plain_lists_keep_every_element() {
+    for model_name in io_models() {
+        let dir = temp_dir(&format!("plain-moves-{model_name}"));
+        let server = Server::start(dir.path(), &["--io-model", model_name]);
+        let mut c = server.conn();
+        let mut src: Model = (0..8).map(big).collect();
+        src.push_back(b"short".to_vec());
+        let elements: Vec<Vec<u8>> = src.iter().cloned().collect();
+        c.push("RPUSH", "src", &elements);
+        assert_eq!(c.encoding("src"), "quicklist");
+        let mut dst: Model = VecDeque::new();
+        let check = |c: &mut Conn, src: &Model, dst: &Model, what: &str| {
+            assert_eq!(
+                c.lrange("src"),
+                src.iter().cloned().collect::<Vec<_>>(),
+                "{model_name} {what}"
+            );
+            assert_eq!(
+                c.lrange("dst"),
+                dst.iter().cloned().collect::<Vec<_>>(),
+                "{model_name} {what}"
+            );
+        };
+
+        // To another list.
+        let moved = src.pop_front().unwrap();
+        assert_eq!(
+            c.cmd(&["LMOVE", "src", "dst", "LEFT", "RIGHT"]),
+            Resp::Bulk(moved.clone())
+        );
+        dst.push_back(moved);
+        check(&mut c, &src, &dst, "LMOVE");
+        let moved = src.pop_back().unwrap();
+        assert_eq!(
+            c.cmd(&["RPOPLPUSH", "src", "dst"]),
+            Resp::Bulk(moved.clone())
+        );
+        dst.push_front(moved);
+        check(&mut c, &src, &dst, "RPOPLPUSH");
+        let moved = src.pop_back().unwrap();
+        assert_eq!(
+            c.cmd(&["BLMOVE", "src", "dst", "RIGHT", "LEFT", "0"]),
+            Resp::Bulk(moved.clone())
+        );
+        dst.push_front(moved);
+        check(&mut c, &src, &dst, "BLMOVE");
+
+        // The rotation, and the same end (nothing moves).
+        let front = src.pop_front().unwrap();
+        assert_eq!(
+            c.cmd(&["LMOVE", "src", "src", "LEFT", "RIGHT"]),
+            Resp::Bulk(front.clone())
+        );
+        src.push_back(front);
+        check(&mut c, &src, &dst, "LMOVE k k");
+        let back = src.back().unwrap().clone();
+        assert_eq!(
+            c.cmd(&["LMOVE", "src", "src", "RIGHT", "RIGHT"]),
+            Resp::Bulk(back)
+        );
+        check(&mut c, &src, &dst, "LMOVE k k, one end");
+        let back = src.pop_back().unwrap();
+        assert_eq!(
+            c.cmd(&["RPOPLPUSH", "src", "src"]),
+            Resp::Bulk(back.clone())
+        );
+        src.push_front(back);
+        check(&mut c, &src, &dst, "RPOPLPUSH k k");
+
+        // Several at once, within the list and to another.
+        for ordering in ["OBO", "BULK"] {
+            let taken: Vec<Vec<u8>> = (0..2).map(|_| src.pop_front().unwrap()).collect();
+            let reply = c.cmd(&[
+                "LMOVEM", "src", "src", "LEFT", "RIGHT", "COUNT", "2", ordering,
+            ]);
+            assert_eq!(reply, bulks(&taken), "{model_name} {ordering}");
+            src.extend(taken);
+            check(&mut c, &src, &dst, ordering);
+        }
+        // Popped last first; the block as it stood in the source.
+        let mut taken: Vec<Vec<u8>> = (0..2).map(|_| src.pop_back().unwrap()).collect();
+        taken.reverse();
+        let reply = c.cmd(&[
+            "LMOVEM", "src", "dst", "RIGHT", "LEFT", "COUNT", "2", "BULK",
+        ]);
+        assert_eq!(reply, bulks(&taken), "{model_name}");
+        for e in taken.into_iter().rev() {
+            dst.push_front(e);
+        }
+        check(&mut c, &src, &dst, "LMOVEM to another list");
+
+        // Pops of several.
+        let taken: Vec<Vec<u8>> = (0..2).map(|_| src.pop_front().unwrap()).collect();
+        let reply = c.cmd(&["LMPOP", "2", "none", "src", "LEFT", "COUNT", "2"]);
+        assert_eq!(
+            reply,
+            Resp::Array(vec![Resp::Bulk(b"src".to_vec()), bulks(&taken)])
+        );
+        let taken = vec![dst.pop_back().unwrap()];
+        let reply = c.cmd(&["BLMPOP", "0", "1", "dst", "RIGHT", "COUNT", "1"]);
+        assert_eq!(
+            reply,
+            Resp::Array(vec![Resp::Bulk(b"dst".to_vec()), bulks(&taken)])
+        );
+        check(&mut c, &src, &dst, "LMPOP");
+
+        // A destination of another type: refused, the source whole.
+        c.cmd(&["SET", "string", "v"]);
+        for args in [
+            &["LMOVE", "src", "string", "LEFT", "LEFT"][..],
+            &[
+                "LMOVEM", "src", "string", "LEFT", "LEFT", "COUNT", "2", "OBO",
+            ],
+        ] {
+            match c.cmd(args) {
+                Resp::Error(e) => assert!(e.starts_with("WRONGTYPE"), "{e}"),
+                other => panic!("{args:?}: {other:?}"),
+            }
+            check(&mut c, &src, &dst, "WRONGTYPE");
+        }
+
+        // From a plain list into a packed one, a short element: the
+        // destination stays packed.
+        c.push("RPUSH", "packed", &[b"x".to_vec(), b"y".to_vec()]);
+        c.push("RPUSH", "mixed", &[b"tiny".to_vec(), big(30)]);
+        assert_eq!(
+            c.cmd(&["LMOVE", "mixed", "packed", "LEFT", "RIGHT"]),
+            Resp::Bulk(b"tiny".to_vec())
+        );
+        assert_eq!(c.encoding("packed"), "listpack");
+        assert_eq!(
+            c.lrange("packed"),
+            vec![b"x".to_vec(), b"y".to_vec(), b"tiny".to_vec()]
+        );
+        assert_eq!(c.lrange("mixed"), vec![big(30)]);
+    }
+}
+
+/// `used_memory` once the work below has settled: what other threads have
+/// not counted yet comes in within a few seconds.
+fn used_memory_near(c: &mut Conn, want: i64, slack: i64, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let used: i64 = c.info("memory", "used_memory").parse().unwrap();
+        if (used - want).abs() <= slack {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: used_memory {used}, wanted {want} +- {slack}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn pool_bytes(c: &mut Conn) -> i64 {
+    c.info("memory", "value_slab_pool_bytes").parse().unwrap()
+}
+
+/// `LREM`, `LTRIM`, `LSET` and `LINSERT` on lists that keep their elements
+/// apart: every element they replace or remove is given back, and once the
+/// lists are deleted `used_memory` is where it started. Their blocks are in
+/// `value_slab_pool_bytes` while they are kept.
+#[test]
+fn plain_list_writes_give_their_memory_back() {
+    let dir = temp_dir("plain-memory");
+    let server = Server::start(dir.path(), &[]);
+    let mut c = server.conn();
+    const KEYS: usize = 200;
+    thread::sleep(Duration::from_millis(500));
+    let before: i64 = c.info("memory", "used_memory").parse().unwrap();
+    let pool_before = pool_bytes(&mut c);
+    let elements: Vec<Vec<u8>> = (0..50).map(|i| big(i % 3)).collect();
+    for k in 0..KEYS {
+        c.push("RPUSH", &format!("l:{k}"), &elements);
+    }
+    assert_eq!(c.encoding("l:7"), "quicklist");
+    // 10,000 elements of about 1.5 KB: their blocks are in the pool's slabs.
+    assert!(pool_bytes(&mut c) - pool_before >= 14 << 20);
+    for k in 0..KEYS {
+        let key = format!("l:{k}");
+        let removed = c.raw(&[b"LREM", key.as_bytes(), b"5", &big(1)]).int();
+        assert_eq!(removed, 5);
+        assert!(c.cmd(&["LTRIM", &key, "2", "-3"]).ok());
+        assert!(c.raw(&[b"LSET", key.as_bytes(), b"0", b"short"]).ok());
+        assert!(c.raw(&[b"LSET", key.as_bytes(), b"1", &[b'z'; 4_000]]).ok());
+        assert!(
+            c.raw(&[b"LSET", key.as_bytes(), b"2", &[b'w'; 20_000]])
+                .ok()
+        );
+        assert!(c.raw(&[b"LSET", key.as_bytes(), b"3", b""]).ok());
+        let at = c
+            .raw(&[b"LINSERT", key.as_bytes(), b"BEFORE", b"short", &big(5)])
+            .int();
+        assert_eq!(at, 42);
+    }
+    let elements: Vec<Vec<u8>> = c.lrange("l:7");
+    assert_eq!(elements.len(), 42);
+    assert_eq!(elements[0], big(5));
+    assert_eq!(elements[1], b"short".to_vec());
+    assert_eq!(elements[4], b"".to_vec());
+    for k in 0..KEYS {
+        c.cmd(&["DEL", &format!("l:{k}")]);
+    }
+    used_memory_near(&mut c, before, 256 << 10, "after DEL");
+    assert!(pool_bytes(&mut c) - pool_before <= 1 << 20);
+}
+
+/// `FLUSHALL ASYNC` of lists that keep their elements apart: their slabs
+/// go back once the background has freed them.
+#[test]
+fn a_lazy_flushall_gives_plain_lists_slabs_back() {
+    let dir = temp_dir("plain-flushall");
+    let server = Server::start(dir.path(), &[]);
+    let mut c = server.conn();
+    let pool_before = pool_bytes(&mut c);
+    let elements: Vec<Vec<u8>> = (0..100).map(|i| big(i % 7)).collect();
+    for k in 0..200 {
+        c.push("RPUSH", &format!("l:{k}"), &elements);
+    }
+    assert!(pool_bytes(&mut c) - pool_before >= 28 << 20);
+    assert!(c.cmd(&["FLUSHALL", "ASYNC"]).ok());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let pool = pool_bytes(&mut c);
+        if pool - pool_before <= 1 << 20 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "value_slab_pool_bytes {pool}, {pool_before} before"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(c.cmd(&["DBSIZE"]).int(), 0);
+}
+
+/// `COPY` of a list that keeps its elements apart: the copy and the
+/// source change apart, and either outlives the other.
+#[test]
+fn a_copy_of_a_plain_list_stands_alone() {
+    let dir = temp_dir("plain-copy");
+    let server = Server::start(dir.path(), &[]);
+    let mut c = server.conn();
+    let elements: Vec<Vec<u8>> = (0..6).map(big).collect();
+    c.push("RPUSH", "src", &elements);
+    assert_eq!(c.cmd(&["COPY", "src", "dst"]).int(), 1);
+    assert_eq!(c.encoding("dst"), "quicklist");
+    assert!(c.cmd(&["LSET", "src", "0", "changed"]).ok());
+    c.cmd(&["LPOP", "src"]);
+    c.raw(&[b"RPUSH", b"src", &big(20)]);
+    assert_eq!(c.lrange("dst"), elements);
+    assert!(c.cmd(&["LSET", "dst", "1", "other"]).ok());
+    let mut src: Vec<Vec<u8>> = elements[1..].to_vec();
+    src.push(big(20));
+    assert_eq!(c.lrange("src"), src);
+    c.cmd(&["DEL", "src"]);
+    let mut dst = elements.clone();
+    dst[1] = b"other".to_vec();
+    assert_eq!(c.lrange("dst"), dst);
+    assert_eq!(c.cmd(&["COPY", "dst", "again"]).int(), 1);
+    c.cmd(&["DEL", "dst"]);
+    assert_eq!(c.lrange("again"), dst);
+}

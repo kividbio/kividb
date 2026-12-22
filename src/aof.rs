@@ -1,5 +1,6 @@
 use crate::cpus::BuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Bytes of the records queued for the AOF so far. Counted by whoever
@@ -115,10 +116,46 @@ pub const SNAPSHOT_PATH: &str = "dump.kdb";
 // something on disk, can only do that through `INFO persistence` — and until
 // now that section reported a hardcoded `-1` and no size at all.
 
-/// Wall-clock duration of the last *completed* rewrite, in milliseconds.
-/// `u64::MAX` is the sentinel for "no rewrite has run in this process", which
-/// `INFO` renders as Redis's `-1`.
-static AOF_LAST_REWRITE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Publish a successful rewrite's timings together, after the dump is
+/// installed. A failed attempt changes the status but leaves this sample intact.
+#[derive(Clone, Copy)]
+pub(crate) struct RewriteTimes {
+    pub total: Duration,
+    pub gate: Option<Duration>,
+    pub capture: Duration,
+    pub handoff: Duration,
+    pub workers: usize,
+    pub worker_median: Duration,
+    pub worker_max: Duration,
+}
+
+static LAST_REWRITE: parking_lot::Mutex<Option<RewriteTimes>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn last_rewrite() -> Option<RewriteTimes> {
+    *LAST_REWRITE.lock()
+}
+
+fn worker_times(times: &mut [Duration]) -> (Duration, Duration) {
+    times.sort_unstable();
+    let n = times.len();
+    if n == 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let median = (times[(n - 1) / 2] + times[n / 2]) / 2;
+    (median, times[n - 1])
+}
+
+#[test]
+fn capture_worker_median_and_max() {
+    let us = Duration::from_micros;
+    assert_eq!(worker_times(&mut []), (us(0), us(0)));
+    assert_eq!(worker_times(&mut [us(7)]), (us(7), us(7)));
+    assert_eq!(worker_times(&mut [us(9), us(1), us(4)]), (us(4), us(9)));
+    assert_eq!(
+        worker_times(&mut [us(10), us(6), us(2), us(4)]),
+        (us(5), us(10))
+    );
+}
 
 /// AOF size in bytes immediately after the last rewrite swap — or, if none has
 /// run, the size the writer found at startup.
@@ -142,7 +179,20 @@ static AOF_LAST_REWRITE_OK: std::sync::atomic::AtomicBool =
 /// an operator truncating it, a restart), and a *wrong* durability metric is
 /// worse than a slightly more expensive one. `INFO` is not a hot path.
 pub fn current_size() -> u64 {
-    std::fs::metadata(AOF_PATH).map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The name of the file the writer appends to: `appendonly.aof`, or
+/// `appendonly.aof.prev` from a checkpoint's move of the log aside to its
+/// turn-over (see [`prepare_new_log`]), and after a checkpoint that failed
+/// before its turn-over could not give the log its name back (see
+/// [`put_log_back`]).
+fn log_path() -> &'static str {
+    if LOG_MOVED_ASIDE.load(Ordering::Relaxed) {
+        AOF_PREV_PATH
+    } else {
+        AOF_PATH
+    }
 }
 
 /// Bytes the AOF held at the last rewrite (or at startup). See [`AOF_BASE_SIZE`].
@@ -153,14 +203,6 @@ pub fn base_size() -> u64 {
 /// Latch the current on-disk size as the new rewrite baseline.
 pub fn record_base_size() {
     AOF_BASE_SIZE.store(current_size(), Ordering::Relaxed);
-}
-
-/// Duration of the last completed rewrite, or `None` if none has run.
-pub fn last_rewrite_duration() -> Option<std::time::Duration> {
-    match AOF_LAST_REWRITE_MS.load(Ordering::Relaxed) {
-        u64::MAX => None,
-        ms => Some(std::time::Duration::from_millis(ms)),
-    }
 }
 
 /// Did the last rewrite attempt succeed? True when none has run yet.
@@ -568,6 +610,58 @@ fn old_log_end_on_disk(log: &[u8]) -> std::io::Result<OldLogEnd> {
     let prev = std::fs::File::open(AOF_PREV_PATH)?;
     let prev_len = prev.metadata()?.len();
     old_log_end(log, prev_len, |len| hash_of_end_of(&prev, len))
+}
+
+/// The length the record at the start of `log` gives the old log it goes on
+/// from (see [`old_log_end_record`]); `None` if it has no such record.
+fn recorded_old_log_len(log: &[u8]) -> Option<u64> {
+    aof_delta_generation(log)?;
+    let (cmd, _) = parse_one_command(&log[AOF_DELTA_HEADER_LEN..])?;
+    as_old_log_end(&cmd).map(|(len, _)| len)
+}
+
+/// Stop a start whose log, `log`, goes on from save number `aof_generation`,
+/// past `dump_generation`, the save number on disk (0: none), with no old log
+/// beside it: the dump it goes on from is not here, nor, for the new log of a
+/// checkpoint that did not finish, the old log. Its writes would be applied
+/// over a dataset without the ones before them. Nothing is changed on disk,
+/// and the message says which files were found and what can be done.
+fn refuse_log_after_another_save(log: &[u8], aof_generation: u64, dump_generation: u64) -> ! {
+    let found = if dump_generation == 0 {
+        format!(
+            "{AOF_PATH} continues from save number {aof_generation}, but there is no save number \
+             on disk (no {AOF_GEN_PATH}: no checkpoint has finished in this data directory): the \
+             log and the dataset on disk do not belong together, and the writes made before \
+             save number {aof_generation} are in neither"
+        )
+    } else {
+        format!(
+            "{AOF_PATH} continues from save number {aof_generation}, but dump.kdb is save number \
+             {dump_generation}: the two files do not belong together, and the writes made \
+             between those saves are in neither"
+        )
+    };
+    let started = match recorded_old_log_len(log) {
+        Some(len) => format!(
+            " {AOF_PATH} was started by a checkpoint after {AOF_PREV_PATH}, which was {len} bytes \
+             long then and holds the writes made since the dump that checkpoint started from; \
+             there is no {AOF_PREV_PATH} in the data directory."
+        ),
+        None => format!(
+            " Neither the dump of save number {aof_generation} nor an {AOF_PREV_PATH} that \
+             {AOF_PATH} goes on from is in the data directory."
+        ),
+    };
+    log_fatal!(
+        "{found}.{started} To load those writes, put {AOF_PREV_PATH} back (or the dump.kdb and \
+         {AOF_GEN_PATH} of save number {aof_generation}) and start again: {AOF_PATH} is left \
+         as it is. To start without them, move {AOF_PATH} out of the data directory: the \
+         server then starts from what dump.kdb holds (empty if there is none), and the writes \
+         in the file moved can be sent to it (`tail -c +17 <file> | redis-cli --pipe`; a first \
+         record KIVIDB.AOF-OLD-LOG-END is refused as an unknown command and changes nothing), \
+         knowing that the writes before them are not in the dataset"
+    );
+    std::process::exit(1);
 }
 
 /// Say, at a start, that the old log of a checkpoint that did not finish
@@ -1515,7 +1609,7 @@ pub fn may_log(cmd: &[&[u8]]) -> bool {
     // EVAL, EVALSHA, FCALL and EXEC may write from what they run.
     match cmd0.len() {
         4 => is("EVAL") || is("EXEC"),
-        5 => is("FCALL"),
+        5 => is("FCALL") || by_arguments("BLESS"),
         6 => by_arguments("SCRIPT"),
         7 => is("EVALSHA") || by_arguments("MIGRATE"),
         8 => by_arguments("FUNCTION"),
@@ -2236,32 +2330,62 @@ const TURN_OVER_APPENDING: &str = "appendonly.aof.prev.len";
 // Stopped at any point, a turn-over leaves files that recovery reads as they
 // were before it or as they are after it (see [`recover_turn_over`]). The
 // new, empty log is written in full first, under a name of its own; then the
-// log is moved aside, and the new one takes its name. It used to be the
-// other way round: a crash after the log was moved aside left
-// `appendonly.aof.prev` and no log at all, and a start that found no log
-// replayed nothing, `.prev` included — every write since the snapshot lost.
+// log is moved aside, and the new one takes its name. Stopped in between,
+// the new log is there to take the name, and a start that finds
+// `appendonly.aof.prev` with no log beside it (or an empty one) completes
+// the turn-over and replays `appendonly.aof.prev` before the new log.
 //
-// Three steps: [`prepare_new_log`], [`move_log_aside`], and the syncs
-// ([`finish_turn_over`]). Only the second runs with the log locked.
+// Each of the two renames is on disk before the next step: the log is moved
+// aside, and the directory synced, before the checkpoint places its mark,
+// and the directory is synced again after the new log takes the log's name,
+// before any of the new log's records is reported synced. A power cut leaves
+// the names of one step or of the next, and every log the dataset on disk
+// goes on from is under a name recovery reads: `appendonly.aof`,
+// `appendonly.aof.prev` or the new log's own.
+//
+// Three steps: [`prepare_new_log`] (the new log written, the log moved
+// aside), [`move_log_aside`] (the new log takes the log's name), and the
+// syncs ([`finish_turn_over`]). Only the second runs with the log locked,
+// and it renames one file and syncs nothing: but for a log that was not
+// there when the new one was prepared and is there at the turn-over, which
+// is moved aside, and the directory synced, there (see [`move_log_aside`]).
 
 /// The first step of a turn-over: the new, empty log for save number
-/// `generation`, written in full and synced under a name of its own.
+/// `generation`, written in full and synced under a name of its own, and the
+/// log moved aside to `appendonly.aof.prev`, the directory synced (see
+/// [`move_log_aside_now`]).
 ///
 /// Done by the checkpoint before it places its mark, with nothing locked:
-/// it waits for the disk, and on a disk running behind that is seconds.
-/// Stopped after this, the files read as they did before it: recovery
-/// removes the new log (see [`recover_turn_over`]).
+/// it waits for the disk, and on a disk running behind that is seconds. The
+/// writer goes on appending to the log through the file it has open, under
+/// its new name: what is written until the turn-over is the old log's, as it
+/// is to be. Stopped after this, the files read as those of a turn-over
+/// stopped before the new log took the log's name: recovery puts the new log
+/// in place, and replays the old log and then the new one (see
+/// [`recover_turn_over`]). A checkpoint that fails before its turn-over puts
+/// the log back (see [`put_log_back`]).
+///
+/// With an old log still needed (a checkpoint before this one did not
+/// finish), the log is not moved: the turn-over adds its records to that old
+/// log instead (see [`move_log_aside`]).
 fn prepare_new_log(generation: u64) -> std::io::Result<()> {
     use std::io::Write;
     settle_turn_over()?;
-    // The old log of a checkpoint that finished is removed by the turn-over
-    // (see [`move_log_aside`]), and may have to be kept aside first: that
-    // links or copies it, and syncs the directory, so it is done here, with
-    // nothing locked (#375). The turn is held from here to the turn-over, and
-    // nothing else changes the save number, the dump or the old log: the
-    // turn-over sees what this saw.
+    // Still set, a checkpoint before this one failed before its turn-over
+    // and could not give the log its name back: the log is moved aside
+    // already, and is turned over from there.
+    let moved_already = LOG_MOVED_ASIDE.load(Ordering::Acquire);
+    // The old log of a checkpoint that finished is replaced when the log is
+    // moved aside (see [`move_log_aside_now`]), and may have to be kept aside
+    // first: that links or copies it, and syncs the directory, so it is done
+    // here, with nothing locked (#375). The turn is held from here to the
+    // turn-over, and nothing else changes the save number, the dump or the
+    // old log: the turn-over sees what this saw.
     FINISHED_OLD_LOG_KEPT.store(false, Ordering::Relaxed);
-    if std::path::Path::new(AOF_PREV_PATH).exists() && checkpoint_completed(&read_head(AOF_PATH)) {
+    let finished = !moved_already
+        && std::path::Path::new(AOF_PREV_PATH).exists()
+        && checkpoint_completed(&read_head(AOF_PATH));
+    if finished {
         keep_finished_old_log()?;
         FINISHED_OLD_LOG_KEPT.store(true, Ordering::Relaxed);
     }
@@ -2274,14 +2398,84 @@ fn prepare_new_log(generation: u64) -> std::io::Result<()> {
     // where every reply's sync has synced the log already: one more sync
     // there only took the disk from the replies waiting for theirs.
     if !fsync_always()
-        && let Ok(log) = std::fs::File::open(AOF_PATH)
+        && let Ok(log) = std::fs::File::open(log_path())
     {
         let _ = sync_log(&log, false);
     }
     let mut fresh = std::fs::File::create(TURN_OVER_TMP)?;
     fresh.write_all(AOF_DELTA_MAGIC)?;
     fresh.write_all(&generation.to_le_bytes())?;
-    sync_log(&fresh, true)
+    sync_log(&fresh, true)?;
+    if moved_already {
+        // The new log's name on disk before it takes the log's.
+        return sync_dir();
+    }
+    if !finished && std::path::Path::new(AOF_PREV_PATH).exists() {
+        return Ok(());
+    }
+    move_log_aside_now()
+}
+
+/// Set by [`prepare_new_log`] once it has moved the log aside to
+/// `appendonly.aof.prev`, and cleared once the new log has the log's name,
+/// or the log has it again (see [`put_log_back`]).
+static LOG_MOVED_ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Move the log aside to `appendonly.aof.prev` (in place of the old log of a
+/// checkpoint that finished, if there is one: the dump holds its records,
+/// and it has been kept aside if it had to be), and sync the directory. The
+/// move, and the new log's name, are on disk before the new log takes the
+/// log's name at the turn-over.
+fn move_log_aside_now() -> std::io::Result<()> {
+    if std::path::Path::new(AOF_PATH).exists() {
+        std::fs::rename(AOF_PATH, AOF_PREV_PATH)?;
+        LOG_MOVED_ASIDE.store(true, Ordering::Release);
+        if noting_syncs() {
+            note_sync("moved-aside");
+        }
+    }
+    // A test stops here, the move and the new log's name not yet synced.
+    failpoint("turn-over-moving");
+    sync_dir()?;
+    failpoint("turn-over-moved-aside");
+    Ok(())
+}
+
+/// After a checkpoint that moved the log aside (see [`prepare_new_log`]) has
+/// failed before its turn-over: the log takes its name again, and the
+/// directory is synced. The writer appends to the same file all along.
+///
+/// Should the rename fail, the log stays `appendonly.aof.prev`: the writer
+/// goes on appending to it, [`current_size`] reads it, a start replays it as
+/// the old log of a checkpoint that did not finish, and the next checkpoint
+/// turns it over from there (see [`prepare_new_log`]).
+fn put_log_back() {
+    if !LOG_MOVED_ASIDE.load(Ordering::Acquire) {
+        return;
+    }
+    let renamed = if injected_failure_for_now("log-put-back-fails") {
+        Err(eio())
+    } else {
+        std::fs::rename(AOF_PREV_PATH, AOF_PATH)
+    };
+    if let Err(e) = renamed {
+        log_warn!(
+            "AOF: {AOF_PREV_PATH}, the log moved aside for a checkpoint that did not turn it \
+             over, could not take the name {AOF_PATH} again: {e} — writes go on to \
+             {AOF_PREV_PATH}, a start replays it as the old log of a checkpoint that did not \
+             finish, and the next checkpoint turns it over from there"
+        );
+        return;
+    }
+    LOG_MOVED_ASIDE.store(false, Ordering::Release);
+    if let Err(e) = sync_dir() {
+        log_warn!(
+            "AOF: {AOF_PATH} has its name back after a checkpoint that did not turn it over, but \
+             the directory could not be synced: {e} — writes go on to {AOF_PATH}; should the \
+             power fail before the directory is synced, a start may find the log as \
+             {AOF_PREV_PATH}, and replays it from there"
+        );
+    }
 }
 
 /// What [`move_log_aside`] left to sync.
@@ -2292,14 +2486,25 @@ enum MovedAside {
     Synced,
 }
 
-/// The rest of a turn-over, once [`prepare_new_log`] has run: the log is
-/// moved aside, and the new one takes its name.
+/// The rest of a turn-over, once [`prepare_new_log`] has run: the new log
+/// takes the log's name, the log having been moved aside already.
 ///
 /// Neither the old log nor the directory is synced in the usual case: that
 /// is left to the caller ([`MovedAside::ToSync`]), so that a writer holding
 /// the log's lock does not wait for the disk.
 fn move_log_aside() -> std::io::Result<MovedAside> {
     use std::io::Write;
+    if LOG_MOVED_ASIDE.load(Ordering::Acquire) {
+        if let Err(e) = std::fs::rename(TURN_OVER_TMP, AOF_PATH) {
+            // The writer goes on in the log: with its name back, it is the
+            // file opened again.
+            put_log_back();
+            return Err(e);
+        }
+        LOG_MOVED_ASIDE.store(false, Ordering::Release);
+        failpoint("turn-over-renamed");
+        return Ok(MovedAside::ToSync);
+    }
     let prev = std::path::Path::new(AOF_PREV_PATH);
     let mut current = Vec::new();
     if prev.exists() {
@@ -2344,11 +2549,18 @@ fn move_log_aside() -> std::io::Result<MovedAside> {
         std::fs::remove_file(TURN_OVER_APPENDING)?;
         Ok(MovedAside::Synced)
     } else {
+        // There was no log to move aside when the new one was prepared. One
+        // there now is moved aside, and on disk, before the new log takes
+        // its name.
         if std::path::Path::new(AOF_PATH).exists() {
             std::fs::rename(AOF_PATH, prev)?;
-            failpoint("turn-over-moved-aside");
+            if noting_syncs() {
+                note_sync("moved-aside");
+            }
+            sync_dir()?;
         }
         std::fs::rename(TURN_OVER_TMP, AOF_PATH)?;
+        failpoint("turn-over-renamed");
         Ok(MovedAside::ToSync)
     }
 }
@@ -3342,13 +3554,13 @@ pub fn checkpoint_noting(
     let _active = Active;
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let result = checkpoint_inner(store, index_store, at_cut);
+    let result = checkpoint_inner(store, index_store, at_cut, started);
     // With the AOF on, a checkpoint is its rewrite (#149): these were never
     // set.
     if aof_on {
         AOF_LAST_REWRITE_OK.store(result.is_ok(), Ordering::Relaxed);
-        if result.is_ok() {
-            AOF_LAST_REWRITE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if let Ok(times) = &result {
+            *LAST_REWRITE.lock() = Some(*times);
         }
     }
     if result.is_ok() {
@@ -3357,21 +3569,25 @@ pub fn checkpoint_noting(
             log_describes_dataset();
         }
     }
-    result
+    result.map(|_| ())
 }
 
 fn checkpoint_inner(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     at_cut: &mut dyn FnMut(),
-) -> std::io::Result<()> {
+    rewrite_started: std::time::Instant,
+) -> std::io::Result<RewriteTimes> {
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let generation = next_generation();
     failpoint("checkpoint-cutting");
     if aof_on {
         // Before writes are held, and before the log is locked to turn it
         // over: it waits for the disk.
-        prepare_new_log(generation)?;
+        if let Err(e) = prepare_new_log(generation) {
+            put_log_back();
+            return Err(e);
+        }
         // A test holds the checkpoint here to write records the old log has
         // not synced by its turn-over, as a busy server would.
         failpoint("turn-over-prepared");
@@ -3382,7 +3598,9 @@ fn checkpoint_inner(
     let cut = crate::write_gate::cut();
     let started = std::time::Instant::now();
     at_cut();
-    let frozen = crate::snapshot::freeze_dataset_for_disk(store, Some(index_store));
+    let capturing = std::time::Instant::now();
+    let frozen = crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref());
+    let captured = std::time::Instant::now();
     let turn_over = match (&frozen, aof_on) {
         (Ok(_), true) => {
             // The new log goes on from the dataset captured: cleared here,
@@ -3393,15 +3611,21 @@ fn checkpoint_inner(
         }
         _ => None,
     };
+    // Only the first part of the handoff holds writes. The returned
+    // closure finishes syncing the log after the gate opens.
+    let handoff = captured.elapsed();
+    let exclusive = cut.is_some();
     drop(cut);
     let held = started.elapsed();
-    let frozen = match frozen {
+    let mut frozen = match frozen {
         Ok(frozen) => frozen,
         Err(e) => {
             // Nothing turned over to the log prepared for it, which holds
-            // only its header: removed, so that a capture that failed (a
-            // spill write, #825) leaves nothing in the directory.
+            // only its header: the log takes its name back, and the new one
+            // is removed, so that a capture that failed (a spill write, #825)
+            // leaves nothing in the directory.
             if aof_on {
+                put_log_back();
                 let _ = remove_if_there(TURN_OVER_TMP);
             }
             return Err(e);
@@ -3410,6 +3634,9 @@ fn checkpoint_inner(
     if let Some(turned) = turn_over
         && let Err(e) = turned()
     {
+        // Refused before the new log took the log's name (records before
+        // the mark not written): the log takes its name back.
+        put_log_back();
         LOG_SUPERSEDED.store(true, Ordering::Relaxed);
         return Err(e);
     }
@@ -3421,6 +3648,8 @@ fn checkpoint_inner(
         );
     }
 
+    let workers = frozen.worker_times.len();
+    let (worker_median, worker_max) = worker_times(&mut frozen.worker_times);
     let tmp_path = temp_dump_name();
     let written = frozen
         .write_file(&tmp_path)
@@ -3455,7 +3684,15 @@ fn checkpoint_inner(
         dump_saved_without_log();
     }
     failpoint("checkpoint-finished");
-    Ok(())
+    Ok(RewriteTimes {
+        total: rewrite_started.elapsed(),
+        gate: exclusive.then_some(held),
+        capture: captured.duration_since(capturing),
+        handoff,
+        workers,
+        worker_median,
+        worker_max,
+    })
 }
 
 /// The length of a file and a hash of its first and last 64 KiB: enough to
@@ -4536,17 +4773,22 @@ pub fn replay_aof(
         commands.truncate(multi);
     }
     let live = live_after_flushes(&commands);
+    let flushes_all = commands.iter().any(|c| {
+        c.first()
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
+    });
+    // What was loaded before a `FLUSHALL` is gone with it, and the rules of
+    // its time series with it: the rest are the log's, linked as they are
+    // replayed.
+    if flushes_all {
+        crate::snapshot::note_dataset_links(crate::snapshot::TsLinks::AsWritten);
+    }
 
     // A `FLUSHALL` in the tail discards the image along with everything else
     // before it, so loading it would be pure cost. `live_after_flushes` has
     // already dropped the records on the same side of that line.
     let image = match image {
-        Some(_)
-            if commands.iter().any(|c| {
-                c.first()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
-            }) =>
-        {
+        Some(_) if flushes_all => {
             log_info!("AOF preamble skipped — a FLUSHALL later in the log discards it anyway");
             None
         }
@@ -4564,10 +4806,14 @@ pub fn replay_aof(
             expiries,
             functions,
             document_orders,
+            ts_links,
+            blessed,
         } = loaded;
+        crate::snapshot::note_image_links(ts_links);
         crate::vector::restore_dictionaries(index_store, dictionaries);
         stats.preamble_keys = crate::snapshot::restore_into_store(dbs, store) as u64;
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         // Schemas and graphs travel inside the image, so the replay never has
         // to re-execute an `FT.CREATE` or rebuild a graph it already has.
         crate::vector::register_index_schemas(index_store, &index_schemas, &hnsw_graphs);
@@ -4705,6 +4951,9 @@ pub fn recover_local(
     // though the expiry threads are running already.
     let _hold = crate::expiry::hold();
     let _loading = crate::expiry::Loading::start();
+    // Each image loaded below says whether its compaction rules are kept as
+    // 1.1 kept them (`snapshot::note_image_links`), once it is read whole.
+    crate::snapshot::note_dataset_links(crate::snapshot::TsLinks::AsWritten);
     let mut recovery = LocalRecovery {
         index_names: Vec::new(),
         hnsw_loaded: false,
@@ -4764,7 +5013,10 @@ pub fn recover_local(
                     expiries,
                     functions,
                     document_orders,
+                    ts_links,
+                    blessed,
                 } = loaded;
+                crate::snapshot::note_image_links(ts_links);
                 if let Err(e) = crate::snapshot::restore_functions(functions) {
                     fatal_persistence(&format!("dump.kdb cannot be loaded: {e}"));
                 }
@@ -4772,6 +5024,7 @@ pub fn recover_local(
                 if !dbs.is_empty() {
                     let total = crate::snapshot::restore_into_store(dbs, store);
                     let with_ttl = crate::snapshot::restore_expiries_into_store(expiries, store);
+                    crate::snapshot::restore_blessed_into_store(blessed, store);
                     log_info!("Loaded {total} keys from snapshot ({with_ttl} with a TTL)");
                     dump_loaded = true;
                 }
@@ -4793,13 +5046,16 @@ pub fn recover_local(
         }
     } else if rdb_path.exists() {
         log_info!("Found dump.rdb — loading Redis RDB snapshot");
-        match crate::snapshot::load_redis_rdb_with_expiry("dump.rdb") {
-            Ok((dbs, expiries, functions)) if !dbs.is_empty() => {
+        let loaded = std::fs::File::open("dump.rdb")
+            .and_then(|file| crate::snapshot::load_redis_rdb_marked(std::io::BufReader::new(file)));
+        match loaded {
+            Ok(((dbs, expiries, functions), blessed)) if !dbs.is_empty() => {
                 if let Err(e) = crate::snapshot::restore_functions(functions) {
                     fatal_persistence(&format!("dump.rdb cannot be loaded: {e}"));
                 }
                 let total = crate::snapshot::restore_into_store(dbs, store);
                 let with_ttl = crate::snapshot::restore_expiries_into_store(expiries, store);
+                crate::snapshot::restore_blessed_into_store(blessed, store);
                 log_info!("Loaded {total} keys from snapshot ({with_ttl} with a TTL)");
                 dump_loaded = true;
             }
@@ -4970,20 +5226,24 @@ pub fn recover_local(
         }
         // A delta written on top of a *later* dump than the one here: the two
         // files are not from the same moment — copied separately, with a save
-        // in between. What was written between the two dumps is in neither.
+        // in between, or the new log of a checkpoint without the old log it
+        // goes on from. What was written before the log was started is in
+        // neither. With no save number on disk and no dump either (no
+        // checkpoint has finished in this data directory), a log on save
+        // number 1 or later is the new log of a checkpoint too: refused the
+        // same. With a dump and no save number, it is replayed on the dump:
+        // a dump and a log copied without `dump.kdb.gen` (a restore keeps
+        // these two files only) are a pair nothing on disk can tell apart.
+        let a_dump = std::path::Path::new("dump.kdb").exists() || rdb_path.exists();
         if let (Some(aof_generation), dump_generation) =
             (aof_delta_generation(&buf), read_generation())
             && !resumed_checkpoint
             && !left_out
             && added.is_none()
-            && dump_generation > 0
             && aof_generation > dump_generation
+            && (dump_generation > 0 || !a_dump)
         {
-            fatal_persistence(&format!(
-                "{AOF_PATH} continues from save number {aof_generation}, but dump.kdb is save \
-                 number {dump_generation}: the two files do not belong together, and the writes \
-                 made between those saves are in neither"
-            ));
+            refuse_log_after_another_save(&buf, aof_generation, dump_generation);
         }
         if !left_out && !resumed_checkpoint && added.is_none() {
             match on_disk.age_of(AOF_PATH) {
@@ -5150,7 +5410,9 @@ fn preload(
         .is_ok_and(|magic| crate::snapshot::is_rdb_header(&magic));
     let mut index_names = Vec::new();
     let keys = if is_redis_rdb {
-        let (dbs, expiries, functions) = crate::snapshot::load_redis_rdb_with_expiry(&base_str)?;
+        let ((dbs, expiries, functions), blessed) = crate::snapshot::load_redis_rdb_marked(
+            std::io::BufReader::new(std::fs::File::open(&base)?),
+        )?;
         // A Dragonfly file with no keys at all is what the summary file of a
         // snapshot in Dragonfly's own format is, renamed; up to Dragonfly
         // 1.31 nothing else tells them apart. Either way there is nothing to
@@ -5168,6 +5430,7 @@ fn preload(
         crate::snapshot::restore_functions(functions)?;
         let keys = crate::snapshot::restore_into_store(dbs, store);
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         keys
     } else {
         let crate::snapshot::LoadedSnapshot {
@@ -5178,11 +5441,15 @@ fn preload(
             expiries,
             functions,
             document_orders,
+            ts_links,
+            blessed,
         } = crate::snapshot::load_snapshot(&base_str)?;
+        crate::snapshot::note_image_links(ts_links);
         crate::snapshot::restore_functions(functions)?;
         crate::vector::restore_dictionaries(index_store, dictionaries);
         let keys = crate::snapshot::restore_into_store(dbs, store);
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         crate::vector::register_index_schemas(index_store, &index_schemas, &hnsw_graphs);
         crate::vector::restore_document_orders(index_store, document_orders);
         index_names = index_schemas.into_iter().map(|s| s.name).collect();

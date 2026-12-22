@@ -174,18 +174,29 @@ pub fn watched_keys(store: &Store, db: usize) -> Vec<crate::store::Key> {
         .collect()
 }
 
-/// Look at `key` and, if it is a hash with field TTLs, [`track`] it. For the
-/// commands that put such a hash under a key: the field-TTL commands
-/// themselves, and `RENAME`, `COPY`, `RESTORE`, `MOVE`.
+/// The earliest deadline of a hash field or set member of `value`, if it is
+/// a hash or a set with such deadlines.
+pub fn earliest_of(value: ValueRef<'_>) -> Option<FieldDeadline> {
+    match value {
+        ValueRef::HashEx(hash) => hash.read().expiries.values().min().copied(),
+        ValueRef::SetEx(set) => set.read().earliest(),
+        _ => None,
+    }
+}
+
+/// Look at `key` and, if it is a hash with field TTLs or a set with member
+/// TTLs, [`track`] it. For the commands that put such a value under a key:
+/// the TTL commands themselves, and `RENAME`, `COPY`, `RESTORE`, `MOVE`,
+/// `SMOVE` and the `*STORE` commands of sets.
 pub fn track_key(store: &Store, db: usize, key: &(impl AsRef<[u8]> + ?Sized)) {
     let key = key.as_ref();
     let Some(db_ref) = store.get(db) else {
         return;
     };
-    let earliest = match crate::store::get_shard(db_ref, key).read().get(key) {
-        Some(ValueRef::HashEx(hash)) => hash.read().expiries.values().min().copied(),
-        _ => None,
-    };
+    let earliest = crate::store::get_shard(db_ref, key)
+        .read()
+        .get(key)
+        .and_then(earliest_of);
     if let Some(at) = earliest {
         track(store, db, key, at);
     }
@@ -199,14 +210,8 @@ pub fn rescan(store: &Store) {
             let due: Vec<(crate::store::Key, FieldDeadline)> = shard
                 .read()
                 .iter()
-                .filter_map(|(key, value)| match value {
-                    ValueRef::HashEx(hash) => hash
-                        .read()
-                        .expiries
-                        .values()
-                        .min()
-                        .map(|at| (crate::store::Key::new(key), *at)),
-                    _ => None,
+                .filter_map(|(key, value)| {
+                    earliest_of(value).map(|at| (crate::store::Key::new(key), at))
                 })
                 .collect();
             for (key, at) in due {
@@ -313,6 +318,11 @@ fn expire_ordered(
         let mut map = crate::store::get_shard(db_ref, key).write();
         let hash = match map.get(key) {
             Some(ValueRef::HashEx(hash)) => std::sync::Arc::clone(hash),
+            Some(ValueRef::SetEx(set)) => {
+                let set = std::sync::Arc::clone(set);
+                drop(map);
+                return expire_set_ordered(store, db, key, &set, now, told);
+            }
             _ => return (Expired::default(), None),
         };
         let mut inner = hash.write();
@@ -384,6 +394,74 @@ fn expire_ordered(
     drop(taken);
     let expired = Expired {
         fields: fields.len(),
+        key_removed,
+    };
+    (expired, if key_removed { None } else { next })
+}
+
+/// [`expire_ordered`] for a set with member TTLs: the members due at `now`
+/// removed, the set too if that empties it, and their removal propagated as
+/// one `SREM` (the set's `DEL` if it went), with a `sexpired` event, as
+/// Redis 8.12 names it. Sets are in no index.
+fn expire_set_ordered(
+    store: &Store,
+    db: usize,
+    key: &[u8],
+    set: &std::sync::Arc<parking_lot::RwLock<crate::types::SetInner>>,
+    now: FieldDeadline,
+    told: Option<&crate::expiry::Target>,
+) -> (Expired, Option<FieldDeadline>) {
+    let Some(db_ref) = store.get(db) else {
+        return (Expired::default(), None);
+    };
+    let (members, next, taken) = {
+        let mut map = crate::store::get_shard(db_ref, key).write();
+        // The very set looked at: anything else under the key since is
+        // another value, whose members this did not look at.
+        match map.get(key) {
+            Some(ValueRef::SetEx(now_there)) if std::sync::Arc::ptr_eq(now_there, set) => {}
+            _ => return (Expired::default(), None),
+        }
+        let mut inner = set.write();
+        let members = inner.due_members(now);
+        for member in &members {
+            inner.remove(member);
+        }
+        crate::member_set::after_write_ex(set, &mut inner);
+        let next = inner.earliest();
+        let emptied = !members.is_empty() && inner.is_empty();
+        drop(inner);
+        let taken = if emptied { map.remove(key) } else { None };
+        (members, next, taken)
+    };
+    if members.is_empty() {
+        return (Expired::default(), next);
+    }
+    #[cfg(test)]
+    AFTER_REMOVAL.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(key);
+        }
+    });
+    let key_removed = taken.is_some();
+    if let Some(told) = told {
+        if key_removed {
+            told.propagate(db, [key]);
+        } else {
+            told.propagate_members(db, key, members.iter().map(|m| &m[..]));
+        }
+    }
+    if let Some(hub) = crate::keyspace_events::hub_for(store) {
+        use crate::keyspace_events::{KS_GENERIC, KS_SET, notify};
+        notify(&hub, db, KS_SET, "sexpired", key);
+        if key_removed {
+            notify(&hub, db, KS_GENERIC, "del", key);
+        }
+    }
+    // Freed outside the shard's lock.
+    drop(taken);
+    let expired = Expired {
+        fields: members.len(),
         key_removed,
     };
     (expired, if key_removed { None } else { next })
@@ -490,10 +568,10 @@ fn settle_on_replica(
     let again = now.saturating_add(1_000);
     for (db, key) in due {
         let next = store.get(db).and_then(|db_ref| {
-            match crate::store::get_shard(db_ref, &key).read().get(&key) {
-                Some(ValueRef::HashEx(hash)) => hash.read().expiries.values().min().copied(),
-                _ => None,
-            }
+            crate::store::get_shard(db_ref, &key)
+                .read()
+                .get(&key)
+                .and_then(earliest_of)
         });
         settle_watch(id, db, &key, next.map(|at| at.max(again)), now);
     }
@@ -515,6 +593,9 @@ pub fn expire_fields_due_before(store: &Store, index_store: &IndexStore, before:
                 .iter()
                 .filter_map(|(key, value)| match value {
                     ValueRef::HashEx(hash) if hash.read().has_due(cutoff) => {
+                        Some(crate::store::Key::new(key))
+                    }
+                    ValueRef::SetEx(set) if set.read().has_due(cutoff) => {
                         Some(crate::store::Key::new(key))
                     }
                     _ => None,

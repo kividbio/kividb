@@ -3352,29 +3352,38 @@ fn refusal_of(c: &mut Conn) -> String {
     repl_info(c, "replica_last_sync_refusal").unwrap()
 }
 
-/// KeyDB's `EXPIREMEMBER` on a hash field is the field's TTL here. On a set
-/// member, which can't have one, it ends the link, and `INFO replication`
-/// says why; nothing after it is applied. Before, it was an unknown command,
-/// refused while the link stayed up (#452).
+/// KeyDB's `EXPIREMEMBER` on a hash field is the field's TTL here, and on a
+/// set member the member's. On a sorted-set member, which can't have one,
+/// it ends the link, and `INFO replication` says why; nothing after it is
+/// applied (#452).
 #[test]
-fn test_a_replica_of_keydb_applies_field_ttls_and_stops_at_a_set_member_ttl() {
+fn test_a_replica_of_keydb_applies_field_and_set_member_ttls_and_stops_at_a_sorted_set_member_ttl()
+{
     let master = keydb_master(
         keydb_payload(),
         &[
             &["EXPIREMEMBER", "h", "f", "1000"],
             &["SET", "plain", "1"],
             &["EXPIREMEMBER", "s", "m1", "1000"],
+            &["ZADD", "z", "1", "zm"],
+            &["EXPIREMEMBER", "z", "zm", "1000"],
             &["SET", "after", "1"],
         ],
     );
     let node = spawn_server(replica_of(master));
     let mut c = Conn::connect(node);
     let why = refusal_of(&mut c);
-    assert!(why.contains("m1") && why.contains("not a hash"), "{why}");
+    assert!(
+        why.contains("zm") && why.contains("not a hash or a set"),
+        "{why}"
+    );
     assert_eq!(c.cmds(&["GET", "plain"]).as_str(), "1");
     let ttl = c.cmds(&["HTTL", "h", "FIELDS", "1", "f"]);
     let ttl = ttl.as_array()[0].as_int();
     assert!((990..=1000).contains(&ttl), "h f's TTL is {ttl}");
+    let ttl = c.cmds(&["STTL", "s", "MEMBERS", "1", "m1"]);
+    let ttl = ttl.as_array()[0].as_int();
+    assert!((990..=1000).contains(&ttl), "s m1's TTL is {ttl}");
     assert_eq!(c.cmds(&["EXISTS", "after"]).as_int(), 0);
 }
 

@@ -19,6 +19,9 @@
 #   G  swap back to kividb V3
 #   H  stop and disable the unit, swap to kividb-full: it stays so
 #   I  swap to kividb, FUNCTION FLUSH, swap back: the library is gone
+#   J  stop the unit, remove kividb and install it again (and, with apt,
+#      purge it and install it again): running and enabled; the same with
+#      the unit running
 set -euo pipefail
 
 family="$1"
@@ -162,6 +165,43 @@ check full "$V3"
 resp FUNCTION LIST | grep -qx '[*]0' || fail "FUNCTION LIST: $(resp FUNCTION LIST | tr '\n' ' ')"
 ok "kividb-full has no libraries after the flush on kividb"
 check_data a k1 k2 k3
+
+# ── J ────────────────────────────────────────────────────────────────────
+step "J: removed and installed again, with no reboot between"
+swap_to kividb
+check default "$V3"
+remove_pkg() { # remove_pkg NAME [purge]
+    if [ "$family" = deb ]; then
+        "${APT_PLAIN[@]}" "${2:-remove}" "$1" </dev/null
+    else
+        dnf -y -q remove "$1"
+    fi
+}
+# dnf takes an edited config aside (kividb.conf.rpmsave) when it removes the
+# package: the new one has no password.
+if [ "$family" = rpm ]; then AUTH=""; fi
+systemctl stop kividb
+remove_pkg kividb
+[ -z "$(installed_version kividb)" ] || fail "kividb is still installed after the removal"
+install_pkg kividb
+check default "$V3"
+ok "stopped, removed, installed again: running and enabled"
+# A package removed while it runs comes back running, too.
+remove_pkg kividb
+install_pkg kividb
+check default "$V3"
+ok "running, removed, installed again: running and enabled"
+if [ "$family" = deb ]; then check_data a k1 k2 k3; fi
+if [ "$family" = deb ]; then
+    # Purged, the config goes with it: the new one has no password.
+    systemctl stop kividb
+    remove_pkg kividb purge
+    [ ! -e "$CONF" ] || fail "the purge left $CONF"
+    AUTH=""
+    install_pkg kividb
+    check default "$V3"
+    ok "stopped, purged, installed again: running and enabled"
+fi
 
 echo
 echo "PASSED"

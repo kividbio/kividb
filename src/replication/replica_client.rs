@@ -144,9 +144,39 @@ impl ReplicaStarter {
     /// with neither the tokio workers nor the io_uring ones, and can be
     /// started from places that have no runtime at all.
     pub fn start(&self, host: String, port: u16) {
-        let generation = self.repl_state.begin_replication_epoch();
+        let commit = self.repl_state.dataset_commit.lock();
+        self.start_holding(commit, host, port);
+    }
+
+    /// [`Self::start`] for `REPLICAOF host port`. Inside a write of this
+    /// thread (`EXEC`) the epoch is claimed only if `dataset_commit` is free
+    /// within a moment (`ReplState::dataset_commit_for_command`): a full
+    /// sync putting a dataset in place holds it while it cuts through the
+    /// write gate, and that cut waits for this write to end. `Err` then,
+    /// nothing changed.
+    pub fn start_from_command(&self, host: String, port: u16) -> Result<(), String> {
+        let commit = self.repl_state.dataset_commit_for_command()?;
+        self.start_holding(commit, host, port);
+        Ok(())
+    }
+
+    /// [`Self::start`] with `dataset_commit` already held by the caller
+    /// (`commit`, from `ReplState::dataset_commit_for_command`). Held until
+    /// the node follows `host:port` (`ReplState::is_already_following`):
+    /// the bus, which starts a session when the cluster view names a master
+    /// this node does not follow, looks again under it. Taken before the
+    /// write gate is cut (`become_slave` cuts it on a master), as a full
+    /// sync takes them.
+    pub fn start_holding(&self, commit: parking_lot::MutexGuard<'_, ()>, host: String, port: u16) {
+        let generation = self.repl_state.begin_replication_epoch_holding(&commit);
+        crate::aof::failpoint("replica-start");
         self.repl_state.set_master_addr(&host, port);
         self.repl_state.become_slave();
+        drop(commit);
+        self.start_from(generation, host, port);
+    }
+
+    fn start_from(&self, generation: u64, host: String, port: u16) {
         self.repl_state.set_link_state(LinkState::Connect);
         // As Redis ends them: a client blocked on a master waits for what
         // only a master is written (#591). Counted first: a command that
@@ -1235,6 +1265,7 @@ async fn run_replication_session(
         if let Some(why) = repl_state.cluster_promoting() {
             return Err(SessionError::TakingOver(why.to_string()));
         }
+        crate::aof::failpoint("full-sync-commit");
         let local_keys = count_keys(store);
         let is_kdb = crate::snapshot::blocks::is_kdb(&rdb_bytes);
         if crate::snapshot::blocks::is_compressed(&rdb_bytes) {
@@ -1269,6 +1300,7 @@ async fn run_replication_session(
                 // any stream until the new one is in.
                 repl_state.set_resync_point(None);
                 syncing = SyncInProgress::begin(repl_state);
+                repl_state.dataset_replacing.store(true, Ordering::SeqCst);
                 {
                     let _cut = crate::write_gate::cut();
                     let empty = store::new_store(config.databases);
@@ -1322,6 +1354,10 @@ async fn run_replication_session(
             let _cut = crate::write_gate::cut();
             touch_watches_of_replaced(store, &staged.store);
             store::swap_kv_with_staging(store, &staged.store);
+            // Its links are the master's: with rules kept as 1.1 kept them,
+            // this node links them if it is promoted, and writes no image
+            // that says they are as written.
+            crate::snapshot::note_dataset_links(staged.ts_links);
             // The open log is of the dataset this replaced (#350).
             crate::aof::log_superseded();
             index_store.write().clear();
@@ -1340,6 +1376,7 @@ async fn run_replication_session(
         repl_state
             .full_sync_unfinished
             .store(false, Ordering::SeqCst);
+        repl_state.dataset_replacing.store(false, Ordering::SeqCst);
         // The hashes with field TTLs are the ones just received.
         crate::field_expiry::rescan(store);
         *repl_state.last_sync_refusal.write() = None;
@@ -1808,6 +1845,9 @@ async fn run_replication_session(
                                 // The rest, on a turn with the gate.
                                 break;
                             }
+                            // Redis 8.12's `BITROAROP` takes the gate as
+                            // the `BITOP` it is applied as.
+                            let cmd = crate::replication::redis_internal::translate(cmd);
                             // One that takes the gate alone: on the next
                             // turn, alone, unless this is that turn; which
                             // goes on as long as the commands want it alone,
@@ -2145,6 +2185,9 @@ struct StagedSync {
     functions: Option<Vec<u8>>,
     keys: usize,
     keys_with_ttl: usize,
+    /// Whether the image's compaction rules are kept as 1.1 kept them
+    /// (`LoadedSnapshot::ts_links`).
+    ts_links: crate::snapshot::TsLinks,
 }
 
 /// The refusal of a KDB full-sync payload, for `e`. One read whole and
@@ -2186,12 +2229,18 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
     let _loading = crate::expiry::Loading::start();
 
     let is_kividb = crate::snapshot::blocks::is_kdb(payload);
+    // What a KDB image says of its links; a Redis RDB has no compaction rules.
+    let mut ts_links = crate::snapshot::TsLinks::AsWritten;
+    // The keys kept out of eviction (`BLESS`), by database.
+    let blessed;
     let (dbs, expiries, index_schemas, dictionaries, functions, document_orders) = if is_kividb {
         let loaded = crate::snapshot::load_snapshot_bytes(payload).map_err(|e| {
             payload_refusal(e, |e| {
                 format!("full-sync payload is not a valid KDB image: {e}")
             })
         })?;
+        ts_links = loaded.ts_links;
+        blessed = loaded.blessed;
         (
             loaded.dbs,
             loaded.expiries,
@@ -2201,8 +2250,8 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
             loaded.document_orders,
         )
     } else {
-        let (dbs, expiries, functions) =
-            crate::snapshot::load_redis_rdb_from(payload).map_err(|e| {
+        let ((dbs, expiries, functions), marked) = crate::snapshot::load_redis_rdb_marked(payload)
+            .map_err(|e| {
                 let what = format!("full-sync payload is not a valid RDB: {e}");
                 // Refused for what it holds (it would be refused again), not
                 // cut short or corrupt: see `SessionError::Unfollowable`.
@@ -2219,11 +2268,13 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
                     None => SessionError::Link(what),
                 }
             })?;
+        blessed = marked;
         (dbs, expiries, Vec::new(), Vec::new(), functions, Vec::new())
     };
 
     let keys = crate::snapshot::restore_into_store(dbs, &staging_store);
     let keys_with_ttl = crate::snapshot::restore_expiries_into_store(expiries, &staging_store);
+    crate::snapshot::restore_blessed_into_store(blessed, &staging_store);
     Ok(StagedSync {
         store: staging_store,
         index_schemas,
@@ -2232,6 +2283,7 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
         functions,
         keys,
         keys_with_ttl,
+        ts_links,
     })
 }
 
@@ -2839,18 +2891,25 @@ impl ReplicationApplyEnv {
         peer_addr: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::replication::keydb::{self, Translated};
+        // Redis 8.12's bitmap commands no client sends: as string ones.
+        let cmd = crate::replication::redis_internal::translate_owned(cmd);
         // What KeyDB sends that Redis does not: member TTLs (`EXPIREMEMBER`),
-        // applied as hash-field TTLs, and `RREPLAY`, refused. Any other
-        // command is applied as it is, with nothing done first.
+        // applied as hash-field TTLs, or set-member TTLs on a set, and
+        // `RREPLAY`, refused. Any other command is applied as it is, with
+        // nothing done first.
         let (cmd, member_ttl) = if keydb::is_keydb_command(&cmd) {
             match keydb::translate(cmd)? {
                 Translated::AsIs(cmd) => (cmd, None),
-                Translated::MemberTtl { command, what } => (command, Some(what)),
+                Translated::MemberTtl {
+                    command,
+                    set_command,
+                    what,
+                } => (command, Some((set_command, what))),
             }
         } else {
             (cmd, None)
         };
-        let out = self.execute_applied(
+        let mut out = self.execute_applied(
             cmd,
             store,
             repl_state,
@@ -2864,10 +2923,26 @@ impl ReplicationApplyEnv {
             watch_registry,
             peer_addr,
         );
-        if let Some(what) = member_ttl
+        if let Some((set_command, what)) = member_ttl
             && out.starts_with(b"-WRONGTYPE")
         {
-            return Err(Box::new(keydb::Unfollowable(what)));
+            out = self.execute_applied(
+                set_command,
+                store,
+                repl_state,
+                index_store,
+                dict_store,
+                wait_table,
+                ts_index,
+                config,
+                compaction_tx,
+                selected_db,
+                watch_registry,
+                peer_addr,
+            );
+            if out.starts_with(b"-WRONGTYPE") {
+                return Err(Box::new(keydb::Unfollowable(what)));
+            }
         }
         if !out.is_empty() && out[0] == b'-' {
             let tail = out.len().min(512);
@@ -3276,55 +3351,20 @@ where
         }
     }
     let full = frames.len() > 1;
-    // Written here, as the io_uring loop writes them, not queued for the
-    // writer task: the forwarder starts once the payload is written, so the
-    // writes made meanwhile wait in the replica's own queue, which is not
-    // counted against `maxmemory`, rather than in the writer's behind the
-    // payload, which was; and the payload is let go of once it is written.
-    // Nothing is queued for the writer task before these.
-    //
-    // Raced against the replica going silent or being let go of: one that
-    // stops reading during its full sync is let go of once its queue passes
-    // its limit, and the write is given up then, rather than waited on for
-    // good with its queue and the payload held (#542).
-    let sent = {
-        use tokio::io::AsyncWriteExt;
-        let mut out = writer.lock().await;
-        let write_frames = async {
-            for frame in frames {
-                crate::stats::TOTAL_NET_OUTPUT_BYTES
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                if out.write_all(&frame).await.is_err() {
-                    return false;
-                }
-            }
-            true
-        };
-        tokio::select! {
-            sent = write_frames => sent,
-            _ = repl_state.replica_timed_out(replica_id) => {
-                log_warn!("Replication: replica {endpoint} let go of during its full sync");
-                false
-            }
-        }
+    // A full sync's payload is ready: from here the replica is timed out on
+    // its taking it (`ReplState::replica_timed_out`).
+    let sync_progress = if full {
+        repl_state.replica(replica_id)
+    } else {
+        None
     };
-    if !sent {
-        rollback_hub(&hub_tx, replica_id);
-        drop(rdb_enqueued_tx);
-        forward_task.abort();
-        return Ok(());
-    }
-    drop(payload_not_counted);
-
-    let _ = rdb_enqueued_tx.send(());
-    if full {
-        log_info!("Replication: Sent full RDB to replica; streaming queued writes from hub");
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_progress();
     }
 
-    // ── 4. NEW: spawn ACK reader ─────────────────────────────────────────
-    // The replica sends REPLCONF ACK <offset> every second.
+    // ── 4. The ACK reader, started before the payload is written, so that a
+    // replica that closes its side during its full sync is let go of at once.
+    // The replica sends REPLCONF ACK <offset> every second once it streams.
     // We must drain the socket or the kernel buffer fills and TCP stalls.
     let hub_tx_ack = hub_tx.clone();
     let mut ack_reader_task = tokio::spawn(async move {
@@ -3363,6 +3403,79 @@ where
             }
         }
     });
+
+    // Written here, as the io_uring loop writes them, not queued for the
+    // writer task: the forwarder starts once the payload is written, so the
+    // writes made meanwhile wait in the replica's own queue, which is not
+    // counted against `maxmemory`, rather than in the writer's behind the
+    // payload, which was; and the payload is let go of once it is written.
+    // Nothing is queued for the writer task before these.
+    //
+    // Raced against the replica going silent, being let go of, or closing its
+    // side. One that takes no part of the payload for `repl-timeout`, or
+    // that stops reading and whose queue passes its limit (#542), is let go
+    // of then, and the payload and its queue with it: the payload is written
+    // in parts of at most `SYNC_WRITE_MAX` bytes, each part the replica takes
+    // noted (`ReplicaProgress::note_sync_progress`).
+    let sent = {
+        use tokio::io::AsyncWriteExt;
+        let mut out = writer.lock().await;
+        let progress = sync_progress.as_deref();
+        let write_frames = async {
+            for frame in frames {
+                let mut at = 0;
+                while at < frame.len() {
+                    let end = frame.len().min(at + crate::replication::SYNC_WRITE_MAX);
+                    let n = match out.write(&frame[at..end]).await {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => n,
+                    };
+                    at += n;
+                    crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                    crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    if let Some(progress) = progress {
+                        progress.note_sync_progress();
+                    }
+                }
+            }
+            true
+        };
+        tokio::select! {
+            sent = write_frames => sent,
+            silent = repl_state.replica_timed_out(replica_id) => {
+                if silent {
+                    log_warn!(
+                        "Replication: disconnecting replica {endpoint}: it took no part of its full sync for {} s (repl-timeout)",
+                        repl_state.repl_timeout().as_secs()
+                    );
+                } else {
+                    log_warn!("Replication: replica {endpoint} let go of during its full sync");
+                }
+                false
+            }
+            _ = &mut ack_reader_task => {
+                log_warn!("Replication: replica {endpoint} closed its connection before its sync was sent");
+                false
+            }
+        }
+    };
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_written();
+    }
+    if !sent {
+        rollback_hub(&hub_tx, replica_id);
+        drop(rdb_enqueued_tx);
+        forward_task.abort();
+        ack_reader_task.abort();
+        return Ok(());
+    }
+    drop(payload_not_counted);
+
+    let _ = rdb_enqueued_tx.send(());
+    if full {
+        log_info!("Replication: Sent full RDB to replica; streaming queued writes from hub");
+    }
 
     // ── 5. Wait for write_task (replica disconnect closes resp_tx), or for
     // `forward_task` to end on its own — which also happens when the hub evicts us
@@ -3825,11 +3938,13 @@ mod full_sync_guard_tests {
 
     /// A Redis payload refused for what it holds is unfollowable: tried
     /// again later and later, its reason shown, as KeyDB's and Dragonfly's
-    /// are. Before, the refusals of Redis's own content (module values and
-    /// data, opcodes 0xF2/0xF3/0xF6, an unknown type) were link errors,
-    /// retried every second, each a full sync on the master (#483). A wrong
-    /// checksum says the payload was damaged on the way: a link error, as
-    /// before, whatever the reading made of it.
+    /// are, not retried every second, each a full sync on the master
+    /// (#483): module values and data, opcodes 0xF3/0xF6, a type no Redis
+    /// writes, Redis 8.12's types and opcodes in data of an RDB version
+    /// before them, and a dataset whose 8.12 bitmaps and template hashes
+    /// take more room here than the load is allowed. A wrong checksum says
+    /// the payload was damaged on the way: a link error, whatever the
+    /// reading made of it.
     #[test]
     fn a_redis_payload_refused_for_what_it_holds_is_unfollowable() {
         let with_checksum = |body: &[u8], sum: Option<u64>| {
@@ -3850,18 +3965,36 @@ mod full_sync_guard_tests {
                 Err(super::SessionError::Link(_))
             )
         };
-        // A key of RDB type 30, which no Redis writes yet.
-        let mut unknown_type = b"REDIS0012\xfe\x00".to_vec();
-        unknown_type.extend_from_slice(&[30, 1, b'k', 0, 0xff]);
-        // A hash template (opcode 0xF2).
-        let template = b"REDIS0012\xfe\x00\xf2\x00\xff".to_vec();
-        for body in [&unknown_type, &template] {
-            assert!(unfollowable(&with_checksum(body, None)), "{body:?}");
-            // No checksum (`rdbchecksum no`): refused by what it is.
-            assert!(unfollowable(&with_checksum(body, Some(0))), "{body:?}");
-            // A wrong one: damaged on the way.
-            assert!(link(&with_checksum(body, Some(12345))), "{body:?}");
+        // A key of RDB type 37, which no Redis writes.
+        let mut unknown_type = b"REDIS0017\xfe\x00".to_vec();
+        unknown_type.extend_from_slice(&[37, 1, b'k', 0, 0xff]);
+        // Redis 8.12's types and opcodes in data of RDB 12, before them: a
+        // bitmap (type 33) and a hash template (opcode 0xF2).
+        let mut old_bitmap = b"REDIS0012\xfe\x00".to_vec();
+        old_bitmap.extend_from_slice(&[33, 1, b'k', 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff]);
+        let old_template = b"REDIS0012\xfe\x00\xf2\x00\xff".to_vec();
+        // Redis 8.12: a template with a 100-byte name, named by three
+        // hashes, under a bound of 250 bytes.
+        let mut expands = b"REDIS0017\xfe\x00\xf2\x01\x01\x40\x64".to_vec();
+        expands.extend_from_slice(&[b'n'; 100]);
+        for key in *b"abc" {
+            expands.extend_from_slice(&[32, 1, key, 1, 1, b'v']);
         }
+        expands.push(0xff);
+        let bodies = [&unknown_type, &old_bitmap, &old_template, &expands];
+        crate::snapshot::with_expansion_limit(250, || {
+            for body in bodies {
+                assert!(unfollowable(&with_checksum(body, None)), "{body:?}");
+                // No checksum (`rdbchecksum no`): refused by what it is.
+                assert!(unfollowable(&with_checksum(body, Some(0))), "{body:?}");
+                // A wrong one: damaged on the way.
+                assert!(link(&with_checksum(body, Some(12345))), "{body:?}");
+            }
+        });
+        // The same three hashes with room for them load.
+        crate::snapshot::with_expansion_limit(300, || {
+            assert!(load_full_sync_payload(&with_checksum(&expands, None), 16).is_ok());
+        });
         // A payload cut short: no checksum to vouch for it, and nothing
         // refused for what it is.
         assert!(link(b"REDIS0012\xfe\x00\x00\x01k"));

@@ -1,0 +1,5 @@
+== client (profiling)
+CPU(s):                                  16
+Model name:                              Neoverse-N1
+7.0.0-1017-azure
+memtier_benchmark v=2.6.1 sha=f2cd8d1b:0 bits=64 libevent=2.1.12-stable openssl=OpenSSL 3.0.13 30 Jan 2024 prometheus=yes

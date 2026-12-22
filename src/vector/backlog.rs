@@ -330,9 +330,12 @@ pub(super) fn write_one(
     doc: u32,
 ) {
     // The first vector makes the slots (and sets the dimension).
-    let here = index.slots().is_none_or(|s| s.dim() != vector.len())
-        || index.live_count.load(Relaxed) < HERE_BELOW
-        || helpers() == 0;
+    let first_or_small = index.slots().is_none_or(|s| s.dim() != vector.len())
+        || index.live_count.load(Relaxed) < HERE_BELOW;
+    if !first_or_small && helpers() == 0 && link_after_alone(index, key, &vector, metric, doc) {
+        return;
+    }
+    let here = first_or_small || helpers() == 0;
     if here {
         let _key = index.backlog.lock_key(key);
         let seen = index.backlog.ticket(key);
@@ -363,6 +366,48 @@ pub(super) fn write_one(
     });
     drop(jobs);
     POOL.ready.notify_one();
+}
+
+/// With no helper, a write made while its thread holds the command gate
+/// alone (an `EXEC`'s `HSET`): its vector waits in the backlog, where every
+/// search measures it from now on, and this thread links it as soon as the
+/// gate is open again, before the command replies
+/// (`command_gate::after_alone`). A link made in the write would keep every
+/// other thread at the gate for as long as it takes (a search of the graph,
+/// some hundreds of distances), and with them every search. A full backlog
+/// has the write link its vector itself, here and now. False where nothing
+/// was done: the caller links the vector as any write without a helper does.
+fn link_after_alone(
+    index: &Arc<HnswIndex>,
+    key: &str,
+    vector: &Arc<[f32]>,
+    metric: &DistanceMetric,
+    doc: u32,
+) -> bool {
+    if !crate::command_gate::opens_then_runs() {
+        return false;
+    }
+    let graph = Arc::downgrade(index);
+    let job_metric = metric.clone();
+    let job_key: Arc<str> = Arc::from(key);
+    let (ticket, waiting, job) = index.backlog.put(key, Arc::clone(vector), doc);
+    if job.is_some() {
+        // No helper takes a job: this write links its own.
+        index.backlog.unqueue(key, ticket);
+    }
+    if waiting > limit(vector.len()) {
+        link_own(index, key, ticket, metric);
+        return true;
+    }
+    let left = crate::command_gate::after_alone(move || {
+        if let Some(index) = graph.upgrade() {
+            link_own(&index, &job_key, ticket, &job_metric);
+        }
+    });
+    if let Some(work) = left {
+        work();
+    }
+    true
 }
 
 /// A vector set's write of `vector` (as the graph stores it) for `key`,
@@ -618,7 +663,7 @@ pub const AUTO_FROM_CPUS: usize = 8;
 /// `search-index-threads auto`: no helper under a CPU quota or with fewer
 /// than [`AUTO_FROM_CPUS`] CPUs, otherwise (CPUs - 2) / 2, at least one.
 ///
-/// The helpers run beside the workers, which are half the CPUs, and
+/// The helpers run beside the workers, which are most of the CPUs, and
 /// take CPU time they would otherwise have: serving latency is what `auto`
 /// keeps. Under a quota (a container's `--cpus`, a Kubernetes CPU limit)
 /// `SCHED_IDLE` keeps them off busy CPUs but not off the quota: with idle
@@ -1335,6 +1380,35 @@ mod tests {
         assert_eq!(got.len(), 1);
     }
 
+    /// Measuring every vector (`nearest_shown`'s fallback, for a KNN whose
+    /// graph hits are left out) measures each key's waiting vector in place
+    /// of the graph's, and a key that only waits.
+    #[test]
+    fn every_vector_measured_takes_the_waiting_ones() {
+        use crate::commands::vector::FilteredKnn;
+        let g = graph(600, 8);
+        let metric = DistanceMetric::L2;
+        let far = vec![100.0; 8];
+        let q = vector(8, 777_777);
+        g.backlog.put("k5", far.clone().into(), 0);
+        g.backlog.put("new", q.clone().into(), 0);
+        let live = crate::vector::LiveIndex::Hnsw(Arc::clone(&g));
+
+        let mut scorer = FilteredKnn::new(&live, &q, usize::MAX, &metric);
+        assert!(!scorer.offer_every(None));
+        let got = scorer.nearest();
+        assert_eq!(got.len(), 601, "each key once");
+        assert_eq!(got[0].key, "new");
+        assert_eq!(got[0].score, 0.0);
+        assert_eq!(got.last().unwrap().key, "k5", "k5 measured as it waits");
+
+        let mut scorer = FilteredKnn::new(&live, &far, 1, &metric);
+        assert!(!scorer.offer_every(None));
+        let got = scorer.nearest();
+        assert_eq!(got[0].key, "k5");
+        assert_eq!(got[0].score, 0.0);
+    }
+
     #[test]
     fn a_stale_ticket_is_not_linked_and_the_latest_is() {
         let g = graph(50, 4);
@@ -1352,6 +1426,29 @@ mod tests {
         let id = g.key_to_id.read()["x"];
         let nodes = g.nodes.read();
         assert_eq!(g.vector_of(&nodes, id, "x").unwrap(), &[0.0, 0.0, 0.0, 9.0]);
+    }
+
+    /// A write made while the command gate is held alone waits in the
+    /// backlog, found by a search, until the gate opens; then it is linked,
+    /// before the guard's drop returns. Outside such a hold nothing is left.
+    #[test]
+    fn a_write_inside_the_gate_held_alone_is_linked_once_it_opens() {
+        let g = graph(50, 4);
+        let metric = DistanceMetric::L2;
+        let v: Arc<[f32]> = vec![7.0, 7.0, 7.0, 7.0].into();
+        assert!(!link_after_alone(&g, "z", &v, &metric, 0));
+        assert!(g.backlog.is_empty());
+        let alone = crate::command_gate::enter_alone();
+        assert!(link_after_alone(&g, "z", &v, &metric, 0));
+        assert!(g.backlog.holds("z"));
+        assert!(!g.key_to_id.read().contains_key("z"));
+        let got = knn_hnsw(&g, &v, 1, 64, &metric);
+        assert_eq!(got[0].key, "z");
+        drop(alone);
+        assert!(g.backlog.is_empty());
+        let id = g.key_to_id.read()["z"];
+        let nodes = g.nodes.read();
+        assert_eq!(g.vector_of(&nodes, id, "z").unwrap(), &[7.0, 7.0, 7.0, 7.0]);
     }
 
     #[test]

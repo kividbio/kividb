@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# ssh shim (first in PATH on the client): "ssh [options] <host> <command>" runs the command inside the network
+# namespace of the server whose address is <host> (10.92.1.11-13 = n1-n3), as azureuser, in $HOME, with that
+# namespace's /data and CPU set. Any other host runs the command locally.
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o|-i|-p|-l|-F) shift 2;;
+    -*) shift;;
+    *) break;;
+  esac
+done
+h=${1#*@}; shift
+case $h in
+  10.92.1.11) n=n1; cpus=0-3;;
+  10.92.1.12) n=n2; cpus=4-7;;
+  10.92.1.13) n=n3; cpus=8-11;;
+  *) exec bash -c "$*";;
+esac
+exec sudo ip netns exec $n bash -c '
+  ulimit -n 65535
+  mount --bind /vm/'$n' /data
+  cd /home/azureuser
+  exec setpriv --reuid=azureuser --regid=azureuser --init-groups env HOME=/home/azureuser PATH="$1" taskset -c '$cpus' bash -c "$2"
+' _ "$PATH" "$*"

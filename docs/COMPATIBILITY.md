@@ -1,14 +1,18 @@
 # Compatibility with Redis
 
-KiviDB 1.3.0 aims to behave like **Redis 8.10** for every command it
-implements; the commands Redis 8.12 adds are tracked in
-[#1108](https://github.com/kividbio/kividb/issues/1108).
+KiviDB aims to behave like **Redis 8.12** for every command it implements.
+The commands Redis 8.12 adds are in the next release:
+see [REDIS_8_12_PARITY.md](REDIS_8_12_PARITY.md).
+The compatibility, client smoke and Sentinel workflows compare KiviDB with
+Redis 8.12.2.
 This page sums up where it stands and where it differs. The details are in
 other files:
 
 - [COMMANDS.md](../COMMANDS.md): every command, with its syntax.
 - [REDIS_8_4_TO_8_10_PARITY.md](REDIS_8_4_TO_8_10_PARITY.md): each Redis
   8.4–8.10 addition, and what isn't implemented.
+- [REDIS_8_12_PARITY.md](REDIS_8_12_PARITY.md): each Redis 8.12 addition, its
+  status, and how KiviDB differs from Redis 8.12.2.
 - [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md): Redis's own test suite run
   against KiviDB, unit by unit, with what still fails and why.
 - [MIGRATING_FROM_REDIS.md](MIGRATING_FROM_REDIS.md): moving an application
@@ -33,7 +37,7 @@ other files:
 
 - Redis's own test suite: [REDIS_TEST_SUITE.md](REDIS_TEST_SUITE.md).
 - Nine client libraries, over RESP2 and RESP3: redis-py, valkey-glide, ioredis, node-redis, Jedis,
-  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 99 commands to Redis 8.10 and to
+  Lettuce, go-redis, StackExchange.Redis and redis-rs send the same 103 commands to Redis 8.12.2 and to
   KiviDB, and must get the same replies back, of the same kinds (a map, a set, a double), except for
   the cases listed in `scripts/client_smoke/reported.json`: valkey-glide 2.6 cannot read Redis 8's
   RESP3 search replies, and reads KiviDB's (`search-resp3-reply auto`). The Client smoke suite
@@ -178,6 +182,26 @@ other files:
 - `SMEMBERS`, `SSCAN`, `SINTER`, `SUNION`, `SDIFF`, `SPOP` and
   `SRANDMEMBER` give a `hashtable`'s members in no particular order, as in
   Redis, and the order is not the one 1.2.x gave.
+- Set members can have their own TTLs, as in Redis 8.12: `SEXPIRE`,
+  `SPEXPIRE`, `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
+  `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
+  errors and keyspace events (`sexpire`, `spersist`, `sexpired`, and `del`
+  when the last member goes). A small set with member TTLs is a
+  `listpackex`, as in Redis. `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE` and
+  `SMOVE` carry the TTLs as Redis 8.12 does. A set with no member TTLs
+  costs no more memory than before.
+- On a master, a read of a set (`SCARD`, `SMEMBERS`, `SISMEMBER` and the
+  others) first removes its members past their time, and sends each
+  removal on as an `SREM`, as KiviDB does for hash fields; Redis hides such
+  members from the read and leaves them until its sweep, so its `SCARD`
+  can count members a read does not show. A replica, and a master whose
+  writes are paused, hide them as Redis does.
+- Member TTL changes reach replicas and the AOF as absolute times
+  (`SPEXPIREAT`, `SADDEX ... PXAT`), without the `NX`/`XX`/`GT`/`LT`
+  condition, and a member set to a time already past as an `SREM`.
+- A snapshot writes a set none of whose members has a TTL left as a plain
+  set: after a restart its `OBJECT ENCODING` is `listpack` (or `intset`,
+  `hashtable`) where Redis keeps `listpackex`.
 
 **Hashes**
 - Small hashes are kept as Redis keeps them, and `OBJECT ENCODING` says so:
@@ -318,12 +342,34 @@ other files:
 - Redis's RDB files, full syncs and `DUMP` payloads are read up to Redis
   8.12's (RDB 17): `RESTORE` and `MIGRATE` from Redis 8.12 take what they
   take from Redis 8.10, in each encoding 8.12 writes (a large sorted set is
-  a `btree` there, and comes across as any sorted set). Two 8.12 types are
-  refused, with an error naming them, and no key is made: a roaring bitmap
-  (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`), and a set
-  whose members have their own TTLs (`SPEXPIRE`), as KiviDB keeps no TTLs
-  for set members. Such a set keeps its encoding after `SPERSIST`; copy it
-  on Redis with `SMEMBERS` and `SADD` into a new key to move it. A Count-min
+  a `btree` there, and comes across as any sorted set). A set whose
+  members have their own TTLs comes across with each member's TTL. A roaring
+  bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring` is `yes`)
+  comes across as a string holding the same bits, as Redis writes the bitmap
+  out with `DEBUG BITMAP-RAW`: `TYPE` says `string` and `OBJECT ENCODING`
+  `embstr` or `raw` by its length, as for any bitmap KiviDB holds, since
+  KiviDB keeps one string type for every bitmap, and `GET`, `STRLEN` and
+  `APPEND` answer on it where Redis answers `WRONGTYPE`. `GETBIT`,
+  `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer as in Redis. A roaring
+  bitmap longer than 512 MiB, the longest string KiviDB holds, is refused,
+  naming the key. A hash made from a template (`HIMPORT`, or
+  `hash-min-template-entries`) comes across as a plain hash, an array
+  (`ARSET`) as an array with its next insert position, and a key Redis
+  keeps from eviction (`BLESS ... NO-EVICT`) with its mark, as KiviDB has
+  `BLESS` too. Both of the first two can take far more
+  memory here than in Redis: a roaring bitmap takes its whole length as a
+  string (one bit set at offset 4,000,000,000 is 500 MB), and each template
+  hash keeps its own copy of the template's field names. A `RESTORE` of a
+  roaring bitmap is held to `maxmemory` by its length before it is made; a
+  file or full sync whose roaring bitmaps and template hashes come to more
+  than `maxmemory` this way (without `maxmemory`, more than the machine's
+  memory) is refused, naming the key where it went past. A replica of a
+  Redis 8.12 master follows the internal commands its bitmap writes reach
+  the replica as (`BITCONVERT`, `BITROAROP`); clients cannot call them, as
+  in Redis. A KiviDB replica of that replica gets the master's stream as
+  it came, so every KiviDB node behind a Redis 8.12 master needs a release
+  that reads it.
+  A Count-min
   sketch made with `CELL_SIZE` is read when its counters are 4 bytes (the
   default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A
   file, full sync or payload from a newer Redis is refused, as Redis refuses
@@ -407,8 +453,8 @@ other files:
     (`@p:(a b)=>{…}`) does not score as Redis does; the text of a syntax
     error and its offset differ.
   - After a document with a `PHONETIC` field is changed or deleted, Redis
-    keeps counting it in the frequency of the code term until its garbage
-    collection has run, so scores differ until then; here the count is
+    keeps counting it in the frequency of the code term until its index
+    cleanup has run, so scores differ until then; here the count is
     exact.
   - `FT.SEARCH RETURN` shows a NUMERIC field as it was stored (Redis writes
     it as a double) and a `KNN` distance as the shortest text of a 32-bit
@@ -483,10 +529,11 @@ other files:
   limit. `TDIGEST.MERGE` needs read permission on its sources and write
   permission on its destination (Redis takes read
   permission on the destination for write). See [COMMANDS.md](../COMMANDS.md).
-- Set and sorted-set members can't have their own TTLs. A Dragonfly file
-  with a `SADDEX` set, or a KeyDB file or stream with `EXPIREMEMBER` on a set
-  or sorted-set member, is refused, naming the key. Hash field TTLs from
-  either load. Dragonfly's Bloom, Cuckoo, count-min and top-k keys and its
+- Sorted-set members can't have their own TTLs. Set member TTLs load from
+  Redis 8.12's form, a Dragonfly file's `SADDEX` set, and a KeyDB file's or
+  stream's `EXPIREMEMBER` on a set member; a KeyDB file or stream with
+  `EXPIREMEMBER` on a sorted-set member is refused, naming the key. Hash
+  field TTLs from either load. Dragonfly's Bloom, Cuckoo, count-min and top-k keys and its
   compressed snapshot blocks are refused (save with `--compression_mode=0`).
 - KiviDB can't be a replica of a KeyDB primary in active replication
   (`active-replica yes`): the link ends at its first `RREPLAY`, saying so.
@@ -604,9 +651,9 @@ other files:
   on two worker threads can have run in the other order than they are
   shown; Redis, with one thread, has no such moment. `AUTH` and `HELLO …
   AUTH` are not shown at all (Redis shows them with the password as
-  `(redacted)`). Up to 1.2.2 a monitor that fell 4,096
-  lines behind lost lines without a word: with four connections sending at
-  full speed, half or more of what they sent.
+  `(redacted)`). A monitor that falls behind is closed once what it has not
+  read passes `client-output-buffer-limit normal` (see
+  [ERRORS.md](ERRORS.md)), rather than shown only part of what ran.
 - A replica doesn't enforce `maxmemory` on what its master sends. A replica
   of a KiviDB master older than 1.1.3 expires keys by its own clock (such a
   master sends no `DEL` for the keys it expires). A replica of a 1.2.0
@@ -663,6 +710,15 @@ other files:
   write stream (a replica, the replication backlog, a backup): about 210,000
   writes a second against 1.1 million without, on 8 CPUs. Writes spread over
   many keys aren't affected.
+
+## Commands not implemented
+
+KiviDB answers these as unknown commands. Redis 8.12.2 has them:
+
+- `TRIMSLOTS` and `RESTORE-ASKING`
+- `JSON.NUMPOWBY`
+- the older search commands `FT.ADD`, `FT.DEL`, `FT.DROP`, `FT.GET`,
+  `FT.MGET`, `FT.SAFEADD`, `FT.SUG*` and `FT.SYNADD`
 
 [COMMANDS.md](../COMMANDS.md#not-yet-supported) lists the rest, down to
 single options. If something you rely on behaves differently from Redis and

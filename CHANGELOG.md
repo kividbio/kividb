@@ -7,6 +7,263 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A GitHub Action, in this repository.** `uses: kividbio/kividb@<ref>` starts
+  KiviDB in a Docker container on a Linux runner and waits until it answers, for
+  testing against KiviDB in CI (port 6379 by default). At a release tag it starts that
+  release; from a branch, the latest release. The inputs (`version`, `variant`, `port`,
+  `args`) are in `action.yml`.
+
+- **Redis 8.12's RDB files, full syncs and `DUMP` payloads are read whole.**
+  A roaring bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring`
+  is `yes`) loads as a string holding the same bits, so `GETBIT`,
+  `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer on it as Redis 8.12
+  answers; `TYPE` says `string`, as KiviDB keeps every bitmap as a string.
+  One longer than 512 MiB, the longest string KiviDB holds, is refused,
+  naming the key, before anything is allocated. A hash made from a
+  template (`HIMPORT`, `hash-min-template-entries`) loads as a plain hash,
+  an array (`ARSET`) as an array with its next insert position, and a key
+  blessed `NO-EVICT` with its mark (`BLESS`). A roaring bitmap takes its whole length here, and a
+  template hash its own copy of the field names: a `RESTORE` of a bitmap is
+  held to `maxmemory` by its length, and a file or full sync whose bitmaps
+  and template hashes come to more than `maxmemory` (without it, the
+  machine's memory) is refused, naming the key. A replica of a Redis 8.12
+  master applies `BITCONVERT` and `BITROAROP`, the internal commands Redis
+  8.12 sends for bitmap writes. Data of an RDB version before Redis 8.12's
+  types is refused when it holds one. A cut or altered bitmap, template or
+  array is refused with an error and no key made. Part of
+  [#1108](https://github.com/kividbio/kividb/issues/1108).
+
+- **Sorted sets: `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` (Redis 8.12).**
+  `ZMOVE source destination MIN|MAX|BYSCORE ...` moves the lowest or
+  highest members, or those in a score range, from one sorted set to
+  another in one step; `ZMOVEMEMBER` moves named members, with `NX` and
+  `XX` looking at the destination; `BZMOVE` waits for a member. Replies,
+  errors, keyspace events (`zpopmin`/`zpopmax`/`zrem` on the source, `del`
+  when it is emptied, `zadd` on the destination), `WATCH`, `MULTI` and
+  blocking order (first blocked, first served, across `BZPOPMIN` and
+  `BZMOVE`) are those of Redis 8.12. A member is added to the destination
+  before it leaves the source, and a destination of another type fails the
+  command before anything moves. A replica and the AOF get `ZMOVE` and
+  `ZMOVEMEMBER` as sent, and `BZMOVE` as the `ZMOVE` that served it,
+  without the timeout; a command that moved nothing is not sent. ACL checks
+  the source for read and write and the destination for write, by key and
+  not by command name. Both keys must hash to one slot in cluster mode.
+  Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
+
+- **`BLESS`: keys kept out of eviction (Redis 8.12).** `BLESS SET key
+  NO-EVICT` marks a key that no `maxmemory-policy` evicts, `BLESS CLEAR`
+  removes the mark, `BLESS GET` shows it and `BLESS SCAN cursor NO-EVICT
+  [COUNT n]` lists the marked keys of a database. Replies, errors, ACL
+  categories (`SET` and `CLEAR` are `@write @fast @dangerous`), keyspace
+  events (`bless`, `unbless`), `INFO stats` `blessed_keys` and the way the
+  mark goes with a key (kept when it is written over, renamed, copied,
+  moved or swapped; not carried by `DUMP`) are those of Redis 8.12.2. When
+  only marked keys are left to evict, writes go on until memory use is a
+  quarter over `maxmemory` and are then refused with `OOM`; `BLESS SET` is
+  refused over the limit as other writes are, and `BLESS CLEAR` runs.
+  Eviction removes a key only if it is still the entry it chose, unmarked,
+  and under a volatile policy still has a TTL. Replicas and the AOF get
+  `BLESS SET` and `BLESS CLEAR` when they change a mark; the snapshot keeps
+  the marks (type tag 19), and a Redis 8.12 RDB file or full sync gives its
+  marks. In cluster mode `BLESS SCAN` returns the keys of the slots the node
+  serves, and a slot migration sends a key's mark after it, and nothing of
+  `BLESS` when no key of the slots is marked. Upgrade replicas and slot
+  migration destinations before using `BLESS`: an older node refuses a
+  snapshot with tag 19 and does not know the command.
+  `scripts/checks/bless/compare.py` compares the replies with a Redis 8.12
+  server. Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
+
+- **AOF checkpoint timings in `INFO persistence` (#1216).** The
+  `aof_last_rewrite_*` fields show how long the last successful rewrite
+  holds writes, captures the dataset and switches logs. They also report
+  the number of capture workers and their median and longest capture
+  times. `scripts/bench_rewrite_probe.py` measures write latency before,
+  during and after a rewrite with the same hash fields or sorted set
+  members in one key or spread across many keys.
+
+- **`BITRANGEINTARRAY`, from Redis 8.12 (#1108).** `BITRANGEINTARRAY key
+  start end [BYTE|BIT] [LIMIT count] [ZEROS]` returns the offsets of the set
+  bits in a range of a string, or of the clear bits with `ZEROS`. The range is
+  read as `BITPOS` reads one with an explicit end, and cut to the string: an
+  empty string or a range past its end gives no offsets, even with `ZEROS`.
+  `LIMIT` stops after that many offsets, in `BYTE` units once it has finished
+  the byte, and `LIMIT 0` gives none. The replies and errors are Redis 8.12's,
+  checked against `redis:8.12.0`.
+- **Set member TTLs (Redis 8.12, part of #1108).** `SEXPIRE`, `SPEXPIRE`,
+  `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
+  `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
+  errors, conditions (`NX`, `XX`, `GT`, `LT`; `MNX`, `MXX`, `KEEPTTL` for
+  `SADDEX`), keyspace events and `listpackex` encoding. A member past its
+  time is removed by the sweep, or by the next read on a master, and sent
+  on as an `SREM` (the set's `DEL` if it was the last); TTL changes reach
+  replicas and the AOF as absolute times. `SUNIONSTORE`, `SINTERSTORE`,
+  `SDIFFSTORE` and `SMOVE` carry member TTLs as Redis 8.12 does. Snapshots
+  and `DUMP` payloads keep each member's TTL under a new type tag, which
+  earlier versions refuse; a set without member TTLs keeps the plain set format.
+  Redis 8.12 files, full syncs and `DUMP` payloads with such sets (RDB types
+  34 and 35) are read, TTLs included, and so are Dragonfly's `SADDEX` sets
+  and KeyDB's `EXPIREMEMBER` on a set member, in a file or a replication
+  stream. Plain sets take no more memory.
+
+### Changed
+
+- **A checkpoint's turn-over moves the log aside, and syncs the directory, before
+  the new log takes its name.** The checkpoint writes and syncs the new log, moves
+  `appendonly.aof` to `appendonly.aof.prev` and syncs the directory before writes are
+  held; the writer goes on appending to the same file. At the turn-over the new log
+  takes the name `appendonly.aof` (one rename with the log locked, in place of
+  two), and the directory is synced before any of its writes is reported synced. A
+  power failure at any step leaves every log the dataset on disk goes on from under
+  `appendonly.aof`, `appendonly.aof.prev` or `appendonly.aof.rewrite.tmp`. A
+  checkpoint that fails before its turn-over gives the log its name back; if it
+  cannot, writes go on to `appendonly.aof.prev`, `aof_current_size` reads it, and the
+  next checkpoint turns the log over from there. From the move to the turn-over the
+  log is `appendonly.aof.prev` only: a copy of the data directory made then must take
+  it with `dump.kdb`. One more directory sync per checkpoint, made with nothing held;
+  the write path is unchanged. The files are those 1.3.0 writes and reads.
+- **A start with the AOF on stops on a checkpoint's new log without its old log.**
+  `appendonly.aof` on a later save number than the one on disk, with no
+  `appendonly.aof.prev` beside it, stops the start also when there is neither a save
+  number (`dump.kdb.gen`) nor a dump on disk, as at the first checkpoint in a data
+  directory, as it does after one has finished. A dump and a log without
+  `dump.kdb.gen`, as a restore leaves them, load as they are.
+  The message names the files found, the length the new log records for the old log,
+  and the two ways on: put `appendonly.aof.prev` back and start again, or move
+  `appendonly.aof` out of the data directory and start from `dump.kdb`. The files are
+  left as they are.
+- **The compatibility, client smoke and Sentinel workflows compare with Redis 8.12.2.**
+  The three workflows pin `redis:8.12.2` by digest in place of 8.10.3. The nine client
+  libraries get the same replies from both servers, Sentinel fails KiviDB nodes over,
+  and no check of the compatibility harnesses passes on Redis 8.12.2 and fails on
+  KiviDB, so the lists of allowed differences stay as they are. Redis's own test
+  suite in `ci.yml` stays at 8.10.2.
+- **Disk snapshots can capture one large hash in parallel.** Hashes with
+  at least 65,536 fields share the capture workers and spill files with
+  large sorted sets. Workers can start on whole collections while others
+  still walk their shards. With two shard workers the first to finish
+  can take part of the other worker's remaining shards. Empty databases
+  need no capture thread under the write gate. The snapshot format stays
+  the same.
+- **Disk snapshots can capture a large packed list in parallel.** With
+  at least four capture workers, a packed list of 131,072 or more
+  elements can use multiple workers. Workers divide the elements as
+  evenly as whole chunks allow, including after removals. List order
+  and the snapshot format stay the same. With at least four slots all
+  scanning shards, each worker can hold the first four 1 MiB buffers
+  of ordinary packed lists while filling a fifth, within the existing
+  spill budget.
+- **Disk snapshots can capture one large sorted set in parallel.** With
+  at least two capture workers, a sorted set of 131,072 or more members
+  can use more than one worker. Ranges are written in rank order, including
+  ties, so the snapshot format stays the same. `aof_last_rewrite_workers`
+  can now exceed one even for a database with a single key.
+- **The builds with Lua: memory freed right after an idle hand-back goes
+  back at the next one.** Two quiet seconds after a busy period the
+  workers hand their free pages back, and the gap that is left between
+  RSS and what is allocated is held as what a hand-back cannot return.
+  That gap is measured a quarter of a second later, and only if the
+  server stayed quiet meanwhile: when a burst of connections arrives in
+  that moment, what it frees is counted for the hand-back that follows
+  the burst, and RSS comes down without a `MEMORY PURGE`.
+- **Replication: role changes inside `MULTI`/`EXEC` while a full sync or
+  a save runs on the node.** `EXEC` answers at once.
+  - `REPLICAOF NO ONE` (as Sentinel promotes) and `CLUSTER RESET` answer
+    `OK`. Until the full sync or the save is done, the node reports itself
+    a master (`ROLE`, `INFO`), applies nothing more from its old master,
+    and refuses writes (`READONLY`) and `WAIT`; a replica that connects
+    meanwhile is refused and tries again. Then the promotion completes. A
+    `CONFIG REWRITE` in that time keeps the `replicaof` line, and the file
+    is written again without it once the promotion completes, so a node
+    restarted before then starts as the replica it still is. If the full
+    sync dropped the dataset and could not load the master's, the
+    promotion is not completed: the node stays a replica and refuses
+    writes. A `REPLICAOF host port` in that time supersedes the promotion.
+  - `REPLICAOF host port` and `CLUSTER REPLICATE` answer an error while a
+    full sync is putting a dataset in place, and `CLUSTER FAILOVER
+    TAKEOVER` while a full sync or a save is under way, with the node left
+    as it was (no epoch is claimed): send them again outside the
+    transaction, or later.
+  - Outside a transaction each of these waits for the full sync or the
+    save, as it does today. `CLUSTER REPLICATE` and the cluster bus do not
+    each start a session for the same change of master.
+- **Replication: `repl-timeout` also covers a replica receiving a full
+  sync.** The master writes the payload in writes of at most 4 MB and notes
+  each time the replica takes part of it; a replica that takes no part of it
+  for `repl-timeout` is disconnected, with a line in the log, and the
+  payload and the writes queued for it are freed then. A replica that takes
+  the payload slowly but steadily is kept, however long the whole transfer
+  lasts. A replica that closes its connection during the transfer is
+  disconnected at once. Both I/O models.
+- **Time series: compaction rules kept as 1.1 kept them are linked on a
+  master.** A node that starts as a master on a `dump.kdb` or AOF base in
+  which rules sit on their source alone and no series names its source
+  gives each such compaction its source, as `TS.CREATERULE` gives it, with
+  writes held, and sends each link to its replicas and its AOF as
+  `TS.CREATERULE`. A node that starts as a replica links nothing on its own
+  and takes the links from its master; it links them itself when it is
+  promoted (`REPLICAOF NO ONE`, Sentinel, cluster failover). Data saved by
+  1.2 and 1.3 is read as it is.
+- **Time series: a promotion inside a transaction always ends.** A replica
+  holding compaction rules as 1.1 kept them, promoted inside `MULTI`/`EXEC`
+  (as Sentinel promotes), refuses writes until a thread of its own has
+  linked the rules with writes held. If that thread stops before it gets
+  there, the promotion ends all the same: the node takes writes as a
+  master, says so in the log, and links the rules at its next start as a
+  master. A `REPLICAOF host port` that arrives first makes the node a
+  replica, demoted as a master (it keeps where its own stream stands), and
+  the thread then neither links nor makes it a master; it ends only the
+  promotion it was started for.
+- **Time series: compaction links a stopped thread leaves are made while
+  the node runs.** On a master whose thread making the compaction links
+  (rules kept as 1.1 kept them) stops before it is done, the replication
+  hub's once-a-second clock starts another: at the next second, then 2, 4
+  and up to 64 seconds after the one before while each stops again, never
+  while a linking thread runs, with one line in the log. The thread a
+  master starts at its first write after a saved resync point compares,
+  once it holds writes, the dataset it read the rules from with the one the
+  node has: when a full sync and a promotion came in between, it reads the
+  rules again and links those. A rule whose source a client renamed, moved
+  to another database or swapped with `SWAPDB` after the rules were read is
+  linked on its source as it is then: with writes still held, the rules are
+  read again and those not read before are linked.
+- **Cluster: the claim a master keeps for its replicas' full syncs follows
+  its latest config epoch.** When a master's config epoch moves twice in a
+  moment (two epoch collisions handled at once on two bus connections, as
+  a cluster formed with `CLUSTER MEET` alone can see), its claims reach the
+  replication hub in the order their epochs were read. The claim the hub
+  keeps and sends ahead of each full sync's dataset is then at the epoch
+  the master's heartbeats claim, and a replica that syncs in full later
+  claims its master's slots at that epoch when it stands for election. The
+  other masters, which heard the slots at that epoch, grant it their votes.
+
+### Fixed
+
+- **`replica-announce-ip` takes effect.** The replica sends the address to
+  its master when it connects (`REPLCONF ip-address`), and `INFO replication`
+  and `ROLE` list the replica by it, so Sentinel reaches a replica behind NAT
+  or port mapping (#1157). A `replica-announce-ip` already in a configuration
+  file takes effect with this version. After a `CONFIG SET`, the new address
+  is sent when the replica next connects. The master refuses an address of
+  256 bytes or more, as Redis does, and one with a comma or a control
+  character, which Redis takes; the replica then replicates all the same,
+  listed by the address it connects from. `CLUSTER FAILOVER` finds the
+  replica's link by its node id.
+
+- **A hash given its first field TTL keeps every field for the commands that read it.**
+  `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HSETEX`, and `HGETEX` with a TTL,
+  on a hash without field TTLs, move its fields into the hash with field TTLs that
+  takes its place, and copy them when another command holds the hash at that moment.
+  While a hash gets its first field TTL, `DUMP` and `MIGRATE` (cluster slot migration
+  included) serialize every field, `HGETDEL` returns and removes the fields it names,
+  and `RENAMENX` gives the destination every field. A hash that no other command
+  holds is moved, not copied.
+
+## [1.3.0] - 2026-12-16
+
+See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before upgrading.
+
 ### Upgrading
 
 - **Update kividb-operator to 0.7.2 before upgrading masters to 1.3.0.** A
@@ -104,28 +361,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   planned to become `yes` in a later release, once 1.3 is the oldest
   version one can roll back to.
 
-- **A server on `--threads 0` (auto, the default) starts half the CPUs, rounded
-  up, at least 2.** Up to 1.2.2 auto was the CPUs minus 2 (all of them below 4), so a
-  server that relied on the default starts a different number of workers
-  now on most machines (not on 2 CPUs, where it is unchanged):
-
-  | CPUs | 1.2.2 | now |
-  |---:|---:|---:|
-  | 2 | 2 | 2 |
-  | 4 | 2 | 2 |
-  | 8 | 6 | 4 |
-  | 16 | 14 | 8 |
-
-  The CPUs counted are the ones the process may use: a container with a CPU
-  limit (`--cpus`, a Kubernetes limit) or a cpuset counts the CPUs of that
-  limit, not of the host, and a fraction of a CPU is rounded down. To keep
-  the count of 1.2.2, or to use every CPU on a machine the server has to
-  itself, pass `--threads`: `--threads 2` on 4 CPUs, `--threads 6` on 8, the
-  CPUs minus 2 from 4 CPUs up. `--threads N` starts exactly `N`, as before.
-
 - **Upgrade replicas before their master for time series `IGNORE`.** A 1.2
   replica passes `IGNORE` over, and cannot read a snapshot or `DUMP` holding
   a series that has it (tag 17).
+- **Time series that came from 1.1: run `TS.CREATERULE` again for each
+  compaction rule.** 1.1 keeps a rule on its source alone, and since
+  1.2.1 a rule counts where its destination names its source (#593). A
+  series written by 1.1 shows `rules []` in `TS.INFO`, and its destination
+  gets new buckets once `TS.CREATERULE src dst AGGREGATION ...` is run
+  again on the master; the command replicates. Buckets that close before
+  that are not computed afterwards.
 - **A script whose `KEYS` carry several hash tags is held to them (#871).**
   With `lua-parallel-scripts yes` (the default), such a script now runs
   beside other commands, and a key it touches that carries none of its
@@ -819,6 +1064,98 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Streams take 10 to 25 times less memory (#683).** An entry was a tree
+  node of its own, with each field and value allocated apart; entries are
+  now packed into blocks that share their field names, with delta-encoded
+  IDs. `used_memory` per entry, before and after, on an Azure D32s_v5
+  (Linux x86-64, one thread): one field `f`=`v`, a million entries in one
+  stream, 158.4 to 6.1 bytes (RSS 192.0 to 6.6); one field with an 8-byte
+  value, 158.4 to 13.2; one field over 1,000 streams of 1,000 entries,
+  159.0 to 14.0; five fields with the same names, 200,000 entries, 478.5 to
+  51.2; five fields under four sets of names in turn, 478.5 to 70.4; five
+  fields with names of their own, 498.6 to 101.1; one field with a 200-byte
+  value, 350.9 to 215.8. A million one-field entries take 22 MB of process
+  RSS, down from 207 MB. (These were measured with an anchor every 16
+  entries; the released layout has one every 8, which adds about 0.13 bytes
+  an entry.) Reading costs more instructions, since entries are decoded as
+  they are returned: under callgrind on Linux aarch64, `XDEL` +3.7%,
+  `XRANGE … COUNT 1` +3.4%, `XRANGE … COUNT 10` +5.7% with one field and
+  +7.4% with five, `XREAD COUNT 10` +5.8%, while a five-field `XADD` takes
+  about 21% fewer. In throughput on an Apple Silicon laptop, commands moved
+  between -5% (`XREADGROUP` of a consumer's history) and +15% (`XRANGE` of
+  one ID). A payload whose entries are out of order (a crafted `RESTORE` or
+  RDB file) is sorted once at the end of its load: 2.0 s for 3.2 million
+  shuffled entries, where 1.2 took 0.82 s; entries in order load in 85 ms
+  instead of 271 ms. Snapshots, `DUMP` payloads, replication and the AOF
+  keep their formats, in both directions.
+
+- **An atomic slot migration holds client writes on the source for a few
+  milliseconds at a time while it captures the slots.** The first cut
+  through the write stream attaches the tap and lists the keys' names: that
+  hold grows with the number of keys (119 ms for 524,288 keys). The values
+  are then copied in rounds of at most 1,024 keys or 4 ms, each with writes
+  held, and sent between rounds. One large key, or a time series with the
+  series its compaction rules link it to, is copied in one hold, and each
+  round's cut waits for the writes in flight (a long script lengthens it).
+  A write of a key not copied yet is in its copy; a write naming several
+  keys, some not copied yet, is left out and the keys it names are copied
+  again. Every round copies keys not copied yet, so they run out; once the
+  keys left stop going down for 8 rounds, or the keys copied again outlast
+  the others by 64 rounds, one last hold copies every key left.
+  `capture_pause_ms` in `CLUSTER MIGRATION STATUS` is the longest single
+  hold; `write_pause_ms` adds up every hold. 1 GB in one slot on an Azure
+  `Standard_D4s_v5`, longest hold of client writes, 1.2.2 / now: hashes
+  68 / 4 ms, sets 23 / 4, sorted sets 52 / 4, packed lists 36 / 4, plain
+  lists 21 / 4, strings 662 / 119 ms;
+  the source's peak RSS during the move stays within 80 MB of where it
+  starts (1.2.2: about 1 GB more). Method and numbers in
+  `benchmarks/1.3.0/migration-write-pause/`.
+
+- **Lists of elements over 1 KB take their elements' blocks from the value
+  slabs.** An element a list keeps in a block of its own (any element of a
+  list that holds one over 1,024 bytes) takes a block of the slabs' list
+  classes, up to 8 KiB, with its length kept in the list, where it was a
+  system allocation of its own. The system allocator's per-thread heaps
+  grow a page at a time, each step a system call under the process's
+  address-space lock: one for every two `LPUSH`es of 2 KB, which on many
+  threads is where the server's time went once hashes, sets and sorted sets
+  keep their members in the slabs too. `LPUSH`, `RPUSH` and `LPOP` of 2 KB
+  at pipeline 16 run 30-37 % faster than in 1.2.2 (8 vCPUs, 4 server
+  threads, fresh server; 13 % after 2 KB set members were written and
+  flushed, which 1.2.2's heaps reuse), and a list of ten 2 KB elements
+  takes 160 bytes less. These blocks are counted in INFO
+  `value_slab_pool_bytes`, with the lists' chunks. Loading a snapshot, a
+  `RESTORE` payload or a full sync refuses a list element over 512 MB, the
+  longest a command can push. `benchmarks/1.3.0/list-large-values`
+  has the method, the script and the numbers against 1.2.2.
+
+- **Writes to a vector index keep pace with KNN searches beside them
+  (#1183).** Two changes. `FT.SEARCH` without a KNN clause counts and pages
+  its matches from the postings when keys have a time to live: it looks for
+  keys past their time only among those that may be due before the next
+  horizon of the expiry lists, not every key with a time to live, so an
+  index whose documents are set to live an hour counts `LIMIT 0 0` from the
+  postings rather than reading, scoring and sorting every match. And with
+  no helper thread (`search-index-threads 0`, or `auto` below 8 CPUs), a
+  vector written by a command that holds the command gate alone (an `HSET`
+  in `MULTI`/`EXEC`, in a script that runs alone, or a single command that
+  takes the gate alone, as a replica applies some) waits in its graph's
+  backlog, where every search measures it, and that command's thread links
+  it into the graph once it has opened the gate again, before the command
+  replies, so other threads serve commands while it links. In a run of
+  scripts, where the gate stays closed between them, a vector is linked
+  where it is written. The commands, their replies, the AOF and the
+  replication stream are unchanged. octelium's
+  vector backend (`UpsertVectors`: `FT._LIST`, `MULTI` `HSET` `SET`
+  `PEXPIRE` `EXEC`, then a `LIMIT 0 0` count) on an Azure
+  `Standard_D8s_v5`, the server on vCPUs 0-1 (`--threads 2`, persistence
+  off), 100,000 384-d vectors in one HNSW index in 125 partitions, 64
+  searchers (`SearchVectors`: KNN 4 with a TAG filter, then `MGET`) and
+  upserts offered at 500 a second, 3 runs: 1,017-1,052 searches and 496-497
+  upserts a second (before: 439-443 and 279-281; Redis 8.12 1,666-1,679 and
+  498-499); at 2,000 offered, 805-817 and 526-533 (before: 424-434 and
+  275-276; Redis 720-738 and 656-659). Searches alone are unchanged.
+
 - **Replication: a replica with `appendfsync always` or
   `aof-ack-after-write yes` acknowledges an offset once its AOF holds the
   records up to it.** Its `REPLCONF ACK` (after each batch it applies, in
@@ -1460,6 +1797,28 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `scripts_in_alone_runs`; a script sent back to wait and run again takes
   it twice). A script with no hash tag still runs one at a
   time; see [docs/SCRIPTS.md](docs/SCRIPTS.md) and docs/PERFORMANCE.md.
+- **Scripts on one key or one hash tag are run by the thread holding the
+  key's turn (#1167).** A script running beside others that finds another
+  one running on its key (or its tag) is queued for the key; the thread
+  running that script runs the queued ones after it, in the order they
+  were queued, for up to 200 µs, and sends each its reply. A command or a
+  script of several keys waiting for the key goes before the queued
+  scripts; a queued script handed back (a slot handoff, a key move, or
+  parallel scripts switched off since it was queued) is dispatched again
+  and queues again if it finds the turn held. No thread is woken
+  between two scripts on the key. It hands the turn to the next queued
+  script, which runs on its own connection's thread, when a command or a
+  script of several keys waits for the key, a walk of the keyspace or an
+  `EXEC` waits for the scripts beside others, or a slot handoff or a key
+  move is under way. Queued scripts are answered `BUSY` once a script has
+  run longer than `lua-time-limit`. Each script is atomic, and replicas and
+  the AOF get the scripts in the order they ran. The compare-and-delete
+  release from 32 connections on one key goes from 162.6k to 187.9k calls a
+  second by `EVAL` with `--threads 4` (Redis 8.10.2: 212.3k), and from
+  188.2k to 204.9k with `--threads 2` (Redis: 129.4k), on 4 vCPUs of an
+  Azure `Standard_D8s_v5`. `INFO stats` counts the scripts run this way
+  (`scripts_run_by_turn_holder`). See "Scripts on one key" in
+  [docs/SCRIPTS.md](docs/SCRIPTS.md); suite 63 of `benchmarks/1.3.0` keeps the rows.
 
 - **A queued script's connection looks for its reply instead of sleeping
   until woken (#900).** A quick script that runs alone and was queued
@@ -1473,7 +1832,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   while a slot handoff or a `MIGRATE` is under way). Connections look only
   where the CPUs the process may use (its mask and its quota) leave one
   beyond the workers and the script-runner thread (the default worker
-  count, half the CPUs, does on 4 CPUs or more; `--threads 4` on 4 CPUs
+  count, the CPUs minus 2, does on 4 CPUs or more; `--threads 4` on 4 CPUs
   does not), and a thread whose looks keep missing (8 in a row) stops
   looking for 1 ms to 100 ms. A queued script's arguments are copied into
   one buffer. Each script still runs alone, in the queue's order, and
@@ -1903,6 +2262,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   range both ways. Regression suite `41-ft-hnsw-vs-redis` gates #760's
   cases against Redis in the same session.
 
+- **An AND of TAG and NUMERIC clauses in `FT.SEARCH` starts from its
+  smallest clause (#1162).** Each clause says how many documents it may take
+  in; the smallest one's set is read, and the documents left are tried one at
+  a time against each larger clause (their tags, their value) instead of
+  reading that clause's whole set. The AND stops at the first empty clause.
+  A set of up to 4,096 documents is kept as a list of ids rather than a
+  bitmap of the whole index, and `FT.SEARCH` without `WITHSCORES` does not
+  score the documents it returns. Gorse's queries (`@collection:{ X }
+  @is_hidden:[0 0] @subset:{ Y }`, `SORTBY score DESC`) over 4,000,000
+  documents, server time a call on an Azure D8s_v5: 3,067 → 689 µs (Redis
+  8.10.2 with its query engine: 678); a subset no document holds 1,552 → 5 µs
+  (Redis: 31); two tags no document holds together 1,675 → 10 µs (Redis:
+  33). The documents, their order and the counts are the same: a test runs
+  random AND chains both ways in dialects 1 to 3 while documents change.
+  Suite `64-ft-and-small-large` of benchmarks/1.3.0/regressions gates them
+  against 1.2.2 and Redis in the same session; see docs/PERFORMANCE.md.
+
 - **`search-index-threads auto` links on more helpers while the server only
   loads (#760).** On 8 CPUs or more with no CPU quota, `auto` starts one
   helper fewer than the CPUs (seven on 8). While the server serves clients,
@@ -2129,32 +2505,36 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   halfway through what the script does. Regression suite
   `22-scan-large-count` measures it.
 
-- **Auto worker threads: half the available CPUs, rounded up, at least 2 (#873).**
-  `--threads 0` started the CPUs minus 2 (all of them below 4) up to 1.2.2;
-  it is now 1 worker on 1 CPU, 2 on 2, 3 or 4, 3 on 6, 4 on 8, 8 on 16.
-  Measured on a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs, across
-  14 workloads that saturate it, one worker per CPU lost up to 37.9% of the
-  throughput of the best count (8.2% on average) and raised the p99 of a
-  server that shared its machine by up to 1011%; half the CPUs lost 6.3% at
-  worst and 1.3% on average, with 13 of the 14 within 3% of the best count.
-  On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load; two workers were within a few percent of the best count except on `XADD` and pub  worst and 1.3% on average, with 13 of the 14 within 3% of the best count.sub (91-94%), which is why auto starts at least 2.
-  The CPUs left over are what the load generator, the application and the
-  server's own other threads (the AOF writer, the replication hub, a
-  background save) run on. The count is taken from the CPUs the process may
-  use: the CPUs online, cut down to the affinity mask (`taskset`, a cpuset,
-  `docker --cpuset-cpus`) and the cgroup CPU quota (`docker --cpus`, a
-  Kubernetes CPU limit, rounded down), at least one; `std`'s count is used
-  where the cgroup v1 files are the limit. The startup banner says what
-  limited the CPUs (`CPUs : 8 online, 2 available (a cgroup CPU quota of 2
-  CPUs)`) and how the worker count was chosen (`Worker threads : 1 (auto:
-  half the available CPUs, at least 2)`). `--threads N` starts exactly `N`, as before;
+- **The startup banner says what limits the CPUs and how the worker count was chosen (#873).**
+  `--threads 0` starts the CPUs minus 2, and all of them below 4, as 1.2.2
+  does: 1 worker on
+  1 CPU, 2 on 2, 3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32. The CPUs
+  counted are the ones the process may use: the CPUs online, cut down to the
+  affinity mask (`taskset`, a cpuset, `docker --cpuset-cpus`) and the cgroup
+  CPU quota (`docker --cpus`, a Kubernetes CPU limit, rounded down), at least
+  one; `std`'s count is used where the cgroup v1 files are the limit. The
+  startup banner says what limited the CPUs (`CPUs : 8 online, 4 available (a
+  cgroup CPU quota of 4 CPUs)`) and how the worker count was chosen (`Worker
+  threads : 2 (auto: the available CPUs minus 2, all of them below 4)`).
+  The measurements behind the count: on a `c7gn.metal` confined to 32 cores,
+  16 workers (half the CPUs) served pipelined `GET` at 13.16M operations a
+  second against 21.45M with `--threads 32`, and pipelined `SET` at 10.91M
+  against 18.34M; on a 32-vCPU `Standard_D32ps_v5`, 100 connections searching
+  vectors got 0.71-0.80x of 1.2.2's queries a second (30 workers there) with
+  16 workers (1.02-1.48x with `--threads 32`). On a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs,
+  across 14 workloads that saturate it, the CPUs minus 2 is 26.2% below the
+  best count at worst and 4.8% on average (10 of the 14 within 3%), half the
+  CPUs 6.3% and 1.3%, one per CPU 37.9% and 8.2%. A server that shares a small
+  machine with its load at moderate load does better with `--threads` set to
+  half its CPUs, as [CONFIGURATION.md](docs/CONFIGURATION.md#worker-threads)
+  says. The CPUs left over are what the load generator, the application and
+  the server's own other threads (the AOF writer, the replication hub, a
+  background save) run on. `--threads N` starts exactly `N`;
   `worker-cpu-affinity auto` binds the workers only when they are as many as
-  the CPUs, so with the default count it binds only on 1 or 2 CPUs; on more it takes `--threads` set to the CPUs.
-  The number of keyspace shards and the vector index helper threads
-  (`search-index-threads auto`) follow the CPUs, not the workers, and do not
-  change. A server that relied on the default starts fewer workers than the
-  CPUs and a different number than 1.2.2 on most machines (see Upgrading); set
-  `--threads` to keep the old count.
+  the CPUs, so with the default count it binds only on 1, 2 or 3 CPUs; on more
+  it takes `--threads` set to the CPUs. The number of keyspace shards and the
+  vector index helper threads (`search-index-threads auto`) follow the CPUs,
+  not the workers, and do not change.
   [PERFORMANCE.md](docs/PERFORMANCE.md#worker-threads) has the measurements.
 
 - **Every command costs a little less (#867).** The parts of the command
@@ -2583,6 +2963,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     below half full). The index alone, its nodes as allocated: 20.3
     bytes a member added in order, 25.8 at random, 17.6 built whole.
 
+- **A sorted set of up to 64 members in the large form keeps their order in
+  one array.** A set whose members are longer than
+  `zset-max-listpack-value` (64 bytes) is in the large form (`OBJECT
+  ENCODING` `skiplist`) from its first such member; its index of the
+  members' order is now one array of `(score, entry)` pairs, 16 bytes a
+  member, up to 64 members, and the counted tree past that (a tree brought
+  down to 32 members is an array again). The tree's smallest form is 1,824
+  bytes whatever the set holds. Measured on an Azure D4s_v5, 100,000 keys,
+  RSS after the load, 1.2.2 / now: 10 members of 100 bytes 218 / 194 MiB,
+  one member of 100 bytes 70 / 51, 32 members 722 / 514, 10 members of
+  2,048 bytes 2,071 / 2,105. `ZADD`, `ZINCRBY`, `ZRANGE`, `ZRANK` and
+  `ZSCORE` at 100 bytes and 2 KB, pipeline 1 and 16, run at 0.98-1.04x of
+  their rate with the tree alone.
+  Replies, snapshots, the AOF and replication are unchanged. Method and
+  numbers: `benchmarks/1.3.0/zset-memory/`.
+
 - **Lists take about half the memory, short elements a fifth (#297).** A
   list's elements are kept end to end in chunks of up to 64, each element
   between two copies of its length (one byte each for an element shorter
@@ -2977,20 +3373,47 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (it was ignored); a writer's worst `HSET` during the query 813 ms before,
   70 after. With no field TTL or nothing hidden, instructions a query do not
   move (callgrind, 0.1%).
+- **The Docker images are built on distroless Debian 13.** The runtime base is
+  `gcr.io/distroless/base-nossl-debian13` (glibc 2.41, CA certificates and time
+  zones; still no shell, no package manager and no OpenSSL), pinned by digest,
+  where it was the Debian 12 image (glibc 2.36). `libgcc_s` comes from
+  `debian:trixie-slim`, the binary is still linked on Debian 12 (it runs on any
+  newer glibc), and the image's entry point, user, health check
+  (`kividb --ping`) and variants are the same. Trivy at `--severity
+  CRITICAL,HIGH --ignore-unfixed` reports nothing on the four variants
+  (default, lua, tls, full), and 10 findings at all severities, all in glibc
+  with no fix released (7 low, 3 unrated).
 
 ### Fixed
 
-- **`replica-announce-ip` takes effect.** KiviDB accepted the setting and
-  did not act on it: `INFO replication` and `ROLE` listed the replica by
-  the address it connected from, which Sentinel may not reach behind NAT or
-  port mapping. The replica now sends the address to its master when it
-  connects (`REPLCONF ip-address`), and is listed by it. A
-  `replica-announce-ip` already in a configuration file takes effect with
-  this version. After a `CONFIG SET`, the new address is sent when the
-  replica next connects. The master refuses an address of 256 bytes or
-  more, as Redis does, and one with a comma or a control character, which
-  Redis takes; the replica then replicates all the same, listed by the
-  address it connects from.
+- **An HNSW KNN walks through the nodes of documents that left the index.**
+  A document that is deleted, unlinked, expired or written with another
+  vector leaves its node in the graph with its links, until the slot is
+  filled again or a compaction rebuilds the graph: a search goes on through
+  it and never returns it. When a slot is filled again, the nodes that
+  linked to it link to its nearest neighbour instead; a snapshot keeps each
+  link to such a node as a link to one of the live nodes it links to at
+  that layer (or reaches through others of these nodes), so that a graph
+  read back (at startup, or by a replica in a full sync) is walked the same
+  way. Documents written beside a group that later leaves, and linked
+  mostly through it, are found by a KNN, filtered or not. An unfiltered
+  search walks through at most four times its `EF_RUNTIME` (and at least
+  256) of these nodes, a filtered one at most its `EF_RUNTIME` (and at
+  least 64), outside its budget against a scan; a filtered search that
+  reaches that bound and holds fewer than K documents measures the
+  documents its filter lets in instead. A search whose entry point left
+  starts from it. A snapshot looks through each such node once a layer,
+  however many links lead to it, and reads only links for it: with 200,000
+  128-d vectors, 19% of them deleted, a `DEL` of an indexed document waits
+  on a `BGSAVE` at most some 210 ms on two cores, against 170-180 ms for a
+  graph written with these links dropped
+  (`benchmarks/1.3.0/knn-after-removal`).
+
+- **An HNSW graph is compacted whatever way its documents leave it.** The
+  compaction worker looks at the graphs every 500 ms and compacts one past
+  the thresholds a `DEL` asks for a compaction at (64 deleted nodes and a
+  fifth of the graph): documents that expire, leave the index's filter or
+  lose their vector field are counted as `DEL`ed ones are.
 
 - **`FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports the rows that
   reached the sort as `total_results` (#1130).** `LIMIT` and `SORTBY ...
@@ -3937,7 +4360,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with 14 significant digits and `10 / 2` as `5`, and `cmsgpack` packs `10 / 2` as
   an integer and `1.5` as a 32-bit float. The docs now say scripts run on
   Lua 5.4 and list what differs from Redis, with workarounds
-  ([SCRIPTS.md](docs/SCRIPTS.md)).
+  ([SCRIPTS.md](docs/SCRIPTS.md)). The check costs 201 to 368 more
+  instructions per `string.format` call (callgrind, 200,000 calls in one
+  `EVAL`): `EVALSHA` of a script of 20 `string.format` calls went from
+  60.0k to 57.4k requests a second (-4.4%, `redis-benchmark -c 50`, Azure
+  D4s_v5). A script with no `string.format` call measured 84k and 80k a
+  second, within that VM's run-to-run noise.
 
 - **Memory freed by a large delete goes back to the system once the server
   is idle (#753).** Deleting a hash of 3M fields left `used_memory` at
@@ -3950,6 +4378,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tens of milliseconds: `MEMORY PURGE` gives the memory back on demand.
   `INFO memory` has `allocator_trims` and `allocator_trims_skipped_busy`;
   `allocator-give-back no` turns it off. Linux builds on glibc only.
+  Measured on an Azure D4s_v5 (glibc 2.39), with the server idle after the
+  delete: RSS is at 16.9 MiB 1.5 s after the 3M-field `DEL` and 16.8 MiB
+  after the `HDEL`s. Redis 8.10.2 on the same VM went from 75.8 to
+  62.7 MiB over about 10 s, and from 39.1 to 13.5 MiB over about 7 s.
 
 - **A shard's table grows without holding up other clients (#752).** A
   full table grew in one step, every key hashed again with the shard
@@ -3964,6 +4396,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to live, every 20 s, now hands the shard to a waiting writer between its
   turns instead of taking it back first. The longest `PING` is now 21 ms
   at 8 million keys and 20-24 ms at 17.5 million (Redis: 17-18 ms).
+  Measured on an Azure D4s_v5 with the issue's harness: pipelines of 2,000
+  `SET`s of 16-byte values from redis-py, and a `PING` every millisecond on
+  another connection. Loading takes the same time.
 
 - **An atomic slot import that does not complete keeps the keys the node
   held of those slots before it (#745).** A canceled, failed or timed-out
@@ -3980,8 +4415,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A long `KEYS`, `SCAN` or `DEL` of a big value no longer holds up every
   other connection on the Tokio I/O model (#754).** The Tokio worker that
   got such a command was often the one waiting on the sockets for everyone,
-  so a `PING` on another connection waited for the whole command (140 ms
-  behind a `KEYS` over 2M keys). That work now runs with the worker's other
+  so a `PING` on another connection waited for the whole command: up to
+  134 ms behind a `KEYS` over 2M keys, 256 ms behind a `SCAN … COUNT
+  2000000` and 137 ms behind the `DEL` of a 3M-field hash, on an Azure
+  D4s_v5. It now waits 0.1 ms; the commands take the same time. (Redis
+  8.10.2, on one thread, held every connection for 202 to 471 ms in the same
+  runs.) That work now runs with the worker's other
   connections handed to another thread, and `KEYS` and `SCAN` copy only the
   keys that match. `DEL` now follows `lazyfree-lazy-user-del`: with `yes` it
   frees a big value in the background as `UNLINK` does, and a config file
@@ -4052,8 +4491,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fragment each table slot already keeps, and reads only the entries of
   that page; patterns such as `prefix:*`, `*suffix` and `*part*` are
   matched by comparing bytes. A full `SCAN 0 MATCH schedule:* COUNT 1000`
-  over 2,002,000 keys went from 1.31 s to 0.48 s (Redis 8.10.2:
-  0.53 s), and one without `MATCH` from 2.98 s to 1.93 s (Redis: 2.04 s).
+  over 2,002,000 keys went from 1.33 s to 0.48 s (Redis 8.10.2:
+  0.53 s), and one without `MATCH` from 3.09 s to 1.93 s (Redis: 2.04 s),
+  on an Azure D4s_v5 with redis-py on the same VM, median of three full
+  iterations.
   `HSCAN`, `SSCAN` and `ZSCAN` match patterns the same way. A `SCAN`
   cursor is now valid only on the server that gave it, until it restarts,
   as in Redis: one from before a restart, a failover or another replica
@@ -4106,9 +4547,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entries pending across 50 consumers, `XINFO CONSUMERS` took 82 ms and
   stalled every other client on its thread meanwhile. A group now also keeps
   each consumer's pending IDs, so these answer from that consumer's entries
-  alone, in well under a millisecond. The index is rebuilt as a group is
-  loaded, so the snapshot format is unchanged, and it adds about 5 bytes per
-  pending entry. `XPENDING` for a consumer whose name is not UTF-8 now lists
+  alone, in well under a millisecond: `XINFO CONSUMERS` in 0.059 ms instead
+  of 82 ms, and `XADD`s to a stream whose consumers were polled every
+  50 ms went from 38,820 to 104,384 a second (Azure D4s_v5, the server on
+  two cores). The index is rebuilt as a group is loaded, so the snapshot
+  format is unchanged, and it adds 7 bytes of `used_memory` per pending
+  entry (122 to 129) and 10 of RSS (144 to 154). `XPENDING` for a consumer whose name is not UTF-8 now lists
   only that consumer's entries; it used to list everyone's.
 
 - **`redis-cli --cluster reshard` no longer walks every key of a node for
@@ -4117,8 +4561,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   node to find one slot's, so on a node of millions of keys each call took
   hundreds of milliseconds and resharding moved a few slots a minute. A
   cluster node now keeps each key in the store shard of its slot, and these
-  commands look at that shard alone. Servers not in cluster mode place keys
-  as before, and pay nothing for it. Eviction and `RANDOMKEY` now pick a
+  commands look at that shard alone. With three masters of about 1M keys
+  each on one Azure D4s_v5, `redis-cli` 7.0.15 `--cluster reshard` of 1,000
+  slots (about 176,000 keys) took 272.2 s before and takes 23.6 s; what is
+  left is mostly `MIGRATE` itself. (redis-cli 8.10 moves slots with
+  `CLUSTER MIGRATION IMPORT` and does not use these commands.) Servers not
+  in cluster mode place keys the same way; they pay one predicted branch per
+  key lookup, within 0.1% of the instructions of a `GET` or `SET`. Eviction and `RANDOMKEY` now pick a
   shard in proportion to its keys, so the keys of one busy hash tag, all in
   one shard, are as likely to be evicted or returned as any others. Writes
   to the keys of one hash tag on a cluster node now share one shard lock,
@@ -4143,7 +4592,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is ever sent on it twice. A kept connection stays with the address its
   host name had when it was opened: if DNS moves the target during a
   resharding, `MIGRATE`s keep going to the old address until the connection
-  has been idle for 10 seconds, as in Redis.
+  has been idle for 10 seconds, as in Redis. 2,000 `MIGRATE`s to one
+  target opened 2,000 connections to it, and now open 1, as on Redis 8.10.2
+  (Azure D4s_v5).
 
 - **An index created since the last dump is whole after a restart that
   replays the AOF (#590).** The walk that indexes the documents once the
@@ -4165,7 +4616,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `masterauth` or the TLS files change. When a master's own password
   changes, the connections kept to it stay logged in as before until they
   close, as any long-lived client does, and searches fail with the login
-  error once they are replaced.
+  error once they are replaced. 2,000 `FT.SEARCH` calls to one node of a
+  three-master cluster opened 2,001 connections to each other master; they
+  now open at most 20 (the test's bound), of which 1 to 16 are kept (Azure
+  D4s_v5).
 
 - **`DEBUG SLEEP` returns Redis's errors for non-numeric and wrong-arity arguments (#657).**
   A non-numeric argument (`DEBUG SLEEP abc`) was reported as a wrong number
@@ -4371,6 +4825,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   could leave the sockets unpolled, so no client was accepted or read until
   they were done. They now run off the runtime, as `CONFIG SET appendonly
   yes` and `MIGRATE` do. `SAVE` still blocks its own client, as in Redis.
+  With 1.5M keys and `--threads 1` on an Azure D16s_v5, another client's
+  `PING` waited 532 ms of a 582 ms `SAVE`; it is now answered at once.
 
 - **Three tests that failed now and then under load no longer do (#420,
   #515, #681).** The two tests of the allocation counter measure the whole

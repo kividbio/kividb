@@ -2685,10 +2685,10 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         }
     }
     // The master this server replicates, under both of the setting's names.
+    // While a promotion waits for its thread, the one it followed before.
     let master = ctx
         .repl_state
-        .master_addr()
-        .filter(|_| ctx.repl_state.is_slave())
+        .master_for_config()
         .map(|(host, port)| format!("{host} {port}"))
         .unwrap_or_default();
     for name in ["replicaof", "slaveof"] {
@@ -2702,6 +2702,49 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         }
     }
     rows
+}
+
+/// After `CONFIG REWRITE` wrote `rows`: if they name a master the node is
+/// no replica of any more, or one a promotion waiting for its thread still
+/// names (`ReplState::master_for_config`), the file is written again
+/// without it once the promotion completes.
+fn rewrite_once_promoted(ctx: &Ctx, rows: &[(String, String)]) {
+    if !rows
+        .iter()
+        .any(|(name, value)| name == "replicaof" && !value.is_empty())
+    {
+        return;
+    }
+    let mut rows = rows.to_vec();
+    for (name, value) in rows.iter_mut() {
+        if name == "replicaof" || name == "slaveof" {
+            value.clear();
+        }
+    }
+    let mut config = ctx.config.with_values(&rows);
+    config.users = crate::acl::config_lines(ctx.acl_store, &config.requirepass);
+    ctx.repl_state
+        .rewrite_once_promoted(Box::new(move || match config.rewrite_with(&rows) {
+            Ok(()) => log_info!(
+                "Replication: Config file rewritten without replicaof, the promotion completed"
+            ),
+            Err(e) => {
+                let why = match e {
+                    crate::config::RewriteError::NoConfigFile => "no config file".to_string(),
+                    crate::config::RewriteError::DefaultConfigFile(path) => {
+                        format!("'{path}' is the default config file")
+                    }
+                    crate::config::RewriteError::Io(e) => e.to_string(),
+                    crate::config::RewriteError::DirectorySync(e) => {
+                        format!("its directory could not be synced: {e}")
+                    }
+                };
+                log_error!(
+                    "Replication: The promotion completed, and the config file could not be \
+                     rewritten without replicaof: {why}"
+                )
+            }
+        }));
 }
 
 /// Before a flush of `db` (`None`: of every database): the watched keys
@@ -2959,11 +3002,14 @@ const ALL_COMMANDS: &[&str] = &[
     "BITFIELD",
     "BITOP",
     "BITPOS",
+    "BITRANGEINTARRAY",
+    "BLESS",
     "BLMOVE",
     "BLMPOP",
     "BLPOP",
     "BRPOP",
     "BRPOPLPUSH",
+    "BZMOVE",
     "BZMPOP",
     "BZPOPMAX",
     "BZPOPMIN",
@@ -3101,6 +3147,7 @@ const ALL_COMMANDS: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SAVE",
     "SCAN",
     "SCARD",
@@ -3111,6 +3158,9 @@ const ALL_COMMANDS: &[&str] = &[
     "SETBIT",
     "SETEX",
     "SETRANGE",
+    "SEXPIRE",
+    "SEXPIREAT",
+    "SEXPIRETIME",
     "SHUTDOWN",
     "SINTER",
     "SINTERCARD",
@@ -3123,11 +3173,17 @@ const ALL_COMMANDS: &[&str] = &[
     "SMOVE",
     "SORT",
     "SORT_RO",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
+    "SPEXPIRETIME",
     "SPOP",
+    "SPTTL",
     "SRANDMEMBER",
     "SREM",
     "SSCAN",
     "SSUBSCRIBE",
+    "STTL",
     "SUBSCRIBE",
     "SUNION",
     "SUNIONSTORE",
@@ -3203,6 +3259,8 @@ const ALL_COMMANDS: &[&str] = &[
     "ZINTERCARD",
     "ZINTERSTORE",
     "ZLEXCOUNT",
+    "ZMOVE",
+    "ZMOVEMEMBER",
     "ZMPOP",
     "ZMSCORE",
     "ZPOPMAX",
@@ -3518,16 +3576,26 @@ const FAST_COMMANDS: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SCARD",
     "SELECT",
     "SETNX",
+    "SEXPIRE",
+    "SEXPIREAT",
+    "SEXPIRETIME",
     "SISMEMBER",
     "SMISMEMBER",
     "SMOVE",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
+    "SPEXPIRETIME",
     "SPOP",
+    "SPTTL",
     "SPUBLISH",
     "SREM",
     "STRLEN",
+    "STTL",
     "TDIGEST.BYRANK",
     "TDIGEST.BYREVRANK",
     "TDIGEST.CDF",
@@ -3653,6 +3721,10 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
             }
         }
     }
+    // `BLESS` is sorted into categories by its subcommands (`slow` has
+    // `BLESS|SCAN` alone), and `COMMAND` reports the container as Redis
+    // does: `@slow`.
+    categories.entry("BLESS").or_default().push("slow");
     let status = |words: Vec<String>| -> Vec<u8> {
         resp_array(words.iter().map(|word| resp_simple(word)).collect())
     };
@@ -3815,8 +3887,19 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "SUNIONSTORE",
             "SDIFFCARD",
             "SUNIONCARD",
+            "SADDEX",
+            "SEXPIRE",
+            "SPEXPIRE",
+            "SEXPIREAT",
+            "SPEXPIREAT",
+            "STTL",
+            "SPTTL",
+            "SEXPIRETIME",
+            "SPEXPIRETIME",
+            "SPERSIST",
         ],
         "sorted_set" | "sortedset" => vec![
+            "BZMOVE",
             "BZMPOP",
             "BZPOPMAX",
             "BZPOPMIN",
@@ -3830,6 +3913,8 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "ZINTERCARD",
             "ZINTERSTORE",
             "ZLEXCOUNT",
+            "ZMOVE",
+            "ZMOVEMEMBER",
             "ZMPOP",
             "ZMSCORE",
             "ZPOPMAX",
@@ -3890,6 +3975,7 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "BITFIELD_RO",
             "BITOP",
             "BITPOS",
+            "BITRANGEINTARRAY",
             "GETBIT",
             "SETBIT",
         ],
@@ -3951,6 +4037,7 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "XIDMPRECORD",
         ],
         "generic" => vec![
+            "BLESS",
             "COPY",
             "DEL",
             "DUMP",
@@ -4084,6 +4171,10 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "TTL",
             "TYPE",
             "UNLINK",
+            // The subcommands of `BLESS` that ask, as Redis has them; `SET`
+            // and `CLEAR` are `@write @dangerous`.
+            "BLESS|GET",
+            "BLESS|SCAN",
         ],
         // The module families, taken from the command table by prefix so a new
         // command joins its category by being registered.
@@ -4118,6 +4209,7 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             "BLPOP",
             "BRPOP",
             "BRPOPLPUSH",
+            "BZMOVE",
             "BZMPOP",
             "BZPOPMAX",
             "BZPOPMIN",
@@ -4140,15 +4232,23 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
                 "FLUSHALL", "FLUSHDB", "INFO", "KEYS", "MIGRATE", "RESTORE", "ROLE", "SORT",
                 "SWAPDB",
             ]);
+            // Keeping keys out of eviction can fill memory past the limit.
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR"]);
             cmds
         }
         // Redis sorts every command into one of these two; `fast` is the
-        // constant-time ones and `slow` is the rest.
-        "fast" => FAST_COMMANDS.to_vec(),
+        // constant-time ones and `slow` is the rest. `BLESS` is sorted by its
+        // subcommands: only `BLESS SCAN` is `slow`.
+        "fast" => {
+            let mut cmds = FAST_COMMANDS.to_vec();
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR", "BLESS|GET"]);
+            cmds
+        }
         "slow" => ALL_COMMANDS
             .iter()
             .copied()
-            .filter(|c| !FAST_COMMANDS.contains(c))
+            .filter(|c| !FAST_COMMANDS.contains(c) && *c != "BLESS")
+            .chain(["BLESS|SCAN"])
             .collect(),
         // Backed by the same authoritative write-command list already used to
         // gate replica read-only enforcement (`replication::is_write_command`)
@@ -4176,6 +4276,8 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
                 "FUNCTION|FLUSH",
                 "FUNCTION|RESTORE",
             ]);
+            // So are `BLESS SET` and `BLESS CLEAR`; `GET` and `SCAN` ask.
+            cmds.extend_from_slice(&["BLESS|SET", "BLESS|CLEAR"]);
             cmds
         }
         // Union of the existing data-access categories, minus anything
@@ -4207,6 +4309,9 @@ fn acl_cat_commands(category: &str) -> Option<Vec<&'static str>> {
             .iter()
             .flat_map(|cat| acl_cat_commands(cat).unwrap_or_default())
             .filter(|c| !crate::replication::is_write_command(c))
+            // No subcommand of `BLESS` reads a value: Redis has none of
+            // them in `@read`.
+            .filter(|c| *c != "BLESS" && !c.starts_with("BLESS|"))
             .collect();
             cmds.sort_unstable();
             cmds.dedup();
@@ -4291,6 +4396,7 @@ fn keysize_count(bins: &mut KeysizeBins, value: crate::store::ValueRef<'_>) {
         crate::store::ValueRef::String(b) => (0, b.len()),
         crate::store::ValueRef::List(l) => (1, l.read().len()),
         crate::store::ValueRef::Set(s) => (2, s.read().len()),
+        crate::store::ValueRef::SetEx(s) => (2, s.read().len()),
         crate::store::ValueRef::SortedSet(z) => (3, z.read().len()),
         crate::store::ValueRef::Hash(h) => (4, h.read().len()),
         crate::store::ValueRef::HashEx(h) => (4, h.read().len()),
@@ -4477,14 +4583,14 @@ pub(crate) fn extract_keys(args: &[&[u8]], with_flags: bool) -> Result<Vec<Vec<u
         | "OBJECT" | "HGET" | "HMGET" | "HGETALL" | "HKEYS" | "HVALS" | "HLEN" | "HEXISTS"
         | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME"
         | "HSTRLEN" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "SCARD" | "SMEMBERS"
-        | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN" | "ZCARD" | "ZRANGE"
-        | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE" | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX"
-        | "ZRANK" | "ZREVRANK" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANDMEMBER"
-        | "ZSCAN" | "XLEN" | "XRANGE" | "XREVRANGE" | "XINFO" | "XPENDING" | "KEYS" | "SCAN"
-        | "RANDOMKEY" | "JSON.GET" | "JSON.TYPE" | "JSON.STRLEN" | "JSON.OBJKEYS"
-        | "JSON.OBJLEN" | "JSON.ARRLEN" | "JSON.ARRINDEX" | "JSON.RESP" | "JSON.DEBUG"
-        | "VCARD" | "VDIM" | "VINFO" | "VISMEMBER" | "VEMB" | "VGETATTR" | "VLINKS"
-        | "VRANDMEMBER" | "VRANGE" | "VSIM" => {
+        | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN" | "STTL" | "SPTTL"
+        | "SEXPIRETIME" | "SPEXPIRETIME" | "ZCARD" | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX"
+        | "ZREVRANGE" | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX" | "ZRANK" | "ZREVRANK" | "ZSCORE"
+        | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANDMEMBER" | "ZSCAN" | "XLEN" | "XRANGE"
+        | "XREVRANGE" | "XINFO" | "XPENDING" | "KEYS" | "SCAN" | "RANDOMKEY" | "JSON.GET"
+        | "JSON.TYPE" | "JSON.STRLEN" | "JSON.OBJKEYS" | "JSON.OBJLEN" | "JSON.ARRLEN"
+        | "JSON.ARRINDEX" | "JSON.RESP" | "JSON.DEBUG" | "VCARD" | "VDIM" | "VINFO"
+        | "VISMEMBER" | "VEMB" | "VGETATTR" | "VLINKS" | "VRANDMEMBER" | "VRANGE" | "VSIM" => {
             if args.len() < 2 {
                 return Err("ERR Invalid arguments specified".into());
             }
@@ -4498,10 +4604,11 @@ pub(crate) fn extract_keys(args: &[&[u8]], with_flags: bool) -> Result<Vec<Vec<u
         | "HINCRBY" | "HINCRBYFLOAT" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
         | "HPERSIST" | "HGETDEL" | "HGETEX" | "HSETEX" | "LPUSH" | "RPUSH" | "LPUSHX"
         | "RPUSHX" | "LPOP" | "RPOP" | "LSET" | "LINSERT" | "LREM" | "LTRIM" | "LMPOP" | "SADD"
-        | "SREM" | "SPOP" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP"
-        | "XADD" | "XDEL" | "XDELEX" | "XTRIM" | "XSETID" | "XGROUP" | "XACK" | "XAUTOCLAIM"
-        | "XCLAIM" | "XREADGROUP" | "PFADD" | "BITOP" | "BITFIELD" | "GEOADD" | "JSON.SET"
-        | "JSON.DEL" | "JSON.MSET" | "JSON.NUMINCRBY" | "JSON.NUMMULTBY" | "JSON.STRAPPEND"
+        | "SREM" | "SPOP" | "SADDEX" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT"
+        | "SPERSIST" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP" | "XADD"
+        | "XDEL" | "XDELEX" | "XTRIM" | "XSETID" | "XGROUP" | "XACK" | "XAUTOCLAIM" | "XCLAIM"
+        | "XREADGROUP" | "PFADD" | "BITOP" | "BITFIELD" | "GEOADD" | "JSON.SET" | "JSON.DEL"
+        | "JSON.MSET" | "JSON.NUMINCRBY" | "JSON.NUMMULTBY" | "JSON.STRAPPEND"
         | "JSON.ARRAPPEND" | "JSON.ARRINSERT" | "JSON.ARRPOP" | "JSON.ARRTRIM" | "JSON.CLEAR"
         | "JSON.TOGGLE" | "JSON.MERGE" | "VADD" | "VREM" | "VSETATTR" | "TS.ADD" | "TS.INCRBY"
         | "TS.DECRBY" | "TS.CREATE" | "TS.DEL" | "TS.ALTER" => {
@@ -5112,6 +5219,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!(
                     "evicted_keys:{}\r\n",
                     crate::stats::EVICTED_KEYS.load(Ordering::Relaxed)
+                ));
+                // Keys kept out of eviction (`BLESS`), in every database.
+                out.push_str(&format!(
+                    "blessed_keys:{}\r\n",
+                    crate::commands::bless::blessed_keys(ctx.store)
                 ));
                 out.push_str(&format!(
                     "evicted_scripts:{}\r\n",
@@ -5730,22 +5842,24 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "aof_current_rewrite_time_sec:{}\r\n",
                     crate::aof::current_rewrite_secs()
                 ));
-                match crate::aof::last_rewrite_duration() {
-                    // Redis reports whole seconds, so keep that field
-                    // wire-compatible for tools that already parse it.
-                    Some(d) => {
-                        out.push_str(&format!("aof_last_rewrite_time_sec:{}\r\n", d.as_secs()))
-                    }
-                    None => out.push_str("aof_last_rewrite_time_sec:-1\r\n"),
-                }
-                // ...and report milliseconds alongside it, because a rewrite
-                // here is normally sub-second (16ms at 1M keys), which the
-                // seconds field renders as an indistinguishable `0`.
-                match crate::aof::last_rewrite_duration() {
-                    Some(d) => {
-                        out.push_str(&format!("aof_last_rewrite_time_ms:{}\r\n", d.as_millis()))
-                    }
-                    None => out.push_str("aof_last_rewrite_time_ms:-1\r\n"),
+                let last = crate::aof::last_rewrite();
+                // Keep Redis's seconds and the existing millisecond field.
+                // A short gate hold or log handoff needs finer resolution.
+                for (name, value) in [
+                    ("time_sec", last.map(|t| t.total.as_secs() as u128)),
+                    ("time_ms", last.map(|t| t.total.as_millis())),
+                    ("gate_us", last.and_then(|t| t.gate).map(|d| d.as_micros())),
+                    ("capture_us", last.map(|t| t.capture.as_micros())),
+                    ("handoff_us", last.map(|t| t.handoff.as_micros())),
+                    ("workers", last.map(|t| t.workers as u128)),
+                    (
+                        "worker_median_us",
+                        last.map(|t| t.worker_median.as_micros()),
+                    ),
+                    ("worker_max_us", last.map(|t| t.worker_max.as_micros())),
+                ] {
+                    let value = value.map_or(-1, |n| n as i128);
+                    out.push_str(&format!("aof_last_rewrite_{name}:{value}\r\n"));
                 }
                 out.push_str(&format!(
                     "aof_last_bgrewrite_status:{}\r\n",
@@ -6055,7 +6169,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     let mut config = ctx.config.with_values(&rows);
                     config.users = crate::acl::config_lines(ctx.acl_store, &config.requirepass);
                     match config.rewrite_with(&rows) {
-                        Ok(()) => Some(resp_simple("OK")),
+                        Ok(()) => {
+                            rewrite_once_promoted(ctx, &rows);
+                            Some(resp_simple("OK"))
+                        }
                         Err(RewriteError::NoConfigFile) => Some(resp_error(
                             "ERR The server is running without a config file",
                         )),
@@ -6284,7 +6401,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 if !std::str::from_utf8(cmd[2]).is_ok_and(|s| s.eq_ignore_ascii_case("one")) {
                     return Some(resp_error("ERR syntax: REPLICAOF NO ONE"));
                 }
-                ctx.repl_state.become_master();
+                if let Err(why) = ctx.repl_state.try_become_master() {
+                    return Some(resp_error(&format!("ERR {why}")));
+                }
                 log_info!("Replication: Promoted to master via REPLICAOF NO ONE");
                 return Some(resp_simple("OK"));
             }
@@ -6311,8 +6430,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             // Synchronous role change: on return this node is a read-only
             // replica of `host:port`, whether or not that master answers.
-            crate::replication::replica_client::ReplicaStarter::from_ctx(ctx)
-                .start(host.to_string(), port);
+            // Inside `EXEC`, refused while a full sync is putting a dataset
+            // in place (see `ReplicaStarter::start_from_command`).
+            if let Err(why) = crate::replication::replica_client::ReplicaStarter::from_ctx(ctx)
+                .start_from_command(host.to_string(), port)
+            {
+                return Some(resp_error(&format!("ERR {why}")));
+            }
 
             Some(resp_simple("OK"))
         }

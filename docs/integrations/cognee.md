@@ -6,7 +6,7 @@ access to a Ladybug (Kuzu) graph from several processes. Point `CACHE_HOST` and 
 
 **Which image:** the default `kividb/kividb` image is enough for the session cache and usage logs. The
 shared Ladybug lock (`SHARED_LADYBUG_LOCK=true`, or the older `SHARED_KUZU_LOCK`) needs
-**`kividb/kividb:v1.2.0-lua`** (or `-full`). It is a redis-py `Lock`, and releasing one runs a Lua script
+**`kividb/kividb:v1.3.0-lua`** (or `-full`). It is a redis-py `Lock`, and releasing one runs a Lua script
 (`EVALSHA`).
 
 **Checked**, with `cognee` `1.6.6`:
@@ -22,7 +22,7 @@ The harness, its pins and the results are in [`benchmarks/cognee-compat/`](../..
 ## Install
 
 ```bash
-docker run -d -p 6380:6380 kividb/kividb:v1.2.0-lua   # or kividb/kividb if you don't use the shared lock
+docker run -d -p 6380:6380 kividb/kividb:v1.3.0-lua   # or kividb/kividb if you don't use the shared lock
 pip install "cognee[redis]"
 ```
 

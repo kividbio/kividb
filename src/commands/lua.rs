@@ -5458,6 +5458,8 @@ fn install_eval_timeout_hook(lua: &Lua) -> Result<(), String> {
                 // as every other client's command is now, rather than left
                 // waiting for the turn this script, or another, holds.
                 crate::lua_vm_blocking::answer_queued_scripts_busy();
+                // So are the scripts queued for a key's or a tag's turn.
+                crate::tag_locks::answer_turn_queues_busy();
             }
             // Redis: exceeding lua-time-limit makes the server BUSY for other clients; the script
             // keeps running until SCRIPT KILL (read-only) — do not abort here on time alone.

@@ -1,13 +1,15 @@
 # Benchmarks and compatibility harnesses
 
-Performance results live in [LATEST.md](LATEST.md) and the per-release folders. The `*-compat/` folders
+Performance results live in [LATEST.md](LATEST.md) and the per-release folders; the numbers for 1.3.0, with
+the harness that produced them, the raw results and the charts, are in [1.3.0/REPORT.md](1.3.0/REPORT.md).
+The `*-compat/` folders
 hold one harness per framework: each runs that framework's own Redis tests against KiviDB and against
 Redis, and its page in `docs/integrations/` says what passes.
 
 ## Compatibility harnesses in CI
 
 [`.github/workflows/compat.yml`](../.github/workflows/compat.yml) runs the harnesses that follow the
-contract below against KiviDB and Redis 8.10, one after another on one runner: on each release, and by
+contract below against KiviDB and Redis 8.12, one after another on one runner: on each release, and by
 hand (with a pre-release image before a release). It fails when a check passes on Redis and fails on
 KiviDB, when KiviDB stops passing a check its harness lists in `kividb-passes.txt`, or when a harness
 could not run (its setup failed, a server did not start, or a run left no results), and the job
@@ -45,7 +47,7 @@ ci.sh run DIR PORT OUT.xml   run its tests against a server already listening on
   its test fixtures.
 
 To add a harness to the workflow, write its `ci.sh`, try it locally with
-`KIVIDB_IMAGE=kividb/kividb:<tag> REDIS_IMAGE=redis:8.10.3 benchmarks/ci/run-harness.sh <name>`, and
+`KIVIDB_IMAGE=kividb/kividb:<tag> REDIS_IMAGE=redis:8.12.2 benchmarks/ci/run-harness.sh <name>`, and
 add a step for it to `compat.yml` with its own `timeout-minutes`.
 
 ### Harnesses in CI so far
@@ -55,6 +57,7 @@ add a step for it to `compat.yml` with its own `timeout-minutes`.
 | `semantic-kernel` | semantic-kernel 1.47.0 | a few seconds, after a `uv sync` of several minutes |
 | `haystack-valkey` | valkey-haystack 1.0.0 | under 30 s |
 | `gptcache` | GPTCache 0.1.44 | 1 to 5 min (the first run downloads its ONNX model) |
+| `redisvl` | redisvl 0.32.0, through this folder's own harness (67 checks) | seconds, after an install of under a minute (not yet timed in CI) |
 | `langchain` | langchain-redis 0.2.6, through this folder's own harness (33 checks) | under 10 s in all, the install included |
 | `langgraph` | langgraph-checkpoint-redis 0.6.0 with langgraph 1.2.19, through this folder's own harness (23 checks) | under 10 s in all, the install included |
 | `llamaindex` | llama-index-core 0.14.25 with its Redis stores, through this folder's own harness (54 checks) | under 10 s in all, the install included |
@@ -68,4 +71,4 @@ add a step for it to `compat.yml` with its own `timeout-minutes`.
 | `client-tracking` | `CLIENT TRACKING ON REDIRECT <id> NOLOOP` with invalidations on `__redis__:invalidate`, the way Frappe uses it (17 checks); default image | seconds |
 | `open-webui-valkey` | Open WebUI's `ValkeyClient` (valkey.py at a pinned commit, valkey-glide-sync 2.5.2) as shipped, 17 checks; default image. Redis fails every check (it is not Valkey), so the job holds KiviDB to `kividb-passes.txt`, and `control.sh` runs the same checks against valkey/valkey-bundle 9.2.0 | seconds |
 | `ratelimit-scripts` | the rate limiters' scripts called as their gateways call them: Spring Cloud Gateway v5.1.0 `request_rate_limiter.lua`, Traefik v3.7.17's token bucket, Kong 3.9.4's `incr` + `expire` (18 checks); `lua` variant | seconds |
-| `redis-exporter` | oliver006/redis_exporter v1.66.0 (the KiviDB operator's metrics sidecar): its scrape, 15 metrics checked against a known workload (11 for exact numbers), and which of the 164 metric names it reports for Redis 8.10.3 it also reports for KiviDB; KiviDB's missing ones are in `known-gaps.txt` (default image) | seconds, after pulling the image |
+| `redis-exporter` | oliver006/redis_exporter v1.66.0 (the KiviDB operator's metrics sidecar): its scrape, 15 metrics checked against a known workload (11 for exact numbers), and which of the 164 metric names it reports for Redis 8.12.2 it also reports for KiviDB; the ones KiviDB does not report are in `known-gaps.txt` (default image) | seconds, after pulling the image |

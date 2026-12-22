@@ -205,6 +205,40 @@ read". If you find yourself reaching for `select!` or `timeout` around a
 longer reproduces; those pub/sub failures were timing-dependent and the specific
 test varied between runs.)
 
+## Since 1.3.0
+
+- **Both I/O loops read a client while its replies wait (#865).** A client
+  that sends a whole pipeline and only then reads the replies is read as it
+  sends, and what is read is run after the waiting replies, a read's worth at
+  a time. What is read counts against `client-query-buffer-limit`, and with
+  the replies waiting, against the hard `client-output-buffer-limit` of the
+  client's class. The same holds for the replies a blocking command writes
+  before it waits; if that write fails, the client is closed and what it
+  pipelined after the blocking command is not run.
+- **A long command does not hold up the other connections of its io_uring
+  thread (#762).** `KEYS` over 65,536 keys or more, `SCAN` with a `COUNT` and
+  a database that large, `HGETALL`, `SMEMBERS`, `LRANGE` and `SORT` without
+  `STORE` over 65,536 elements or more, and the free of a big value after
+  `DEL` run on a small pool of threads. The connection waits for that work
+  before it writes the reply or reads its next command, so its replies stay
+  in order, and its thread serves its other connections meanwhile. Inside
+  `MULTI`/`EXEC`, in a script, in cluster mode (`HGETALL`, `SMEMBERS`,
+  `LRANGE`, `SORT`) and in a command that takes the command gate alone, the
+  work runs where it is. On the Tokio loop (#754) the work runs with the
+  worker's other connections handed to another thread.
+- **What a client reads after a push that woke a blocked client includes that
+  client's pop (#42).** A command that reads runs only once the clients woken
+  by the commands before it on the same connection have looked at their keys
+  (at most 100 ms for a client that cannot look at once). Writes and replies
+  are not held.
+- **A tiny positive blocking timeout waits 1 ms and replies nil (#704)**, as
+  in Redis: every blocking list and sorted-set command takes a decimal
+  timeout down to about `1.8e-4951`; `0` still waits for ever, and a negative
+  timeout is refused (`timeout is negative`).
+- **`CLIENT UNBLOCK` reaches a client that was woken and is parking again**,
+  and a blocking pop that ends with nothing does not wake the next client
+  waiting on its key.
+
 ## Found at the same time
 
 `MULTI`/`EXEC` was not isolated from concurrent reads, on both I/O models and

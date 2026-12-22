@@ -672,7 +672,20 @@ fn lastsave_starts_at_the_start_and_moves_with_every_save() {
     let mut c = server.conn();
     let started = c.cmd(&["LASTSAVE"]).i();
     assert!(started >= before && started <= unix_now(), "{started}");
-    assert_eq!(persistence_field(&mut c, "aof_last_rewrite_time_ms"), -1);
+    for suffix in [
+        "time_ms",
+        "gate_us",
+        "capture_us",
+        "handoff_us",
+        "workers",
+        "worker_median_us",
+        "worker_max_us",
+    ] {
+        assert_eq!(
+            persistence_field(&mut c, &format!("aof_last_rewrite_{suffix}")),
+            -1
+        );
+    }
     assert_eq!(persistence_field(&mut c, "rdb_last_bgsave_time_sec"), -1);
 
     // LASTSAVE counts in seconds.
@@ -690,6 +703,15 @@ fn lastsave_starts_at_the_start_and_moves_with_every_save() {
     }
     assert!(persistence_field(&mut c, "aof_last_rewrite_time_ms") >= 0);
     assert!(persistence_field(&mut c, "aof_last_rewrite_time_sec") >= 0);
+    let gate = persistence_field(&mut c, "aof_last_rewrite_gate_us");
+    let capture = persistence_field(&mut c, "aof_last_rewrite_capture_us");
+    let handoff = persistence_field(&mut c, "aof_last_rewrite_handoff_us");
+    assert!(capture >= 0 && handoff >= 0 && gate >= capture + handoff);
+    // One key is below snapshot::PARALLEL_CAPTURE_MIN_KEYS.
+    assert_eq!(persistence_field(&mut c, "aof_last_rewrite_workers"), 1);
+    let median = persistence_field(&mut c, "aof_last_rewrite_worker_median_us");
+    let max = persistence_field(&mut c, "aof_last_rewrite_worker_max_us");
+    assert!(median >= 0 && median == max && max <= capture);
 
     assert!(c.cmd(&["BGSAVE"]).s().contains("started"));
     wait_for_field(&mut c, "rdb_bgsave_in_progress", 0);
@@ -3069,6 +3091,7 @@ fn a_failed_sync_of_the_old_log_refuses_writes_until_a_checkpoint() {
         std::fs::remove_file(&marked).unwrap();
         std::fs::remove_file(&start).unwrap();
         wait_for_text(&mut c, "aof_last_bgrewrite_status", "err");
+        assert_eq!(persistence_field(&mut c, "aof_last_rewrite_capture_us"), -1);
         // The disk is healthy again: the writer's next sync, of the old log
         // and of the log, succeeds.
         std::fs::remove_file(&failing).unwrap();
@@ -3335,5 +3358,1046 @@ fn a_sync_failing_while_a_checkpoint_clears_an_earlier_one_keeps_writes_refused(
                 ("next", None),
             ],
         );
+    }
+}
+
+// ── Time series from 1.1 ─────────────────────────────────────────────────────
+
+/// Saved by the KiviDB 1.1.3 release binary (linux-x86_64) after `TS.CREATE
+/// src RETENTION 86400000 DUPLICATE_POLICY MAX LABELS sensor s1`, `TS.CREATE
+/// dst LABELS sensor s1-avg`, `TS.CREATERULE src dst AGGREGATION AVG 60000`,
+/// `TS.ADD src 1000 10`, `TS.ADD src 2000 20` and `SAVE`. 1.1.3 wrote the
+/// open bucket to `dst`: (0, 15).
+const TS_RULES_1_1_3: &str = "tests/fixtures/kividb-1.1.3-ts-rules.kdb";
+
+/// Saved by the same binary after `TS.CREATE a`, `TS.CREATE b`, `TS.CREATE
+/// shared`, `TS.CREATERULE b shared AGGREGATION SUM 1000`, `TS.CREATERULE a
+/// shared AGGREGATION SUM 1000`, `TS.CREATE src2`, `TS.CREATE dexp`,
+/// `TS.CREATERULE src2 dexp AGGREGATION SUM 1000`, `PEXPIRE dexp 1500` and
+/// `SAVE`: two sources of one series, and a destination long past its time.
+const TS_TWO_SOURCES_1_1_3: &str = "tests/fixtures/kividb-1.1.3-ts-two-sources.kdb";
+
+/// `TS.INFO key`'s field `name`.
+fn ts_info(c: &mut Conn, key: &str, name: &str) -> V {
+    c.cmd(&["TS.INFO", key]).field(name).clone()
+}
+
+/// The samples of series `key` from `from` to `to`: (timestamp, value).
+fn samples(c: &mut Conn, key: &str, from: &str, to: &str) -> Vec<(String, String)> {
+    let text = |v: &V| match v {
+        V::Int(n) => n.to_string(),
+        other => other.s().to_string(),
+    };
+    c.cmd(&["TS.RANGE", key, from, to])
+        .arr()
+        .iter()
+        .map(|pair| (text(&pair.arr()[0]), text(&pair.arr()[1])))
+        .collect()
+}
+
+/// `TS.INFO src`'s rules as the fixture's rule is shown.
+fn fixture_rule() -> V {
+    V::Arr(vec![V::Arr(vec![
+        V::Str("dst".into()),
+        V::Str("60000".into()),
+        V::Str("AVG".into()),
+        V::Str("0".into()),
+    ])])
+}
+
+/// A directory with `fixture` as its `dump.kdb`.
+fn dir_with(fixture: &str) -> PathBuf {
+    let dir = tempfile::tempdir().unwrap().keep();
+    std::fs::copy(fixture, dir.join("dump.kdb")).unwrap();
+    dir
+}
+
+/// The links of the fixture as a master has them once it has linked them,
+/// and the rest of the series as 1.1.3 kept it.
+fn assert_fixture_linked(c: &mut Conn) {
+    assert_eq!(ts_info(c, "src", "rules"), fixture_rule());
+    assert_eq!(ts_info(c, "dst", "sourceKey").s(), "src");
+    assert_eq!(ts_info(c, "src", "retentionTime").s(), "86400000");
+    assert_eq!(ts_info(c, "src", "chunkSize").s(), "4096");
+    assert_eq!(
+        ts_info(c, "src", "duplicatePolicy").s().to_lowercase(),
+        "max"
+    );
+    assert_eq!(
+        ts_info(c, "src", "labels"),
+        V::Arr(vec![V::Arr(vec![
+            V::Str("sensor".into()),
+            V::Str("s1".into())
+        ])])
+    );
+}
+
+/// A time series loaded from a 1.1 snapshot by a master keeps its compaction
+/// rule, with the semantics of a rule `TS.CREATERULE` makes: the destination
+/// names its source, and a sample that closes a bucket writes that bucket,
+/// from all of its samples, over the open bucket 1.1 wrote. All of it holds
+/// again after a save and a restart.
+#[test]
+fn a_1_1_snapshot_keeps_its_compaction_rules() {
+    let mut server = start_in(&dir_with(TS_RULES_1_1_3), &[]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    // 1.1.3 wrote (0, 15) for 10 and 20; with 60 the bucket at 0 is 30,
+    // written once 61000 closes it.
+    assert_eq!(c.cmd(&["TS.ADD", "src", "30000", "60"]).i(), 30000);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
+    assert_eq!(
+        samples(&mut c, "dst", "0", "0"),
+        [("0".to_string(), "30".to_string())]
+    );
+
+    assert!(c.cmd(&["SAVE"]).ok());
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    server.restart_with(&[]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    // 120000 closes the bucket at 60000.
+    assert_eq!(c.cmd(&["TS.ADD", "src", "120000", "40"]).i(), 120000);
+    assert_eq!(
+        samples(&mut c, "dst", "60000", "60000"),
+        [("60000".to_string(), "30".to_string())]
+    );
+
+    // Started once more on what was saved: the same links.
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    server.restart_with(&[]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(
+        samples(&mut c, "dst", "0", "0"),
+        [("0".to_string(), "30".to_string())]
+    );
+    assert_eq!(c.cmd(&["TS.ADD", "src", "120000", "3"]).i(), 120000);
+    assert_eq!(
+        samples(&mut c, "dst", "60000", "60000"),
+        [("60000".to_string(), "30".to_string())]
+    );
+}
+
+/// Under the AOF, the links a master makes are in its log as
+/// `TS.CREATERULE`: a restart that loads the 1.1 snapshot again and replays
+/// the log on top ends with the same links and the same buckets, and links
+/// nothing more.
+#[test]
+fn links_made_from_a_1_1_snapshot_are_in_the_aof() {
+    let mut server = start_in(&dir_with(TS_RULES_1_1_3), &["--aof"]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
+    let before = samples(&mut c, "dst", "-", "+");
+    assert_eq!(before, [("0".to_string(), "15".to_string())]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let log = server.dir.join("appendonly.aof");
+    while !std::fs::read(&log).is_ok_and(|bytes| {
+        bytes
+            .windows(b"TS.CREATERULE".len())
+            .any(|w| w == b"TS.CREATERULE")
+    }) {
+        assert!(Instant::now() < deadline, "no TS.CREATERULE in the AOF");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+
+    server.restart_with(&["--aof"]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(samples(&mut c, "dst", "-", "+"), before);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "120000", "40"]).i(), 120000);
+    assert_eq!(
+        samples(&mut c, "dst", "60000", "60000"),
+        [("60000".to_string(), "30".to_string())]
+    );
+    let log = std::fs::read(&log).unwrap();
+    let rules = log
+        .windows(b"TS.CREATERULE".len())
+        .filter(|w| *w == b"TS.CREATERULE")
+        .count();
+    assert_eq!(rules, 1, "linked again on the restart");
+
+    // Started once more: the log has the links, and nothing is linked again.
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    server.restart_with(&["--aof"]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "180000", "1"]).i(), 180000);
+    assert_eq!(
+        samples(&mut c, "dst", "120000", "120000"),
+        [("120000".to_string(), "40".to_string())]
+    );
+    let log = std::fs::read(server.dir.join("appendonly.aof")).unwrap();
+    let rules = log
+        .windows(b"TS.CREATERULE".len())
+        .filter(|w| *w == b"TS.CREATERULE")
+        .count();
+    assert_eq!(rules, 1, "linked again on the second restart");
+}
+
+/// A server started at `port` in `dir`.
+fn start_on(dir: &Path, port: u16, extra: &[&str]) -> Server {
+    let child = kividb(dir, port, extra)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("could not start kividb");
+    let server = Server {
+        port,
+        dir: dir.to_path_buf(),
+        child,
+    };
+    assert_eq!(server.conn().cmd(&["PING"]).s(), "PONG");
+    server
+}
+
+/// What a series shows of its links and buckets, to compare two nodes.
+fn series_state(c: &mut Conn) -> Vec<V> {
+    vec![
+        ts_info(c, "src", "rules"),
+        ts_info(c, "dst", "sourceKey"),
+        c.cmd(&["TS.RANGE", "dst", "-", "+"]),
+    ]
+}
+
+/// `INFO stats`' field `name`.
+fn stat(c: &mut Conn, name: &str) -> u64 {
+    let info = c.cmd(&["INFO", "stats"]);
+    let prefix = format!("{name}:");
+    info.s()
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in INFO stats"))
+}
+
+/// A node started as a replica on a 1.1 snapshot does not link it: it takes
+/// its links from its master. A master started on the same snapshot links
+/// it and sends the links down its stream. A replica that holds the same
+/// snapshot is continued, and takes the links from the stream; one that
+/// holds nothing is sent the master's image, linked. Either way it ends with
+/// the master's links and buckets.
+#[test]
+fn a_replica_takes_the_links_from_its_master() {
+    for holds_the_snapshot in [true, false] {
+        let master_port = free_port();
+        let replica_dir = if holds_the_snapshot {
+            dir_with(TS_RULES_1_1_3)
+        } else {
+            tempfile::tempdir().unwrap().keep()
+        };
+        let mut replica = start_on(
+            &replica_dir,
+            free_port(),
+            &["--replicaof", "127.0.0.1", &master_port.to_string()],
+        );
+        let mut r = replica.conn();
+        if holds_the_snapshot {
+            assert_eq!(ts_info(&mut r, "src", "rules"), V::Arr(vec![]));
+            assert_eq!(ts_info(&mut r, "dst", "sourceKey"), V::Nil);
+        }
+
+        let master = start_on(&dir_with(TS_RULES_1_1_3), master_port, &[]);
+        let mut m = master.conn();
+        assert_fixture_linked(&mut m);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !r
+            .cmd(&["INFO", "replication"])
+            .s()
+            .contains("master_link_status:up")
+        {
+            assert!(Instant::now() < deadline, "the replica never synced");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (full, continued) = (stat(&mut m, "sync_full"), stat(&mut m, "sync_partial_ok"));
+        if holds_the_snapshot {
+            assert!(
+                full == 0 && continued >= 1,
+                "continued: sync_full {full}, sync_partial_ok {continued}"
+            );
+        } else {
+            assert!(
+                full >= 1 && continued == 0,
+                "sent the data: sync_full {full}, sync_partial_ok {continued}"
+            );
+        }
+        // Two buckets closed, at 0 and at 60000.
+        for (at, value) in [(30000, "60"), (61000, "30"), (121000, "1")] {
+            let added = m.cmd(&["TS.ADD", "src", &at.to_string(), value]);
+            assert_eq!(added.i(), at);
+        }
+        assert_eq!(
+            samples(&mut m, "dst", "-", "+"),
+            [
+                ("0".to_string(), "30".to_string()),
+                ("60000".to_string(), "30".to_string())
+            ]
+        );
+        let want = series_state(&mut m);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while series_state(&mut r) != want {
+            assert!(
+                Instant::now() < deadline,
+                "replica {:?}, master {want:?}",
+                series_state(&mut r)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        replica.child.kill().unwrap();
+        replica.child.wait().unwrap();
+    }
+}
+
+/// A series that two sources have a 1.1 rule to is linked to the first of
+/// them by name; the other's rule is dead (#593). A destination long past
+/// its time is linked as the snapshot has it, then expired: its source's
+/// rule is dead after.
+#[test]
+fn a_1_1_snapshot_with_two_sources_of_one_series() {
+    let server = start_in(&dir_with(TS_TWO_SOURCES_1_1_3), &[]);
+    let mut c = server.conn();
+    assert_eq!(ts_info(&mut c, "shared", "sourceKey").s(), "a");
+    let rule = V::Arr(vec![V::Arr(vec![
+        V::Str("shared".into()),
+        V::Str("1000".into()),
+        V::Str("SUM".into()),
+        V::Str("0".into()),
+    ])]);
+    assert_eq!(ts_info(&mut c, "a", "rules"), rule);
+    assert_eq!(ts_info(&mut c, "b", "rules"), V::Arr(vec![]));
+    for (key, at) in [("a", "100"), ("b", "200"), ("a", "1500")] {
+        c.cmd(&["TS.ADD", key, at, "1"]);
+    }
+    assert_eq!(
+        samples(&mut c, "shared", "-", "+"),
+        [("0".to_string(), "1".to_string())]
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while c.cmd(&["EXISTS", "dexp"]).i() != 0 {
+        assert!(Instant::now() < deadline, "dexp never expired");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ts_info(&mut c, "src2", "rules"), V::Arr(vec![]));
+}
+
+/// A rule whose destination was deleted and made again is dead (#593), and
+/// stays so through a save and a restart: the snapshot says its links are as
+/// written.
+#[test]
+fn a_dead_compaction_rule_stays_dead_across_a_restart() {
+    let mut server = Server::start(&[]);
+    let mut c = server.conn();
+    assert!(c.cmd(&["TS.CREATE", "s"]).ok());
+    assert!(c.cmd(&["TS.CREATE", "d"]).ok());
+    assert!(
+        c.cmd(&["TS.CREATERULE", "s", "d", "AGGREGATION", "SUM", "10"])
+            .ok()
+    );
+    assert_eq!(c.cmd(&["DEL", "d"]).i(), 1);
+    assert!(c.cmd(&["TS.CREATE", "d"]).ok());
+    assert_eq!(ts_info(&mut c, "s", "rules"), V::Arr(vec![]));
+    assert!(c.cmd(&["SAVE"]).ok());
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    server.restart_with(&[]);
+    let mut c = server.conn();
+    assert_eq!(ts_info(&mut c, "s", "rules"), V::Arr(vec![]));
+    assert_eq!(ts_info(&mut c, "d", "sourceKey"), V::Nil);
+    assert_eq!(c.cmd(&["TS.ADD", "s", "1", "1"]).i(), 1);
+    assert_eq!(c.cmd(&["TS.ADD", "s", "20", "1"]).i(), 20);
+    assert!(samples(&mut c, "d", "-", "+").is_empty());
+}
+
+/// A master as 1.1 is to a replica: the handshake answered; a `PSYNC` that
+/// asks to continue its stream continued, and any other answered with a full
+/// sync carrying `image` and then `stream`, after which it sends nothing.
+struct OldMaster {
+    port: u16,
+    full_syncs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The id of [`OldMaster`]'s stream.
+const OLD_MASTER_ID: &str = "0000000000000000000000000000000000000000";
+
+impl OldMaster {
+    fn start(image: Vec<u8>, stream: Vec<u8>) -> OldMaster {
+        let port = free_port();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let full_syncs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&full_syncs);
+        std::thread::spawn(move || {
+            for link in listener.incoming().flatten() {
+                let (image, stream) = (image.clone(), stream.clone());
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || serve_as_old_master(link, &image, &stream, &counted));
+            }
+        });
+        OldMaster { port, full_syncs }
+    }
+
+    /// The full syncs it has sent.
+    fn full_syncs(&self) -> usize {
+        self.full_syncs.load(Ordering::SeqCst)
+    }
+}
+
+/// `args` as a command in the stream.
+fn resp(args: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        out.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+    }
+    out
+}
+
+/// One replica's link to an [`OldMaster`].
+fn serve_as_old_master(
+    link: TcpStream,
+    image: &[u8],
+    stream: &[u8],
+    full_syncs: &std::sync::atomic::AtomicUsize,
+) {
+    let mut reader = BufReader::new(link.try_clone().unwrap());
+    let mut link = link;
+    let mut synced = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let Some(count) = line.trim_end().strip_prefix('*') else {
+            continue;
+        };
+        let count: usize = count.parse().unwrap_or(0);
+        let mut args = Vec::new();
+        for _ in 0..count {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                return;
+            }
+            let len: usize = header.trim_end()[1..].parse().unwrap();
+            let mut data = vec![0u8; len + 2];
+            if reader.read_exact(&mut data).is_err() {
+                return;
+            }
+            args.push(String::from_utf8_lossy(&data[..len]).to_ascii_uppercase());
+        }
+        // What the replica sends after the sync (its acknowledgements) is
+        // not answered: the stream is the master's alone.
+        if synced {
+            continue;
+        }
+        let reply: Vec<u8> = match args.first().map(String::as_str) {
+            Some("PING") => b"+PONG\r\n".to_vec(),
+            Some("PSYNC") if args.get(1).map(String::as_str) == Some(OLD_MASTER_ID) => {
+                synced = true;
+                format!("+CONTINUE {OLD_MASTER_ID}\r\n").into_bytes()
+            }
+            Some("PSYNC") | Some("SYNC") => {
+                synced = true;
+                full_syncs.fetch_add(1, Ordering::SeqCst);
+                let mut out =
+                    format!("+FULLRESYNC {OLD_MASTER_ID} 0\r\n${}\r\n", image.len()).into_bytes();
+                out.extend_from_slice(image);
+                out.extend_from_slice(stream);
+                out
+            }
+            _ => b"+OK\r\n".to_vec(),
+        };
+        if link.write_all(&reply).is_err() {
+            return;
+        }
+    }
+}
+
+/// Waits until `c`'s node follows its master, its link up.
+fn wait_for_link(c: &mut Conn) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !c
+        .cmd(&["INFO", "replication"])
+        .s()
+        .contains("master_link_status:up")
+    {
+        assert!(Instant::now() < deadline, "the link never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until series `key` on `c`'s node names `source` as its source.
+fn wait_for_source(c: &mut Conn, key: &str, source: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !matches!(ts_info_or_nil(c, key), V::Str(ref named) if named == source) {
+        assert!(Instant::now() < deadline, "{key} never named {source}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits for `key` to be on the node `c` is connected to.
+fn wait_for_key(c: &mut Conn, key: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while c.cmd(&["EXISTS", key]) != V::Int(1) {
+        assert!(Instant::now() < deadline, "{key} never arrived");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The undecided section, as an image ends with it.
+const UNDECIDED_SECTION: &[u8] = b"KIVITU1\0";
+
+/// A replica on a 1.1 snapshot links nothing; promoted with `REPLICAOF NO
+/// ONE`, it links its compactions before it answers, and what it saves
+/// keeps the links through a restart.
+#[test]
+fn a_replica_promoted_on_a_1_1_snapshot_links_its_compactions() {
+    // No master there: the replica serves what it loaded.
+    let port = free_port();
+    let nowhere = free_port();
+    let mut server = start_on(
+        &dir_with(TS_RULES_1_1_3),
+        port,
+        &["--replicaof", "127.0.0.1", &nowhere.to_string()],
+    );
+    let mut c = server.conn();
+    assert_eq!(ts_info(&mut c, "src", "rules"), V::Arr(vec![]));
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert!(c.cmd(&["REPLICAOF", "NO", "ONE"]).ok());
+    assert_fixture_linked(&mut c);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
+    assert_eq!(
+        samples(&mut c, "dst", "-", "+"),
+        [("0".to_string(), "15".to_string())]
+    );
+
+    assert!(c.cmd(&["SAVE"]).ok());
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    server.restart_with(&[]);
+    let mut c = server.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "120000", "40"]).i(), 120000);
+    assert_eq!(
+        samples(&mut c, "dst", "60000", "60000"),
+        [("60000".to_string(), "30".to_string())]
+    );
+}
+
+/// A replica sent a 1.1 master's data links nothing, also once its master
+/// makes a rule at runtime, and what it saves says its links are undecided.
+/// Started again as a master, with the resync point it saved, it links
+/// nothing until it writes as a master, and links the 1.1 rules then; the
+/// rule made at runtime keeps its link.
+#[test]
+fn a_replica_synced_from_1_1_links_at_its_first_write_as_a_master() {
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let stream = [
+        resp(&["TS.CREATE", "n1"]),
+        resp(&["TS.CREATE", "n2"]),
+        resp(&["TS.CREATERULE", "n1", "n2", "AGGREGATION", "SUM", "1000"]),
+    ]
+    .concat();
+    let old = OldMaster::start(image, stream);
+    let mut replica = start_on(
+        &tempfile::tempdir().unwrap().keep(),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &old.port.to_string()],
+    );
+    let mut r = replica.conn();
+    wait_for_key(&mut r, "dst");
+    wait_for_source(&mut r, "n2", "n1");
+    assert_eq!(ts_info(&mut r, "dst", "sourceKey"), V::Nil);
+    assert!(r.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(replica.dir.join("dump.kdb")).unwrap();
+    assert!(saved.ends_with(UNDECIDED_SECTION));
+
+    replica.child.kill().unwrap();
+    replica.child.wait().unwrap();
+    replica.restart_with(&[]);
+    let mut c = replica.conn();
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert_eq!(ts_info(&mut c, "n2", "sourceKey").s(), "n1");
+    assert!(c.cmd(&["SET", "x", "1"]).ok());
+    wait_for_source(&mut c, "dst", "src");
+    assert_fixture_linked(&mut c);
+    assert_eq!(ts_info(&mut c, "n2", "sourceKey").s(), "n1");
+    assert_eq!(c.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
+    assert_eq!(
+        samples(&mut c, "dst", "-", "+"),
+        [("0".to_string(), "15".to_string())]
+    );
+}
+
+/// A replica of a 1.1 master that saved its data and its resync point, and
+/// is started again without `replicaof`, links nothing at startup and keeps
+/// its point: pointed at its master again, it is continued, not sent the
+/// data again.
+#[test]
+fn a_replica_with_a_saved_point_is_continued_by_its_master() {
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let old = OldMaster::start(image, Vec::new());
+    let mut replica = start_on(
+        &tempfile::tempdir().unwrap().keep(),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &old.port.to_string()],
+    );
+    let mut r = replica.conn();
+    wait_for_key(&mut r, "dst");
+    wait_for_link(&mut r);
+    assert!(r.cmd(&["SAVE"]).ok());
+    replica.child.kill().unwrap();
+    replica.child.wait().unwrap();
+
+    replica.restart_with(&[]);
+    let mut c = replica.conn();
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert!(
+        c.cmd(&["REPLICAOF", "127.0.0.1", &old.port.to_string()])
+            .ok()
+    );
+    wait_for_link(&mut c);
+    assert_eq!(old.full_syncs(), 1, "sent the data again");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+}
+
+/// A promotion made inside a transaction, as Sentinel makes it (`MULTI`,
+/// `REPLICAOF NO ONE`, `EXEC`), on a 1.1 snapshot, with a client writing to
+/// a source all along: the node refuses the writes until it has linked the
+/// rules, then takes them; a replica attached after ends with the same links
+/// and buckets.
+#[test]
+fn a_promotion_inside_a_transaction_links_with_writes_held() {
+    let port = free_port();
+    let nowhere = free_port();
+    let mut node = start_on(
+        &dir_with(TS_RULES_1_1_3),
+        port,
+        &["--replicaof", "127.0.0.1", &nowhere.to_string()],
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut w = Conn::connect(port);
+            let (mut at, mut taken) = (3000i64, 0usize);
+            while !stop.load(Ordering::SeqCst) {
+                if w.cmd(&["TS.ADD", "src", &at.to_string(), "1"]) == V::Int(at) {
+                    taken += 1;
+                    at += 500;
+                }
+            }
+            taken
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let mut c = node.conn();
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["REPLICAOF", "NO", "ONE"]).s(), "QUEUED");
+    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Str("OK".into())]));
+    wait_for_source(&mut c, "dst", "src");
+    assert_eq!(ts_info(&mut c, "src", "rules"), fixture_rule());
+
+    let mut replica = start_on(
+        &tempfile::tempdir().unwrap().keep(),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &port.to_string()],
+    );
+    let mut r = replica.conn();
+    wait_for_link(&mut r);
+    std::thread::sleep(Duration::from_millis(500));
+    stop.store(true, Ordering::SeqCst);
+    let taken = writer.join().unwrap();
+    assert!(taken > 0, "no write was taken after the promotion");
+    let want = series_state(&mut c);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while series_state(&mut r) != want {
+        assert!(
+            Instant::now() < deadline,
+            "replica {:?}, master {want:?}",
+            series_state(&mut r)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    replica.child.kill().unwrap();
+    replica.child.wait().unwrap();
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+}
+
+/// A replica on the 1.1 snapshot, with the test steps `failpoints` named,
+/// waiting for a master that is not there.
+fn pending_replica_with(failpoints: &str) -> Server {
+    let (port, nowhere) = (free_port(), free_port());
+    let dir = dir_with(TS_RULES_1_1_3);
+    let child = kividb(
+        &dir,
+        port,
+        &["--replicaof", "127.0.0.1", &nowhere.to_string()],
+    )
+    .stderr(Stdio::null())
+    .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+    .spawn()
+    .expect("could not start kividb");
+    let server = Server { port, dir, child };
+    assert_eq!(server.conn().cmd(&["PING"]).s(), "PONG");
+    server
+}
+
+/// `MULTI`, `REPLICAOF NO ONE`, `EXEC`, as Sentinel promotes.
+fn promote_in_a_transaction(c: &mut Conn) {
+    assert!(c.cmd(&["MULTI"]).ok());
+    assert_eq!(c.cmd(&["REPLICAOF", "NO", "ONE"]).s(), "QUEUED");
+    assert_eq!(c.cmd(&["EXEC"]), V::Arr(vec![V::Str("OK".into())]));
+}
+
+/// Whether the node refuses `TS.ADD src` as a replica does.
+fn refuses_writes(c: &mut Conn) -> bool {
+    let reply = c.cmd(&["TS.ADD", "src", "3000", "1"]);
+    reply.is_err() && reply.s().starts_with("READONLY")
+}
+
+/// Lets failpoint `name` go once it is reached.
+fn let_go(server: &Server, name: &str) {
+    let path = server.dir.join(name);
+    wait_for_path(&path, name);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A promotion inside a transaction whose linking thread stops before it
+/// holds writes (here a panic the test injects) is ended all the same: the
+/// node takes writes as a master, its links left undecided, and a start as
+/// a master on what it saved links them.
+#[test]
+fn a_promotion_inside_a_transaction_ends_when_its_linking_thread_stops() {
+    let mut node = pending_replica_with("ts-links-panic");
+    let mut c = node.conn();
+    promote_in_a_transaction(&mut c);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refuses_writes(&mut c) {
+        assert!(
+            Instant::now() < deadline,
+            "the node stays a replica to writes"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(saved.ends_with(UNDECIDED_SECTION));
+
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+    node.restart_with(&[]);
+    let mut c = node.conn();
+    assert_fixture_linked(&mut c);
+    assert_eq!(
+        samples(&mut c, "src", "3000", "3000"),
+        [("3000".to_string(), "1".to_string())]
+    );
+}
+
+/// A promotion inside a transaction while a save holds the applier's lock,
+/// on a 1.1 snapshot: `EXEC` answers at once and the node refuses writes
+/// while the save goes on. Once the save is done, the thread that completes
+/// the promotion links the rules with writes held, before the node takes
+/// its first write as a master.
+#[test]
+fn a_promotion_put_off_in_a_transaction_links_the_compactions() {
+    let node = pending_replica_with("save-applying");
+    let mut c = node.conn();
+    let held = node.dir.join("failpoint.save-applying.1");
+    assert!(!matches!(c.cmd(&["BGSAVE"]), V::Err(_)));
+    wait_for_path(&held, "save-applying");
+    promote_in_a_transaction(&mut c);
+    assert!(held.exists(), "EXEC answered with the save held");
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    assert!(refuses_writes(&mut c));
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+
+    let_go(&node, "failpoint.save-applying.1");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refuses_writes(&mut c) {
+        assert!(
+            Instant::now() < deadline,
+            "the node stays a replica to writes"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_fixture_linked(&mut c);
+    assert_eq!(
+        samples(&mut c, "src", "3000", "3000"),
+        [("3000".to_string(), "1".to_string())]
+    );
+}
+
+/// A promotion inside a transaction, its links still to be made, followed
+/// by `REPLICAOF host port` before its thread holds writes: the node is a
+/// replica, and the thread then neither links nor makes it a master. Promoted
+/// again while the first promotion's thread still waits, it ends that second
+/// promotion only with the second's thread, which links.
+#[test]
+fn a_pending_promotion_undone_by_replicaof_stays_undone() {
+    let node = pending_replica_with("ts-links-gate,ts-links-ended");
+    let mut c = node.conn();
+    promote_in_a_transaction(&mut c);
+    let gate = |n: u32| format!("failpoint.ts-links-gate.{n}");
+    let ended = |n: u32| format!("failpoint.ts-links-ended.{n}");
+    wait_for_path(&node.dir.join(gate(1)), "the first linking thread");
+    assert!(refuses_writes(&mut c));
+    let nowhere = free_port().to_string();
+    assert!(c.cmd(&["REPLICAOF", "127.0.0.1", &nowhere]).ok());
+    let_go(&node, &gate(1));
+    let_go(&node, &ended(1));
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "slave");
+    assert!(refuses_writes(&mut c));
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    assert_eq!(ts_info(&mut c, "src", "rules"), V::Arr(vec![]));
+
+    // Made a replica and promoted again while the first thread waits.
+    promote_in_a_transaction(&mut c);
+    wait_for_path(&node.dir.join(gate(2)), "the second linking thread");
+    assert!(c.cmd(&["REPLICAOF", "127.0.0.1", &nowhere]).ok());
+    promote_in_a_transaction(&mut c);
+    wait_for_path(&node.dir.join(gate(3)), "the third linking thread");
+    let_go(&node, &gate(2));
+    let_go(&node, &ended(2));
+    assert!(
+        refuses_writes(&mut c),
+        "ended by an earlier promotion's thread"
+    );
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+    let_go(&node, &gate(3));
+    let_go(&node, &ended(3));
+    assert_fixture_linked(&mut c);
+    assert_eq!(c.cmd(&["TS.ADD", "src", "3000", "1"]).i(), 3000);
+}
+
+/// A promotion inside a transaction whose linking thread stops (a panic the
+/// test injects while `inject.ts-links-panic-for-now` is there) ends all the
+/// same. The node, a master with its links undecided, makes them later on a
+/// thread of its own, with writes held, once that thread gets through; the
+/// write it took meanwhile is kept.
+#[test]
+fn links_a_stopped_thread_left_undecided_are_made_later() {
+    let node = pending_replica_with("ts-links-panic-for-now");
+    let inject = node.dir.join("inject.ts-links-panic-for-now");
+    std::fs::write(&inject, b"").unwrap();
+    let mut c = node.conn();
+    promote_in_a_transaction(&mut c);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refuses_writes(&mut c) {
+        assert!(
+            Instant::now() < deadline,
+            "the node stays a replica to writes"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    // Tried again while the fault is there: still undecided.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+
+    std::fs::remove_file(&inject).unwrap();
+    wait_for_source(&mut c, "dst", "src");
+    assert_fixture_linked(&mut c);
+    assert_eq!(
+        samples(&mut c, "src", "3000", "3000"),
+        [("3000".to_string(), "1".to_string())]
+    );
+}
+
+/// The first write of a master started on a saved resync point, its links
+/// undecided, links them on a thread of its own. A client renames the
+/// source after that thread read the rules and before it holds writes: the
+/// rule, on the renamed source, is linked all the same, and the links are
+/// decided.
+#[test]
+fn a_source_renamed_before_the_links_are_made_is_linked() {
+    let failpoints = "ts-links-gate,ts-links-ended";
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let old = OldMaster::start(image, Vec::new());
+    let dir = tempfile::tempdir().unwrap().keep();
+    let port = free_port();
+    let child = kividb(
+        &dir,
+        port,
+        &["--replicaof", "127.0.0.1", &old.port.to_string()],
+    )
+    .stderr(Stdio::null())
+    .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+    .spawn()
+    .expect("could not start kividb");
+    let mut node = Server { port, dir, child };
+    let mut c = node.conn();
+    wait_for_key(&mut c, "dst");
+    assert!(c.cmd(&["SAVE"]).ok());
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+    let (child, port, _) = restart_verified(
+        |port| {
+            kividb(&node.dir, port, &[])
+                .stderr(Stdio::null())
+                .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+                .spawn()
+                .expect("could not restart kividb")
+        },
+        node.port,
+    );
+    node.child = child;
+    node.port = port;
+    let mut c = node.conn();
+
+    assert!(c.cmd(&["SET", "x", "1"]).ok());
+    wait_for_path(
+        &node.dir.join("failpoint.ts-links-gate.1"),
+        "the first write's linking thread",
+    );
+    assert!(c.cmd(&["RENAME", "src", "src3"]).ok());
+    let_go(&node, "failpoint.ts-links-gate.1");
+    let_go(&node, "failpoint.ts-links-ended.1");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey").s(), "src3");
+    assert_eq!(ts_info(&mut c, "src3", "rules"), fixture_rule());
+    assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(!saved.ends_with(UNDECIDED_SECTION));
+}
+
+/// The first write of a master started on a saved resync point, its links
+/// undecided, links them on a thread of its own. Before that thread holds
+/// writes, the node is made a replica, sent a dataset with a rule kept as
+/// 1.1 kept it, and promoted inside a transaction whose thread stops: the
+/// first thread, let go then, links the rule of the dataset the node has,
+/// not the rule it read before (from `src2`, a source that dataset has not).
+#[test]
+fn the_first_writes_linking_thread_links_the_dataset_the_node_has() {
+    let failpoints = "ts-links-gate,ts-links-ended,ts-links-panic-for-now";
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    // Undecided links: the fixture's rule, on a source of another name.
+    let first = OldMaster::start(image.clone(), resp(&["RENAME", "src", "src2"]));
+    let dir = tempfile::tempdir().unwrap().keep();
+    let port = free_port();
+    let child = kividb(
+        &dir,
+        port,
+        &["--replicaof", "127.0.0.1", &first.port.to_string()],
+    )
+    .stderr(Stdio::null())
+    .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+    .spawn()
+    .expect("could not start kividb");
+    let mut node = Server { port, dir, child };
+    let mut c = node.conn();
+    wait_for_key(&mut c, "src2");
+    assert_eq!(c.cmd(&["EXISTS", "src"]), V::Int(0));
+    assert!(c.cmd(&["SAVE"]).ok());
+    let saved = std::fs::read(node.dir.join("dump.kdb")).unwrap();
+    assert!(saved.ends_with(UNDECIDED_SECTION));
+    node.child.kill().unwrap();
+    node.child.wait().unwrap();
+    let (child, port, _) = restart_verified(
+        |port| {
+            kividb(&node.dir, port, &[])
+                .stderr(Stdio::null())
+                .env("KIVIDB_TEST_FAILPOINTS", failpoints)
+                .spawn()
+                .expect("could not restart kividb")
+        },
+        node.port,
+    );
+    node.child = child;
+    node.port = port;
+    let mut c = node.conn();
+
+    let gate = |n: u32| format!("failpoint.ts-links-gate.{n}");
+    let ended = |n: u32| format!("failpoint.ts-links-ended.{n}");
+    assert!(c.cmd(&["SET", "x", "1"]).ok());
+    wait_for_path(&node.dir.join(gate(1)), "the first write's linking thread");
+
+    let second = OldMaster::start(image, Vec::new());
+    assert!(
+        c.cmd(&["REPLICAOF", "127.0.0.1", &second.port.to_string()])
+            .ok()
+    );
+    wait_for_key(&mut c, "src");
+    let inject = node.dir.join("inject.ts-links-panic-for-now");
+    std::fs::write(&inject, b"").unwrap();
+    promote_in_a_transaction(&mut c);
+    let_go(&node, &gate(2));
+    let_go(&node, &ended(1));
+    std::fs::remove_file(&inject).unwrap();
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+
+    let_go(&node, &gate(1));
+    let_go(&node, &ended(2));
+    assert_fixture_linked(&mut c);
+}
+
+/// A 1.1 pair upgraded replica first. The replica, sent the old master's
+/// data, links nothing, saves, and is promoted: it links the compactions
+/// then. The old master, upgraded and started as the new master's replica
+/// on its own 1.1 snapshot, is sent the links. Each keeps them through a
+/// save and a start as a master.
+#[test]
+fn a_1_1_pair_upgraded_replica_first_keeps_its_compactions() {
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let old = OldMaster::start(image, Vec::new()).port;
+    let mut promoted = start_on(
+        &tempfile::tempdir().unwrap().keep(),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &old.to_string()],
+    );
+    let mut p = promoted.conn();
+    wait_for_key(&mut p, "dst");
+    assert!(p.cmd(&["SAVE"]).ok());
+    assert!(p.cmd(&["REPLICAOF", "NO", "ONE"]).ok());
+    assert_fixture_linked(&mut p);
+
+    let mut upgraded = start_on(
+        &dir_with(TS_RULES_1_1_3),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &promoted.port.to_string()],
+    );
+    let mut u = upgraded.conn();
+    assert_eq!(p.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
+    let want = series_state(&mut p);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let linked = matches!(ts_info_or_nil(&mut u, "dst"), V::Str(ref source) if source == "src");
+        if linked && series_state(&mut u) == want {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the upgraded node never took the links"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for node in [&mut promoted, &mut upgraded] {
+        let mut c = node.conn();
+        assert!(c.cmd(&["SAVE"]).ok());
+        node.child.kill().unwrap();
+        node.child.wait().unwrap();
+        node.restart_with(&[]);
+        let mut c = node.conn();
+        assert_fixture_linked(&mut c);
+        assert_eq!(
+            samples(&mut c, "dst", "-", "+"),
+            [("0".to_string(), "15".to_string())]
+        );
+    }
+}
+
+/// `TS.INFO key`'s source, or nil while the node is loading or has no such
+/// series.
+fn ts_info_or_nil(c: &mut Conn, key: &str) -> V {
+    match c.cmd(&["TS.INFO", key]) {
+        V::Arr(_) => ts_info(c, key, "sourceKey"),
+        _ => V::Nil,
     }
 }

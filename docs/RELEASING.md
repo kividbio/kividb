@@ -5,6 +5,7 @@ pushed. This page covers the parts of a release that need an owner to set
 something up or to act by hand.
 
 - [Before tagging: the regression suite](#before-tagging-the-regression-suite)
+- [What a stable release publishes](#what-a-stable-release-publishes)
 - [crates.io](#cratesio)
 - [Withdrawing a release](#withdrawing-a-release)
 
@@ -13,17 +14,18 @@ something up or to act by hand.
 Every performance, latency or memory improvement of a minor release has a
 suite in `benchmarks/X.Y.0/regressions/` (for 1.3.0: scan, growth, give-back,
 long commands), with the values it recorded and a tolerance. A stable tag is
-refused unless a run of the whole suite on the final release candidate is
-committed. The release workflow checks this in its first job
-(`verify-version`, which every build waits for), so a missing result fails in
+refused unless a run of the whole suite on the build that is to be released
+is committed. The release workflow checks this in its first job
+(`verify-version`, which every build waits for), so an absent result fails in
 seconds and nothing is built or published.
 
-1. Freeze the scope and cut the final release candidate. Do not measure a
-   build that may still change.
+1. Freeze the scope and tag the build that is to be released, with a suffix
+   (`vX.Y.Z-<suffix>`; a tag with a `-` is built and tested but publishes no
+   release). Do not measure a build that may still change.
 2. Run the suite on it: **Actions, "Regression suite", Run workflow** (from
    `master`; the Azure sign-in trusts `master` runs only). `ref` is the
-   release candidate's tag or commit (`v1.3.0-rc4`), `label` names the run
-   (`v1.3.0-rc4-d4s_v5`), and `only` stays empty. Tick `full` for the long
+   tag or commit of that build (`v1.3.0-<suffix>`), `label` names the run
+   (`v1.3.0-<suffix>-d4s_v5`), and `only` stays empty. Tick `full` for the long
    configurations: leave it ticked (it is the default), the gate requires a FULL run. The workflow makes one
    `Standard_D4s_v5` (the size `baseline.json` was recorded on), builds the
    candidate on it (the default build and the `lua,tls` build that suite 25's
@@ -36,11 +38,11 @@ seconds and nothing is built or published.
    `-d8s_v5`): on the D4s_v5 those are not run, and the gate needs their run
    from a machine that big.
 3. Read `summary.md`. The verdict must be `ok`:
-   - `REGRESSED`: a gate failed. Either fix the regression (and cut a new
-     candidate), or, for an intended change, explain it in the release PR and
-     re-record the baseline (below).
+   - `REGRESSED`: a gate failed. Either fix the cause (and tag a new build),
+     or, for an intended change, explain it in the release PR and re-record
+     the baseline (below).
    - `INVALID`: the run cannot be judged, so it proves nothing. A suite or
-     server failed, a recorded metric is missing, or the VM size or a
+     server failed, a recorded metric has no value, or the VM size or a
      reference binary (v1.2.2, Redis) differs from the recorded one. Fix the
      cause and run again; never commit an `INVALID` run as the release's
      result.
@@ -85,9 +87,13 @@ The gate counts a run only when its verdict is `ok`, with no failed gate, at
 full scale (no `SCALE`, no `only`), with `FULL=1`, no metric "not run", all suites
 and all three engines, the `scale`, `only`, `engines_selected` and `full` keys
 present in `env.json` (a run from an older `run-all.sh` is refused), and with a
-candidate commit that exists. A minor release with no
+candidate commit that exists. One kind of run with `only` counts: one that ran
+nothing but suites that declare `min_cpus`, on a machine with that many CPUs.
+It counts for the suites it ran, under every other condition above, so the
+`min_cpus` suites can be covered by several such runs instead of one
+`--min-cpus-only` run. A minor release with no
 `benchmarks/X.Y.0/regressions/` directory (every release before 1.3.0, and
-their patch releases) is not checked; release candidates are never checked. A
+their patch releases) is not checked; a tag with a `-` is never checked. A
 patch release of a minor that has a suite needs a fresh run, because it changes
 `src/`.
 
@@ -122,6 +128,33 @@ builds 8.10.2 from its tag on the machine, where the pin is the build on our
 VM image), it accepts the built binary's SHA-256 for that run; the gates
 that compare with Redis compare within the same session, so the pin only
 exists to keep the reference fixed for the recorded values.
+
+## What a stable release publishes
+
+A stable tag (`vX.Y.Z`, with no `-`) runs, besides the builds and the checks
+above:
+
+- **The GitHub Release**, with the tarballs for Linux (x86_64, aarch64) and
+  macOS, the `.deb` and `.rpm` packages, and `SHA256SUMS.txt`.
+- **Docker images** on GHCR (`ghcr.io/kividbio/kividb`) and Docker Hub
+  (`kividb/kividb`), for amd64 and arm64: `vX.Y.Z` (default), `vX.Y.Z-lua`,
+  `vX.Y.Z-tls` and `vX.Y.Z-full`, and for the default variant also `X.Y` and
+  `latest`. They are built on distroless Debian 13, with no shell.
+- **The apt and dnf repositories** at `packages.kividb.io` (`kividb` and
+  `kividb-full`), signed. The repositories keep the newest 16 releases of
+  `kividb` and 8 of `kividb-full` (`KEEP` and `KEEP_FULL` in
+  `.github/workflows/package-repos.yml`), to stay within GitHub Pages' size
+  limit.
+- **The Homebrew tap** (`kividbio/tap`: `kividb` and `kividb-full`).
+- **The source tag `X.Y.Z-src`**, with no `v`, on the same commit as
+  `vX.Y.Z`, for ports and packagers that fetch GitHub's source tarball by
+  tag (the FreeBSD port, #319). It is not a separate release and starts no
+  release run.
+- **The crate** on crates.io (below).
+
+A tag with a `-` is built and its images are pushed and tested. It gets no
+GitHub Release, no packages in the apt and dnf repositories, no tap update,
+no `-src` tag and no crate.
 
 ## crates.io
 
@@ -206,5 +239,5 @@ its downloads stay.
    ```
 
    A yanked version stays downloadable for a `Cargo.lock` that already names
-   it, but `cargo install kividb` and `cargo binstall kividb` no longer pick
+   it, but `cargo install kividb` and `cargo binstall kividb` do not pick
    it. `cargo yank --version X.Y.Z --undo kividb` reverses it.

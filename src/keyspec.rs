@@ -366,6 +366,8 @@ pub(crate) enum Shape {
     HimportSet,
     /// `MEMORY USAGE key`.
     MemoryUsage,
+    /// `BLESS SET | CLEAR | GET key ...`; `BLESS SCAN` names no key.
+    BlessKey,
 }
 
 const FIRST: &[&str] = &[
@@ -396,6 +398,7 @@ const FIRST: &[&str] = &[
     "GETBIT",
     "BITCOUNT",
     "BITPOS",
+    "BITRANGEINTARRAY",
     "BITFIELD",
     "BITFIELD_RO",
     "PFADD",
@@ -469,6 +472,16 @@ const FIRST: &[&str] = &[
     "SADD",
     "SREM",
     "SPOP",
+    "SADDEX",
+    "SEXPIRE",
+    "SPEXPIRE",
+    "SEXPIREAT",
+    "SPEXPIREAT",
+    "STTL",
+    "SPTTL",
+    "SEXPIRETIME",
+    "SPEXPIRETIME",
+    "SPERSIST",
     // Sorted sets
     "ZCARD",
     "ZRANGE",
@@ -602,6 +615,9 @@ const SOURCE_AND_DESTINATION: &[&str] = &[
     "BLMOVEM",
     "GEOSEARCHSTORE",
     "ZRANGESTORE",
+    "ZMOVE",
+    "BZMOVE",
+    "ZMOVEMEMBER",
     "LCS",
     "TS.CREATERULE",
     "TS.DELETERULE",
@@ -737,6 +753,9 @@ const SKETCHES: &[&str] = &[
 /// after [`SKETCHES`] for the same reason.
 const SKETCH_MERGES: &[&str] = &["CMS.MERGE", "TDIGEST.MERGE"];
 
+/// `BLESS` (Redis 8.12), last for the same reason.
+const BLESS_KEY: &[&str] = &["BLESS"];
+
 const COMMANDS: &[(&[&str], Shape)] = &[
     (FIRST, Shape::First),
     (SOURCE_AND_DESTINATION, Shape::SourceAndDestination),
@@ -758,6 +777,7 @@ const COMMANDS: &[(&[&str], Shape)] = &[
     (MEMORY_USAGE, Shape::MemoryUsage),
     (SKETCHES, Shape::First),
     (SKETCH_MERGES, Shape::DestinationAndCount),
+    (BLESS_KEY, Shape::BlessKey),
 ];
 
 /// [`COMMANDS`] by name: open addressing over [`SLOTS`] slots, built when
@@ -784,8 +804,8 @@ struct Slot {
     shape: Shape,
 }
 
-/// A power of two, and about four times the number of names.
-const SLOTS: usize = 1024;
+/// A power of two, and more than three times the number of names.
+const SLOTS: usize = 2048;
 
 /// How many names [`COMMANDS`] has.
 #[cfg(test)]
@@ -840,7 +860,9 @@ const fn key_of(name: &[u8]) -> u64 {
 /// Where a name with `key` and `len` bytes is looked for first.
 #[inline(always)]
 const fn slot_of(key: u64, len: usize) -> usize {
-    ((key ^ (len as u64) << 58).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & (SLOTS - 1)
+    ((key ^ (len as u64) << 58).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        >> (64 - SLOTS.trailing_zeros())) as usize
+        & (SLOTS - 1)
 }
 
 const fn same(a: &[u8], b: &[u8]) -> bool {
@@ -1048,6 +1070,14 @@ pub fn key_positions(name: &str, cmd: &[&[u8]]) -> Keys {
                 None
             }
         }
+        Shape::BlessKey => {
+            let sub = |name: &[u8]| cmd[1].eq_ignore_ascii_case(name);
+            if cmd.len() >= 3 && (sub(b"SET") || sub(b"CLEAR") || sub(b"GET")) {
+                One(2)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1123,7 +1153,8 @@ mod tests {
             | "APPEND" | "STRLEN" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
             | "INCREX" | "SETRANGE" | "GETRANGE" | "SUBSTR" | "DELEX" | "DIGEST"
             // Bitmaps / HyperLogLog (single-key forms)
-            | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD" | "BITFIELD_RO" | "PFADD"
+            | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITRANGEINTARRAY" | "BITFIELD"
+            | "BITFIELD_RO" | "PFADD"
             // Generic
             | "TTL" | "PTTL" | "TYPE" | "PERSIST" | "DUMP" | "RESTORE" | "RESTORE-ASKING"
             | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "EXPIRETIME" | "PEXPIRETIME"
@@ -1139,7 +1170,8 @@ mod tests {
             | "LPOP" | "RPOP" | "LSET" | "LINSERT" | "LREM" | "LTRIM"
             // Sets
             | "SCARD" | "SMEMBERS" | "SRANDMEMBER" | "SISMEMBER" | "SMISMEMBER" | "SSCAN"
-            | "SADD" | "SREM" | "SPOP"
+            | "SADD" | "SREM" | "SPOP" | "SADDEX" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT"
+            | "SPEXPIREAT" | "STTL" | "SPTTL" | "SEXPIRETIME" | "SPEXPIRETIME" | "SPERSIST"
             // Sorted sets
             | "ZCARD" | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE"
             | "ZREVRANGEBYSCORE" | "ZREVRANGEBYLEX" | "ZRANK" | "ZREVRANK" | "ZSCORE" | "ZMSCORE"
@@ -1214,7 +1246,8 @@ mod tests {
 
             // ── Two keys: source, destination ────────────────────────────────
             "RENAME" | "RENAMENX" | "COPY" | "LMOVE" | "RPOPLPUSH" | "SMOVE" | "BRPOPLPUSH"
-            | "BLMOVE" | "LMOVEM" | "BLMOVEM" | "GEOSEARCHSTORE" | "ZRANGESTORE" | "LCS"
+            | "BLMOVE" | "LMOVEM" | "BLMOVEM" | "GEOSEARCHSTORE" | "ZRANGESTORE" | "ZMOVE"
+            | "BZMOVE" | "ZMOVEMEMBER" | "LCS"
             | "TS.CREATERULE" | "TS.DELETERULE" => {
                 if cmd.len() >= 3 {
                     Two(1, 2)
@@ -1347,6 +1380,15 @@ mod tests {
                     None
                 }
             }
+            // BLESS SET | CLEAR | GET key ...; BLESS SCAN names no key.
+            "BLESS" => {
+                let sub = |name: &[u8]| cmd[1].eq_ignore_ascii_case(name);
+                if cmd.len() >= 3 && (sub(b"SET") || sub(b"CLEAR") || sub(b"GET")) {
+                    One(2)
+                } else {
+                    None
+                }
+            }
 
             // Everything else — connection, server, pub/sub, cluster, index and
             // multi-series commands — names no keys.
@@ -1427,6 +1469,9 @@ mod tests {
             b"set",
             b"USAGE",
             b"usage",
+            b"CLEAR",
+            b"get",
+            b"SCAN",
             b"$",
         ];
         // A small generator of our own: the same lists on every run.
@@ -1516,6 +1561,10 @@ mod tests {
         assert_eq!(keys(&["OBJECT", "ENCODING", "k"]), ["k"]);
         assert_eq!(keys(&["JSON.DEBUG", "MEMORY", "k", "$"]), ["k"]);
         assert_eq!(keys(&["MEMORY", "USAGE", "k"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "SET", "k", "NO-EVICT"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "clear", "k", "NO-EVICT"]), ["k"]);
+        assert_eq!(keys(&["BLESS", "GET", "k"]), ["k"]);
+        assert!(keys(&["BLESS", "SCAN", "0", "NO-EVICT"]).is_empty());
         assert!(keys(&["MEMORY", "STATS"]).is_empty());
         assert!(keys(&["XGROUP", "HELP"]).is_empty());
         assert_eq!(
@@ -1529,6 +1578,12 @@ mod tests {
         );
         assert_eq!(
             keys(&["LMOVEM", "a", "b", "LEFT", "LEFT", "COUNT", "2", "OBO"]),
+            ["a", "b"]
+        );
+        assert_eq!(keys(&["ZMOVE", "a", "b", "MIN", "COUNT", "2"]), ["a", "b"]);
+        assert_eq!(keys(&["BZMOVE", "a", "b", "MAX", "0"]), ["a", "b"]);
+        assert_eq!(
+            keys(&["ZMOVEMEMBER", "a", "b", "NX", "MEMBERS", "1", "m"]),
             ["a", "b"]
         );
     }

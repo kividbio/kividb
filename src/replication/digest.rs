@@ -195,6 +195,28 @@ fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) {
                 .for_each(|member| sum = sum.wrapping_add(xxh3_64(member)));
             h.update(&sum.to_le_bytes());
         }
+        // A set some of whose members have a deadline: summed as a plain set
+        // is, a member with a deadline mixed with it, in no order of their
+        // table's. A member without one adds what it adds to a plain set.
+        ValueRef::SetEx(set) => {
+            h.update(b"S");
+            let inner = set.read();
+            let mut sum = 0u64;
+            inner.members.for_each(|member| {
+                let one = match inner.deadline(member) {
+                    None => xxh3_64(member),
+                    Some(at) => {
+                        let mut both = Xxh3::new();
+                        both.update(member);
+                        both.update(b"@");
+                        both.update(&at.to_le_bytes());
+                        both.digest()
+                    }
+                };
+                sum = sum.wrapping_add(one);
+            });
+            h.update(&sum.to_le_bytes());
+        }
         ValueRef::SortedSet(zset) => {
             h.update(b"z");
             for (member, score) in zset.read().iter() {

@@ -150,6 +150,7 @@ pub enum ValueRef<'a> {
     HashEx(&'a Arc<RwLock<HashInner>>),
     Array(&'a Arc<RwLock<ArrayInner>>),
     Sketch(&'a Arc<RwLock<crate::sketch::Sketch>>),
+    SetEx(&'a Arc<RwLock<crate::types::SetInner>>),
 }
 
 impl<'a> From<&'a KiviDBValue> for ValueRef<'a> {
@@ -168,6 +169,7 @@ impl<'a> From<&'a KiviDBValue> for ValueRef<'a> {
             KiviDBValue::HashEx(v) => ValueRef::HashEx(v),
             KiviDBValue::Array(v) => ValueRef::Array(v),
             KiviDBValue::Sketch(v) => ValueRef::Sketch(v),
+            KiviDBValue::SetEx(v) => ValueRef::SetEx(v),
         }
     }
 }
@@ -199,6 +201,7 @@ impl ValueRef<'_> {
             ValueRef::HashEx(v) => KiviDBValue::HashEx(Arc::clone(v)),
             ValueRef::Array(v) => KiviDBValue::Array(Arc::clone(v)),
             ValueRef::Sketch(v) => KiviDBValue::Sketch(Arc::clone(v)),
+            ValueRef::SetEx(v) => KiviDBValue::SetEx(Arc::clone(v)),
         }
     }
 
@@ -215,6 +218,7 @@ impl ValueRef<'_> {
             ValueRef::SortedSet(zset) => zset.read().is_empty(),
             ValueRef::Hash(hash) => hash.read().is_empty(),
             ValueRef::HashEx(hash) => hash.read().is_empty(),
+            ValueRef::SetEx(set) => set.read().is_empty(),
             ValueRef::VectorSet(vset) => vset.read().entries.is_empty(),
             ValueRef::String(_)
             | ValueRef::Json(_)
@@ -240,6 +244,7 @@ impl ValueRef<'_> {
             ValueRef::HashEx(_) => "hash",
             ValueRef::Array(_) => "array",
             ValueRef::Sketch(sketch) => sketch.read().type_name(),
+            ValueRef::SetEx(_) => "set",
         }
     }
 }
@@ -361,6 +366,23 @@ pub struct ShardMap {
     /// go, and what ([`ToSay`]). One list, so that a write that leaves none
     /// reads one word to find that out.
     left: Vec<(ToSay, crate::store::Key)>,
+    /// The keys kept out of eviction (`BLESS`), by their position (as
+    /// [`ShardMap::scan`] goes through them) and name: what `BLESS SCAN`
+    /// goes through and `INFO`'s `blessed_keys` counts. Their entries say
+    /// it themselves (`Entry::blessed`), which is what eviction reads; this
+    /// is kept beside them, as Redis keeps its own index of them. `None`, a
+    /// word, until a key of the shard is blessed.
+    blessed: Option<BlessedIndex>,
+}
+
+/// How many keys are kept out of eviction, in every shard map there is: a
+/// load that tells eviction whether it has any to pass over.
+static BLESSED_KEYS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any key is kept out of eviction (`BLESS`), in any store.
+#[inline]
+pub fn any_blessed() -> bool {
+    BLESSED_KEYS.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
 /// What a write lock has to say of a key once it lets go.
@@ -436,6 +458,36 @@ fn document_left(left: &mut Vec<(ToSay, crate::store::Key)>, key: &[u8]) {
     }
 }
 
+/// A shard's index of the keys kept out of eviction, boxed so that a shard
+/// with none pays one word for it.
+#[allow(clippy::box_collection)]
+type BlessedIndex = Box<std::collections::BTreeSet<(u16, crate::store::Key)>>;
+
+/// `key`, hashed `hash`, is kept out of eviction: in the shard's index of
+/// such keys ([`ShardMap::blessed`]).
+#[cold]
+fn index_blessed(index: &mut Option<BlessedIndex>, hash: u64, key: &[u8]) {
+    let index = index.get_or_insert_with(Default::default);
+    if index.insert((Slot::fragment(hash) as u16, crate::store::Key::new(key))) {
+        BLESSED_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `key`, hashed `hash`, may be evicted again, or has gone: out of the
+/// shard's index of such keys.
+#[cold]
+fn unindex_blessed(index: &mut Option<BlessedIndex>, hash: u64, key: &[u8]) {
+    let Some(set) = index.as_mut() else {
+        return;
+    };
+    if set.remove(&(Slot::fragment(hash) as u16, crate::store::Key::new(key))) {
+        BLESSED_KEYS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if set.is_empty() {
+        *index = None;
+    }
+}
+
 /// The kind of document a value is to the search indexes, if it is one.
 #[inline(always)]
 fn document_on(value: ValueRef<'_>) -> Option<IndexOn> {
@@ -472,6 +524,7 @@ impl ShardMap {
             hash: ahash::RandomState::new(),
             ttl: TtlList::new(),
             left: Vec::new(),
+            blessed: None,
         }
     }
 
@@ -895,6 +948,7 @@ impl ShardMap {
         let hasher = &self.hash;
         let list = &mut self.ttl;
         let left = &mut self.left;
+        let blessed = &mut self.blessed;
         match self.table.entry(
             hash,
             |s| s.may_be(hash) && s.entry().has_key(key),
@@ -905,6 +959,10 @@ impl ShardMap {
                 let stale = expired(old);
                 if stale {
                     written_over_expired(left, key);
+                    // The key is gone, and its mark with it: this is a new one.
+                    if old.blessed() {
+                        unindex_blessed(blessed, hash, key);
+                    }
                 }
                 if !stale && let Some(bytes) = in_place {
                     // The time to live is in the block before the key: a
@@ -947,11 +1005,11 @@ impl ShardMap {
                     },
                 );
                 // The key's use goes on: a value written over keeps the
-                // count of an LFU policy, as in Redis. Not one past its
-                // time: that key is gone, and this is a new one, which
-                // starts where a new key does.
+                // count of an LFU policy, as in Redis, and its mark against
+                // eviction. Not one past its time: that key is gone, and
+                // this is a new one, which starts where a new key does.
                 if !stale {
-                    entry.set_access(old.access());
+                    entry.goes_on_from(old);
                     let was = document_on(old.value());
                     if was.is_some() && was != document_on(entry.value()) {
                         document_left(left, key);
@@ -1266,6 +1324,103 @@ impl ShardMap {
         true
     }
 
+    /// Whether `key` is kept out of eviction (`BLESS GET`): `None` if there
+    /// is no such key, or it is past its time. A look, not a use.
+    pub fn is_blessed(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Option<bool> {
+        let key = key.as_ref();
+        self.find_live(self.hash_of(key), key)
+            .map(|s| s.entry().blessed())
+    }
+
+    /// Keep `key` out of eviction, or let it be evicted again (`BLESS SET`,
+    /// `BLESS CLEAR`): `None` if there is no such key (or it is past its
+    /// time), else whether that changed anything. A use of the key.
+    ///
+    /// In place while the table alone holds the entry; otherwise (a
+    /// snapshot being written holds it) in a new entry, as a time to live
+    /// is changed, so that the holder reads the key as it was.
+    pub fn set_blessed(&mut self, key: &(impl AsRef<[u8]> + ?Sized), on: bool) -> Option<bool> {
+        let key = key.as_ref();
+        let hash = self.hash_of(key);
+        self.settle(hash, key);
+        let map = self.id();
+        let slot = self
+            .table
+            .find_mut(hash, |s| s.may_be(hash) && s.entry().has_key(key))?;
+        let old = slot.entry();
+        if expired(old) {
+            return None;
+        }
+        if old.blessed() == on {
+            used(old, hash, map);
+            return Some(false);
+        }
+        if old.holders() == 1 {
+            // SAFETY: the shard is locked for writing, and nothing but the
+            // table holds the entry.
+            unsafe { old.set_blessed(on) };
+            used(old, hash, map);
+        } else {
+            let new = old.remade(old.expires());
+            // SAFETY: the new entry is nobody else's yet.
+            unsafe { new.set_blessed(on) };
+            used(new, hash, map);
+            *slot = Slot::new(new, slot.hash_part());
+            self.ttl.replaced(old, new);
+            // SAFETY: the table's hold, given up: whoever else holds the old
+            // entry still reads it as it was.
+            unsafe { old.let_go() };
+        }
+        if on {
+            index_blessed(&mut self.blessed, hash, key);
+        } else {
+            unindex_blessed(&mut self.blessed, hash, key);
+        }
+        Some(true)
+    }
+
+    /// How many keys of the shard are kept out of eviction, past their time
+    /// or not.
+    #[inline]
+    pub fn blessed_len(&self) -> usize {
+        self.blessed.as_ref().map_or(0, |index| index.len())
+    }
+
+    /// One page of a `BLESS SCAN` of this shard: each key kept out of
+    /// eviction at a position from `from` on, in the order of their
+    /// positions (as [`ShardMap::scan`] goes through all keys), up to the
+    /// position that brings the page to `want` keys, given to `visit` with
+    /// whether it is past its time. A position is never split between two
+    /// pages. Returns the position to go on from: zero when no such key is
+    /// at a position past the page.
+    pub fn scan_blessed(&self, from: u64, want: usize, mut visit: impl FnMut(&[u8], bool)) -> u64 {
+        let Some(index) = self.blessed.as_ref() else {
+            return 0;
+        };
+        let Ok(from) = u16::try_from(from) else {
+            return 0;
+        };
+        if u64::from(from) >= SCAN_POSITIONS {
+            return 0;
+        }
+        let mut last: Option<u16> = None;
+        for (seen, (position, key)) in index
+            .range((from, crate::store::Key::default())..)
+            .enumerate()
+        {
+            if seen >= want.max(1) && last != Some(*position) {
+                return u64::from(*position);
+            }
+            last = Some(*position);
+            let key: &[u8] = key.as_ref();
+            let past = self
+                .find(self.hash_of(key), key)
+                .is_none_or(|s| expired(s.entry()));
+            visit(key, past);
+        }
+        0
+    }
+
     /// How many keys have a time to live.
     #[inline]
     pub fn ttl_len(&self) -> usize {
@@ -1304,6 +1459,14 @@ impl ShardMap {
         self.ttl.due(now, limit)
     }
 
+    /// How many keys [`ShardMap::due`] looks at, at `now`, to find every
+    /// one that is due: those that may come due before the next horizon, not
+    /// every key with a time to live.
+    #[inline]
+    pub fn due_looks(&self, now: u64) -> usize {
+        self.ttl.due_looks(now)
+    }
+
     /// Whether the keys with a time to live should be sorted again at `now`
     /// by when they may come due ([`ShardMap::sweep_ttl`]).
     #[inline]
@@ -1339,6 +1502,9 @@ impl ShardMap {
         {
             Ok(at) => {
                 let entry = at.remove().0.entry();
+                if entry.blessed() {
+                    self.unindex_key(key);
+                }
                 if entry.has_ttl() {
                     self.ttl.take(entry);
                 }
@@ -1381,6 +1547,9 @@ impl ShardMap {
                     return Removal::Kept;
                 }
                 let entry = at.remove().0.entry();
+                if entry.blessed() {
+                    self.unindex_key(key);
+                }
                 if entry.has_ttl() {
                     self.ttl.take(entry);
                 }
@@ -1392,6 +1561,51 @@ impl ShardMap {
             }
             Err(_) => Removal::Absent,
         }
+    }
+
+    /// `key` has gone, and was kept out of eviction: out of the shard's
+    /// index of such keys. Out of line, hashing the key again, so that
+    /// taking out a key that is not marked pays a test of a flag and
+    /// nothing more.
+    #[cold]
+    #[inline(never)]
+    fn unindex_key(&mut self, key: &[u8]) {
+        let hash = self.hash_of(key);
+        unindex_blessed(&mut self.blessed, hash, key);
+    }
+
+    /// Take `key` out for eviction, only if it is still the entry eviction
+    /// chose (`id`, as [`EntryView::id`] gave it), not kept out of eviction
+    /// (`BLESS`), and, for a `volatile-*` policy (`volatile`), still has a
+    /// time to live. Otherwise the key is left as it is, its access word
+    /// with it: looking is not a use. Past its time or not, as
+    /// [`ShardMap::remove`].
+    pub fn remove_chosen(
+        &mut self,
+        key: &(impl AsRef<[u8]> + ?Sized),
+        id: usize,
+        volatile: bool,
+    ) -> Option<Taken> {
+        let key = key.as_ref();
+        let hash = self.hash_of(key);
+        self.settle(hash, key);
+        let at = self
+            .table
+            .find_entry(hash, |s| s.may_be(hash) && s.entry().has_key(key))
+            .ok()?;
+        let entry = at.get().entry();
+        if entry.base() as usize != id || entry.blessed() || (volatile && !entry.has_ttl()) {
+            return None;
+        }
+        let entry = at.remove().0.entry();
+        if entry.has_ttl() {
+            self.ttl.take(entry);
+        }
+        if document_on(entry.value()).is_some() {
+            document_left(&mut self.left, key);
+        }
+        // SAFETY: the table's hold goes to the caller.
+        Some(unsafe { Taken::new(entry) })
     }
 
     /// Put an entry [`ShardMap::remove`] took, from this table or another
@@ -1407,6 +1621,7 @@ impl ShardMap {
         let hasher = &self.hash;
         let list = &mut self.ttl;
         let left = &mut self.left;
+        let blessed = &mut self.blessed;
         let key = taken.key();
         match self.table.entry(
             hash,
@@ -1419,6 +1634,15 @@ impl ShardMap {
                     return Err(taken);
                 }
                 written_over_expired(left, key);
+                // The key's mark is the entry's that comes, not the one's
+                // past its time.
+                if old.blessed() != taken.blessed() {
+                    if taken.blessed() {
+                        index_blessed(blessed, hash, key);
+                    } else {
+                        unindex_blessed(blessed, hash, key);
+                    }
+                }
                 let entry = taken.into_entry();
                 *at.get_mut() = Slot::new(entry, hash);
                 list.replaced(old, entry);
@@ -1426,6 +1650,9 @@ impl ShardMap {
                 Ok(Some(unsafe { Taken::new(old) }))
             }
             hashbrown::hash_table::Entry::Vacant(place) => {
+                if taken.blessed() {
+                    index_blessed(blessed, hash, key);
+                }
                 let entry = taken.into_entry();
                 place.insert(Slot::new(entry, hash));
                 if entry.has_ttl() {
@@ -1690,6 +1917,9 @@ impl ShardMap {
     /// Take every key out, keeping the table's room.
     pub fn clear(&mut self) {
         self.ttl.clear();
+        if let Some(index) = self.blessed.take() {
+            BLESSED_KEYS.fetch_sub(index.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         for slot in self.table.drain().chain(self.old.drain()) {
             // SAFETY: the table's hold, given up.
             unsafe { slot.entry().let_go() };
@@ -2119,6 +2349,12 @@ impl<'a> EntryView<'a> {
         self.entry.access()
     }
 
+    /// Whether the key is kept out of eviction (`BLESS`).
+    #[inline]
+    pub fn blessed(&self) -> bool {
+        self.entry.blessed()
+    }
+
     /// Which entry this is, as long as it lives: a number no other entry
     /// has meanwhile. A place found holding the same number later holds
     /// the same entry, or one made since in the same memory; either is
@@ -2141,6 +2377,77 @@ mod tests {
 
     fn s(v: &str) -> KiviDBValue {
         KiviDBValue::String(SharedBytes::from(v))
+    }
+
+    /// Which entry `key` is now, as eviction notes it (`EntryView::id`).
+    fn id_of(map: &ShardMap, key: &str) -> usize {
+        let key = key.as_bytes();
+        map.find(map.hash_of(key), key).unwrap().entry().base() as usize
+    }
+
+    /// Eviction takes the entry it chose, as it was chosen.
+    #[test]
+    fn remove_chosen_takes_the_entry_chosen() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("plain", b"v", None);
+        map.insert_str_expiring("timed", b"v", Some(u64::MAX / 2));
+        let id = id_of(&map, "plain");
+        assert!(map.remove_chosen("plain", id, false).is_some());
+        let id = id_of(&map, "timed");
+        assert!(map.remove_chosen("timed", id, true).is_some());
+        assert_eq!(map.len(), 0);
+        assert!(map.remove_chosen("timed", id, true).is_none());
+    }
+
+    /// A key marked (`BLESS SET`) after eviction chose it is left.
+    #[test]
+    fn remove_chosen_leaves_a_key_marked_since() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", None);
+        let id = id_of(&map, "k");
+        assert_eq!(map.set_blessed("k", true), Some(true));
+        assert!(map.remove_chosen("k", id, false).is_none());
+        assert_eq!(map.is_blessed("k"), Some(true));
+        assert_eq!(map.blessed_len(), 1);
+        assert_eq!(map.set_blessed("k", false), Some(true));
+        assert!(map.remove_chosen("k", id, false).is_some());
+        assert_eq!(map.blessed_len(), 0);
+    }
+
+    /// A key whose time to live was taken away (`PERSIST`) after a
+    /// volatile policy chose it is left; an all-keys policy takes it.
+    #[test]
+    fn remove_chosen_leaves_a_key_persisted_since_under_a_volatile_policy() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", Some(u64::MAX / 2));
+        let id = id_of(&map, "k");
+        assert!(map.persist("k"));
+        assert!(map.remove_chosen("k", id, true).is_none());
+        assert!(map.expires("k").is_none());
+        assert_eq!(map.len(), 1);
+        // The entry as it is now, without a TTL: still left under a
+        // volatile policy, taken under an all-keys one.
+        let now = id_of(&map, "k");
+        assert!(map.remove_chosen("k", now, true).is_none());
+        assert_eq!(map.len(), 1);
+        assert!(map.remove_chosen("k", now, false).is_some());
+    }
+
+    /// A key deleted and written again after eviction chose it is another
+    /// entry, and is left.
+    #[test]
+    fn remove_chosen_leaves_a_key_made_again_since() {
+        let mut map = ShardMap::new();
+        map.insert_str_expiring("k", b"v", None);
+        let id = id_of(&map, "k");
+        // Held while the key is written again, so that the new entry is
+        // not made in the old one's memory.
+        let old = map.remove("k").unwrap();
+        map.insert_str_expiring("k", b"again", None);
+        assert_ne!(id_of(&map, "k"), id);
+        assert!(map.remove_chosen("k", id, false).is_none());
+        assert_eq!(text(map.get("k")), Some(b"again".to_vec()));
+        drop(old);
     }
 
     fn text(v: Option<ValueRef<'_>>) -> Option<Vec<u8>> {

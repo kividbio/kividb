@@ -26,7 +26,9 @@
 #     those suites only;
 #   - for those suites, a `run-all.sh --min-cpus-only` run (FULL=1, full
 #     scale, all engines) on a machine with at least N CPUs
-#     (Standard_D8s_v5);
+#     (Standard_D8s_v5), or `--only` runs of them there: a run with --only
+#     counts when every suite it ran declares min_cpus and ran on a machine
+#     that big, and then for those suites alone;
 #
 # and every run counted has summary.json verdict "ok" (not REGRESSED, INVALID
 # or SMOKE), no failed gate and no failure in env.json, no configuration

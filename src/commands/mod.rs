@@ -5,6 +5,7 @@ mod array;
 pub(crate) mod backup;
 pub(crate) mod bf;
 mod bitmap;
+pub(crate) mod bless;
 pub mod blocking;
 pub(crate) mod cf;
 pub(crate) mod cluster;
@@ -17,6 +18,7 @@ mod debug_cmd;
 pub mod expr;
 mod generics;
 pub(crate) use generics::restore_wanted;
+pub(crate) use generics::sort_reads_keys_it_does_not_name;
 mod geo;
 mod glob_redis;
 pub mod handler;
@@ -52,7 +54,7 @@ pub(crate) use lua::{
     cached_script_declares_writes, function_declares_no_writes, library_snapshot,
     lua_command_runs_long_sync_vm, restore_library_snapshot, running_script_is_over_its_time_limit,
     script_declares_no_writes, script_declares_writes, script_denies_oom, script_keeps_to_its_keys,
-    take_last_vm_run_us, with_client_resp,
+    script_refuses_writes, take_last_vm_run_us, with_client_resp,
 };
 #[cfg(not(feature = "lua"))]
 mod lua {
@@ -81,6 +83,7 @@ pub(crate) mod search;
 pub(crate) mod search_tools;
 pub mod server;
 mod set_card;
+mod set_expiry;
 mod sets;
 pub mod slowlog;
 // HSCAN and SSCAN over the large form of hashes and sets (#770).

@@ -117,7 +117,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--bind` | `* -::*` | Addresses to listen on, separated by spaces: `*` every IPv4 address, `::*` every IPv6 address, a `-` in front for one the host may not have (see [Listen addresses](#listen-addresses)). Setting it explicitly turns off [protected mode](#protected-mode) |
 | `--protected-mode <yes\|no>` | `yes` | See [Protected mode](#protected-mode) |
 | `--enable-debug-command <no\|yes\|local>` | `no` | Who may run `DEBUG`: nobody, any client its ACL user allows, or only clients on loopback; startup only (see below the table) |
-| `--threads` | `0` (auto) | Worker threads; auto is half the CPUs the process may use, rounded up (see [Worker threads](#worker-threads)) |
+| `--threads` | `0` (auto) | Worker threads; auto is the CPUs the process may use minus 2, all of them below 4 (see [Worker threads](#worker-threads)) |
 | `--worker-cpu-affinity <off\|auto>` | `off` | `auto` binds each io_uring worker to a CPU of its own when they are as many as the process's CPUs (see [Worker CPU affinity](#worker-cpu-affinity)) |
 | `--search-index-threads <auto\|N>` | `auto` | Helper threads that link vectors written to HNSW indexes; startup only (see [Search index threads](#search-index-threads)) |
 | `--search-resp3-reply <auto\|redis\|valkey>` | `auto` | The shape of the search commands' replies over RESP3 (see [Search reply shape over RESP3](#search-reply-shape-over-resp3)) |
@@ -209,9 +209,73 @@ at a time with each write, and a resize that the writes leave part-way is finish
 background, so no write pays for moving every member at once. Active defrag does not move a
 set's or a sorted set's members or a hash's fields: their slabs are not among those it empties, and each slab goes back to the
 system as soon as its last member or field is removed. A list's chunks are blocks of slabs of the same kind, in size classes of
-their own. `INFO memory` reports those slabs (the sets', sorted sets',
+their own, and so is each element of up to 8 KiB of a list that keeps its elements apart. `INFO memory` reports those slabs (the sets', sorted sets',
 hashes' and lists') as `value_slab_pool_bytes`, apart from `value_slab_bytes` (the keyspace's slabs, which defrag
 compacts).
+
+### More settings
+
+These are taken in the configuration file and on the command line (`--<name> <value>`), and
+most can also be changed at run time with `CONFIG SET`. The ones marked "Start-up only" are
+read only at start-up.
+[PERSISTENCE.md](PERSISTENCE.md), [SEARCH.md](SEARCH.md), [SCRIPTS.md](SCRIPTS.md) and
+[COMPATIBILITY.md](COMPATIBILITY.md) say more about the ones they use.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `appendfsync <always\|everysec\|no>` | `everysec` | When the append-only file is synced: `always` before the reply to each write, `everysec` once a second. `no` syncs once a second as well, and logs a warning |
+| `aof-rewrite-percentage`, `aof-rewrite-min-size` | `100`, 64 MB | The AOF is rewritten once it has grown by that percentage past its size after the last rewrite, and is at least that size; `0` percent never rewrites on its own. `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` are the same settings |
+| `aof-preamble <yes\|no>` | `yes` | A rewritten AOF starts with an image of the dataset, so that a restart loads it at snapshot speed and replays only what came after; `no` writes a plain command log. `aof-use-rdb-preamble` is the same setting. Start-up only |
+| `backupdirname`, `backup-sealed-ttl`, `preload-file` | `backupdir`, `0`, none | Where `BACKUP START` writes, how many seconds a sealed backup is kept (`0` until `BACKUP CLEANUP`), and a file or backup to load at start-up instead of `dump.kdb` and `appendonly.aof` (`aof:<manifest>` or `rdb:<file>`). `backupdirname` and `preload-file` are start-up only; see [PERSISTENCE.md](PERSISTENCE.md) |
+| `hll-write-format <legacy\|redis>` | `legacy` | The format new HyperLogLogs are written in: KiviDB's own, or Redis's, which Redis reads (see [COMPATIBILITY.md](COMPATIBILITY.md)) |
+| `maxmemory-samples` | `5` | How many keys are looked at to choose the one to evict, from 1 to 64 |
+| `lfu-log-factor`, `lfu-decay-time` | `10`, `1` | For the LFU policies: how slowly a key's use count grows, and the minutes for it to fall by one (`0`: it never falls) |
+| `notify-keyspace-events` | empty (off) | The keyspace notification events to publish, as in Redis |
+| `tracking-table-max-keys` | `1000000` | The most keys client-side caching tracks; `0` is no limit. `CONFIG SET` changes the limit of the table in use |
+| `client-query-buffer-limit` | `1gb` | A client that holds more unread input than this is closed (logged, and counted in `client_query_buffer_limit_disconnections` of `INFO stats`); from 1 MB up |
+| `busy-reply-threshold` | `5000` | Milliseconds a script may run before the server answers `BUSY` to other clients, in a build with Lua; `lua-time-limit` is the same setting. See [Scripts](SCRIPTS.md) |
+| `latency-monitor-threshold` | `0` | Milliseconds above which an event is recorded by `LATENCY`; `0` is off |
+| `latency-tracking-info-percentiles` | `50 99 99.9` | The percentiles `INFO latencystats` reports |
+| `slowlog-entry-max-argc`, `slowlog-entry-max-string-len` | `32`, `128` | Arguments kept for a slowlog entry, and bytes kept of each |
+| `client-output-buffer-limit <class> <hard> <soft> <seconds>` | `normal 0 0 0`, `pubsub 32mb 8mb 60`, `replica 256mb 0 0` | How much may wait to be written to a client before it is disconnected, by class (`normal`, `pubsub`, `replica` or `slave`): at once at the hard limit, or after the soft limit has been held for the seconds; `0` turns a limit off. The replica class's hard limit is `repl-replica-max-backlog-bytes`. See [COMPATIBILITY.md](COMPATIBILITY.md) |
+| `acllog-max-len` | `128` | Entries `ACL LOG` keeps; `0` keeps none |
+| `stream-idmp-duration`, `stream-idmp-maxsize` | `100`, `100` | The seconds an `XADD ... IDMP` producer and id are remembered, and the ids kept for each producer, for a stream that sets neither |
+| `stream-node-max-entries`, `stream-node-max-bytes` | `100`, `4096` | What decides how many entries an approximate trim (`~`) keeps, as in Redis's stream nodes (`stream-node-max-bytes` `0`: no byte limit) |
+| `ts-duplicate-policy` | `last` | The duplicate policy of a series made without one: `block`, `first`, `last`, `min`, `max` or `sum` |
+| `bf-error-rate`, `bf-initial-size`, `bf-expansion-factor` | `0.01`, `100`, `2` | What `BF.RESERVE` and a `BF.ADD` that makes a filter use when the call names none |
+| `bloom-max-filter-bytes` | 512 MiB | The most a Bloom filter may take, up to 1 TiB (see [COMPATIBILITY.md](COMPATIBILITY.md)) |
+| `cf-bucket-size`, `cf-initial-size`, `cf-expansion-factor`, `cf-max-iterations`, `cf-max-expansions` | `2`, `1024`, `1`, `20`, `32` | What `CF.RESERVE` and a `CF.ADD` that makes a filter use when the call names none |
+| `array-slice-size`, `array-sparse-kmax`, `array-sparse-kmin` | `4096`, `10`, `5` | The array type's slice size (a power of two from 256 to 65536) and the bounds for sparse slices (0 to 256; `array-sparse-kmax 0` turns sparse slices off) |
+| `search-timeout`, `search-on-timeout`, `search-default-dialect`, `search-min-stem-len` | `0`, `return`, `1`, `4` | The same values as `FT.CONFIG` `TIMEOUT`, `ON_TIMEOUT`, `DEFAULT_DIALECT` and `MINSTEMLEN`, under Redis 8's names (`search-on-timeout`: `return`, `fail` or `return-strict`; `search-min-stem-len` from 2). See [SEARCH.md](SEARCH.md) |
+| `masterauth`, `masteruser` | none | The password and ACL user a replica presents to its master; `primaryauth` and `primaryuser` are the same settings. `masterauth` is needed when the master has `requirepass` or ACL users |
+| `repl-timeout` | `60` | Seconds without a byte from the master before a replica takes the link to be down and reconnects; it also bounds each step of the handshake |
+| `shutdown-timeout` | `10` | Seconds a master that is shutting down waits for its replicas to acknowledge the end of its write stream before it saves and exits; `0` does not wait, and neither does `SHUTDOWN NOW` or `NOSAVE` |
+| `min-replicas-to-write`, `min-replicas-max-lag` | `0`, `10` | Writes are refused with `NOREPLICAS` while fewer than that many replicas have acknowledged within that many seconds; `0` is off. `min-slaves-to-write` and `min-slaves-max-lag` are the same settings |
+| `repl-ping-replica-period` | `10` | Seconds between the PINGs a master writes into the replication stream |
+| `repl-backlog-ttl` | `3600` | Seconds a master with no replicas keeps its replication backlog before it frees it; `0` keeps it |
+| `repl-diskless-load` | `disabled` | `disabled`, `flushdb` and `on-empty-db` drop the replica's data before a full sync loads; `swapdb` keeps serving it until the new data is loaded (memory for two datasets) |
+| `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes` | 256 MiB, 1 GiB | The most a master queues for one replica that is not keeping up, and for one that is loading a full sync. A replica past it is disconnected and must sync again. `0` is no limit. `CONFIG SET` |
+| `replica-full-sync-guard`, `replica-full-sync-guard-ratio` | `empty`, `50` | What a replica does when a full sync would replace its data with less: `off` accepts it, `empty` refuses a master with no keys while the replica holds some, `shrink` also refuses one with fewer than the ratio's percent of the replica's keys. A refused sync keeps the data and is tried again. `CONFIG SET` |
+| `replica-announce-port` | server port | Same as `--replica-announced-port`; `slave-announce-port` is the same setting. Start-up only |
+| `cluster-config-file` | `nodes.conf` | Where the cluster's topology is kept. Start-up only |
+| `cluster-port` | `0` (`port` + 10000) | The port of the cluster bus. Start-up only |
+| `cluster-announce-ip`, `cluster-announce-hostname` | none | The address and the hostname this node tells the other nodes. The hostname holds letters, digits, `-` and `.` |
+| `cluster-announce-port`, `cluster-announce-client-port`, `cluster-announce-bus-port` | `0` | The client port announced to the cluster (`0`: `port`), the port clients are told to reach this node on where it differs from the one nodes use (`0`: the client port; `CONFIG SET`), and the bus port announced (`0`: `port` + 10000) |
+| `cluster-preferred-endpoint-type <ip\|hostname\|unknown-endpoint>` | `ip` | What clients are told to connect to in `MOVED`, `ASK` and the topology replies |
+| `cluster-bus-secret` | none | A secret every node shares: a node that connects to another's bus port proves that it knows it before anything it says is read, and the secret is never sent. Set it on every node or none. Start-up only |
+| `cluster-bus-port-protected-mode <yes\|no>` | `no` | `yes` refuses to start a cluster node without `cluster-bus-secret`; `no` starts and logs a warning. Start-up only |
+| `cluster-require-full-coverage <yes\|no>` | `yes` | Keyed commands are refused while a hash slot has no owner or its owner has failed |
+| `cluster-replica-validity-factor` | `10` | A replica whose link to its master has been down for more than that many node timeouts (plus `repl-ping-replica-period`) does not stand for election; `0` always stands |
+| `cluster-slot-migration-handoff-max-lag-bytes` | `1048576` | In an atomic slot migration, the source pauses writes and hands the slots over once it has less than this many bytes of its write stream left to send |
+| `cluster-slot-migration-write-pause-timeout` | `10000` | In an atomic slot migration, the milliseconds the source waits, writes paused, for the destination's answer to the takeover before it asks whether the destination took the slots |
+
+Some of Redis's directives are accepted so that a `redis.conf` carried over starts, and have no
+effect: `daemonize yes` (KiviDB runs in the foreground), `pidfile` and `unixsocket` with a value,
+a `save` schedule (use `appendonly yes` or `BGSAVE`), `replica-read-only no` (a replica is always
+read-only), `aof-load-truncated no` (a truncated append-only file is always loaded),
+`activerehashing`, `hz`, `io-threads` and `maxmemory-clients` (kept for `CONFIG GET`, and no
+client is evicted for it). Each logs one warning. `dbfilename` and `appendfilename` accept only
+`dump.kdb` (or `dump.rdb`) and `appendonly.aof`, which are the names KiviDB uses.
 
 ### Idle clients, keepalive and stale replicas
 
@@ -243,7 +307,7 @@ reported by `CONFIG GET` and written by `CONFIG REWRITE`:
   write is answered `-READONLY` first, as in Redis. Inside `MULTI` a command is refused as it is
   queued, and `EXEC` answers `EXECABORT`; an `EXEC` whose queue holds a refused command once the
   link is down is refused whole, with `EXECABORT Transaction discarded because of: MASTERDOWN
-  ...`. Once the link is up, or after `REPLICAOF NO ONE`, the replica answers as before; with
+  ...`. Once the link is up, or after `REPLICAOF NO ONE`, the replica answers normally; with
   `yes` it answers from what it holds. On a master, and on a replica with `yes`, it costs a
   command nothing.
 
@@ -473,38 +537,67 @@ the trims, and on the builds with Lua the times the workers were told to hand ba
 ### Worker threads
 
 Commands run on the worker threads, every worker serving its own share of the connections.
-`--threads N` starts exactly `N`. `--threads 0`, the default, starts half the CPUs the process
-may actually run on, rounded up, and never fewer than 2 where it may use 2 or more: 1 on 1 CPU, 2 on 2, 3 or 4, 3 on 6, 4 on 8, 8 on 16. The
+`--threads N` starts exactly `N`. `--threads 0`, the default, starts the CPUs the process
+may actually run on minus 2, and all of them where it may use fewer than 4: 1 on 1 CPU, 2 on 2,
+3 on 3, 2 on 4, 4 on 6, 6 on 8, 14 on 16, 30 on 32. The
 CPUs counted are the CPUs online, cut down to the process's affinity mask (`taskset`, a cpuset,
 Docker's `--cpuset-cpus`, the Kubernetes static CPU manager) and to its cgroup CPU quota
 (Docker's `--cpus`, a Kubernetes CPU limit; a fraction is rounded down, so `--cpus 1.5` is
-1 CPU and one worker), and never fewer than one. A container limited to 2 CPUs on a 64-CPU host
+1 CPU and one worker), and never fewer than one. A container limited to 4 CPUs on a 64-CPU host
 starts 2. The startup banner says how the number was chosen:
 
 ```
-  * CPUs           : 8 online, 2 available (a cgroup CPU quota of 2 CPUs)
-  * Worker threads : 2 (auto: half the available CPUs, at least 2 unless 1 CPU)
+  * CPUs           : 8 online, 4 available (a cgroup CPU quota of 4 CPUs)
+  * Worker threads : 2 (auto: the available CPUs minus 2, all of them below 4)
 ```
 
 The server's other threads (the AOF writer, the replication hub, expiry, a background save,
 the accept and timer threads) run beside the workers; none is given a CPU of its own, and the
-CPUs the workers leave are what they, the application and the load generator use. Measured on
-a `Standard_D8s_v5` with the server on 4, 6 and 8 vCPUs, across 14 workloads, one worker per
-CPU lost up to 37.9% of the throughput of the best count (8.2% on average) and raised the p99 of a
-server that shared its machine by up to 1011%; half the CPUs lost 6.3% at worst and 1.3% on
-average, with 13 of the 14 within 3% of the best count. On 2 dedicated CPUs (a Standard_D4s_v5 run with the server on 2 CPUs) one worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on `SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500 connections) and of 4.5 ms against 0.66 ms on a near-idle load; two workers were within a few percent of the best count except on `XADD` and pubaverage, with 13 of the 14 within 3% of the best count. [PERFORMANCE.md](PERFORMANCE.md#worker-threads)sub (91-94%), which is why auto starts at least 2. [PERFORMANCE.md](PERFORMANCE.md#worker-threads)
-has the numbers.
+CPUs the workers leave are what they, the application and the load generator use.
 
-Set `--threads` yourself to use every CPU on a machine the server has to itself, or to keep
-the count of an earlier release. Up to 1.2.2 auto was the CPUs minus 2 (all of them below 4),
-which is:
+On a server that has its machine to itself the count matters a good deal. On a `c7gn.metal`
+confined to 32 cores (memtier_benchmark from a second `c7gn.metal`, 300 connections at pipeline
+16, 10 million keys of 100 bytes), 16 workers (half the CPUs) served `GET` at 13.16M operations
+a second against 21.45M with `--threads 32` (p99 0.531 ms against 0.363 ms), and `SET` at
+10.91M against 18.34M (0.627 ms against 0.451 ms); with no pipelining (1,200 connections),
+`GET` 2.76M against 3.17M and `SET` 2.85M against 3.30M. A query that works a CPU for its whole run, a vector search above all, is
+answered by the worker of its connection, so with more connections searching at once than
+workers the count of workers is the ceiling. Measured on a 32-vCPU `Standard_D32ps_v5` the
+server has to itself (client on a `Standard_D16ps_v5`, KNN search over an HNSW index,
+100 connections, queries per second), what a lower count costs:
 
-| CPUs | 1.2.2 | now |
-|---:|---:|---:|
-| 2 | 2 | 2 |
-| 4 | 2 | 2 |
-| 8 | 6 | 4 |
-| 16 | 14 | 8 |
+| Dataset | 16 workers (half the CPUs) | 32 workers (`--threads 32`) |
+|---|---:|---:|
+| h-and-m, ef 128 | 3,097 | 4,553 |
+| dbpedia-100K, ef 128 | 7,529 | 10,239 |
+| glove-25, ef 64 | 28,702 | 51,579 |
+| glove-25, ef 128 | 27,007 | 49,579 |
+
+With 16 connections the two counts answer the same number of queries (within 3%), and the
+time to load the vectors is the same with either. On the same `Standard_D32ps_v5`, 100
+connections on 16 workers got 0.71-0.80x of 1.2.2's queries a second (30 workers
+there), and 1.02-1.48x with `--threads 32`.
+
+A server that shares a small machine with its load generator or its application, at a
+moderate load, can do better with fewer workers. Measured on a `Standard_D8s_v5` with the
+server on 4, 6 and 8 vCPUs, across 14 workloads, against the best count of each workload:
+
+| count | worst loss | average loss | workloads within 3% of the best |
+|---|---:|---:|---:|
+| the CPUs minus 2, all of them below 4 (the default) | 26.2% | 4.8% | 10 of 14 |
+| half the CPUs, rounded up | 6.3% | 1.3% | 13 of 14 |
+| one per CPU | 37.9% | 8.2% | 9 of 14 |
+
+So the default serves a machine of its own best, and on a machine the server shares, set
+`--threads` to half the CPUs (`--threads 2` on 4 CPUs, `--threads 4` on 8) when the load is
+moderate and the p99 matters more than the last of the throughput. On 2 dedicated CPUs one
+worker served 78-85% of the best count's throughput on `GET` (50 connections) and 84% on
+`SET` pipelined 16, and had a p99 of 64.5 ms against 3.2 ms with two workers on tokio (500
+connections), which is why auto starts 2 on 2 CPUs.
+[PERFORMANCE.md](PERFORMANCE.md#worker-threads) has the numbers.
+
+`--threads N` starts exactly `N`, whatever the CPUs: give it a count when the server shares
+its machine, or to use every CPU on a machine it has to itself.
 
 A Kubernetes pod with a CPU request but no CPU limit has no quota, so the server sees every CPU
 of the node: give it a limit, or `--threads`.
@@ -666,7 +759,7 @@ meanwhile) starts from the serving count. Each extra helper's thread costs its s
 its search buffers: with seven, the peak RSS of a 200,000 × 64-d build was at most 5 MiB
 more than with three. On an Azure D8s_v5, with all seven a one-client load of 50,000
 384-d documents takes 0.89x Redis 8.10's time and one of 200,000 64-d documents
-0.97-0.98x; clients served meanwhile see the three, as before
+0.97-0.98x; clients served meanwhile see the three, as they did
 ([PERFORMANCE.md](PERFORMANCE.md#vector-index-builds) has the builds and the latencies).
 
 A number starts exactly that many on any machine, and all of them always link. The log
@@ -711,7 +804,7 @@ number. [SEARCH.md](SEARCH.md#index-builds-and-ef_runtime) and
 `CONFIG GET` reports it, it is read only at startup) binds each io_uring worker to a CPU
 of its own: worker N to the N-th CPU the process may use. It does so only when the workers
 are exactly as many as those CPUs: `--threads` set to the CPUs of the cpuset, or to the N CPUs of a
-`taskset`. The default count is half of them (at least 2), so it binds on its own only on 1 or 2 CPUs (as many workers as CPUs); on more it takes `--threads` set to the CPUs. It never binds when what limits the process is a cgroup CPU quota
+`taskset`. The default count is the CPUs minus 2 (all of them below 4), so it binds on its own only on 1, 2 or 3 CPUs (as many workers as CPUs); on more it takes `--threads` set to the CPUs. It never binds when what limits the process is a cgroup CPU quota
 (Docker's `--cpus`, a Kubernetes CPU limit): a quota is time on any CPU, not CPUs of the
 server's own. The default is `off`: the workers run wherever the scheduler puts them.
 

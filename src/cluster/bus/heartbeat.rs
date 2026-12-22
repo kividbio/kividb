@@ -676,9 +676,18 @@ async fn promote(
     let claimed = match completing {
         None => {
             test_hold("promotion-claiming").await;
+            // Muted before the claim: a heartbeat between the two would tell
+            // the others of the new owner before the hold below.
+            let held = crate::cluster::test_promotion_delay().is_some();
+            if held {
+                set_test_bus_muted(true);
+            }
             match state.promote_self(old_master, epoch, Some(repl_state), false) {
                 Ok(claimed) => claimed,
                 Err(why) => {
+                    if held {
+                        set_test_bus_muted(false);
+                    }
                     log_warn!(
                         "Cluster: Not taking over from {} after all: {why}",
                         node_id_str(&old_master)

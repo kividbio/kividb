@@ -319,7 +319,7 @@ pub fn run_alone_elsewhere(blocking: &mut Option<&mut BlockingCtl>, cmd: &[&[u8]
 fn held_for(value: &KiviDBValue, effort: u64) -> usize {
     let per = match value {
         // An integer of a set's array, a sample of a series: 8 or 16 bytes.
-        KiviDBValue::Set(_) | KiviDBValue::TimeSeries(_) => 8,
+        KiviDBValue::Set(_) | KiviDBValue::SetEx(_) | KiviDBValue::TimeSeries(_) => 8,
         // A field and its value, a member and its score, a node of a
         // list or a stream, an item of a document, an element of an array.
         _ => 32,

@@ -35,11 +35,18 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("BITFIELD_RO", -2),
     ("BITOP", -4),
     ("BITPOS", -3),
+    ("BITRANGEINTARRAY", -4), // KiviDB's own
+    ("BLESS", -2), // KiviDB's own
+    ("BLESS|CLEAR", 4), // KiviDB's own
+    ("BLESS|GET", 3), // KiviDB's own
+    ("BLESS|SCAN", -4), // KiviDB's own
+    ("BLESS|SET", 4), // KiviDB's own
     ("BLMOVE", 6),
     ("BLMPOP", -5),
     ("BLPOP", -3),
     ("BRPOP", -3),
     ("BRPOPLPUSH", 4),
+    ("BZMOVE", -5), // KiviDB's own
     ("BZMPOP", -5),
     ("BZPOPMAX", -3),
     ("BZPOPMIN", -3),
@@ -280,6 +287,7 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("RPUSH", -3),
     ("RPUSHX", -3),
     ("SADD", -3),
+    ("SADDEX", -5), // KiviDB's own
     ("SAVE", 1),
     ("SCAN", -2),
     ("SCARD", 2),
@@ -320,6 +328,9 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("SETEX", 4),
     ("SETNX", 3),
     ("SETRANGE", 4),
+    ("SEXPIRE", -6), // KiviDB's own
+    ("SEXPIREAT", -6), // KiviDB's own
+    ("SEXPIRETIME", -5), // KiviDB's own
     ("SHUTDOWN", -1),
     ("SINTER", -2),
     ("SINTERCARD", -3),
@@ -336,13 +347,19 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("SMOVE", 4),
     ("SORT", -2),
     ("SORT_RO", -2),
+    ("SPERSIST", -5), // KiviDB's own
+    ("SPEXPIRE", -6), // KiviDB's own
+    ("SPEXPIREAT", -6), // KiviDB's own
+    ("SPEXPIRETIME", -5), // KiviDB's own
     ("SPOP", -2),
+    ("SPTTL", -5), // KiviDB's own
     ("SPUBLISH", 3),
     ("SRANDMEMBER", -2),
     ("SREM", -3),
     ("SSCAN", -3),
     ("SSUBSCRIBE", -2),
     ("STRLEN", 2),
+    ("STTL", -5), // KiviDB's own
     ("SUBSCRIBE", -2),
     ("SUBSTR", 4),
     ("SUNION", -2),
@@ -396,6 +413,8 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("ZINTERCARD", -3),
     ("ZINTERSTORE", -4),
     ("ZLEXCOUNT", 4),
+    ("ZMOVE", -4), // KiviDB's own
+    ("ZMOVEMEMBER", -6), // KiviDB's own
     ("ZMPOP", -4),
     ("ZMSCORE", -3),
     ("ZPOPMAX", -2),

@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 pub mod digest;
 pub(crate) mod keydb;
+pub(crate) mod redis_internal;
 pub mod replica_client; // Step 4 lives here
 pub mod script_feed;
 pub mod stale;
@@ -153,7 +154,10 @@ pub struct ReplState {
     /// waits for it to finish, rather than racing it; and a session that was
     /// superseded before it got here leaves the dataset alone. Without it a
     /// node promoted while a payload was still arriving threw its own data
-    /// away and loaded the old master's.
+    /// away and loaded the old master's. One epoch change is made without
+    /// it: a promotion inside a write that finds it held
+    /// (`ReplState::defer_promotion`) stops the session at its next look,
+    /// and its thread changes the epoch again with it held.
     pub dataset_commit: parking_lot::Mutex<()>,
     /// Live replication target — `Some((host, port))` while this node is following
     /// a master, `None` once promoted. Authoritative for `INFO replication`'s
@@ -332,6 +336,120 @@ pub struct ReplState {
     /// What the replication client needs to ask of the cluster layer; see
     /// [`ClusterLink`]. Not set outside cluster mode.
     cluster_link: std::sync::OnceLock<ClusterLink>,
+    /// Links the compactions the dataset holds as 1.1 kept them, if it holds
+    /// any, as the node becomes a master; see [`CompactionLinker`].
+    compaction_linker: std::sync::OnceLock<CompactionLinker>,
+    /// A promotion made inside a write of the promoting thread (a `MULTI`
+    /// with `REPLICAOF NO ONE` in it) whose compaction links are still to
+    /// be made: until they are, the node keeps refusing writes as a replica,
+    /// and a thread of its own makes them with writes held
+    /// ([`ReplState::link_on_own_thread`]). Changed under `promotion`.
+    promotion_pending: AtomicBool,
+    /// Counts the promotions: which one `promotion_pending` is for, so that
+    /// the thread of one ends that promotion and no later one. Changed under
+    /// `promotion`.
+    promotion_seq: AtomicU64,
+    /// While a promotion waits for its thread (`promotion_deferred`): the
+    /// master this node followed and the role it had before it. `CONFIG
+    /// REWRITE` names that master in `replicaof` meanwhile, and a promotion
+    /// that is not completed puts them back. Changed under `promotion`.
+    deferred_from: parking_lot::Mutex<(Option<(String, u16)>, String)>,
+    /// A `CONFIG REWRITE` made while a promotion waits for its thread, as it
+    /// is to be made once the promotion completes: without `replicaof`
+    /// ([`ReplState::rewrite_once_promoted`]).
+    rewrite_once_promoted: parking_lot::Mutex<Option<RewriteOnce>>,
+    /// The live dataset was dropped for a full sync and the master's is not
+    /// in its place yet (`repl-diskless-load` dropping first): set as it is
+    /// dropped, cleared once the master's is loaded. A promotion left to its
+    /// thread is not completed on such a dataset.
+    pub dataset_replacing: AtomicBool,
+    /// Linking threads ([`ReplState::link_on_own_thread`]) that stopped
+    /// before they were done, in a row: while not 0, the hub's clock starts
+    /// another now and then ([`ReplState::retry_compaction_links`]). Back to
+    /// 0 there once the links are made.
+    links_stops: AtomicU32,
+    /// Linking threads ([`ReplState::link_on_own_thread`]) started and not
+    /// ended: the hub's clock starts none while one runs. A count, as a
+    /// promotion's thread and a first write's can run at once.
+    linkers_running: AtomicU32,
+    /// Taken to change `promotion_pending`, and by that thread while it
+    /// looks at it and ends the promotion. After the write gate, if both.
+    promotion: parking_lot::Mutex<()>,
+    /// The number (`promotion_seq`) of a promotion asked for inside a write
+    /// of the promoting thread while `dataset_commit` or the applier's lock
+    /// was held, which a thread of its own completes once they are let go
+    /// of ([`ReplState::defer_promotion`]); 0 for none. Changed under
+    /// `promotion`.
+    promotion_deferred: AtomicU64,
+    /// This state, for the thread that completes a deferred promotion. Set
+    /// by the hub as it starts ([`start_hub`]).
+    this: std::sync::OnceLock<std::sync::Weak<ReplState>>,
+}
+
+/// How long a role change made inside a write of its own thread (`EXEC`)
+/// waits for `dataset_commit` or the applier's lock. Their holders may be
+/// waiting for that write to end: a full sync putting a dataset in place,
+/// and a save, cut through the write gate with them held.
+const LOCK_WAIT_IN_WRITE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The locks a promotion takes, held: `dataset_commit`, and on a replica
+/// the applier's lock (see [`ReplState::promotion_locks_in_write`]).
+pub struct PromotionLocks<'a> {
+    commit: parking_lot::MutexGuard<'a, ()>,
+    applying: Option<parking_lot::MutexGuard<'a, ()>>,
+}
+
+impl<'a> PromotionLocks<'a> {
+    /// `dataset_commit`, held.
+    pub fn commit(&self) -> &parking_lot::MutexGuard<'a, ()> {
+        &self.commit
+    }
+}
+
+/// The refusal of `CLUSTER FAILOVER TAKEOVER` inside a write while a full
+/// sync or a save holds the locks a promotion takes.
+pub const SYNC_OR_SAVE_IN_PROGRESS: &str =
+    "a full sync or a save is in progress; send the command again outside MULTI or later";
+
+/// The refusal of a role change inside a write while a full sync is putting
+/// a dataset in place (see [`ReplState::dataset_commit_for_command`]).
+pub const FULL_SYNC_IN_PLACE: &str =
+    "a full sync is putting a dataset in place; send the command again outside MULTI or later";
+
+/// What links the time series compactions the node holds as 1.1 kept them
+/// (`snapshot::link_compactions`): the store and stream the node writes to,
+/// and the node's own state, for a thread that links. Installed at startup.
+pub struct CompactionLinker {
+    store: crate::store::Store,
+    hub_tx: HubTx,
+    state: std::sync::Weak<ReplState>,
+}
+
+impl CompactionLinker {
+    pub fn new(store: crate::store::Store, hub_tx: HubTx, state: &Arc<ReplState>) -> Self {
+        CompactionLinker {
+            store,
+            hub_tx,
+            state: Arc::downgrade(state),
+        }
+    }
+
+    /// Link, with writes held by the caller, `candidates` read before
+    /// (`snapshot::compaction_candidates`).
+    fn link(&self, state: &ReplState, candidates: Vec<(usize, String, String)>) -> usize {
+        crate::snapshot::link_compactions(&self.store, state, &self.hub_tx, candidates)
+    }
+
+    /// The compaction rules to link, read without holding writes.
+    fn candidates(&self) -> Vec<(usize, String, String)> {
+        crate::snapshot::compaction_candidates(&self.store)
+    }
+}
+
+impl std::fmt::Debug for CompactionLinker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompactionLinker")
+    }
 }
 
 /// The replication client's view of the cluster, installed by
@@ -530,6 +648,10 @@ pub struct ReplicaProgress {
     /// with the hub (`HubMsg::RegisterChannel::pending_bytes`). Set once the
     /// hub feeds it.
     queue: std::sync::OnceLock<Arc<ReplicaQueue>>,
+    /// While its full-sync payload is ready and not yet all written: when
+    /// the replica last took part of it ([`mono_ms`]); 0 otherwise. See
+    /// [`ReplState::replica_timed_out`].
+    sync_progress_ms: AtomicU64,
 }
 
 impl ReplicaProgress {
@@ -541,6 +663,28 @@ impl ReplicaProgress {
             last_ack_ms: AtomicU64::new(unix_ms()),
             state: AtomicU8::new(ReplicaState::WaitBgsave as u8),
             queue: std::sync::OnceLock::new(),
+            sync_progress_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Its full-sync payload is ready to be written, or the replica has
+    /// just taken part of it: `repl-timeout` counts from now.
+    pub fn note_sync_progress(&self) {
+        self.sync_progress_ms.store(mono_ms(), Ordering::Relaxed);
+    }
+
+    /// Its full-sync payload is all written (or given up): `repl-timeout`
+    /// applies again only once it is online.
+    pub fn note_sync_written(&self) {
+        self.sync_progress_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether its full-sync payload is being written and the replica has
+    /// taken none of it for longer than `timeout_ms`.
+    fn sync_stalled(&self, timeout_ms: u64) -> bool {
+        match self.sync_progress_ms.load(Ordering::Relaxed) {
+            0 => false,
+            at => mono_ms().saturating_sub(at) > timeout_ms,
         }
     }
 
@@ -598,6 +742,33 @@ pub fn unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The most of a full sync's payload one write offers a replica's socket:
+/// the replica is timed out on its taking part of the payload, not all of it
+/// (`ReplState::replica_timed_out`).
+pub const SYNC_WRITE_MAX: usize = 4 * 1024 * 1024;
+
+/// Milliseconds on a clock that does not go backwards, from 1 at the first
+/// call: never 0, which [`ReplicaProgress::sync_progress_ms`] keeps for "no
+/// payload being written".
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+/// A config file rewrite left for a promotion's thread
+/// (`ReplState::rewrite_once_promoted`).
+pub struct RewriteOnce(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for RewriteOnce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RewriteOnce")
+    }
 }
 
 impl ReplState {
@@ -724,6 +895,206 @@ impl ReplState {
             replica_node_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             replica_run_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cluster_link: std::sync::OnceLock::new(),
+            compaction_linker: std::sync::OnceLock::new(),
+            promotion_pending: AtomicBool::new(false),
+            promotion_seq: AtomicU64::new(0),
+            deferred_from: parking_lot::Mutex::new((None, String::new())),
+            rewrite_once_promoted: parking_lot::Mutex::new(None),
+            dataset_replacing: AtomicBool::new(false),
+            links_stops: AtomicU32::new(0),
+            linkers_running: AtomicU32::new(0),
+            promotion: parking_lot::Mutex::new(()),
+            promotion_deferred: AtomicU64::new(0),
+            this: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Give the node what links its compactions as it is promoted (once).
+    pub fn install_compaction_linker(&self, linker: CompactionLinker) {
+        let _ = self.compaction_linker.set(linker);
+    }
+
+    /// Link the compactions the node holds as 1.1 kept them, if it holds
+    /// any, with writes held: the rules read first, then writes held, then
+    /// each linked. For a master at startup, before it serves a client.
+    pub fn link_compactions_now(&self) {
+        if !crate::snapshot::links_undecided() {
+            return;
+        }
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        let candidates = linker.candidates();
+        let _cut = crate::write_gate::cut();
+        linker.link(self, candidates);
+    }
+
+    /// Link the compactions the node holds as 1.1 kept them on a thread of
+    /// its own, which can hold writes: the caller is inside a write, where
+    /// they cannot be held. `promotion`: to end promotion `seq` left pending
+    /// (`promotion_pending`), first, which it does only if nothing has
+    /// changed the node's role since; otherwise for a master, which the
+    /// node still is then.
+    ///
+    /// However the thread ends, promotion `seq` is ended with it, if still
+    /// pending: when the thread stops before it links (a panic), the node
+    /// takes writes as a master all the same, its links left undecided, and
+    /// says so in the log. The hub's clock then starts another thread to
+    /// make them ([`ReplState::retry_compaction_links`]); a later promotion
+    /// or start as a master makes them too.
+    fn link_on_own_thread(&self, promotion: Option<u64>) {
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        let state = linker.state.clone();
+        /// Counts a linking thread out of `linkers_running` however it
+        /// ends, a panic included.
+        struct Running<'a>(&'a AtomicU32);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.linkers_running.fetch_add(1, Ordering::SeqCst);
+        use crate::cpus::BuilderExt as _;
+        let spawned = std::thread::Builder::new()
+            .name("ts-links".into())
+            .spawn_released(move || {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                let _running = Running(&state.linkers_running);
+                let linked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.link_with_writes_held(promotion)
+                }));
+                // Said once for the stops in a row: the hub's clock tries
+                // again, less often after each (`retry_compaction_links`).
+                let first_stop =
+                    linked.is_err() && state.links_stops.fetch_add(1, Ordering::SeqCst) == 0;
+                let ended_here = promotion.is_some_and(|seq| state.end_pending_promotion(seq));
+                if ended_here {
+                    log_warn!(
+                        "Replication: Promotion ended without the compaction links, which the \
+                         thread making them did not reach; they are made later, with writes held"
+                    );
+                } else if first_stop {
+                    log_warn!(
+                        "Time series: The thread making the compaction links stopped before it \
+                         was done; they are made later, with writes held"
+                    );
+                }
+                crate::aof::failpoint("ts-links-ended");
+            });
+        if let Err(e) = spawned {
+            log_warn!("Time series: the compaction links could not be made: {e}");
+            self.linkers_running.fetch_sub(1, Ordering::SeqCst);
+            self.links_stops.fetch_add(1, Ordering::SeqCst);
+            if let Some(seq) = promotion {
+                self.end_pending_promotion(seq);
+            }
+        }
+    }
+
+    /// The hub's clock, once a second. A linking thread
+    /// ([`ReplState::link_on_own_thread`]) that stopped before it was done
+    /// (`links_stops`) left the links undecided: on a master, another thread
+    /// makes them, started here: at the first tick after the first stop,
+    /// then, while each stops again, 2, 4 and up to 64 ticks after the one
+    /// before (`wait`: the ticks left). Not while a linking thread runs (a
+    /// slow one is waited for, not joined by another), and not on a
+    /// replica, which links them as it is promoted. Nothing to do once they
+    /// are made.
+    fn retry_compaction_links(&self, wait: &mut u32) {
+        let stops = self.links_stops.load(Ordering::SeqCst);
+        if stops == 0 {
+            return;
+        }
+        if !crate::snapshot::links_undecided() {
+            // A stop counted since the load is left for the next tick.
+            let _ = self
+                .links_stops
+                .compare_exchange(stops, 0, Ordering::SeqCst, Ordering::SeqCst);
+            *wait = 0;
+            return;
+        }
+        if *wait > 0 {
+            *wait -= 1;
+            if *wait > 0 {
+                return;
+            }
+        }
+        if self.is_slave() || self.linkers_running.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        *wait = 1 << stops.min(6);
+        if stops == 1 {
+            log_info!("Time series: The compaction links are made again, with writes held");
+        }
+        self.link_on_own_thread(None);
+    }
+
+    /// The work of [`ReplState::link_on_own_thread`]'s thread: the rules
+    /// read, writes held, promotion `promotion` ended if it is still
+    /// pending, and the rules linked.
+    fn link_with_writes_held(&self, promotion: Option<u64>) {
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        // Read while writes go on: as a replica still, if it is promoted,
+        // none of a client's. With the number of the dataset they are of.
+        let dataset = crate::snapshot::dataset_number();
+        let mut candidates = linker.candidates();
+        crate::aof::failpoint("ts-links-gate");
+        let _cut = crate::write_gate::cut();
+        if crate::aof::injected("ts-links-panic")
+            || crate::aof::injected_failure_for_now("ts-links-panic-for-now")
+        {
+            panic!("test fault ts-links-panic");
+        }
+        match promotion {
+            // The dataset changes only on a replica (a full sync), and a
+            // replica promoted again has a later promotion: this one is not
+            // pending then, and the rules read are not linked.
+            Some(seq) => {
+                if !self.end_pending_promotion(seq) {
+                    return;
+                }
+                log_info!("Replication: Promotion ended, compaction links made");
+            }
+            None if self.is_slave() => return,
+            // Another dataset took the place of the one the rules were read
+            // from (the node made a replica, sent a dataset, and promoted
+            // meanwhile): its own rules are read, with writes held.
+            None if crate::snapshot::dataset_number() != dataset => {
+                candidates = linker.candidates();
+            }
+            None => {}
+        }
+        linker.link(self, candidates);
+    }
+
+    /// End promotion `seq`, left pending: from here the node takes writes as
+    /// a master. Whether it did: not once the node was made a replica again
+    /// (`become_slave`), or promoted again since, which its own thread ends.
+    fn end_pending_promotion(&self, seq: u64) -> bool {
+        let _promotion = self.promotion.lock();
+        if self.promotion_seq.load(Ordering::SeqCst) != seq
+            || !self.promotion_pending.swap(false, Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.slave_mode.store(false, Ordering::Release);
+        stale::note_role(false);
+        true
+    }
+
+    /// The node gave up its saved resync point with a write of its own, as a
+    /// master: compaction links it held back for that point are made now,
+    /// after this write, with writes held.
+    #[cold]
+    fn link_after_giving_up_point(&self) {
+        if !self.is_slave() && crate::snapshot::links_undecided() {
+            self.link_on_own_thread(None);
         }
     }
 
@@ -1041,6 +1412,7 @@ impl ReplState {
     pub fn note_local_write(&self) {
         if self.has_resync_point.load(Ordering::Relaxed) {
             self.set_resync_point(None);
+            self.link_after_giving_up_point();
         }
     }
 
@@ -1051,6 +1423,7 @@ impl ReplState {
     pub fn note_local_write_of(&self, name: &str) {
         if self.has_resync_point.load(Ordering::Relaxed) && !matches!(name, "SELECT" | "SCRIPT") {
             self.set_resync_point(None);
+            self.link_after_giving_up_point();
         }
     }
 
@@ -1276,16 +1649,19 @@ impl ReplState {
     }
 
     /// Whether replica `replica_id`'s connection is to be closed: it is
-    /// online and has sent no `REPLCONF ACK` for longer than `repl-timeout`
-    /// (`Some(true)`), or the hub has let go of it (`Some(false)`).
+    /// online and has sent no `REPLCONF ACK` for longer than `repl-timeout`,
+    /// or its full-sync payload is being written and it has taken none of it
+    /// for that long (`Some(true)`); or the hub has let go of it
+    /// (`Some(false)`).
     fn replica_is_done(&self, replica_id: u64) -> Option<bool> {
         let timeout_ms = self.repl_timeout().as_millis() as u64;
         match self.replica_progress.lock().get(&replica_id) {
             None => Some(false),
             Some(p)
-                if p.state() == ReplicaState::Online
+                if (p.state() == ReplicaState::Online
                     && unix_ms().saturating_sub(p.last_ack_ms.load(Ordering::Relaxed))
-                        > timeout_ms =>
+                        > timeout_ms)
+                    || p.sync_stalled(timeout_ms) =>
             {
                 Some(true)
             }
@@ -1312,6 +1688,11 @@ impl ReplState {
     /// `connected_slaves`, until the master restarted. Redis drops it after
     /// `repl-timeout`, as this does. Only once online: a replica sends no ACK
     /// while it loads the dataset.
+    ///
+    /// While its full-sync payload is written, the replica is timed out on
+    /// the payload instead: one that takes no part of it for `repl-timeout`
+    /// is let go of, and the payload and its queue with it. One that takes
+    /// it slowly, a little at a time, is not ([`ReplicaProgress::note_sync_progress`]).
     pub async fn replica_timed_out(&self, replica_id: u64) -> bool {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -1579,17 +1960,73 @@ impl ReplState {
     /// previous task without each call site having to remember to do it.
     #[inline]
     pub fn begin_replication_epoch(&self) -> u64 {
-        let _commit = self.dataset_commit.lock();
+        let commit = self.dataset_commit.lock();
+        self.claim_replication_epoch(&commit)
+    }
+
+    /// [`Self::begin_replication_epoch`] with `dataset_commit` held by the
+    /// caller (`commit`, from [`Self::dataset_commit_for_command`]), who
+    /// lets go of it.
+    pub fn begin_replication_epoch_holding(&self, commit: &parking_lot::MutexGuard<'_, ()>) -> u64 {
+        self.claim_replication_epoch(commit)
+    }
+
+    /// The epoch change itself, `dataset_commit` held. A promotion left to
+    /// a thread of its own (`promotion_deferred`) is superseded by it.
+    fn claim_replication_epoch(&self, _commit: &parking_lot::MutexGuard<'_, ()>) -> u64 {
+        {
+            let _promotion = self.promotion.lock();
+            self.promotion_deferred.store(0, Ordering::SeqCst);
+            self.rewrite_once_promoted.lock().take();
+        }
         self.repl_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// `dataset_commit`, for a role change made by a command: waited for
+    /// outside a write; inside one (`EXEC`), only for
+    /// [`LOCK_WAIT_IN_WRITE`], and `Err` says why not then. Its holder, a
+    /// full sync putting a dataset in place, cuts through the write gate
+    /// before it lets go of it, and that cut waits for this thread's write
+    /// to end.
+    pub fn dataset_commit_for_command(&self) -> Result<parking_lot::MutexGuard<'_, ()>, String> {
+        if !crate::write_gate::held_by_this_thread() {
+            return Ok(self.dataset_commit.lock());
+        }
+        self.dataset_commit
+            .try_lock_for(LOCK_WAIT_IN_WRITE)
+            .ok_or_else(|| FULL_SYNC_IN_PLACE.to_string())
     }
 
     #[inline]
     pub fn become_master(&self) {
+        // An error is logged where it is made.
+        let _ = self.try_become_master();
+    }
+
+    /// [`Self::become_master`] for a command (`REPLICAOF NO ONE`, `CLUSTER
+    /// RESET`): `Err` says why the node is not promoted, with nothing
+    /// changed.
+    pub fn try_become_master(&self) -> Result<(), String> {
+        // Inside a write of this thread (`EXEC`), `dataset_commit` and the
+        // applier's lock are taken only if they are free within a moment:
+        // a full sync putting a dataset in place and a save hold them while
+        // they cut through the write gate, and that cut waits for this
+        // thread's write to end. Otherwise a thread of its own completes
+        // the promotion once they are let go of (`defer_promotion`).
+        if crate::write_gate::held_by_this_thread() {
+            return match self.promotion_locks_in_write() {
+                Some(locks) => {
+                    self.become_master_holding(locks);
+                    Ok(())
+                }
+                None => self.defer_promotion(),
+            };
+        }
         // Promotion supersedes any in-flight replication task, including one
         // blocked mid-stream on a master that no longer exists. Not while a
         // full sync is putting the master's dataset in place: see
         // `dataset_commit`.
-        let _commit = self.dataset_commit.lock();
+        let commit = self.dataset_commit.lock();
         self.repl_generation.fetch_add(1, Ordering::AcqRel);
         // Where this replica stands in the stream it followed, read between
         // two of its applier's batches: that stream goes on as this master's
@@ -1598,13 +2035,251 @@ impl ReplState {
             let _applying = self.apply_lock.lock();
             self.resync_point.lock().clone()
         });
+        self.promote(commit, followed);
+        Ok(())
+    }
+
+    /// `dataset_commit`, and on a replica the applier's lock, for a
+    /// promotion inside a write of this thread: each if free within
+    /// [`LOCK_WAIT_IN_WRITE`], or `None`, neither held. The applier is not
+    /// between them meanwhile: it takes its lock only once it is through
+    /// the command gate, which `EXEC` holds alone.
+    pub fn promotion_locks_in_write(&self) -> Option<PromotionLocks<'_>> {
+        let commit = self.dataset_commit.try_lock_for(LOCK_WAIT_IN_WRITE)?;
+        if !self.slave_mode.load(Ordering::Acquire) {
+            return Some(PromotionLocks {
+                commit,
+                applying: None,
+            });
+        }
+        let applying = self.apply_lock.try_lock_for(LOCK_WAIT_IN_WRITE)?;
+        Some(PromotionLocks {
+            commit,
+            applying: Some(applying),
+        })
+    }
+
+    /// [`Self::become_master`] with its locks already held (`locks`, from
+    /// [`Self::promotion_locks_in_write`]): the promotion is made now.
+    pub fn become_master_holding(&self, locks: PromotionLocks<'_>) {
+        let PromotionLocks { commit, applying } = locks;
+        self.repl_generation.fetch_add(1, Ordering::AcqRel);
+        let followed = applying.map(|_applying| self.resync_point.lock().clone());
+        self.promote(commit, followed);
+    }
+
+    /// Whether a promotion asked for inside a write is waiting for its
+    /// thread ([`Self::defer_promotion`]): the node answers as a master and
+    /// refuses writes until that thread completes it.
+    pub fn promotion_deferred(&self) -> bool {
+        self.promotion_deferred.load(Ordering::SeqCst) != 0
+    }
+
+    /// A promotion asked for inside a write of this thread while a full
+    /// sync or a save holds `dataset_commit` or the applier's lock. The
+    /// node answers as a master from here (`ROLE`, `INFO`, `CONFIG
+    /// REWRITE`), and keeps refusing writes as a replica until a thread of
+    /// its own, which waits for those locks, completes the promotion
+    /// ([`Self::complete_deferred_promotion`]). A later epoch change
+    /// (`REPLICAOF host port`) or `become_slave` supersedes it. `Err` if
+    /// that thread cannot be started, the node left as it was.
+    fn defer_promotion(&self) -> Result<(), String> {
+        let Some(me) = self.this.get().and_then(std::sync::Weak::upgrade) else {
+            // Without a hub (unit tests) there is no thread to hand it to,
+            // nor any full sync or save to wait for.
+            let commit = self.dataset_commit.lock();
+            self.repl_generation.fetch_add(1, Ordering::AcqRel);
+            let followed = self.slave_mode.load(Ordering::Acquire).then(|| {
+                let _applying = self.apply_lock.lock();
+                self.resync_point.lock().clone()
+            });
+            self.promote(commit, followed);
+            return Ok(());
+        };
+        // The role and the number change together, under `promotion`: an
+        // epoch change or `become_slave` from another thread meanwhile
+        // comes wholly before this or wholly after. A promotion already
+        // waiting keeps what the node was before it.
+        let (seq, was, generation) = {
+            let _promotion = self.promotion.lock();
+            let was = if self.promotion_deferred.load(Ordering::SeqCst) != 0 {
+                self.deferred_from.lock().clone()
+            } else {
+                (self.master_addr.read().clone(), self.role.read().clone())
+            };
+            *self.deferred_from.lock() = was.clone();
+            let seq = self.promotion_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.promotion_deferred.store(seq, Ordering::SeqCst);
+            *self.master_addr.write() = None;
+            *self.role.write() = "master".into();
+            (seq, was, self.repl_generation.load(Ordering::Acquire))
+        };
+        log_info!(
+            "Replication: Promotion waits for a full sync or a save in progress; a thread of its \
+             own completes it, and writes are refused until then"
+        );
+        use crate::cpus::BuilderExt as _;
+        let spawned = std::thread::Builder::new()
+            .name("kividb-promote".into())
+            .spawn_released(move || me.complete_deferred_promotion(seq));
+        if let Err(e) = spawned {
+            log_error!("Replication: the promotion could not be completed: {e}");
+            let _promotion = self.promotion.lock();
+            if self
+                .promotion_deferred
+                .compare_exchange(seq, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                *self.master_addr.write() = was.0;
+                *self.role.write() = was.1;
+                self.rewrite_once_promoted.lock().take();
+            }
+            return Err(format!(
+                "the promotion waits for a full sync or a save, and the thread that completes \
+                 it could not be started: {e}"
+            ));
+        }
+        // The replication session stops at its next look at the epoch: the
+        // node reports itself a master, and applies nothing more of the old
+        // master's stream, nor a full sync that has not reached
+        // `dataset_commit` yet. One that holds it finishes, and the thread
+        // completes the promotion after it. Moved here without
+        // `dataset_commit`, which its holder keeps until that cut is done;
+        // the thread moves it again with it held. Only from where it stood
+        // above: if the thread, or an epoch change of another thread, has
+        // moved it since, that already stopped the session.
+        let _ = self.repl_generation.compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Ok(())
+    }
+
+    /// The thread of [`Self::defer_promotion`]: once `dataset_commit` and
+    /// the applier's lock are let go of, the promotion `seq`, unless an
+    /// epoch change or `become_slave` has superseded it meanwhile.
+    fn complete_deferred_promotion(&self, seq: u64) {
+        let commit = self.dataset_commit.lock();
+        {
+            let _promotion = self.promotion.lock();
+            if self.promotion_deferred.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            // The full sync it waited for dropped the dataset and did not
+            // load the master's in its place: the node holds part of the
+            // master's data, or none. Not made a master on it, whose
+            // replicas would take that dataset: it reports itself what it
+            // is, a replica refusing writes, and a failover picks another.
+            if self.dataset_replacing.load(Ordering::SeqCst) {
+                self.promotion_deferred.store(0, Ordering::SeqCst);
+                self.rewrite_once_promoted.lock().take();
+                let (master, role) = self.deferred_from.lock().clone();
+                log_error!(
+                    "Replication: The promotion asked for in a transaction is not completed: \
+                     the full sync it waited for dropped this node's dataset and did not load \
+                     the master's, so the node holds part of the master's data or none of it. \
+                     It stays a replica{} and refuses writes; point it at a master (REPLICAOF \
+                     host port) to load a whole dataset",
+                    master
+                        .as_ref()
+                        .map(|(host, port)| format!(" of {host}:{port}"))
+                        .unwrap_or_default()
+                );
+                *self.master_addr.write() = master;
+                *self.role.write() = role;
+                return;
+            }
+        }
+        self.repl_generation.fetch_add(1, Ordering::AcqRel);
+        let followed = self.slave_mode.load(Ordering::Acquire).then(|| {
+            let _applying = self.apply_lock.lock();
+            self.resync_point.lock().clone()
+        });
+        self.promote(commit, followed);
+        log_info!("Replication: Promotion completed");
+        // A `CONFIG REWRITE` made meanwhile kept `replicaof`: made again
+        // now, without it.
+        let rewrite = self.rewrite_once_promoted.lock().take();
+        if let Some(RewriteOnce(rewrite)) = rewrite {
+            rewrite();
+        }
+    }
+
+    /// The master `CONFIG REWRITE` names in `replicaof`: the one this node
+    /// follows, or while a promotion waits for its thread, the one it
+    /// followed before it, so that a node restarted before the promotion
+    /// completes starts as the replica it still is.
+    pub fn master_for_config(&self) -> Option<(String, u16)> {
+        let _promotion = self.promotion.lock();
+        if self.promotion_deferred.load(Ordering::SeqCst) != 0 {
+            return self.deferred_from.lock().0.clone();
+        }
+        self.master_addr().filter(|_| self.is_slave())
+    }
+
+    /// `rewrite`, the config file as it is to be once the promotion that
+    /// waits for its thread completes: made by that thread then, or now if
+    /// it has completed already. Dropped if it is superseded or not
+    /// completed.
+    pub fn rewrite_once_promoted(&self, rewrite: Box<dyn FnOnce() + Send>) {
+        {
+            let _promotion = self.promotion.lock();
+            if self.promotion_deferred.load(Ordering::SeqCst) != 0 {
+                *self.rewrite_once_promoted.lock() = Some(RewriteOnce(rewrite));
+                return;
+            }
+        }
+        if !self.is_slave() {
+            rewrite();
+        }
+    }
+
+    /// The promotion, `dataset_commit` held (`_commit`, until it is done)
+    /// and the epoch already moved on: `followed` is where this node stood
+    /// in the stream it followed, if it was a replica.
+    fn promote(
+        &self,
+        _commit: parking_lot::MutexGuard<'_, ()>,
+        followed: Option<Option<ResyncPoint>>,
+    ) {
         // The old master's imports this node knew of are this one's to
         // settle now (#741); and its replicas, the moment one can attach,
         // are to be told of them. At every promotion, with a resync point
         // or not: the markers its hub has kept must be this node's own.
         self.slot_imports_event(SlotImportsEvent::Promoted);
-        self.slave_mode.store(false, Ordering::Release);
-        stale::note_role(false);
+        // With compaction rules kept as 1.1 kept them in its dataset
+        // (`snapshot::links_undecided`), no write of a client comes before
+        // the links. The rules are read first, while it is a replica still
+        // and refuses them; then writes are held from here until it has
+        // linked them, below. Taken with the applier's lock let go: the
+        // applier enters the gate with that lock held.
+        let linker = crate::snapshot::links_undecided()
+            .then(|| self.compaction_linker.get())
+            .flatten();
+        // Inside a write of its own (`EXEC`), writes cannot be held here:
+        // the node stays a replica to writes, and a thread of its own ends
+        // the promotion with writes held, once this write is over.
+        let pending = linker.is_some() && crate::write_gate::held_by_this_thread();
+        let candidates = linker
+            .filter(|_| !pending)
+            .map(CompactionLinker::candidates);
+        let _cut = if candidates.is_some() {
+            crate::write_gate::cut()
+        } else {
+            None
+        };
+        let seq = {
+            let _promotion = self.promotion.lock();
+            self.promotion_pending.store(pending, Ordering::SeqCst);
+            self.promotion_deferred.store(0, Ordering::SeqCst);
+            if !pending {
+                self.slave_mode.store(false, Ordering::Release);
+                stale::note_role(false);
+            }
+            self.promotion_seq.fetch_add(1, Ordering::SeqCst) + 1
+        };
         *self.master_addr.write() = None;
         *self.role.write() = "master".into();
         // A master has no upstream link. Leaving these set would have a later
@@ -1646,6 +2321,13 @@ impl ReplState {
                 point.offset
             );
         }
+        // Its links go into its own stream and AOF, after where the old
+        // stream ends, as `TS.CREATERULE`s.
+        if let (Some(linker), Some(candidates)) = (linker, candidates) {
+            linker.link(self, candidates);
+        } else if pending {
+            self.link_on_own_thread(Some(seq));
+        }
     }
 
     /// Replica side: record what was just read of the master's stream and
@@ -1684,12 +2366,31 @@ impl ReplState {
         // (`feeds_hub`); a write of this node's own after it clears it
         // (`note_local_write`). The new master continues it only if it read
         // exactly this far: a byte more here, and it sends the dataset.
-        let was_master = !self.slave_mode.load(Ordering::Acquire);
+        //
+        // A promotion left pending (`promotion_pending`) counts as a master
+        // here: its stream is its own from the promotion on, and its thread
+        // may be about to end it. Both read under `promotion`, which that
+        // thread holds as it ends the promotion.
+        let was_master = {
+            let _promotion = self.promotion.lock();
+            !self.slave_mode.load(Ordering::Acquire)
+                || self.promotion_pending.load(Ordering::SeqCst)
+        };
         let _cut = if was_master {
             crate::write_gate::cut()
         } else {
             None
         };
+        // A promotion left pending is not ended: the node is a replica. Its
+        // thread, holding writes after this, finds nothing pending and
+        // neither links nor changes the role; holding them before, it ended
+        // the promotion and linked, and the node is demoted as a master.
+        {
+            let _promotion = self.promotion.lock();
+            self.promotion_pending.store(false, Ordering::SeqCst);
+            self.promotion_deferred.store(0, Ordering::SeqCst);
+            self.rewrite_once_promoted.lock().take();
+        }
         if was_master && self.feeds_hub() {
             let offset = self.repl_offset.load(Ordering::Relaxed);
             if offset > 0 {
@@ -2164,6 +2865,7 @@ pub fn save_dataset(
     // The replica's applier is between commands, and stays there until the
     // save is done: the point read here is the dataset written below.
     let _applying = repl_state.apply_lock.lock();
+    crate::aof::failpoint("save-applying");
     save_dataset_with(&turn, store, index_store, repl_state)
 }
 
@@ -2197,8 +2899,8 @@ fn save_dataset_with(
         // at a time, so a transaction, a script or an MSET whose keys were
         // in two shards could be saved half applied (#148).
         let frozen = {
-            let _cut = crate::write_gate::cut();
-            crate::snapshot::freeze_dataset_for_disk(store, Some(index_store))
+            let cut = crate::write_gate::cut();
+            crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref())
         }?;
         let tmp = crate::aof::temp_dump_name();
         // With a save number of its own, as a checkpoint's: put in place
@@ -4368,6 +5070,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
     let (hub_tx, mut hub_rx) = HubTx::channel();
     let writes = Arc::clone(&hub_rx.writes);
     let _ = state.hub.set(hub_tx.downgrade());
+    let _ = state.this.set(Arc::downgrade(&state));
     // For the heartbeat, which the hub sends to itself. Weak, so that the hub
     // still ends when every real sender is gone.
     let own_tx = hub_tx.downgrade();
@@ -4409,6 +5112,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
         let mut paced = false;
         // Messages taken in a row without waiting.
         let mut drained = 0u32;
+        // Ticks until the compaction links are tried again, if a linking
+        // thread stopped (`ReplState::retry_compaction_links`).
+        let mut links_wait = 0u32;
 
         loop {
             // What is queued for the replicas and not yet taken by their
@@ -4497,6 +5203,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     _ = tick.tick() => {
                         backlog.report(&state);
                         writes.trim_if_idle();
+                        state.retry_compaction_links(&mut links_wait);
                         // A queue under the soft limit now is no longer over it,
                         // though nothing was written to find that out: its clock
                         // starts again. Without this, a replica that went over,
@@ -6423,6 +7130,7 @@ pub fn is_write_command(name: &str) -> bool {
                 | "SMOVE"
                 | "XNACK"
                 | "XTRIM"
+                | "ZMOVE"
                 | "ZMPOP"
         ),
         6 => {
@@ -6435,6 +7143,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "ARSEEK"
                     | "BLMOVE"
                     | "BLMPOP"
+                    | "BZMOVE"
                     | "BZMPOP"
                     | "DECRBY"
                     | "EXPIRE"
@@ -6453,6 +7162,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "PSETEX"
                     | "RENAME"
                     | "RPUSHX"
+                    | "SADDEX"
                     | "SELECT"
                     | "SETBIT"
                     | "SWAPDB"
@@ -6479,6 +7189,7 @@ pub fn is_write_command(name: &str) -> bool {
                 | "PFDEBUG"
                 | "PFMERGE"
                 | "RESTORE"
+                | "SEXPIRE"
                 | "TS.MADD"
                 | "XACKDEL"
                 | "XCFGSET"
@@ -6503,6 +7214,8 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.SET"
                     | "RENAMENX"
                     | "SETRANGE"
+                    | "SPERSIST"
+                    | "SPEXPIRE"
                     | "TS.ALTER"
                     | "VSETATTR"
             ) || (matches!(name.as_bytes()[0], b'C' | b'T')
@@ -6517,6 +7230,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.MSET"
                     | "PEXPIREAT"
                     | "RPOPLPUSH"
+                    | "SEXPIREAT"
                     | "TS.CREATE"
                     | "TS.DECRBY"
                     | "TS.INCRBY"
@@ -6534,6 +7248,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.CLEAR"
                     | "JSON.MERGE"
                     | "SDIFFSTORE"
+                    | "SPEXPIREAT"
                     | "XAUTOCLAIM"
                     | "XREADGROUP"
                     | "ZDIFFSTORE"
@@ -6554,6 +7269,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "SUNIONSTORE"
                     | "XIDMPRECORD"
                     | "ZINTERSTORE"
+                    | "ZMOVEMEMBER"
                     | "ZRANGESTORE"
                     | "ZUNIONSTORE"
             ) || (matches!(name.as_bytes()[0], b'C' | b'T')
@@ -6617,6 +7333,7 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "BLPOP",
     "BRPOP",
     "BRPOPLPUSH",
+    "BZMOVE",
     "BZMPOP",
     "BZPOPMAX",
     "BZPOPMIN",
@@ -6718,6 +7435,7 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SDIFFSTORE",
     "SELECT",
     "SET",
@@ -6725,9 +7443,14 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "SETEX",
     "SETNX",
     "SETRANGE",
+    "SEXPIRE",
+    "SEXPIREAT",
     "SINTERSTORE",
     "SMOVE",
     "SORT",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
     "SPOP",
     "SREM",
     "SUNIONSTORE",
@@ -6770,6 +7493,8 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "ZDIFFSTORE",
     "ZINCRBY",
     "ZINTERSTORE",
+    "ZMOVE",
+    "ZMOVEMEMBER",
     "ZMPOP",
     "ZPOPMAX",
     "ZPOPMIN",
@@ -6809,10 +7534,12 @@ fn is_write_command_reference(name: &str) -> bool {
         // Sets
         "SADD" | "SREM" | "SPOP" | "SMOVE" | "SUNIONSTORE" | "SINTERSTORE" |
         "SDIFFSTORE" |
+        // Set member expiry (Redis 8.12)
+        "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" | "SPERSIST" | "SADDEX" |
         // Sorted sets
         "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZRANGESTORE" |
         "ZDIFFSTORE" | "ZUNIONSTORE" | "ZINTERSTORE" | "ZMPOP" | "BZMPOP" |
-        "BZPOPMIN" | "BZPOPMAX" |
+        "BZPOPMIN" | "BZPOPMAX" | "ZMOVE" | "BZMOVE" | "ZMOVEMEMBER" |
         "ZREMRANGEBYLEX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" |
         // Hashes
         "HSET" | "HMSET" | "HSETNX" | "HDEL" | 
@@ -7073,6 +7800,8 @@ pub fn is_denied_on_readonly_replica(name: &str, cmd: &[&[u8]]) -> bool {
         "MIGRATE" => true,
         // Only HIMPORT SET writes; PREPARE / DISCARD are session state.
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        // `BLESS SET` and `CLEAR`; `GET` and `SCAN` read, on a replica too.
+        "BLESS" => crate::commands::bless::is_write(cmd),
         // The script cache is not the dataset, and a replica's is its own:
         // clients load their scripts on a replica before they run them there
         // by their SHA. Redis runs `SCRIPT LOAD` and `SCRIPT FLUSH` on a
@@ -7150,6 +7879,7 @@ pub fn command_mutates_for_replication(name: &str, cmd: &[&[u8]]) -> bool {
         // `script_feed::commands_for_propagation`.
         "MIGRATE" => true,
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        "BLESS" => crate::commands::bless::is_write(cmd),
         "SCRIPT" if cmd.len() >= 2 => {
             let sub = cmd[1];
             matches!(
@@ -7210,6 +7940,7 @@ pub fn inner_command_blocked_in_readonly_script(name: &str, cmd: &[&[u8]]) -> bo
         "PFDEBUG" => pfdebug_mutates(cmd),
         "MIGRATE" => true,
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        "BLESS" => crate::commands::bless::is_write(cmd),
         "SCRIPT" if cmd.len() >= 2 => {
             let sub = cmd[1];
             matches!(
@@ -8936,6 +9667,29 @@ mod replication_invariants_tests {
         assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
     }
 
+    /// A replica whose full-sync payload is being written is timed out on
+    /// its taking part of it: not before `repl-timeout` has passed since the
+    /// last part, and not once the payload is all written.
+    #[test]
+    fn a_replica_is_timed_out_on_its_full_sync_payload() {
+        let state = ReplState::new_master();
+        let progress = state.register_replica(7004, "127.0.0.1".into(), 7004, 0);
+        state.repl_timeout_secs.store(1, Ordering::Relaxed);
+        for sending in [ReplicaState::WaitBgsave, ReplicaState::SendBulk] {
+            progress.set_state(sending);
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            progress.note_sync_progress();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1_200));
+            assert_eq!(state.replica_is_done(7004), Some(true), "{sending:?}");
+            progress.note_sync_progress();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1_200));
+            progress.note_sync_written();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+        }
+    }
+
     /// `register_replica_at` registers a replica with the `sent` and state
     /// it is given, and wakes the waiters: a `WAIT` counts it once it has
     /// acknowledged that much.
@@ -9005,6 +9759,37 @@ mod replication_invariants_tests {
         quiet.repl_offset.store(99, Ordering::Relaxed);
         quiet.become_slave();
         assert!(quiet.resync_point.lock().is_none());
+    }
+
+    /// A promotion left pending, its compaction links still to be made, is
+    /// demoted as a master: made a replica, the node keeps where its own
+    /// stream stands, and the promotion's thread then ends nothing. The
+    /// thread of an earlier promotion ends no later one.
+    #[test]
+    fn a_pending_promotion_is_demoted_as_a_master() {
+        let s = ReplState::new_master();
+        s.become_slave();
+        s.backlog_active.store(true, Ordering::Relaxed);
+        s.repl_offset.store(1234, Ordering::Relaxed);
+        // As `become_master` leaves a promotion made inside a write.
+        let pending = |seq: u64| {
+            let _promotion = s.promotion.lock();
+            s.promotion_pending.store(true, Ordering::SeqCst);
+            s.promotion_seq.store(seq, Ordering::SeqCst);
+        };
+        pending(1);
+        let id = s.repl_id();
+        s.become_slave();
+        let point = s.resync_point.lock().clone().expect("a resync point");
+        assert_eq!((point.repl_id.as_str(), point.offset), (id.as_str(), 1234));
+        assert!(!s.end_pending_promotion(1));
+        assert!(s.is_slave());
+
+        pending(3);
+        assert!(!s.end_pending_promotion(2));
+        assert!(s.is_slave());
+        assert!(s.end_pending_promotion(3));
+        assert!(!s.is_slave());
     }
 
     /// Link state drives both `ROLE` and `master_link_status`; "up" must mean
