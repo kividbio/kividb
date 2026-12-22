@@ -144,6 +144,14 @@ See [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md) for what to check before 
 
 ### Fixed
 
+- **A full sync from Redis waits for as long as the snapshot takes.** While
+  Redis makes the snapshot it sends the waiting replica an empty line every
+  second, before the reply to `PSYNC` and before the payload. A KiviDB
+  replica takes each one as a sign of life that starts `repl-timeout` again,
+  as Redis's own replicas do, so a dataset whose snapshot takes more than a
+  second syncs on the first attempt. A master that sends nothing for
+  `repl-timeout` is still given up, and any other unexpected line ends the
+  sync. The same holds for Valkey.
 - **`replica-announce-ip` takes effect.** The replica sends the address to
   its master when it connects (`REPLCONF ip-address`), and `INFO replication`
   and `ROLE` list the replica by it, so Sentinel reaches a replica behind NAT

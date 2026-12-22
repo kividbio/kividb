@@ -887,15 +887,10 @@ async fn run_replication_session(
     };
     send_command(&mut writer, &["PSYNC", &ask_id, &ask_offset]).await?;
     // The master takes its cut before replying, which on a large dataset is
-    // not instant — but it is still bounded by the same timeout.
-    let mut fullresync = guarded(
-        read_line(&mut reader),
-        timeout,
-        repl_state,
-        my_generation,
-        "PSYNC",
-    )
-    .await?;
+    // not instant. Redis sends empty lines meanwhile (`read_awaited_line`);
+    // a master that sends nothing is bounded by the same timeout.
+    let mut fullresync =
+        read_awaited_line(&mut reader, timeout, repl_state, my_generation, "PSYNC").await?;
     // The master lost its dataset in a restart. If this node holds what it
     // had, this node takes over from it (the master serves nothing until
     // then); otherwise it says it has nothing to keep by asking again, and
@@ -920,14 +915,8 @@ async fn run_replication_session(
         }
         send_command(&mut writer, &["PSYNC", "?", "-1"]).await?;
         resume = None;
-        fullresync = guarded(
-            read_line(&mut reader),
-            timeout,
-            repl_state,
-            my_generation,
-            "PSYNC",
-        )
-        .await?;
+        fullresync =
+            read_awaited_line(&mut reader, timeout, repl_state, my_generation, "PSYNC").await?;
     }
     if let Some(offer) = fullresync.trim().strip_prefix("+DIGEST ") {
         let mut parts = offer.split_whitespace();
@@ -961,14 +950,8 @@ async fn run_replication_session(
             }
         };
         send_command(&mut writer, &["PSYNC", &ask_id, &ask_offset]).await?;
-        fullresync = guarded(
-            read_line(&mut reader),
-            timeout,
-            repl_state,
-            my_generation,
-            "PSYNC",
-        )
-        .await?;
+        fullresync =
+            read_awaited_line(&mut reader, timeout, repl_state, my_generation, "PSYNC").await?;
     }
     let tok: Vec<&str> = fullresync.split_whitespace().collect();
     let cmd0 = tok
@@ -1190,8 +1173,9 @@ async fn run_replication_session(
         // ── Phase 5: Receive the payload ─────────────────────────────────────
         // Format: $<len>\r\n<len bytes>
         // Note: no trailing \r\n after the payload (unlike normal bulk strings)
-        let rdb_header = guarded(
-            read_line(&mut reader),
+        // Redis sends it once its snapshot is made, and empty lines until then.
+        let rdb_header = read_awaited_line(
+            &mut reader,
             timeout,
             repl_state,
             my_generation,
@@ -2498,6 +2482,28 @@ async fn read_line(
         ));
     }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The next line from the master that is not empty.
+///
+/// While a replica waits for the reply to `PSYNC` or for the payload's
+/// header, Redis sends it an empty line every second, for as long as it takes
+/// to make the snapshot. Each one is a sign of life and nothing more, as for
+/// Redis's own replicas: `timeout` starts again with it. A master that sends
+/// nothing still runs into it.
+async fn read_awaited_line(
+    reader: &mut BufReader<impl AsyncReadExt + Unpin>,
+    timeout: Duration,
+    repl_state: &ReplState,
+    my_generation: u64,
+    what: &str,
+) -> Result<String, SessionError> {
+    loop {
+        let line = guarded(read_line(reader), timeout, repl_state, my_generation, what).await?;
+        if !line.is_empty() {
+            return Ok(line);
+        }
+    }
 }
 
 async fn send_command(
