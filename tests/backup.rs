@@ -4363,6 +4363,9 @@ fn a_1_1_pair_upgraded_replica_first_keeps_its_compactions() {
         &["--replicaof", "127.0.0.1", &promoted.port.to_string()],
     );
     let mut u = upgraded.conn();
+    // It answers from its own files, then `LOADING` while the full sync puts
+    // the promoted node's dataset in their place: compared once it has it.
+    wait_for_link(&mut u);
     assert_eq!(p.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
     let want = series_state(&mut p);
     let deadline = Instant::now() + Duration::from_secs(20);

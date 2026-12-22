@@ -4478,7 +4478,7 @@ fn test_failpoint(failpoint: &(&str, AtomicBool)) -> Option<Duration> {
 /// Sleep on a command's thread (see [`off_the_runtime`]): the source's
 /// question comes on a connection of its own, and has to be answered
 /// meanwhile.
-fn test_sleep(delay: Duration) {
+pub(crate) fn test_sleep(delay: Duration) {
     off_the_runtime(|| std::thread::sleep(delay));
 }
 
