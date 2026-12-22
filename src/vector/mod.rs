@@ -770,6 +770,10 @@ pub struct IndexDef {
     /// not be indexed (a GEO field that holds no point, #1004), and the
     /// indexing failures counted, for FT.INFO.
     pub refusals: Arc<Refusals>,
+    /// Made with `SKIPINITIALSCAN`: a document its prefixes cover may be one
+    /// it has not met (see [`IndexDef::lacks`]). Not kept in a snapshot: a
+    /// load indexes every document.
+    pub skipped_scan: bool,
     /// Whether the schema has a GEO field: the only kind that refuses a
     /// document. Without one, a write pays one branch for refusals.
     pub has_geo: bool,
@@ -957,6 +961,21 @@ impl IndexDef {
             FieldType::Text => !f.options.noindex,
             _ => false,
         })
+    }
+
+    /// Whether the document at `key` is one the index has not met: there
+    /// before an `FT.CREATE ... SKIPINITIALSCAN`, and not written since. No
+    /// query finds it, and its first write indexes the whole of it. A
+    /// document whose write is queued counts as not met until the queue is
+    /// applied ([`postings::PostingsLock::read`] applies it).
+    #[inline]
+    pub fn lacks(&self, key: &str) -> bool {
+        self.skipped_scan
+            && if self.gives_ids() {
+                self.postings.peek().id(key).is_none()
+            } else {
+                !self.docs.contains(key)
+            }
     }
 
     /// How many documents the index holds: the ids it has given out, or
@@ -1518,6 +1537,7 @@ impl IndexSchema {
             .map(Arc::new);
         let filter_count = filter_expr.as_ref().map(|_| FilterCount::new());
         IndexDef {
+            skipped_scan: false,
             has_geo,
             has_shape,
             name: self.name,
@@ -1637,13 +1657,41 @@ pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[Str
     });
 }
 
+/// Index, whole, the documents that `before`, the definition of an index
+/// made with `SKIPINITIALSCAN`, had not met ([`IndexDef::lacks`]), in `def`,
+/// the same index with the fields an `FT.ALTER` added.
+pub fn index_unmet(db: &crate::store::Db, before: &IndexDef, def: &IndexDef) {
+    walk_documents(db, def, |key, inner| {
+        if !before.lacks(key) {
+            return;
+        }
+        let fields: Vec<(String, Arc<[u8]>)> = inner
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = std::str::from_utf8(name).ok()?;
+                Some((name.to_owned(), Arc::from(&*value)))
+            })
+            .collect();
+        index_fields(def, key, &fields, Write::Whole, &[]);
+    });
+}
+
 /// Start keeping postings for TAG and NUMERIC fields added to an index
 /// (`FT.ALTER`), and fill them in from the documents it covers — all of its
 /// postings, which is as cheap as only the new ones. With `scan` false
 /// (`SKIPINITIALSCAN`), documents are only given ids, so that `NOT` and `*`
 /// still know every document, and the index how many it holds: with no
 /// field `added`, for an index that gave its documents no ids until now.
-pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaField], scan: bool) {
+/// `before`: the definition before, of an index made with `SKIPINITIALSCAN`;
+/// without a scan, the documents it had not met ([`IndexDef::lacks`]) are
+/// given none.
+pub fn backfill_postings(
+    db: &crate::store::Db,
+    def: &IndexDef,
+    added: &[SchemaField],
+    scan: bool,
+    before: Option<&IndexDef>,
+) {
     def.postings.write().add_fields(added);
     let json = matches!(def.on, IndexOn::Json);
     walk_documents(db, def, |key, inner| {
@@ -1667,6 +1715,9 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
         // A document the index left out stays out: no postings, and no id
         // for `*` to find it by, with SKIPINITIALSCAN too.
         if def.refusals.refused(key) {
+            return;
+        }
+        if !scan && before.is_some_and(|before| before.lacks(key)) {
             return;
         }
         // Parsed before the postings' lock is taken.
@@ -3325,6 +3376,21 @@ fn maybe_index_in(
             || !def.covers(key)
         {
             continue;
+        }
+        // Some fields of a document the index has not met: all of them are
+        // indexed, not only those written.
+        if how == Write::Fields
+            && def.lacks(&key_text)
+            && let Some(s) = db_store
+        {
+            if !full_loaded {
+                full_fields = read_hash_fields(s, db, key);
+                full_loaded = true;
+            }
+            if let Some(all_fields) = &full_fields {
+                index_fields(def, &key_text, all_fields, Write::Whole, &[]);
+                continue;
+            }
         }
         if def.filter_expr.is_some()
             && how == Write::Fields

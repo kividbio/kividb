@@ -55,7 +55,13 @@ others which dialect it read the query in.
   each word of `MIN_PHONETIC_TERM_LEN` bytes (3) or more under its Double
   Metaphone code, as Redis does. A query word on such a field is looked for
   as the word, as its code and as its stem, so `jon` finds `John`.
-  `$phonetic: false` in a clause turns it off for that clause.
+  `$phonetic: false` in a clause turns it off for that clause. Any other
+  value of `PHONETIC` is refused, as in Redis.
+- **`SKIPINITIALSCAN`** makes the index without the documents already there: no
+  query finds one, and `FT.INFO` does not count it, until it is next written.
+  That write, of any of its fields, indexes the whole document. So does an
+  `FT.ALTER`, for every document, unless it is given `SKIPINITIALSCAN` too. The
+  index after a restart, or on a replica that has synced in full, has them all.
 
 ## `GEO` fields
 
@@ -96,7 +102,15 @@ x86_64 only.
   rank `ceil(q * n)`.
 - `FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports as `total_results`
   the rows that reached the sort, so a client that pages reads the page count
-  from the first reply.
+  from the first reply. A `FILTER` after the sort takes off the rows it drops.
+  Under `WITHCURSOR` each chunk reports its own rows, where Redis reports the
+  sorted rows with the first chunk and 0 with the rest.
+- A distance is yielded by the `KNN` clause (`AS name`) and by each
+  `VECTOR_RANGE` clause with a `$YIELD_DISTANCE_AS`, to the documents that
+  clause matched, under a `|` or a `~` too. `FT.SEARCH` and `FT.AGGREGATE`
+  write it alike, with 12 significant digits. A name is given to one distance
+  only, and goes before a field loaded or returned under the same name
+  (`LOAD 3 @title AS dist`).
 - `FT.HYBRID` answers `total_results`, `results`, `warnings` and
   `execution_time` (a map under RESP3), as Redis 8.10 does, which redis-py and
   RedisVL read. In a cluster of more than one master it is refused.

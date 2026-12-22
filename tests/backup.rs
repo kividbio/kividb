@@ -4363,6 +4363,9 @@ fn a_1_1_pair_upgraded_replica_first_keeps_its_compactions() {
         &["--replicaof", "127.0.0.1", &promoted.port.to_string()],
     );
     let mut u = upgraded.conn();
+    // It answers from its own files, then `LOADING` while the full sync puts
+    // the promoted node's dataset in their place: compared once it has it.
+    wait_for_link(&mut u);
     assert_eq!(p.cmd(&["TS.ADD", "src", "61000", "30"]).i(), 61000);
     let want = series_state(&mut p);
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -4389,6 +4392,52 @@ fn a_1_1_pair_upgraded_replica_first_keeps_its_compactions() {
         assert_eq!(
             samples(&mut c, "dst", "-", "+"),
             [("0".to_string(), "15".to_string())]
+        );
+    }
+}
+
+/// A replica takes from its master's stream what 1.3.0 took from a client
+/// and this version may refuse one: an infinite component in a `VADD`, and
+/// any value of `PHONETIC`. It then holds what its master holds.
+#[test]
+fn a_replica_takes_a_vadd_and_a_phonetic_of_1_3_0() {
+    let stream = [
+        resp(&["SELECT", "0"]),
+        resp(&["VADD", "vs", "VALUES", "2", "inf", "0", "a"]),
+        resp(&["VADD", "vs", "VALUES", "2", "1", "0", "b"]),
+        resp(&[
+            "FT.CREATE",
+            "old",
+            "ON",
+            "HASH",
+            "SCHEMA",
+            "x",
+            "TEXT",
+            "PHONETIC",
+            "dm:xx",
+        ]),
+        resp(&[
+            "FT.ALTER", "old", "SCHEMA", "ADD", "y", "TEXT", "PHONETIC", "xx",
+        ]),
+        resp(&["HSET", "doc", "x", "hello", "y", "bye"]),
+    ]
+    .concat();
+    let image = std::fs::read(TS_RULES_1_1_3).unwrap();
+    let master = OldMaster::start(image, stream);
+    let replica = start_on(
+        &tempfile::tempdir().unwrap().keep(),
+        free_port(),
+        &["--replicaof", "127.0.0.1", &master.port.to_string()],
+    );
+    let mut c = replica.conn();
+    wait_for_key(&mut c, "doc");
+    assert_eq!(c.cmd(&["VCARD", "vs"]), V::Int(2));
+    for word in ["hello", "bye"] {
+        let found = c.cmd(&["FT.SEARCH", "old", word, "NOCONTENT"]);
+        assert_eq!(
+            found,
+            V::Arr(vec![V::Int(1), V::Str("doc".into())]),
+            "{word}"
         );
     }
 }

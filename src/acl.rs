@@ -93,6 +93,11 @@ pub struct KeyPattern {
     pub pattern: Vec<u8>,
     pub read: bool,
     pub write: bool,
+    /// Both, but not from one rule (`~pattern`, `%RW~pattern`): from
+    /// `%R~pattern` and `%W~pattern`. A `~*` so made does not refuse the patterns given after
+    /// it, as an explicit `~*` does, and is written to a file as the two
+    /// ([`KeyPattern::file_rule`]).
+    pub made_of_two: bool,
 }
 
 impl KeyPattern {
@@ -102,6 +107,7 @@ impl KeyPattern {
             pattern: pattern.as_ref().to_vec(),
             read: true,
             write: true,
+            made_of_two: false,
         }
     }
 
@@ -118,6 +124,17 @@ impl KeyPattern {
             _ => b"~",
         };
         [flag, &self.pattern].concat()
+    }
+
+    /// The rule or rules for a file (`ACL SAVE`, `CONFIG REWRITE`): one made
+    /// of two is written as the two, so that it is read back as it is, a
+    /// `~*` that takes more patterns after it included, and 1.3.0 reads it.
+    fn file_rule(&self) -> Vec<u8> {
+        if self.made_of_two {
+            [b"%R~", &self.pattern[..], b" %W~", &self.pattern].concat()
+        } else {
+            self.rule()
+        }
     }
 }
 
@@ -143,14 +160,15 @@ impl Default for Selector {
 }
 
 impl Selector {
-    /// `(~k resetchannels -@all +get)`, as `ACL LIST` and the ACL file write
-    /// a selector.
-    pub fn rule(&self) -> Vec<u8> {
+    /// `(~k resetchannels -@all +get)`, as `ACL LIST` writes a selector, or
+    /// with `file` the ACL file.
+    fn rule(&self, file: bool) -> Vec<u8> {
         let mut out = b"(".to_vec();
         out.extend_from_slice(&describe_permissions(
             &self.keys,
             &self.channels,
             &self.commands,
+            file,
         ));
         out.push(b')');
         out
@@ -250,10 +268,20 @@ impl AclUser {
         channels_rules(&self.channels)
     }
 
-    /// Format as an ACL file / `ACL LIST` line, as Redis writes one: the
-    /// patterns are their own bytes. What this writes, [`parse_acl_file`]
-    /// reads back to the same user.
+    /// The user as `ACL LIST` shows it, a line as Redis writes one: the
+    /// patterns are their own bytes.
     pub fn to_acl_line(&self) -> Vec<u8> {
+        self.line(false)
+    }
+
+    /// The user's line in an ACL file or the config file: `ACL LIST`'s, but
+    /// for how [`KeyPattern::file_rule`] writes a pattern. What this writes,
+    /// [`parse_acl_file`] reads back to the same user.
+    pub fn to_file_line(&self) -> Vec<u8> {
+        self.line(true)
+    }
+
+    fn line(&self, file: bool) -> Vec<u8> {
         let mut out = format!(
             "user {} {}",
             self.name,
@@ -274,10 +302,11 @@ impl AclUser {
             &self.keys,
             &self.channels,
             &self.commands,
+            file,
         ));
         for selector in &self.selectors {
             out.push(b' ');
-            out.extend_from_slice(&selector.rule());
+            out.extend_from_slice(&selector.rule(file));
         }
         out
     }
@@ -313,9 +342,17 @@ fn all_channels(channels: &[Vec<u8>]) -> bool {
 
 /// `~a ~b resetchannels &c +@all` — keys, channels, commands, in the order
 /// Redis prints them and in a form that can be applied to an empty user.
-fn describe_permissions(keys: &[KeyPattern], channels: &[Vec<u8>], commands: &str) -> Vec<u8> {
+/// With `file`, the keys as a file has them ([`KeyPattern::file_rule`]).
+fn describe_permissions(
+    keys: &[KeyPattern],
+    channels: &[Vec<u8>],
+    commands: &str,
+    file: bool,
+) -> Vec<u8> {
     let mut out = if keys.is_empty() {
         b"resetkeys".to_vec()
+    } else if file {
+        join(keys.iter().map(KeyPattern::file_rule))
     } else {
         keys_rules(keys)
     };
@@ -591,7 +628,7 @@ use std::io::Write;
 /// is an error, reported with its line number, and no users are returned.
 ///
 /// The file is bytes, as Redis's is: a key or channel pattern is written as
-/// its own bytes ([`AclUser::to_acl_line`]). How a line is read
+/// its own bytes ([`AclUser::to_file_line`]). How a line is read
 /// ([`file_line`]):
 ///
 /// - A line that is UTF-8 is trimmed and split at white space (Unicode's),
@@ -711,7 +748,7 @@ pub fn load_config_users(
 /// The users as `CONFIG REWRITE` writes them into the config file, as Redis
 /// 8.10 does when no `aclfile` is set: a `user` line each, `default` first,
 /// then by name, the passwords as `#<sha256>`. The line is
-/// [`AclUser::to_acl_line`]'s; a word that would not read back as itself
+/// [`AclUser::to_file_line`]'s; a word that would not read back as itself
 /// (it begins with a quote, or holds a byte that is not printable ASCII) is
 /// written in double quotes, with `\"`, `\\` and `\xHH`, as an ACL file's
 /// quoted words are read ([`file_words`]). So the file stays one line per
@@ -724,15 +761,15 @@ pub fn load_config_users(
 /// every version reads.
 pub fn config_lines(store: &AclStore, requirepass: &str) -> Vec<String> {
     let map = store.read();
-    let from_requirepass = AclUser::default_user(requirepass).to_acl_line();
+    let from_requirepass = AclUser::default_user(requirepass).to_file_line();
     let mut names: Vec<&String> = map.keys().collect();
     names.sort_by_key(|n| (n.as_str() != "default", n.as_str()));
     names
         .into_iter()
         .filter_map(|name| map.get(name))
-        .filter(|user| user.name != "default" || user.to_acl_line() != from_requirepass)
+        .filter(|user| user.name != "default" || user.to_file_line() != from_requirepass)
         .map(|user| {
-            let line = user.to_acl_line();
+            let line = user.to_file_line();
             let rest = &line[format!("user {} ", user.name).len()..];
             let mut out = format!("user {}", user.name);
             for word in rest.split(|&b| b == b' ').filter(|w| !w.is_empty()) {
@@ -777,7 +814,7 @@ pub fn save_acl_file(path: &str, store: &AclStore) -> std::io::Result<()> {
 
     for name in names {
         if let Some(user) = map.get(name) {
-            file.write_all(&user.to_acl_line())?;
+            file.write_all(&user.to_file_line())?;
             file.write_all(b"\n")?;
         }
     }
@@ -976,17 +1013,30 @@ fn apply_permission_rule(
         if pattern.pattern.is_empty() || has_spaces(&pattern.pattern, from) {
             return Err(SYNTAX_ERROR.to_string());
         }
-        if pattern.is_all() {
+        if pattern.is_all() && !pattern.made_of_two {
             // `~*` replaces whatever was there.
             keys.clear();
             keys.push(pattern);
             return Ok(());
         }
-        if all_keys(keys) {
+        // After an explicit `~*` only: one made of `%R~*` and `%W~*` takes
+        // more patterns, the same two again included.
+        if keys.iter().any(|k| k.is_all() && !k.made_of_two) {
             return Err(PATTERN_AFTER_ALL.to_string());
         }
-        if !keys.contains(&pattern) {
-            keys.push(pattern);
+        // One pattern is one entry, whatever the rules it came in: `%R~a`
+        // and `%W~a` make `~a`, as in Redis, whose commands that both read
+        // and write a key ask one pattern for both. `%R~*` and `%W~*` make
+        // `~*`, every key.
+        match keys.iter_mut().find(|k| k.pattern == pattern.pattern) {
+            Some(held) => {
+                let whole = |k: &KeyPattern| k.read && k.write && !k.made_of_two;
+                let one = whole(held) || whole(&pattern);
+                held.read |= pattern.read;
+                held.write |= pattern.write;
+                held.made_of_two = held.read && held.write && !one;
+            }
+            None => keys.push(pattern),
         }
         Ok(())
     };
@@ -1029,6 +1079,7 @@ fn apply_permission_rule(
                     pattern: pattern.to_vec(),
                     read,
                     write,
+                    made_of_two: false,
                 },
             )?;
         }
@@ -1885,6 +1936,15 @@ mod tests {
         // Undo, so the process-wide counter is left as it was found.
         let open = AclUser::default_user("");
         track_restriction_counters(&open, &mut key_restricted, &mut cmd_restricted);
+    }
+
+    #[test]
+    fn one_rule_for_reading_and_writing_is_kept_as_one_in_a_file() {
+        let line = |rules: &[&str]| String::from_utf8(user(rules).to_file_line()).unwrap();
+        let one = line(&["on", "nopass", "%RW~app:*", "+@all"]);
+        assert!(one.contains(" ~app:* "), "{one}");
+        let two = line(&["on", "nopass", "%R~app:*", "%W~app:*", "+@all"]);
+        assert!(two.contains(" %R~app:* %W~app:* "), "{two}");
     }
 
     #[test]

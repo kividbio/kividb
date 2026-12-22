@@ -1131,8 +1131,10 @@ fn evict(
 ) -> Option<usize> {
     if hooks & CHOSEN_SLOWLY != 0 {
         // Chosen, not yet taken: a test's other clients change the key
-        // meanwhile.
-        std::thread::sleep(std::time::Duration::from_secs(8));
+        // meanwhile. The worker's other tasks go to another thread: with
+        // the other workers asleep, this one's was the thread that waits on
+        // the sockets for all of them (see `helpers::long_work`).
+        crate::cluster::migration::test_sleep(std::time::Duration::from_secs(8));
     }
     // Not a key a script that runs beside others holds, or has its turn
     // for: left as if gone, and another chosen. Its turn held until it has

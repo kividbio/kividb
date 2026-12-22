@@ -312,7 +312,14 @@ fn vadd(ctx: &mut Ctx) -> Option<Vec<u8>> {
         _ => return bad_vector(),
     };
     i = next_i;
-    if vec.iter().any(|x| x.is_nan()) {
+    // NaN, as in Redis, and an infinity, which a `Q8` or `BIN` set refuses
+    // too: no distance to such a vector is a number, and `VSIM` of a set
+    // that holds it finds nothing. From a master or the AOF an infinity is
+    // taken, so that the set is the one written there (1.3.0 took it).
+    if vec
+        .iter()
+        .any(|x| x.is_nan() || (x.is_infinite() && !ctx.apply_replication))
+    {
         return bad_vector();
     }
 
@@ -1435,29 +1442,36 @@ fn vsim(ctx: &mut Ctx) -> Option<Vec<u8>> {
     };
     let scored = nearest(&vs, &inner, query, &asked);
 
-    // Build response
-    // Redis VSIM returns: [element, [score?, attribs?], ...]
-    // Flat array with optional interleaved scores/attribs
+    // The names alone are an array. With scores or attributes, RESP2 has a
+    // flat array (name, score, attributes), and RESP3 a map from each name
+    // to what was asked for, the two in an array if both were. An element
+    // with no attributes has a null, as `VGETATTR` answers.
+    let resp = crate::commands::handler::effective_resp_for_reply(ctx);
     let mut out: Vec<Vec<u8>> = Vec::new();
-    for (score, name) in &scored {
+    for (distance, name) in &scored {
         out.push(resp_bulk(name));
-        if with_scores {
-            out.push(resp_bulk_str(&format!(
-                "{:.6}",
-                similarity(&inner.metric, *score)
-            )));
-        }
-        if with_attribs {
-            let attrs = inner
+        let score = with_scores
+            .then(|| resp_double_for(resp, f64::from(similarity(&inner.metric, *distance))));
+        let attribs = with_attribs.then(|| {
+            inner
                 .entries
                 .get(*name)
                 .and_then(|e| e.attrs.as_deref())
-                .unwrap_or("{}");
-            out.push(resp_bulk_str(attrs));
+                .map_or_else(|| resp_null_for(resp), resp_bulk_str)
+        });
+        match (score, attribs) {
+            (Some(score), Some(attribs)) if resp >= 3 => {
+                out.push(resp_array(vec![score, attribs]));
+            }
+            (score, attribs) => out.extend(score.into_iter().chain(attribs)),
         }
     }
 
-    Some(resp_array(out))
+    Some(if with_scores || with_attribs {
+        resp_map_for(resp, out)
+    } else {
+        resp_array(out)
+    })
 }
 
 #[cfg(test)]

@@ -12,6 +12,10 @@
         "arity": 3,
         "why": "KiviDB takes a node ID only (src/commands/cluster.rs cmd_replicate), not Valkey 9's NO ONE form."
     },
+    "CLUSTER|SLOT-STATS": {
+        "arity": -4,
+        "why": "Redis 8's arity. CLUSTER SLOT-STATS SLOTSRANGE start end | ORDERBY metric [LIMIT n] [ASC | DESC] (src/commands/cluster.rs cmd_slot_stats)."
+    },
     "SCRIPT|DEBUG": {
         "arity": 3,
         "why": "KiviDB takes the mode only (src/commands/lua.rs), not Valkey 9.1's optional engine name."

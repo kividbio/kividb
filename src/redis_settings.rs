@@ -359,6 +359,9 @@ pub fn remembered_defaults() -> Vec<(String, String)> {
         ("tcp-keepalive", "300"),
         ("replica-serve-stale-data", "yes"),
         ("slave-serve-stale-data", "yes"),
+        // What a replica does, whatever these are set to (see `eviction`).
+        ("replica-ignore-maxmemory", "yes"),
+        ("slave-ignore-maxmemory", "yes"),
         ("latency-monitor-threshold", "0"),
         ("ts-duplicate-policy", "last"),
         ("aof-ack-after-write", "yes"),

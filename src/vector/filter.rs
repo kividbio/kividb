@@ -213,6 +213,30 @@ impl Filter {
         }
     }
 
+    /// The names the query's `VECTOR_RANGE` clauses give their distances
+    /// (`$YIELD_DISTANCE_AS`), in the query's order: a match has one if the
+    /// clause is among those that matched it ([`yielded`]). A clause under a
+    /// `-` never is.
+    pub fn yield_names(&self) -> Vec<&str> {
+        fn walk<'a>(filter: &'a Filter, out: &mut Vec<&'a str>) {
+            match filter {
+                Filter::VectorRange {
+                    yield_as: Some(name),
+                    ..
+                } => out.push(name),
+                Filter::And(l, r) | Filter::Or(l, r) => {
+                    walk(l, out);
+                    walk(r, out);
+                }
+                Filter::Optional(inner) => walk(inner, out),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut out);
+        out
+    }
+
     /// `INFIELDS` of FT.SEARCH: each text clause looks only in those of its
     /// fields that are among `fields` ([`text_fields_named`]: TEXT fields, by
     /// the names clauses hold them under), and one left with none matches
@@ -436,6 +460,16 @@ pub fn parse_query_with(
     }
     if !parser.at_end() {
         return Err(parser.syntax_error());
+    }
+    // One name for two distances: refused, as in Redis.
+    let mut names = filter.yield_names();
+    names.extend(knn.as_ref().map(|knn| knn.alias.as_str()));
+    if let Some((_, twice)) = names
+        .iter()
+        .enumerate()
+        .find(|(at, name)| names[..*at].contains(name))
+    {
+        return Err(format!("Property `{twice}` specified more than once"));
     }
     Ok(Query { filter, knn })
 }
@@ -1658,6 +1692,43 @@ pub fn range_distance(filter: &Filter, doc: &dyn Doc) -> Option<f32> {
     };
     let stored = doc_vector(doc, field, vector.len(), *data_type)?;
     Some(super::distance(metric, vector, &stored))
+}
+
+/// The distances a document that `filter` matches is shown with, by name:
+/// those of the `VECTOR_RANGE` clauses that name theirs
+/// (`$YIELD_DISTANCE_AS`) and matched it. Of the sides of a `|`, and under a
+/// `~`, that is only where the whole side matches.
+pub fn yielded(filter: &Filter, doc: &dyn Doc) -> Vec<(String, f32)> {
+    fn walk(filter: &Filter, doc: &dyn Doc, out: &mut Vec<(String, f32)>) {
+        match filter {
+            Filter::VectorRange {
+                yield_as: Some(name),
+                ..
+            } => {
+                if let Some(distance) = range_distance(filter, doc) {
+                    out.push((name.clone(), distance));
+                }
+            }
+            Filter::And(l, r) => {
+                walk(l, doc, out);
+                walk(r, doc, out);
+            }
+            Filter::Or(l, r) => {
+                for side in [l, r] {
+                    if !side.yield_names().is_empty() && eval(side, doc) {
+                        walk(side, doc, out);
+                    }
+                }
+            }
+            Filter::Optional(inner) if !inner.yield_names().is_empty() && eval(inner, doc) => {
+                walk(inner, doc, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(filter, doc, &mut out);
+    out
 }
 
 /// The tags a TAG field's value holds.

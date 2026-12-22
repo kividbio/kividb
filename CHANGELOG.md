@@ -240,6 +240,44 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Vector sets: `VSIM`'s scores and attributes as Redis gives them.**
+  `WITHSCORES` gives each score in full (`0.8535534143447876`, `1`) rather than
+  with six decimals, `WITHATTRIBS` a null for an element without attributes
+  rather than `{}`, and under RESP3 either makes the reply a map, the scores
+  doubles, which is what client libraries read from Redis. `VADD` refuses a
+  vector with an infinite component (`ERR invalid vector specification`) into
+  a plain set, as into a `Q8` or `BIN` one. No distance to such a vector is a
+  number, and a set that holds one can answer `VSIM` with an empty array;
+  `VREM` of the element puts that right. A replica, the AOF and a snapshot
+  still take one that is there already.
+- **Search: `SKIPINITIALSCAN`, `PHONETIC` and yielded distances.** An index
+  of TEXT fields made with `SKIPINITIALSCAN` does not return the documents
+  that were there before it, nor does `FT.TAGVALS` give their tags; the first
+  write to one, whichever fields it names, indexes the whole document, and so
+  does an `FT.ALTER` without `SKIPINITIALSCAN`.
+  `PHONETIC` takes `dm:en`, `dm:fr`, `dm:pt` and `dm:es` only. Every
+  `VECTOR_RANGE` clause with a `$YIELD_DISTANCE_AS` yields its distance, under
+  a `|` or a `~`, beside another and beside a `KNN` clause; one name for two
+  distances is refused; and `FT.SEARCH` writes a distance with 12 significant
+  digits, as `FT.AGGREGATE` does. Part of #1139.
+- **`FT.AGGREGATE`: `LIMIT` and `MAX` beside `SORTBY`.** A `LIMIT` just before
+  a `SORTBY` pages the sorted rows, as one after it does; of a `LIMIT` and a
+  `MAX` the last given counts; `MAX 0` is no limit; and a `FILTER` after the
+  sort takes the rows it drops off the total. Part of #1135.
+- **ACL: `%R~p` and `%W~p` of one pattern make `~p`.** A user given both may
+  run a command that reads and writes a key (`LMOVE`, `SMOVE`, `INCR`), and
+  `ACL LIST` and `ACL GETUSER` show `~p`, as in Redis. Two different patterns
+  are still taken one at a time. `%R~*` and `%W~*` make every key, and more
+  patterns may follow them; `ACL SAVE` and `CONFIG REWRITE` write the two
+  rules, so that a file reads back to the same user. `ACL DRYRUN` answers the number of arguments
+  first.
+- **Replies of other commands, as in Redis.** `BF.RESERVE` over a key of
+  another probabilistic type answers `WRONGTYPE`; `SLOWLOG GET` refuses a
+  second argument; `CLUSTER SLOT-STATS` is known on a standalone server, where
+  it answers that cluster support is disabled; `CONFIG GET` lists
+  `replica-ignore-maxmemory`; and `SMOVE` announces an emptied source (`del`)
+  before the destination's `sadd`. `--aof-preamble` takes `yes` and `no` as
+  well as `true` and `false`. Part of #1200.
 - **`replica-announce-ip` takes effect.** The replica sends the address to
   its master when it connects (`REPLCONF ip-address`), and `INFO replication`
   and `ROLE` list the replica by it, so Sentinel reaches a replica behind NAT
@@ -550,8 +588,8 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
   on each release (`benchmarks/redis-exporter-compat`). It checks the
   scrape, 11 metrics against the workload's exact numbers and four more
   for a value, and which of Redis's metrics it also reports for KiviDB.
-  The exporter reports 113 of the 164 metrics it reports for Redis 8.10.3.
-  The other 51 have no `INFO` field in KiviDB yet and are listed in
+  The exporter reports 130 of the 164 metrics it reports for Redis 8.10.3.
+  The other 34 have no `INFO` field in KiviDB yet and are listed in
   `known-gaps.txt`. The check fails once KiviDB reports one of them, or
   when a name there isn't one the exporter reports for Redis. `examples/monitoring` has a Grafana dashboard for
   these metrics and a Compose file that runs it with a master, a replica,
@@ -606,7 +644,7 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
 - **A smoke suite across nine client libraries (`scripts/client_smoke`,
   the Client smoke suite workflow).** redis-py, valkey-glide, ioredis,
   node-redis, Jedis, Lettuce, go-redis, StackExchange.Redis and redis-rs
-  each send the 99 commands of `cases.json` through their own command API,
+  each send the 103 commands of `cases.json` through their own command API,
   over RESP2 and RESP3, to Redis 8.10.3 and to KiviDB. A client's replies
   from KiviDB are compared with its replies from Redis, kinds included (a
   map against an array, `true` against `1`), so a case needs no expected
@@ -813,7 +851,7 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
   flag such as `--prot` too), where it used to print clap's usage and exit 2;
   it now exits 1. `--name=value` is taken too, with spaces in the value
   (`--dir=/my dir`), which Redis does not accept. `--bind a b` lists two
-  addresses and warns that KiviDB listens on one, as the config file does.
+  addresses, both listened on, as the config file does.
   No message prints the value of a password. `kividb --ping` reads them too.
   Thanks to @mikak94 for the first implementation.
 - **`kividb --ping`, a health check that needs no shell (#433).** The images

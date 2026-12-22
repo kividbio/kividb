@@ -99,6 +99,7 @@ pub(super) const TABLE: &[(&str, i16)] = &[
     ("CLUSTER|SETSLOT", -4),
     ("CLUSTER|SHARDS", 2),
     ("CLUSTER|SLAVES", 3),
+    ("CLUSTER|SLOT-STATS", -4), // KiviDB's own
     ("CLUSTER|SLOTS", 2),
     ("COMMAND", -1),
     ("COMMAND|COUNT", 2),
