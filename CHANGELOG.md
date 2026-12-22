@@ -240,6 +240,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A full sync from Redis waits for as long as the snapshot takes.** While
+  Redis makes the snapshot it sends the waiting replica an empty line every
+  second, before the reply to `PSYNC` and before the payload. A KiviDB
+  replica takes each one as a sign of life that starts `repl-timeout` again,
+  as Redis's own replicas do, so a dataset whose snapshot takes more than a
+  second syncs on the first attempt. A master that sends nothing for
+  `repl-timeout` is still given up, and any other unexpected line ends the
+  sync. The same holds for Valkey.
 - **Vector sets: `VSIM`'s scores and attributes as Redis gives them.**
   `WITHSCORES` gives each score in full (`0.8535534143447876`, `1`) rather than
   with six decimals, `WITHATTRIBS` a null for an element without attributes
