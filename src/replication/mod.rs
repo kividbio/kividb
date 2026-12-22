@@ -220,6 +220,8 @@ pub struct ReplState {
     /// promoted, and `replica_announced`).
     pub replica_priority: AtomicU32,
     pub replica_announced: AtomicBool,
+    /// `replica-announce-ip`, sent to the master with `REPLCONF ip-address`.
+    replica_announce_ip: RwLock<String>,
     /// Set by a shutdown once no command runs: nothing more goes into the
     /// write stream, not even the replica `PING` or a key that expires. See
     /// [`end_stream_for_shutdown`].
@@ -855,6 +857,7 @@ impl ReplState {
             shutdown_timeout_secs: AtomicU64::new(10),
             replica_priority: AtomicU32::new(100),
             replica_announced: AtomicBool::new(true),
+            replica_announce_ip: RwLock::new(String::new()),
             stream_closed: AtomicBool::new(false),
             hll_write_redis: AtomicBool::new(false),
             min_replicas_to_write: AtomicU32::new(0),
@@ -1254,6 +1257,21 @@ impl ReplState {
             .collect()
     }
 
+    /// The replica links attached now, for [`links_of_replicas`].
+    pub fn replica_links(&self) -> Vec<LinkSeen> {
+        let ids = self.replica_node_ids.lock();
+        self.replica_peers
+            .lock()
+            .iter()
+            .map(|(id, ip, port)| LinkSeen {
+                id: *id,
+                ip: ip.clone(),
+                port: *port,
+                node_id: ids.get(id).cloned(),
+            })
+            .collect()
+    }
+
     /// On a thread that may block (off the runtime, holding no gate or
     /// lock): wait until each replica in `required` has a link to this
     /// master, online, that has acknowledged everything written before now,
@@ -1275,19 +1293,6 @@ impl ReplState {
         deadline: std::time::Instant,
     ) -> Result<(), ReplicaBehind> {
         let pause = || std::thread::sleep(std::time::Duration::from_millis(1));
-        let seen_links = || -> Vec<LinkSeen> {
-            let ids = self.replica_node_ids.lock();
-            self.replica_peers
-                .lock()
-                .iter()
-                .map(|(id, ip, port)| LinkSeen {
-                    id: *id,
-                    ip: ip.clone(),
-                    port: *port,
-                    node_id: ids.get(id).cloned(),
-                })
-                .collect()
-        };
         let attached_from = |links: &[LinkSeen]| {
             links
                 .iter()
@@ -1312,7 +1317,7 @@ impl ReplState {
                         return Err(ReplicaBehind {
                             index: 0,
                             linked: None,
-                            attached_from: attached_from(&seen_links()),
+                            attached_from: attached_from(&self.replica_links()),
                         });
                     }
                     pause();
@@ -1323,7 +1328,7 @@ impl ReplState {
         let mut targets: std::collections::HashMap<u64, (Arc<ReplicaProgress>, u64)> =
             std::collections::HashMap::new();
         loop {
-            let mut links = seen_links();
+            let mut links = self.replica_links();
             {
                 let live = self.replica_progress.lock();
                 targets.retain(|id, _| live.contains_key(id));
@@ -1353,7 +1358,7 @@ impl ReplState {
                 return Err(ReplicaBehind {
                     index,
                     linked: Some(!of[index].ids.is_empty()),
-                    attached_from: attached_from(&seen_links()),
+                    attached_from: attached_from(&self.replica_links()),
                 });
             }
             pause();
@@ -1540,6 +1545,15 @@ impl ReplState {
         *self.requirepass.write() = password.to_string();
     }
 
+    /// The current `replica-announce-ip` (empty: none).
+    pub fn replica_announce_ip(&self) -> String {
+        self.replica_announce_ip.read().clone()
+    }
+
+    pub fn set_replica_announce_ip(&self, ip: &str) {
+        *self.replica_announce_ip.write() = ip.to_string();
+    }
+
     /// A master-role state carrying the replication settings from `config`.
     pub fn from_config(config: &crate::config::Config) -> Self {
         let state = Self::new_master();
@@ -1574,6 +1588,7 @@ impl ReplState {
         state.set_master_user(&config.masteruser);
         state.set_master_auth(&config.masterauth);
         state.set_requirepass(&config.requirepass);
+        state.set_replica_announce_ip(&config.replica_announce_ip);
         state
             .backlog_size
             .store(config.repl_backlog_size, Ordering::Relaxed);

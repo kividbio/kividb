@@ -382,6 +382,12 @@ pub struct Config {
     #[arg(long, default_value_t = 0)]
     pub replica_announced_port: u16,
 
+    /// This replica's announced address (for REPLCONF ip-address), listed by
+    /// the master in `INFO replication` and `ROLE`. Empty = the address it
+    /// connects from.
+    #[arg(long, alias = "slave-announce-ip", default_value = "")]
+    pub replica_announce_ip: String,
+
     /// Where this replica stands when Sentinel picks one to promote (Redis
     /// `replica-priority`, reported as `slave_priority` by `INFO
     /// replication`): a lower one goes first, and 0 is never promoted.
@@ -833,6 +839,7 @@ impl Default for Config {
             io_model: IoModel::default(),
             replicaof: None,
             replica_announced_port: 0,
+            replica_announce_ip: String::new(),
             replica_priority: 100,
             replica_announced: true,
             requirepass: "".into(),
@@ -999,6 +1006,7 @@ impl Config {
             io_model: IoModel::Tokio,
             replicaof: None,
             replica_announced_port: 0,
+            replica_announce_ip: String::new(),
             replica_priority: 100,
             replica_announced: true,
             requirepass: "".to_string(),
@@ -1350,13 +1358,16 @@ impl Config {
     pub fn with_values(&self, values: &[(String, String)]) -> Config {
         let mut config = self.clone();
         for (name, value) in values {
-            // A password or a user name is taken whole, spaces, quotes and
-            // all; empty unsets it.
+            // A password, a user name or an announced replica address is
+            // taken whole, spaces, quotes and all; empty unsets it.
             let secret = match name.to_ascii_lowercase().as_str() {
                 "requirepass" => Some(&mut config.requirepass),
                 "masterauth" | "primaryauth" => Some(&mut config.masterauth),
                 "masteruser" | "primaryuser" => Some(&mut config.masteruser),
                 "cluster-bus-secret" => Some(&mut config.cluster_bus_secret),
+                "replica-announce-ip" | "slave-announce-ip" => {
+                    Some(&mut config.replica_announce_ip)
+                }
                 _ => None,
             };
             if let Some(field) = secret {
@@ -1777,6 +1788,12 @@ impl Config {
             out.push_str(&format!(
                 "replica-announced-port {}\n",
                 self.replica_announced_port
+            ));
+        }
+        if !self.replica_announce_ip.is_empty() {
+            out.push_str(&format!(
+                "replica-announce-ip {}\n",
+                quote(&self.replica_announce_ip)
             ));
         }
         // Read on every start, so kept as the file had it.
@@ -2323,6 +2340,9 @@ impl Config {
             }
             "replica-announced-port" | "replica-announce-port" | "slave-announce-port" => {
                 set!(replica_announced_port, number(key, one()?)?)
+            }
+            "replica-announce-ip" | "slave-announce-ip" => {
+                set!(replica_announce_ip, one()?.to_string())
             }
             "replica-priority" | "slave-priority" => {
                 let priority: u32 = number(key, one()?)?;
@@ -3535,8 +3555,8 @@ mod config_file_tests {
             repl-backlog-size 1mb\nrepl-backlog-ttl 1\nrepl-diskless-load swapdb\n\
             hll-write-format redis\n\
             replica-full-sync-guard off\nreplica-full-sync-guard-ratio 1\n\
-            replica-announced-port 1\nreplica-priority 1\nreplica-announced no\n\
-            replicaof h 1\nstream-idmp-duration 1\n\
+            replica-announced-port 1\nreplica-announce-ip a\nreplica-priority 1\n\
+            replica-announced no\nreplicaof h 1\nstream-idmp-duration 1\n\
             stream-idmp-maxsize 1\nbackupdirname b\nbackup-sealed-ttl 1\npreload-file f\n\
             tls-port 1\ntls-cert-file f\ntls-key-file f\ntls-ca-cert-file f\n\
             tls-cluster no\ntls-replication no\ntls-client-cert-file f\ntls-client-key-file f\n\
@@ -3631,6 +3651,7 @@ mod config_file_tests {
             dir: tmp.path().join("data dir").to_string_lossy().into_owned(),
             io_model: IoModel::Tokio,
             replica_announced_port: 7100,
+            replica_announce_ip: "10.9.8.7".into(),
             preload_file: "/backups/seed.kdb".into(),
             tls_port: 6390,
             tls_cert_file: "/etc/kividb/server.crt".into(),
@@ -3651,6 +3672,7 @@ mod config_file_tests {
         assert_eq!(back.dir, config.dir, "{written}");
         assert_eq!(back.io_model, IoModel::Tokio, "{written}");
         assert_eq!(back.replica_announced_port, 7100, "{written}");
+        assert_eq!(back.replica_announce_ip, "10.9.8.7", "{written}");
         assert_eq!(back.preload_file, config.preload_file, "{written}");
         assert_eq!(back.tls_port, 6390, "{written}");
         assert_eq!(back.tls_cert_file, config.tls_cert_file, "{written}");
@@ -3680,6 +3702,7 @@ mod config_file_tests {
         assert!(!written.contains("\ndir "), "{written}");
         assert!(!written.contains("preload-file"), "{written}");
         assert!(!written.contains("replica-announced-port"), "{written}");
+        assert!(!written.contains("replica-announce-ip"), "{written}");
     }
 }
 
