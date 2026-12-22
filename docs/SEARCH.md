@@ -59,8 +59,9 @@ others which dialect it read the query in.
   value of `PHONETIC` is refused, as in Redis.
 - **`SKIPINITIALSCAN`** makes the index without the documents already there: no
   query finds one, and `FT.INFO` does not count it, until it is next written.
-  That write, of any of its fields, indexes the whole document. The index
-  after a restart, or on a replica that has synced in full, has them all.
+  That write, of any of its fields, indexes the whole document. So does an
+  `FT.ALTER`, for every document, unless it is given `SKIPINITIALSCAN` too. The
+  index after a restart, or on a replica that has synced in full, has them all.
 
 ## `GEO` fields
 

@@ -554,6 +554,9 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
             _ => {}
         }
     }
+    // Made with SKIPINITIALSCAN: the documents it has not met, by this
+    // definition, are asked for below. A clone shares the live indexes.
+    let before = def.skipped_scan.then(|| def.clone());
     let kept_keys = !def.gives_ids();
     def.fields.extend(new_fields);
     def.has_geo = def
@@ -587,6 +590,13 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // newly added VECTOR field that has a value in the hash, insert it
     // into that field's LiveIndex. Existing fields are already populated;
     // only the new ones need this pass.
+    //
+    // An index made with SKIPINITIALSCAN meets the documents it has not met
+    // first, whole, as Redis's scan does; with SKIPINITIALSCAN here too, it
+    // goes on without them.
+    if let Some(before) = before.as_ref().filter(|_| !skip_initial_scan) {
+        crate::vector::index_unmet(&ctx.store[altered.db_index], before, &altered);
+    }
     if !skip_initial_scan && !newly_added_vector_fields.is_empty() {
         backfill_new_vector_fields(ctx, &index_name, &newly_added_vector_fields);
     }
@@ -603,6 +613,7 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
             &altered,
             &added_filter_fields,
             !skip_initial_scan,
+            before.as_ref(),
         );
     }
 

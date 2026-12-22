@@ -1657,13 +1657,41 @@ pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[Str
     });
 }
 
+/// Index, whole, the documents that `before`, the definition of an index
+/// made with `SKIPINITIALSCAN`, had not met ([`IndexDef::lacks`]), in `def`,
+/// the same index with the fields an `FT.ALTER` added.
+pub fn index_unmet(db: &crate::store::Db, before: &IndexDef, def: &IndexDef) {
+    walk_documents(db, def, |key, inner| {
+        if !before.lacks(key) {
+            return;
+        }
+        let fields: Vec<(String, Arc<[u8]>)> = inner
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = std::str::from_utf8(name).ok()?;
+                Some((name.to_owned(), Arc::from(&*value)))
+            })
+            .collect();
+        index_fields(def, key, &fields, Write::Whole, &[]);
+    });
+}
+
 /// Start keeping postings for TAG and NUMERIC fields added to an index
 /// (`FT.ALTER`), and fill them in from the documents it covers — all of its
 /// postings, which is as cheap as only the new ones. With `scan` false
 /// (`SKIPINITIALSCAN`), documents are only given ids, so that `NOT` and `*`
 /// still know every document, and the index how many it holds: with no
 /// field `added`, for an index that gave its documents no ids until now.
-pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaField], scan: bool) {
+/// `before`: the definition before, of an index made with `SKIPINITIALSCAN`;
+/// without a scan, the documents it had not met ([`IndexDef::lacks`]) are
+/// given none.
+pub fn backfill_postings(
+    db: &crate::store::Db,
+    def: &IndexDef,
+    added: &[SchemaField],
+    scan: bool,
+    before: Option<&IndexDef>,
+) {
     def.postings.write().add_fields(added);
     let json = matches!(def.on, IndexOn::Json);
     walk_documents(db, def, |key, inner| {
@@ -1687,6 +1715,9 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
         // A document the index left out stays out: no postings, and no id
         // for `*` to find it by, with SKIPINITIALSCAN too.
         if def.refusals.refused(key) {
+            return;
+        }
+        if !scan && before.is_some_and(|before| before.lacks(key)) {
             return;
         }
         // Parsed before the postings' lock is taken.
