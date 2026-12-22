@@ -17,7 +17,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     match sub.as_str() {
         "GET" if cmd.len() > 3 => Some(resp_error(&format!(
             "ERR unknown subcommand or wrong number of arguments for '{}'. Try SLOWLOG HELP.",
-            String::from_utf8_lossy(cmd[1])
+            String::from_utf8_lossy(ctx.cmd[1])
         ))),
 
         "GET" => {
