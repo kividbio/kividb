@@ -519,10 +519,11 @@ pub fn run_within(
 /// any `LIMIT` or `SORTBY ... MAX` cut them down: it is what Redis reports
 /// as the total of a grouped aggregation, so that a client can page through
 /// the groups. With no `GROUPBY`, a `SORTBY` gives the number of rows that
-/// reached it, which is Redis's total of a sorted aggregation. `None` when
-/// there is neither, or a `FILTER` follows (Redis's total then depends on
-/// how many rows it read before the page was full, and is not the same under
-/// RESP2 and RESP3).
+/// reached it, which is Redis's total of a sorted aggregation; a `FILTER`
+/// after the sort takes off the rows it drops, as in Redis. `None` when
+/// there is neither, or a `FILTER` follows a `GROUPBY` with no sort between
+/// (Redis's total then depends on how many rows it read before the page was
+/// full, and is not the same under RESP2 and RESP3).
 pub fn run_counted(
     rows: Vec<Row>,
     cmd: &[&[u8]],
@@ -546,6 +547,17 @@ pub fn run_from(
 ) -> (Vec<Row>, bool, Option<usize>) {
     use crate::commands::search::{deadline_due, no_time_for};
     let mut i = start_idx;
+    // Whether a `SORTBY` has run since the last `GROUPBY`.
+    let mut sorted = false;
+    // The `LIMIT` just before the `SORTBY` that runs next: (offset, count).
+    let mut page: Option<(usize, usize)> = None;
+    // Whether the `LIMIT` that runs next came just after a `SORTBY`: it
+    // pages that one's rows, whatever follows it.
+    let mut pages_sort = false;
+    let is = |at: usize, word: &str| {
+        cmd.get(at)
+            .is_some_and(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+    };
 
     while i < cmd.len() {
         let clause = match std::str::from_utf8(cmd[i]) {
@@ -577,6 +589,7 @@ pub fn run_from(
                 let (consumed, new_rows) = run_groupby(rows, cmd, i, deadline, &mut cut);
                 rows = new_rows;
                 groups = Some(rows.len());
+                sorted = false;
                 i = consumed;
             }
 
@@ -626,7 +639,7 @@ pub fn run_from(
             }
 
             "FILTER" => {
-                groups = None;
+                let before = rows.len();
                 i += 1;
                 if let Some(expr_bytes) = cmd.get(i) {
                     if let Ok(expr_str) = std::str::from_utf8(expr_bytes)
@@ -642,6 +655,9 @@ pub fn run_from(
                     }
                     i += 1;
                 }
+                groups = groups
+                    .filter(|_| sorted && !cut)
+                    .map(|total| total - (before - rows.len()));
             }
 
             "SORTBY" => {
@@ -692,6 +708,7 @@ pub fn run_from(
                     if groups.is_none() && !sort_keys.is_empty() {
                         groups = Some(rows.len());
                     }
+                    sorted |= !sort_keys.is_empty();
                     // Rows level on every key keep their order so far (that
                     // of their documents' writes, before a GROUPBY), or its
                     // reverse where the last key is descending, as in Redis.
@@ -701,16 +718,26 @@ pub fn run_from(
                     rows.sort_by(|a, b| compare_rows(a, b, &sort_keys));
                 }
 
-                // `MAX n`: only the first n are wanted.
-                if cmd.get(i).is_some_and(|a| a.eq_ignore_ascii_case(b"MAX")) {
+                // A `LIMIT` beside the sort, before it or after, and `MAX n`
+                // say which of the sorted rows are wanted: one step, as in
+                // Redis, and of several the last given counts. `MAX 0` is
+                // none.
+                let (offset, mut count) = page.take().unwrap_or((0, usize::MAX));
+                if is(i, "MAX") {
                     if let Some(max) = cmd
                         .get(i + 1)
                         .and_then(|b| std::str::from_utf8(b).ok())
                         .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&max| max > 0)
                     {
-                        rows.truncate(max);
+                        count = max;
                     }
                     i += 2;
+                }
+                pages_sort = is(i, "LIMIT");
+                if !pages_sort {
+                    rows.drain(..offset.min(rows.len()));
+                    rows.truncate(count);
                 }
             }
 
@@ -728,7 +755,14 @@ pub fn run_from(
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(usize::MAX);
                 i += 1;
-                rows = rows.into_iter().skip(offset).take(count).collect();
+                if is(i, "LIMIT") {
+                    // The last of several counts.
+                } else if !cut && !pages_sort && is(i, "SORTBY") {
+                    page = Some((offset, count));
+                } else {
+                    pages_sort = false;
+                    rows = rows.into_iter().skip(offset).take(count).collect();
+                }
             }
 
             // `PARAMS n name value …` was read by the query parser.
