@@ -167,6 +167,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server stayed quiet meanwhile: when a burst of connections arrives in
   that moment, what it frees is counted for the hand-back that follows
   the burst, and RSS comes down without a `MEMORY PURGE`.
+- **Replication: role changes inside `MULTI`/`EXEC` while a full sync or
+  a save runs on the node.** `EXEC` answers at once.
+  - `REPLICAOF NO ONE` (as Sentinel promotes) and `CLUSTER RESET` answer
+    `OK`. Until the full sync or the save is done, the node reports itself
+    a master (`ROLE`, `INFO`), applies nothing more from its old master,
+    and refuses writes (`READONLY`) and `WAIT`; a replica that connects
+    meanwhile is refused and tries again. Then the promotion completes. A
+    `CONFIG REWRITE` in that time keeps the `replicaof` line, and the file
+    is written again without it once the promotion completes, so a node
+    restarted before then starts as the replica it still is. If the full
+    sync dropped the dataset and could not load the master's, the
+    promotion is not completed: the node stays a replica and refuses
+    writes. A `REPLICAOF host port` in that time supersedes the promotion.
+  - `REPLICAOF host port` and `CLUSTER REPLICATE` answer an error while a
+    full sync is putting a dataset in place, and `CLUSTER FAILOVER
+    TAKEOVER` while a full sync or a save is under way, with the node left
+    as it was (no epoch is claimed): send them again outside the
+    transaction, or later.
+  - Outside a transaction each of these waits for the full sync or the
+    save, as it does today. `CLUSTER REPLICATE` and the cluster bus do not
+    each start a session for the same change of master.
 - **Replication: `repl-timeout` also covers a replica receiving a full
   sync.** The master writes the payload in writes of at most 4 MB and notes
   each time the replica takes part of it; a replica that takes no part of it
@@ -175,6 +196,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the payload slowly but steadily is kept, however long the whole transfer
   lasts. A replica that closes its connection during the transfer is
   disconnected at once. Both I/O models.
+- **Time series: compaction rules kept as 1.1 kept them are linked on a
+  master.** A node that starts as a master on a `dump.kdb` or AOF base in
+  which rules sit on their source alone and no series names its source
+  gives each such compaction its source, as `TS.CREATERULE` gives it, with
+  writes held, and sends each link to its replicas and its AOF as
+  `TS.CREATERULE`. A node that starts as a replica links nothing on its own
+  and takes the links from its master; it links them itself when it is
+  promoted (`REPLICAOF NO ONE`, Sentinel, cluster failover). Data saved by
+  1.2 and 1.3 is read as it is.
 - **Time series: a promotion inside a transaction always ends.** A replica
   holding compaction rules as 1.1 kept them, promoted inside `MULTI`/`EXEC`
   (as Sentinel promotes), refuses writes until a thread of its own has
@@ -207,6 +237,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the master's heartbeats claim, and a replica that syncs in full later
   claims its master's slots at that epoch when it stands for election. The
   other masters, which heard the slots at that epoch, grant it their votes.
+
+### Fixed
+
+- **A hash given its first field TTL keeps every field for the commands that read it.**
+  `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HSETEX`, and `HGETEX` with a TTL,
+  on a hash without field TTLs, move its fields into the hash with field TTLs that
+  takes its place, and copy them when another command holds the hash at that moment.
+  While a hash gets its first field TTL, `DUMP` and `MIGRATE` (cluster slot migration
+  included) serialize every field, `HGETDEL` returns and removes the fields it names,
+  and `RENAMENX` gives the destination every field. A hash that no other command
+  holds is moved, not copied.
 
 ## [1.3.0] - 2026-12-16
 

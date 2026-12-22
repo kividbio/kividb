@@ -4100,6 +4100,40 @@ fn a_promotion_inside_a_transaction_ends_when_its_linking_thread_stops() {
     );
 }
 
+/// A promotion inside a transaction while a save holds the applier's lock,
+/// on a 1.1 snapshot: `EXEC` answers at once and the node refuses writes
+/// while the save goes on. Once the save is done, the thread that completes
+/// the promotion links the rules with writes held, before the node takes
+/// its first write as a master.
+#[test]
+fn a_promotion_put_off_in_a_transaction_links_the_compactions() {
+    let node = pending_replica_with("save-applying");
+    let mut c = node.conn();
+    let held = node.dir.join("failpoint.save-applying.1");
+    assert!(!matches!(c.cmd(&["BGSAVE"]), V::Err(_)));
+    wait_for_path(&held, "save-applying");
+    promote_in_a_transaction(&mut c);
+    assert!(held.exists(), "EXEC answered with the save held");
+    assert_eq!(c.cmd(&["ROLE"]).arr()[0].s(), "master");
+    assert!(refuses_writes(&mut c));
+    assert_eq!(ts_info(&mut c, "dst", "sourceKey"), V::Nil);
+
+    let_go(&node, "failpoint.save-applying.1");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refuses_writes(&mut c) {
+        assert!(
+            Instant::now() < deadline,
+            "the node stays a replica to writes"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_fixture_linked(&mut c);
+    assert_eq!(
+        samples(&mut c, "src", "3000", "3000"),
+        [("3000".to_string(), "1".to_string())]
+    );
+}
+
 /// A promotion inside a transaction, its links still to be made, followed
 /// by `REPLICAOF host port` before its thread holds writes: the node is a
 /// replica, and the thread then neither links nor makes it a master. Promoted

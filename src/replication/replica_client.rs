@@ -144,9 +144,39 @@ impl ReplicaStarter {
     /// with neither the tokio workers nor the io_uring ones, and can be
     /// started from places that have no runtime at all.
     pub fn start(&self, host: String, port: u16) {
-        let generation = self.repl_state.begin_replication_epoch();
+        let commit = self.repl_state.dataset_commit.lock();
+        self.start_holding(commit, host, port);
+    }
+
+    /// [`Self::start`] for `REPLICAOF host port`. Inside a write of this
+    /// thread (`EXEC`) the epoch is claimed only if `dataset_commit` is free
+    /// within a moment (`ReplState::dataset_commit_for_command`): a full
+    /// sync putting a dataset in place holds it while it cuts through the
+    /// write gate, and that cut waits for this write to end. `Err` then,
+    /// nothing changed.
+    pub fn start_from_command(&self, host: String, port: u16) -> Result<(), String> {
+        let commit = self.repl_state.dataset_commit_for_command()?;
+        self.start_holding(commit, host, port);
+        Ok(())
+    }
+
+    /// [`Self::start`] with `dataset_commit` already held by the caller
+    /// (`commit`, from `ReplState::dataset_commit_for_command`). Held until
+    /// the node follows `host:port` (`ReplState::is_already_following`):
+    /// the bus, which starts a session when the cluster view names a master
+    /// this node does not follow, looks again under it. Taken before the
+    /// write gate is cut (`become_slave` cuts it on a master), as a full
+    /// sync takes them.
+    pub fn start_holding(&self, commit: parking_lot::MutexGuard<'_, ()>, host: String, port: u16) {
+        let generation = self.repl_state.begin_replication_epoch_holding(&commit);
+        crate::aof::failpoint("replica-start");
         self.repl_state.set_master_addr(&host, port);
         self.repl_state.become_slave();
+        drop(commit);
+        self.start_from(generation, host, port);
+    }
+
+    fn start_from(&self, generation: u64, host: String, port: u16) {
         self.repl_state.set_link_state(LinkState::Connect);
         // As Redis ends them: a client blocked on a master waits for what
         // only a master is written (#591). Counted first: a command that
@@ -1217,6 +1247,7 @@ async fn run_replication_session(
         if let Some(why) = repl_state.cluster_promoting() {
             return Err(SessionError::TakingOver(why.to_string()));
         }
+        crate::aof::failpoint("full-sync-commit");
         let local_keys = count_keys(store);
         let is_kdb = crate::snapshot::blocks::is_kdb(&rdb_bytes);
         if crate::snapshot::blocks::is_compressed(&rdb_bytes) {
@@ -1251,6 +1282,7 @@ async fn run_replication_session(
                 // any stream until the new one is in.
                 repl_state.set_resync_point(None);
                 syncing = SyncInProgress::begin(repl_state);
+                repl_state.dataset_replacing.store(true, Ordering::SeqCst);
                 {
                     let _cut = crate::write_gate::cut();
                     let empty = store::new_store(config.databases);
@@ -1326,6 +1358,7 @@ async fn run_replication_session(
         repl_state
             .full_sync_unfinished
             .store(false, Ordering::SeqCst);
+        repl_state.dataset_replacing.store(false, Ordering::SeqCst);
         // The hashes with field TTLs are the ones just received.
         crate::field_expiry::rescan(store);
         *repl_state.last_sync_refusal.write() = None;
