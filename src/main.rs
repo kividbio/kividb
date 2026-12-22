@@ -462,6 +462,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "lua")]
     crate::lua_vm_blocking::workers_are(threads);
     crate::vector::backlog::configure(cfg.search_index_threads);
+    #[cfg(feature = "checkpoint-cow")]
+    packed_list::checkpoint::configure(cfg.checkpoint_cow_budget);
     let config = Arc::new(cfg);
     RUNTIME_MAXMEMORY.store(config.maxmemory, std::sync::atomic::Ordering::Relaxed);
     // Without Lua there are no scripts to run beside each other, and the

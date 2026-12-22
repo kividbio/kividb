@@ -470,12 +470,212 @@ fn a_split_hash_replays_increments_exactly_once() {
     }
 }
 
+#[cfg(feature = "checkpoint-cow")]
+fn cow_metric(c: &mut Conn, name: &str) -> u64 {
+    let info = c.cmd(&["INFO", "checkpoint_cow"]);
+    let prefix = format!("checkpoint_cow_{name}:");
+    info.s()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(feature = "checkpoint-cow")]
+#[test]
+fn list_budget_round_trips_and_saves_do_not_pin() {
+    for (policy, expected) in [("0", "0"), ("8mb", "8388608"), ("auto", "auto")] {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let config = dir.join("kividb.conf");
+        std::fs::write(&config, format!("checkpoint-cow-budget {policy}\n")).unwrap();
+        let server = Server::start_in(dir, "tokio", "");
+        let mut c = server.conn();
+        assert!(c.cmd(&["CONFIG", "REWRITE"]).ok());
+        let output = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            output
+                .lines()
+                .any(|l| l == format!("checkpoint-cow-budget {expected}"))
+        );
+        assert_eq!(
+            c.cmd(&["CONFIG", "GET", "checkpoint-cow-budget"]).arr()[1].s(),
+            expected
+        );
+        let mut batch = vec!["RPUSH", "q"];
+        batch.extend(std::iter::repeat_n("x", 4096));
+        assert_eq!(c.cmd(&batch).i(), 4096);
+        assert!(c.cmd(&["SAVE"]).ok());
+        assert_eq!(cow_metric(&mut c, "lists_pinned"), 0);
+        assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED);
+        wait_idle(&mut c);
+        assert_eq!(cow_metric(&mut c, "lists_pinned"), u64::from(policy != "0"));
+        assert_eq!(cow_metric(&mut c, "reserved_bytes"), 0);
+        assert_eq!(cow_metric(&mut c, "retained_bytes"), 0);
+    }
+}
+
+/// Hold the image before encoding. First writes to two chunks, a repeat
+/// edit and a key replacement must all be replayed by the next process.
+#[cfg(feature = "checkpoint-cow")]
+#[test]
+fn list_versions_are_released_and_the_new_log_is_replayed_once() {
+    for &io in io_models() {
+        let mut server = Server::start(io, "checkpoint-turned-over");
+        let mut c = server.conn();
+        for key in ["q", "replace"] {
+            let mut args = vec!["RPUSH", key];
+            args.extend(std::iter::repeat_n("value", 512));
+            for i in 1..=16 {
+                assert_eq!(c.cmd(&args).i(), 512 * i);
+            }
+        }
+        durable(&mut c);
+        assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED);
+        assert!(server.reached("checkpoint-turned-over.1", LONG));
+        assert_eq!(cow_metric(&mut c, "auto"), 1);
+        let budget = cow_metric(&mut c, "budget_bytes");
+        let held = cow_metric(&mut c, "reserved_bytes");
+        let metadata = cow_metric(&mut c, "retained_bytes");
+        assert!(metadata > 0 && metadata < held);
+        assert!(held > 0 && held <= budget);
+        assert_eq!(cow_metric(&mut c, "lists_pinned"), 2);
+        for pos in ["64", "65", "128"] {
+            assert_eq!(c.cmd(&["LSET", "q", pos, "changed"]).s(), "OK");
+        }
+        assert_eq!(cow_metric(&mut c, "chunks_detached"), 2);
+        assert!(cow_metric(&mut c, "retained_bytes") > metadata);
+        assert_eq!(c.cmd(&["RPUSH", "q", "tail"]).i(), 8193);
+        assert_eq!(c.cmd(&["LTRIM", "q", "1", "-1"]).s(), "OK");
+        assert_eq!(c.cmd(&["RENAME", "replace", "other"]).s(), "OK");
+        assert_eq!(c.cmd(&["DEL", "other"]).i(), 1);
+        assert_eq!(c.cmd(&["SET", "replace", "new"]).s(), "OK");
+        durable(&mut c);
+        server.release("checkpoint-turned-over.1");
+        wait_idle(&mut c);
+        assert_eq!(info_field(&mut c, "aof_last_bgrewrite_status"), "ok");
+        assert_eq!(cow_metric(&mut c, "reserved_bytes"), 0);
+        assert_eq!(cow_metric(&mut c, "retained_bytes"), 0);
+        drop(c);
+        server.kill();
+        let mut c = server.restart();
+        assert_eq!(c.cmd(&["LLEN", "q"]).i(), 8192);
+        assert_eq!(c.cmd(&["LINDEX", "q", "62"]).s(), "value");
+        for pos in ["63", "64", "127"] {
+            assert_eq!(c.cmd(&["LINDEX", "q", pos]).s(), "changed");
+        }
+        assert_eq!(c.cmd(&["LINDEX", "q", "-1"]).s(), "tail");
+        assert_eq!(c.cmd(&["GET", "replace"]).s(), "new");
+        assert_eq!(c.cmd(&["EXISTS", "other"]).i(), 0);
+    }
+}
+
+/// The view owns only the old chunks. Key lifetime, role changes and a
+/// failed dump must not leak the reservation or affect log recovery.
+#[cfg(feature = "checkpoint-cow")]
+#[test]
+fn list_views_survive_removal_and_release_on_every_exit() {
+    for &io in io_models() {
+        for case in ["flush", "expire", "evict", "promote", "failure", "shutdown"] {
+            let mut server = Server::start(io, "checkpoint-turned-over");
+            let mut c = server.conn();
+            let mut batch = vec!["RPUSH", "q"];
+            batch.extend(std::iter::repeat_n("value", 512));
+            for i in 1..=16 {
+                assert_eq!(c.cmd(&batch).i(), 512 * i);
+            }
+            durable(&mut c);
+            // A private listener keeps the replica from syncing a new dataset.
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            if case == "promote" {
+                let port = listener.local_addr().unwrap().port().to_string();
+                assert!(c.cmd(&["REPLICAOF", "127.0.0.1", &port]).ok());
+            }
+            assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED);
+            assert!(server.reached("checkpoint-turned-over.1", LONG), "{case}");
+            let charge = cow_metric(&mut c, "reserved_bytes");
+            assert!(charge > 0, "{case}");
+            let block = server
+                .dir
+                .join(format!("dump.kdb.{}.0.tmp", server.child.id()));
+            match case {
+                "flush" => assert!(c.cmd(&["FLUSHALL"]).ok()),
+                "expire" => {
+                    assert_eq!(c.cmd(&["PEXPIRE", "q", "10"]).i(), 1);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                "evict" => {
+                    // Force eviction independently of any snapshot allocations.
+                    assert!(
+                        c.cmd(&["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"])
+                            .ok()
+                    );
+                    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", "1"]).ok());
+                    let _ = c.cmd(&["SET", "trigger", "1"]);
+                    assert!(c.cmd(&["CONFIG", "SET", "maxmemory", "0"]).ok());
+                }
+                "promote" => assert!(c.cmd(&["REPLICAOF", "NO", "ONE"]).ok()),
+                // Prevent creation of just the first temporary dump.
+                "failure" => std::fs::create_dir(&block).unwrap(),
+                "shutdown" => {}
+                _ => unreachable!(),
+            }
+            let gone = matches!(case, "flush" | "expire" | "evict");
+            if gone {
+                assert_eq!(c.cmd(&["EXISTS", "q"]).i(), 0, "{case}");
+            }
+            assert_eq!(
+                c.cmd(&["RPUSH", "q", "tail"]).i(),
+                if gone { 1 } else { 8193 },
+                "{case}"
+            );
+            durable(&mut c);
+            if case == "shutdown" {
+                // NOSAVE exits without waiting on a second disk checkpoint.
+                send(&mut c, &["SHUTDOWN", "NOSAVE"]);
+                drop(c);
+                server.wait_exit();
+            } else {
+                server.release("checkpoint-turned-over.1");
+                wait_idle(&mut c);
+                let status = if case == "failure" { "err" } else { "ok" };
+                assert_eq!(
+                    info_field(&mut c, "aof_last_bgrewrite_status"),
+                    status,
+                    "{case}"
+                );
+                assert_eq!(cow_metric(&mut c, "reserved_bytes"), 0, "{case}");
+                assert_eq!(cow_metric(&mut c, "retained_bytes"), 0, "{case}");
+                if case == "failure" {
+                    std::fs::remove_dir(&block).unwrap();
+                }
+                drop(c);
+                server.kill();
+            }
+            let mut c = server.restart();
+            assert_eq!(cow_metric(&mut c, "reserved_bytes"), 0, "{case}");
+            assert_eq!(cow_metric(&mut c, "retained_bytes"), 0, "{case}");
+            assert_eq!(
+                c.cmd(&["LLEN", "q"]).i(),
+                if gone { 1 } else { 8193 },
+                "{case}"
+            );
+            assert_eq!(c.cmd(&["LINDEX", "q", "-1"]).s(), "tail", "{case}");
+        }
+    }
+}
+
 /// A split list spans partially filled chunks. Push at opposite ends
 /// across turnover to catch lost, duplicated or reordered elements.
 #[test]
 fn a_split_list_keeps_both_ends_across_turnover() {
     for &io in io_models() {
-        let mut server = Server::start(io, "checkpoint-turned-over");
+        let dir = tempfile::tempdir().unwrap().keep();
+        // Keep testing the split encoder even in the experimental build.
+        #[cfg(feature = "checkpoint-cow")]
+        std::fs::write(dir.join("kividb.conf"), "checkpoint-cow-budget 1\n").unwrap();
+        let mut server = Server::start_in(dir, io, "checkpoint-turned-over");
         let mut c = server.conn();
         const N: usize = 131_072;
         for start in (0..N).step_by(512) {

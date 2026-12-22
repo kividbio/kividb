@@ -1012,6 +1012,45 @@ impl Chunk {
     }
 }
 
+// The ordinary build stores each chunk inline. Only the experimental
+// build gives the chunks of a multi-chunk list separate ownership.
+#[cfg(not(feature = "checkpoint-cow"))]
+type Slot = Chunk;
+#[cfg(feature = "checkpoint-cow")]
+pub(crate) mod checkpoint;
+#[cfg(feature = "checkpoint-cow")]
+use checkpoint::Slot;
+
+#[inline]
+fn store_chunk(chunk: Chunk) -> Slot {
+    #[cfg(feature = "checkpoint-cow")]
+    {
+        Slot::new(chunk)
+    }
+    #[cfg(not(feature = "checkpoint-cow"))]
+    {
+        chunk
+    }
+}
+
+#[inline]
+fn reclaim_chunk(slot: Slot) -> Chunk {
+    #[cfg(feature = "checkpoint-cow")]
+    {
+        slot.reclaim()
+    }
+    #[cfg(not(feature = "checkpoint-cow"))]
+    {
+        slot
+    }
+}
+
+#[cfg(not(feature = "checkpoint-cow"))]
+const SHARED_HEADER: usize = 0;
+#[cfg(feature = "checkpoint-cow")]
+const SHARED_HEADER: usize =
+    std::mem::size_of::<checkpoint::Shared>() + 2 * std::mem::size_of::<usize>();
+
 #[derive(Clone)]
 enum Chunks {
     One(Chunk),
@@ -1029,7 +1068,9 @@ impl Default for Chunks {
 /// larger than one chunk's.
 #[derive(Clone)]
 struct Many {
-    chunks: VecDeque<Chunk>,
+    chunks: VecDeque<Slot>,
+    #[cfg(feature = "checkpoint-cow")]
+    middle: checkpoint::Middle,
     len: usize,
     /// The run of chunks between the first and the last that may not be
     /// full: `lo` to `hi`, both included; none while `lo > hi`. Every chunk
@@ -1041,8 +1082,21 @@ struct Many {
 }
 
 impl Many {
-    fn new(chunks: VecDeque<Chunk>, len: usize) -> Box<Many> {
+    // A full end becomes an interior chunk. Avoid borrowing a pinned
+    // chunk mutably just to discover it already has an exact buffer.
+    fn close_end(&mut self, at: usize) {
+        let slot = &mut self.chunks[at];
+        if slot.start != 0 || block_bytes(slot.live()) < slot.buf.capacity() {
+            slot.tighten();
+        }
+        #[cfg(feature = "checkpoint-cow")]
+        self.middle.change(0, slot.buf.capacity());
+    }
+
+    fn new(chunks: VecDeque<Slot>, len: usize) -> Box<Many> {
         Box::new(Many {
+            #[cfg(feature = "checkpoint-cow")]
+            middle: checkpoint::Middle::new(&chunks),
             chunks,
             len,
             lo: 1,
@@ -1203,8 +1257,11 @@ impl PackedList {
             Chunks::One(chunk) => chunk.buf.capacity(),
             Chunks::Many(m) => {
                 std::mem::size_of::<Many>()
-                    + m.chunks.capacity() * std::mem::size_of::<Chunk>()
-                    + m.chunks.iter().map(|c| c.buf.capacity()).sum::<usize>()
+                    + m.chunks.capacity() * std::mem::size_of::<Slot>()
+                    + m.chunks
+                        .iter()
+                        .map(|c| SHARED_HEADER + c.buf.capacity())
+                        .sum::<usize>()
             }
         }
     }
@@ -1236,7 +1293,11 @@ impl PackedList {
                 debug_assert_eq!(c, 0);
                 chunk
             }
-            Chunks::Many(m) => &mut m.chunks[c],
+            Chunks::Many(m) => {
+                #[cfg(feature = "checkpoint-cow")]
+                m.middle.invalidate();
+                &mut m.chunks[c]
+            }
         }
     }
 
@@ -1262,7 +1323,7 @@ impl PackedList {
             // down in order needs; a third chunk doubles it.
             let mut chunks = VecDeque::with_capacity(2);
             let len = chunk.count();
-            chunks.push_back(std::mem::take(chunk));
+            chunks.push_back(store_chunk(std::mem::take(chunk)));
             self.chunks = Chunks::Many(Many::new(chunks, len));
         }
         match &mut self.chunks {
@@ -1280,7 +1341,7 @@ impl PackedList {
                 0 => self.chunks = Chunks::default(),
                 1 => {
                     let chunk = m.chunks.pop_front().unwrap_or_default();
-                    self.chunks = Chunks::One(chunk);
+                    self.chunks = Chunks::One(reclaim_chunk(chunk));
                 }
                 // A deque keeps its room when chunks leave it: a list of
                 // 3,000,000 drained to 300,000 kept 2 MB of it, 7 bytes an
@@ -1303,14 +1364,14 @@ impl PackedList {
         let m = self.many();
         let last = m.chunks.len() - 1;
         if last > 0 {
-            m.chunks[last].tighten();
+            m.close_end(last);
         }
-        m.chunks.push_back(Chunk {
+        m.chunks.push_back(store_chunk(Chunk {
             buf: Buf::with_capacity(bytes),
             start: 0,
             count: 0,
             mixed: false,
-        });
+        }));
     }
 
     /// A new chunk before the first, with room for `bytes` of frames in
@@ -1318,14 +1379,14 @@ impl PackedList {
     fn open_front(&mut self, bytes: usize) {
         let m = self.many();
         if m.chunks.len() > 1 {
-            m.chunks[0].tighten();
+            m.close_end(0);
         }
-        m.chunks.push_front(Chunk {
+        m.chunks.push_front(store_chunk(Chunk {
             buf: Buf::zeroed(bytes),
             start: bytes as u32,
             count: 0,
             mixed: false,
-        });
+        }));
         m.inserted(0);
     }
 
@@ -1445,9 +1506,9 @@ impl PackedList {
         if element.len() > MAX_LEN {
             return false;
         }
-        let last = self.last_mut();
+        let last = self.last();
         if last.count() < CHUNK_ENTRIES {
-            last.push_back(element);
+            self.last_mut().push_back(element);
         } else {
             // A list that filled a chunk at this end is growing here: the
             // new chunk gets room for a quarter of the full one, so that a
@@ -1466,9 +1527,9 @@ impl PackedList {
         if element.len() > MAX_LEN {
             return false;
         }
-        let first = self.first_mut();
+        let first = self.first();
         if first.count() < CHUNK_ENTRIES {
-            first.push_front(element);
+            self.first_mut().push_front(element);
         } else {
             // As at the back: room for a quarter of the full chunk. A chunk
             // grows through several sizes as it fills; each is a slab class
@@ -1596,6 +1657,11 @@ impl PackedList {
         let Chunks::Many(m) = &mut self.chunks else {
             return;
         };
+        #[cfg(feature = "checkpoint-cow")]
+        if m.chunks.len() > 2 {
+            let next = if c == 0 { 1 } else { c - 1 };
+            m.middle.change(m.chunks[next].buf.capacity(), 0);
+        }
         m.chunks.remove(c);
         m.removed(c);
         self.settle();
@@ -1701,6 +1767,17 @@ impl PackedList {
             return false;
         }
         let (c, j) = self.locate(i);
+        #[cfg(feature = "checkpoint-cow")]
+        if let Chunks::Many(m) = &mut self.chunks {
+            let interior = c != 0 && c + 1 < m.chunks.len();
+            let slot = &mut m.chunks[c];
+            let old = slot.buf.capacity();
+            slot.set_item(j, element);
+            if interior {
+                m.middle.change(old, slot.buf.capacity());
+            }
+            return true;
+        }
         self.chunk_mut(c).set(j, element);
         true
     }
@@ -1727,7 +1804,7 @@ impl PackedList {
             // Full: its second half goes into a chunk of its own, after it.
             let rest = self.chunk_mut(c).split_off(CHUNK_ENTRIES / 2);
             let m = self.many();
-            m.chunks.insert(c + 1, rest);
+            m.chunks.insert(c + 1, store_chunk(rest));
             m.inserted(c + 1);
             if j <= CHUNK_ENTRIES / 2 {
                 m.chunks[c].insert(j, element);
@@ -1787,13 +1864,18 @@ impl PackedList {
                 break;
             }
             let c = if count < 0 { chunks - 1 - step } else { step };
-            let chunk = self.chunk_mut(c);
-            let k = if left == 1 {
-                usize::from(chunk.remove_one(element, count < 0))
+            // A read-only miss must not make a private copy of a whole
+            // pinned chunk. Only detach chunks with matching frames.
+            #[cfg(feature = "checkpoint-cow")]
+            let shared = matches!(&self.chunks, Chunks::Many(m) if m.chunks[c].is_shared());
+            #[cfg(not(feature = "checkpoint-cow"))]
+            let shared = false;
+            let k = if left == 1 && !shared {
+                usize::from(self.chunk_mut(c).remove_one(element, count < 0))
             } else {
-                let mask = chunk.matches(element, left, count < 0);
+                let mask = self.chunk(c).matches(element, left, count < 0);
                 if mask != 0 {
-                    chunk.remove_mask(mask);
+                    self.chunk_mut(c).remove_mask(mask);
                 }
                 mask.count_ones() as usize
             };
@@ -1961,6 +2043,8 @@ impl PackedList {
         match &mut self.chunks {
             Chunks::One(chunk) => chunk.keep(first_from, last_to + 1),
             Chunks::Many(m) => {
+                #[cfg(feature = "checkpoint-cow")]
+                m.middle.invalidate();
                 m.chunks.truncate(last + 1);
                 m.chunks.drain(..first);
                 m.len = to - from;
@@ -2094,6 +2178,15 @@ impl PackedList {
         (chunk.count(), chunk.live())
     }
 
+    /// Short frames have exactly two length bytes. The disk encoding
+    /// needs four, so the caller can size the whole write before copying.
+    #[cfg(feature = "checkpoint-cow")]
+    #[inline]
+    pub(crate) fn short_frames(&self, index: usize) -> Option<(&[u8], usize)> {
+        let chunk = self.chunk(index);
+        (!chunk.mixed).then(|| (&chunk.buf[chunk.start as usize..], chunk.count()))
+    }
+
     /// Visit one whole chunk without seeking through earlier elements.
     /// Stops at the first rejected element, as in `for_each_in`.
     #[inline]
@@ -2171,7 +2264,12 @@ impl PackedList {
         };
         let n = m.chunks.len();
         assert!(n >= 2, "a list of several chunks with {n}");
-        assert_eq!(m.chunks.iter().map(Chunk::count).sum::<usize>(), m.len);
+        #[cfg(feature = "checkpoint-cow")]
+        m.middle.bytes(&m.chunks);
+        assert_eq!(
+            m.chunks.iter().map(|chunk| chunk.count()).sum::<usize>(),
+            m.len
+        );
         assert!(
             m.chunks
                 .iter()
@@ -2220,7 +2318,7 @@ impl PackedList {
 /// elements would otherwise be that many pushes.
 #[derive(Default)]
 pub struct Builder {
-    chunks: VecDeque<Chunk>,
+    chunks: VecDeque<Slot>,
     len: usize,
     /// The frames of the chunk being filled.
     frames: Vec<u8>,
@@ -2256,12 +2354,12 @@ impl Builder {
         if self.count == 0 {
             return;
         }
-        self.chunks.push_back(Chunk {
+        self.chunks.push_back(store_chunk(Chunk {
             buf: Buf::from_slice(&self.frames),
             start: 0,
             count: self.count,
             mixed: self.mixed,
-        });
+        }));
         self.mixed = false;
         self.len += self.count as usize;
         self.frames.clear();
@@ -3013,8 +3111,11 @@ mod tests {
         assert_eq!(
             list.allocation_size(),
             std::mem::size_of::<Many>()
-                + room * std::mem::size_of::<Chunk>()
-                + m.chunks.iter().map(|c| c.buf.capacity()).sum::<usize>()
+                + room * std::mem::size_of::<Slot>()
+                + m.chunks
+                    .iter()
+                    .map(|c| SHARED_HEADER + c.buf.capacity())
+                    .sum::<usize>()
         );
         // Up and down by a few chunks at either end: the room stays.
         for _ in 0..3 {

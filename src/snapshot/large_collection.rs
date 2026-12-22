@@ -60,6 +60,22 @@ pub(super) fn list(
         write_blessed(out, entry.blessed())?;
         return write_list(out, list);
     };
+    // Admission happens before any bytes of this key are written. Complete
+    // a pending spill batch at the same boundary as deferred range jobs.
+    // A rejected view falls through to the existing split or inline path.
+    #[cfg(feature = "checkpoint-cow")]
+    if packed.chunk_count() >= crate::packed_list::checkpoint::MIN_CHUNKS
+        && let Some((generation, limit)) = out.spill.as_ref().and_then(|(s, _, _)| s.checkpoint)
+        && let Some(view) =
+            crate::packed_list::checkpoint::View::pin(packed, entry.key(), generation, limit)
+    {
+        out.end_piece()?;
+        out.pieces.push(Piece::PinnedList {
+            view,
+            blessed: entry.blessed(),
+        });
+        return Ok(());
+    }
     // A split starts two encoders and can keep two spill writers busy.
     // On smaller teams let the shard worker finish the list in place.
     if slots >= 4 && list.len() >= 2 * MEMBERS_PER_WORKER {
@@ -85,6 +101,13 @@ fn write_chunks(
     let mut n = 0usize;
     for index in range {
         check(failed)?;
+        #[cfg(feature = "checkpoint-cow")]
+        if let Some((frames, count)) = list.short_frames(index)
+            && append_short_frames(&mut out.current, frames, count)
+        {
+            n += count;
+            continue;
+        }
         let (count, bytes) = list.chunk_size(index);
         // Frame bytes already cover every payload. Allow another four
         // bytes per element for the on-disk lengths. If the whole chunk
@@ -107,6 +130,32 @@ fn write_chunks(
         n += count;
     }
     Ok(n)
+}
+
+/// Write a whole short-frame chunk into the current spill part. Keep
+/// mixed chunks and every write crossing a part on the ordinary path.
+#[cfg(feature = "checkpoint-cow")]
+#[inline]
+fn append_short_frames(out: &mut Vec<u8>, mut frames: &[u8], count: usize) -> bool {
+    let size = frames.len() + 2 * count;
+    let start = out.len();
+    if size > out.capacity() - start {
+        return false;
+    }
+    out.resize(start + size, 0);
+    let mut dst = &mut out[start..];
+    while !frames.is_empty() {
+        let len = frames[0] as usize;
+        let (frame, tail) = frames.split_at(len + 2);
+        let (item, rest) = dst.split_at_mut(len + 4);
+        // resize already initialized the high bytes of the u32 length.
+        item[0] = frame[0];
+        item[4..].copy_from_slice(&frame[1..len + 1]);
+        frames = tail;
+        dst = rest;
+    }
+    debug_assert!(dst.is_empty());
+    true
 }
 
 pub(super) fn hash(

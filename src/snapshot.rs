@@ -6505,6 +6505,9 @@ const LIST_FIRST_BATCH: usize = 5;
 /// Where and in what parts a capture for `dump.kdb` spills.
 #[derive(Clone)]
 struct Spill {
+    // The generation and byte cap exist only for an exclusive AOF handoff.
+    #[cfg(feature = "checkpoint-cow")]
+    checkpoint: Option<(u64, usize)>,
     /// The dump's directory: the same filesystem and permissions as the
     /// dump's temporary file.
     dir: std::path::PathBuf,
@@ -6525,6 +6528,8 @@ struct Spill {
 impl Spill {
     fn new(dir: std::path::PathBuf) -> Self {
         Self {
+            #[cfg(feature = "checkpoint-cow")]
+            checkpoint: None,
             dir,
             part: SPILL_PART,
             queue: SPILL_QUEUE,
@@ -6803,6 +6808,11 @@ impl SpillStream {
 /// A piece of what a capture thread laid out: in memory, or written to its
 /// spill file at `offset`, the `seq`th part sent there.
 enum Piece {
+    #[cfg(feature = "checkpoint-cow")]
+    PinnedList {
+        view: Box<crate::packed_list::checkpoint::View>,
+        blessed: bool,
+    },
     Held(Vec<u8>),
     Spilled {
         stream: usize,
@@ -6825,6 +6835,8 @@ impl EncodedPart {
         self.pieces
             .iter()
             .map(|piece| match piece {
+                #[cfg(feature = "checkpoint-cow")]
+                Piece::PinnedList { view, blessed } => view.encoded_len() + usize::from(*blessed),
                 Piece::Held(bytes) => bytes.len(),
                 Piece::Spilled { len, .. } => *len,
             })
@@ -6844,6 +6856,14 @@ impl EncodedPart {
     ) -> io::Result<()> {
         for piece in self.pieces {
             match piece {
+                #[cfg(feature = "checkpoint-cow")]
+                Piece::PinnedList { view, blessed } => {
+                    write_key(out, &view.key)?;
+                    write_blessed(out, blessed)?;
+                    out.write_all(&[TAG_LIST])?;
+                    out.write_all(&(view.len as u32).to_le_bytes())?;
+                    view.drain_items(|item| write_bytes(out, item))?;
+                }
                 Piece::Held(bytes) => {
                     out.write_all(&bytes)?;
                     // Freed first, and counted again after: a piece can be
@@ -7234,6 +7254,40 @@ pub(crate) fn freeze_disk_at_cut(
         return freeze_dataset_for_disk(store, index_store);
     }
     freeze(store, index_store, true, Some(&disk_spill()), true)
+}
+
+/// A disk rewrite prepares a memory sample outside the write gate. Only
+/// an exclusive cut can attach an immutable view to an image.
+#[cfg(feature = "checkpoint-cow")]
+pub(crate) struct DiskCapture(Option<(u64, usize)>);
+
+#[cfg(feature = "checkpoint-cow")]
+impl DiskCapture {
+    pub(crate) fn prepare(rewrite: bool, generation: u64) -> Self {
+        Self(rewrite.then(|| {
+            (
+                generation,
+                crate::packed_list::checkpoint::sample_headroom(),
+            )
+        }))
+    }
+
+    pub(crate) fn freeze(
+        self,
+        store: &crate::store::Store,
+        index_store: &crate::vector::IndexStore,
+        cut: Option<&crate::write_gate::CutGuard>,
+    ) -> io::Result<FrozenDataset> {
+        let (Some((generation, headroom)), Some(_guard)) = (self.0, cut) else {
+            return freeze_disk_at_cut(store, Some(index_store), cut);
+        };
+        let mut spill = disk_spill();
+        let budget = crate::packed_list::checkpoint::budget(headroom);
+        if budget > 0 {
+            spill.checkpoint = Some((generation, budget));
+        }
+        freeze(store, Some(index_store), true, Some(&spill), true)
+    }
 }
 
 fn freeze(
@@ -11950,6 +12004,8 @@ mod spill_tests {
     /// (`waits`), so that what is spilled does not depend on the disk.
     fn spill(dir: &std::path::Path) -> Spill {
         Spill {
+            #[cfg(feature = "checkpoint-cow")]
+            checkpoint: None,
             dir: dir.to_path_buf(),
             part: 16 << 10,
             queue: 2,
@@ -12132,6 +12188,147 @@ mod spill_tests {
             assert!(list.is_packed());
         }
         KiviDBValue::List(Arc::new(parking_lot::RwLock::new(list)))
+    }
+
+    #[cfg(feature = "checkpoint-cow")]
+    #[test]
+    fn rejected_checkpoint_list_still_uses_the_range_scheduler() {
+        let _budget = crate::packed_list::checkpoint::test_budget();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let key = Key::from(&b"large"[..]);
+        restore_into_store(
+            vec![HashMap::from([(key, packed_sequence(131_073, false))])],
+            &store,
+        );
+        let reference = kept(&store);
+        let capture = |limit, slots, exclusive| {
+            let config = Spill {
+                checkpoint: Some((12, limit)),
+                ..spill(dir.path())
+            };
+            freeze_with_threads(&store, None, true, Some(&config), slots, exclusive).unwrap()
+        };
+        // Rejection does not bypass the normal PR4 path, which only splits
+        // large lists with at least four slots. A nested save never pins.
+        for (limit, slots, exclusive, workers) in [
+            (1, 4, true, 2),
+            (1, 3, true, 1),
+            (64 << 20, 4, false, 1),
+            (64 << 20, 1, true, 1),
+        ] {
+            let frozen = capture(limit, slots, exclusive);
+            assert_eq!(frozen.worker_times.len(), workers);
+            assert!(!pieces(&frozen, 0).any(|p| matches!(p, Piece::PinnedList { .. })));
+            assert!(frozen.into_payload().unwrap() == reference);
+        }
+        let pinned = capture(64 << 20, 4, true);
+        assert_eq!(pinned.worker_times.len(), 1);
+        assert!(pieces(&pinned, 0).any(|p| matches!(p, Piece::PinnedList { .. })));
+        assert!(pinned.into_payload().unwrap() == reference);
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[cfg(feature = "checkpoint-cow")]
+    #[test]
+    fn list_view_preserves_bless_expiry_and_order_during_mutation() {
+        let _budget = crate::packed_list::checkpoint::test_budget();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(2);
+        let key = Key::from(&b"pinned"[..]);
+        let until = unix_ms_now() + 3_600_000;
+        let KiviDBValue::List(live) = packed_sequence(131_073, false) else {
+            unreachable!()
+        };
+        let first = HashMap::from([
+            (key.clone(), KiviDBValue::List(live.clone())),
+            (Key::from(&b"zset"[..]), big_zset(131_072, true)),
+            (Key::from(&b"fields"[..]), big_hash(65_536)),
+            (Key::from(&b"small"[..]), packed_sequence(63, false)),
+            (Key::from(&b"plain"[..]), packed_sequence(131_072, true)),
+        ]);
+        let second = HashMap::from([(Key::from(&b""[..]), packed_sequence(8192, false))]);
+        restore_into_store(vec![first, second], &store);
+        restore_expiries_into_store(
+            vec![HashMap::from([(key.clone(), until)]), HashMap::new()],
+            &store,
+        );
+        assert_eq!(
+            restore_blessed_into_store(vec![vec![key.clone()], vec![]], &store),
+            1
+        );
+        let reference = kept(&store);
+        let config = Spill {
+            checkpoint: Some((14, 64 << 20)),
+            ..spill(dir.path())
+        };
+        let frozen = freeze_with_threads(&store, None, true, Some(&config), 4, true).unwrap();
+        for db in 0..2 {
+            assert_eq!(
+                pieces(&frozen, db)
+                    .filter(|p| matches!(p, Piece::PinnedList { .. }))
+                    .count(),
+                1
+            );
+        }
+        // Hold the live write lock through serialization. The image must
+        // depend only on the chunks visible at the cut.
+        let mut writer = live.write();
+        assert!(writer.set(17, b"changed before encoding"));
+        let image = std::thread::scope(|scope| {
+            let h = scope.spawn(|| frozen.into_payload().unwrap());
+            for i in (0..writer.len()).step_by(64) {
+                assert!(writer.set(i, b"edited"));
+            }
+            writer.push_back(b"tail");
+            writer.retain_range(10, 8000);
+            writer.push_back(&[0; 2048]);
+            writer.clear();
+            h.join().unwrap()
+        });
+        drop(writer);
+        assert!(image == reference);
+        let loaded = load_snapshot_bytes(&image).unwrap();
+        assert_eq!(loaded.expiries[0].get(&key), Some(&until));
+        assert_eq!(loaded.blessed[0].len(), 1);
+        assert!(loaded.blessed[0].iter().any(|k| k == &key));
+        assert_eq!(listing(dir.path()), 0);
+    }
+
+    #[cfg(feature = "checkpoint-cow")]
+    #[test]
+    fn dropping_or_failing_a_frozen_image_releases_list_references() {
+        let _budget = crate::packed_list::checkpoint::test_budget();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::new_store(1);
+        let KiviDBValue::List(live) = packed_sequence(8192, false) else {
+            unreachable!()
+        };
+        restore_into_store(
+            vec![HashMap::from([(
+                Key::from(&b"list"[..]),
+                KiviDBValue::List(live.clone()),
+            )])],
+            &store,
+        );
+        let config = Spill {
+            checkpoint: Some((15, 64 << 20)),
+            ..spill(dir.path())
+        };
+        let shared =
+            || crate::packed_list::checkpoint::has_shared_chunk(live.read().as_packed().unwrap());
+        for fail in [false, true] {
+            let frozen = freeze_with_threads(&store, None, true, Some(&config), 4, true).unwrap();
+            assert!(shared());
+            if fail {
+                let mut buf = [0; 128];
+                assert!(frozen.write_to(&mut buf.as_mut_slice()).is_err());
+            } else {
+                drop(frozen);
+            }
+            assert!(!shared());
+        }
+        assert_eq!(listing(dir.path()), 0);
     }
 
     #[test]
@@ -12325,22 +12522,28 @@ mod spill_tests {
         assert_eq!(listing(dir.path()), 0);
     }
 
+    fn list_after_removals(sparse_head: bool) -> ListValues {
+        let width = crate::packed_list::CHUNK_ENTRIES;
+        let mut list = ListValues::new();
+        // Leave just over half a chunk so adjacent chunks cannot merge.
+        for i in 0..(8192 * width) {
+            if (i < 4096 * width) == sparse_head && i % width > width / 2 {
+                list.push_back(b"remove");
+            } else {
+                list.push_back(&i.to_le_bytes());
+            }
+        }
+        assert_eq!(list.remove_matching(b"remove", 0), 4096 * (width / 2 - 1));
+        list
+    }
+
     #[test]
     fn list_ranges_follow_item_counts_after_removals() {
         let dir = tempfile::tempdir().unwrap();
         let config = spill(dir.path());
         let width = crate::packed_list::CHUNK_ENTRIES;
         for sparse_head in [true, false] {
-            let mut list = ListValues::new();
-            // Leave just over half a chunk so adjacent chunks cannot merge.
-            for i in 0..(8192 * width) {
-                if (i < 4096 * width) == sparse_head && i % width > width / 2 {
-                    list.push_back(b"remove");
-                } else {
-                    list.push_back(&i.to_le_bytes());
-                }
-            }
-            assert_eq!(list.remove_matching(b"remove", 0), 4096 * (width / 2 - 1));
+            let list = list_after_removals(sparse_head);
             let packed = list.as_packed().unwrap();
             assert_eq!(packed.chunk_count(), 8192);
             for workers in 2..=4 {
@@ -12356,6 +12559,66 @@ mod spill_tests {
             restore_into_store(vec![HashMap::from([(Key::from("list"), value)])], &store);
             assert_eq!(assert_same_capture(&store, &config, 8), 4);
         }
+    }
+
+    #[cfg(feature = "checkpoint-cow")]
+    #[test]
+    fn checkpoint_fallback_balances_sparse_lists_and_restores_the_pinned_order() {
+        let _budget = crate::packed_list::checkpoint::test_budget();
+        let dir = tempfile::tempdir().unwrap();
+        for sparse_head in [true, false] {
+            let store = store::new_store(1);
+            let list = list_after_removals(sparse_head);
+            let count = list.len();
+            let live = Arc::new(parking_lot::RwLock::new(list));
+            let key = Key::from("list");
+            let value = KiviDBValue::List(live.clone());
+            restore_into_store(vec![HashMap::from([(key.clone(), value)])], &store);
+            let expected = kept(&store);
+            let capture = |limit| {
+                let config = Spill {
+                    checkpoint: Some((16, limit)),
+                    ..spill(dir.path())
+                };
+                freeze_with_threads(&store, None, true, Some(&config), 4, true).unwrap()
+            };
+
+            let fallback = capture(1);
+            assert_eq!(fallback.worker_times.len(), 2);
+            // Only the first range has a header. The second consists of
+            // fixed-width items, so its spill length measures the actual cut.
+            let mut second = 0;
+            for piece in pieces(&fallback, 0) {
+                let Piece::Spilled { stream, len, .. } = piece else {
+                    panic!("both ranges must spill with the waiting writer");
+                };
+                if *stream == 1 {
+                    second += *len;
+                }
+            }
+            let frame = 4 + size_of::<usize>();
+            assert_eq!(second % frame, 0);
+            assert!((second / frame).abs_diff(count / 2) <= crate::packed_list::CHUNK_ENTRIES / 2);
+            assert!(fallback.into_payload().unwrap() == expected);
+
+            let pinned = capture(64 << 20);
+            assert!(pieces(&pinned, 0).any(|p| matches!(p, Piece::PinnedList { .. })));
+            let image = pinned.into_payload().unwrap();
+            assert!(image == expected);
+            let loaded = load_snapshot_bytes(&image).unwrap();
+            let KiviDBValue::List(restored) = &loaded.dbs[0][&key] else {
+                panic!("expected a list");
+            };
+            let restored = restored.read();
+            let live = live.read();
+            assert!(
+                restored
+                    .iter()
+                    .map(|v| v.bytes())
+                    .eq(live.iter().map(|v| v.bytes()))
+            );
+        }
+        assert_eq!(listing(dir.path()), 0);
     }
 
     #[test]
@@ -12962,6 +13225,8 @@ mod spill_tests {
             let mut streams: Vec<usize> = pieces(&spilling, db)
                 .map(|piece| match piece {
                     Piece::Spilled { stream, .. } => *stream,
+                    #[cfg(feature = "checkpoint-cow")]
+                    Piece::PinnedList { .. } => panic!("no AOF cut for this capture"),
                     Piece::Held(_) => panic!("database {db}: a piece held with `waits`"),
                 })
                 .collect();
@@ -13009,6 +13274,8 @@ mod spill_tests {
         for db in 0..3 {
             for piece in pieces(&spilling, db) {
                 match piece {
+                    #[cfg(feature = "checkpoint-cow")]
+                    Piece::PinnedList { .. } => panic!("no AOF cut for this capture"),
                     Piece::Held(_) => held += 1,
                     Piece::Spilled { .. } => spilled += 1,
                 }

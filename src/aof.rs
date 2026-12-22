@@ -3489,6 +3489,13 @@ pub fn checkpoint(
     index_store: &crate::vector::IndexStore,
 ) -> std::io::Result<()> {
     let turn = checkpoint_turn()?;
+    // Only explicit and automatic rewrites. SAVE, replication and enabling
+    // the log can also take a checkpoint turn but keep their usual capture.
+    #[cfg(feature = "checkpoint-cow")]
+    let turn = CheckpointTurn {
+        rewrite: true,
+        ..turn
+    };
     checkpoint_noting(&turn, store, index_store, &mut || {})
 }
 
@@ -3508,6 +3515,8 @@ static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// A checkpoint's turn (see [`CHECKPOINT_LOCK`]): while it is held, nothing
 /// else writes `dump.kdb`, its save number, or turns the log over.
 pub struct CheckpointTurn {
+    #[cfg(feature = "checkpoint-cow")]
+    rewrite: bool,
     _held: parking_lot::MutexGuard<'static, ()>,
 }
 
@@ -3527,7 +3536,11 @@ pub fn checkpoint_turn() -> std::io::Result<CheckpointTurn> {
     } else {
         CHECKPOINT_LOCK.lock()
     };
-    Ok(CheckpointTurn { _held: held })
+    Ok(CheckpointTurn {
+        #[cfg(feature = "checkpoint-cow")]
+        rewrite: false,
+        _held: held,
+    })
 }
 
 /// [`checkpoint`], with its turn already taken, calling `at_cut` while
@@ -3554,7 +3567,14 @@ pub fn checkpoint_noting(
     let _active = Active;
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let result = checkpoint_inner(store, index_store, at_cut, started);
+    let result = checkpoint_inner(
+        store,
+        index_store,
+        at_cut,
+        started,
+        #[cfg(feature = "checkpoint-cow")]
+        _turn.rewrite,
+    );
     // With the AOF on, a checkpoint is its rewrite (#149): these were never
     // set.
     if aof_on {
@@ -3577,6 +3597,7 @@ fn checkpoint_inner(
     index_store: &crate::vector::IndexStore,
     at_cut: &mut dyn FnMut(),
     rewrite_started: std::time::Instant,
+    #[cfg(feature = "checkpoint-cow")] rewrite: bool,
 ) -> std::io::Result<RewriteTimes> {
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let generation = next_generation();
@@ -3593,12 +3614,18 @@ fn checkpoint_inner(
         failpoint("turn-over-prepared");
     }
 
+    #[cfg(feature = "checkpoint-cow")]
+    let capture = crate::snapshot::DiskCapture::prepare(aof_on && rewrite, generation);
+
     // Between whole writes: a write is either in what is captured, with its
     // record in the old log, or after it, with its record in the new one.
     let cut = crate::write_gate::cut();
     let started = std::time::Instant::now();
     at_cut();
     let capturing = std::time::Instant::now();
+    #[cfg(feature = "checkpoint-cow")]
+    let frozen = capture.freeze(store, index_store, cut.as_ref());
+    #[cfg(not(feature = "checkpoint-cow"))]
     let frozen = crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref());
     let captured = std::time::Instant::now();
     let turn_over = match (&frozen, aof_on) {
