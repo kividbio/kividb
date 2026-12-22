@@ -454,6 +454,60 @@ fn test_replconf_accepted() {
     assert!(c.cmds(&["REPLCONF", "ACK", "0"]).is_ok());
 }
 
+/// `REPLCONF ip-address` takes an address shorter than 256 bytes, as Redis
+/// does, and refuses a longer one with Redis's error.
+#[test]
+fn replconf_ip_address_is_refused_from_256_bytes() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    assert!(
+        c.cmds(&["REPLCONF", "ip-address", &"a".repeat(255)])
+            .is_ok()
+    );
+    assert_eq!(
+        c.cmds(&["REPLCONF", "ip-address", &"a".repeat(256)]),
+        RespValue::Error(
+            "ERR REPLCONF ip-address provided by replica instance is too long: 256 bytes".into()
+        )
+    );
+}
+
+/// Stricter than Redis, to keep `INFO replication` parseable.
+#[test]
+fn replconf_ip_address_with_a_comma_or_a_control_character_is_refused() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    for ip in ["10.9.8.7", "2001:db8::1", "replica-1.example.com", ""] {
+        let reply = c.cmds(&["REPLCONF", "ip-address", ip]);
+        assert!(reply.is_ok(), "{ip:?}: {reply:?}");
+    }
+    for ip in [
+        "10.9.8.7,port=1",
+        "10.9.8.7\r",
+        "10.9.8.7\nrole:slave",
+        "10.9.8.7\r\nrole:slave",
+        "10.9.8.7\0",
+        "10.9.8.7\t",
+        "\x1b[2J",
+        "10.9.8.7\x7f",
+        "10.9.8.7\u{85}",
+    ] {
+        assert_eq!(
+            c.cmds(&["REPLCONF", "ip-address", ip]),
+            RespValue::Error(
+                "ERR REPLCONF ip-address provided by replica instance contains a comma or a \
+                 control character"
+                    .into()
+            ),
+            "{ip:?}"
+        );
+    }
+}
+
 // WAIT with a real replica — verifies ack offset tracking
 // This test spins up a master and a replica in-process, issues a write
 // on the master, then WAIT 1 <timeout> and confirms it returns 1

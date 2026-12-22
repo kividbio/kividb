@@ -168,6 +168,17 @@ See [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md) for what to check before 
 
 ### Fixed
 
+- **`replica-announce-ip` takes effect.** The replica sends the address to
+  its master when it connects (`REPLCONF ip-address`), and `INFO replication`
+  and `ROLE` list the replica by it, so Sentinel reaches a replica behind NAT
+  or port mapping (#1157). A `replica-announce-ip` already in a configuration
+  file takes effect with this version. After a `CONFIG SET`, the new address
+  is sent when the replica next connects. The master refuses an address of
+  256 bytes or more, as Redis does, and one with a comma or a control
+  character, which Redis takes; the replica then replicates all the same,
+  listed by the address it connects from. `CLUSTER FAILOVER` finds the
+  replica's link by its node id.
+
 - **A hash given its first field TTL keeps every field for the commands that read it.**
   `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HSETEX`, and `HGETEX` with a TTL,
   on a hash without field TTLs, move its fields into the hash with field TTLs that
