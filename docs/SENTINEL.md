@@ -96,8 +96,9 @@ See [CONFIGURATION.md](CONFIGURATION.md).
 ## Addresses
 
 Sentinel learns each replica's address from its master's `INFO
-replication`, which gives the address the replica connected from. Sentinel
-and the clients must be able to reach each replica at that address.
+replication`, which gives the address the replica connected from, or the
+one it announces with `replica-announce-ip`. Sentinel and the clients must
+be able to reach each replica at that address.
 
 - **They can** on one network, with host networking, or with Sentinel and
   the clients inside the same Kubernetes cluster (pod IPs).
@@ -106,9 +107,19 @@ and the clients must be able to reach each replica at that address.
   `replica-announced-port` gives, for example `172.22.0.3:17602`, and no
   one outside reaches that.
 
-KiviDB accepts `replica-announce-ip` but does not act on it, so there is no
-setting that fixes this yet. Run the nodes with host networking, or on
-addresses everyone can reach.
+Behind NAT or port mapping, set `replica-announce-ip` and
+`replica-announced-port` on each replica to the address and port the others
+reach it on. The replica sends them to its master when it connects; after a
+`CONFIG SET replica-announce-ip`, the master lists the new address once the
+replica reconnects, as in Redis. An address with a comma or a control
+character in it is refused, which Redis does not do: the replica logs the
+refusal and replicates all the same, listed by the address it connects from.
+
+`replica-announced-port` (or `replica-announce-port`, Redis's name for it)
+is read only when the server starts. `CONFIG SET replica-announce-port`
+answers `OK` but does not change the port the replica announces, even when
+it reconnects. To change it, set it in the configuration file, or run
+`CONFIG REWRITE` after the `CONFIG SET`, and restart the replica.
 
 ## Clients
 

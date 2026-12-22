@@ -645,6 +645,9 @@ pub struct ClientInfo {
     /// connection turns into a replica link, so the master can list the
     /// replica by the port it serves clients on.
     pub replica_listening_port: u16,
+    /// Address announced with `REPLCONF ip-address`, empty if none: what the
+    /// master lists the replica by in place of this connection's address.
+    pub replica_ip_address: String,
     /// The cluster node id given with `REPLCONF node-id`, if any: read when
     /// the connection turns into a replica link.
     pub replica_node_id: Option<String>,
@@ -714,6 +717,7 @@ impl ClientInfo {
             glide: false,
             resp: 2,
             replica_listening_port: 0,
+            replica_ip_address: String::new(),
             replica_node_id: None,
             replica_run_id: None,
             replica_takes_digest: false,
@@ -1317,6 +1321,7 @@ impl ClientRegistryInner {
                 glide: c.glide,
                 resp: c.resp,
                 replica_listening_port: c.replica_listening_port,
+                replica_ip_address: c.replica_ip_address.clone(),
                 replica_node_id: c.replica_node_id.clone(),
                 replica_run_id: c.replica_run_id.clone(),
                 replica_takes_digest: c.replica_takes_digest,
@@ -1365,6 +1370,7 @@ impl ClientRegistryInner {
             glide: c.glide,
             resp: c.resp,
             replica_listening_port: c.replica_listening_port,
+            replica_ip_address: c.replica_ip_address.clone(),
             replica_node_id: c.replica_node_id.clone(),
             replica_run_id: c.replica_run_id.clone(),
             replica_takes_digest: c.replica_takes_digest,
