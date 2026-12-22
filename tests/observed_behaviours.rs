@@ -88,6 +88,14 @@ impl Server {
         Server { child, port, dir }
     }
 
+    /// Killed, and started again on what it left in its directory.
+    fn restart(&mut self, extra: &[&str]) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let dir = self.dir.path();
+        (self.child, self.port) = common::start_verified(|port| spawn(dir, port, extra));
+    }
+
     fn conn(&self) -> Conn {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
@@ -266,6 +274,134 @@ fn the_first_write_after_skipinitialscan_indexes_the_whole_document() {
     }
 }
 
+/// `FT.ALTER` indexes, whole, the documents an index made with
+/// `SKIPINITIALSCAN` has not met; with `SKIPINITIALSCAN` of its own, it goes
+/// on without them. `*`, a word, a tag and KNN agree.
+#[test]
+fn ft_alter_meets_the_documents_skipinitialscan_left_out() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    let (near, far) = (floats(&[1.0, 0.0]), floats(&[2.0, 0.0]));
+    let at = floats(&[0.0, 0.0]);
+    let kind = |field: &str| match field {
+        "x" => "TEXT",
+        "t" => "TAG",
+        "n" => "NUMERIC",
+        "h" => "VECTOR HNSW 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2",
+        _ => "VECTOR FLAT 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2",
+    };
+    for (made, added) in [
+        ("x", "t"),
+        ("x", "h"),
+        ("x", "v"),
+        ("t", "x"),
+        ("n", "t"),
+        ("h", "x"),
+        ("v", "n"),
+        ("v", "h"),
+        ("xt", "h"),
+        ("h", "nx"),
+    ] {
+        for json in [false, true] {
+            for skip in [false, true] {
+                c.cmd("FLUSHALL");
+                c.cmd("FT.DROPINDEX i");
+                let of = |field: &str| {
+                    if json {
+                        format!("$.{field} AS {field} {}", kind(field))
+                    } else {
+                        format!("{field} {}", kind(field))
+                    }
+                };
+                for (key, v, i) in [("k:1", &near, 1), ("k:2", &far, 2)] {
+                    if json {
+                        let doc =
+                            format!(r#"{{"x":"hello","t":"red","n":{i},"v":[{i},0],"h":[{i},0]}}"#);
+                        c.args(&["JSON.SET", key, "$", &doc]);
+                    } else {
+                        c.bytes(&[
+                            b"HSET",
+                            key.as_bytes(),
+                            b"x",
+                            b"hello",
+                            b"t",
+                            b"red",
+                            b"n",
+                            b"5",
+                            b"v",
+                            v,
+                            b"h",
+                            v,
+                        ]);
+                    }
+                }
+                let on = if json { "JSON" } else { "HASH" };
+                let fields: Vec<String> =
+                    made.split("").filter(|f| !f.is_empty()).map(of).collect();
+                let create = format!(
+                    "FT.CREATE i ON {on} PREFIX 1 k: SKIPINITIALSCAN SCHEMA {}",
+                    fields.join(" ")
+                );
+                assert_eq!(c.cmd(&create), "+OK");
+                // It meets the second.
+                c.cmd(if json {
+                    "JSON.SET k:2 $.other 1"
+                } else {
+                    "HSET k:2 other 1"
+                });
+                for field in added.split("").filter(|f| !f.is_empty()) {
+                    let scan = if skip { "SKIPINITIALSCAN " } else { "" };
+                    let alter = format!("FT.ALTER i {scan}SCHEMA ADD {}", of(field));
+                    assert_eq!(c.cmd(&alter), "+OK");
+                }
+                let what = format!("{on} {made} + {added}, skip {skip}");
+                let found = |reply: String| {
+                    let mut keys: Vec<String> = ["k:1", "k:2"]
+                        .iter()
+                        .filter(|key| reply.contains(**key))
+                        .map(|key| key.to_string())
+                        .collect();
+                    assert!(reply.starts_with(&format!("[:{}", keys.len())), "{reply}");
+                    keys.sort();
+                    keys
+                };
+                let want: &[&str] = if skip { &["k:2"] } else { &["k:1", "k:2"] };
+                assert_eq!(found(c.cmd("FT.SEARCH i * NOCONTENT")), want, "{what}: *");
+                let count = format!(r#"[:1 ["c" "{}"]]"#, want.len());
+                let counted = c.cmd("FT.AGGREGATE i * GROUPBY 0 REDUCE COUNT 0 AS c");
+                assert_eq!(counted, count, "{what}");
+                // The fields asked about: all of them after a scan, else
+                // those the index was made with.
+                let asked = if skip {
+                    made.to_string()
+                } else {
+                    format!("{made}{added}")
+                };
+                for field in asked.chars() {
+                    let reply = match field {
+                        'x' => c.cmd("FT.SEARCH i hello NOCONTENT"),
+                        't' => c.cmd("FT.SEARCH i @t:{red} NOCONTENT"),
+                        'n' => c.args(&["FT.SEARCH", "i", "@n:[0 9]", "NOCONTENT"]),
+                        _ => {
+                            let query = format!("*=>[KNN 5 @{field} $q]");
+                            let mut args: Vec<&[u8]> = vec![b"FT.SEARCH", b"i", query.as_bytes()];
+                            args.extend([&b"NOCONTENT"[..], b"PARAMS", b"2", b"q", &at]);
+                            args.extend([&b"DIALECT"[..], b"2"]);
+                            c.bytes(&args)
+                        }
+                    };
+                    assert_eq!(found(reply), want, "{what}: {field}");
+                }
+                if asked.contains('x') {
+                    assert_eq!(c.cmd("FT.SEARCH i nosuch NOCONTENT"), "[:0]");
+                    let not = found(c.cmd("FT.SEARCH i -hello NOCONTENT DIALECT 2"));
+                    assert!(not.is_empty(), "{what}: {not:?}");
+                }
+            }
+        }
+    }
+}
+
 /// `PHONETIC` takes the four matchers there are, for `FT.CREATE` and
 /// `FT.ALTER`.
 #[test]
@@ -303,10 +439,34 @@ fn a_log_with_what_1_3_0_took_loads() {
         }
     }
     std::fs::write(dir.path().join("appendonly.aof"), log).unwrap();
-    let server = Server::start_in(dir, &["--aof"]);
+    let mut server = Server::start_in(dir, &["--aof"]);
     let mut c = server.conn();
-    assert_eq!(c.cmd("FT.SEARCH old hello NOCONTENT"), r#"[:1 "k"]"#);
-    assert_eq!(c.cmd("VCARD s"), ":2");
+    let holds = |server: &Server, when: &str| {
+        let mut c = server.conn();
+        let found = c.cmd("FT.SEARCH old hello NOCONTENT");
+        assert_eq!(found, r#"[:1 "k"]"#, "{when}");
+        assert_eq!(c.cmd("VCARD s"), ":2", "{when}");
+        assert_eq!(c.cmd("VEMB s a"), r#"["inf" "0"]"#, "{when}");
+    };
+    holds(&server, "from the log");
+    // A replica's full sync, and a snapshot, that hold it.
+    let port = server.port.to_string();
+    let replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+    let mut r = replica.conn();
+    for _ in 0..400 {
+        if r.cmd("INFO replication").contains("master_link_status:up") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    holds(&replica, "on a replica");
+    assert_eq!(c.cmd("SAVE"), "+OK");
+    server.restart(&[]);
+    holds(&server, "from the snapshot");
+    // The set is searched as any other once the element has gone.
+    let mut c = server.conn();
+    assert_eq!(c.cmd("VREM s a"), ":1");
+    assert_eq!(c.cmd("VSIM s VALUES 2 0 1"), r#"["b"]"#);
 }
 
 // ── Search: distances ─────────────────────────────────────────────────────────
@@ -672,6 +832,94 @@ fn acl_read_and_write_rules_of_one_pattern_add_up() {
     assert_eq!(c.cmd("AUTH u pw"), "+OK");
     assert_eq!(c.cmd("LMOVE k1 k2 LEFT RIGHT"), r#""x""#);
     assert!(c.cmd("INCR z1").starts_with("-NOPERM"));
+}
+
+const AFTER_ALL: &str = "Adding a pattern after the * pattern";
+
+/// A `~*` made of `%R~*` and `%W~*` takes the patterns given after it, the
+/// same two again included, as in Redis; one given as `~*` refuses them.
+#[test]
+fn acl_every_key_made_of_two_rules_takes_more_patterns() {
+    let server = Server::start(&[]);
+    let mut c = server.conn();
+    for (password, keys) in [("one", "~*"), ("two", "~*"), ("three", "~*")] {
+        let rules = format!("ACL SETUSER app on resetpass >{password} %R~* %W~* +@all");
+        assert_eq!(c.cmd(&rules), "+OK", "{password}");
+        assert!(
+            c.cmd("ACL GETUSER app")
+                .contains(&format!(r#""keys" "{keys}""#))
+        );
+        assert_eq!(server.conn().cmd(&format!("AUTH app {password}")), "+OK");
+    }
+    assert_eq!(c.cmd("ACL SETUSER app %R~foo ~bar"), "+OK");
+    assert!(
+        c.cmd("ACL GETUSER app")
+            .contains(r#""keys" "~* %R~foo ~bar""#)
+    );
+    // In a selector, and with the two apart.
+    let rules = "ACL SETUSER s reset %R~a %W~* ~b %R~* (%R~* %W~* %R~foo +get)";
+    assert_eq!(c.cmd(rules), "+OK");
+    let user = c.cmd("ACL GETUSER s");
+    assert!(user.contains(r#""keys" "%R~a ~* ~b""#), "{user}");
+    assert!(user.contains(r#""keys" "~* %R~foo""#), "{user}");
+    // An explicit `~*`, first or after the two.
+    for rules in [
+        "~* %R~foo",
+        "allkeys ~foo",
+        "~* %R~*",
+        "%R~* %W~* ~* ~foo",
+        "(~* %R~foo +get)",
+    ] {
+        let refused = c.cmd(&format!("ACL SETUSER e reset {rules}"));
+        assert!(refused.contains(AFTER_ALL), "{rules}: {refused}");
+    }
+}
+
+/// `ACL SAVE` and `CONFIG REWRITE` write such a user so that it is the same
+/// user after a restart; and users as 1.3.0 wrote them load.
+#[test]
+fn acl_every_key_made_of_two_rules_survives_a_restart() {
+    // What 1.3.0 writes of `%R~* %W~* %R~foo`, for a user and a selector.
+    const USERS: &str = "user default on nopass ~* &* +@all\n\
+        user app on nopass %R~* %W~* %R~foo resetchannels +@all \
+        (%R~* %W~* %R~foo resetchannels -@all +get)\n";
+    let again = |server: &Server, when: &str| {
+        let mut c = server.conn();
+        let user = c.cmd("ACL GETUSER app");
+        assert_eq!(
+            user.matches(r#""keys" "~* %R~foo""#).count(),
+            2,
+            "{when}: {user}"
+        );
+        for rules in ["%R~* %W~* +@all", "%R~foo", "(%R~* %W~* %R~foo +get)"] {
+            let set = c.cmd(&format!("ACL SETUSER app clearselectors {rules}"));
+            assert_eq!(set, "+OK", "{when}: {rules}");
+        }
+        assert_eq!(c.cmd("ACL DRYRUN app INCR k"), "+OK", "{when}");
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("users.acl"), USERS).unwrap();
+    let args = ["--aclfile", "users.acl"];
+    let mut server = Server::start_in(dir, &args);
+    again(&server, "the file of 1.3.0");
+    let mut c = server.conn();
+    assert_eq!(c.cmd("ACL SAVE"), "+OK");
+    let saved = std::fs::read_to_string(server.dir.path().join("users.acl")).unwrap();
+    assert_eq!(saved.matches("%R~* %W~* %R~foo").count(), 2, "{saved}");
+    assert_eq!(c.cmd("ACL LOAD"), "+OK");
+    again(&server, "after ACL LOAD");
+    server.restart(&args);
+    again(&server, "after a restart");
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("kividb.conf"), USERS).unwrap();
+    let args = ["--configfile", "kividb.conf"];
+    let mut server = Server::start_in(dir, &args);
+    again(&server, "the user lines of 1.3.0");
+    assert_eq!(server.conn().cmd("CONFIG REWRITE"), "+OK");
+    server.restart(&args);
+    again(&server, "after CONFIG REWRITE and a restart");
 }
 
 #[test]

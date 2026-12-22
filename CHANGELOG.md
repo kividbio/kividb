@@ -246,12 +246,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rather than `{}`, and under RESP3 either makes the reply a map, the scores
   doubles, which is what client libraries read from Redis. `VADD` refuses a
   vector with an infinite component (`ERR invalid vector specification`) into
-  a plain set, as into a `Q8` or `BIN` one: with such an element in it, `VSIM`
-  of a set finds nothing.
+  a plain set, as into a `Q8` or `BIN` one. No distance to such a vector is a
+  number, and a set that holds one can answer `VSIM` with an empty array;
+  `VREM` of the element puts that right. A replica, the AOF and a snapshot
+  still take one that is there already.
 - **Search: `SKIPINITIALSCAN`, `PHONETIC` and yielded distances.** An index
   of TEXT fields made with `SKIPINITIALSCAN` does not return the documents
   that were there before it, nor does `FT.TAGVALS` give their tags; the first
-  write to one, whichever fields it names, indexes the whole document.
+  write to one, whichever fields it names, indexes the whole document, and so
+  does an `FT.ALTER` without `SKIPINITIALSCAN`.
   `PHONETIC` takes `dm:en`, `dm:fr`, `dm:pt` and `dm:es` only. Every
   `VECTOR_RANGE` clause with a `$YIELD_DISTANCE_AS` yields its distance, under
   a `|` or a `~`, beside another and beside a `KNN` clause; one name for two
@@ -264,7 +267,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **ACL: `%R~p` and `%W~p` of one pattern make `~p`.** A user given both may
   run a command that reads and writes a key (`LMOVE`, `SMOVE`, `INCR`), and
   `ACL LIST` and `ACL GETUSER` show `~p`, as in Redis. Two different patterns
-  are still taken one at a time. `ACL DRYRUN` answers the number of arguments
+  are still taken one at a time. `%R~*` and `%W~*` make every key, and more
+  patterns may follow them; `ACL SAVE` and `CONFIG REWRITE` write the two
+  rules, so that a file reads back to the same user. `ACL DRYRUN` answers the number of arguments
   first.
 - **Replies of other commands, as in Redis.** `BF.RESERVE` over a key of
   another probabilistic type answers `WRONGTYPE`; `SLOWLOG GET` refuses a
