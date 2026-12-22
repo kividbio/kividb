@@ -98,8 +98,11 @@ mistake.
 **Replicate from Redis.** Start KiviDB with `--replicaof <redis-host>
 <redis-port>` (and `masterauth` if your Redis needs a password). A Valkey
 primary works the same way. It takes a
-full sync from the Redis primary, then follows its writes. When it has
-caught up, point the application at KiviDB and run `REPLICAOF NO ONE` on it.
+full sync from the Redis primary, then follows its writes. The primary makes
+a snapshot first, and KiviDB waits for it however long that takes: Redis and
+Valkey send a sign of life every second meanwhile, and `repl-timeout` counts
+from the last one. When it has caught up, point the application at KiviDB and
+run `REPLICAOF NO ONE` on it.
 This is the way to move with only a moment of downtime. Before you switch
 over, compare `DBSIZE` on both sides and spot-check a few keys of each type.
 
