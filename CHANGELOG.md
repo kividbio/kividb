@@ -196,6 +196,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the payload slowly but steadily is kept, however long the whole transfer
   lasts. A replica that closes its connection during the transfer is
   disconnected at once. Both I/O models.
+- **Time series: compaction rules kept as 1.1 kept them are linked on a
+  master.** A node that starts as a master on a `dump.kdb` or AOF base in
+  which rules sit on their source alone and no series names its source
+  gives each such compaction its source, as `TS.CREATERULE` gives it, with
+  writes held, and sends each link to its replicas and its AOF as
+  `TS.CREATERULE`. A node that starts as a replica links nothing on its own
+  and takes the links from its master; it links them itself when it is
+  promoted (`REPLICAOF NO ONE`, Sentinel, cluster failover). Data saved by
+  1.2 and 1.3 is read as it is.
 - **Time series: a promotion inside a transaction always ends.** A replica
   holding compaction rules as 1.1 kept them, promoted inside `MULTI`/`EXEC`
   (as Sentinel promotes), refuses writes until a thread of its own has
