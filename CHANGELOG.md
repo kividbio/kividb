@@ -2980,6 +2980,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`replica-announce-ip` takes effect.** KiviDB accepted the setting and
+  did not act on it: `INFO replication` and `ROLE` listed the replica by
+  the address it connected from, which Sentinel may not reach behind NAT or
+  port mapping. The replica now sends the address to its master when it
+  connects (`REPLCONF ip-address`), and is listed by it. A
+  `replica-announce-ip` already in a configuration file takes effect with
+  this version. After a `CONFIG SET`, the new address is sent when the
+  replica next connects. The master refuses an address of 256 bytes or
+  more, as Redis does, and one with a comma or a control character, which
+  Redis takes; the replica then replicates all the same, listed by the
+  address it connects from.
+
 - **`FT.AGGREGATE` with a `SORTBY` and no `GROUPBY` reports the rows that
   reached the sort as `total_results` (#1130).** `LIMIT` and `SORTBY ...
   MAX` choose the page and leave the total alone, as in Redis 8.10, so a

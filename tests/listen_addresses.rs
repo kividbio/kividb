@@ -522,8 +522,9 @@ fn replication_info(m: &mut Client, io: &str, listed: impl Fn(&str) -> bool) -> 
 /// A replica started with `replica-announce-ip` is listed by that address in
 /// its master's `INFO replication` and `ROLE`, as in Redis; one without it,
 /// by the address it connects from. So is one whose address the master
-/// refuses as too long: the replica syncs all the same. `CLIENT LIST` still
-/// shows each connection's own address.
+/// refuses, as too long or for a comma or a line break in it: the replica
+/// syncs and is sent writes all the same, and its line reads as any other.
+/// `CLIENT LIST` still shows each connection's own address.
 #[test]
 fn replica_announce_ip_is_reported_by_master() {
     let too_long = "a".repeat(256);
@@ -531,8 +532,13 @@ fn replica_announce_ip_is_reported_by_master() {
         let master = start(io, &[], v4);
         let announcing = start(io, &["--replica-announce-ip", "10.9.8.7"], v4);
         let plain = start(io, &[], v4);
-        let refused = start(io, &["--replica-announce-ip", &too_long], v4);
-        for replica in [&announcing, &plain, &refused] {
+        let refused = [
+            &too_long,
+            "10.9.8.7,port=1",
+            "10.9.8.7\r\nslave9:ip=10.9.8.7",
+        ]
+        .map(|ip| start(io, &["--replica-announce-ip", ip], v4));
+        for replica in [&announcing, &plain].into_iter().chain(&refused) {
             let mut r = Client::connect(v4(replica.port)).unwrap();
             assert_eq!(
                 r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()]),
@@ -540,24 +546,42 @@ fn replica_announce_ip_is_reported_by_master() {
             );
         }
         let mut m = Client::connect(v4(master.port)).unwrap();
-        let info = replication_info(&mut m, io, |info| info.matches("state=online").count() == 3);
+        let info = replication_info(&mut m, io, |info| info.matches("state=online").count() == 5);
         assert!(
             info.contains(&format!("ip=10.9.8.7,port={},", announcing.port)),
             "{io}: {info}"
         );
-        for replica in [&plain, &refused] {
+        for replica in [&plain].into_iter().chain(&refused) {
             assert!(
                 info.contains(&format!("ip=127.0.0.1,port={},", replica.port)),
                 "{io}: {info}"
             );
         }
-        assert!(
-            refused
-                .log()
-                .contains("The master refused REPLCONF ip-address"),
-            "{io}: {}",
-            refused.log()
-        );
+        let lines: Vec<&str> = info.lines().filter(|l| l.contains(":ip=")).collect();
+        assert_eq!(lines.len(), 5, "{io}: {info}");
+        for (n, line) in lines.iter().enumerate() {
+            let fields = line.strip_prefix(&format!("slave{n}:")).unwrap_or("");
+            let names: Vec<&str> = fields
+                .split(',')
+                .filter_map(|f| f.split_once('=').map(|(name, _)| name))
+                .collect();
+            assert_eq!(
+                names,
+                ["ip", "port", "state", "offset", "lag", "queued"],
+                "{io}: {info}"
+            );
+        }
+        for replica in &refused {
+            assert!(
+                replica
+                    .log()
+                    .contains("The master refused REPLCONF ip-address"),
+                "{io}: {}",
+                replica.log()
+            );
+        }
+        assert_eq!(m.cmd(&["SET", "k", "v"]), "+OK", "{io}");
+        assert_eq!(m.cmd(&["WAIT", "5", "10000"]), ":5", "{io}");
         let role = m.cmd(&["ROLE"]);
         assert!(
             role.contains(&format!("\n10.9.8.7\n{}\n", announcing.port)),
@@ -570,7 +594,7 @@ fn replica_announce_ip_is_reported_by_master() {
         let clients = m.cmd(&["CLIENT", "LIST", "TYPE", "replica"]);
         assert_eq!(
             clients.matches(" addr=127.0.0.1:").count(),
-            3,
+            5,
             "{io}: {clients}"
         );
         assert!(!clients.contains("10.9.8.7"), "{io}: {clients}");

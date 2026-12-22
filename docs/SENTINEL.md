@@ -111,7 +111,15 @@ Behind NAT or port mapping, set `replica-announce-ip` and
 `replica-announced-port` on each replica to the address and port the others
 reach it on. The replica sends them to its master when it connects; after a
 `CONFIG SET replica-announce-ip`, the master lists the new address once the
-replica reconnects, as in Redis.
+replica reconnects, as in Redis. An address with a comma or a control
+character in it is refused, which Redis does not do: the replica logs the
+refusal and replicates all the same, listed by the address it connects from.
+
+`replica-announced-port` (or `replica-announce-port`, Redis's name for it)
+is read only when the server starts. `CONFIG SET replica-announce-port`
+answers `OK` but does not change the port the replica announces, even when
+it reconnects. To change it, set it in the configuration file, or run
+`CONFIG REWRITE` after the `CONFIG SET`, and restart the replica.
 
 ## Clients
 

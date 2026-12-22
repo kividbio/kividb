@@ -886,6 +886,21 @@ impl ReplState {
             .collect()
     }
 
+    /// The replica links attached now, for [`links_of_replicas`].
+    pub fn replica_links(&self) -> Vec<LinkSeen> {
+        let ids = self.replica_node_ids.lock();
+        self.replica_peers
+            .lock()
+            .iter()
+            .map(|(id, ip, port)| LinkSeen {
+                id: *id,
+                ip: ip.clone(),
+                port: *port,
+                node_id: ids.get(id).cloned(),
+            })
+            .collect()
+    }
+
     /// On a thread that may block (off the runtime, holding no gate or
     /// lock): wait until each replica in `required` has a link to this
     /// master, online, that has acknowledged everything written before now,
@@ -907,19 +922,6 @@ impl ReplState {
         deadline: std::time::Instant,
     ) -> Result<(), ReplicaBehind> {
         let pause = || std::thread::sleep(std::time::Duration::from_millis(1));
-        let seen_links = || -> Vec<LinkSeen> {
-            let ids = self.replica_node_ids.lock();
-            self.replica_peers
-                .lock()
-                .iter()
-                .map(|(id, ip, port)| LinkSeen {
-                    id: *id,
-                    ip: ip.clone(),
-                    port: *port,
-                    node_id: ids.get(id).cloned(),
-                })
-                .collect()
-        };
         let attached_from = |links: &[LinkSeen]| {
             links
                 .iter()
@@ -944,7 +946,7 @@ impl ReplState {
                         return Err(ReplicaBehind {
                             index: 0,
                             linked: None,
-                            attached_from: attached_from(&seen_links()),
+                            attached_from: attached_from(&self.replica_links()),
                         });
                     }
                     pause();
@@ -955,7 +957,7 @@ impl ReplState {
         let mut targets: std::collections::HashMap<u64, (Arc<ReplicaProgress>, u64)> =
             std::collections::HashMap::new();
         loop {
-            let mut links = seen_links();
+            let mut links = self.replica_links();
             {
                 let live = self.replica_progress.lock();
                 targets.retain(|id, _| live.contains_key(id));
@@ -985,7 +987,7 @@ impl ReplState {
                 return Err(ReplicaBehind {
                     index,
                     linked: Some(!of[index].ids.is_empty()),
-                    attached_from: attached_from(&seen_links()),
+                    attached_from: attached_from(&self.replica_links()),
                 });
             }
             pause();

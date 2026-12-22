@@ -6403,7 +6403,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             //                REPLCONF capa psync2
             //                REPLCONF ACK <offset>  (periodic heartbeat)
             // We accept all subcommands and respond OK, except an
-            // `ip-address` too long for Redis. ACKs are read off the
+            // `ip-address` too long or not fit for `INFO`. ACKs are read off the
             // replica link itself once the connection has been handed over.
             // A replica in its handshake from here on: `timeout` leaves it
             // alone (`ClientRegistry::close_idle`).
@@ -6431,6 +6431,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         )));
                     }
                     let ip = String::from_utf8_lossy(ip).into_owned();
+                    // Redis takes these, but they would break the `slaveN` line of `INFO`.
+                    if ip.contains(|c: char| c == ',' || c.is_control()) {
+                        return Some(resp_error(
+                            "ERR REPLCONF ip-address provided by replica instance contains a \
+                             comma or a control character",
+                        ));
+                    }
                     ctx.client_registry.update(ctx.client_id, |info| {
                         info.replica_ip_address = ip;
                     });

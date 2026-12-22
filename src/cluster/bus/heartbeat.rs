@@ -17,6 +17,7 @@ use crate::cluster::bus::BusMessage;
 use crate::cluster::bus::dialer;
 use crate::cluster::node::{NodeFlags, NodeId, node_id_str};
 use crate::cpus::BuilderExt as _;
+use crate::replication::{ReplState, ReplicaWanted, links_of_replicas};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -939,6 +940,22 @@ pub const MANUAL_FAILOVER_TIMEOUT: Duration = Duration::from_secs(5);
 /// until it knows: see `ClusterState::hold_writes_until_confirmed`.
 const MANUAL_FAILOVER_PAUSE: Duration = Duration::from_secs(10);
 
+/// The newest link of `replica_id`, matched as [`links_of_replicas`] does.
+fn link_of_replica(
+    repl_state: &ReplState,
+    replica_id: &NodeId,
+    ip: String,
+    port: u16,
+) -> Option<u64> {
+    let wanted = ReplicaWanted {
+        node_id: node_id_str(replica_id).to_string(),
+        ips: vec![ip],
+        ports: vec![port],
+    };
+    let found = links_of_replicas(&[wanted], &repl_state.replica_links());
+    found[0].ids.iter().copied().max()
+}
+
 /// The master's side of `CLUSTER FAILOVER`: stop accepting writes, and tell
 /// the replica how far it has to read to have everything.
 ///
@@ -1001,21 +1018,9 @@ pub(crate) async fn answer_mfstart(
         let _ = barrier_rx.await;
     }
 
-    // Find this replica's replication link. The master lists a replica by the
-    // IP its connection came from and the port it announced; the cluster
-    // knows it by the address it advertises. Those agree on the port, and
-    // usually on the IP — but not behind NAT or an announce address, so an
-    // exact match is preferred and a port match accepted.
-    let target = {
-        let peers: Vec<(u64, String, u16)> = repl_state.replica_peers.lock().clone();
-        let progress = repl_state.replica_progress.lock();
-        let same_port = || peers.iter().filter(|(_, _, port)| *port == replica_addr.1);
-        same_port()
-            .find(|(_, ip, _)| *ip == replica_addr.0)
-            .or_else(|| same_port().next())
-            .and_then(|(id, _, _)| progress.get(id))
-            .map(|p| p.base + p.sent.load(Ordering::Relaxed))
-    };
+    let target = link_of_replica(repl_state, &replica_id, replica_addr.0, replica_addr.1)
+        .and_then(|link| repl_state.replica(link))
+        .map(|p| p.base + p.sent.load(Ordering::Relaxed));
     let Some(target_offset) = target else {
         // The replica is not attached; there is nothing to hand over.
         if !already_held {
@@ -1331,8 +1336,10 @@ fn now_ms_local() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, data_too_old, stand_refusal, still_owner};
-    use crate::cluster::node::{NODE_ID_ZERO, NodeId};
+    use super::{Answer, data_too_old, link_of_replica, stand_refusal, still_owner};
+    use crate::cluster::node::{NODE_ID_ZERO, NodeId, node_id_str};
+    use crate::replication::{HubMsg, ReplState, start_hub};
+    use std::sync::Arc;
 
     fn id(n: u8) -> NodeId {
         let mut id = NODE_ID_ZERO;
@@ -1437,5 +1444,63 @@ mod tests {
         assert!(stand_refusal(false, 0, now, timeout, ping, 10).is_some());
         // Factor 0 lets such a replica stand, as in Redis.
         assert_eq!(stand_refusal(false, 0, now, timeout, ping, 0), None);
+    }
+
+    fn attach(state: &ReplState, link: u64, node: Option<u8>, ip: &str) {
+        state.note_replica_node_id(link, node.map(|n| node_id_str(&id(n)).to_string()));
+        state.register_replica(link, ip.to_string(), 7001, 0);
+    }
+
+    fn link_of(state: &ReplState, node: u8) -> Option<u64> {
+        link_of_replica(state, &id(node), format!("10.0.0.{node}"), 7001)
+    }
+
+    #[tokio::test]
+    async fn a_manual_failover_finds_a_replicas_link_by_its_node_id() {
+        for order in [[11, 12], [12, 11]] {
+            let state = Arc::new(ReplState::new_master());
+            let hub = start_hub(Arc::clone(&state));
+            for link in order {
+                match link {
+                    11 => attach(&state, 11, Some(1), "203.0.113.1"),
+                    _ => attach(&state, 12, Some(2), "10.0.0.1"),
+                }
+            }
+            assert_eq!(link_of(&state, 1), Some(11), "{order:?}");
+            assert_eq!(link_of(&state, 2), Some(12), "{order:?}");
+            assert_eq!(link_of(&state, 3), None, "{order:?}");
+
+            hub.send(HubMsg::Deregister(11)).unwrap();
+            let (done, settled) = tokio::sync::oneshot::channel();
+            hub.send(HubMsg::Barrier(done)).unwrap();
+            settled.await.unwrap();
+            assert_eq!(link_of(&state, 1), None, "{order:?}");
+            assert_eq!(link_of(&state, 2), Some(12), "{order:?}");
+        }
+        // A reconnected replica reads only its newest link, whichever registered first.
+        let state = ReplState::new_master();
+        attach(&state, 22, Some(1), "203.0.113.1");
+        attach(&state, 21, Some(1), "203.0.113.1");
+        assert_eq!(link_of(&state, 1), Some(22));
+    }
+
+    #[test]
+    fn a_manual_failover_finds_a_link_without_a_node_id_by_its_address() {
+        let state = ReplState::new_master();
+        assert_eq!(link_of(&state, 1), None);
+        attach(&state, 11, Some(3), "10.0.0.1");
+        attach(&state, 12, None, "10.0.0.2");
+        attach(&state, 13, None, "10.0.0.1");
+        assert_eq!(link_of(&state, 1), Some(13));
+        assert_eq!(link_of(&state, 2), Some(12));
+
+        let state = ReplState::new_master();
+        attach(&state, 11, Some(3), "10.0.0.1");
+        attach(&state, 12, None, "172.16.0.7");
+        assert_eq!(link_of(&state, 1), Some(12));
+        assert_eq!(
+            link_of_replica(&state, &id(1), "10.0.0.1".into(), 7002),
+            None
+        );
     }
 }
