@@ -570,7 +570,9 @@ fn aof_preamble_takes_yes_and_no_and_true_and_false() {
         ("true", "yes"),
     ] {
         let conf = ["--configfile", "kividb.conf"];
-        let flag = Server::start(&[conf[0], conf[1], "--aof-preamble", given]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kividb.conf"), "").unwrap();
+        let flag = Server::start_in(dir, &[conf[0], conf[1], "--aof-preamble", given]);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("kividb.conf"),
