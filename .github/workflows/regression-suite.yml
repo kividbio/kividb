@@ -12,8 +12,12 @@ name: Regression suite
 # size baseline.json was recorded on (a gate against recorded values is
 # meaningful only on that size; run-all.sh marks a run on another size INVALID),
 # and, with `big` (the default), a second one, a Standard_D8s_v5, for the
-# suites that declare Suite(..., min_cpus=8) (`run-all.sh --min-cpus-only`;
-# on the D4s_v5 they are not run). The release gate needs both runs.
+# suites that declare Suite(..., min_cpus=N) (on the D4s_v5 they are not run).
+# Their measured times add up to about 6.7 hours with the setup, more than one
+# job may take (355 minutes), so they run on TWO Standard_D8s_v5 machines, each
+# with half of the suites (`run-all.sh --only <numbers>`, results <label>-a-d8s_v5
+# and <label>-b-d8s_v5; the release gate counts `--only` runs of such suites on
+# a machine that big). The release gate needs all the runs.
 #
 # Azure parts are the vector benchmark's: OIDC sign-in (azure/login with the
 # repository variables, no stored Azure secret), the kividb-benchmark resource
@@ -40,7 +44,7 @@ on:
         type: boolean
         default: true
       big:
-        description: "Also the suites that need 8 CPUs (min_cpus), on a second machine, a Standard_D8s_v5 (results <label> with -d8s_v5). The release gate requires them."
+        description: "Also the suites that need more CPUs (min_cpus), on two more machines, Standard_D8s_v5, half of the suites each (results <label>-a-d8s_v5 and <label>-b-d8s_v5). The release gate requires them."
         type: boolean
         default: true
       image:
@@ -81,6 +85,8 @@ jobs:
     outputs:
       big: ${{ steps.plan.outputs.big }}
       machines: ${{ steps.plan.outputs.machines }}
+      only_big: ${{ steps.plan.outputs.only_big }}
+      only_big2: ${{ steps.plan.outputs.only_big2 }}
     steps:
       - uses: actions/checkout@v4
       - name: Does any suite need more CPUs?
@@ -99,7 +105,16 @@ jobs:
             echo "No suite declares min_cpus: no Standard_D8s_v5 is made."
           fi
           echo "big=$big" >> "$GITHUB_OUTPUT"
-          if [[ "$big" == true ]]; then echo 'machines=["small","big"]'; else echo 'machines=["small"]'; fi >> "$GITHUB_OUTPUT"
+          if [[ "$big" == true ]]; then echo 'machines=["small","big","big2"]'; else echo 'machines=["small"]'; fi >> "$GITHUB_OUTPUT"
+          # The suites of the two big machines: the declared suites in order of
+          # their numbers, the first half and the rest (`--only` takes the numbers).
+          nums=()
+          for f in $declared; do b="$(basename "$f")"; nums+=("${b%%-*}"); done
+          n=${#nums[@]}
+          half=$(( (n + 1) / 2 ))
+          join() { local IFS=,; echo "$*"; }
+          echo "only_big=$(join "${nums[@]:0:half}")" >> "$GITHUB_OUTPUT"
+          echo "only_big2=$(join "${nums[@]:half}")" >> "$GITHUB_OUTPUT"
           echo "suites that declare min_cpus: ${declared:-none}"
 
   # ── The machine (Azure, infra/benchmark-azure) ─────────────────────────────
@@ -240,12 +255,82 @@ jobs:
           echo "::error::SSH never came up on $HOST"
           exit 1
 
+  # The third machine, the second for the suites that need more CPUs (the
+  # same as create_big; its RUN_ID ends in -big2).
+  create_big2:
+    # Its secrets live in the `benchmark` environment, which only runs from
+    # master may use.
+    environment: benchmark
+    needs: plan
+    if: needs.plan.outputs.big == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Only this job signs in to Azure (and the destroy job below).
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      host: ${{ steps.create.outputs.server_public_ip }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Write SSH private key and derive its public half
+        id: ssh
+        env:
+          BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BENCHMARK_SSH_PRIVATE_KEY" ]]; then
+            echo "::error::secrets.BENCHMARK_SSH_PRIVATE_KEY is not set."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$BENCHMARK_SSH_PRIVATE_KEY" > "$SSH_KEY_PATH"
+          chmod 600 "$SSH_KEY_PATH"
+          echo "public_key=$(ssh-keygen -y -f "$SSH_KEY_PATH")" >> "$GITHUB_OUTPUT"
+
+      - name: Create the machine
+        id: create
+        env:
+          # The attempt number keeps a re-run's machine apart from what an
+          # earlier attempt may have left; destroy clears every attempt.
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-big2
+          SSH_PUBLIC_KEY: ${{ steps.ssh.outputs.public_key }}
+          LOCATION: ${{ inputs.location }}
+          SERVER_SIZE: ${{ env.BIG_VM_SIZE }}
+          IMAGE: ${{ inputs.image }}
+          CREATE_CLIENT: "false"
+          BOOTSTRAP: "false"
+          USE_PROXIMITY_GROUP: "false"
+        run: bash infra/benchmark-azure/create.sh
+
+      - name: Wait for SSH
+        env:
+          HOST: ${{ steps.create.outputs.server_public_ip }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            if ssh -i "$SSH_KEY_PATH" -o StrictHostKeyChecking=no -o ConnectTimeout=5 \
+                 ubuntu@"$HOST" 'echo ready' 2>/dev/null; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::SSH never came up on $HOST"
+          exit 1
+
   # ── Build the candidate on it and run the suite ────────────────────────────
   run:
     # Its secrets live in the `benchmark` environment, which only runs from
     # master may use.
     environment: benchmark
-    needs: [plan, create, create_big]
+    needs: [plan, create, create_big, create_big2]
     # The legs are independent: the D4s_v5 run goes ahead whether or not the
     # D8s_v5 could be made (its leg then fails, saying so).
     if: always() && needs.plan.result == 'success' && needs.create.result == 'success'
@@ -254,19 +339,21 @@ jobs:
       matrix:
         machine: ${{ fromJSON(needs.plan.outputs.machines) }}
     runs-on: ubuntu-latest
-    # Two builds (default and lua,tls; fat LTO on 4 vCPUs, about 25 minutes) + the suites:
-    # the D4s_v5 leg's 42 suites take about 3.5 hours with `full` (the callgrind suite 60 19
-    # minutes, the eviction soak 61 26), the D8s_v5 leg's 20 about 5 hours: the longest a
-    # GitHub-hosted job may run is 360 minutes.
+    # Setup and two builds (default and lua,tls; fat LTO, about 20 minutes on 4 vCPUs) + the suites.
+    # Measured run times (results/*/env.json, medians): the D4s_v5 leg's suites add up to
+    # about 3.5 hours, with the setup (and the datasets and modules the suites need, which
+    # the old runs lacked) about 4 to 4.5 hours; the suites that declare min_cpus add up
+    # to about 6 hours, so they are split over two D8s_v5 machines, about 3 and 3.5 hours
+    # each with the setup. The longest a GitHub-hosted job may run is 360 minutes.
     timeout-minutes: 355
     env:
-      HOST: ${{ matrix.machine == 'big' && needs.create_big.outputs.host || needs.create.outputs.host }}
+      HOST: ${{ matrix.machine == 'big' && needs.create_big.outputs.host || matrix.machine == 'big2' && needs.create_big2.outputs.host || needs.create.outputs.host }}
       SSH_OPTS: -o StrictHostKeyChecking=no -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=10
     steps:
       - name: The machine of this leg
-        if: matrix.machine == 'big' && needs.create_big.result != 'success'
+        if: (matrix.machine == 'big' && needs.create_big.result != 'success') || (matrix.machine == 'big2' && needs.create_big2.result != 'success')
         run: |
-          echo "::error::The Standard_D8s_v5 for the min_cpus suites could not be made (create_big: ${{ needs.create_big.result }}): the release gate needs its run."
+          echo "::error::A Standard_D8s_v5 for the min_cpus suites could not be made (create_big: ${{ needs.create_big.result }}, create_big2: ${{ needs.create_big2.result }}): the release gate needs its run."
           exit 1
 
       # The candidate: what is built and measured.
@@ -304,6 +391,8 @@ jobs:
           INPUT_SUITE: ${{ inputs.suite }}
           INPUT_FULL: ${{ inputs.full }}
           MACHINE: ${{ matrix.machine }}
+          ONLY_BIG: ${{ needs.plan.outputs.only_big }}
+          ONLY_BIG2: ${{ needs.plan.outputs.only_big2 }}
         run: |
           set -euo pipefail
           commit="$(git -C cand rev-parse HEAD)"
@@ -313,11 +402,16 @@ jobs:
           fi
           [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::label may hold letters, digits, . _ - only"; exit 1; }
           min_only=0
+          only="$INPUT_ONLY"
           if [[ "$MACHINE" == big ]]; then
-            # The suites that declare min_cpus, on the Standard_D8s_v5.
-            label="${label%-d4s_v5}-d8s_v5"
-            min_only=1
+            # Half of the suites that declare min_cpus, on a Standard_D8s_v5.
+            label="${label%-d4s_v5}-a-d8s_v5"
+            only="$ONLY_BIG"
+          elif [[ "$MACHINE" == big2 ]]; then
+            label="${label%-d4s_v5}-b-d8s_v5"
+            only="$ONLY_BIG2"
           fi
+          [[ "$only" =~ ^[0-9a-z,-]*$ ]] || { echo "::error::only may hold digits, letters, - and commas only"; exit 1; }
           [[ "$INPUT_ONLY" =~ ^[0-9a-z,-]*$ ]] || { echo "::error::only may hold digits, letters, - and commas only"; exit 1; }
           [[ "$INPUT_SUITE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::suite must look like 1.3.0"; exit 1; }
           dir="benchmarks/$INPUT_SUITE/regressions"
@@ -329,8 +423,9 @@ jobs:
             echo "dir=$dir"
             echo "full=$full"
             echo "min_only=$min_only"
+            echo "only=$only"
           } >> "$GITHUB_OUTPUT"
-          echo "Candidate $INPUT_REF is commit $commit; label $label; suite $dir; FULL=$full; only='$INPUT_ONLY'"
+          echo "Candidate $INPUT_REF is commit $commit; label $label; suite $dir; FULL=$full; only='$only'"
 
       - name: Ship the candidate and the suite
         env:
@@ -360,7 +455,7 @@ jobs:
           LABEL: ${{ steps.what.outputs.label }}
           COMMIT: ${{ steps.what.outputs.commit }}
           FULL: ${{ steps.what.outputs.full }}
-          ONLY: ${{ matrix.machine != 'big' && inputs.only || '' }}
+          ONLY: ${{ steps.what.outputs.only }}
           MIN_ONLY: ${{ steps.what.outputs.min_only }}
         run: |
           set -uo pipefail
@@ -434,7 +529,7 @@ jobs:
 
   # ── Delete the machine, whatever happened ───────────────────────────────────
   destroy:
-    needs: [plan, create, create_big, run]
+    needs: [plan, create, create_big, create_big2, run]
     if: always()
     uses: ./.github/workflows/_benchmark-destroy.yml
     secrets: inherit

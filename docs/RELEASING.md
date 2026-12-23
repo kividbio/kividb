@@ -33,10 +33,14 @@ seconds and nothing is built or published.
    artifact and deletes the machine whatever happens. It fails when
    `run-all.sh` exits non-zero. It takes two release builds on 4 vCPUs (fat LTO, several minutes each) plus 13 to
    21 minutes of measuring. With `big` (leave it ticked, the default) it also
-   makes a `Standard_D8s_v5`, the same way, for the suites that declare
-   `min_cpus=8` (`run-all.sh --min-cpus-only`, results `<label>` ending in
-   `-d8s_v5`): on the D4s_v5 those are not run, and the gate needs their run
-   from a machine that big.
+   makes two `Standard_D8s_v5`, the same way, for the suites that declare
+   `min_cpus` (`run-all.sh --only`, half of the suites each: results
+   `<label>-a-d8s_v5` and `<label>-b-d8s_v5`; one machine would need more
+   than the 355 minutes a job may take): on the D4s_v5 those are not run, and
+   the gate needs their runs from machines that big. Each machine installs
+   what the suites need before it builds (Garnet, the Redis modules, the open-file limit, the
+   tools) and stops within minutes, with a list, when one is absent
+   (`scripts/ci/regression-suite-vm.sh`).
 3. Read `summary.md`. The verdict must be `ok`:
    - `REGRESSED`: a gate failed. Either fix the cause (and tag a new build),
      or, for an intended change, explain it in the release PR and re-record
