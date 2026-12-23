@@ -118,7 +118,7 @@ free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
 [ "$free_gb" -ge 50 ] || missing+=("50 GB free on the disk of $HOME (${free_gb} GB)")
 # The datasets of 26-vector-sets-ann are fetched by the suite (SHA-256 checked there): the hosts must answer.
 for u in https://ann-benchmarks.com/glove-100-angular.hdf5 https://s3.amazonaws.com/benchmarks.redislabs/vecsim/laion400m/laion-img-emb-768-1M-cosine.hdf5; do
-  curl -fsSIL -m 30 -o /dev/null "$u" || missing+=("network access to $u")
+  curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || missing+=("network access to $u")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "The regression suite cannot run on this machine. Missing:"
