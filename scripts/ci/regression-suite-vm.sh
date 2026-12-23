@@ -120,14 +120,20 @@ free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
 # answer, when that suite is to run (REGRESS_SKIP_DATASET_CHECK=1 skips the check).
 # Same revision as benchmarks/*/regressions/lib/f32data.py.
 cohere_url=https://huggingface.co/datasets/YoKONCy/Cohere-1M-wikipedia-768d/resolve/25ad59fd88a30aec3370cbc4c46dcbfc1e19591f/cohere_test.f32
-case ",${ONLY:-26}," in
-  *,26,* | *,26-vector-sets-ann,* | *,44,* | *,44-vector-sets-hnsw,*)
-    if [ "${REGRESS_SKIP_DATASET_CHECK:-0}" != 1 ]; then
-      for u in https://ann-benchmarks.com/glove-100-angular.hdf5 "$cohere_url"; do
-        curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || unmet+=("dataset host of suites 26 and 44 does not answer: $u")
-      done
-    fi ;;
-esac
+# run-all.sh's own rule for --only: an entry w selects suite N when N is w, w-*, or w.py (no entry: every suite).
+suite_selected() {
+  local name=$1 w
+  [ -z "${ONLY:-}" ] && return 0
+  for w in ${ONLY//,/ }; do
+    case $name in "$w" | "$w"-* | "$w".py) return 0 ;; esac
+  done
+  return 1
+}
+if [ "${REGRESS_SKIP_DATASET_CHECK:-0}" != 1 ] && { suite_selected 26-vector-sets-ann || suite_selected 44-vector-sets-hnsw; }; then
+  for u in https://ann-benchmarks.com/glove-100-angular.hdf5 "$cohere_url"; do
+    curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || unmet+=("dataset host of suites 26 and 44 does not answer: $u")
+  done
+fi
 if [ "${#unmet[@]}" -gt 0 ]; then
   echo "The suite cannot run on this machine. Not met:"
   printf '  - %s\n' "${unmet[@]}"

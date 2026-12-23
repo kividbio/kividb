@@ -31,12 +31,15 @@ seconds and nothing is built or published.
    candidate on it (the default build and the `lua,tls` build that suite 25's
    scripts need, as `--candidate-full`), runs `run-all.sh`, uploads `results/<label>/` as an
    artifact and deletes the machine whatever happens. It fails when
-   `run-all.sh` exits non-zero. It takes two release builds on 4 vCPUs (fat LTO, several minutes each) plus 13 to
-   21 minutes of measuring. With `big` (leave it ticked, the default) it also
+   `run-all.sh` exits non-zero. Setup (packages, Redis, the two release builds
+   on 4 vCPUs) takes about 20 minutes, the measuring about 3.5 hours on the
+   D4s_v5 (the suites' own run times add up to 208 minutes; the eviction soak 61
+   alone takes 23, the callgrind suite 60 19), so the job runs about 4 hours. With `big` (leave it ticked, the default) it also
    makes two `Standard_D8s_v5`, the same way, for the suites that declare
    `min_cpus` (`run-all.sh --only`, half of the suites each: results
    `<label>-a-d8s_v5` and `<label>-b-d8s_v5`; one machine would need more
-   than the 355 minutes a job may take): on the D4s_v5 those are not run, and
+   than the 355 minutes a job may take; their run times add up to 166 and 198
+   minutes, plus the setup): on the D4s_v5 those are not run, and
    the gate needs their runs from machines that big. Each machine installs
    what the suites need before it builds (Garnet, the Redis modules, the open-file limit, the
    tools) and stops within minutes, with a list, when one is absent
