@@ -1421,6 +1421,21 @@ connections; RSS a vector 13,951 bytes (it has no `used_memory`); on glove100
 vector. It needs the .NET 10 runtime (`DOTNET_ROOT`; the tarball is
 framework-dependent).
 
+### Suite 44 on Cohere's embeddings
+
+`cohere768_100k` and `cohere768_100k_noquant` replace the LAION configurations
+(same dataset as suite 26). Recorded 2026-12-23 on a `Standard_D8s_v5`
+(`--only 44 --record`, `FULL=1`, v1.3.0's release tarballs as the candidate,
+`results/v1.3.0-cohere768-44-record-d8s_v5`, 2,042 s; only these two
+configurations' values were taken into `baseline.json`), and rerun once against
+them: every gate passed (`results/v1.3.0-cohere768-44-judge-d8s_v5`, 2,021 s,
+host speed 1.00x). At the defaults, `Q8`: `VADD` 11,269 a second (Redis 1,592,
+v1.2.2 148,365), 1,253 bytes a vector (Redis 1,525), recall@10 0.947 (Redis
+0.939), `VSIM` 2,259 / 9,692 / 10,842 a second at 1 / 8 / 50 connections (Redis
+1,299 / 5,601 / 6,205). `NOQUANT`: 4,328 `VADD` a second (Redis 838), 3,564
+bytes a vector (Redis 3,829), recall@10 0.983 (Redis 0.973), `VSIM` 1,073 /
+4,449 / 5,026 (Redis 969 / 3,981 / 4,346).
+
 ## Recorded run, suite 29
 
 Run 2026-11-19 on an Azure Standard_D8s_v5 (Xeon Platinum 8370C) held to
