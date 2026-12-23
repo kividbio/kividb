@@ -11,12 +11,15 @@ Data (downloaded once into $VSET_DATASETS, default $REGRESS_CACHE/datasets,
 SHA-256 checked):
 
   glove100  glove-100-angular (ann-benchmarks), 100 dimensions, cosine
-  laion768  laion-img-emb-768-1M-cosine (redis/vector-db-benchmark), 768
-            dimensions, cosine
+  cohere768 Cohere-1M-wikipedia-768d (Hugging Face, YoKONCy/..., Apache-2.0, fixed
+            revision): 1,000,000 embeddings of Wikipedia passages (Cohere's
+            multilingual-22-12 model), 768 dimensions, cosine; the first
+            100,000 are fetched with a range request (307 MB), all of them
+            only with VSET_1M=1 (3.07 GB); see lib/f32data.py
 
 Configurations: the first 100,000 vectors of each (`glove100_100k`,
-`laion768_100k`), and the first 1,000,000 with VSET_1M=1 (`glove100_1m`,
-`laion768_1m`; not with FULL=1: Redis loads them at under 1,000 VADD/s, and
+`cohere768_100k`), and the first 1,000,000 with VSET_1M=1 (`glove100_1m`,
+`cohere768_1m`; not with FULL=1: Redis loads them at under 1,000 VADD/s, and
 Garnet runs in the same window, so they need SUITE_TIMEOUT=7200). Queries: the first 500 of
 the dataset's test vectors. Ground truth: the exact top 10 by cosine over the
 vectors loaded (not the dataset's own, which is over all of them), computed
@@ -100,20 +103,13 @@ DATASETS = {
         "url": "https://ann-benchmarks.com/glove-100-angular.hdf5",
         "sha256": "544af1d5e84e112cd4749571dcfd8ca109818a572f850af75a3a09e093a953c4",
     },
-    "laion768": {
-        "file": "laion-img-emb-768-1M-cosine.hdf5",
-        # Path-style: the bucket's name has a dot, which the virtual-host
-        # name's certificate does not cover.
-        "url": "https://s3.amazonaws.com/benchmarks.redislabs/vecsim/laion400m/laion-img-emb-768-1M-cosine.hdf5",
-        "sha256": "86376b43c51bbdd484b6ab58365e34d9ee7568d0b94af98ee37535e1585ba753",
-    },
 }
 # name: (dataset, vectors, VSET_1M=1 only)
 CONFIGS = {
     "glove100_100k": ("glove100", 100_000, False),
-    "laion768_100k": ("laion768", 100_000, False),
+    "cohere768_100k": ("cohere768", 100_000, False),
     "glove100_1m": ("glove100", 1_000_000, True),
-    "laion768_1m": ("laion768", 1_000_000, True),
+    "cohere768_1m": ("cohere768", 1_000_000, True),
 }
 K = 10
 TARGET = 0.95
@@ -177,14 +173,18 @@ def fetch(name):
 
 def load_data(name, n):
     """(vectors, queries, exact top-K ids of each query among the vectors)."""
-    import h5py
     import numpy as np
-    path = fetch(name)
-    with h5py.File(path, "r") as f:
-        if f["train"].shape[0] < n:
-            raise RuntimeError("%s holds %d vectors, not %d" % (path, f["train"].shape[0], n))
-        data = np.ascontiguousarray(f["train"][:n], dtype="<f4")
-        queries = np.ascontiguousarray(f["test"][:NQ], dtype="<f4")
+    if name == "cohere768":
+        import f32data
+        path, data, queries = f32data.load(dataset_dir(), n, NQ)
+    else:
+        import h5py
+        path = fetch(name)
+        with h5py.File(path, "r") as f:
+            if f["train"].shape[0] < n:
+                raise RuntimeError("%s holds %d vectors, not %d" % (path, f["train"].shape[0], n))
+            data = np.ascontiguousarray(f["train"][:n], dtype="<f4")
+            queries = np.ascontiguousarray(f["test"][:NQ], dtype="<f4")
     cache = "%s.n%d.q%d.top%d.npy" % (path, n, NQ, K)
     if os.path.exists(cache):
         return data, queries, np.load(cache)

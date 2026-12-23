@@ -8,8 +8,8 @@
 # the harnesses suites run next to it: benchmarks/1.3.0/vector-sets,
 # benchmarks/redisvl-compat).
 # Settings (environment): SUITE_DIR (path of the suite in harness.tar), LABEL,
-# CAND_COMMIT, ONLY (comma list, optional), FULL (1 for the long configurations),
-# MIN_CPUS_ONLY (1: only the suites that declare min_cpus, `run-all.sh
+# CAND_COMMIT, CAND_TAG (optional: a release tag such as v1.3.0 used as the candidate, no build; cand.tar is then not read), ONLY (comma list, optional), FULL (1 for the long configurations),
+# RECORD (1: `run-all.sh --record`, to write the baseline), MIN_CPUS_ONLY (1: only the suites that declare min_cpus, `run-all.sh
 # --min-cpus-only`, on the workflow's second machine, a Standard_D8s_v5).
 # What the suites need and the image does not have is installed here, every
 # download pinned by SHA-256 or image digest, and checked before the long build
@@ -118,11 +118,13 @@ free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
 [ "$free_gb" -ge 50 ] || unmet+=("50 GB free on the disk of $HOME (${free_gb} GB)")
 # The datasets of 26-vector-sets-ann are fetched by the suite (SHA-256 checked there): the hosts must
 # answer, when that suite is to run (REGRESS_SKIP_DATASET_CHECK=1 skips the check).
+# Same revision as benchmarks/*/regressions/lib/f32data.py.
+cohere_url=https://huggingface.co/datasets/YoKONCy/Cohere-1M-wikipedia-768d/resolve/25ad59fd88a30aec3370cbc4c46dcbfc1e19591f/cohere_test.f32
 case ",${ONLY:-26}," in
-  *,26,* | *,26-vector-sets-ann,*)
+  *,26,* | *,26-vector-sets-ann,* | *,44,* | *,44-vector-sets-hnsw,*)
     if [ "${REGRESS_SKIP_DATASET_CHECK:-0}" != 1 ]; then
-      for u in https://ann-benchmarks.com/glove-100-angular.hdf5 https://s3.amazonaws.com/benchmarks.redislabs/vecsim/laion400m/laion-img-emb-768-1M-cosine.hdf5; do
-        curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || unmet+=("dataset of 26-vector-sets-ann: $u does not answer")
+      for u in https://ann-benchmarks.com/glove-100-angular.hdf5 "$cohere_url"; do
+        curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || unmet+=("dataset host of suites 26 and 44 does not answer: $u")
       done
     fi ;;
 esac
@@ -137,7 +139,7 @@ echo "ok: modules $(basename "$REGRESS_REDISBLOOM_SO") $(basename "$REGRESS_REDI
 echo "=== unpack"
 rm -rf cand harness
 mkdir cand harness
-tar -xf cand.tar -C cand
+[ -n "${CAND_TAG:-}" ] || tar -xf cand.tar -C cand
 tar -xf harness.tar -C harness
 HERE=$HOME/harness/$SUITE_DIR
 [ -x "$HERE/run-all.sh" ] || chmod +x "$HERE/run-all.sh"
@@ -152,6 +154,10 @@ export REDIS_SERVER=$REDIS_BIN
 # compare.py accepts it because its source tarball matched the pin.
 echo "redis-server: $REDIS_BIN sha256 $(sha256sum "$REDIS_BIN" | cut -d' ' -f1)"
 
+if [ -n "${CAND_TAG:-}" ]; then
+  # The candidate is a published release (its tarballs, SHA-256 checked by run-all.sh): nothing to build.
+  CAND_BIN=$CAND_TAG CAND_FULL_BIN=$CAND_TAG
+else
 echo "=== rust"
 if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
   curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none || exit 1
@@ -171,11 +177,13 @@ CAND_BIN=$HOME/cand/target/release/kividb
 CAND_FULL_BIN=$HOME/cand/target-full/release/kividb
 [ -x "$CAND_FULL_BIN" ] || { echo "no $CAND_FULL_BIN"; exit 1; }
 "$CAND_FULL_BIN" --version | head -1
+fi
 
 echo "=== suite"
 args=(--candidate "$CAND_BIN" --candidate-full "$CAND_FULL_BIN" --candidate-commit "$CAND_COMMIT" --label "$LABEL")
 [ -n "${ONLY:-}" ] && args+=(--only "$ONLY")
 [ "${MIN_CPUS_ONLY:-0}" = 1 ] && args+=(--min-cpus-only)
+[ "${RECORD:-0}" = 1 ] && args+=(--record)
 export FULL=${FULL:-0}
 "$HERE/run-all.sh" "${args[@]}"
 rc=$?
