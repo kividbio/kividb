@@ -13,7 +13,7 @@
 # --min-cpus-only`, on the workflow's second machine, a Standard_D8s_v5).
 # What the suites need and the image does not have is installed here, every
 # download pinned by SHA-256 or image digest, and checked before the long build
-# (see "requirements" below); a missing one stops the run in minutes, not after
+# (see "requirements" below); an unmet one stops the run in minutes, not after
 # the 20-minute build.
 # Writes the suite's exit status to $HOME/run.exit; the results are in
 # $HOME/harness/$SUITE_DIR/results/$LABEL.
@@ -102,33 +102,33 @@ export REGRESS_REDISEARCH_SO=$mod_dir/redisearch.so
 export REGRESS_REDISJSON_SO=$mod_dir/rejson.so
 
 echo "=== preflight: what the suites need (stops here, before the build, when one is absent)"
-missing=()
-need_cmd() { command -v "$1" >/dev/null 2>&1 || missing+=("command $1"); }
-need_file() { [ -x "$2" ] || missing+=("$1 ($2 is not an executable file)"); }
+unmet=()
+need_cmd() { command -v "$1" >/dev/null 2>&1 || unmet+=("command $1"); }
+need_file() { [ -x "$2" ] || unmet+=("$1 ($2 is not an executable file)"); }
 for t in cc make git curl python3 perl valgrind callgrind_annotate callgrind_control redis-cli redis-benchmark memtier_benchmark; do need_cmd "$t"; done
 need_file GARNET_SERVER "${GARNET_SERVER:-}"
-for v in REGRESS_REDISBLOOM_SO REGRESS_REDISEARCH_SO REGRESS_REDISJSON_SO; do [ -f "${!v:-}" ] || missing+=("$v (${!v:-unset} is not a file)"); done
+for v in REGRESS_REDISBLOOM_SO REGRESS_REDISEARCH_SO REGRESS_REDISJSON_SO; do [ -f "${!v:-}" ] || unmet+=("$v (${!v:-unset} is not a file)"); done
 # 13-cluster-reshard: redis-cli 7.0.x (Ubuntu 24.04's redis-tools is 7.0.15).
 rc_v=$(redis-cli --version 2>/dev/null | sed -n 's/^redis-cli \([0-9]*\.[0-9]*\).*/\1/p')
-[ "$rc_v" = 7.0 ] || missing+=("redis-cli 7.0.x (found '${rc_v:-none}')")
+[ "$rc_v" = 7.0 ] || unmet+=("redis-cli 7.0.x (found '${rc_v:-none}')")
 # 15-brpop-many-keys, 55-idle-connection-memory.
-[ "$(ulimit -n)" -ge 100000 ] || missing+=("open-file limit of at least 100000 (ulimit -n is $(ulimit -n))")
+[ "$(ulimit -n)" -ge 100000 ] || unmet+=("open-file limit of at least 100000 (ulimit -n is $(ulimit -n))")
 # Two cargo target directories, the datasets of 26 (3.6 GB), the Redis build and the soak's AOF files.
 free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
-[ "$free_gb" -ge 50 ] || missing+=("50 GB free on the disk of $HOME (${free_gb} GB)")
+[ "$free_gb" -ge 50 ] || unmet+=("50 GB free on the disk of $HOME (${free_gb} GB)")
 # The datasets of 26-vector-sets-ann are fetched by the suite (SHA-256 checked there): the hosts must
 # answer, when that suite is to run (REGRESS_SKIP_DATASET_CHECK=1 skips the check).
 case ",${ONLY:-26}," in
   *,26,* | *,26-vector-sets-ann,*)
     if [ "${REGRESS_SKIP_DATASET_CHECK:-0}" != 1 ]; then
       for u in https://ann-benchmarks.com/glove-100-angular.hdf5 https://s3.amazonaws.com/benchmarks.redislabs/vecsim/laion400m/laion-img-emb-768-1M-cosine.hdf5; do
-        curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || missing+=("dataset of 26-vector-sets-ann: $u does not answer")
+        curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || unmet+=("dataset of 26-vector-sets-ann: $u does not answer")
       done
     fi ;;
 esac
-if [ "${#missing[@]}" -gt 0 ]; then
-  echo "The regression suite cannot run on this machine. Missing:"
-  printf '  - %s\n' "${missing[@]}"
+if [ "${#unmet[@]}" -gt 0 ]; then
+  echo "The suite cannot run on this machine. Not met:"
+  printf '  - %s\n' "${unmet[@]}"
   exit 1
 fi
 echo "ok: ulimit -n $(ulimit -n), $free_gb GB free, redis-cli $rc_v, GARNET_SERVER=$GARNET_SERVER"
