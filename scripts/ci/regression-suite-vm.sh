@@ -116,10 +116,16 @@ rc_v=$(redis-cli --version 2>/dev/null | sed -n 's/^redis-cli \([0-9]*\.[0-9]*\)
 # Two cargo target directories, the datasets of 26 (3.6 GB), the Redis build and the soak's AOF files.
 free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
 [ "$free_gb" -ge 50 ] || missing+=("50 GB free on the disk of $HOME (${free_gb} GB)")
-# The datasets of 26-vector-sets-ann are fetched by the suite (SHA-256 checked there): the hosts must answer.
-for u in https://ann-benchmarks.com/glove-100-angular.hdf5 https://s3.amazonaws.com/benchmarks.redislabs/vecsim/laion400m/laion-img-emb-768-1M-cosine.hdf5; do
-  curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || missing+=("network access to $u")
-done
+# The datasets of 26-vector-sets-ann are fetched by the suite (SHA-256 checked there): the hosts must
+# answer, when that suite is to run (REGRESS_SKIP_DATASET_CHECK=1 skips the check).
+case ",${ONLY:-26}," in
+  *,26,* | *,26-vector-sets-ann,*)
+    if [ "${REGRESS_SKIP_DATASET_CHECK:-0}" != 1 ]; then
+      for u in https://ann-benchmarks.com/glove-100-angular.hdf5 https://s3.amazonaws.com/benchmarks.redislabs/vecsim/laion400m/laion-img-emb-768-1M-cosine.hdf5; do
+        curl -fsSL -m 30 -r 0-0 -o /dev/null "$u" || missing+=("dataset of 26-vector-sets-ann: $u does not answer")
+      done
+    fi ;;
+esac
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "The regression suite cannot run on this machine. Missing:"
   printf '  - %s\n' "${missing[@]}"
