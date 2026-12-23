@@ -258,6 +258,11 @@ pub struct Config {
     #[arg(long, default_value_t = 0, value_parser = parse_memory_flag)]
     pub maxmemory: usize,
 
+    /// Experimental AOF list retention cap: auto, a byte size, or 0 to disable.
+    #[cfg(feature = "checkpoint-cow")]
+    #[arg(long, default_value = "auto", value_parser = CowBudget::parse)]
+    pub checkpoint_cow_budget: CowBudget,
+
     /// Idle time before a private client query buffer is released. Hidden so
     /// integration tests can shorten the maintenance interval deterministically.
     #[arg(long, default_value_t = 2000, hide = true)]
@@ -817,6 +822,8 @@ impl Default for Config {
             aof_rewrite_min_size: 64 * 1024 * 1024,
             databases: 16,
             maxmemory: 0,
+            #[cfg(feature = "checkpoint-cow")]
+            checkpoint_cow_budget: CowBudget::Auto,
             query_buffer_idle_resize_after_ms: 2000,
             maxmemory_policy: "noeviction".into(),
             maxmemory_samples: 5,
@@ -984,6 +991,8 @@ impl Config {
             aof_rewrite_min_size: 64 * 1024 * 1024,
             databases: 16,
             maxmemory: 0,
+            #[cfg(feature = "checkpoint-cow")]
+            checkpoint_cow_budget: CowBudget::Auto,
             query_buffer_idle_resize_after_ms: 2000,
             maxmemory_policy: "noeviction".into(),
             maxmemory_samples: 5,
@@ -1503,6 +1512,11 @@ impl Config {
         ));
         out.push_str(&format!("databases {}\n", self.databases));
         out.push_str(&format!("maxmemory {}\n", self.maxmemory));
+        #[cfg(feature = "checkpoint-cow")]
+        out.push_str(&format!(
+            "checkpoint-cow-budget {}\n",
+            self.checkpoint_cow_budget.name()
+        ));
         out.push_str(&format!(
             "maxmemory-policy {}\n",
             quote(&self.maxmemory_policy)
@@ -2167,6 +2181,8 @@ impl Config {
                 set!(databases, n)
             }
             "maxmemory" => set!(maxmemory, parse_memory(key, one()?)? as usize),
+            #[cfg(feature = "checkpoint-cow")]
+            "checkpoint-cow-budget" => set!(checkpoint_cow_budget, CowBudget::parse(one()?)?),
             "loglevel" => {
                 let level = match one()?.to_ascii_lowercase().as_str() {
                     level @ ("debug" | "verbose" | "notice" | "info" | "warn" | "warning"
@@ -2752,6 +2768,33 @@ fn quote(value: &str) -> String {
     out
 }
 
+#[cfg(feature = "checkpoint-cow")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CowBudget {
+    Auto,
+    Fixed(usize),
+}
+
+#[cfg(feature = "checkpoint-cow")]
+impl CowBudget {
+    fn parse(value: &str) -> Result<Self, String> {
+        if value.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let bytes = parse_memory("checkpoint-cow-budget", value)?;
+        usize::try_from(bytes)
+            .map(Self::Fixed)
+            .map_err(|_| "checkpoint-cow-budget too large".into())
+    }
+
+    pub(crate) fn name(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Fixed(bytes) => bytes.to_string(),
+        }
+    }
+}
+
 /// A size as Redis config files write them: `1048576`, `1mb`, `512k`, `2GB`.
 /// `k`, `m` and `g` are powers of 1000; `kb`, `mb` and `gb` powers of 1024.
 pub(crate) fn parse_memory(key: &str, value: &str) -> Result<u64, String> {
@@ -3101,6 +3144,28 @@ mod config_file_tests {
         assert_eq!(c.tls_auth_clients, "optional");
         let err = load("tls-auth-clients maybe\n").unwrap_err();
         assert!(err.contains("tls-auth-clients"), "{err}");
+    }
+
+    #[cfg(feature = "checkpoint-cow")]
+    #[test]
+    fn checkpoint_budget_accepts_auto_zero_and_byte_units() {
+        use super::CowBudget::*;
+        use clap::Parser;
+        for (value, expected) in [
+            ("auto", Auto),
+            ("0", Fixed(0)),
+            ("8mb", Fixed(8 << 20)),
+            ("512k", Fixed(512000)),
+        ] {
+            let cfg = Config::try_parse_from(["kividb", "--checkpoint-cow-budget", value]).unwrap();
+            assert_eq!(cfg.checkpoint_cow_budget, expected);
+            let (cfg, _) = load(&format!("checkpoint-cow-budget {value}\n")).unwrap();
+            assert_eq!(cfg.checkpoint_cow_budget, expected);
+        }
+        assert_eq!(load("").unwrap().0.checkpoint_cow_budget, Auto);
+        for invalid in ["-1", "bad", "18446744073709551615gb"] {
+            assert!(load(&format!("checkpoint-cow-budget {invalid}\n")).is_err());
+        }
     }
 
     #[test]

@@ -135,6 +135,8 @@ hashbrown = { version = "0.17", default-features = false }
 boxcar = "0.2"
 
 [features]
+# Local experiment. No snapshot format change.
+checkpoint-cow = []
 tls = ["dep:tokio-rustls", "dep:rustls-pemfile", "dep:webpki"]
 # The builds with Lua use mimalloc (on Linux): see `mimalloc` below.
 lua = ["dep:mlua", "dep:mlua-sys", "dep:sha1", "mimalloc"]

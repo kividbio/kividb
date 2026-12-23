@@ -122,6 +122,46 @@ disk, with no `appendonly.aof.prev` beside it, stops, and says what to do
 `appendonly.aof` copied without `dump.kdb.gen`, as a restore leaves them,
 load as they are.
 
+### Experimental copy-on-write for packed lists
+
+Build with `cargo build --release --features checkpoint-cow` to try this.
+Ordinary builds keep the original list layout. Only automatic AOF rewrites
+and `BGREWRITEAOF` can capture a list view. Explicit saves, full sync and
+online backups keep their existing capture paths. The image and log formats
+are unchanged.
+
+For each packed list of at least 64 chunks, the capture worker tries to
+reserve the whole old version, including buffer slack, chunk headers, the
+key and a private directory of references. All workers share one budget.
+If it fits, the worker pins the chunks in order. A write to a shared chunk
+makes that chunk private. The encoder reads the old version after writes
+resume and releases each reference as it goes. A list that does not fit
+uses the ordinary inline or parallel encoder before writes resume. There is
+no partial pin or wait for the encoder on the write path.
+
+The startup option `checkpoint-cow-budget` defaults to `auto` in this
+build. It chooses 1/16 of the current `maxmemory`, or 64 MiB when no
+limit is set. Use a byte count or a memory size such as `8mb` to override
+the target. Set it to `0` to disable pinning. Multi-chunk lists still use
+reference-counted storage in this build, even with a zero budget.
+
+Both targets are capped at one quarter of remaining `maxmemory` when
+configured. On Linux a headroom sample taken before the cut also limits
+the budget to a quarter of available memory, including visible cgroup
+limits. If this sample fails the rewrite skips pinning. Other platforms
+use only the server limit. The reservation bounds the old list allocations.
+It cannot cap RSS, concurrent growth of live data or the rest of the save.
+
+`CONFIG GET checkpoint-cow-budget` shows the startup policy.
+`INFO checkpoint_cow` reports the last effective budget (zero before the
+first eligible rewrite), pinned lists, budget misses, detached chunks and
+copied frame bytes. `INFO memory` includes the current worst-case
+reservation (`checkpoint_cow_reserved_bytes`) and actual snapshot-only
+allocations (`checkpoint_cow_retained_bytes`). The latter include the
+directory and chunks abandoned by live lists. Those bytes stay in
+`used_memory` and are excluded from eviction while the snapshot needs them.
+Private chunks on the live list count towards eviction as usual.
+
 ### The old log is complete before the new one is replayed
 
 The old log's last writes and the new log's first ones reach the disk

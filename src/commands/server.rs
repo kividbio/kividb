@@ -2489,6 +2489,11 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
             "enable-debug-command",
             ctx.config.enable_debug_command.name().to_string(),
         ),
+        #[cfg(feature = "checkpoint-cow")]
+        (
+            "checkpoint-cow-budget",
+            ctx.config.checkpoint_cow_budget.name(),
+        ),
         // The value in force, not the one the server started with.
         (
             "maxmemory",
@@ -5696,6 +5701,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str(&format!("allocator_active:{rss}\r\n"));
                 out.push_str(&format!("allocator_resident:{rss}\r\n"));
                 out.push_str(&format!("maxmemory:{maxmem}\r\n"));
+                #[cfg(feature = "checkpoint-cow")]
+                out.push_str(&format!(
+                    "checkpoint_cow_reserved_bytes:{}\r\ncheckpoint_cow_retained_bytes:{}\r\n",
+                    crate::packed_list::checkpoint::reserved(),
+                    crate::packed_list::checkpoint::retained()
+                ));
                 out.push_str(&format!(
                     "maxmemory_human:{}\r\n",
                     crate::commands::memory::human_bytes_pub(maxmem)
@@ -5747,6 +5758,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.push_str("\r\n");
             }
 
+            #[cfg(feature = "checkpoint-cow")]
+            if all || asked("checkpoint_cow") {
+                out.push_str("# Checkpoint_COW\r\n");
+                crate::packed_list::checkpoint::info(&mut out);
+                out.push_str("\r\n");
+            }
             if want("clients") {
                 let count = ctx.client_registry.connected_clients();
                 let blocked = crate::stats::BLOCKED_CLIENTS.load(Ordering::Acquire);

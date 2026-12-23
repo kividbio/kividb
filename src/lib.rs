@@ -106,6 +106,8 @@ pub static RUNTIME_MAXMEMORY: std::sync::atomic::AtomicUsize =
 /// Entry point for integration tests — starts a tokio server on the given
 /// config and blocks the calling thread. Meant to run inside a thread::spawn.
 pub fn run_for_test(config: config::Config) {
+    #[cfg(feature = "checkpoint-cow")]
+    packed_list::checkpoint::configure(config.checkpoint_cow_budget);
     let cfg = std::sync::Arc::new(config);
     crate::RUNTIME_MAXMEMORY.store(cfg.maxmemory, std::sync::atomic::Ordering::Relaxed);
     // Only ever switched on here: the servers of one test process share it.
