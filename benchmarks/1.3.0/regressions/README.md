@@ -43,7 +43,7 @@ and why.
 | `27-ratelimit-restarted` | #894 | envoyproxy/ratelimit's checks (`INCRBY` + `EXPIRE` on two keys, four commands in one write, 65 connections with 2 ms of the limiter's own time after each) beside 100 connections of pipelined `INCRBY` + `EXPIRE` pairs at 0, 50k and 100k commands a second, on a server restarted from its own snapshot of 100,000 keys (KiviDB keeps the replication backlog then: `repl_backlog_active` is kept in the raw data); of the 4 vCPUs the server on 0 and 2 (`--threads 2`), the checks on 1, the load on 3: checks a second and their p99, every row gated; recorded on a D4s_v5 (`results/pr-894-d4s_v5`). Needs a C compiler (`lib/ratelimit_load.c`). The issue's own shape, with the clients on CPUs of their own up to 300k, needs 8 CPUs: run the suite's load by hand as the PR describes |
 | `24-snapshot-size` | #879 | `SAVE` of #879's dataset (`DEBUG POPULATE 6000000 k 150`) and of a collections mix (200,000 hashes of 10 fields, 50,000 each of sets, sorted sets and lists of 20), each twice: `-default` (the candidate as it starts, `rdbcompression no`) and `-yes` (the suite sets `CONFIG SET rdbcompression yes` on the candidate): the snapshot's size, the `SAVE` time (median of 3 after a warm-up) and the time a new server takes to load it (best of 2). Gates: `-yes` keeps 60 % of the size gain over v1.2.2 and #879's dataset within 1.5x of Redis's `dump.rdb`; `-default` within 1 % of v1.2.2's size; the save at most 2.5x v1.2.2's time, the load 1.5x |
 | `25-centrifuge-scripts-publish` | #900 | centrifuge v0.40.1's history scripts with the arguments its broker sends (30-day meta TTL), whose 2-3 keys carry no hash tag (each runs alone, on the script-runner thread): `EVALSHA` of `broker_history_list.lua` and `broker_history_add_list.lua` from 16 connections (`scripts`, the `lua,tls` builds); `PUBLISH` to 1,000 channels nobody subscribes to, beside 4 idle subscribers, from 1 connection and from 8, pipeline 16 (`publish`): calls a second counted by the server; a round with any error reply, or a history list of the wrong length, fails the suite. Gates: 10 % and at most 1.05x worse than v1.2.2 in the same session (for now 1.08x for the 8-connection `PUBLISH`, where master is behind v1.2.2 with matching compilers; to go back to 1.05x when that gap is fixed) |
-| `26-vector-sets-ann` | #627 | Vector sets on real embeddings (glove-100, and LAION image embeddings at 768 dimensions; 100,000 vectors, and 1,000,000 with `VSET_1M=1`), `Q8` on every server, cosine: `VADD` a second (pipelined, 4 clients), `used_memory` and RSS a vector, then `VSIM ... COUNT 10 EF <ef>` at the first EF whose recall@10 against exact results is at least 0.95 (matched recall, not matched parameters): queries a second and p99 at 1, 16 and 100 connections. Redis 8.10.2 measured the same way, and Garnet v2.2.13 (`$GARNET_SERVER`, `--enable-vector-set-preview`, a preview) in Redis's run, kept in `raw["garnet"]`, not in rows. Gates: `VADD` at least 10x Redis, bytes a vector at most 0.8x, recall at least 0.95, q/s within 25 % of recorded |
+| `26-vector-sets-ann` | #627 | Vector sets on real embeddings (glove-100, and Cohere's Wikipedia text embeddings at 768 dimensions; 100,000 vectors, and 1,000,000 with `VSET_1M=1`), `Q8` on every server, cosine: `VADD` a second (pipelined, 4 clients), `used_memory` and RSS a vector, then `VSIM ... COUNT 10 EF <ef>` at the first EF whose recall@10 against exact results is at least 0.95 (matched recall, not matched parameters): queries a second and p99 at 1, 16 and 100 connections. Redis 8.10.2 measured the same way, and Garnet v2.2.13 (`$GARNET_SERVER`, `--enable-vector-set-preview`, a preview) in Redis's run, kept in `raw["garnet"]`, not in rows. Gates: `VADD` at least 10x Redis, bytes a vector at most 0.8x, recall at least 0.95, q/s within 25 % of recorded |
 | `28-ft-hnsw` | #760 | `FT.CREATE ... VECTOR HNSW` (384-d, COSINE, M 16, EF_CONSTRUCTION 200) and 50,000 random documents written by one client in pipelines of 1,000: documents a second until all are in the graph (FT.INFO `hnsw_backlog` 0); recall@10 against exact and one client's KNN q/s and p99 at `EF_RUNTIME 100`; RSS a document. `pipeline`: the candidate as it starts (`search-index-threads auto`: no helper on the D4s_v5, below 8 CPUs), build within 10 % and at most 1.05x slower than v1.2.2 in the same session. `pipeline-n3`: the candidate with `--search-index-threads 3` (`auto` on 8 CPUs), build within 10 %, 60 % of the gain over v1.2.2 and at most 1.5x Redis's time when `REGRESS_REDISEARCH_SO` points at the query engine module. Both: q/s within 10 %, recall within 2 %, RSS 5 %. `beside` (`--threads 2`, the server on CPUs 0 and 2, so `auto` starts no helper; memtier GET/SET on 1, the loading client and a KNN probe over 8 connections on 3; 20,000 documents, then five rounds of 20 s): GET/SET p99 beside the build and the probe's fastest connection's KNN p50 beside the ingest, each at most 2x v1.2.2's in the same session and within its recorded value (50 % + 0.5 ms, 30 % + 0.2 ms); documents and GET/SET a second shown. Needs memtier_benchmark. Recorded on a D4s_v5 (`results/pr-942-d4s_v5-r3`) |
 | `29-unpipelined-commands` | 1.3.0 regression, never released | an API gateway's per-request commands (Tyk's) sent one at a time from 64 connections (`redis-benchmark -c 64`, no `-P`), io_uring and Tokio, against `--threads 1` (`uring1`, `tokio1`) and `--threads 2` (`uring2`, `tokio2`): `SET` of 385 bytes, `GET`, `INCR`, `PTTL`, `PUBLISH` of 177 bytes to no subscriber, a second each from the server's own `total_commands_processed`; the server pinned to its first CPUs, the client to the next (at most 6). Gate: each rate at most 1.05x worse than v1.2.2 in the same session; a row where the client used 95 % of its CPUs is shown, not gated (on a `Standard_D4s_v5`, the two-worker rows); `min_cpus=4`: not run on a smaller machine |
 | `30-script-call-cost` | #901 | server CPU per call and calls a second of short scripts by `EVALSHA` (`redis-benchmark`, 32 connections, one KiviDB worker): Tyk's sliding-log limiter over 5,000 keys of 144 members, the compare-and-delete lock release of #880 on keys another owner holds, and `return 1`, each also with its keys under a hash tag. Needs a `lua,tls` candidate (`--candidate-full`, #921). Gates: CPU per call within 10 % of the recorded value and at most 0.93x v1.2.2's for Tyk, 1.03x for the others; calls a second 10 % |
@@ -60,7 +60,7 @@ and why.
 | `41-ft-hnsw-vs-redis` | #760 | #760's own cases against Redis's query engine in the same session: 50,000 384-d (`d384`) and 200,000 64-d (`d64`) random documents (`score` NUMERIC, HNSW `COSINE M 16 EF_CONSTRUCTION 200`) written by one client in `HSET` pipelines of 1,000, documents a second until all are in the graph; then one client, 5 s a case, `KNN 10`: no filter, `@score:[50 100]` (half) and `@score:[0 2]` (3 %) at the default `EF_RUNTIME`, no filter at 50, 100 and 200 and the wide filter at 50 and 100: q/s and recall@10 against exact; `d64` also KNN p99 beside 500 `HSET`s a second; peak RSS. The candidate as it starts on 8 CPUs (`--threads 4`, `search-index-threads auto`: 7 helpers, all of them linking while the load is all the server does, 3 while it serves). Gates: 10 % (rates), 2 % (recall), 5 % (RSS); and against Redis this session: build at most 1.05x (`d384`) / 1.15x (`d64`) slower, the rows at the same `EF_RUNTIME` at most 1.1x (no filter) / 1.2x (wide) slower with recall at least Redis's, the narrow filter faster than Redis, the default rows at most 2.2x (no filter) / 1.8x (wide) slower (a KiviDB KNN looks at no fewer than 50 candidates, Redis's default at 10), peak RSS at most Redis's. Needs `REGRESS_REDISEARCH_SO` (as `28`); `min_cpus=8`, recall@10 over 1,200 queries (the rates over the first 300); recorded on a D8s_v5 (`results/pr-760-d8s_v5`; the build and recall rows in `results/pr-760-insert-d8s_v5`, see [below](#recorded-run-suite-41-build-and-recall-rows)) |
 | `42-alone-scripts-mix` | #880 | plain commands beside scripts on a key with no hash tag, which ran alone when it was recorded (since #1049 the compare-and-delete and Appwrite's limiter keep to their keys and run beside others, so the rows of those scripts measure that; the gates are in the worse direction only): Nextcloud's mix (`GET` 40, `TTL` 15, `INCRBY` 15, `EXPIRE` 15, `EVALSHA` of its compare-and-delete 12, `SETEX` 3) and the same mix with no script, the compare-and-delete alone, Appwrite's abuse limiter (`EVAL`), both on a tagged key too, and Superset's cache and lock (`GET` 85 of 50 KB values, `SETEX` 10, `SET NX EX` 3, unlock 2); memtier, 200 and 500 connections, 100,000 keys (written again before every run): ops/s, p50, p99, p99.9. Gates: Nextcloud's p99 at most 2x the same mix's with no script and 0.75x Redis's in the same session; ops/s at least a floor times Redis's and within 10 % of recorded; server on the first half of the CPUs (`--threads 4`), memtier on the other; `min_cpus=8`, recorded on a `Standard_D8s_v5` (see [the run](#recorded-run-suite-42)) |
 | `43-slab-churn` | #240 | memory after the issue's delete/refill churn (1,000,000 keys of 100 B and of 1 KB, 120,000 of 100 B to 16 KB; 10 % and 20 % of the keys deleted and written anew, 3 cycles, 8 pipelining clients): VmRSS and `used_memory` at load, the peak (50 ms samples) and 60 s after, and the peak against the same churn run again with active defrag off; VmRSS after `BGSAVE` and after `BGREWRITEAOF` under 40,000 SETs a second on 2,000,000 keys of 1 KB; GET/SET p99 and p99.9 (memtier, per second, median of three trials) while active defrag runs a pass under reads and overwrites, against the same trial's seconds before it (`min_cpus=8`) |
-| `44-vector-sets-hnsw` | #710 | `VSIM` through a vector set's HNSW graph at the defaults every client gets (no `EF` on `VSIM` or `VADD`: Redis's `M` 16, build `EF` 200, search `EF` 100), against Redis 8.10.2's vector sets in the same session: `Q8` on both servers for SIFT (128-d) at 10,000 and 100,000 vectors (1,000,000 with `FULL=1`) and glove-100 and LAION (768-d) at 100,000 (#627's datasets, as suite 26); `NOQUANT` on both for SIFT and LAION at 100,000; and no option (each server's default: Redis `Q8`, KiviDB f32) for SIFT at 100,000: `VADD` a second (pipelined, 4 clients), seconds until the graph serves `VSIM` (`VINFO` `index-type HNSW`), `used_memory` a vector, recall@10 against exact at the default `EF`, and `VSIM ... COUNT 10` q/s, p50 and p99 at 1, 8 and 50 connections. Gates: recall within 2 % of recorded and at most 0.01 below Redis's this session; q/s within 15 % and at most 1.2x (1 connection) / 1.15x (8, 50) slower than Redis; `VADD` 10 %, bytes 5 % and at most Redis's where both store alike. v1.2.2 (an exact scan) shown. `load_time.py` and `aof_replay.py` in `benchmarks/vector-sets/` measure the graph's rebuild after a restart and an AOF replay. `min_cpus=8`, recorded on a D8s_v5 with `FULL=1` (`results/pr-991-44-d8s_v5`; suite 41 on the final build, whose out-of-line quantized distances leave these rows as they were: `results/pr-991-41-d8s_v5`) |
+| `44-vector-sets-hnsw` | #710 | `VSIM` through a vector set's HNSW graph at the defaults every client gets (no `EF` on `VSIM` or `VADD`: Redis's `M` 16, build `EF` 200, search `EF` 100), against Redis 8.10.2's vector sets in the same session: `Q8` on both servers for SIFT (128-d) at 10,000 and 100,000 vectors (1,000,000 with `FULL=1`) and glove-100 and Cohere's text embeddings (768-d) at 100,000 (suite 26's datasets); `NOQUANT` on both for SIFT and Cohere at 100,000; and no option (each server's default: Redis `Q8`, KiviDB f32) for SIFT at 100,000: `VADD` a second (pipelined, 4 clients), seconds until the graph serves `VSIM` (`VINFO` `index-type HNSW`), `used_memory` a vector, recall@10 against exact at the default `EF`, and `VSIM ... COUNT 10` q/s, p50 and p99 at 1, 8 and 50 connections. Gates: recall within 2 % of recorded and at most 0.01 below Redis's this session; q/s within 15 % and at most 1.2x (1 connection) / 1.15x (8, 50) slower than Redis; `VADD` 10 %, bytes 5 % and at most Redis's where both store alike. v1.2.2 (an exact scan) shown. `load_time.py` and `aof_replay.py` in `benchmarks/vector-sets/` measure the graph's rebuild after a restart and an AOF replay. `min_cpus=8`, recorded on a D8s_v5 with `FULL=1` (`results/pr-991-44-d8s_v5`; suite 41 on the final build, whose out-of-line quantized distances leave these rows as they were: `results/pr-991-41-d8s_v5`) |
 | `45-json-embedding-memory` | #1001 | 5,000 JSON documents of langgraph-redis's and spring-ai's shape (a 1,536-element float32 `embedding` printed as doubles, about 30 KB of text, and five short fields), written by `JSON.SET` in pipelines of 50, with no index (`plain`), a FLAT and an HNSW (`M 16 EF_CONSTRUCTION 200`) VECTOR index `ON JSON` beside TAG, TEXT and NUMERIC fields: `used_memory`, RSS and `used_memory_peak` growth a document, `MEMORY USAGE` (`SAMPLES 0`) and `JSON.DEBUG MEMORY` of `$.embedding`, whether `JSON.GET` returns the text written (`get_same`), and one KNN 10 query's hits (exactly 10); `plain` keeps in the raw data how each engine prints back numbers in different textual forms, and arrays of floats only (with `-0.0` and `1.0`) and of integers only. Redis 8.10.x runs when `REGRESS_REDISJSON_SO` and `REGRESS_REDISEARCH_SO` name its modules (self-hosted configurations). Gates: `bytes_per_doc` within 5 % of recorded, keeping 60 % of the gain over v1.2.2, and at most Redis's in each configuration; `memory_usage_per_doc` within 5 %; `get_same` and `knn_hits` as recorded; `number_forms_kept` 1 (JSON.GET prints every number list as it does since #473, packed or not). Recorded on a `Standard_D4s_v5` with Redis 8.10.2's `rejson.so` and `redisearch.so` from the `redis:8.10.2` image |
 | `46-values-near-slab-limits` | #240 | string values on both sides of each size where their memory changes kind, each size's keys in a server of their own: 1,900 to 2,200 B with 2,016 / 2,028 (an entry in a 64 KiB slab, then a 1 MiB one); 3,500 to 4,500 B with 4,064 / 4,072 (inline, then a block of its own), 4,088 / 4,100 and, shown, 4,048 / 4,056 (the request crosses 4,096 bytes); 24,000 to 28,000 B with 26,192 / 26,208 (the largest slab block, then the system allocator's). VmRSS and `used_memory` per key, SETs a second (8 pipelining clients overwriting random keys, 3 s, median of 7 trials) and server CPU a SET at each size; gates: RSS per key within 3 % of the value plus the smallest overhead, each boundary's SET rate within 3 % (4,064 / 4,072: within 3 % of its recorded value) (`min_cpus=8`) |
 | `47-bgsave-collections` | #825 | `BGSAVE` of large collections under writes: `zset` is #825's 20,000 Mastodon home feeds (sorted sets of 800 18-digit status ids; the writer adds a status to a random feed and trims it to 800), `hash` 20,000 hashes of 800 fields (the writer sets a field anew); one writer, pipelines of 40, from 2 s before `BGSAVE` to 1 s after it. The memory before, the peak from `BGSAVE` to its end and the growth (`Pss` summed over the server and the processes it forked, every 50 ms, as suite 39), the slowest `SET` of a probe process sending one every 1 ms during the save (writes are held for the capture), the growth of the server cgroup's `memory.current` and the peak of `Dirty:` in `/proc/meminfo` (the page cache of the spill files and the dump, shown), the dump's size and the save's time. Gates: growth at most 128 MiB (a capture thread hands what it lays out to a spill writer in 1 MiB buffers, 8 MiB of them a thread, #825) and within 25 % or 16 MiB of recorded, peak over idle 5 %, the slowest `SET` within 50 % or 10 ms of recorded and, in both configurations, at most 1.3x v1.2.2's this session; the save must succeed. v1.2.2 (grows by about the dump: +0.45 GiB for `zset`) and Redis shown. Server on the first half of the CPUs, clients on the other; `min_cpus=4`, recorded on a `Standard_D4s_v5` (`results/pr-1009-47-d4s_v5`, Xeon Platinum 8370C, with the `zset` rows; the `hash` rows in `results/hash-capture-47-d4s_v5`, Xeon Platinum 8473C, where the same suite gives `zset` a slowest write of 413.5 ms, v1.2.2 448.8 ms) |
@@ -178,8 +178,14 @@ build) fails it on purpose.
 Suite 26 also uses h5py (pinned in `requirements.txt`), downloads its two
 datasets once into `$VSET_DATASETS` (default `$REGRESS_CACHE/datasets`:
 glove-100-angular from ann-benchmarks.com, 485 MB, and
-laion-img-emb-768-1M-cosine from redis/vector-db-benchmark's list, 3.1 GB,
-both over https and SHA-256 checked), and needs `GARNET_SERVER`, the
+`Cohere-1M-wikipedia-768d` (Hugging Face, YoKONCy/Cohere-1M-wikipedia-768d,
+Apache-2.0, at the fixed revision `25ad59fd88a30aec3370cbc4c46dcbfc1e19591f`:
+1,000,000 embeddings of English Wikipedia passages made by Cohere's
+multilingual-22-12 model, headerless float32, 768 dimensions, cosine). Of it the
+suite fetches the first 100,000 vectors with a range request (307 MB) and the
+1,000 query vectors (3 MB); the whole file (3.07 GB) only with `VSET_1M=1`.
+Everything is over https and SHA-256 checked (`lib/f32data.py`; suite 44 uses the
+same files), and needs `GARNET_SERVER`, the
 GarnetServer of Garnet v2.2.13 (`linux-x64-based.tar.xz`, SHA-256
 `23a4f19d5ffd1c533f1db7cc9ef4c00a5f811aa2914544cc819fd23215fa557c`, on .NET
 10), or `GARNET_SERVER=none` to leave Garnet out. Its 1,000,000-vector
@@ -1376,52 +1382,59 @@ on the other 2, a Rust client), where the difference is larger.
 
 ## Recorded run, suite 26
 
-Recorded 2026-11-19 on an Azure Standard_D4s_v5 (Xeon Platinum 8370C),
-`--only 26 --record` (`GARNET_SERVER` set, `SUITE_TIMEOUT=3600`); the
-candidate is commit `6065c780` (#922 merged with master `5bd40b4b`),
-`cargo build --release` by rustc 1.100.0, KiviDB on `--threads 4`. Runs:
-`pr922-6065c780-d4s_v5` (recorded; the 100,000-vector configurations only,
-`VSET_1M` unset) and `pr922-6065c780-d4s_v5-rerun` (the noise check: every gate
-passed, host speed 1.04x). A run takes 759 s. The rerun's candidate `VSIM` was
-1.5x faster than the recorded run's (193 / 344 / 369 a second on glove100, 56 /
-142 / 143 on laion768), Redis's 1.0-1.25x: this suite's `VSIM` rates move more
-between runs than the 25 % gate, and the recorded values are the lower run's.
+The configurations on Cohere's text embeddings (`cohere768_100k`; the LAION file
+the suite used before is no longer served) were recorded on 2026-12-23 on a
+`Standard_D4s_v5` (Xeon Platinum 8370C) made as the workflow makes it (plain
+Ubuntu 24.04, 100 GB disk), with the published v1.3.0 as the candidate (its
+release tarballs, built by rustc 1.100.1), `--only 26 --record`, `GARNET_SERVER`
+set, `SUITE_TIMEOUT=3600` (`results/v1.3.0-cohere768-record-d4s_v5`, 600 s).
+The same run rerun against the recorded values passed on every gate
+(`results/v1.3.0-cohere768-judge-d4s_v5/summary.md`, 592 s, host speed 0.95x). `glove100_100k`
+keeps its values recorded on 2026-11-21 (`pr-991-26-d4s_v5`, commit `8aa73ff9`,
+rustc 1.100.0); the rerun above measured it too and passed.
 
-| config | metric | v1.2.2 | candidate | Redis 8.10.2 |
+| config | metric | v1.2.2 | v1.3.0 | Redis 8.10.2 |
 |---|---|---:|---:|---:|
-| glove100_100k | `VADD` a second | 179,699 | 177,837 | 1,935 |
-| glove100_100k | `used_memory` a vector, bytes | 496 | 196 | 869 |
-| glove100_100k | EF, recall@10 | 10, 1.000 | 10, 0.985 | 640, 0.971 |
-| glove100_100k | `VSIM` a second at 1 / 16 / 100 connections | 81 / 196 / 187 | 125 / 279 / 277 | 463 / 1,182 / 1,166 |
-| glove100_100k | `VSIM` p99 ms at 1 / 16 / 100 | 14.1 / 106 / 1,059 | 9.7 / 78 / 873 | 3.8 / 26 / 174 |
-| laion768_100k | `VADD` a second | 102,935 | 89,907 | 1,600 |
-| laion768_100k | `used_memory` a vector, bytes | 3,168 | 864 | 1,526 |
-| laion768_100k | EF, recall@10 | 10, 0.998 | 10, 0.975 | 80, 0.966 |
-| laion768_100k | `VSIM` a second at 1 / 16 / 100 connections | 25 / 63 / 64 | 54 / 132 / 133 | 1,631 / 4,284 / 4,036 |
-| laion768_100k | `VSIM` p99 ms at 1 / 16 / 100 | 42.8 / 297 / 3,002 | 19.7 / 162 / 1,793 | 0.94 / 7.3 / 42.3 |
+| cohere768_100k | `VADD` a second | 113,377 | 4,805 | 1,377 |
+| cohere768_100k | `used_memory` a vector, bytes | 3,168 | 1,252 | 1,525 |
+| cohere768_100k | EF, recall@10 | 10, 1.000 | 160, 0.951 | 320, 0.954 |
+| cohere768_100k | `VSIM` a second at 1 / 16 / 100 connections | 26 / 69 / 74 | 1,535 / 4,465 / 4,424 | 649 / 1,692 / 1,707 |
+| cohere768_100k | `VSIM` p99 ms at 1 / 16 / 100 | 41.8 / 334 / 3,108 | 0.83 / 5.3 / 36.0 | 2.04 / 18.8 / 114 |
+| glove100_100k (the rerun) | `VADD` a second | 190,860 | 7,273 | 2,280 |
+| glove100_100k (the rerun) | `used_memory` a vector, bytes | 496 | 547 | 869 |
+| glove100_100k (the rerun) | EF, recall@10 | 10, 1.000 | 320, 0.960 | 640, 0.971 |
+| glove100_100k (the rerun) | `VSIM` a second at 1 / 16 / 100 connections | 82 / 196 / 195 | 1,619 / 4,240 / 4,213 | 563 / 1,302 / 1,329 |
 
-This table is the first recording of suite 26, made before the graph of #710 (a
-set of 4,096 or more elements has one since): master's `used_memory` a vector is
-546.7 B (glove100) and 1,251 B (laion768), `VADD` 6,608 and 4,892 a second,
-`VSIM` at 1 / 100 connections 1,325 / 3,873 and 2,881 / 8,918 a second, as
-recorded in `results/pr-991-26-d4s_v5`. The paragraph below is about the
-first recording.
-
-KiviDB's `VSIM` was an exact scan then, so it needed no EF to reach the target
-and Redis's HNSW search is 3.7-30x faster on it at 100,000 vectors: the rows
-record that, they do not gate it against Redis. What is gated against Redis
-is where KiviDB is ahead: `VADD` (0.01x and 0.02x of Redis's time per vector,
-limit 0.1x) and memory (0.23x and 0.57x, limit 0.8x); recall is at least
-0.95 everywhere. The `VSIM` q/s rows hold within 25 % of the recorded value.
-v1.2.2's own `VSIM` is the same scan, 0.5-0.7x as fast, so the speed gates of
-this first recording were judged against the recorded values only.
+`VADD` is 0.29x of Redis's time per vector on both sets (the gate allows 0.5x)
+and `used_memory` a vector 0.82x (cohere768) and 0.63x (glove100) of Redis's
+(limit 1.0x); recall is at least 0.95 everywhere. Since #710 a set of 4,096
+vectors or more is searched through its HNSW graph, so `VSIM` is 2.4x (1
+connection) to 2.6x (16, 100) Redis's rate on cohere768 at the same recall; v1.2.2
+scans every vector. The vectors of cohere768 are not normalized (norms about
+14); every server computes cosine.
 
 Garnet v2.2.13 (`raw["garnet"]` in `raw.tar.gz`, not a row), measured the same
-way: `VADD` 3,833 and 3,087 a second; EF 1,280 (recall 0.960) on glove100 and 80
-(0.971) on laion768; `VSIM` 187 / 567 / 568 a second on glove100 and
-1,244 / 4,070 / 4,213 on laion768 at 1 / 16 / 100 connections; RSS a vector
-10,517 and 14,005 bytes (it has no `used_memory`). It needs the .NET 10 runtime
-(`DOTNET_ROOT`; the tarball is framework-dependent).
+way on cohere768: `VADD` 3,144 a second; EF 160 (recall 0.952); `VSIM`
+855 / 2,665 / 2,686 a second, p99 1.5 / 22.6 / 61 ms at 1 / 16 / 100
+connections; RSS a vector 13,951 bytes (it has no `used_memory`); on glove100
+4,092 `VADD` a second, EF 1,280, `VSIM` 211 / 625 / 619, RSS 10,517 bytes a
+vector. It needs the .NET 10 runtime (`DOTNET_ROOT`; the tarball is
+framework-dependent).
+
+### Suite 44 on Cohere's embeddings
+
+`cohere768_100k` and `cohere768_100k_noquant` replace the LAION configurations
+(same dataset as suite 26). Recorded 2026-12-23 on a `Standard_D8s_v5`
+(`--only 44 --record`, `FULL=1`, v1.3.0's release tarballs as the candidate,
+`results/v1.3.0-cohere768-44-record-d8s_v5`, 2,042 s; only these two
+configurations' values were taken into `baseline.json`), and rerun once against
+them: every gate passed (`results/v1.3.0-cohere768-44-judge-d8s_v5`, 2,021 s,
+host speed 1.00x). At the defaults, `Q8`: `VADD` 11,269 a second (Redis 1,592,
+v1.2.2 148,365), 1,253 bytes a vector (Redis 1,525), recall@10 0.947 (Redis
+0.939), `VSIM` 2,259 / 9,692 / 10,842 a second at 1 / 8 / 50 connections (Redis
+1,299 / 5,601 / 6,205). `NOQUANT`: 4,328 `VADD` a second (Redis 838), 3,564
+bytes a vector (Redis 3,829), recall@10 0.983 (Redis 0.973), `VSIM` 1,073 /
+4,449 / 5,026 (Redis 969 / 3,981 / 4,346).
 
 ## Recorded run, suite 29
 

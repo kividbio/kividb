@@ -15,15 +15,15 @@ Data (downloaded once into $VSET_DATASETS, default $REGRESS_CACHE/datasets,
 SHA-256 checked; suite 26's two files, and SIFT for 128 dimensions):
 
   glove100  glove-100-angular (ann-benchmarks), 100 dimensions
-  laion768  laion-img-emb-768-1M-cosine (redis/vector-db-benchmark), 768
+  cohere768 Cohere-1M-wikipedia-768d (suite 26's, lib/f32data.py), 768
   sift128   sift-128-euclidean (ann-benchmarks), 128 dimensions, searched by
             cosine here as every set is (Redis's vector sets are cosine only)
 
-Configurations, `Q8` on every server: `glove100_100k` and `laion768_100k`
+Configurations, `Q8` on every server: `glove100_100k` and `cohere768_100k`
 (#627's datasets), `sift128_10k` and `sift128_100k`, and `sift128_1m` with
 FULL=1 (Redis loads it at about 2,000 VADD/s: allow SUITE_TIMEOUT=3600).
 `NOQUANT` on every server (f32, like for like): `sift128_100k_noquant` and
-`laion768_100k_noquant`. No quantization option (what a client gets without
+`cohere768_100k_noquant`. No quantization option (what a client gets without
 asking: Redis's default is `Q8`, KiviDB's f32): `sift128_100k_default`.
 Queries: the first 500 test vectors of the dataset. Ground truth: the exact
 top 10 by cosine over the f32 vectors loaded (numpy, cached beside the file).
@@ -90,11 +90,6 @@ DATASETS = {
         "url": "https://ann-benchmarks.com/glove-100-angular.hdf5",
         "sha256": "544af1d5e84e112cd4749571dcfd8ca109818a572f850af75a3a09e093a953c4",
     },
-    "laion768": {
-        "file": "laion-img-emb-768-1M-cosine.hdf5",
-        "url": "https://s3.amazonaws.com/benchmarks.redislabs/vecsim/laion400m/laion-img-emb-768-1M-cosine.hdf5",
-        "sha256": "86376b43c51bbdd484b6ab58365e34d9ee7568d0b94af98ee37535e1585ba753",
-    },
     "sift128": {
         "file": "sift-128-euclidean.hdf5",
         "url": "https://ann-benchmarks.com/sift-128-euclidean.hdf5",
@@ -105,12 +100,12 @@ DATASETS = {
 # None for the server's own default)
 CONFIGS = {
     "glove100_100k": ("glove100", 100_000, False, "Q8"),
-    "laion768_100k": ("laion768", 100_000, False, "Q8"),
+    "cohere768_100k": ("cohere768", 100_000, False, "Q8"),
     "sift128_10k": ("sift128", 10_000, False, "Q8"),
     "sift128_100k": ("sift128", 100_000, False, "Q8"),
     "sift128_1m": ("sift128", 1_000_000, True, "Q8"),
     "sift128_100k_noquant": ("sift128", 100_000, False, "NOQUANT"),
-    "laion768_100k_noquant": ("laion768", 100_000, False, "NOQUANT"),
+    "cohere768_100k_noquant": ("cohere768", 100_000, False, "NOQUANT"),
     "sift128_100k_default": ("sift128", 100_000, False, None),
 }
 K = 10
@@ -127,8 +122,9 @@ WARMUP = 2.0
 RECALL_X = 1.0101
 # VSIM q/s: the candidate at most this many times slower than Redis. Measured
 # (D8s_v5, 2026-11-21): 1.07-1.41x Redis's q/s at 1 connection on SIFT and
-# glove, 0.94x on LAION's 768 dimensions; 1.0-1.85x at 8 and 50. The room is
-# for LAION's single connection and a run's noise.
+# glove, 0.94x on a 768-dimension set (then LAION's image embeddings, now Cohere's text
+# embeddings); 1.0-1.85x at 8 and 50. The room is for the single connection and a
+# run's noise.
 QPS_X = {"c1": 1.2, "c8": 1.15, "c50": 1.15}
 
 S = Suite("44-vector-sets-hnsw",
@@ -172,14 +168,18 @@ def fetch(name):
 
 def load_data(name, n):
     """(vectors, queries, exact top-K ids of each query among the vectors)."""
-    import h5py
     import numpy as np
-    path = fetch(name)
-    with h5py.File(path, "r") as f:
-        if f["train"].shape[0] < n:
-            raise RuntimeError("%s holds %d vectors, not %d" % (path, f["train"].shape[0], n))
-        data = np.ascontiguousarray(f["train"][:n], dtype="<f4")
-        queries = np.ascontiguousarray(f["test"][:NQ], dtype="<f4")
+    if name == "cohere768":
+        import f32data
+        path, data, queries = f32data.load(dataset_dir(), n, NQ)
+    else:
+        import h5py
+        path = fetch(name)
+        with h5py.File(path, "r") as f:
+            if f["train"].shape[0] < n:
+                raise RuntimeError("%s holds %d vectors, not %d" % (path, f["train"].shape[0], n))
+            data = np.ascontiguousarray(f["train"][:n], dtype="<f4")
+            queries = np.ascontiguousarray(f["test"][:NQ], dtype="<f4")
     cache = "%s.n%d.q%d.top%d.npy" % (path, n, NQ, K)
     if os.path.exists(cache):
         return data, queries, np.load(cache)
