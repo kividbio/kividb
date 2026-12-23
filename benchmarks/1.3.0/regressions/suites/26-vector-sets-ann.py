@@ -70,8 +70,8 @@ Gates (candidate): against Redis only where KiviDB is ahead, as #627 asks:
 VADD links its element into the set's graph, and the set holds the graph's
 links beside its vectors. On this suite's D4s_v5 (no helper threads below 8
 CPUs: a set's own linker threads, two here, link its vectors) VADD is about
-2.5x Redis's rate; on a D8s_v5, with seven helpers, 5.5x on glove100 and 5.4x
-on laion768. Bytes are 0.62x and 0.82x Redis's (`44-vector-sets-hnsw`
+3.4x Redis's rate (3.2x on glove100, 3.5x on cohere768); on a D8s_v5, with seven
+helpers, more. Bytes are 0.63x and 0.82x Redis's (`44-vector-sets-hnsw`
 measures the defaults). recall_at_10 at least TARGET. The q/s rows hold against the recorded candidate within 25 %
 (suite 09's tolerance for VSIM q/s); recall and q/s against Redis are gated
 by suite 44, at the defaults. p99 is shown.

@@ -1382,52 +1382,44 @@ on the other 2, a Rust client), where the difference is larger.
 
 ## Recorded run, suite 26
 
-Recorded 2026-11-19 on an Azure Standard_D4s_v5 (Xeon Platinum 8370C),
-`--only 26 --record` (`GARNET_SERVER` set, `SUITE_TIMEOUT=3600`); the
-candidate is commit `6065c780` (#922 merged with master `5bd40b4b`),
-`cargo build --release` by rustc 1.100.0, KiviDB on `--threads 4`. Runs:
-`pr922-6065c780-d4s_v5` (recorded; the 100,000-vector configurations only,
-`VSET_1M` unset) and `pr922-6065c780-d4s_v5-rerun` (the noise check: every gate
-passed, host speed 1.04x). A run takes 759 s. The rerun's candidate `VSIM` was
-1.5x faster than the recorded run's (193 / 344 / 369 a second on glove100, 56 /
-142 / 143 on laion768), Redis's 1.0-1.25x: this suite's `VSIM` rates move more
-between runs than the 25 % gate, and the recorded values are the lower run's.
+The configurations on Cohere's text embeddings (`cohere768_100k`; the LAION file
+the suite used before is no longer served) were recorded on 2026-12-23 on a
+`Standard_D4s_v5` (Xeon Platinum 8370C) made as the workflow makes it (plain
+Ubuntu 24.04, 100 GB disk), with the published v1.3.0 as the candidate (its
+release tarballs, built by rustc 1.100.1), `--only 26 --record`, `GARNET_SERVER`
+set, `SUITE_TIMEOUT=3600` (`results/v1.3.0-cohere768-record-d4s_v5`, 600 s).
+The same run rerun against the recorded values passed on every gate
+(`results/v1.3.0-cohere768-judge-d4s_v5/summary.md`, 592 s, host speed 0.95x). `glove100_100k`
+keeps its values recorded on 2026-11-21 (`pr-991-26-d4s_v5`, commit `8aa73ff9`,
+rustc 1.100.0); the rerun above measured it too and passed.
 
-| config | metric | v1.2.2 | candidate | Redis 8.10.2 |
+| config | metric | v1.2.2 | v1.3.0 | Redis 8.10.2 |
 |---|---|---:|---:|---:|
-| glove100_100k | `VADD` a second | 179,699 | 177,837 | 1,935 |
-| glove100_100k | `used_memory` a vector, bytes | 496 | 196 | 869 |
-| glove100_100k | EF, recall@10 | 10, 1.000 | 10, 0.985 | 640, 0.971 |
-| glove100_100k | `VSIM` a second at 1 / 16 / 100 connections | 81 / 196 / 187 | 125 / 279 / 277 | 463 / 1,182 / 1,166 |
-| glove100_100k | `VSIM` p99 ms at 1 / 16 / 100 | 14.1 / 106 / 1,059 | 9.7 / 78 / 873 | 3.8 / 26 / 174 |
-| laion768_100k | `VADD` a second | 102,935 | 89,907 | 1,600 |
-| laion768_100k | `used_memory` a vector, bytes | 3,168 | 864 | 1,526 |
-| laion768_100k | EF, recall@10 | 10, 0.998 | 10, 0.975 | 80, 0.966 |
-| laion768_100k | `VSIM` a second at 1 / 16 / 100 connections | 25 / 63 / 64 | 54 / 132 / 133 | 1,631 / 4,284 / 4,036 |
-| laion768_100k | `VSIM` p99 ms at 1 / 16 / 100 | 42.8 / 297 / 3,002 | 19.7 / 162 / 1,793 | 0.94 / 7.3 / 42.3 |
+| cohere768_100k | `VADD` a second | 113,377 | 4,805 | 1,377 |
+| cohere768_100k | `used_memory` a vector, bytes | 3,168 | 1,252 | 1,525 |
+| cohere768_100k | EF, recall@10 | 10, 1.000 | 160, 0.951 | 320, 0.954 |
+| cohere768_100k | `VSIM` a second at 1 / 16 / 100 connections | 26 / 69 / 74 | 1,535 / 4,465 / 4,424 | 649 / 1,692 / 1,707 |
+| cohere768_100k | `VSIM` p99 ms at 1 / 16 / 100 | 41.8 / 334 / 3,108 | 0.83 / 5.3 / 36.0 | 2.04 / 18.8 / 114 |
+| glove100_100k (the rerun) | `VADD` a second | 190,860 | 7,273 | 2,280 |
+| glove100_100k (the rerun) | `used_memory` a vector, bytes | 496 | 547 | 869 |
+| glove100_100k (the rerun) | EF, recall@10 | 10, 1.000 | 320, 0.960 | 640, 0.971 |
+| glove100_100k (the rerun) | `VSIM` a second at 1 / 16 / 100 connections | 82 / 196 / 195 | 1,619 / 4,240 / 4,213 | 563 / 1,302 / 1,329 |
 
-This table is the first recording of suite 26, made before the graph of #710 (a
-set of 4,096 or more elements has one since): master's `used_memory` a vector is
-546.7 B (glove100) and 1,251 B (laion768), `VADD` 6,608 and 4,892 a second,
-`VSIM` at 1 / 100 connections 1,325 / 3,873 and 2,881 / 8,918 a second, as
-recorded in `results/pr-991-26-d4s_v5`. The paragraph below is about the
-first recording.
-
-KiviDB's `VSIM` was an exact scan then, so it needed no EF to reach the target
-and Redis's HNSW search is 3.7-30x faster on it at 100,000 vectors: the rows
-record that, they do not gate it against Redis. What is gated against Redis
-is where KiviDB is ahead: `VADD` (0.01x and 0.02x of Redis's time per vector,
-limit 0.1x) and memory (0.23x and 0.57x, limit 0.8x); recall is at least
-0.95 everywhere. The `VSIM` q/s rows hold within 25 % of the recorded value.
-v1.2.2's own `VSIM` is the same scan, 0.5-0.7x as fast, so the speed gates of
-this first recording were judged against the recorded values only.
+`VADD` is 0.29x of Redis's time per vector on both sets (the gate allows 0.5x)
+and `used_memory` a vector 0.82x (cohere768) and 0.63x (glove100) of Redis's
+(limit 1.0x); recall is at least 0.95 everywhere. Since #710 a set of 4,096
+vectors or more is searched through its HNSW graph, so `VSIM` is 2.4x (1
+connection) to 2.6x (16, 100) Redis's rate on cohere768 at the same recall; v1.2.2
+scans every vector. The vectors of cohere768 are not normalized (norms about
+14); every server computes cosine.
 
 Garnet v2.2.13 (`raw["garnet"]` in `raw.tar.gz`, not a row), measured the same
-way: `VADD` 3,833 and 3,087 a second; EF 1,280 (recall 0.960) on glove100 and 80
-(0.971) on laion768; `VSIM` 187 / 567 / 568 a second on glove100 and
-1,244 / 4,070 / 4,213 on laion768 at 1 / 16 / 100 connections; RSS a vector
-10,517 and 14,005 bytes (it has no `used_memory`). It needs the .NET 10 runtime
-(`DOTNET_ROOT`; the tarball is framework-dependent).
+way on cohere768: `VADD` 3,144 a second; EF 160 (recall 0.952); `VSIM`
+855 / 2,665 / 2,686 a second, p99 1.5 / 22.6 / 61 ms at 1 / 16 / 100
+connections; RSS a vector 13,951 bytes (it has no `used_memory`); on glove100
+4,092 `VADD` a second, EF 1,280, `VSIM` 211 / 625 / 619, RSS 10,517 bytes a
+vector. It needs the .NET 10 runtime (`DOTNET_ROOT`; the tarball is
+framework-dependent).
 
 ## Recorded run, suite 29
 
