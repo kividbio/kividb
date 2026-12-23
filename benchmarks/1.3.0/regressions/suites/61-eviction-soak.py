@@ -76,14 +76,18 @@ def run(ctx):
                OUT=os.path.join(out, "soak"), KIVIDB_NO_UPDATE_CHECK="1")
     p = subprocess.Popen(["bash", SOAK, os.path.abspath(ctx.bin), ctx.config.name], env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, start_new_session=True, stdin=subprocess.DEVNULL)
+    finished = False
     try:
         text, _ = p.communicate(timeout=1700)
+        finished = True
     finally:
         try:
             os.killpg(p.pid, signal.SIGKILL)  # memtier, redis-benchmark and servers it left behind
         except OSError:
             pass
         p.wait()
+        if not finished:
+            shutil.rmtree(out, ignore_errors=True)  # a timeout leaves no soak directory behind
     ctx.raw["soak_output"] = text[-20000:]
     raw = os.path.join(out, "soak")
     for name in ("samples.txt", "peak_over.txt", "peak_over_held.txt", "result.txt"):
