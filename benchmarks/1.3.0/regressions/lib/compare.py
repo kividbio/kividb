@@ -2,7 +2,7 @@
 """Compare a run's results with baseline.json; write summary.md and summary.json.
 
     compare.py <results-dir> [--baseline baseline.json] [--record] [--reset-gates]
-               [--allow-vm-change]
+               [--allow-vm-change] [--plan-pairs]
 
 <results-dir> holds results.jsonl (one line per engine x metric, written by
 the suites) and env.json (written by run-all.sh).
@@ -340,6 +340,213 @@ def evaluate(results, baseline, smoke=False):
     return rows, not_run, hf
 
 
+# ── The second judgement: beside the previous release, in one session ──────
+#
+# A `rel` gate compares with a value recorded on another machine on another
+# day, scaled by one factor a group. Two machines of one VM size, even of one
+# CPU model, differ by more than a gate allows on single rows, so a failed row
+# says "look again", not "slower". run-all.sh --previous then runs the
+# configurations with failed rows again, the previous release and the candidate
+# in turn, PAIR_ROUNDS rounds each, and the row is judged between the two:
+#
+#   cleared  the candidate's median is within the row's own limit (its `rel`
+#            gate's pct and abs; PAIR_PCT for a row without one) of the
+#            previous release's median;
+#   FAIL     it had failed and is not; or the row, failed before or not, is
+#            PAIR_LOSS or more worse and the two builds' ranges do not
+#            overlap: a loss too small for the limit, but one that every round
+#            shows. Rows marked `jitter` have their own limit only: a p99 moves
+#            by more than that from run to run.
+#
+# PAIR_ALWAYS runs this way whether or not a row failed: a loss of a few
+# percent on every pipelined SET is within the 10 % of a recorded value.
+# A row whose failed gate is a `bound` (a count, a flag, a pause no client may
+# see) is never cleared: what the previous release does says nothing about it.
+# Pairs that are not all there clear nothing, and make the run INVALID.
+PAIR_ROUNDS = 5
+PAIR_LOSS = 0.02
+PAIR_PCT = 10
+PAIR_ALWAYS = {
+    "35-tokio-pipelined-reads/tokio": None,  # every row
+    "27-ratelimit-restarted/t2": ("set_p16_per_s", "set_p100_per_s"),
+}
+# Gates that compare with a measured value; the others are absolute, or shown.
+PAIR_GATES = {"rel", "ratio", "vs_redis", "vs_v1_2_2"}
+
+
+def pair_config(row):
+    return "%s/%s" % (row["suite"], row["config"])
+
+
+def pair_clearable(row):
+    """A failed row the previous release can speak for."""
+    failed = [g["gate"].get("kind") for g in row["gates"] if g["status"] == "FAIL"]
+    return bool(failed) and set(failed) <= PAIR_GATES
+
+
+def plan_pairs(rows):
+    """The configurations to run again: [{"config", "rows", "why"}], those of
+    PAIR_ALWAYS that this run measured first. `rows`: the metrics asked for,
+    None for all of the configuration's."""
+    plan = {}
+    ran = {pair_config(r) for r in rows}
+    for config, metrics in PAIR_ALWAYS.items():
+        if config in ran:
+            plan[config] = {"config": config, "rows": None if metrics is None else list(metrics), "why": "always"}
+    for r in rows:
+        if r.get("status") != "FAIL" or not pair_clearable(r):
+            continue
+        p = plan.setdefault(pair_config(r), {"config": pair_config(r), "rows": [], "why": "failed"})
+        if p["rows"] is not None and r["metric"] not in p["rows"]:
+            p["rows"].append(r["metric"])
+    return list(plan.values())
+
+
+def load_paired(path):
+    """paired.jsonl: a suite's result lines, each with `round` (from 1) and
+    `build` ("previous" or "candidate"). -> {key: {build: {round: value}}}"""
+    out = {}
+    with open(path) as f:
+        for line in f:
+            if line.strip():
+                r = json.loads(line)
+                key = "%s/%s/%s" % (r["suite"], r["config"], r["metric"])
+                out.setdefault(key, {}).setdefault(r["build"], {})[int(r["round"])] = r["value"]
+    return out
+
+
+def pair_values(paired, key, build):
+    """The build's value of every round, or None if one is absent."""
+    rounds = paired.get(key, {}).get(build, {})
+    vals = [rounds.get(i) for i in range(1, PAIR_ROUNDS + 1)]
+    ok = all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vals)
+    return vals if ok else None
+
+
+def pair_limit(gates):
+    """(pct, abs) of the row's own limit: its strictest `rel` gate."""
+    rels = [g for g in gates if g.get("kind") == "rel"]
+    if not rels:
+        return PAIR_PCT, None
+    g = min(rels, key=lambda g: g["pct"])
+    return g["pct"], g.get("abs")
+
+
+def judge_pair(row, prev, cand):
+    """One row between the two builds: what is shown, and `status`:
+    "pass" or "FAIL"."""
+    gates = [g["gate"] for g in row["gates"]]
+    lower = row["better"] == "lower"
+    p, c = median(prev), median(cand)
+    diff = c - p if lower else p - c  # above 0: the candidate is worse
+    pct, slack = pair_limit(gates)
+    allowed = abs(p) * pct / 100.0
+    if slack is not None:
+        allowed = max(allowed, slack)
+    within = diff <= allowed
+    apart = min(cand) > max(prev) if lower else max(cand) < min(prev)
+    share = diff / abs(p) if p else (math.inf if diff > 0 else 0.0)
+    jittery = any(g.get("speed") is False for g in gates)
+    loss = not jittery and apart and share >= PAIR_LOSS
+    limit = "%g%%" % pct + (" or %g" % slack if slack is not None else "")
+    if loss:
+        why = "%.1f%% worse in every round (%g%% or more, ranges apart)" % (share * 100, PAIR_LOSS * 100)
+    elif not within:
+        why = "past its limit of %s%s" % (limit, "" if apart else "; the ranges overlap")
+    else:
+        why = "within its limit of %s" % limit
+    return {"previous": p, "candidate": c, "previous_range": [min(prev), max(prev)],
+            "candidate_range": [min(cand), max(cand)], "worse_pct": None if math.isinf(share) else round(share * 100, 2),
+            "within": within, "loss": loss, "status": "FAIL" if loss or not within else "pass", "why": why}
+
+
+def apply_paired(rows, paired, env):
+    """Judge the rows a second time, in place: r["first"] keeps the first
+    status, r["pair"] has the second judgement, and r["status"] (and the
+    status of the gates that had failed) is what holds. -> problems, each of
+    which makes the run INVALID. Nothing is taken from env.json's word that
+    can be read off the rows: which configurations had to run again is worked
+    out here once more."""
+    info = (env or {}).get("paired")
+    if not info:
+        return []
+    problems = []
+    engines = env.get("engines", {})
+    prev_eng = info.get("engines", {})
+    full = {"%s/%s" % (e.get("suite"), e.get("config")) for e in env.get("expected", []) if e.get("lua")}
+    stopped = {s.get("config"): s.get("why") for s in info.get("stopped") or []}
+    plan = {p["config"]: p for p in plan_pairs(rows)}
+    for config, p in sorted(plan.items()):
+        # The same compiler on both sides, or the pair compares compilers.
+        suffix = "_full" if config in full else ""
+        a = (prev_eng.get("previous" + suffix) or {}).get("rustc")
+        b = (engines.get("candidate" + suffix) or {}).get("rustc")
+        if not a or a != b:
+            problems.append("%s: the previous release was built by rustc %s and the candidate by %s: not a pair" % (
+                config, a or "?", b or "?"))
+        wanted = [r for r in rows if pair_config(r) == config and (p["rows"] is None or r["metric"] in p["rows"])]
+        names = {r["metric"] for r in wanted}
+        lack = sorted(set(p["rows"] or ()) - names) + sorted(
+            r["metric"] for r in wanted
+            if pair_values(paired, r["key"], "previous") is None or pair_values(paired, r["key"], "candidate") is None)
+        if lack:
+            problems.append("%s: not all %d rounds beside %s are there (%s): %s" % (
+                config, PAIR_ROUNDS, info.get("previous_tag") or "the previous release",
+                stopped.get(config) or "no reason recorded", ", ".join(lack)))
+    for r in rows:
+        r["first"] = r["status"]
+        if pair_config(r) not in plan:
+            continue
+        prev, cand = (pair_values(paired, r["key"], b) for b in ("previous", "candidate"))
+        kinds = {g["gate"].get("kind") for g in r["gates"]}
+        if prev is None or cand is None or not kinds & PAIR_GATES:
+            continue
+        r["pair"] = judge_pair(r, prev, cand)
+        if r["first"] == "FAIL" and r["pair"]["status"] == "pass" and pair_clearable(r):
+            r["status"] = "cleared"
+            for g in r["gates"]:
+                if g["status"] == "FAIL":
+                    g["status"] = "cleared"
+        elif r["pair"]["loss"]:
+            r["status"] = "FAIL"
+    return problems
+
+
+def pair_summary(rows, env):
+    """summary.md's section: both judgements of each row that has two."""
+    info = (env or {}).get("paired")
+    if not info:
+        return []
+    tag = info.get("previous_tag") or "the previous release"
+    L = ["## Judged again beside %s" % tag, "",
+         "%s (%s, rustc %s) and the candidate in turn on this machine, %d rounds, %s s. A failed row is cleared "
+         "if the candidate's median is within the row's own limit of %s's; any row %g%% or more worse in every "
+         "round fails." % (tag, info.get("previous_build") or "?",
+                           ((info.get("engines") or {}).get("previous") or {}).get("rustc") or "?",
+                           PAIR_ROUNDS, info.get("seconds", "?"), tag, PAIR_LOSS * 100), ""]
+    for s in info.get("stopped") or []:
+        L.append("- NOT finished: %s: %s" % (s.get("config"), s.get("why")))
+    if info.get("stopped"):
+        L.append("")
+    seen = [r for r in rows if r.get("pair")]
+    if not seen:
+        return L + ["No row was judged again.", ""]
+    L += ["| row | first judgement | %s (range) | candidate (range) | the candidate is | second judgement | result |" % tag,
+          "|---|---|---:|---:|---:|---|---|"]
+    for r in seen:
+        p = r["pair"]
+        first = "; ".join(g["limit"] for g in r["gates"] if g["status"] in ("FAIL", "cleared")) \
+            if r["first"] == "FAIL" else ""
+        L.append("| %s | %s | %s (%s to %s) | %s (%s to %s) | %s | %s | %s |" % (
+            r["key"], "FAIL: %s" % first if r["first"] == "FAIL" else r["first"],
+            fmt(p["previous"]), fmt(p["previous_range"][0]), fmt(p["previous_range"][1]),
+            fmt(p["candidate"]), fmt(p["candidate_range"][0]), fmt(p["candidate_range"][1]),
+            "worse, from 0" if p["worse_pct"] is None else "%.1f%% %s" % (
+                abs(p["worse_pct"]), "worse" if p["worse_pct"] > 0 else "better"), p["why"],
+            "**FAIL**" if r["status"] == "FAIL" else r["status"]))
+    return L + [""]
+
+
 def host_warnings(hf):
     f = hf["global"]
     if f is None:
@@ -487,7 +694,8 @@ def write_summary(outdir, rows, not_run, env, label, problems, smoke, hf=None, b
     rec_cpus = recorded_cpus(baseline or {})
     fails = [r for r in rows if r["status"] == "FAIL"]
     verdict = "INVALID" if problems else "SMOKE" if smoke else "REGRESSED" if fails else "ok"
-    summary = {"label": label, "env": env, "rows": rows, "not_run": not_run, "problems": problems,
+    cleared = [r["key"] for r in rows if r["status"] == "cleared"]
+    summary = {"cleared": cleared, "label": label, "env": env, "rows": rows, "not_run": not_run, "problems": problems,
                "failed": [r["key"] for r in fails], "verdict": verdict,
                "host_factor": {"global": hf["global"], "metrics": hf["n"], "suites": hf["groups"]},
                "recorded_cpu": rec_cpus, "warnings": warns,
@@ -498,6 +706,10 @@ def write_summary(outdir, rows, not_run, env, label, problems, smoke, hf=None, b
     L = ["# Regression suite: %s" % label, ""]
     L.append("Verdict: **%s**%s" % (verdict, " (%d failed)" % len(fails) if fails else ""))
     L.append("")
+    if cleared:
+        L += ["%d row%s failed against the recorded value and %s cleared beside the previous release: %s" % (
+            len(cleared), "" if len(cleared) == 1 else "s", "was" if len(cleared) == 1 else "were",
+            ", ".join(cleared)), ""]
     if problems:
         L += ["Why the run is invalid:", ""] + ["- %s" % p for p in problems] + [""]
     if smoke:
@@ -553,6 +765,7 @@ def write_summary(outdir, rows, not_run, env, label, problems, smoke, hf=None, b
                   "(rule applied in brackets):" % TRUST, ""]
             L += ["- %s: own %.2fx, group %.2fx (%s)" % (d["key"], d["own"], d["group"], d["rule"]) for d in hf["differ"]]
             L.append("")
+    L += pair_summary(rows, env)
     suite = None
     for r in rows:
         if r["suite"] != suite:
@@ -638,6 +851,9 @@ def main():
     ap.add_argument("--allow-vm-change", action="store_true",
                     help="compare or record on another VM size than the recorded one")
     ap.add_argument("--label")
+    ap.add_argument("--plan-pairs", action="store_true",
+                    help="only print what to run again beside the previous release (run-all.sh --previous): a line "
+                         "a configuration, <suite>/<config> TAB <metrics, or *> TAB always|failed")
     a = ap.parse_args()
     rpath = os.path.join(a.results_dir, "results.jsonl")
     results = load_results(rpath) if os.path.exists(rpath) else {}
@@ -653,7 +869,14 @@ def main():
     label = a.label or env.get("label") or os.path.basename(os.path.abspath(a.results_dir))
     problems = validity_problems(env, baseline, results, smoke, a.allow_vm_change)
     rows, not_run, hf = evaluate(results, baseline, smoke)
+    if a.plan_pairs:
+        for p in [] if smoke else plan_pairs(rows):
+            print("%s\t%s\t%s" % (p["config"], "*" if p["rows"] is None else ",".join(p["rows"]), p["why"]))
+        return 0
     problems = problems + hf["problems"]
+    if not smoke:
+        ppath = os.path.join(a.results_dir, "paired.jsonl")
+        problems += apply_paired(rows, load_paired(ppath) if os.path.exists(ppath) else {}, env)
     summary = write_summary(a.results_dir, rows, not_run, env, label, problems, smoke, hf, baseline)
     for p in problems:
         print("INVALID: %s" % p)
@@ -664,9 +887,13 @@ def main():
     if hf["global"] is not None:
         print("host speed vs recorded: %.2fx (%d v1.2.2 metrics)" % (hf["global"], hf["n"]))
     for r in rows:
+        beside = "; beside %s: %s" % (env["paired"].get("previous_tag"), r["pair"]["why"]) if r.get("pair") else ""
         if r["status"] == "FAIL":
-            print("FAIL %s: candidate %s; %s" % (r["key"], fmt(r["values"].get("candidate")),
-                                                 "; ".join(g["limit"] for g in r["gates"] if g["status"] == "FAIL")))
+            print("FAIL %s: candidate %s; %s%s" % (r["key"], fmt(r["values"].get("candidate")), "; ".join(
+                g["limit"] for g in r["gates"] if g["status"] == "FAIL") or "passed at first", beside))
+        elif r["status"] == "cleared":
+            print("cleared %s: candidate %s; %s%s" % (r["key"], fmt(r["values"].get("candidate")), "; ".join(
+                g["limit"] for g in r["gates"] if g["status"] == "cleared"), beside))
     print("verdict: %s (%d metrics, %d failed, %d not run)" % (
         summary["verdict"], len(rows), len(summary["failed"]), len(not_run)))
     if a.record:

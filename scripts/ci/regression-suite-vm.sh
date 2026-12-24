@@ -11,6 +11,9 @@
 # CAND_COMMIT, CAND_TAG (optional: a release tag such as v1.3.0 used as the candidate, no build; cand.tar is then not read), ONLY (comma list, optional), FULL (1 for the long configurations),
 # RECORD (1: `run-all.sh --record`, to write the baseline), MIN_CPUS_ONLY (1: only the suites that declare min_cpus, `run-all.sh
 # --min-cpus-only`, on the workflow's second machine, a Standard_D8s_v5).
+# PREV_TAG, PREV_COMMIT (optional: the release before the candidate's, for
+# `run-all.sh --previous`; its source tree in prev.tar), RUN_MINUTES (no round
+# beside it runs past that many minutes from this script's start: 330).
 # What the suites need and the image does not have is installed here, every
 # download pinned by SHA-256 or image digest, and checked before the long build
 # (see "requirements" below); an unmet one stops the run in minutes, not after
@@ -19,6 +22,7 @@
 # $HOME/harness/$SUITE_DIR/results/$LABEL.
 set -uo pipefail
 
+started=$(date +%s)
 cd "$HOME"
 rc=1
 finish() { echo "$rc" >"$HOME/run.exit"; }
@@ -160,15 +164,24 @@ export REDIS_SERVER=$REDIS_BIN
 # compare.py accepts it because its source tarball matched the pin.
 echo "redis-server: $REDIS_BIN sha256 $(sha256sum "$REDIS_BIN" | cut -d' ' -f1)"
 
+install_rust() {
+  if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+    curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none || return 1
+  fi
+  export PATH="$HOME/.cargo/bin:$PATH"
+}
+rustc_of() { # binary -> the Rust release that built it, from its .comment section
+  python3 -c 'import os,re,sys
+m = re.search(rb"rustc version ([0-9][0-9A-Za-z.\-]*)", open(os.path.realpath(sys.argv[1]), "rb").read())
+print(m.group(1).decode() if m else "")' "$1"
+}
+
 if [ -n "${CAND_TAG:-}" ]; then
   # The candidate is a published release (its tarballs, SHA-256 checked by run-all.sh): nothing to build.
   CAND_BIN=$CAND_TAG CAND_FULL_BIN=$CAND_TAG
 else
 echo "=== rust"
-if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-  curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none || exit 1
-fi
-export PATH="$HOME/.cargo/bin:$PATH"
+install_rust || exit 1
 
 echo "=== build candidate ($CAND_COMMIT)"
 # The toolchain the candidate pins (rust-toolchain.toml), as its own CI uses.
@@ -190,6 +203,32 @@ args=(--candidate "$CAND_BIN" --candidate-full "$CAND_FULL_BIN" --candidate-comm
 [ -n "${ONLY:-}" ] && args+=(--only "$ONLY")
 [ "${MIN_CPUS_ONLY:-0}" = 1 ] && args+=(--min-cpus-only)
 [ "${RECORD:-0}" = 1 ] && args+=(--record)
+if [ -n "${PREV_TAG:-}" ] && [ "${RECORD:-0}" != 1 ]; then
+  args+=(--previous-commit "${PREV_COMMIT:-}" --pair-until $((started + ${RUN_MINUTES:-330} * 60)))
+  PREV_BIN=$(engines_fetch_release "$PREV_TAG" default "$REGRESS_CACHE/releases") || exit 1
+  CAND_FILE=$(engines_resolve_candidate "$CAND_BIN" "$REGRESS_CACHE/releases") || exit 1
+  want=$(rustc_of "$CAND_FILE")
+  if [ "$(rustc_of "$PREV_BIN")" = "$want" ]; then
+    echo "=== $PREV_TAG: its release tarballs (rustc $want, as the candidate)"
+    args+=(--previous "$PREV_TAG")
+  else
+    # Another Rust release makes other code of the same source: by up to 10 %
+    # or more on some rows. So both sides are built by the candidate's.
+    echo "=== $PREV_TAG: built here with rustc $want (its release: $(rustc_of "$PREV_BIN"))"
+    install_rust || exit 1
+    rm -rf prev && mkdir prev && tar -xf prev.tar -C prev || exit 1
+    export RUSTUP_TOOLCHAIN=$want
+    (cd prev && cargo build --release --locked >../prev-default.log 2>&1) &
+    b1=$!
+    (cd prev && cargo build --release --locked --features lua,tls --target-dir target-full >../prev-full.log 2>&1) &
+    b2=$!
+    wait "$b1" || { tail -5 prev-default.log; exit 1; }
+    wait "$b2" || { tail -5 prev-full.log; exit 1; }
+    unset RUSTUP_TOOLCHAIN
+    args+=(--previous "$HOME/prev/target/release/kividb" --previous-full "$HOME/prev/target-full/release/kividb"
+      --previous-tag "$PREV_TAG")
+  fi
+fi
 export FULL=${FULL:-0}
 "$HERE/run-all.sh" "${args[@]}"
 rc=$?

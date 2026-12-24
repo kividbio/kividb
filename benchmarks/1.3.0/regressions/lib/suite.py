@@ -168,6 +168,14 @@ class Ctx:
         kw.setdefault("port", self.port)
         return redis.Redis(host="127.0.0.1", **kw)
 
+    def wants(self, *metrics):
+        """Whether one of `metrics` is asked for. All are, but in the rounds
+        beside the previous release (run-all.sh --previous), which run again
+        for the rows named in REGRESS_ROWS: a suite whose rows are measured
+        one after another leaves out what none of them needs."""
+        rows = [m for m in os.environ.get("REGRESS_ROWS", "").split(",") if m]
+        return not rows or any(m in rows for m in metrics)
+
     def log(self, msg):
         print("[%s %s %s] %s" % (self.suite, self.config.name, self.engine, msg), flush=True)
 

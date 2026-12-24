@@ -655,5 +655,219 @@ class GateStrict(unittest.TestCase):
         self.assertTrue(any("redis-server" in p for p in probs), probs)
 
 
+class Paired(unittest.TestCase):
+    """The second judgement, beside the previous release (run-all.sh
+    --previous): suite s/c of this file, qps recorded at 1,500."""
+
+    ROUNDS = compare.PAIR_ROUNDS
+
+    def env(self, **kw):
+        eng = {"candidate": {"rustc": "1.100.1"}}
+        info = {"previous_tag": "v1.2.2", "previous_commit": "abc", "previous_build": "its release tarball",
+                "seconds": 60, "engines": {"previous": {"rustc": "1.100.1"}}, "stopped": []}
+        info.update(kw)
+        return {"engines": eng, "paired": info, "expected": [{"suite": "s", "config": "c", "engines": []}]}
+
+    @staticmethod
+    def pairs(key, previous, candidate):
+        return {key: {"previous": dict(enumerate(previous, 1)), "candidate": dict(enumerate(candidate, 1))}}
+
+    def judge(self, factors, paired, env=None, always=None, gates=None):
+        """The rows of a run whose candidate is `factors` of the recorded one,
+        judged both times. always: PAIR_ALWAYS for this test (none)."""
+        res = run(1.0, factors)
+        for name, g in (gates or {}).items():
+            res["s/c/" + name]["gate"] = g
+        b = baseline()
+        for name, g in (gates or {}).items():
+            b["metrics"]["s/c/" + name]["gate"] = g
+        rows, _, _ = compare.evaluate(res, b)
+        saved, compare.PAIR_ALWAYS = compare.PAIR_ALWAYS, always or {}
+        try:
+            problems = compare.apply_paired(rows, paired, env or self.env())
+        finally:
+            compare.PAIR_ALWAYS = saved
+        return {r["metric"]: r for r in rows}, problems
+
+    # qps failed at first (20 % under the recorded value) in each of these.
+    SLOW = {"qps": 0.8}
+
+    def test_a_failed_row_is_cleared_beside_the_previous_release(self):
+        rows, problems = self.judge(self.SLOW, self.pairs(
+            "s/c/qps", [1200, 1210, 1190, 1205, 1195], [1198, 1212, 1188, 1201, 1190]))
+        self.assertEqual(problems, [])
+        self.assertEqual((rows["qps"]["first"], rows["qps"]["status"]), ("FAIL", "cleared"))
+        self.assertEqual([g["status"] for g in rows["qps"]["gates"]], ["cleared"])
+
+    def test_a_row_past_its_own_limit_stays_failed(self):
+        # 15 % under the previous release's median, the ranges overlapping.
+        rows, _ = self.judge(self.SLOW, self.pairs(
+            "s/c/qps", [1000, 1200, 1210, 1190, 1205], [1020, 1020, 1015, 1030, 1025]))
+        self.assertEqual(rows["qps"]["status"], "FAIL")
+        self.assertFalse(rows["qps"]["pair"]["within"])
+        self.assertFalse(rows["qps"]["pair"]["loss"])
+
+    def test_three_percent_in_every_round_fails(self):
+        # Within the row's 10 %, but the ranges do not meet.
+        slow = self.pairs("s/c/qps", [1200, 1205, 1195, 1202, 1198], [1164, 1168, 1160, 1166, 1162])
+        rows, _ = self.judge(self.SLOW, slow)
+        self.assertEqual(rows["qps"]["status"], "FAIL")
+        self.assertTrue(rows["qps"]["pair"]["within"] and rows["qps"]["pair"]["loss"])
+        # And a row that passed at first, in a configuration that always runs again.
+        rows, _ = self.judge({}, slow, always={"s/c": ("qps",)})
+        self.assertEqual((rows["qps"]["first"], rows["qps"]["status"]), ("pass", "FAIL"))
+
+    def test_three_percent_with_the_ranges_overlapping_passes(self):
+        rows, _ = self.judge(self.SLOW, self.pairs(
+            "s/c/qps", [1200, 1230, 1165, 1202, 1198], [1164, 1180, 1140, 1166, 1162]))
+        self.assertEqual(rows["qps"]["status"], "cleared")
+
+    def test_a_loss_under_two_percent_passes_however_steady(self):
+        rows, _ = self.judge(self.SLOW, self.pairs(
+            "s/c/qps", [1200, 1201, 1202, 1203, 1204], [1184, 1185, 1186, 1187, 1188]))
+        self.assertEqual(rows["qps"]["status"], "cleared")
+
+    def test_lower_is_better_is_judged_the_other_way_round(self):
+        up = self.pairs("s/c/t1_ms", [10.0, 10.1, 9.9, 10.0, 10.0], [10.4, 10.5, 10.3, 10.4, 10.4])
+        rows, _ = self.judge({"t1_ms": 1.3}, up)
+        self.assertEqual(rows["t1_ms"]["status"], "FAIL")
+        down = self.pairs("s/c/t1_ms", [10.4, 10.5, 10.3, 10.4, 10.4], [10.0, 10.1, 9.9, 10.0, 10.0])
+        rows, _ = self.judge({"t1_ms": 1.3}, down)
+        self.assertEqual(rows["t1_ms"]["status"], "cleared")
+
+    def test_an_absent_round_clears_nothing_and_is_invalid(self):
+        for paired in ({}, self.pairs("s/c/qps", [1200] * 5, [1200] * 4),
+                       self.pairs("s/c/qps", [1200] * 5, [1200, 1200, None, 1200, 1200])):
+            rows, problems = self.judge(self.SLOW, paired)
+            self.assertEqual(rows["qps"]["status"], "FAIL")
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("not all %d rounds" % self.ROUNDS, problems[0])
+
+    def test_time_running_out_is_invalid_and_says_so(self):
+        env = self.env(stopped=[{"config": "s/c", "why": "time ran out in round 3 of 5"}])
+        rows, problems = self.judge(self.SLOW, self.pairs("s/c/qps", [1200] * 2, [1200] * 2), env)
+        self.assertEqual(rows["qps"]["status"], "FAIL")
+        self.assertIn("time ran out in round 3 of 5", problems[0])
+        # The same for one that always runs, though none of its rows had failed.
+        rows, problems = self.judge({}, {}, env, always={"s/c": None})
+        self.assertEqual(rows["qps"]["status"], "pass")
+        self.assertIn("time ran out in round 3 of 5", problems[0])
+
+    def test_what_has_to_run_again_is_not_taken_from_env_json(self):
+        # A run that says nothing was stopped, and has no pair for its failed row.
+        _, problems = self.judge(self.SLOW, {}, self.env(stopped=[]))
+        self.assertIn("no reason recorded", problems[0])
+
+    def test_two_compilers_are_no_pair(self):
+        same = self.pairs("s/c/qps", [1200] * 5, [1200] * 5)
+        for rustc in ("1.100.0", None):
+            _, problems = self.judge(self.SLOW, same, self.env(engines={"previous": {"rustc": rustc}}))
+            self.assertIn("not a pair", problems[0])
+        # A configuration of the lua,tls builds goes by those.
+        env = self.env(engines={"previous": {"rustc": "1.100.1"}, "previous_full": {"rustc": "1.100.0"}})
+        env["engines"]["candidate_full"] = {"rustc": "1.100.1"}
+        env["expected"][0]["lua"] = True
+        self.assertIn("1.100.0", self.judge(self.SLOW, same, env)[1][0])
+
+    def test_a_jitter_row_has_its_own_limit_only(self):
+        gates = {"t1_ms": [{"kind": "rel", "pct": 50, "speed": False}]}
+        apart = self.pairs("s/c/t1_ms", [10.0, 10.1, 9.9, 10.0, 10.0], [13.0, 13.1, 12.9, 13.0, 13.0])
+        rows, _ = self.judge({"t1_ms": 1.6}, apart, gates=gates)
+        self.assertEqual((rows["t1_ms"]["first"], rows["t1_ms"]["status"]), ("FAIL", "cleared"))
+
+    def test_an_absolute_limit_is_never_cleared(self):
+        gates = {"t1_ms": [{"kind": "bound", "max": 5}]}
+        same = self.pairs("s/c/t1_ms", [8.0] * 5, [8.0] * 5)
+        rows, problems = self.judge({}, same, gates=gates)
+        self.assertEqual((rows["t1_ms"]["status"], problems), ("FAIL", []))
+        res = run(1.0)
+        res["s/c/t1_ms"]["gate"] = gates["t1_ms"]
+        judged, _, _ = compare.evaluate(res, {"metrics": {}})
+        self.assertEqual(compare.plan_pairs(judged), [])  # so it is not run again either
+
+    def test_a_row_without_a_limit_of_its_own_has_ten_percent(self):
+        self.assertEqual(compare.pair_limit([{"kind": "vs_v1_2_2", "max_x": 0.1}]), (10, None))
+        self.assertEqual(compare.pair_limit([{"kind": "ratio", "keep": 0.6}, {"kind": "rel", "pct": 5, "abs": 2}]), (5, 2))
+
+    def test_the_plan(self):
+        res = run(1.0, {"qps": 0.8, "t1_ms": 1.3})
+        rows, _, _ = compare.evaluate(res, baseline())
+        self.assertEqual(compare.plan_pairs(rows), [{"config": "s/c", "rows": ["qps", "t1_ms"], "why": "failed"}])
+        saved, compare.PAIR_ALWAYS = compare.PAIR_ALWAYS, {"s/c": ("t2_s",), "o/c": None}
+        try:
+            self.assertEqual(compare.plan_pairs(rows),
+                             [{"config": "s/c", "rows": ["t2_s", "qps", "t1_ms"], "why": "always"}])
+        finally:
+            compare.PAIR_ALWAYS = saved
+
+    def test_the_configurations_that_always_run_exist(self):
+        import glob
+        import json
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "baseline.json")) as f:
+            metrics = json.load(f)["metrics"]
+        for config, rows in compare.PAIR_ALWAYS.items():
+            suite, name = config.split("/")
+            files = glob.glob(os.path.join(here, "..", "suites", suite + ".py"))
+            self.assertEqual(len(files), 1, config)
+            out = subprocess.run([sys.executable, files[0], "--configs"], capture_output=True, text=True, check=True)
+            self.assertIn(name, [json.loads(line)["name"] for line in out.stdout.splitlines()])
+            for r in rows or ():
+                self.assertIn("%s/%s" % (config, r), metrics)
+
+    def test_the_summary_shows_both_judgements(self):
+        rows, _ = self.judge(self.SLOW, self.pairs("s/c/qps", [1200] * 5, [1190] * 5))
+        text = "\n".join(compare.pair_summary(list(rows.values()), self.env()))
+        line = [x for x in text.split("\n") if x.startswith("| s/c/qps")][0]
+        self.assertIn("FAIL: >= ", line)
+        self.assertIn("within its limit of 10%", line)
+        self.assertTrue(line.endswith("| cleared |"), line)
+
+
+class PairedGate(unittest.TestCase):
+    """What scripts/release/regression_gate.py makes of such a run."""
+
+    ALWAYS = {"s/c": None}
+    PREVIOUS = ("v1.2.2", "abc")
+
+    def test_the_release_before(self):
+        tags = ["v1.2.1", "v1.2.2", "v1.3.0-rc1", "v1.3.0", "v1.4.0", "v1.4.1-rc1", "1.4.9-src", "v1.10.0", "junk"]
+        for version, want in (("1.3.0", "v1.2.2"), ("v1.4.1-rc1", "v1.4.0"), ("1.4.0", "v1.3.0"),
+                              ("1.2.1", None), ("2.0.0", "v1.10.0"), ("nonsense", None)):
+            self.assertEqual(regression_gate.previous_release(version, tags), want, version)
+
+    def reasons(self, info, rows=({"suite": "s", "config": "c"},), previous=PREVIOUS):
+        return regression_gate.pair_reasons({"paired": info} if info else {}, rows, self.ALWAYS, previous)
+
+    def test_a_run_never_put_beside_the_previous_release_is_refused(self):
+        self.assertIn("not run beside", self.reasons(None)[0])
+        self.assertEqual(self.reasons(None, rows=[{"suite": "other", "config": "c"}]), [])
+
+    def test_only_the_release_before_counts(self):
+        ok = {"previous_tag": "v1.2.2", "previous_commit": "abc"}
+        self.assertEqual(self.reasons(ok), [])
+        self.assertIn("the release before this one is", self.reasons(dict(ok, previous_tag="v1.2.1"))[0])
+        self.assertIn("commit", self.reasons(dict(ok, previous_commit="def"))[0])
+        self.assertIn("commit", self.reasons(dict(ok, previous_commit=None), previous=("v1.2.2", ""))[0])
+        self.assertIn("no stable release", self.reasons(ok, previous=(None, None))[0])
+
+    def test_the_second_judgement_is_made_again_from_the_raw_data(self):
+        res = run(1.0, {"qps": 0.8})
+        env = {"vm": "X", "engines_selected": ["candidate"], "engines": {"candidate": {"rustc": "1.100.1"}},
+               "expected": [{"suite": "s", "config": "c", "engines": ["candidate"]}],
+               "paired": {"previous_tag": "v1.2.2", "previous_commit": "abc", "engines": {"previous": {"rustc": "1.100.1"}}}}
+        for candidate, verdict, failed in (([1200] * 5, "ok", []), ([1150] * 5, "REGRESSED", ["s/c/qps"]),
+                                           ([1200] * 4, "INVALID", ["s/c/qps"])):
+            summ = regression_gate.rejudge(compare, env, res, baseline(), Paired.pairs("s/c/qps", [1201, 1202, 1200, 1203, 1199], candidate))
+            self.assertEqual((summ["verdict"], summ["failed"]), (verdict, failed))
+        # Without the pairs in the raw data, env.json's word for them is worth nothing.
+        self.assertEqual(regression_gate.rejudge(compare, env, res, baseline())["verdict"], "INVALID")
+
+    def test_a_cleared_session_gate_covers_its_suite(self):
+        rows = [{"key": "s/c/x", "gates": [{"gate": {"kind": "vs_v1_2_2"}, "status": "cleared"}]}]
+        self.assertEqual(regression_gate.session_unjudged(rows, {"s"}), {})
+
+
 if __name__ == "__main__":
     unittest.main()
