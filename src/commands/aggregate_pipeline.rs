@@ -55,6 +55,11 @@ pub(crate) fn held_number(value: &str) -> Option<f64> {
 /// front of it, so that it is not taken for what the marker marks.
 pub(crate) const ESCAPE: char = '\u{3}';
 
+/// Whether a row's value is a list a reducer made.
+pub(crate) fn is_nested(value: &str) -> bool {
+    value.starts_with(NESTED)
+}
+
 /// `raw`, a value as a document holds it, as a row holds it: with [`ESCAPE`]
 /// in front if it starts with a marker.
 pub(crate) fn escaped(raw: &str) -> std::borrow::Cow<'_, str> {
@@ -320,6 +325,80 @@ fn step(cmd: &[&[u8]], at: usize, n: usize) -> usize {
     at.saturating_add(n).min(cmd.len())
 }
 
+/// The options that are a word alone, and those that take one value. Of the
+/// ones Redis takes in `FT.AGGREGATE`, those that change nothing here are
+/// taken too, and `WITHSCHEMA`, which redis-py can send.
+const WORD_OPTIONS: [&str; 12] = [
+    "VERBATIM",
+    "ADDSCORES",
+    "NOSTOPWORDS",
+    "WITHSCORES",
+    "EXPLAINSCORE",
+    "NOCONTENT",
+    "INORDER",
+    "WITHRAWIDS",
+    "WITHCOUNT",
+    "WITHOUTCOUNT",
+    "WITHSCHEMA",
+    "_NUM_SSTRING",
+];
+const VALUE_OPTIONS: [&str; 9] = [
+    "DIALECT",
+    "SCORER",
+    "TIMEOUT",
+    "LANGUAGE",
+    "SLOP",
+    "FORMAT",
+    "PAYLOAD",
+    "EXPANDER",
+    "BM25STD_TANH_FACTOR",
+];
+
+/// Whether every word of the command from `cmd[start]` on is a clause, an
+/// option or part of one, as Redis has it: a word that is not, such as what
+/// follows a `FILTER`'s one argument, is an error and not left out. Not for a
+/// command another master sends on, which may say what this release does not
+/// know (`cluster::search`).
+pub fn check_known(cmd: &[&[u8]], start: usize) -> Result<(), String> {
+    let mut i = start;
+    while i < cmd.len() {
+        let clause = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
+        match clause.as_str() {
+            "LOAD" | "GROUPBY" | "APPLY" | "FILTER" | "SORTBY" | "LIMIT" | "PARAMS"
+            | "WITHCURSOR" => {}
+            word if WORD_OPTIONS.contains(&word) => {}
+            word if VALUE_OPTIONS.contains(&word) => {
+                if i + 1 >= cmd.len() {
+                    return Err(none_provided(word));
+                }
+            }
+            // They say which documents or fields the query is held to.
+            "INKEYS" | "INFIELDS" => {
+                return Err(format!("{clause} is not supported by FT.AGGREGATE"));
+            }
+            _ => {
+                return Err(format!(
+                    "Unknown argument `{}` at position {i} for <main>",
+                    String::from_utf8_lossy(cmd[i])
+                ));
+            }
+        }
+        i = clause_end(cmd, i);
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Why the steps that ran last on this thread gave no answer.
+    static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The error of the steps that ran last on this thread ([`run_from`]), if
+/// they were given up.
+pub fn refused() -> Option<&'static str> {
+    REFUSED.take()
+}
+
 /// Where the clause at `cmd[i]` ends: what [`run_within`] steps over for it,
 /// without running it. Always past `i`, and never past the end of `cmd`.
 fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
@@ -342,7 +421,8 @@ fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
             at
         }
         "APPLY" if is(i + 2, "AS") => step(cmd, i, 4),
-        "APPLY" | "FILTER" | "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => step(cmd, i, 2),
+        "APPLY" | "FILTER" => step(cmd, i, 2),
+        _ if VALUE_OPTIONS.contains(&clause.as_str()) => step(cmd, i, 2),
         "SORTBY" => {
             let at = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             if is(at, "MAX") { step(cmd, at, 2) } else { at }
@@ -365,7 +445,8 @@ fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
 /// `REDUCE`'s `nargs`, `SORTBY n`, `PARAMS n`) is a number of the size
 /// Redis takes, and no more than the arguments left; `SORTBY`'s `MAX`,
 /// `LIMIT`'s two numbers and `WITHCURSOR`'s `COUNT` and `MAXIDLE` are
-/// numbers. The errors are Redis 8.10's, without its `SEARCH_PARSE_ARGS`
+/// numbers; the expressions of `APPLY` and `FILTER` are read whole, and an
+/// `APPLY`'s `AS` has its name. The errors are Redis 8.10's, without its `SEARCH_PARSE_ARGS`
 /// code, as the other search errors here are.
 pub fn check(cmd: &[&[u8]], start: usize) -> Result<(), String> {
     let is = |at: usize, word: &str| {
@@ -427,10 +508,28 @@ pub fn check(cmd: &[&[u8]], start: usize) -> Result<(), String> {
                 }
                 at
             }
+            "APPLY" | "FILTER" => {
+                let Some(expr) = cmd.get(i + 1) else {
+                    return Err(none_provided("APPLY/FILTER"));
+                };
+                parse_step(expr)?;
+                if clause == "APPLY" && is(i + 2, "AS") {
+                    let name = cmd.get(i + 3).ok_or("AS needs argument")?;
+                    std::str::from_utf8(name)
+                        .map_err(|_| "The name after AS must be valid UTF-8")?;
+                }
+                clause_end(cmd, i)
+            }
             _ => clause_end(cmd, i),
         };
     }
     Ok(())
+}
+
+/// The expression of an `APPLY` or a `FILTER`.
+fn parse_step(expr: &[u8]) -> Result<crate::commands::expr::Expr, String> {
+    let text = std::str::from_utf8(expr).map_err(|_| "An expression must be valid UTF-8")?;
+    crate::commands::expr::parse(text)
 }
 
 fn none_provided(what: &str) -> String {
@@ -545,7 +644,10 @@ pub fn run_from(
     mut cut: bool,
     mut groups: Option<usize>,
 ) -> (Vec<Row>, bool, Option<usize>) {
+    use crate::commands::expr::{Limits, Stop, TOO_LARGE, eval_row};
     use crate::commands::search::{deadline_due, no_time_for};
+    REFUSED.set(None);
+    let limits = Limits::new(deadline);
     let mut i = start_idx;
     // Whether a `SORTBY` has run since the last `GROUPBY`.
     let mut sorted = false;
@@ -596,9 +698,8 @@ pub fn run_from(
             "APPLY" => {
                 i += 1;
                 if let Some(expr_bytes) = cmd.get(i) {
-                    if let Ok(expr_str) = std::str::from_utf8(expr_bytes)
-                        && let Some(ast) = crate::commands::expr::parse(expr_str)
-                    {
+                    // `check` has refused what is no expression.
+                    if let Ok(ast) = parse_step(expr_bytes) {
                         i += 1;
                         // Optional AS <alias>
                         let alias = if cmd
@@ -617,7 +718,7 @@ pub fn run_from(
                             a
                         } else {
                             // no alias keyword — synthesise from expression
-                            expr_str.to_string()
+                            String::from_utf8_lossy(expr_bytes).into_owned()
                         };
 
                         let mut seen = 0u32;
@@ -628,8 +729,12 @@ pub fn run_from(
                                 cut = true;
                                 break;
                             }
-                            let value = crate::commands::expr::eval(&ast, row).row_string();
-                            row.insert(alias.clone(), value);
+                            let Some(value) = eval_row(&ast, row, &limits) else {
+                                done = at;
+                                cut = true;
+                                break;
+                            };
+                            row.insert(alias.clone(), value.row_string());
                         }
                         rows.truncate(done);
                     } else {
@@ -642,15 +747,23 @@ pub fn run_from(
                 let before = rows.len();
                 i += 1;
                 if let Some(expr_bytes) = cmd.get(i) {
-                    if let Ok(expr_str) = std::str::from_utf8(expr_bytes)
-                        && let Some(ast) = crate::commands::expr::parse(expr_str)
-                    {
+                    // `check` has refused what is no expression; no row
+                    // passes one.
+                    let ast = parse_step(expr_bytes);
+                    if ast.is_err() {
+                        rows.clear();
+                    }
+                    if let Ok(ast) = ast {
                         let mut seen = 0u32;
                         rows.retain(|row| {
                             if !cut && deadline_due(deadline, &mut seen) {
                                 cut = true;
                             }
-                            !cut && crate::commands::expr::eval(&ast, row).is_truthy()
+                            !cut && {
+                                let value = eval_row(&ast, row, &limits);
+                                cut |= value.is_none();
+                                value.is_some_and(|value| value.is_truthy())
+                            }
                         });
                     }
                     i += 1;
@@ -770,10 +883,6 @@ pub fn run_from(
                 i = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             }
 
-            // Read where the command is: they say nothing to the pipeline.
-            "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => {
-                i += 2;
-            }
             // `WITHCURSOR [COUNT n] [MAXIDLE ms]`
             "WITHCURSOR" => {
                 i += 1;
@@ -784,9 +893,13 @@ pub fn run_from(
                 }
             }
 
-            _ => {
-                i += 1;
-            }
+            // Options are read where the command is: they say nothing to
+            // the pipeline.
+            _ => i = clause_end(cmd, i),
+        }
+        if limits.stopped() == Some(Stop::TooLarge) {
+            REFUSED.set(Some(TOO_LARGE));
+            return (Vec::new(), false, None);
         }
     }
 
@@ -1040,12 +1153,12 @@ impl Running {
     /// The reducer's value for a group of `members` documents.
     fn value(self, members: usize) -> String {
         match self {
-            Running::Count => members.to_string(),
+            Running::Count => number_value(members as f64),
             Running::Sum(sum, count) => number_value(sum_of(sum, count)),
             Running::Avg(sum, count) => number_value(average_of(sum, count)),
             Running::Min(n) => number_value(n.unwrap_or(f64::INFINITY)),
             Running::Max(n) => number_value(n.unwrap_or(f64::NEG_INFINITY)),
-            Running::Distinct(seen) => seen.len().to_string(),
+            Running::Distinct(seen) => number_value(seen.len() as f64),
         }
     }
 }
@@ -1152,10 +1265,8 @@ impl StreamGroups {
                         numeric_distinct: Vec::new(),
                     });
                 }
-                b"LOAD" | b"PARAMS" | b"DIALECT" | b"SCORER" | b"TIMEOUT" | b"LANGUAGE"
-                | b"WITHCURSOR" => i = clause_end(cmd, i),
                 b"APPLY" | b"FILTER" | b"SORTBY" | b"LIMIT" => return None,
-                _ => i += 1,
+                _ => i = clause_end(cmd, i),
             }
         }
         None
@@ -1326,7 +1437,7 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
     };
 
     match func {
-        "COUNT" => members.len().to_string(),
+        "COUNT" => number_value(members.len() as f64),
         // Of the values that are numbers: with none, SUM and AVG are NaN,
         // MIN is infinity and MAX minus infinity, as in Redis.
         "SUM" => {
@@ -1349,11 +1460,11 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
         ),
         "COUNT_DISTINCT" | "COUNT_DISTINCTISH" => {
             let mut seen: ahash::AHashSet<&str> = ahash::AHashSet::new();
-            members
+            let distinct = members
                 .iter()
                 .filter(|row| seen.insert(row.get(field).map_or("", |v| v.as_str())))
-                .count()
-                .to_string()
+                .count();
+            number_value(distinct as f64)
         }
         "STDDEV" => {
             // Of a sample: n - 1 below the line.
@@ -1821,14 +1932,14 @@ mod tests {
         assert!(cut);
         let counted: usize = out
             .iter()
-            .map(|row| row["c"].parse::<usize>().unwrap())
+            .map(|row| as_number(&row["c"]).unwrap() as usize)
             .sum();
         assert!(counted < many);
         let (out, cut) = run_within(rows(many), &cmd, 3, later);
         assert!(!cut);
         let counted: usize = out
             .iter()
-            .map(|row| row["c"].parse::<usize>().unwrap())
+            .map(|row| as_number(&row["c"]).unwrap() as usize)
             .sum();
         assert_eq!(counted, many);
     }

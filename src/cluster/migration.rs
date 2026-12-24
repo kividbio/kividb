@@ -4032,6 +4032,28 @@ pub fn accept_apply(cluster: &ClusterState, task_id: &str, client_id: u64) -> Re
     }
 }
 
+/// Whether `request`, still arriving from client `client_id`, is data of an
+/// import under way here: a `CLUSTER SYNCSLOTS APPLY` of its task, from the
+/// attempt's source ([`accept_apply`]). A write the source took, or a key it
+/// holds, is not held to this node's `client-query-buffer-limit`.
+pub fn is_import_data(cluster: &ClusterState, request: &[u8], client_id: u64) -> bool {
+    crate::resp::parse::first_arguments(request, 4)
+        .is_some_and(|start| applies_to_import(cluster, &start, client_id))
+}
+
+/// [`is_import_data`] of a command that has arrived.
+pub fn applies_to_import(cluster: &ClusterState, cmd: &[&[u8]], client_id: u64) -> bool {
+    let [name, sub, action, task, ..] = cmd else {
+        return false;
+    };
+    cluster.enabled
+        && name.eq_ignore_ascii_case(b"CLUSTER")
+        && sub.eq_ignore_ascii_case(b"SYNCSLOTS")
+        && action.eq_ignore_ascii_case(b"APPLY")
+        && std::str::from_utf8(task)
+            .is_ok_and(|task| accept_apply(cluster, task, client_id).is_ok())
+}
+
 /// `CLUSTER SYNCSLOTS TAKEOVER`, on the destination, from client
 /// `client_id`: everything has arrived; take ownership of the slots. It
 /// waits (for the AOF, for this node's replicas, for the saves) for at most

@@ -442,7 +442,9 @@ fn enable_aof(ctx: &Ctx) -> Vec<u8> {
     // left a window where the next write could miss both the dump and the
     // delta — and on io_uring the connection still carried the boot-time
     // aof_enabled=false, so that write was never logged at all.
-    if let Err(e) = crate::aof::checkpoint_noting(&turn, ctx.store, ctx.index_store, &mut || {}) {
+    if let Err(e) =
+        crate::aof::checkpoint_noting(&turn, ctx.store, ctx.index_store, None, &mut || {})
+    {
         crate::aof::set_aof_enabled(false);
         return resp_error(&format!("ERR enabling AOF failed: {e}"));
     }
@@ -762,6 +764,17 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
                     Some(resp_simple("OK"))
                 }
                 None => Some(resp_error("ERR argument must be 'yes', 'tags' or 'no'")),
+            },
+            "lua-connection-affinity" => match value.to_ascii_lowercase().as_str() {
+                "yes" => {
+                    crate::tag_locks::set_connections_move(true);
+                    Some(resp_simple("OK"))
+                }
+                "no" => {
+                    crate::tag_locks::set_connections_move(false);
+                    Some(resp_simple("OK"))
+                }
+                _ => Some(resp_error("ERR argument must be 'yes' or 'no'")),
             },
             "key-access-tracking" => match value.to_ascii_lowercase().as_str() {
                 "yes" => {
@@ -2613,6 +2626,15 @@ fn config_rows(ctx: &Ctx) -> Vec<(String, String)> {
         (
             "lua-parallel-scripts",
             crate::tag_locks::mode().name().to_string(),
+        ),
+        (
+            "lua-connection-affinity",
+            if crate::tag_locks::connections_move() {
+                "yes"
+            } else {
+                "no"
+            }
+            .to_string(),
         ),
         ("busy-reply-threshold", lua_time_limit),
         (

@@ -63,6 +63,78 @@ others which dialect it read the query in.
   `FT.ALTER`, for every document, unless it is given `SKIPINITIALSCAN` too. The
   index after a restart, or on a replica that has synced in full, has them all.
 
+## `TAG` clauses
+
+`@country:{US | BG}` finds the documents with one of the tags named. In the
+braces `|` separates the tags, spaces at the ends of a tag are trimmed, a `*`
+at the end of a tag makes it a prefix (`{US*}`) and a `$` at its start names a
+parameter (`{$country}`, with `PARAMS`).
+
+An escaped or quoted character is a character of the tag, as in Redis:
+
+| Clause | Finds |
+|---|---|
+| `{US*}`, `{"US"*}` | the tags that start with `US` |
+| `{US\*}`, `{"US*"}` | the tag `US*` |
+| `{US\**}` | the tags that start with `US*` |
+| `{\$US}`, `{"$US"}` | the tag `$US` |
+| `{US\\|BG}`, `{"US\|BG"}` | the tag `US\|BG` |
+
+A client that puts text from elsewhere in a clause escapes every character
+that is not a letter, a digit or `_`, or gives the tag as a parameter: a
+parameter's value is one tag, and a `*`, a `$`, a `|` or a `}` in it is a
+character of that tag. In a parameter's value and in quotes, a backslash
+before punctuation or a space is an escape (`US\*` is the tag `US*`), and
+before anything else it is a character (`a\b`).
+
+## Expressions
+
+`FILTER` and `APPLY` of `FT.AGGREGATE` and `FT.HYBRID`, and `FILTER` of
+`FT.CREATE`, take an expression over a row's fields:
+`@status == "open" && @price * 1.2 < 100`.
+
+A string is in double or in single quotes, and ends at the first quote of its
+own kind that is not escaped. The other kind is a character of it. A backslash
+before punctuation or a space is an escape, and before anything else a
+character, as in Redis:
+
+| String | Text |
+|---|---|
+| `"it's"`, `'it\'s'` | `it's` |
+| `"say \"hi\""`, `'say "hi"'` | `say "hi"` |
+| `"a\\b"`, `"a\b"` | `a\b` |
+| `"$US"`, `'US*'` | `$US`, `US*` |
+
+`$name` is not a parameter in an expression, in a string or outside one, in
+Redis as here. Text from elsewhere is best matched in the query, where
+`PARAMS` gives it as it is (`@country:{$c}`, see [`TAG` clauses](#tag-clauses)
+for the backslashes in it). In an expression, put a backslash before each
+backslash and each quote of the text (`\` to `\\`, then `"` to `\"`) and the
+whole in quotes.
+
+An expression is read whole. A string that is not closed, a character that is
+no part of an expression, something after its end, or a function that does not
+exist is an error, before any row is read. `@a\.b` names the field `a.b`.
+An expression has at most 1024 parts and nests at most 64 deep. The texts that
+`+` and `format` make in one query, over what its rows hold, come to 256 MB at
+most; past that the query is an error.
+
+`==`, `!=`, `<`, `<=`, `>` and `>=` compare two texts byte by byte, and two
+values of which one is a number as numbers. A NUMERIC field, a number written
+without quotes, and what a function, a reducer or an `APPLY` computed are
+numbers. Any other field is a text, also when it holds digits: with `100` and
+`1e2` in a TAG field, `@code == "100"` is true of the first and `@code == 100`
+of both, and `@code < "9"` is true of both. A text that is no number is
+neither below, above nor equal to one. In an index's `FILTER`, a comparison
+with a field the document does not have is false.
+
+The `FILTER` of an index made by 1.3.0 or earlier keeps the meaning it had
+there: strings have no escapes, and two texts that read as numbers compare as
+numbers. Drop the index and create it again to have it read as above.
+
+`FILTER` and `APPLY` take one argument. A word that is no clause or option of
+`FT.AGGREGATE` is an error.
+
 ## `GEO` fields
 
 `FT.CREATE ... SCHEMA loc GEO` indexes points. A hash field holds
@@ -123,6 +195,14 @@ x86_64 only.
 
 ## Index builds and `EF_RUNTIME`
 
+**A small `M` leaves some documents out of reach.** An HNSW search follows links from
+vector to vector, and a vector to which no other keeps a link is found by no unfiltered
+search, whatever its `EF_RUNTIME`. That is so for any HNSW graph; the rarer, the more
+links there are. In one test set: about 4 % of 10,000 with `M 4
+EF_CONSTRUCTION 16`, 37 of 25,000 with `M 8 EF_CONSTRUCTION 64`, 1 of 25,000 with
+`M 16 EF_CONSTRUCTION 200`. Keep `M` at 16 or more where each document has to be found,
+or use a `FLAT` index, which measures them all.
+
 - **Vectors are linked into an HNSW graph by helper threads**, as many as
   `search-index-threads` says (`--search-index-threads`, or in the configuration file;
   read at startup, `CONFIG GET` shows it): a number, 0 meaning each write links its own
@@ -161,12 +241,34 @@ x86_64 only.
     limit the whole time).
 - A write puts its vector in the graph's backlog and returns; a search measures every
   vector of the backlog exactly, beside what it finds in the graph, so a document is found
-  from the moment its `HSET` is answered, as before. The backlog holds at most 1,024
-  vectors, and at most 128 Ki floats (85 vectors of 1,536 dimensions, 341 of 384; never
-  fewer than 64): a writer that finds it full links its vector itself. The walk that indexes the
+  from the moment its `HSET` is answered. A write links its own vector when it
+  finds 1,024 vectors in the backlog, or 128 Ki floats (85 vectors of 1,536 dimensions,
+  341 of 384; never fewer than 64). Two kinds of writes go past that beside searches that
+  keep the server busy (below): writes that wait for room, to twice as many at most, and
+  those of a transaction, whose vectors are linked once it has ended: an `EXEC` of 4,000
+  `HSET`s may leave 4,000 waiting until then, and every search measures them. The walk that indexes the
   documents already there (`FT.CREATE` on existing keys, a restart, a replica's full sync)
   hands its vectors over the same way. A graph of fewer than 1,000 nodes links each vector
   in the write.
+- **Vectors written while KNN searches keep the server busy do not wait behind them.** A
+  worker runs its connections' commands one after another. While vectors are being
+  written (one in the last second) and KNN `FT.SEARCH`es, with the links made in the
+  writes, take half the workers' time or more (the searches a tenth at least), the
+  searches (from 0.3 ms each on average) and the links of the written vectors
+  run on threads of their own, as many as `--threads`; the connection that sent a search
+  waits for it there. While searches wait, the links have a third of those threads' time,
+  whatever a link takes, and all of it while none does. A written vector is in the backlog
+  when its write is answered. A write (`HSET`, `HMSET`) that finds as many vectors there as
+  there are threads (4 at least) is answered once a link has ended for it, its worker
+  serving others meanwhile: so a client that writes as fast as it is answered writes at the
+  pace of the links and leaves the searches two thirds of the time. Where a write cannot
+  wait (in `EXEC` or a script, `JSON.SET`, a replica's stream), one that finds the backlog
+  full links its own vector, and that comes off the links' third. The time the slow log has
+  for such a search or write includes what it waited for a thread or for room. With
+  `search-index-threads 0` each write links its own vector all the same. With no vector
+  written, or with searches shorter than that, all of it stays on the workers. In a cluster, a search that asks other masters
+  stays on its worker. The searches get what CPU time the links leave: the numbers are in
+  [PERFORMANCE.md](PERFORMANCE.md#vectors-written-beside-knn-searches).
 - `FT.INFO` shows the backlog as `hnsw_backlog` (and `backlog` per field under
   `hnsw_indexes`), and as `hnsw_backlog_bytes` the memory it holds, the helpers' queued
   jobs included: at most one a waiting key, so writes over the same keys do not grow it.

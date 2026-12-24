@@ -448,6 +448,118 @@ impl SharedBytes {
     }
 }
 
+/// A block of the system allocator's being filled, for bytes of a length known
+/// before they have come (`big_argument`): the bytes in front are there, and
+/// the room for the rest is made as it is asked for. [`Self::finish`] makes it
+/// a [`SharedBytes`]; dropped before, it is freed.
+pub struct Filling {
+    /// Its length is that of the bytes to come. Its size word, by which it is
+    /// freed, says how much room there is.
+    block: SharedBytes,
+    filled: usize,
+}
+
+impl Filling {
+    /// For `len` bytes, too many for a slab's block, with room for `room` of
+    /// them.
+    pub fn new(len: usize, room: usize) -> Self {
+        assert!(is_big(len) && len <= MAX_LEN, "a block for {len} bytes");
+        let size = SIZE_WORD + HEADER + room.min(len);
+        let layout = big_layout(size);
+        // SAFETY: the layout is never of size zero, for the header.
+        let base = unsafe { alloc(layout) };
+        if base.is_null() {
+            handle_alloc_error(layout)
+        }
+        // SAFETY: the block is `size` bytes, aligned for the word, and nobody
+        // else's; the header follows the word. No byte after it is read
+        // before `finish`, by when all are written.
+        let to = unsafe {
+            base.cast::<usize>().write(size);
+            let to = NonNull::new_unchecked(base.add(SIZE_WORD)).cast::<Header>();
+            to.as_ptr().write(Header {
+                holders: AtomicU32::new(1),
+                len: len as u32,
+            });
+            to
+        };
+        Self {
+            block: SharedBytes { to },
+            filled: 0,
+        }
+    }
+
+    /// How many bytes there are to be.
+    pub fn wanted(&self) -> usize {
+        self.block.header().len as usize
+    }
+
+    /// How many there are.
+    pub fn filled(&self) -> usize {
+        self.filled
+    }
+
+    /// The room there is for more.
+    pub fn spare(&self) -> usize {
+        self.block.big_size() - SIZE_WORD - HEADER - self.filled
+    }
+
+    /// Where the next byte goes: [`Self::spare`] bytes from there are the
+    /// block's to write.
+    pub fn next(&self) -> *mut u8 {
+        // SAFETY: within the block, or at its end.
+        unsafe { (self.block.to.as_ptr() as *mut u8).add(HEADER + self.filled) }
+    }
+
+    /// `n` more bytes are written, from [`Self::next`] on.
+    ///
+    /// # Safety
+    /// They are, and `n` is at most [`Self::spare`].
+    pub unsafe fn wrote(&mut self, n: usize) {
+        debug_assert!(n <= self.spare());
+        self.filled += n;
+    }
+
+    /// `bytes`, for which there is room, after those there are.
+    pub fn push(&mut self, bytes: &[u8]) {
+        assert!(bytes.len() <= self.spare(), "more bytes than room");
+        // SAFETY: there is room for them, and they are not in the block,
+        // which nothing else can reach.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.next(), bytes.len());
+            self.wrote(bytes.len());
+        }
+    }
+
+    /// Make the room for `room` bytes in all: no more than are to come, and no
+    /// fewer than there are. The block may move.
+    pub fn set_room(&mut self, room: usize) {
+        let now = self.block.big_size();
+        let size = SIZE_WORD + HEADER + room.clamp(self.filled, self.wanted());
+        if size == now {
+            return;
+        }
+        // SAFETY: the block was allocated with this layout, its word is its
+        // first, and nothing but `self` knows where it is. Moved, it keeps
+        // the word, the header and the bytes there are.
+        unsafe {
+            let was = (self.block.to.as_ptr() as *mut u8).sub(SIZE_WORD);
+            let base = realloc(was, big_layout(now), size);
+            if base.is_null() {
+                handle_alloc_error(big_layout(size))
+            }
+            base.cast::<usize>().write(size);
+            self.block.to = NonNull::new_unchecked(base.add(SIZE_WORD)).cast();
+        }
+    }
+
+    /// The bytes, which are all there.
+    pub fn finish(self) -> SharedBytes {
+        assert_eq!(self.filled, self.wanted(), "bytes not all there");
+        self.block
+    }
+}
+
 /// `patch` written at `offset` of the `len` bytes at `to`. Bytes between
 /// `len` and `offset` become zero, as Redis grows a string.
 ///

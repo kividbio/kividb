@@ -8,7 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -75,9 +75,17 @@ fn spawn(io: &str, args: &[&str]) -> Server {
 /// Start `kividb` with `args` on `port`, in `dir`, where `kividb.conf` is
 /// its config file if there is one.
 fn spawn_in(io: &str, args: &[&str], dir: PathBuf, port: u16) -> Server {
-    let log = dir.join("server.log");
-    let child = Command::new(env!("CARGO_BIN_EXE_kividb"))
-        .current_dir(&dir)
+    Server {
+        child: spawn_child(io, args, &dir, port),
+        port,
+        log: dir.join("server.log"),
+        _dir: None,
+    }
+}
+
+fn spawn_child(io: &str, args: &[&str], dir: &Path, port: u16) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_kividb"))
+        .current_dir(dir)
         .args([
             "--port",
             &port.to_string(),
@@ -90,15 +98,9 @@ fn spawn_in(io: &str, args: &[&str], dir: PathBuf, port: u16) -> Server {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
+        .stderr(std::fs::File::create(dir.join("server.log")).unwrap())
         .spawn()
-        .expect("could not start kividb");
-    Server {
-        child,
-        port,
-        log,
-        _dir: None,
-    }
+        .expect("could not start kividb")
 }
 
 /// Start `kividb` and wait until it answers at `on(port)`.
@@ -649,16 +651,19 @@ fn a_connection_to_the_bus_does_not_set_the_nodes_address() {
     let Some(ip) = non_loopback_ipv4() else {
         return;
     };
-    let port = common::free_cluster_port();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("kividb.conf"), "").unwrap();
-    let mut node = spawn_in(
-        "tokio",
-        &["--cluster-enabled", "yes"],
-        dir.path().to_path_buf(),
+    // Until its bus listens too, which it does only after its client port.
+    let mut dir = tempfile::tempdir().unwrap();
+    let (child, port) = common::start_verified_cluster(|port| {
+        dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kividb.conf"), "").unwrap();
+        spawn_child("tokio", &["--cluster-enabled", "yes"], dir.path(), port)
+    });
+    let _node = Server {
+        child,
         port,
-    );
-    wait_for(&mut node, v4);
+        log: dir.path().join("server.log"),
+        _dir: Some(dir),
+    };
     let mine = |c: &mut Client| {
         c.cmd(&["CLUSTER", "NODES"])
             .lines()

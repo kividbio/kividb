@@ -344,6 +344,22 @@ pub fn enter_unless(
     })
 }
 
+/// On a thread that is about to enter the gate with a long search
+/// (`deferred::run_search`): wait until whoever is taking the gate alone now
+/// has had it, or for `at_most` (a script may hold it until it is killed,
+/// and the search is then to be told so, as any command is).
+///
+/// A taker takes the slots one after the other, and a thread whose slot it
+/// has not come to yet goes on entering the gate: with a long search on each
+/// of a few threads, a transaction waited for a second search on some of
+/// them. Slot 0 is the first it takes and it keeps it to the end, so waiting
+/// there is waiting for the taker.
+pub fn after_takers(at_most: std::time::Duration) {
+    if DEPTH.with(Cell::get) == 0 && TAKERS.load(Ordering::SeqCst) > 0 {
+        drop(GATE[0].0.try_read_for(at_most));
+    }
+}
+
 /// Held by a transaction or a script: no other command is running, and none
 /// starts, until this is dropped.
 pub struct AloneGuard {

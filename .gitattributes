@@ -41,3 +41,5 @@ assets/benchmarks export-ignore
 
 # A replication stream as a Redis server sent it: its bytes, CRLF included.
 tests/fixtures/*.resp binary
+# Files Redis wrote, CRLF included.
+tests/fixtures/redis-folders/** binary

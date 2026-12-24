@@ -938,6 +938,7 @@ fn info_counts_how_scripts_were_run() {
         counts.keys().map(String::as_str).collect::<Vec<_>>(),
         [
             "scripts_alone_runs",
+            "scripts_connections_moved",
             "scripts_handed_to_runner",
             "scripts_in_alone_runs",
             "scripts_offloaded_to_pool",
@@ -2963,22 +2964,29 @@ fn counted_scripts_that_run_alone(io: &str) {
         })
         .collect();
     std::thread::sleep(Duration::from_millis(500));
-    // From a connection on a worker the held scripts leave free: under
-    // io_uring a connection stays on the worker that accepted it.
+    // From a connection on a worker the held scripts leave free. Under
+    // io_uring each worker has a listener of its own, and the kernel picks one
+    // for each connection: a connection given to a held worker is accepted
+    // once the hold is over, and one time in a hundred all of sixteen are.
+    // So more are opened until one is answered.
     let (tx, rx) = std::sync::mpsc::channel();
-    for _ in 0..16 {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut s = Conn::connect(port);
-            s.writer
-                .set_read_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
-            let _ = tx.send(s.cmd(&["CONFIG", "SET", "lua-parallel-scripts", "tags"]));
-        });
-    }
-    let set = rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("CONFIG SET answered");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let set = loop {
+        for _ in 0..16 {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut s = Conn::connect(port);
+                s.writer
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let _ = tx.send(s.cmd(&["CONFIG", "SET", "lua-parallel-scripts", "tags"]));
+            });
+        }
+        if let Ok(set) = rx.recv_timeout(Duration::from_millis(500)) {
+            break set;
+        }
+        assert!(Instant::now() < deadline, "{io}: CONFIG SET not answered");
+    };
     assert!(set.ok(), "{set:?}");
     std::fs::remove_file(&hold).unwrap();
 
@@ -5305,4 +5313,78 @@ fn migrate_of_keys_under_several_tags(io: &str) {
         assert_eq!(s.cmd(&["GET", key]), V::Str("v".into()), "{io}: {key}");
         assert_eq!(d.cmd(&["GET", key]), V::Nil, "{io}: {key}");
     }
+}
+
+// ── Read-only library tables and globals ─────────────────────────────────────
+
+/// Runs `ARGV[1]` as Lua.
+const RUNS_ARGV: &str = "return load(ARGV[1])()";
+
+/// A script run beside others, on its thread's own VM, cannot change a
+/// library table or a global any more than one run alone: the write is
+/// refused and the scripts after it, on that connection and another, find
+/// the functions as they were. What a script wrote to the dataset before it
+/// was refused stays and is what the replica is sent, and the replica's own
+/// scripts are untouched.
+#[test]
+fn a_script_beside_others_cannot_change_a_library_table() {
+    let server = Server::start(&["--lua-parallel-scripts", "true"]);
+    let port = server.port.to_string();
+    let replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+    let (mut c, mut other, mut r) = (server.conn(), server.conn(), replica.conn());
+
+    let uses = "return string.format('%d', 5) .. tostring(math.floor(2.5)) \
+                .. type(redis.call) .. type(table.insert)";
+    let unchanged = "52functionfunction";
+    let run = |c: &mut Conn, code: &str| c.cmd(&["EVAL", RUNS_ARGV, "1", "{ro}:k", code]);
+    let mut runs = 0;
+    while moved(&mut c, |c| assert_eq!(run(c, uses).s(), unchanged))
+        != one(&["scripts_run_beside_others"])
+    {
+        runs += 1;
+        assert!(runs < 20, "the script was never run beside others");
+    }
+
+    for code in [
+        "string.format = function() return 'x' end",
+        "table.insert = nil",
+        "redis.call = nil",
+        "tostring = nil",
+        "_G.tostring = nil",
+        "added = 1",
+        "rawset(string, 'format', nil)",
+        "rawset(_G, 'tostring', nil)",
+        "table.insert(string, 1)",
+        "setmetatable(string, {})",
+        "setmetatable(_G, {})",
+        "getmetatable('').__index.format = nil",
+        "getmetatable(_G).__index = nil",
+    ] {
+        let counted = moved(&mut c, |c| {
+            let reply = run(c, code);
+            assert!(
+                reply.is_err() && reply.s().contains("Attempt to modify a readonly table"),
+                "{code}: {reply:?}"
+            );
+        });
+        assert_eq!(counted, one(&["scripts_run_beside_others"]), "{code}");
+        assert_eq!(run(&mut c, uses).s(), unchanged, "after {code}");
+        assert_eq!(run(&mut other, uses).s(), unchanged, "after {code}");
+    }
+    // A new VM for each thread after a flush, as closed as the first.
+    assert!(c.cmd(&["SCRIPT", "FLUSH"]).ok());
+    assert!(run(&mut c, "string.format = nil").is_err());
+    assert_eq!(run(&mut c, uses).s(), unchanged);
+
+    let reply = c.cmd(&[
+        "EVAL",
+        "redis.call('SET', KEYS[1], 'before') string.format = nil redis.call('SET', KEYS[1], 'after')",
+        "1",
+        "{ro}:k",
+    ]);
+    assert!(reply.is_err(), "{reply:?}");
+    assert_eq!(c.cmd(&["GET", "{ro}:k"]).s(), "before");
+    wait_caught_up(&mut c, &mut r);
+    assert_eq!(r.cmd(&["GET", "{ro}:k"]).s(), "before");
+    assert_eq!(r.cmd(&["EVAL", uses, "0"]).s(), unchanged);
 }

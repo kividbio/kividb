@@ -136,6 +136,21 @@ pub fn parallel_scripts() -> bool {
     PARALLEL.load(Ordering::SeqCst) != NO
 }
 
+/// `lua-connection-affinity`: whether the connections whose scripts keep one
+/// hash tag busy are moved to one io_uring worker (`script_home`).
+static CONNECTIONS_MOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn connections_move() -> bool {
+    CONNECTIONS_MOVE.load(Ordering::Relaxed)
+}
+
+/// `lua-connection-affinity` set. Off, a connection that has moved goes back
+/// to where it was, at its next script, and no other moves.
+pub fn set_connections_move(on: bool) {
+    CONNECTIONS_MOVE.store(on, Ordering::Relaxed);
+}
+
 /// Whether a script that keeps to its keys, none of which has a tag, may
 /// run beside others under its keys' locks: `lua-parallel-scripts yes`.
 /// Read as [`parallel_scripts`] is.
@@ -489,7 +504,7 @@ fn keys_only_script_may_run_beside(cmd: &[&[u8]]) -> bool {
 }
 
 /// A power of two.
-const STRIPES: usize = 1024;
+pub(crate) const STRIPES: usize = 1024;
 
 #[repr(align(64))]
 struct Stripe(Mutex<()>);
@@ -675,8 +690,9 @@ pub fn tag_of(key: &[u8]) -> Option<&[u8]> {
     (close > 0).then(|| &rest[..close])
 }
 
+/// The lock of `tag`.
 #[inline]
-fn stripe_of(tag: &[u8]) -> usize {
+pub(crate) fn stripe_of(tag: &[u8]) -> usize {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in tag {
         hash ^= *byte as u64;
@@ -2509,8 +2525,7 @@ pub fn keep_walks_out() -> WalksKeptOut {
 }
 
 /// Held by a walk of the keyspace ([`walks`]) for as long as
-/// it runs: no script runs beside others meanwhile. A walk may end before
-/// its command does ([`end_walk_here`]).
+/// it runs: no script runs beside others meanwhile.
 #[cfg(feature = "lua")]
 pub struct Walk {
     _not_send: PhantomData<*const ()>,
@@ -2522,16 +2537,14 @@ thread_local! {
     static WALKING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// For a walk that has read what it reads here, and goes on to wait for
-/// something else — a coordinator of a search across a cluster, which then
-/// waits for the other masters' parts (`cluster::search::fan_out`): let go
-/// of the walk's slots now, not when the command ends. Each of those parts
-/// takes a walk on its own node; held across the wait, two nodes
-/// coordinating at once could each hold a walk the other's part waits for,
-/// behind a script waiting for its slot ([`keep_walks_out`]). Nothing when
-/// no walk is held.
+/// The end of this thread's walk, if it holds one. A walk never waits for
+/// another node: a coordinator of a search across a cluster takes one for its
+/// own part, once the other masters' are in (`cluster::search`). Each of those
+/// takes a walk on its own node; held across the wait, two nodes coordinating
+/// at once could each hold a walk the other's part waits for, behind a script
+/// waiting for its slot ([`keep_walks_out`]).
 #[cfg(feature = "lua")]
-pub fn end_walk_here() {
+fn end_walk_here() {
     if WALKING.with(|walking| walking.replace(false)) {
         let_go_of_walk();
     }
@@ -2658,7 +2671,7 @@ pub fn walk_unless(slice: Duration, overrun: fn() -> bool) -> Option<Walk> {
     };
     WALKS.fetch_add(1, Ordering::SeqCst);
     WALKS_STARTED.fetch_add(1, Ordering::SeqCst);
-    // Each let go of in `Drop`, or in `end_walk_here`. Those free now are
+    // Each let go of in `Drop`. Those free now are
     // taken here. Should one be held, by a script running beside others,
     // the walk waits for it, and for the rest, off the runtime: on a worker
     // of the Tokio runtime, the worker's other tasks go to another thread

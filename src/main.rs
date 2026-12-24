@@ -14,6 +14,8 @@ use tokio::net::TcpListener;
 pub mod loglevel;
 mod acl;
 mod aof;
+pub mod big_argument;
+pub mod big_reply;
 mod cli_directives;
 pub mod client_registry;
 pub mod cluster;
@@ -64,6 +66,8 @@ pub mod replication;
 mod resize_background;
 mod resp;
 mod script_clock;
+#[cfg(all(feature = "lua", target_os = "linux"))]
+mod script_home;
 mod server;
 mod shared_bytes;
 pub mod shutdown;
@@ -471,6 +475,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         config::ParallelScripts::No
     });
+    tag_locks::set_connections_move(config.lua_connection_affinity);
     vector::flat_int8::set_enabled(config.search_flat_int8);
     eviction::configure(&config);
     compaction::configure(&config);
@@ -520,6 +525,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // there were another process's.
         aof::remove_cut_short_dumps();
     }
+    vector::beside::configure(threads);
     // io_uring's workers hold open files of their own, kept from clients.
     #[cfg(target_os = "linux")]
     let uring = match config.io_model {
@@ -786,7 +792,8 @@ fn run_tokio(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     if let Some(line) = crate::cpus::not_pinned_here(config.worker_cpu_affinity, true) {
         log_info!("Worker CPUs    : {line}");
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    commands::helpers::serve_in_turn(&mut runtime, threads)
         .worker_threads(threads)
         .thread_keep_alive(commands::helpers::RUNTIME_THREAD_KEEP_ALIVE)
         .enable_all()
@@ -1307,7 +1314,14 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
             .map(|_| std::sync::atomic::AtomicUsize::new(0))
             .collect(),
     );
-    type Passed = (std::net::TcpStream, String, crate::client_registry::Slot);
+    // A client a worker has served, when another is to go on serving it
+    // (`server_uring::Moving`), is passed the same way.
+    type Passed = (
+        std::net::TcpStream,
+        String,
+        crate::client_registry::Slot,
+        Option<Box<server_uring::Moving>>,
+    );
     let (inboxes, mut inbox_ends): (Vec<_>, Vec<_>) = (0..threads)
         .map(|_| {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Passed>();
@@ -1376,6 +1390,8 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     server_uring::worker_runtime().start(async move {
+                        #[cfg(feature = "lua")]
+                        crate::script_home::this_is(worker, threads);
                         // A socket of this worker's at each address. Port 0:
                         // none, until `CONFIG SET port` opens one, which moves
                         // them.
@@ -1413,13 +1429,15 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                             }
                         }
                         let loads_of_clients = Arc::clone(&loads);
+                        let inboxes_of_clients = Arc::clone(&inboxes);
                         let admitting = Arc::clone(&client_registry);
                         // Starts a client on this worker. Its place in the
                         // worker's count was taken by whoever chose the worker.
                         let start_client = std::rc::Rc::new(
                             move |stream: tokio_uring::net::TcpStream,
                                   peer_addr_str: String,
-                                  slot: crate::client_registry::Slot| {
+                                  slot: crate::client_registry::Slot,
+                                  moved: Option<Box<server_uring::Moving>>| {
                             let store = Arc::clone(&store);
                             let lastsave = Arc::clone(&lastsave);
                             let aof_tx = aof_tx.clone();
@@ -1444,11 +1462,13 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                             let tracking_table = Arc::clone(&tracking_table);
 
                             let counted = Counted(Arc::clone(&loads_of_clients), worker);
+                            let inboxes = Arc::clone(&inboxes_of_clients);
                             tokio_uring::spawn(async move {
-                                let _counted = counted;
-                                let _slot = slot;
-                                if let Err(e) = server_uring::handle_client(
+                                let counted = counted;
+                                let slot = slot;
+                                match server_uring::handle_client(
                                     stream,
+                                    moved,
                                     store,
                                     lastsave,
                                     aof_tx,
@@ -1476,11 +1496,26 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                 )
                                 .await
                                 {
-                                    let s = e.to_string();
-                                    if !s.contains("unexpected end of file")
-                                        && !s.contains("Connection reset")
-                                    {
-                                        log_verbose!("Connection error: {e}");
+                                    Ok(None) => {}
+                                    // Another worker goes on with it: counted
+                                    // there from here on, its place among the
+                                    // clients kept.
+                                    Ok(Some((stream, peer_addr, moving))) => {
+                                        #[cfg(feature = "lua")]
+                                        crate::script_home::on_its_way().await;
+                                        let to = moving.to;
+                                        counted.0[to].fetch_add(1, Ordering::Relaxed);
+                                        drop(counted);
+                                        // The workers run until the process ends.
+                                        let _ = inboxes[to].send((stream, peer_addr, slot, Some(moving)));
+                                    }
+                                    Err(e) => {
+                                        let s = e.to_string();
+                                        if !s.contains("unexpected end of file")
+                                            && !s.contains("Connection reset")
+                                        {
+                                            log_verbose!("Connection error: {e}");
+                                        }
                                     }
                                 }
                             });
@@ -1490,11 +1525,14 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                             // What other workers pass to this one.
                             let start_client = std::rc::Rc::clone(&start_client);
                             tokio_uring::spawn(async move {
-                                while let Some((stream, peer_addr_str, slot)) = inbox.recv().await {
+                                while let Some((stream, peer_addr_str, slot, moved)) =
+                                    inbox.recv().await
+                                {
                                     start_client(
                                         tokio_uring::net::TcpStream::from_std(stream),
                                         peer_addr_str,
                                         slot,
+                                        moved,
                                     );
                                 }
                             });
@@ -1577,9 +1615,9 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                             let passed = unsafe { std::net::TcpStream::from_raw_fd(copy) };
                                             loads[worker].fetch_sub(1, Ordering::Relaxed);
                                             loads[least].fetch_add(1, Ordering::Relaxed);
-                                            match inboxes[least].send((passed, peer_addr_str, slot)) {
+                                            match inboxes[least].send((passed, peer_addr_str, slot, None)) {
                                                 Ok(()) => continue,
-                                                Err(tokio::sync::mpsc::error::SendError((_, peer, back))) => {
+                                                Err(tokio::sync::mpsc::error::SendError((_, peer, back, _))) => {
                                                     // That worker has gone: it stays here.
                                                     loads[least].fetch_sub(1, Ordering::Relaxed);
                                                     loads[worker].fetch_add(1, Ordering::Relaxed);
@@ -1589,7 +1627,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                             }
                                         }
                                     }
-                                    start_client(stream, peer_addr_str, slot);
+                                    start_client(stream, peer_addr_str, slot, None);
                                 }
                             }
                         };
@@ -1663,7 +1701,8 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
 
         let server = crate::listen::server_of(&config);
         crate::cpus::spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            commands::helpers::serve_in_turn(&mut runtime, 2)
                 .worker_threads(2)
                 .enable_all()
                 .build()
@@ -2284,7 +2323,7 @@ async fn async_main_tokio(
                         let cluster_state = Arc::clone(&cluster_state);
                         let monitor_registry = Arc::clone(&monitor_registry);
                         let tracking_table = Arc::clone(&tracking_table);
-                        tokio::spawn(async move {
+                        tokio::spawn(server::Connection(async move {
                             let _slot = slot;
                             if let Err(e) = server::handle_client(
                                 socket,
@@ -2322,7 +2361,7 @@ async fn async_main_tokio(
                                 }
                                 log_verbose!("Connection error: {e}");
                             }
-                        });
+                        }));
                         false
                         }
                     }
@@ -2387,7 +2426,7 @@ async fn async_main_tokio(
                         let cluster_state = Arc::clone(&cluster_state);
                         let monitor_registry = Arc::clone(&monitor_registry);
                         let tracking_table = Arc::clone(&tracking_table);
-                        tokio::spawn(async move {
+                        tokio::spawn(server::Connection(async move {
                             let _slot = slot;
                             if let Err(e) = server::handle_client(
                                 socket,
@@ -2425,7 +2464,7 @@ async fn async_main_tokio(
                                 }
                                 log_verbose!("Connection error: {e}");
                             }
-                        });
+                        }));
                         false
                         }
                     }

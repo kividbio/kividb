@@ -14,11 +14,40 @@ use mlua::prelude::*;
 use mlua::{HookTriggers, VmState};
 use parking_lot::{Mutex as ParkingMutex, RwLock};
 use sha1::{Digest, Sha1};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// LuaJIT's BitOp library (`bit.*`), on Lua 5.4's bitwise operators. The
+/// chunk returns the library.
+const BIT_LIBRARY: &str = r#"
+local bit = {}
+bit.tobit  = function(n) return n & 0xFFFFFFFF end
+bit.band   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r & v end return r & 0xFFFFFFFF end
+bit.bor    = function(a, ...) local r = a for _, v in ipairs({...}) do r = r | v end return r & 0xFFFFFFFF end
+bit.bxor   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r ~ v end return r & 0xFFFFFFFF end
+bit.bnot   = function(a) return (~a) & 0xFFFFFFFF end
+bit.lshift = function(a, n) return (a << n) & 0xFFFFFFFF end
+bit.rshift = function(a, n) return (a >> n) & 0xFFFFFFFF end
+bit.arshift= function(a, n) return (a >> n) end
+bit.rol    = function(a, n) n = n & 31; return ((a << n) | (a >> (32 - n))) & 0xFFFFFFFF end
+bit.ror    = function(a, n) n = n & 31; return ((a >> n) | (a << (32 - n))) & 0xFFFFFFFF end
+bit.bswap  = function(a)
+    return ((a & 0xFF) << 24) | (((a >> 8) & 0xFF) << 16) | (((a >> 16) & 0xFF) << 8) | ((a >> 24) & 0xFF)
+end
+bit.tohex = function(n, width)
+    n = n & 0xFFFFFFFF
+    width = width or 8
+    if width < 0 then width = -width end
+    -- LuaJIT widens INT_MIN negation; clamp so string.format never sees a bogus width.
+    if width > 8 then width = 8 end
+    if width < 1 then width = 8 end
+    return string.format("%0" .. width .. "X", n)
+end
+return bit
+"#;
 
 /// Redis's `struct` library (Roberto Ierusalimschy's lua_struct):
 /// `struct.pack`, `struct.unpack`, `struct.size`, on Lua 5.4's `string.pack`,
@@ -880,6 +909,43 @@ fn register_function(lua: &Lua, args: LuaMultiValue) -> LuaResult<()> {
     Ok(())
 }
 
+/// What `new_lua_vm` keeps of the VM's read-only tables, with the VM (its app
+/// data).
+struct ReadOnly {
+    /// A script's environment: the read-only face of the globals.
+    env: LuaTable,
+    /// Lua's `protect(table)`: the read-only face of a table of the server's.
+    /// `protect(table, face)` tells it of a face the server made.
+    protect: LuaFunction,
+}
+
+impl ReadOnly {
+    fn of(lua: &Lua) -> LuaResult<mlua::AppDataRef<'_, ReadOnly>> {
+        lua.app_data_ref::<ReadOnly>()
+            .ok_or_else(|| LuaError::RuntimeError("the VM has no read-only tables".into()))
+    }
+}
+
+/// What `cjson`'s settings functions set, kept with the VM (its app data),
+/// where no script reads or writes it but through them.
+struct CjsonSettings {
+    /// The metatable decoded arrays are given while `tag_arrays` is on: it
+    /// says `__is_cjson_array`, so that an empty one is encoded as an array.
+    /// A script is given a read-only face of it (see `new_lua_vm`).
+    array_mt: LuaTable,
+    tag_arrays: Cell<bool>,
+    encode_max_depth: Cell<i64>,
+    decode_max_depth: Cell<i64>,
+    encode_invalid_numbers: Cell<bool>,
+}
+
+impl CjsonSettings {
+    fn of(lua: &Lua) -> LuaResult<mlua::AppDataRef<'_, CjsonSettings>> {
+        lua.app_data_ref::<CjsonSettings>()
+            .ok_or_else(|| LuaError::RuntimeError("the VM has no cjson settings".into()))
+    }
+}
+
 /// The tables a library's code runs with: its environment, that table's
 /// metatable, and what the metatable points at while the library loads.
 ///
@@ -941,7 +1007,14 @@ fn function_environment(lua: &Lua) -> LuaResult<(LuaTable, LuaTable, LuaTable)> 
     }
     api.raw_set("register_function", lua.create_function(register_function)?)?;
     guarded(&api)?;
+    // What a library is given is a face of this table, as a script's
+    // `redis` is one (see `new_lua_vm`): a library cannot change what
+    // the next one loaded finds.
+    let protect = ReadOnly::of(lua)?.protect.clone();
+    let api: LuaTable = protect.call(api)?;
     let loading = lua.create_table()?;
+    // `server` is the same table as `redis`, as in Valkey.
+    loading.raw_set("server", api.clone())?;
     loading.raw_set("redis", api)?;
     guarded(&loading)?;
 
@@ -950,6 +1023,9 @@ fn function_environment(lua: &Lua) -> LuaResult<(LuaTable, LuaTable, LuaTable)> 
     meta.raw_set("__newindex", read_only)?;
     let env = lua.create_table()?;
     env.set_metatable(Some(meta.clone()));
+    // `_ENV` names this table in a function: `rawset` and `setmetatable`
+    // refuse it, and `getmetatable` gives nothing for it.
+    protect.call::<()>((lua.globals(), env.clone()))?;
 
     lua.set_named_registry_value(ENV, env.clone())?;
     lua.set_named_registry_value(META, meta.clone())?;
@@ -1006,13 +1082,16 @@ fn lua_error_message(error: &LuaError) -> String {
 /// Redis steps 50 KB, but a step of Lua 5.4's is of a debt in allocation,
 /// not 5.1's: 50 KB left 16.3 MB, [`GC_STEP_KB`] leaves 14.4 MB.
 fn gc_after_load(lua: &Lua) {
-    static LOADS: AtomicU32 = AtomicU32::new(0);
-    if LOADS.fetch_add(1, Ordering::Relaxed) + 1 >= GC_LOADS {
-        LOADS.store(0, Ordering::Relaxed);
+    if LOADS_SINCE_GC_STEP.fetch_add(1, Ordering::Relaxed) + 1 >= GC_LOADS {
+        LOADS_SINCE_GC_STEP.store(0, Ordering::Relaxed);
         let _ = lua.gc_step_kbytes(GC_STEP_KB);
     }
 }
 
+/// Loads since the collector was last stepped (see [`gc_after_load`]). Counted
+/// from 0 again for a new functions VM: what a VM holds after a run of loads
+/// does not depend on how many the VM before it had seen.
+static LOADS_SINCE_GC_STEP: AtomicU32 = AtomicU32::new(0);
 const GC_LOADS: u32 = 50;
 const GC_STEP_KB: i32 = 1000;
 
@@ -1155,6 +1234,7 @@ impl Drop for ClearScriptEval<'_> {
         SCRIPT_EVAL.with(|c| {
             *c.borrow_mut() = None;
         });
+        put_collector_back(self.lua);
         if !self.release_arguments {
             return;
         }
@@ -1433,6 +1513,8 @@ where
     }
     let _outer_depth = OuterDepth;
 
+    // A `SCRIPT FLUSH` that found the VM busy left it to be let go of here.
+    drop(take_flushed_eval_vm(&mut guard));
     let lua = guard.of(vm).get_or_insert_with(new_lua_vm);
     let nn = std::ptr::NonNull::from(&mut *lua);
     EXEC_LUA.with(|c| {
@@ -1455,7 +1537,40 @@ where
     LAST_VM_RUN_US.with(|c| c.set(started.elapsed().as_micros() as u64));
     vm.bytes()
         .store(lua.used_memory() as u64, Ordering::Relaxed);
+    // Flushed while this script ran: the VM goes now that it has ended, and
+    // the next script is given a new one.
+    drop(_clear_exec);
+    let flushed = take_flushed_eval_vm(&mut guard);
+    drop(_outer_depth);
+    drop(guard);
+    drop(flushed);
     Ok(out)
+}
+
+/// `SCRIPT FLUSH`'s part in the VMs: the `EVAL` VM is taken out, for the
+/// caller to drop. With a script holding the lock it cannot be: each thread's
+/// own VM is then made again when next wanted all the same, and the shared
+/// one is let go of when that script ends ([`EVAL_VM_FLUSHED`]).
+fn flush_eval_vm() -> Vec<Lua> {
+    lua_vms_renew_for_admin(&[Vm::Eval]).unwrap_or_else(|LuaVmBusy| {
+        Vm::Eval.generation().fetch_add(1, Ordering::Release);
+        EVAL_VM_FLUSHED.store(true, Ordering::Release);
+        Vec::new()
+    })
+}
+
+/// Set by a `SCRIPT FLUSH` that could not take the `EVAL` VM out because a
+/// script held the lock: whoever holds the lock next lets go of it.
+static EVAL_VM_FLUSHED: AtomicBool = AtomicBool::new(false);
+
+/// The `EVAL` VM, taken out if a flush is owed (see [`EVAL_VM_FLUSHED`]), for
+/// the caller to drop.
+fn take_flushed_eval_vm(vms: &mut Vms) -> Option<Lua> {
+    if !EVAL_VM_FLUSHED.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    EVAL_VM_BYTES.store(0, Ordering::Relaxed);
+    vms.eval.take()
 }
 
 /// Scripts running on a VM of their thread's own (`with_this_threads_vm`):
@@ -1464,9 +1579,15 @@ static TAG_SCRIPTS_RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 /// Run `f` on this thread's own VM, made the first time it is wanted.
 ///
-/// To a script it is the same VM as any other: a script cannot leave
-/// anything behind in one (globals are protected), and what it compiles to
-/// is kept by each VM for itself.
+/// To a script it is the same VM as any other: the globals and the library
+/// tables are read-only to it (see `new_lua_vm`), so it cannot change what
+/// the next script on this thread finds, and what it compiles to is kept by
+/// each VM for itself. What a script sets through a library's functions stays
+/// with the VM for the scripts after it, as in Redis, and here that VM is one
+/// thread's: `cjson`'s settings (`encode_max_depth`, `decode_max_depth`,
+/// `encode_invalid_numbers`, `decode_array_with_array_mt`) and the state of
+/// `math.random`. What it changes of the collector (`collectgarbage`) is put
+/// back when it ends ([`put_collector_back`]).
 fn with_this_threads_vm<F, R>(vm: Vm, f: F) -> R
 where
     F: FnOnce(&Lua) -> R,
@@ -2385,6 +2506,11 @@ fn new_lua_vm() -> Lua {
     redis_table.set("call", placeholder.clone()).unwrap();
     redis_table.set("pcall", placeholder).unwrap();
 
+    // Valkey's scripts say `server` for what Redis's say `redis`: the same
+    // table under both names, so that what is installed in one later
+    // (`call`, `pcall`, `sha1hex`, ...) is in the other. The name and
+    // version constants are Redis's: this is not Valkey.
+    lua.globals().set("server", redis_table.clone()).unwrap();
     lua.globals().set("redis", redis_table).unwrap();
 
     lua.globals().set("io", LuaNil).unwrap();
@@ -2539,6 +2665,16 @@ fn new_lua_vm() -> Lua {
     lua.set_named_registry_value("__kividb_redis_inner", redis_table.clone())
         .expect("redis inner registry");
 
+    let array_mt = lua.create_table().unwrap();
+    array_mt.raw_set("__is_cjson_array", true).unwrap();
+    lua.set_app_data(CjsonSettings {
+        array_mt: array_mt.clone(),
+        tag_arrays: Cell::new(false),
+        encode_max_depth: Cell::new(1000),
+        decode_max_depth: Cell::new(1000),
+        encode_invalid_numbers: Cell::new(false),
+    });
+
     let cjson = lua.create_table().unwrap();
     let encode_fn = lua
         .create_function(|lua, val: LuaValue| {
@@ -2552,23 +2688,12 @@ fn new_lua_vm() -> Lua {
         .create_function(|lua, s: String| {
             let val: serde_json::Value =
                 serde_json::from_str(&s).map_err(|e| LuaError::RuntimeError(e.to_string()))?;
-            let max_depth: i64 = match lua.globals().get::<LuaValue>("__cjson_decode_max_depth") {
-                Ok(LuaValue::Integer(n)) => n,
-                _ => 1000,
+            let (max_depth, array_mt) = {
+                let settings = CjsonSettings::of(lua)?;
+                let array_mt = settings.tag_arrays.get().then(|| settings.array_mt.clone());
+                (settings.decode_max_depth.get(), array_mt)
             };
             json_depth_check(&val, 0, max_depth).map_err(LuaError::RuntimeError)?;
-            let mode = matches!(
-                lua.globals().get::<LuaValue>("__cjson_array_mt_mode"),
-                Ok(LuaValue::Boolean(true))
-            );
-            let array_mt: Option<LuaTable> = if mode {
-                match lua.globals().get::<LuaValue>("__cjson_array_mt") {
-                    Ok(LuaValue::Table(t)) => Some(t),
-                    _ => None,
-                }
-            } else {
-                None
-            };
             json_to_lua(lua, &val, array_mt.as_ref())
         })
         .unwrap();
@@ -2650,7 +2775,7 @@ fn new_lua_vm() -> Lua {
     // that makes the encoder treat them as arrays even when empty.
     let arr_mt_fn = lua
         .create_function(|lua, enabled: bool| {
-            lua.globals().raw_set("__cjson_array_mt_mode", enabled)?;
+            CjsonSettings::of(lua)?.tag_arrays.set(enabled);
             Ok(())
         })
         .unwrap();
@@ -2662,7 +2787,7 @@ fn new_lua_vm() -> Lua {
 
     let enc_depth_fn = lua
         .create_function(|lua, n: i64| {
-            lua.globals().raw_set("__cjson_encode_max_depth", n)?;
+            CjsonSettings::of(lua)?.encode_max_depth.set(n);
             Ok(())
         })
         .unwrap();
@@ -2670,7 +2795,7 @@ fn new_lua_vm() -> Lua {
 
     let dec_depth_fn = lua
         .create_function(|lua, n: i64| {
-            lua.globals().raw_set("__cjson_decode_max_depth", n)?;
+            CjsonSettings::of(lua)?.decode_max_depth.set(n);
             Ok(())
         })
         .unwrap();
@@ -2678,69 +2803,42 @@ fn new_lua_vm() -> Lua {
 
     let enc_invalid_fn = lua
         .create_function(|lua, enabled: bool| {
-            lua.globals()
-                .raw_set("__cjson_encode_invalid_numbers", enabled)?;
+            CjsonSettings::of(lua)?.encode_invalid_numbers.set(enabled);
             Ok(())
         })
         .unwrap();
     cjson.set("encode_invalid_numbers", enc_invalid_fn).unwrap();
 
+    // The two that a job queue calls for every job, made faster.
+    super::lua_codec::install(&lua, &cjson, &cmsgpack).unwrap();
+
     lua.globals().set("cjson", cjson).unwrap();
     lua.globals().set("cmsgpack", cmsgpack).unwrap();
 
-    // LuaJIT BitOp library (bit.*): emulated using Lua 5.4's built-in bitwise operators.
-    lua.load(
-        r#"
-bit = {}
-bit.tobit  = function(n) return n & 0xFFFFFFFF end
-bit.band   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r & v end return r & 0xFFFFFFFF end
-bit.bor    = function(a, ...) local r = a for _, v in ipairs({...}) do r = r | v end return r & 0xFFFFFFFF end
-bit.bxor   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r ~ v end return r & 0xFFFFFFFF end
-bit.bnot   = function(a) return (~a) & 0xFFFFFFFF end
-bit.lshift = function(a, n) return (a << n) & 0xFFFFFFFF end
-bit.rshift = function(a, n) return (a >> n) & 0xFFFFFFFF end
-bit.arshift= function(a, n) return (a >> n) end
-bit.rol    = function(a, n) n = n & 31; return ((a << n) | (a >> (32 - n))) & 0xFFFFFFFF end
-bit.ror    = function(a, n) n = n & 31; return ((a >> n) | (a << (32 - n))) & 0xFFFFFFFF end
-bit.bswap  = function(a)
-    return ((a & 0xFF) << 24) | (((a >> 8) & 0xFF) << 16) | (((a >> 16) & 0xFF) << 8) | ((a >> 24) & 0xFF)
-end
-bit.tohex = function(n, width)
-    n = n & 0xFFFFFFFF
-    width = width or 8
-    if width < 0 then width = -width end
-    -- LuaJIT widens INT_MIN negation; clamp so string.format never sees a bogus width.
-    if width > 8 then width = 8 end
-    if width < 1 then width = 8 end
-    return string.format("%0" .. width .. "X", n)
-end
-
-"#,
-    )
-    .exec()
-    .unwrap();
-
-    // Redis's `struct` library: see [`STRUCT_LIBRARY`]. Compiled into a VM
-    // the first time a script there reaches for it: every VM made it up
-    // front, and the functions VM held a third of a megabyte more.
-    let stub = lua.create_table().unwrap();
-    let meta = lua.create_table().unwrap();
-    meta.set(
-        "__index",
-        lua.create_function(|lua, (stub, key): (LuaTable, LuaValue)| {
-            let library: LuaTable = lua.load(STRUCT_LIBRARY).set_name("=struct").eval()?;
-            for pair in library.pairs::<LuaValue, LuaValue>() {
-                let (name, value) = pair?;
-                stub.raw_set(name, value)?;
-            }
-            stub.set_metatable(None);
-            stub.raw_get::<LuaValue>(key)
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    stub.set_metatable(Some(meta));
-    lua.globals().set("struct", stub).unwrap();
+    // Redis's `struct` library and LuaJIT's `bit`: see [`STRUCT_LIBRARY`] and
+    // [`BIT_LIBRARY`]. Each is compiled into a VM the first time a script
+    // there reaches for it: every VM made `struct` up front, and the
+    // functions VM held a third of a megabyte more.
+    for (name, source) in [("struct", STRUCT_LIBRARY), ("bit", BIT_LIBRARY)] {
+        let stub = lua.create_table().unwrap();
+        let meta = lua.create_table().unwrap();
+        meta.set(
+            "__index",
+            lua.create_function(move |lua, (stub, key): (LuaTable, LuaValue)| {
+                let library: LuaTable = lua.load(source).set_name(format!("={name}")).eval()?;
+                for pair in library.pairs::<LuaValue, LuaValue>() {
+                    let (name, value) = pair?;
+                    stub.raw_set(name, value)?;
+                }
+                stub.set_metatable(None);
+                stub.raw_get::<LuaValue>(key)
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        stub.set_metatable(Some(meta));
+        lua.globals().set(name, stub).unwrap();
+    }
 
     // Lua 5.1 compat: `unpack` was a global; in 5.2+ it moved to `table.unpack`.
     // Redis's scripting environment re-exports it as a global, so scripts can use either form.
@@ -2778,34 +2876,41 @@ end
         globals
             .set("pcall", lua.create_c_function(script_pcall).unwrap())
             .unwrap();
+        // `collectgarbage` is Lua's, and what it changes of the collector is
+        // the script's own: see `put_collector_back`.
+        lua.exec_raw::<()>((), |state| {
+            mlua::ffi::lua_getglobal(state, c"collectgarbage".as_ptr());
+            if let Some(function) = mlua::ffi::lua_tocfunction(state, -1) {
+                let _ = LUA_COLLECTGARBAGE.set(function);
+            }
+            mlua::ffi::lua_settop(state, 0);
+        })
+        .unwrap();
+        globals
+            .set(
+                "collectgarbage",
+                lua.create_c_function(script_collectgarbage).unwrap(),
+            )
+            .unwrap();
     }
 
-    // Final setup: cjson globals, os sandbox, readonly proxies for API tables, pre-declared
-    // globals, and globals protection. Must run LAST.
+    // Final setup: os sandbox, pre-declared globals, and then everything a script can reach
+    // made read-only. Must run LAST.
     lua.load(
         r#"
 -- The function that makes the Lua 5.1 library functions (see lua_compat51.rs).
 local _compat51 = __kividb_compat51
 __kividb_compat51 = nil
 
--- cjson state globals and the array metatable.
-local _guard = {}
-_guard.__is_cjson_array = true
-_guard.__newindex = function(t, k, v)
-    error("Attempt to modify a readonly table")
-end
-_guard.__index = _guard
-local _mt = {}
-setmetatable(_mt, _guard)
-__cjson_array_mt             = _mt
-__cjson_array_mt_mode        = false
-__cjson_encode_max_depth     = 1000
-__cjson_decode_max_depth     = 1000
-__cjson_encode_invalid_numbers = false
+-- The metatable of cjson's decoded arrays (`CjsonSettings`).
+local _array_mt = ...
 
-local _G_ref = _G
+local READ_ONLY = "Attempt to modify a readonly table"
+local function refuse()
+    error(READ_ONLY, 2)
+end
+
 local _setmetatable = setmetatable
-local _real_getmetatable = getmetatable
 
 -- Sandbox: only `clock` is a real field so pairs(os) sees exactly one entry (Redis test).
 local _clock = os.clock
@@ -2837,162 +2942,252 @@ loadfile = nil
 dofile = nil
 debug = nil
 string.dump = nil
-do
-    local _load = load
-    load = function(chunk, name, mode, ...)
-        if select('#', ...) > 0 then
-            return _load(chunk, name, "t", ...)
-        end
-        return _load(chunk, name, "t")
-    end
-end
 
 -- Pre-declare KEYS and ARGV so set_global_keys_argv can raw-assign them after protection.
 KEYS = {}
 ARGV = {}
 
--- Capture API tables, then drop raw globals so `redis = …`, `_G = …`, etc. hit __newindex (Redis Tcl).
-local _redis_inner = redis
-local _cjson_inner = cjson
-local _cmsgpack_inner = cmsgpack
-local _bit_inner = bit
+-- From here on, what a script can reach of the VM is read-only, as in Redis 7
+-- and later. Lua 5.4 has no read-only tables, and an assignment to a key a
+-- table has runs no metamethod, so a script is never given a table of the
+-- server's: it is given a face of it, an empty table that reads through to
+-- the table behind (`__index`) and refuses every write (`__newindex`, which
+-- runs for a key the table lacks: for a face, every key). The globals are
+-- one such table too: a script's environment is the face of the globals.
+-- What could write past a metamethod (`rawset`, `setmetatable`) refuses a
+-- face, and `getmetatable` gives no metatable of the server's but as a
+-- face of it.
+local _G_ref = _G
+local _getmetatable, _rawset, _rawget, _next, _type, _load = getmetatable, rawset, rawget, next, type, load
+-- hidden[face] is the table behind a face. public[t], for a table of the
+-- server's, is its face; or the name of a library no script has named yet,
+-- whose face is made when one does (a VM whose scripts name none holds
+-- none: the size of a new VM is measured, see lua_compat51.rs); or false
+-- for a metatable, whose face is made when one is asked for.
+local hidden, public = {}, {}
+local view, library, VIEW
+-- A table that is two globals (`redis` and `server`) is known by one name,
+-- and `alias_of` gives that name for the other; `aliases` is the other way.
+local alias_of, aliases = {}, {}
 
-rawset(_G_ref, "redis", nil)
-rawset(_G_ref, "cjson", nil)
-rawset(_G_ref, "cmsgpack", nil)
-rawset(_G_ref, "bit", nil)
-rawset(_G_ref, "_G", nil)
-
--- Read-only proxies: Rust mutates the inner `redis` table via registry `__kividb_redis_inner`.
-local _redis_pub = {}
-_setmetatable(_redis_pub, {
-    __index = _redis_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _cjson_pub = {}
-_setmetatable(_cjson_pub, {
-    __index = _cjson_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _cmsgpack_pub = {}
-_setmetatable(_cmsgpack_pub, {
-    __index = _cmsgpack_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _bit_pub = {}
-_setmetatable(_bit_pub, {
-    __index = _bit_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _globals_mt
-
-local function env_index(t, k)
-    if k == "_G" then
-        return t
-    end
-    if k == "redis" then
-        return _redis_pub
-    end
-    if k == "cjson" then
-        return _cjson_pub
-    end
-    if k == "cmsgpack" then
-        return _cmsgpack_pub
-    end
-    if k == "bit" then
-        return _bit_pub
-    end
-    local v = rawget(t, k)
-    if v ~= nil then
+-- What a script is given for `v`, found where a table of the server's
+-- could be.
+local function shown(v)
+    local face = public[v]
+    if face == nil then
         return v
+    end
+    if face == false then
+        return view(v)
+    end
+    if _type(face) == "string" then
+        return library(face)
+    end
+    return face
+end
+
+-- [`shown`] for `v` found in the table behind `face`. All that a metatable
+-- of the server's holds is the server's: a table in one that is not known
+-- yet is given as a face of it too.
+local function shown_in(face, v)
+    if _type(v) == "table" and _getmetatable(face) == VIEW
+        and public[v] == nil and hidden[v] == nil then
+        return view(v)
+    end
+    return shown(v)
+end
+
+local function face_pairs(face)
+    local behind, k = hidden[face], nil
+    if behind == _G_ref then
+        -- The libraries not named yet are globals too.
+        local names = {}
+        for _, name in _next, public do
+            if _type(name) == "string" then
+                names[#names + 1] = name
+            end
+        end
+        for i = 1, #names do
+            library(names[i])
+        end
+    end
+    return function()
+        local v
+        k, v = _next(behind, k)
+        return k, shown_in(face, v)
+    end
+end
+
+-- The face of a metatable (see `shown_in`).
+function view(behind)
+    if VIEW == nil then
+        VIEW = {
+            __index = function(face, k)
+                return shown_in(face, hidden[face][k])
+            end,
+            __newindex = refuse,
+            __pairs = face_pairs,
+        }
+    end
+    local face = _setmetatable({}, VIEW)
+    hidden[face] = behind
+    public[behind] = face
+    return face
+end
+
+-- The face of a library: what it holds is functions and numbers, so the
+-- table itself is the `__index`, and a lookup costs no call. Given a face
+-- the server made itself (the functions' environment), it is told of it.
+local function protect(behind, face)
+    if face ~= nil then
+        hidden[face] = behind
+        return face
+    end
+    face = _setmetatable({}, { __index = behind, __newindex = refuse, __pairs = face_pairs })
+    hidden[face] = behind
+    public[behind] = face
+    for k, v in _next, behind do
+        if _type(v) == "table" and hidden[v] == nil then
+            local inner = shown(v)
+            _rawset(behind, k, inner ~= v and inner or protect(v))
+        end
+    end
+    return face
+end
+
+-- The face of the library `name`, made now if no script had named it; nil
+-- if there is no such library.
+function library(name)
+    if _type(name) ~= "string" then
+        return nil
+    end
+    name = alias_of[name] or name
+    for behind, known in _next, public do
+        if known == name then
+            local face = protect(behind)
+            _rawset(_G_ref, name, face)
+            local others = aliases[name]
+            if others ~= nil then
+                for i = 1, #others do
+                    _rawset(_G_ref, others[i], face)
+                end
+            end
+            return face
+        end
+    end
+    return nil
+end
+
+public[_array_mt] = false
+
+for k, v in _next, _G_ref do
+    if _type(v) == "table" and v ~= _G_ref and k ~= "KEYS" and k ~= "ARGV" then
+        local known = public[v]
+        if _type(known) == "string" then
+            alias_of[k] = known
+            local others = aliases[known]
+            if others == nil then
+                others = {}
+                aliases[known] = others
+            end
+            others[#others + 1] = k
+        else
+            public[v] = k
+        end
+    end
+end
+for _, name in _next, public do
+    _rawset(_G_ref, name, nil)
+end
+for name in _next, alias_of do
+    _rawset(_G_ref, name, nil)
+end
+
+-- The globals: a name they lack is a library not yet named, or `gcinfo`,
+-- which is made when first asked for, or an error.
+local function undeclared(t, k)
+    local face = library(k)
+    if face ~= nil then
+        return face
     end
     if k == "gcinfo" then
         return _compat51()
     end
     error("Script attempted to access nonexistent global variable '" .. k .. "'", 2)
 end
+_setmetatable(_G_ref, { __index = undeclared })
 
-local function env_newindex(t, k, v)
-    error("Attempt to modify a readonly table", 2)
-end
+-- A script's environment, and its `_G`.
+local _env = _setmetatable({}, { __index = _G_ref, __newindex = refuse, __pairs = face_pairs })
+hidden[_env] = _G_ref
+public[_G_ref] = _env
+_rawset(_G_ref, "_G", _env)
 
-_globals_mt = {
-    __newindex = env_newindex,
-    __index = env_index,
-}
-_setmetatable(_globals_mt, {
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-function setmetatable(t, mt)
-    if t == _G_ref then
-        error("Attempt to modify a readonly table", 2)
+_rawset(_G_ref, "setmetatable", function(t, mt)
+    if hidden[t] ~= nil or public[t] ~= nil then
+        error(READ_ONLY, 0)
     end
     return _setmetatable(t, mt)
-end
+end)
 
-_setmetatable(_G_ref, _globals_mt)
+-- A face has no metatable that a script can see, as a library has none in
+-- Redis; but for the globals, whose metatable is read-only and has the
+-- function for an undeclared name as its `__index`, as there. The metatable of
+-- a value that is not a table (a string's) is the server's, and is given as
+-- a face of it: a script cannot have set one.
+local _env_meta
+_rawset(_G_ref, "getmetatable", function(t)
+    if hidden[t] ~= nil then
+        if t ~= _env then
+            return nil
+        end
+        if _env_meta == nil then
+            _env_meta = protect({ __index = undeclared, __newindex = refuse })
+        end
+        return _env_meta
+    end
+    local mt = _getmetatable(t)
+    if public[mt] == nil and _type(mt) == "table" and _type(t) ~= "table" then
+        public[mt] = false
+    end
+    return shown(mt)
+end)
 
--- Hide the real env metatable behind a readonly view so scripts cannot mutate __index/__newindex (Redis trick 2).
-local _mt_view = {}
-_setmetatable(_mt_view, {
-    __index = function(_, k)
-        return _globals_mt[k]
-    end,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
+_rawset(_G_ref, "rawset", function(t, k, v)
+    if hidden[t] ~= nil or public[t] ~= nil then
+        error(READ_ONLY, 0)
+    end
+    return _rawset(t, k, v)
+end)
 
--- Standard Lua metatables for string/number/etc. are mutable; Redis exposes them read-only so
--- `getmetatable('').__index = …` errors (tests/unit/scripting.tcl "basic types metatable").
-local _readonly_builtin_mt_cache = setmetatable({}, { __mode = "k" })
-local function readonly_builtin_metatable_view(mt)
-    local p = _readonly_builtin_mt_cache[mt]
-    if p ~= nil then
-        return p
+-- `rawget(_G, name)` asks whether a global is there without the error for
+-- one that is not: it is answered from the table behind.
+_rawset(_G_ref, "rawget", function(t, k)
+    local behind = hidden[t]
+    if behind == nil then
+        return _rawget(t, k)
     end
-    p = {}
-    _setmetatable(p, {
-        __index = mt,
-        __newindex = function()
-            error("Attempt to modify a readonly table", 2)
-        end,
-    })
-    _readonly_builtin_mt_cache[mt] = p
-    return p
-end
+    local v = _rawget(behind, k)
+    if v == nil and behind == _G_ref then
+        return library(k)
+    end
+    return shown_in(t, v)
+end)
 
-function getmetatable(t)
-    if t == _G_ref then
-        return _mt_view
+-- Source text only (see above), and in a script's environment unless it
+-- gives one: the default would be the globals themselves.
+_rawset(_G_ref, "load", function(chunk, name, mode, ...)
+    if select('#', ...) > 0 then
+        return _load(chunk, name, "t", ...)
     end
-    local mt = _real_getmetatable(t)
-    if mt == nil then
-        return nil
-    end
-    if type(mt) == "table" then
-        return readonly_builtin_metatable_view(mt)
-    end
-    return mt
-end
+    return _load(chunk, name, "t", _env)
+end)
+
+return _env, protect
 "#,
     )
-    .exec()
+    .call::<(LuaTable, LuaFunction)>(array_mt)
+    .map(|(env, protect)| lua.set_app_data(ReadOnly { env, protect }))
     .unwrap();
 
     let loadstring_nil_call = lua
@@ -3315,18 +3510,14 @@ fn resp_to_lua(lua: &Lua, buf: &[u8]) -> LuaResult<LuaValue> {
 /// Encode a Lua value to JSON. Returns a LuaError for invalid key types, NaN (when not
 /// enabled), or excessive nesting depth (depth is only counted for container tables).
 fn lua_to_json_value(lua: &Lua, val: &LuaValue, depth: i64) -> LuaResult<serde_json::Value> {
-    let allow_invalid_numbers = matches!(
-        lua.globals()
-            .get::<LuaValue>("__cjson_encode_invalid_numbers"),
-        Ok(LuaValue::Boolean(true))
-    );
-
     match val {
         LuaNil => Ok(serde_json::Value::Null),
         LuaValue::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
         LuaValue::Integer(n) => Ok(serde_json::Value::Number((*n).into())),
         LuaValue::Number(n) => {
-            if !allow_invalid_numbers && (n.is_nan() || n.is_infinite()) {
+            if (n.is_nan() || n.is_infinite())
+                && !CjsonSettings::of(lua)?.encode_invalid_numbers.get()
+            {
                 return Err(LuaError::RuntimeError(
                     "Cannot serialise number: NaN/Inf".into(),
                 ));
@@ -3348,18 +3539,15 @@ fn lua_to_json_value(lua: &Lua, val: &LuaValue, depth: i64) -> LuaResult<serde_j
         )),
         LuaValue::Table(t) => {
             // Only tables (containers) count toward the depth limit.
-            let max_depth: i64 = match lua.globals().get::<LuaValue>("__cjson_encode_max_depth") {
-                Ok(LuaValue::Integer(n)) => n,
-                _ => 1000,
-            };
+            let max_depth = CjsonSettings::of(lua)?.encode_max_depth.get();
             if depth >= max_depth {
                 return Err(LuaError::RuntimeError(
                     "Cannot serialise, excessive nesting".into(),
                 ));
             }
             // When decode_array_with_array_mt(true) is active, decoded arrays carry a
-            // metatable whose guard exposes __is_cjson_array=true via __index.
-            // Use get (lua_gettable, respects __index) not raw_get so we read through the guard.
+            // metatable that says __is_cjson_array. Read with `get`, not `raw_get`: a script
+            // that puts that metatable on a table of its own puts a face of it there.
             let is_array_tagged = t
                 .metatable()
                 .map(|mt| {
@@ -4417,63 +4605,8 @@ fn install_redis_eval_handlers(lua: &Lua) -> Result<(), String> {
     redis_table
         .set("pcall", fast_pcall)
         .map_err(|e| e.to_string())?;
-    install_global_lookup(lua)?;
     lua.set_app_data(RedisHandlersInstalled);
     Ok(())
-}
-
-/// What a global missing from `_G` is, made a table (#901). The globals'
-/// `__index` is `env_index`, a Lua function, so every `redis.call(...)`
-/// began with a call of it to find `redis`. In its place goes a table that
-/// holds what `env_index` gives for `_G`, `redis`, `cjson`, `cmsgpack` and
-/// `bit`, and whose own `__index` hands any other name to `env_index` (by a
-/// tail call: its error names the script's line, as before).
-/// `getmetatable(_G).__index` still gives `env_index`: the table is not
-/// reachable from a script, which could otherwise change it with `rawset`.
-///
-/// Done once a VM, when it runs its first script, and not when it is made:
-/// what a new VM allocates moves what the functions VM holds after a run of
-/// `FUNCTION LOAD`s (`test_function_loads_are_collected`). Nothing a script
-/// sent has run in the VM before this.
-const GLOBAL_LOOKUP: &str = r#"
-local G, globals_mt, view_mt = ...
-local env_index = rawget(globals_mt, "__index")
-local lookup = { _G = G }
-for _, name in ipairs({ "redis", "cjson", "cmsgpack", "bit" }) do
-    lookup[name] = env_index(G, name)
-end
-setmetatable(lookup, {
-    __index = function(_, k)
-        return env_index(G, k)
-    end,
-    __newindex = rawget(globals_mt, "__newindex"),
-})
-rawset(globals_mt, "__index", lookup)
-rawset(view_mt, "__index", function(_, k)
-    if k == "__index" then
-        return env_index
-    end
-    return globals_mt[k]
-end)
-"#;
-
-fn install_global_lookup(lua: &Lua) -> Result<(), String> {
-    let globals = lua.globals();
-    let Some(globals_mt) = globals.metatable() else {
-        return Ok(());
-    };
-    // The view of the globals' metatable that `getmetatable(_G)` gives.
-    let getmetatable: LuaFunction = globals.raw_get("getmetatable").map_err(|e| e.to_string())?;
-    let view: LuaTable = getmetatable
-        .call(globals.clone())
-        .map_err(|e| e.to_string())?;
-    let Some(view_mt) = view.metatable() else {
-        return Ok(());
-    };
-    lua.load(GLOBAL_LOOKUP)
-        .set_name("=kividb_globals")
-        .call::<()>((globals, globals_mt, view_mt))
-        .map_err(|e| e.to_string())
 }
 
 fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Result<(), String> {
@@ -4799,6 +4932,75 @@ fn marked_error<'s>(s: &'s str, mark: &str) -> Option<(&'s str, &'s str, &'s str
         (Some(source), Some(line), Some(message)) => Some((source, line, message)),
         _ => Some(("@user_script", "1", rest)),
     }
+}
+
+/// `collectgarbage`: Lua's own, noting that the script changed the collector
+/// when the option does.
+unsafe extern "C-unwind" fn script_collectgarbage(
+    state: *mut mlua::ffi::lua_State,
+) -> std::ffi::c_int {
+    use mlua::ffi;
+    // SAFETY: Lua calls this with a valid state; the string is read before
+    // anything can move it, and nothing here needs dropping should Lua's
+    // function raise an error.
+    unsafe {
+        if ffi::lua_type(state, 1) == ffi::LUA_TSTRING {
+            let option = std::ffi::CStr::from_ptr(ffi::lua_tostring(state, 1));
+            let change = match option.to_bytes() {
+                b"count" | b"collect" | b"step" | b"isrunning" => 0,
+                b"generational" => COLLECTOR_SET | COLLECTOR_GENERATIONAL,
+                _ => COLLECTOR_SET,
+            };
+            if change != 0 {
+                COLLECTOR_CHANGED.with(|c| c.set(c.get() | change));
+            }
+        }
+        match LUA_COLLECTGARBAGE.get() {
+            Some(function) => function(state),
+            None => 0,
+        }
+    }
+}
+
+/// Lua's own `collectgarbage`, which [`script_collectgarbage`] calls.
+static LUA_COLLECTGARBAGE: OnceLock<mlua::ffi::lua_CFunction> = OnceLock::new();
+
+/// A script changed the collector of its VM ...
+const COLLECTOR_SET: u8 = 1;
+/// ... and set its generational mode, which has parameters of its own.
+const COLLECTOR_GENERATIONAL: u8 = 2;
+
+thread_local! {
+    /// What the script this thread runs has changed of its VM's collector.
+    static COLLECTOR_CHANGED: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The collector as a new VM has it, if the script that ends changed it:
+/// running, incremental, with Lua's own parameters (lgc.h). A script that
+/// did not costs a look at a flag.
+fn put_collector_back(lua: &Lua) {
+    const PAUSE: std::ffi::c_int = 200;
+    const STEP_MULTIPLIER: std::ffi::c_int = 100;
+    const STEP_SIZE: std::ffi::c_int = 13;
+    const MINOR_MULTIPLIER: std::ffi::c_int = 20;
+    const MAJOR_MULTIPLIER: std::ffi::c_int = 100;
+    let changed = COLLECTOR_CHANGED.with(Cell::get);
+    if changed == 0 {
+        return;
+    }
+    COLLECTOR_CHANGED.with(|c| c.set(0));
+    // SAFETY: `lua_gc` with the arguments each option takes; the closure
+    // leaves the stack empty.
+    let _ = unsafe {
+        lua.exec_raw::<()>((), |state| {
+            use mlua::ffi;
+            if changed & COLLECTOR_GENERATIONAL != 0 {
+                ffi::lua_gc(state, ffi::LUA_GCGEN, MINOR_MULTIPLIER, MAJOR_MULTIPLIER);
+            }
+            ffi::lua_gc(state, ffi::LUA_GCINC, PAUSE, STEP_MULTIPLIER, STEP_SIZE);
+            ffi::lua_gc(state, ffi::LUA_GCRESTART, 0);
+        })
+    };
 }
 
 /// `error` in scripts: Lua's own (`luaB_error`), but a table it raises is
@@ -5635,14 +5837,29 @@ fn compiled_script(lua: &Lua, source: &Arc<str>, body: &str) -> LuaResult<LuaFun
     //
     // `=user_script` avoids mlua's default `[string "path/to/rust.rs:LINE"]` chunk labels.
     // Those contain `[...]` which Tcl's Redis test client parses as nested commands and crashes.
+    //
+    // Its environment is the read-only face of the globals, not the globals
+    // (see `new_lua_vm`): what a script assigns to a global is refused.
+    let env = ReadOnly::of(lua)?.env.clone();
     let function = match lua
         .load(format!("return {body}"))
         .set_name("=user_script")
+        .set_environment(env.clone())
         .into_function()
     {
         Ok(function) => function,
-        Err(_) => lua.load(body).set_name("=user_script").into_function()?,
+        Err(_) => lua
+            .load(body)
+            .set_name("=user_script")
+            .set_environment(env)
+            .into_function()?,
     };
+    // The function's environment is its own, kept from run to run, and a
+    // script that names it can put another in its place (`_ENV = {...}`):
+    // such a script is compiled for each run.
+    if body.contains("_ENV") {
+        return Ok(function);
+    }
     if lua.app_data_ref::<CompiledScripts>().is_none() {
         lua.set_app_data(CompiledScripts::default());
     }
@@ -6183,6 +6400,9 @@ fn lua_vms_renew_for_admin_and<R>(
         vm.bytes().store(0, Ordering::Relaxed);
         vm.generation().fetch_add(1, Ordering::Release);
         old.extend(guard.of(vm).take());
+        if vm == Vm::Functions {
+            LOADS_SINCE_GC_STEP.store(0, Ordering::Relaxed);
+        }
     }
     let done = then();
     drop(guard);
@@ -6592,7 +6812,13 @@ fn function_restore(ctx: &mut Ctx) -> Vec<u8> {
         FunctionRestorePolicy::Append
     };
 
-    match restore_function_payload(cmd[2], policy, "DUMP payload version or checksum are wrong") {
+    let longest = crate::commands::generics::longest_compressed(
+        crate::commands::helpers::applying_stream(ctx),
+    );
+    let restored = crate::snapshot::lzf::at_most(longest, || {
+        restore_function_payload(cmd[2], policy, "DUMP payload version or checksum are wrong")
+    });
+    match restored {
         Ok(()) => resp_simple("OK"),
         Err(e) => resp_error(&e),
     }
@@ -6740,7 +6966,7 @@ fn script_cmd(ctx: &mut Ctx) -> Vec<u8> {
         "FLUSH" => {
             // `SCRIPT FLUSH [ASYNC|SYNC]`: the scripts go, and so does the VM
             // that compiled them, as Redis resets its scripting VM. (A script
-            // running now keeps it, and it goes next time.) `ASYNC` frees
+            // running now keeps it until it ends: see `EVAL_VM_FLUSHED`.) `ASYNC` frees
             // them in the background when there are more than 64, as Redis
             // does (`freeLuaScriptsAsync`), counting the scripts.
             let async_free = match ctx.cmd.get(2) {
@@ -6751,7 +6977,7 @@ fn script_cmd(ctx: &mut Ctx) -> Vec<u8> {
             };
             let scripts = std::mem::take(&mut *script_store().write());
             *EVAL_SCRIPTS.lock() = EvalScripts::default();
-            let vm = lua_vms_renew_for_admin(&[Vm::Eval]).unwrap_or_default();
+            let vm = flush_eval_vm();
             if async_free && scripts.len() > 64 {
                 let n = scripts.len() as u64;
                 crate::lazyfree::free_later((vm, scripts), n);
@@ -6804,6 +7030,19 @@ fn script_cmd(ctx: &mut Ctx) -> Vec<u8> {
             String::from_utf8_lossy(ctx.cmd[1])
         )),
     }
+}
+
+/// For the tests of [`super::lua_codec`]: a VM as scripts have it, and in it
+/// the `cjson.encode` and `cmsgpack.unpack` that know every case.
+#[cfg(test)]
+pub(super) fn codec_test_vm() -> (Lua, LuaFunction, LuaFunction) {
+    let lua = new_lua_vm();
+    let every = |name: &str| lua.named_registry_value(name).unwrap();
+    let (encode, unpack) = (
+        every("__kividb_every_cjson_encode"),
+        every("__kividb_every_cmsgpack_unpack"),
+    );
+    (lua, encode, unpack)
 }
 
 #[cfg(test)]
@@ -7139,5 +7378,26 @@ mod reply_writer_tests {
         }
         // A good part of them is written the new way.
         assert!(fast > 100, "{fast}");
+    }
+}
+
+#[cfg(test)]
+mod script_flush_tests {
+    use super::{Vm, flush_eval_vm, try_with_lua};
+
+    /// A `SCRIPT FLUSH` that finds a script holding the VM cannot take it
+    /// out then: it goes when that script ends, and the next script is
+    /// given a new one.
+    #[test]
+    fn a_flush_while_a_script_runs_renews_the_vm_when_it_ends() {
+        struct Mark;
+        try_with_lua(Vm::Eval, |lua| {
+            lua.set_app_data(Mark);
+            assert!(flush_eval_vm().is_empty());
+            assert!(lua.app_data_ref::<Mark>().is_some());
+        })
+        .unwrap();
+        let kept = try_with_lua(Vm::Eval, |lua| lua.app_data_ref::<Mark>().is_some()).unwrap();
+        assert!(!kept, "the VM flushed while a script ran is still there");
     }
 }

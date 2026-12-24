@@ -347,6 +347,49 @@ pub(crate) fn ft_create(ctx: &mut Ctx) -> Option<Vec<u8>> {
     })
 }
 
+/// Whether an `FT.CREATE` comes from a master, the log or another node of the
+/// cluster, and not from a client: its `FILTER` is as `expr::to_store` made
+/// it, or an earlier release's.
+fn comes_stored(ctx: &Ctx) -> bool {
+    ctx.apply_replication || crate::cluster::ddl::is_forwarded(ctx)
+}
+
+/// A client's `FT.CREATE` as it goes to the replicas, the log and the other
+/// nodes of the cluster, if it is not as it came: with its `FILTER` as
+/// `expr::to_store` has it.
+pub(crate) fn create_as_stored(ctx: &Ctx) -> Option<Vec<Vec<u8>>> {
+    let cmd = &ctx.cmd;
+    if comes_stored(ctx) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 1 < cmd.len() {
+        match text(cmd[i]).to_ascii_uppercase().as_str() {
+            "SCHEMA" => return None,
+            "FILTER" => {
+                let given = text(cmd[i + 1]);
+                let stored = crate::commands::expr::to_store(given);
+                if stored != given {
+                    let mut out: Vec<Vec<u8>> = cmd.iter().map(|a| a.to_vec()).collect();
+                    out[i + 1] = stored.into_owned().into_bytes();
+                    return Some(out);
+                }
+                i += 2;
+            }
+            "PREFIX" | "STOPWORDS" => {
+                i += text(cmd[i + 1])
+                    .parse::<usize>()
+                    .unwrap_or(0)
+                    .saturating_add(2);
+            }
+            "ON" | "LANGUAGE" | "LANGUAGE_FIELD" | "SCORE" | "SCORE_FIELD" | "PAYLOAD_FIELD"
+            | "TEMPORARY" => i += 2,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn create(ctx: &mut Ctx) -> Result<(), String> {
     let cmd = &ctx.cmd;
     if cmd.len() < 4 {
@@ -484,8 +527,16 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
                     .get(i + 1)
                     .map(|a| text(a))
                     .ok_or_else(|| "Bad arguments for FILTER: expected a value".to_string())?;
-                crate::commands::expr::parse_strict(raw)?;
-                filter = Some(raw.to_string());
+                filter = Some(if comes_stored(ctx) {
+                    if let Err(e) = crate::commands::expr::parse_stored(raw) {
+                        log_error!("{}", crate::vector::unreadable_filter(&name, &e));
+                    }
+                    raw.to_string()
+                } else {
+                    crate::commands::expr::parse(raw)
+                        .map_err(|_| "Invalid filter expression".to_string())?;
+                    crate::commands::expr::to_store(raw).into_owned()
+                });
                 i += 2;
             }
             _ => {
@@ -532,10 +583,15 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
     // the first (`vector::Indexes::write_to_add`, #570).
     def.name = name.clone();
     def.skipped_scan = skip_initial_scan;
+    let given = crate::cluster::ddl::given(ctx);
     {
         let mut store = ctx.index_store.write_to_add()?;
         if store.contains_key(&name) {
             return Err("Index already exists".into());
+        }
+        // The index dropped here, from a node that has not heard of that yet.
+        if given.is_some_and(|heard| ctx.index_store.dropped_unheard(&name, &heard)) {
+            return Err(no_such_index(&name));
         }
         store.insert(name, def.clone());
     }
@@ -597,15 +653,20 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
     };
     let def = &def;
     let (resp, valkey) = search_shape(ctx);
+    // A coordinator's part: what this node serves, before it is read.
+    let asked: Vec<Vec<u8>> = ctx.cmd.iter().map(|a| a.to_vec()).collect();
+    let before = match crate::cluster::search::begin(ctx, &asked, None) {
+        Ok(before) => before,
+        Err(e) => return Some(crate::cluster::search::refused(&e)),
+    };
     let cluster = ctx.cluster.enabled.then_some(&**ctx.cluster);
     // The index's own database, whichever the client has selected.
     let mut num_docs = count_docs(def, cluster);
     // The other masters' indexing failures (#1004), as their documents.
     let mut other_failures = 0u64;
     // In a cluster, the documents of every master.
-    if crate::cluster::search::coordinates(ctx) {
-        let owned: Vec<Vec<u8>> = ctx.cmd.iter().map(|a| a.to_vec()).collect();
-        match crate::cluster::search::fan_out(ctx, &owned) {
+    if let Some(before) = before {
+        match crate::cluster::search::fan_out(ctx, before) {
             Ok(replies) => {
                 for reply in replies {
                     if let crate::cluster::search::Reply::Array(items) = reply {
@@ -628,7 +689,7 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
                     }
                 }
             }
-            Err(e) => return Some(resp_error(&e)),
+            Err(e) => return Some(crate::cluster::search::refused(&e)),
         }
     }
 
@@ -657,7 +718,7 @@ pub(crate) fn ft_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
     ];
     if let Some(filter) = &def.filter {
         definition.push(resp_bulk_str("filter"));
-        definition.push(resp_bulk_str(filter));
+        definition.push(resp_bulk_str(crate::commands::expr::as_given(filter)));
     }
     definition.extend(language_definition(&def.language));
     if def.default_score != 0.0 {
@@ -2876,7 +2937,7 @@ fn highlight(
 pub(crate) fn ft_search(ctx: &mut Ctx) -> Option<Vec<u8>> {
     Some(match search(ctx) {
         Ok(reply) => reply,
-        Err(e) => resp_error(&e),
+        Err(e) => crate::cluster::search::refused(&e),
     })
 }
 
@@ -2931,7 +2992,7 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
     if !shard && crate::cluster::search::coordinates(ctx) {
         let owned: Vec<Vec<u8>> = ctx.cmd.iter().map(|a| a.to_vec()).collect();
         let nearest = query.knn.as_ref().map(|knn| knn.k);
-        return coordinate(ctx, owned, &args, by_distance, nearest);
+        return coordinate(ctx, owned, &args, by_distance, nearest, deadline);
     }
     let mut filter = query.filter;
     for (name, lo, hi) in &args.numeric_filters {
@@ -3706,6 +3767,7 @@ fn coordinate(
     args: &SearchArgs,
     by_distance: bool,
     nearest: Option<usize>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<u8>, String> {
     // What every master is asked: the first offset+count of its matches,
     // with what they are ordered by.
@@ -3750,7 +3812,10 @@ fn coordinate(
     }
     crate::cluster::search::ask_for_timeout_flag(&mut shard_cmd);
 
-    // This node's part, then the others'.
+    // The others' parts, then this node's.
+    let Some(before) = crate::cluster::search::begin(ctx, &shard_cmd, deadline)? else {
+        return Err("ERR the cluster changed while the search began: try again".into());
+    };
     let local = {
         let parts: Vec<&[u8]> = shard_cmd.iter().map(Vec::as_slice).collect();
         // `parts` outlives the call below, and `ctx.cmd` is put back before
@@ -3776,7 +3841,7 @@ fn coordinate(
         crate::cluster::search::parse_reply(&reply?)?
     };
     let mut replies = vec![local];
-    replies.extend(crate::cluster::search::fan_out(ctx, &shard_cmd)?);
+    replies.extend(crate::cluster::search::fan_out(ctx, before)?);
 
     let nocontent = args.nocontent || args.returns.as_ref().is_some_and(|r| r.is_empty());
     use crate::cluster::search::Reply;

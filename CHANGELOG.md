@@ -7,7 +7,53 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading
+
+- **A script that assigns to a library table or to a global gets an error,
+  as on Redis 7 and later.** `string.format = ...`, `table.insert = nil`,
+  `tostring = ...`, `redis.call = ...`, `KEYS = ...`, `rawset(_G, ...)`,
+  `setmetatable(string, ...)` and the like are answered `Attempt to modify
+  a readonly table` (`KEYS[1] = ...` changes the script's own table, and
+  works). A script that wants its own version of a library
+  function keeps it in a local (`local format = function ...`) or in a
+  table of its own. Reading the libraries, and keeping their functions in
+  locals (`local insert = table.insert`), works on every version. Details:
+  [docs/SCRIPTS.md](docs/SCRIPTS.md#what-a-script-may-do).
+
+- **Search: expressions compare two texts as texts, as Redis does.** In `FILTER` and
+  `APPLY` of `FT.AGGREGATE` and `FT.HYBRID`, `==`, `!=`, `<`, `<=`, `>` and `>=` compare
+  two texts byte by byte, and compare as numbers when one side is a number: a NUMERIC
+  field, a number written in the expression, or one a function, a reducer or `APPLY`
+  computed. Fields of any other type, and fields that are not in the schema, are texts.
+  `@code == "100"` finds `100` and not `1e2` or `0100`; `@name >= "V"` finds the names
+  from `V` on; `@code < "9"` finds `10`. Write a number without quotes to compare a text
+  as a number (`@code == 100`, `@code < 9`); a text that is no number is then on no side
+  of it. Two TEXT fields that hold numbers are two texts: `@qty * 1 < @max * 1` compares
+  them as numbers. A `FILTER` given to `FT.CREATE` compares this way too. An index made by an
+  earlier release keeps its documents and the meaning its `FILTER` had there: to have
+  it read as it is read now, drop the index and create it again.
+- **Search: `FT.AGGREGATE` refuses a word it does not know, as Redis does.** An
+  expression is one argument (`FILTER '@t == "US"'`): sent as several, it is answered
+  `Unknown argument`, and so is a clause that is misspelt. `INKEYS` and `INFIELDS`,
+  which `FT.AGGREGATE` does not have here, are refused.
+- **Search: a snapshot, a log and a stream can hold an index `FILTER` that 1.3.0 does
+  not read.** 1.3.0 refuses a snapshot with one (single quotes, `^`, or a comparison or
+  an escape it reads otherwise). A replica that runs 1.3.0 and gets the `FT.CREATE` of
+  one in the stream logs a warning and goes on without that index. Upgrade replicas
+  before their master, and keep a copy of the snapshot from before the upgrade if you
+  may go back.
+
 ### Added
+
+- **Scripts: `server`, Valkey's name for `redis`.** A script, or a library's code, can
+  say `server.call(...)`, `server.pcall(...)`, `server.sha1hex(...)`,
+  `server.error_reply(...)`, `server.log(...)` and the rest, as Valkey's scripts do: it is
+  the same table as `redis`, in every VM (`EVAL`'s, the functions', each thread's own,
+  and the ones made after `SCRIPT FLUSH` and `FUNCTION FLUSH`), and read-only as it is.
+  A script that has a `server` of its own (`local server = ...`) keeps it. A script that
+  calls through `server` is read for the keys it touches as one that calls through `redis`.
+  The version constants are Redis's: there is no `server.SERVER_NAME` or
+  `server.VALKEY_VERSION`. See [docs/SCRIPTS.md](docs/SCRIPTS.md#what-a-script-may-do).
 
 - **A GitHub Action, in this repository.** `uses: kividbio/kividb@<ref>` starts
   KiviDB in a Docker container on a Linux runner and waits until it answers, for
@@ -108,6 +154,115 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stream. Plain sets take no more memory.
 
 ### Changed
+
+- **`GET` of a value of 64 KB or more is written from the value itself.** The reply is not
+  built in memory first, and the value's shard is not locked while it is copied: in LMCache's
+  own benchmark (8 connections, loopback, a c7i.8xlarge) 32 MB `GET`s from a server on one
+  core go from 0.84 to 5.5 GB/s, on four cores from 3.0 to 18. The client is sent the value
+  as it was when the command ran, whatever is done to the key meanwhile. A connection writes
+  such a reply before it runs its next command, so a pipeline of them holds one value at a
+  time; other clients of the thread are served between two writes of at most 1 MB (4 MB on
+  a server with one worker). The reply is built in memory in a script or in `MULTI`, for the
+  other commands that reply with values, and where `client-output-buffer-limit` sets a limit
+  for the client's class (`normal` has none by default).
+- **`SET` of a value of 1 MB or more (128 KB on the Tokio I/O model) is read into the memory
+  the key keeps.** The value goes from the socket to its place, without the connection's
+  buffer and a second copy between: in the same benchmark 32 MB `SET`s to a server on one
+  core go from 1.0 to 2.2 GB/s, on four cores from 3.5 to 8.5. A length that is only
+  declared reserves 32 MB at most, and takes none of it before the bytes come. In `MULTI`,
+  and for other commands, a large argument is read into the connection's buffer.
+- **Hundreds of busy connections to a worker thread are served in turn, and faster, on the
+  Tokio loop**, which is what runs where io_uring is not allowed, as under Docker's
+  default seccomp profile. Each connection that is ready has its turn in every round,
+  however many there are: with one worker and 500 connections at full load the p99 of
+  `GET` is 4 ms, against 67 ms in 1.3.0. A busy worker that is the only one (`--threads 1`)
+  writes the replies of the requests that were ready one after another once they have run,
+  as Redis does, and what is pushed to a client meanwhile (a key it tracks has changed)
+  still follows its reply. What it costs: with two workers and 2,000 unpipelined
+  connections at full load `GET` is 4 to 10 % slower and `SET` 5 to 8 %, at a p99 four to
+  five times lower; and where 1,000 connections keep one worker busy with pipelines,
+  another client's request waits as long as theirs do: a `PING`'s median rises from 3.1 to
+  16.7 ms and its p99 falls from 174 to 18 ms. The numbers are in
+  [docs/PERFORMANCE.md](docs/PERFORMANCE.md#hundreds-of-busy-connections-on-the-tokio-loop).
+- **Pipelines: the keys of the next 16 requests are looked for ahead**, on both I/O loops,
+  so that a pipeline over a large keyspace does not wait for memory at each key.
+
+- **Scripts: library tables and globals are read-only, as in Redis.** The
+  globals, every library table (`string`, `table`, `math`, `os`, `redis`,
+  `cjson`, `cmsgpack`, `bit`, `struct`) and the metatables behind them
+  cannot be changed by a script or a function: not by assignment, `rawset`,
+  `setmetatable`, the `table` functions, `load`, nor through
+  `getmetatable`. The answer is Redis's, `Attempt to modify a readonly
+  table`. It holds in every VM: `EVAL`'s, the functions' (while a library
+  loads and when a function is called), each thread's own with
+  `lua-parallel-scripts`, and the ones made after `SCRIPT FLUSH` and
+  `FUNCTION FLUSH`. `getmetatable` of a script's own table gives that
+  metatable itself, and `getmetatable` of a library gives nil, as in Redis.
+  A script that assigns `_ENV` has that environment for that run only. See
+  Upgrading.
+- **What a script changes with `collectgarbage` ends with the script.** A
+  collector it stops, tunes or switches to another mode is as a new VM has it
+  once the script ends, however it ends. The options and what they return are
+  Lua 5.4's.
+- **A `SCRIPT FLUSH` that arrives while a script holds the VM replaces the
+  VM when that script ends.**
+- **The connections of a busy BullMQ queue are served by one worker thread, and busy
+  queues are spread over the threads (`lua-connection-affinity`, on by default).** Scripts
+  on one hash tag run one at a time; from one thread no reply is handed to another and the
+  tag's values stay in one CPU's cache. On io_uring, in builds with Lua, a connection that
+  does little else than send scripts of 8 µs or more on one tag, several together, moves to
+  the tag's thread between two requests, once in ten seconds at most, and goes back when it
+  sends them one at a time or when that thread has no time left and the tag is better served
+  by several. BullMQ's workers and producers send theirs so. A thread with little time left
+  gives one of its busy tags to a thread that has more, also when a tag has one connection
+  only, as with one BullMQ worker process for each queue. A connection that sends one
+  script at a time stays where it is, and so does one that runs no scripts, is in a
+  transaction, watches keys, is subscribed or in `MONITOR`, tracks keys or has replies off.
+  `INFO stats` counts the moves (`scripts_connections_moved`).
+  `lua-connection-affinity no`, also with `CONFIG SET`, turns it off, and connections go
+  back as they run their next script. See
+  [SCRIPTS.md](docs/SCRIPTS.md#connections-of-a-busy-tag).
+
+- **`cjson.encode` and `cmsgpack.unpack` in scripts take a fraction of the time.** They
+  read and make Lua's values where they are, on its stack. The text, the values and the
+  errors are the same; a value of an unusual kind (a table with a metatable or with mixed
+  keys, a fraction, nesting deeper than 32) is encoded or decoded as it was. BullMQ, which
+  calls them for every job it adds, adds about a quarter more jobs a second to one queue.
+
+- **Scripts on different hash tags wait for each other less often.** A script that runs
+  beside others holds the write order of every key it declares until it ends. The order
+  is kept by a table of locks that keys are hashed to; in a build with Lua, the keys of a
+  hash tag have 16 places of their own there, so scripts on two tags (two BullMQ queues of
+  a dozen keys each, say) meet on none of them, unless the two tags share one of the 1,024
+  locks of tags. The table is 128 KiB, and 32 KiB in the default build.
+- **Slow log: a command that waited has its own time.** A command whose
+  connection waits for work on another thread, or that blocks, is logged with
+  the time it took and waited, whatever other commands ran on its
+  connection's thread meanwhile.
+- **`FT.DROPINDEX ... DD` is not raced by a compaction of the index it drops.**
+  An HNSW graph is not compacted while the documents of its index are deleted
+  with it: the new graph would never be searched, and building it takes a CPU
+  from the searches and the deletes, each of which is then made twice.
+- **Vector index: a vector written while KNN searches keep the server busy is
+  written without waiting behind them.** While vectors are being written and
+  KNN `FT.SEARCH`es of 0.3 ms or more on average keep the workers busy, the
+  searches and the links of the written vectors run on threads of their own,
+  as many as `--threads`; every search measures a written vector from the
+  moment its write is answered. While searches wait, links have a third of
+  those threads' time, and a client that writes as fast as it is answered is
+  held to their pace. With 1,536 dimensions and 4 workers, unfiltered or with
+  a filter that lets in a tenth: one writer at 500 writes a second beside 32
+  searchers completes them where it completed 141 and 20 (Redis 8.12: 318 and
+  46), with 29 and 30% fewer searches; one writer with no pace makes 567 to
+  660 writes a second (before: 22 to 285), with 25 to 38% fewer searches.
+  Many writers beside few searchers lose writes and the searches gain: 8
+  writers beside 8 unfiltered searchers make 555 writes a second for 1,358,
+  and the searches go from 1,540 a second to 3,628. Shorter searches (128 and
+  384 dimensions unfiltered, a filter that lets in 100 documents) and the
+  links beside them stay on the workers, and with no vector written nothing
+  changes. The slow log's time for such a search or write includes what it
+  waited. `scripts/perf/knn-writes.sh` measures it.
+  Fixes [#1209](https://github.com/kividbio/kividb/issues/1209).
 
 - **A checkpoint's turn-over moves the log aside, and syncs the directory, before
   the new log takes its name.** The checkpoint writes and syncs the new log, moves
@@ -240,6 +395,100 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A start on a Redis data directory refuses when it would not read the data.** Redis 7
+  and later, and Valkey, keep the append-only file in a folder, `appendonlydir/`, which
+  KiviDB does not read: a start with no `dump.kdb` there would give no keys, or the keys of
+  an older `dump.rdb`, and the server would answer as if that were the dataset. It exits
+  with status 1, changes nothing, and names the folder and three ways to go on: `SAVE` in Redis, a clean
+  stop and the folder moved away; an empty directory with `REPLICAOF` to the running
+  Redis; or the folder moved away to start without its data. It starts when `dump.rdb`
+  was saved after the last write to every file in the folder (the `ctime` inside the
+  file, which a copy keeps, against the files' times), or the folder holds no data. The
+  same holds for `appenddirname` in the configuration file and for an `appendonly.aof`
+  of Redis 6 or earlier that begins with an RDB preamble. A directory with a `dump.kdb` is
+  KiviDB's and is not checked; a node with `replicaof` logs a warning instead. See
+  [docs/MIGRATING_FROM_REDIS.md](docs/MIGRATING_FROM_REDIS.md) and
+  [docs/PERSISTENCE.md](docs/PERSISTENCE.md#a-directory-redis-wrote).
+- **Over TLS a reply is sent whole at once, also to a client that reads slowly.** The same
+  holds for messages, a replica's stream and what cluster nodes send each other: what is
+  written is handed to the socket whole, however full that is.
+- **Search: the strings of `FILTER` and `APPLY` are read as Redis reads them, and an
+  expression is read whole or refused.** In `FT.AGGREGATE`, `FT.HYBRID` and `FT.CREATE
+  ... FILTER`, a string is in double or in single quotes and ends at the first quote of
+  its own kind that is not escaped: `@t == "a\"b"`, `@t == 'a"b'`. `\\`, `\$`, `\*` and a
+  backslash before other punctuation are escapes, and `\n` or `\x` are two characters.
+  A string that is not closed, a character that is no part of an expression, something
+  after its end, a function that does not exist or one with too few or too many
+  arguments is an error, such as `Syntax error at offset 6 near '$p'`, given before any
+  row is read; so is `AS` with no name. A field's name takes escapes (`@a\.b`) and
+  letters that are not ASCII, `^` is a power, and `case` is `if`. See
+  [docs/SEARCH.md](docs/SEARCH.md#expressions).
+
+- **Search: an index's `FILTER` means what it meant where it was made.** One made by
+  1.3.0 or earlier is read as those releases read it, from a snapshot, the log, a master
+  or another node of a cluster: a string has no escapes (`"a\-b"` is `a\-b`), a field's
+  name can end in `-`, `case(...)` gives nothing, and two texts that read as numbers
+  compare as numbers. One made by this release is read by its rules everywhere. An index
+  whose `FILTER` cannot be read does not stop a start: the log names it, it holds no
+  document, and the rest is loaded.
+
+- **Search: an expression costs what its parts cost.** Each part is evaluated once for a
+  row, however deep it is (`exists(exists(...))`). The texts that `+` and `format` make in
+  one query, over what its rows hold, come to 256 MB at most, and past that the query is
+  an error. `TIMEOUT` holds within a row whose texts are large, and an expression of more
+  than 1024 parts is refused once that many are read.
+
+- **Search: `COUNT` and `COUNT_DISTINCT` give numbers to the steps after them, and the
+  NUMERIC fields and scores of `FT.HYBRID` are numbers in its steps**, written as
+  `FT.AGGREGATE` writes them (`5.5` for a field that holds `05.50`), as in Redis. A text
+  that begins with a control byte is the same text after an `APPLY`.
+
+- **Search: a `$name` in a quoted phrase of a text query is text, not a parameter.** A
+  parameter is named outside quotes, as in Redis: `$p`, `@title:$p`.
+
+- **Search: in a TAG filter an escaped or quoted character is a character of the
+  tag, as in Redis.** `@country:{US\*}` and `@country:{"US*"}` find the tag `US*`,
+  and `{US*}` and `{"US"*}` the tags that start with `US`. `{\$US}` and `{"$US"}`
+  are the tag `$US`, and `{$US}` a parameter. `{\*}` is the tag `*`. An escaped
+  space at an end of a tag is kept (`{US\ }`). In quotes, and in a tag given as a
+  parameter, a backslash before punctuation or a space is an escape, and before
+  anything else a character: with `PARAMS 2 c "US\*"`, `{$c}` finds the tag `US*`,
+  and `{"a\b"}` finds `a\b`. The same in `FT.SEARCH`, `FT.AGGREGATE`, `FT.HYBRID`,
+  `FT.PROFILE` and `FT.EXPLAIN`, on `HASH` and `JSON` and in every dialect. See
+  [docs/SEARCH.md](docs/SEARCH.md#tag-clauses).
+- **A node that starts from a checkpoint's old log indexes the documents of
+  every index the log creates.** A checkpoint moves the log to
+  `appendonly.aof.prev` and starts a new one; killed before its snapshot is
+  in place, the node replays the old log at its next start, and then the new
+  one. Every index there is after that is filled from the documents, also
+  when nothing was written to the new log: `FT.SEARCH` finds each document
+  once, and `FT.INFO` counts it, from that start on.
+
+- **Cluster: a master that starts serves its slots once it knows that they are
+  still its own.** A master down for longer than the node timeout may have been
+  replaced by a replica, and hears so from the other nodes. Until enough of
+  them have answered it, it answers commands on its keys and searches with
+  `CLUSTERDOWN The cluster is down`, as Redis does after a start, and
+  `cluster_state` is `fail`; so it acknowledges no write that would go when it
+  follows the new owner, and answers no read from before that owner's writes.
+  Nor does it send its dataset to a replica, hand slots over or take any. It
+  asks every node it knows as its cluster bus starts, and a node of this version
+  answers whether the slots are still its own: once all have said so, a few
+  milliseconds after a start with every node up, it serves them. It does not
+  wait for a node that the others hold failed. With a node that does not answer,
+  or one of an earlier version, it waits two seconds from when enough masters
+  have answered, as Redis does after every start; it waits for those masters as
+  long as it takes, or two node timeouts with `cluster-require-full-coverage no`.
+  `FLUSHALL` and the other writes that name no key are refused meanwhile too. A
+  cluster of one node does not wait. See
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#differences-you-may-notice).
+- **Cluster: a takeover at its master's own epoch keeps the slots, whatever
+  order the master's heartbeats come in.** A replica that takes its master's
+  slots over at a config epoch the master had taken unannounced keeps them,
+  and the master, once back, follows it. A heartbeat the master sent before
+  it did so, and that comes after the one that says it is a replica, is
+  taken by no node as a takeover of its own: the replica stays the shard's
+  master, and the other nodes keep it as the owner of the slots.
 - **A full sync from Redis waits for as long as the snapshot takes.** While
   Redis makes the snapshot it sends the waiting replica an empty line every
   second, before the reply to `PSYNC` and before the payload. A KiviDB
@@ -286,6 +535,60 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `replica-ignore-maxmemory`; and `SMOVE` announces an emptied source (`del`)
   before the destination's `sadd`. `--aof-preamble` takes `yes` and `no` as
   well as `true` and `false`. Part of #1200.
+- **A search across a cluster counts each document once while slots move.**
+  Each master's part of `FT.SEARCH` (KNN too), `FT.AGGREGATE` (cursors too),
+  `FT.TAGVALS` and `FT.INFO` comes with the slots that master served while the
+  part was read. When slots move from one master to another meanwhile
+  (`CLUSTER MIGRATION`, a failover), and two masters or none answered for one,
+  the node that merges the parts waits, asleep, until both know who has it, and
+  runs the search again, so that totals, pages and groups hold each document
+  once. It does so twice at most, and for at most 3 seconds or the query's
+  `TIMEOUT`; after that it answers with what it has, and logs a warning. For up to
+  5 seconds after a search that was run twice more, that node runs none again. A
+  search that no moving slot touches is run once. In a reshard that moves a
+  slot key by key (`MIGRATE`), a key that has gone ahead of its slot is found
+  again once `CLUSTER SETSLOT NODE` has given the slot to its new owner. Beside masters of an earlier release, or
+  where `masteruser` may not run `CLUSTER`, the parts are merged as they come.
+- **Masters that search a cluster at the same time do not wait for each other.**
+  The master that is sent a `FT.SEARCH`, `FT.AGGREGATE`, `FT.TAGVALS` or
+  `FT.INFO` asks the others first, on threads kept for that, while the client's
+  command waits asleep and holds no thread that serves clients and none of the
+  locks that transactions, scripts and writes of several keys take. It reads its
+  own part once theirs are in. So searches sent to several masters at once
+  complete in milliseconds on both I/O models, beside `EXEC`, scripts, `MSET` and
+  `DEL`, with any number of `--threads`. Each master is asked at most 16 things at
+  a time by another (`--threads`, if that is more); further searches wait in
+  order, and one whose `TIMEOUT` runs out before its turn, or that waited ten
+  seconds for a master that answers nobody, gets an error that says so. So does
+  one whose client has shut its side of the connection for writing, once it has
+  waited a second for its turn: such a client cannot be told from one that has
+  left. The parts gathered for searches that still wait for another master take
+  about 64 MB in all; further searches begin as those are read.
+  `FT.CREATE`, `FT.ALTER`, `FT.DROPINDEX`, and the alias, synonym and dictionary
+  commands are sent to each of the other masters in the order they ran, one at a
+  time. A master that lacks an index is given the definition that the node asking
+  it has at that moment. It does not take that of an index it has just dropped
+  from a node the drop has not reached yet, for 20 seconds at most; one created
+  again after the drop is taken at once. `INFO commandstats`, the slow log and
+  `LATENCY` count a search once, with the time it waited; `LATENCY HISTOGRAM` has
+  the time without it.
+- **A search is not answered from a node that may hold a part of its documents.**
+  A cluster master that starts without the dataset it had (no AOF, and no
+  snapshot from a clean shutdown) answers `FT.SEARCH`, `FT.AGGREGATE`,
+  `FT.HYBRID`, `FT.PROFILE`, `FT.TAGVALS` and `FT.INFO` with `CLUSTERDOWN`, as it
+  answers its keys, until a replica has taken over or its replicas say that they
+  hold nothing either; so does a master marked failed until it has made sure that
+  it owns its slots, and a replica that has not received its master's data. A
+  search sent to another master gets `CLUSTERDOWN` too while one of them answers
+  so. A master that starts with its data, or has no replica, answers as soon as
+  it serves its slots.
+  One that starts with its data after a replica has replaced it, and a replica
+  that the node asked does not know to be one yet, add no document twice.
+- **Searches across a cluster are answered after a failover.** A master that is
+  marked failed and owns no slot, its replica having taken them over, is not
+  asked for a part, and one started afresh on another's address is asked once.
+  `FT.TAGVALS` gives the tags of the documents in the slots each master serves.
+
 - **`replica-announce-ip` takes effect.** The replica sends the address to
   its master when it connects (`REPLCONF ip-address`), and `INFO replication`
   and `ROLE` list the replica by it, so Sentinel reaches a replica behind NAT
@@ -296,6 +599,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   character, which Redis takes; the replica then replicates all the same,
   listed by the address it connects from. `CLUSTER FAILOVER` finds the
   replica's link by its node id.
+- **A compressed value is decoded into memory as its data arrives.** The
+  strings of an RDB file, a `RESTORE` payload or a full sync that are stored
+  LZF-compressed, and those of the probabilistic types, are read by one
+  decoder that makes room as the data decompresses, up to the length the
+  string states. One that decompresses to another length is refused (`ERR
+  Bad data format` from `RESTORE`), as Redis refuses it. A string longer
+  than 512 MiB, saved by a Redis whose `proto-max-bulk-len` is raised, loads
+  from an RDB file or a full sync; in a payload a client gives `RESTORE` or
+  `FUNCTION RESTORE` it is refused, as a client cannot write one with `SET`
+  either. A replica
+  asks for the memory of a full sync's payload once, ends the sync with an
+  error if it cannot be had, and fills it as the payload arrives.
 
 - **A hash given its first field TTL keeps every field for the commands that read it.**
   `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HSETEX`, and `HGETEX` with a TTL,
@@ -305,6 +620,51 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   included) serialize every field, `HGETDEL` returns and removes the fields it names,
   and `RENAMENX` gives the destination every field. A hash that no other command
   holds is moved, not copied.
+
+- **`client-query-buffer-limit` holds every client, as in Redis 8.12.** What
+  counts is the argument still arriving, with its line end, and the arguments
+  a transaction (`MULTI`) has queued. A client past the limit is closed with
+  no error reply, after the replies it is owed, and counted in
+  `client_query_buffer_limit_disconnections`. `CONFIG SET` applies to the
+  requests arriving at that moment. The arguments of one request that have
+  arrived whole, and the commands of a pipeline, are not added together, so
+  an `MSET` of many values, or a pipeline, can come to more than the limit;
+  one request holds 1 GB in all, or the limit if it is higher. For a client
+  that waits (a blocking command, a pause), all it has sent meanwhile
+  counts. The stream from a master is not held to the limit, and the source
+  of a slot import is held to 1 GB instead, or to the limit if it is higher.
+
+- **Every write a promoted replica takes reaches the replicas it continues.** A
+  replica that becomes a master (`REPLICAOF NO ONE`, a failover) sets its own stream
+  up before it accepts the first write: each write it acknowledges is in the stream
+  that the old master's other replicas are continued from with a partial resync.
+- **A replica keeps its replication backlog for as long as it is a replica, as in
+  Redis.** `repl-backlog-ttl` counts from the moment a node is a master without
+  replicas, so a node promoted after following its master for longer than that
+  continues the master's other replicas instead of sending them the dataset.
+
+- **A master that frees its replication backlog takes a new replication ID, as Redis
+  does.** After `repl-backlog-ttl` (an hour by default) without a replica, a master
+  stops recording its writes for replicas. Its second replication ID is cleared too. A
+  replica that was away for longer than that takes a full copy when it comes back,
+  whether or not another replica has attached in the meantime, and a failover that
+  compares offsets prefers one that has synced since.
+
+- **`SORT ... STORE` reaches replicas and the AOF as the list it stored.** A
+  `DEL` of the destination and one `RPUSH` of the elements, between `MULTI`
+  and `EXEC`, or the `DEL` alone when nothing was stored. Keyspace events on
+  a replica are those of the two commands. A `SORT` in the stream of an
+  earlier version, or in its AOF, runs as it came, and earlier replicas
+  apply the two commands. A very large result counts by its size towards the
+  replica's output buffer limit and the replication backlog.
+
+- **A replica serves its clients while it saves.** `BGSAVE` on a replica, and
+  the save after a full sync with the AOF on, hold the stream from the master
+  only for the capture of the dataset and of the stream position saved beside
+  it. The stream goes on being applied while the snapshot is written to disk,
+  so an `EXEC` or a script on the replica, and every client behind it, is
+  answered during the save. The position in `dump.kdb.repl` is that of the
+  dataset in `dump.kdb`.
 
 ## [1.3.0] - 2026-12-16
 

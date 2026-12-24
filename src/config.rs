@@ -233,6 +233,13 @@ pub struct Config {
     #[arg(long, default_value = "yes", value_parser = parse_parallel_scripts, num_args = 1)]
     pub lua_parallel_scripts: ParallelScripts,
 
+    /// Serve the connections that keep one hash tag busy with scripts sent
+    /// several together (pipelined) from one io_uring worker, and spread the
+    /// busy tags over the workers. It means something only in a build with
+    /// Lua, on io_uring. See docs/SCRIPTS.md.
+    #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
+    pub lua_connection_affinity: bool,
+
     /// An int8 first pass in FLAT KNN scans over many candidates, re-scored
     /// exactly: the same replies. See docs/CONFIGURATION.md.
     #[arg(long, default_value = "no", value_parser = parse_yes_no, num_args = 1)]
@@ -761,6 +768,13 @@ pub struct Config {
     #[arg(long, default_value_t = 100)]
     pub stream_idmp_maxsize: u64,
 
+    /// The folder Redis 7 and later (and Valkey) keep the append-only file
+    /// in (`appenddirname`). KiviDB writes nothing there: a start with no
+    /// `dump.kdb` is refused when it holds data (see
+    /// `aof::check_unread_redis_files`).
+    #[arg(long, default_value = "appendonlydir")]
+    pub appenddirname: String,
+
     /// Directory `BACKUP START` writes a backup into, under the working
     /// directory (Redis 8.10 `backupdirname`). Startup-only.
     #[arg(long, default_value = "backupdir")]
@@ -812,6 +826,7 @@ impl Default for Config {
             aof: false,
             aof_preamble: true,
             lua_parallel_scripts: ParallelScripts::Yes,
+            lua_connection_affinity: true,
             search_flat_int8: false,
             aof_rewrite_percentage: 100,
             aof_rewrite_min_size: 64 * 1024 * 1024,
@@ -906,6 +921,7 @@ impl Default for Config {
             stream_idmp_duration: 100,
             stream_idmp_maxsize: 100,
             backupdirname: "backupdir".into(),
+            appenddirname: "appendonlydir".into(),
             backup_sealed_ttl: 0,
             preload_file: String::new(),
             cluster_slot_migration_handoff_max_lag_bytes: 1024 * 1024,
@@ -979,6 +995,7 @@ impl Config {
             aof: false,
             aof_preamble: true,
             lua_parallel_scripts: ParallelScripts::Yes,
+            lua_connection_affinity: true,
             search_flat_int8: false,
             aof_rewrite_percentage: 100,
             aof_rewrite_min_size: 64 * 1024 * 1024,
@@ -1073,6 +1090,7 @@ impl Config {
             stream_idmp_duration: 100,
             stream_idmp_maxsize: 100,
             backupdirname: "backupdir".into(),
+            appenddirname: "appendonlydir".into(),
             backup_sealed_ttl: 0,
             preload_file: String::new(),
             cluster_slot_migration_handoff_max_lag_bytes: 1024 * 1024,
@@ -1796,6 +1814,9 @@ impl Config {
                 quote(&self.replica_announce_ip)
             ));
         }
+        if self.appenddirname != "appendonlydir" {
+            out.push_str(&format!("appenddirname {}\n", quote(&self.appenddirname)));
+        }
         // Read on every start, so kept as the file had it.
         if !self.preload_file.is_empty() {
             out.push_str(&format!("preload-file {}\n", quote(&self.preload_file)));
@@ -2152,6 +2173,7 @@ impl Config {
                 };
                 set!(lua_parallel_scripts, mode)
             }
+            "lua-connection-affinity" => set!(lua_connection_affinity, yes_no(key, one()?)?),
             "search-flat-int8" => set!(search_flat_int8, yes_no(key, one()?)?),
             "aof-rewrite-percentage" | "auto-aof-rewrite-percentage" => {
                 set!(aof_rewrite_percentage, number(key, one()?)?)
@@ -2371,6 +2393,13 @@ impl Config {
                 }
                 set!(backupdirname, name.to_string())
             }
+            "appenddirname" => {
+                let name = one()?;
+                if name.is_empty() {
+                    return Err("'appenddirname' cannot be empty".into());
+                }
+                set!(appenddirname, name.to_string())
+            }
             "backup-sealed-ttl" => set!(backup_sealed_ttl, number(key, one()?)?),
             "preload-file" => set!(preload_file, one()?.to_string()),
             "tls-port" => set!(tls_port, number(key, one()?)?),
@@ -2554,7 +2583,6 @@ impl Config {
             // expose. They change nothing a client could observe.
             "activerehashing"
             | "always-show-logo"
-            | "appenddirname"
             | "dynamic-hz"
             | "hz"
             | "io-threads"

@@ -29,6 +29,13 @@ pub struct PerThread {
 #[derive(Default)]
 pub struct Slot(AtomicU64);
 
+impl Slot {
+    #[cfg(all(feature = "lua", target_os = "linux"))]
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 impl PerThread {
     pub const fn new() -> Self {
         PerThread {
@@ -318,6 +325,7 @@ pub mod scripts {
     static ALONE: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
     static HANDED_TO_RUNNER: AtomicU64 = AtomicU64::new(0);
     static OFFLOADED_TO_POOL: AtomicU64 = AtomicU64::new(0);
+    static CONNECTIONS_MOVED: AtomicU64 = AtomicU64::new(0);
     /// Per thread, as `BESIDE_OTHERS`: scripts of many keys are run so.
     static BY_TURN_HOLDER: PerThread = PerThread::new();
 
@@ -361,6 +369,13 @@ pub mod scripts {
         OFFLOADED_TO_POOL.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A connection goes to another io_uring worker, for the scripts it
+    /// runs (`script_home`).
+    #[cfg(target_os = "linux")]
+    pub fn connection_moved() {
+        CONNECTIONS_MOVED.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `CONFIG RESETSTAT`.
     pub fn reset() {
         BESIDE_OTHERS.reset();
@@ -370,6 +385,7 @@ pub mod scripts {
         }
         HANDED_TO_RUNNER.store(0, Ordering::Relaxed);
         OFFLOADED_TO_POOL.store(0, Ordering::Relaxed);
+        CONNECTIONS_MOVED.store(0, Ordering::Relaxed);
         crate::command_gate::reset_run_counts();
     }
 
@@ -393,6 +409,10 @@ pub mod scripts {
         out.push_str(&format!(
             "scripts_run_by_turn_holder:{}\r\n",
             BY_TURN_HOLDER.total()
+        ));
+        out.push_str(&format!(
+            "scripts_connections_moved:{}\r\n",
+            CONNECTIONS_MOVED.load(Ordering::Relaxed)
         ));
         // The runs of quick scripts that run alone (`command_gate::for_a_run`):
         // times the gate was closed for one, and the scripts' takes of it under those.
@@ -500,6 +520,13 @@ pub fn record_lookup(found: bool) {
 #[inline(always)]
 pub fn record_read() {
     tl_bump!(TL_READS);
+}
+
+/// The count of the reads this thread makes ([`record_read`]), for another to
+/// look at.
+#[cfg(all(feature = "lua", target_os = "linux"))]
+pub fn reads_here() -> std::sync::Arc<Slot> {
+    TL_READS.with(std::sync::Arc::clone)
 }
 
 /// One write to a client's connection.

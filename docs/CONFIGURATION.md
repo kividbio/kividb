@@ -152,6 +152,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--tls-auth-clients <yes\|optional\|no>` | `yes` | Whether clients must present a certificate (only with `--tls-ca-cert-file`) |
 | `--tls-auth-clients-allowed-names <names>` | none | Names a client certificate's CN or DNS name must match; `*.` is one label |
 | `--update-check <yes\|no>` | `yes` | The [startup update check](#startup-update-check) |
+| `--lua-connection-affinity <yes\|no>` | `yes` | In a build with Lua, on io_uring: `yes` serves the connections that keep one hash tag (or one key) busy with pipelined scripts, as BullMQ's do, from one worker thread, and spreads the busy tags over the threads. Other connections stay where they are. `CONFIG SET` changes it at any time; `no` leaves every connection on the thread that accepted it. It does nothing in a build without Lua, on Tokio or for connections over TLS. See [Scripts](SCRIPTS.md#connections-of-a-busy-tag). `no`: a connection stays on the thread it was given when it was accepted, and one that has moved goes back at its next script. Changeable with `CONFIG SET`, written by `CONFIG REWRITE` |
 | `--lua-parallel-scripts <yes\|tags\|no>` | `yes` | Which scripts run beside other commands, in a build with Lua: `yes` a script whose `KEYS` all carry a hash tag, under its tags' locks, and a script that keeps to `KEYS` none of which has a tag, under those keys' locks; `tags` only the first kind, as 1.2.2 does, and keys without a tag stop being locked (at once, or, if such a script is running at the switch, at the next look of the thread that lets them go, within 15 s); `no` none, every script alone, as in Redis. In a build without Lua there are no scripts: the server starts at `no`, and `yes` or `tags` set at run time make commands take the locks of their keys' tags. `true` and `false` are taken for `yes` and `no`. Changeable with `CONFIG SET`, written by `CONFIG REWRITE`. See [Scripts](SCRIPTS.md) |
 
 `DEBUG` is refused by default from 1.3.0, as in Redis 7 and later: `enable-debug-command`
@@ -232,7 +233,7 @@ read only at start-up.
 | `lfu-log-factor`, `lfu-decay-time` | `10`, `1` | For the LFU policies: how slowly a key's use count grows, and the minutes for it to fall by one (`0`: it never falls) |
 | `notify-keyspace-events` | empty (off) | The keyspace notification events to publish, as in Redis |
 | `tracking-table-max-keys` | `1000000` | The most keys client-side caching tracks; `0` is no limit. `CONFIG SET` changes the limit of the table in use |
-| `client-query-buffer-limit` | `1gb` | A client that holds more unread input than this is closed (logged, and counted in `client_query_buffer_limit_disconnections` of `INFO stats`); from 1 MB up |
+| `client-query-buffer-limit` | `1gb` | A client that holds more unread input than this is closed, with no error reply (logged, and counted in `client_query_buffer_limit_disconnections` of `INFO stats`); from 1 MB up. As in Redis, what counts is the argument still arriving and the arguments a `MULTI` has queued: a pipeline, or a request of many arguments, can come to more. For a client that waits, all it has sent meanwhile counts. The link from a master is not held to it, and the source of a slot import is held to 1 GB instead, or to the limit if it is higher |
 | `busy-reply-threshold` | `5000` | Milliseconds a script may run before the server answers `BUSY` to other clients, in a build with Lua; `lua-time-limit` is the same setting. See [Scripts](SCRIPTS.md) |
 | `latency-monitor-threshold` | `0` | Milliseconds above which an event is recorded by `LATENCY`; `0` is off |
 | `latency-tracking-info-percentiles` | `50 99 99.9` | The percentiles `INFO latencystats` reports |
@@ -252,9 +253,9 @@ read only at start-up.
 | `shutdown-timeout` | `10` | Seconds a master that is shutting down waits for its replicas to acknowledge the end of its write stream before it saves and exits; `0` does not wait, and neither does `SHUTDOWN NOW` or `NOSAVE` |
 | `min-replicas-to-write`, `min-replicas-max-lag` | `0`, `10` | Writes are refused with `NOREPLICAS` while fewer than that many replicas have acknowledged within that many seconds; `0` is off. `min-slaves-to-write` and `min-slaves-max-lag` are the same settings |
 | `repl-ping-replica-period` | `10` | Seconds between the PINGs a master writes into the replication stream |
-| `repl-backlog-ttl` | `3600` | Seconds a master with no replicas keeps its replication backlog before it frees it; `0` keeps it |
+| `repl-backlog-ttl` | `3600` | Seconds a master with no replicas keeps its replication backlog before it frees it and takes a new replication ID: a replica that comes back later takes a full copy. `0` keeps it |
 | `repl-diskless-load` | `disabled` | `disabled`, `flushdb` and `on-empty-db` drop the replica's data before a full sync loads; `swapdb` keeps serving it until the new data is loaded (memory for two datasets) |
-| `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes` | 256 MiB, 1 GiB | The most a master queues for one replica that is not keeping up, and for one that is loading a full sync. A replica past it is disconnected and must sync again. `0` is no limit. `CONFIG SET` |
+| `repl-replica-max-backlog-bytes`, `repl-replica-sync-max-backlog-bytes` | 256 MiB, 1 GiB | The most a master queues for one replica that is not keeping up, and for one that is loading a full sync. A replica past it is disconnected and must sync again. `0` is no limit. The result of a `SORT ... STORE` reaches a replica as one `RPUSH` of all its elements: a very large one counts towards this limit, and towards `repl-backlog-size`, by its size. `CONFIG SET` |
 | `replica-full-sync-guard`, `replica-full-sync-guard-ratio` | `empty`, `50` | What a replica does when a full sync would replace its data with less: `off` accepts it, `empty` refuses a master with no keys while the replica holds some, `shrink` also refuses one with fewer than the ratio's percent of the replica's keys. A refused sync keeps the data and is tried again. `CONFIG SET` |
 | `replica-announce-port` | server port | Same as `--replica-announced-port`; `slave-announce-port` is the same setting. Start-up only |
 | `cluster-config-file` | `nodes.conf` | Where the cluster's topology is kept. Start-up only |
@@ -765,6 +766,11 @@ more than with three. On an Azure D8s_v5, with all seven a one-client load of 50
 A number starts exactly that many on any machine, and all of them always link. The log
 says how many started, on the first write that needs them; `FT.INFO` shows
 `hnsw_index_threads` (started) and `hnsw_index_threads_active` (linking now).
+
+While KNN `FT.SEARCH`es beside vector writes keep the workers busy, the vectors written
+are linked by the threads those searches then run on, not by the helpers, whether
+`auto` started any or not; `0` keeps each link in its write
+([SEARCH.md](SEARCH.md#index-builds-and-ef_runtime) has the rule).
 
 Vector sets' graphs (`VADD`) use the same helpers. When `auto` starts none, a vector set's
 writes are linked by threads of their own instead (`vset-link-N`, half the CPUs, one to

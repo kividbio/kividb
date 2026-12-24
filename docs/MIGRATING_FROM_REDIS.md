@@ -90,6 +90,34 @@ There are three ways, from simplest to least downtime.
 its `dump.rdb` in KiviDB's `--dir`. KiviDB loads it at startup if there is no
 `dump.kdb` there. It writes its own `dump.kdb` from then on.
 
+**Redis 7 and later, and Valkey, keep the append-only file in a folder.**
+`appendonlydir/` sits in Redis's `dir` beside `dump.rdb`. KiviDB reads
+`dump.rdb` and does not read that folder, so a Redis run with `appendonly yes`
+and `save ""` leaves no snapshot to read, and one killed between two saves
+leaves a snapshot older than the folder. A KiviDB started on such a directory
+with no `dump.kdb` refuses to start (exit status 1), names the folder and
+changes nothing, unless the folder holds no data or `dump.rdb` holds all of
+it: the time Redis began the save (the `ctime` inside `dump.rdb`, which a copy
+keeps) is later than the last write to every file in the folder. Then it loads
+`dump.rdb`, and says the folder is not read. The same goes for the file name
+`appenddirname` gives in the configuration file, and for the `appendonly.aof`
+of Redis 6 and earlier when it begins with an RDB preamble. To go on:
+
+(a) In Redis, run `SAVE`, stop it cleanly (`SHUTDOWN`), move `appendonlydir`
+out of the data directory and start KiviDB again: it loads `dump.rdb`, and
+`dump.kdb` from its first save on. (b) Start KiviDB on an empty directory with
+`REPLICAOF` to the running Redis (below). (c) To start without that data,
+move the folder away: nothing else turns the check off.
+
+If you copied the directory without keeping the files' times (`cp -r`
+without `-p`), KiviDB cannot tell that `dump.rdb` is current and refuses;
+copy with `cp -a` or `rsync -a`, or take (a) or (c). A directory with a
+`dump.kdb` is KiviDB's own and is not checked, and neither is a start with
+`--preload-file`. A node started with `replicaof` logs a warning instead of
+refusing: it takes its data from its master. A log of Redis 6 or earlier with
+no preamble is a stream of commands: with `--aof` KiviDB replays it, and
+without, it says the file is not read.
+
 **Load a backup at startup.** `kividb --preload-file rdb:/path/to/dump.rdb`
 loads that file *instead of* what's in `--dir`. If the file is missing or
 can't be read, the server doesn't start, so you never get an empty server by

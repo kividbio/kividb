@@ -43,6 +43,8 @@ mod lua;
 #[cfg(feature = "lua")]
 mod lua_arg;
 #[cfg(feature = "lua")]
+mod lua_codec;
+#[cfg(feature = "lua")]
 mod lua_compat51;
 #[cfg(feature = "lua")]
 mod lua_format;
