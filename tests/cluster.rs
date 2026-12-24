@@ -5220,9 +5220,11 @@ fn the_replica_that_read_further_wins_the_election() {
     );
     for k in &keys {
         // It may answer CLUSTERDOWN for a moment after the promotion.
-        wait_until("the promoted replica to serve", Duration::from_secs(20), || {
-            a.conn().cmd(&["GET", k]) == Resp::Bulk(b"v".to_vec())
-        });
+        wait_until(
+            "the promoted replica to serve",
+            Duration::from_secs(20),
+            || a.conn().cmd(&["GET", k]) == Resp::Bulk(b"v".to_vec()),
+        );
     }
 }
 
