@@ -339,6 +339,8 @@ jobs:
       - name: Build binary (${{ matrix.variant.name }})
         run: |
           FEATURES="${{ matrix.variant.features }}"
+          # For the compiler rust-toolchain.toml names.
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --target aarch64-apple-darwin ${FEATURES:+--features "${FEATURES}"}
           cargo build --release --target x86_64-apple-darwin  ${FEATURES:+--features "${FEATURES}"}
 
