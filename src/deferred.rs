@@ -354,86 +354,6 @@ pub(crate) async fn run_search(
     .unwrap_or_else(|_| crate::resp::write::resp_error("ERR the command could not be run"))
 }
 
-#[cfg(test)]
-mod share_tests {
-    use super::*;
-
-    /// What links had of the time, in hundredths, on `threads` threads with
-    /// both kinds always waiting, a search taking `search` ns and a link
-    /// `link`.
-    fn links_had(threads: usize, search: i64, link: i64) -> i64 {
-        let mut shares = Shares::default();
-        // Each thread's job: when it ends, its kind, and what it was charged.
-        let mut running: Vec<(i64, usize, i64)> = Vec::new();
-        let mut had = [0i64; 2];
-        let mut now = 0;
-        while had[SEARCH] + had[LINK] < 5_000 * (search + link) {
-            while running.len() < threads {
-                let kind = shares.next();
-                let took = [search, link][kind];
-                running.push((now + took, kind, shares.start(kind)));
-                had[kind] += took;
-            }
-            let first = (0..threads).min_by_key(|&n| running[n].0).unwrap();
-            let (ended, kind, charged) = running.swap_remove(first);
-            now = ended;
-            shares.end(kind, charged, [search, link][kind]);
-        }
-        had[LINK] * 100 / (had[SEARCH] + had[LINK])
-    }
-
-    #[test]
-    fn links_have_their_share_of_the_time_whatever_one_takes() {
-        for threads in [1, 2, 4, 16] {
-            for (search, link) in [
-                (600_000, 2_000_000),
-                (6_000_000, 2_000_000),
-                (100_000, 10_000_000),
-                (10_000_000, 20_000),
-            ] {
-                let had = links_had(threads, search, link);
-                assert!(
-                    (LINKS_SHARE - 3..=LINKS_SHARE + 3).contains(&had),
-                    "{threads} threads, search {search}, link {link}: links had {had}%"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn time_not_asked_for_is_not_saved_up() {
-        let mut shares = Shares::default();
-        // Ten seconds of searches alone.
-        for _ in 0..10_000 {
-            let charged = shares.start(SEARCH);
-            shares.end(SEARCH, charged, 1_000_000);
-        }
-        shares.back(LINK);
-        let mut links = 0;
-        while shares.next() == LINK {
-            let charged = shares.start(LINK);
-            shares.end(LINK, charged, 1_000_000);
-            links += 1;
-        }
-        assert!((1..=10).contains(&links), "{links} links before a search");
-    }
-
-    #[test]
-    fn links_go_on_beside_writes_that_link_their_own() {
-        let mut shares = Shares::default();
-        for _ in 0..1_000 {
-            shares.linked_in_a_write(10_000_000);
-        }
-        let mut searches = 0;
-        while shares.next() == SEARCH {
-            let charged = shares.start(SEARCH);
-            shares.end(SEARCH, charged, 1_000_000);
-            searches += 1;
-        }
-        assert!((1..=100).contains(&searches), "{searches} before a link");
-    }
-}
-
 // ── What a command hands its connection ────────────────────────────────────
 
 /// Work a command left for its connection to have done elsewhere, and to
@@ -867,5 +787,85 @@ impl ClientExecEnv {
             tracking_table: &self.tracking_table,
             blocking: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    /// What links had of the time, in hundredths, on `threads` threads with
+    /// both kinds always waiting, a search taking `search` ns and a link
+    /// `link`.
+    fn links_had(threads: usize, search: i64, link: i64) -> i64 {
+        let mut shares = Shares::default();
+        // Each thread's job: when it ends, its kind, and what it was charged.
+        let mut running: Vec<(i64, usize, i64)> = Vec::new();
+        let mut had = [0i64; 2];
+        let mut now = 0;
+        while had[SEARCH] + had[LINK] < 5_000 * (search + link) {
+            while running.len() < threads {
+                let kind = shares.next();
+                let took = [search, link][kind];
+                running.push((now + took, kind, shares.start(kind)));
+                had[kind] += took;
+            }
+            let first = (0..threads).min_by_key(|&n| running[n].0).unwrap();
+            let (ended, kind, charged) = running.swap_remove(first);
+            now = ended;
+            shares.end(kind, charged, [search, link][kind]);
+        }
+        had[LINK] * 100 / (had[SEARCH] + had[LINK])
+    }
+
+    #[test]
+    fn links_have_their_share_of_the_time_whatever_one_takes() {
+        for threads in [1, 2, 4, 16] {
+            for (search, link) in [
+                (600_000, 2_000_000),
+                (6_000_000, 2_000_000),
+                (100_000, 10_000_000),
+                (10_000_000, 20_000),
+            ] {
+                let had = links_had(threads, search, link);
+                assert!(
+                    (LINKS_SHARE - 3..=LINKS_SHARE + 3).contains(&had),
+                    "{threads} threads, search {search}, link {link}: links had {had}%"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn time_not_asked_for_is_not_saved_up() {
+        let mut shares = Shares::default();
+        // Ten seconds of searches alone.
+        for _ in 0..10_000 {
+            let charged = shares.start(SEARCH);
+            shares.end(SEARCH, charged, 1_000_000);
+        }
+        shares.back(LINK);
+        let mut links = 0;
+        while shares.next() == LINK {
+            let charged = shares.start(LINK);
+            shares.end(LINK, charged, 1_000_000);
+            links += 1;
+        }
+        assert!((1..=10).contains(&links), "{links} links before a search");
+    }
+
+    #[test]
+    fn links_go_on_beside_writes_that_link_their_own() {
+        let mut shares = Shares::default();
+        for _ in 0..1_000 {
+            shares.linked_in_a_write(10_000_000);
+        }
+        let mut searches = 0;
+        while shares.next() == SEARCH {
+            let charged = shares.start(SEARCH);
+            shares.end(SEARCH, charged, 1_000_000);
+            searches += 1;
+        }
+        assert!((1..=100).contains(&searches), "{searches} before a link");
     }
 }

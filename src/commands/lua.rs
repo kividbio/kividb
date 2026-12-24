@@ -4620,19 +4620,24 @@ fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Re
     unsafe {
         lua.exec_raw::<()>((), |state| {
             use mlua::ffi;
-            ffi::lua_checkstack(state, 6);
+            ffi::lua_checkstack(state, 8);
             ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, ffi::LUA_RIDX_GLOBALS);
+            let globals = ffi::lua_gettop(state);
+            // The two names are looked up once, and copied where wanted.
+            ffi::lua_pushstring(state, c"KEYS".as_ptr());
+            ffi::lua_pushstring(state, c"ARGV".as_ptr());
+            let (keys_name, argv_name) = (globals + 1, globals + 2);
             // KEYS and ARGV are unset before the next call's are built: what
             // runs while they are (a collection can) does not see the last
             // call's. Both keys are in the table already, so this allocates
             // nothing.
-            for name in [c"KEYS", c"ARGV"] {
-                ffi::lua_pushstring(state, name.as_ptr());
+            for name in [keys_name, argv_name] {
+                ffi::lua_pushvalue(state, name);
                 ffi::lua_pushnil(state);
-                ffi::lua_rawset(state, -3);
+                ffi::lua_rawset(state, globals);
             }
-            for (name, items) in [(c"KEYS", keys), (c"ARGV", argv)] {
-                ffi::lua_pushstring(state, name.as_ptr());
+            for (name, items) in [(keys_name, keys), (argv_name, argv)] {
+                ffi::lua_pushvalue(state, name);
                 ffi::lua_createtable(state, items.len() as std::ffi::c_int, 0);
                 for (at, item) in items.iter().enumerate() {
                     let item = item.as_ref();
@@ -4640,9 +4645,9 @@ fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Re
                     ffi::lua_rawseti(state, -2, (at + 1) as ffi::lua_Integer);
                 }
                 // Raw: past the `__newindex` that protects the globals.
-                ffi::lua_rawset(state, -3);
+                ffi::lua_rawset(state, globals);
             }
-            ffi::lua_pop(state, 1);
+            ffi::lua_settop(state, globals - 1);
         })
     }
     .map_err(|e| e.to_string())?;
@@ -4673,9 +4678,14 @@ fn eval(ctx: &mut Ctx, use_sha: bool, read_only: bool) -> Vec<u8> {
             Ok(s) => s,
             Err(_) => return resp_error("ERR invalid SHA1"),
         };
-        // As clients send it, nearly always: lower case already.
+        // As clients send it, nearly always: lower case already. All of it
+        // is looked at, with no end at the first capital: that is done many
+        // bytes at a time.
         let lowered;
-        let sha = if sha.bytes().any(|b| b.is_ascii_uppercase()) {
+        let sha = if sha
+            .bytes()
+            .fold(false, |any, b| any | b.is_ascii_uppercase())
+        {
             lowered = sha.to_lowercase();
             lowered.as_str()
         } else {

@@ -850,8 +850,10 @@ impl<'a> ScriptTags<'a> {
 /// allocate nothing; nor does one key without a tag.
 #[cfg_attr(feature = "lua", inline(never))]
 pub fn script_tags<'a>(cmd: &[&'a [u8]]) -> Option<ScriptTags<'a>> {
-    let name = cmd.first()?;
-    if !(name.eq_ignore_ascii_case(b"EVAL")
+    let name = *cmd.first()?;
+    // As most clients send it, first: one comparison.
+    if !(name == b"EVALSHA"
+        || name.eq_ignore_ascii_case(b"EVAL")
         || name.eq_ignore_ascii_case(b"EVALSHA")
         || name.eq_ignore_ascii_case(b"EVAL_RO")
         || name.eq_ignore_ascii_case(b"EVALSHA_RO"))

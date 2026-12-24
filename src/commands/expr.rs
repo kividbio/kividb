@@ -1238,7 +1238,7 @@ impl Eval<'_> {
             Expr::Mul(l, r) => self.arithmetic(l, r, |a, b| Some(a * b)),
             // As a double divides: by zero, infinity or NaN.
             Expr::Div(l, r) => self.arithmetic(l, r, |a, b| Some(a / b)),
-            Expr::Mod(l, r) => self.arithmetic(l, r, |a, b| (b != 0.0).then(|| a % b)),
+            Expr::Mod(l, r) => self.arithmetic(l, r, |a, b| (b != 0.0).then_some(a % b)),
             Expr::Pow(l, r) => self.arithmetic(l, r, |a, b| Some(a.powf(b))),
 
             Expr::Compare(how, l, r) => Value::Bool(self.compare(*how, l, r, false)),
