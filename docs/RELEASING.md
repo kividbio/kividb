@@ -55,10 +55,15 @@ seconds and nothing is built or published.
 3. Read `summary.md`. The verdict must be `ok`. A row that failed against its
    recorded value and is `cleared` beside the previous release counts as passed;
    the table "Judged again beside vX.Y.Z" shows both judgements.
-   - `REGRESSED`: a gate failed, and was not cleared; or a row of the runs beside
-     the previous release is 2 % or more worse in every round. Either fix the cause (and tag a new build),
-     or, for an intended change, explain it in the release PR and re-record
-     the baseline (below).
+   - `REGRESSED`: a gate failed and was not cleared, or a row of the runs beside
+     the previous release failed there: its median is past the row's own limit, or
+     2 % or more worse with no overlap between the ranges of the two builds'
+     rounds (`jitter` rows have their own limit only). Either fix the cause (and
+     tag a new build), or, for an intended change, explain it in the release PR
+     and re-record the baseline (below). Re-recording settles a failure against a
+     recorded value only: it changes nothing between the two builds, and the gate
+     has no exception for an intended loss there. That takes a reviewed change of
+     the rule itself (`lib/compare.py`) and a new run.
    - `INVALID`: the run cannot be judged, so it proves nothing. A suite or
      server failed, a recorded metric has no value, the rounds beside the
      previous release are not all there (out of time, for one), or the VM size or a
@@ -144,6 +149,12 @@ FULL=1 benchmarks/1.3.0/regressions/run-all.sh --candidate target/release/kividb
 engines and a null value. Review the diff of `baseline.json`, then commit it
 with `results/<label>/`. The suite's README ("Baselines") has the details; the
 Actions workflow never records.
+
+A run made before that commit does not count for the release, the `--record` run
+included: the gate refuses one whose candidate commit has another
+`baseline.json`, and `--record` does not run beside the previous release. So
+after the baseline is committed, tag a new build that contains it and run the
+workflow on that (steps 1 and 2 above).
 
 If the Azure workflow's Redis differs from the one the pin names (the workflow
 builds 8.10.2 from its tag on the machine, where the pin is the build on our

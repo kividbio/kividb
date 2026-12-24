@@ -352,11 +352,11 @@ def evaluate(results, baseline, smoke=False):
 #   cleared  the candidate's median is within the row's own limit (its `rel`
 #            gate's pct and abs; PAIR_PCT for a row without one) of the
 #            previous release's median;
-#   FAIL     it had failed and is not; or the row, failed before or not, is
-#            PAIR_LOSS or more worse and the two builds' ranges do not
-#            overlap: a loss too small for the limit, but one that every round
-#            shows. Rows marked `jitter` have their own limit only: a p99 moves
-#            by more than that from run to run.
+#   FAIL     it is not, whether or not it had failed; or it is PAIR_LOSS or
+#            more worse and the two builds' ranges do not overlap: a loss too
+#            small for the limit, but larger than what moves between rounds.
+#            Rows marked `jitter` have their own limit only: a p99 moves by
+#            more than PAIR_LOSS from run to run.
 #
 # PAIR_ALWAYS runs this way whether or not a row failed: a loss of a few
 # percent on every pipelined SET is within the 10 % of a recorded value.
@@ -366,6 +366,7 @@ def evaluate(results, baseline, smoke=False):
 PAIR_ROUNDS = 5
 PAIR_LOSS = 0.02
 PAIR_PCT = 10
+PAIR_EPS = 1e-9  # what rounding may take from a difference that is exactly at a limit
 PAIR_ALWAYS = {
     "35-tokio-pipelined-reads/tokio": None,  # every row
     "27-ratelimit-restarted/t2": ("set_p16_per_s", "set_p100_per_s"),
@@ -443,16 +444,16 @@ def judge_pair(row, prev, cand):
     allowed = abs(p) * pct / 100.0
     if slack is not None:
         allowed = max(allowed, slack)
-    within = diff <= allowed
+    within = diff <= allowed + PAIR_EPS * abs(p)
     apart = min(cand) > max(prev) if lower else max(cand) < min(prev)
     share = diff / abs(p) if p else (math.inf if diff > 0 else 0.0)
     jittery = any(g.get("speed") is False for g in gates)
-    loss = not jittery and apart and share >= PAIR_LOSS
+    loss = not jittery and apart and share >= PAIR_LOSS - PAIR_EPS
     limit = "%g%%" % pct + (" or %g" % slack if slack is not None else "")
     if loss:
-        why = "%.1f%% worse in every round (%g%% or more, ranges apart)" % (share * 100, PAIR_LOSS * 100)
+        why = "%.1f%% worse (%g%% or more) and the ranges apart" % (share * 100, PAIR_LOSS * 100)
     elif not within:
-        why = "past its limit of %s%s" % (limit, "" if apart else "; the ranges overlap")
+        why = "past its limit of %s" % limit
     else:
         why = "within its limit of %s" % limit
     return {"previous": p, "candidate": c, "previous_range": [min(prev), max(prev)],
@@ -476,12 +477,14 @@ def apply_paired(rows, paired, env):
     full = {"%s/%s" % (e.get("suite"), e.get("config")) for e in env.get("expected", []) if e.get("lua")}
     stopped = {s.get("config"): s.get("why") for s in info.get("stopped") or []}
     plan = {p["config"]: p for p in plan_pairs(rows)}
+    broken = set()  # configurations whose pairs are not whole: none of their rows is judged again
     for config, p in sorted(plan.items()):
         # The same compiler on both sides, or the pair compares compilers.
         suffix = "_full" if config in full else ""
         a = (prev_eng.get("previous" + suffix) or {}).get("rustc")
         b = (engines.get("candidate" + suffix) or {}).get("rustc")
         if not a or a != b:
+            broken.add(config)
             problems.append("%s: the previous release was built by rustc %s and the candidate by %s: not a pair" % (
                 config, a or "?", b or "?"))
         wanted = [r for r in rows if pair_config(r) == config and (p["rows"] is None or r["metric"] in p["rows"])]
@@ -490,12 +493,13 @@ def apply_paired(rows, paired, env):
             r["metric"] for r in wanted
             if pair_values(paired, r["key"], "previous") is None or pair_values(paired, r["key"], "candidate") is None)
         if lack:
+            broken.add(config)
             problems.append("%s: not all %d rounds beside %s are there (%s): %s" % (
                 config, PAIR_ROUNDS, info.get("previous_tag") or "the previous release",
                 stopped.get(config) or "no reason recorded", ", ".join(lack)))
     for r in rows:
         r["first"] = r["status"]
-        if pair_config(r) not in plan:
+        if pair_config(r) not in plan or pair_config(r) in broken:
             continue
         prev, cand = (pair_values(paired, r["key"], b) for b in ("previous", "candidate"))
         kinds = {g["gate"].get("kind") for g in r["gates"]}
@@ -507,7 +511,7 @@ def apply_paired(rows, paired, env):
             for g in r["gates"]:
                 if g["status"] == "FAIL":
                     g["status"] = "cleared"
-        elif r["pair"]["loss"]:
+        elif r["pair"]["status"] == "FAIL":
             r["status"] = "FAIL"
     return problems
 
@@ -520,8 +524,8 @@ def pair_summary(rows, env):
     tag = info.get("previous_tag") or "the previous release"
     L = ["## Judged again beside %s" % tag, "",
          "%s (%s, rustc %s) and the candidate in turn on this machine, %d rounds, %s s. A failed row is cleared "
-         "if the candidate's median is within the row's own limit of %s's; any row %g%% or more worse in every "
-         "round fails." % (tag, info.get("previous_build") or "?",
+         "if the candidate's median is within the row's own limit of %s's. Any row fails that is past its limit, or "
+         "%g%% or more worse by the median with the two ranges apart." % (tag, info.get("previous_build") or "?",
                            ((info.get("engines") or {}).get("previous") or {}).get("rustc") or "?",
                            PAIR_ROUNDS, info.get("seconds", "?"), tag, PAIR_LOSS * 100), ""]
     for s in info.get("stopped") or []:

@@ -470,8 +470,8 @@ even with the same CPU model. So a failed row says "look again". With
 | the candidate's median is | result |
 |---|---|
 | within the row's own limit of the previous release's (its `rel` gate's percent and `abs`; 10 % for a row that has only `ratio`, `vs_redis` or `vs_v1_2_2`) | a failed row is **cleared** |
-| further off than that | a failed row stays **FAIL**; one that had passed is shown as past its limit, and fails by the next line only |
-| 2 % or more worse, and the ranges of the 5 rounds do not overlap | **FAIL**, for any row of these runs, also one that had passed |
+| further off than that | **FAIL**, also for a row that had passed |
+| 2 % or more worse, and the ranges of the 5 rounds do not overlap | **FAIL**, also for a row that had passed |
 
 Rows marked `jitter` (a p99, a worst ping) have their own limit only. `info`
 rows and rows with nothing but `bound` gates are not judged this way, and a row
@@ -495,7 +495,8 @@ quickest first, each with its rounds together. One is not begun when a round
 would not fit before `--pair-until`, stops when its remaining rounds would not,
 and a round under way is ended at that time. Such a configuration clears
 nothing: its rows keep the first judgement, and the run is `INVALID`, with the
-reason in `summary.md`. In CI that time is 330 minutes after the machine starts
+reason in `summary.md`. That holds for all of a configuration's rows when the
+rounds of one are not all there. In CI that time is 330 minutes after the machine starts
 its work, of the 355 a job has. Run it again with `--only` naming that suite,
 where the gate accepts such a run, or the whole suite.
 
@@ -531,7 +532,11 @@ re-record that hides a regression defeats the suite.
 1. Once the release's scope is frozen and the final RC is cut (never on a
    build that may still change), run the whole suite with `FULL=1` against the
    RC on the VM size in `baseline.json` (`Standard_D4s_v5`):
-   `run-all.sh --candidate v1.3.0-rcN --candidate-full v1.3.0-rcN --label v1.3.0-rcN-d4s_v5`
+   `run-all.sh --candidate v1.3.0-rcN --candidate-full v1.3.0-rcN --previous v1.2.2 --previous-commit "$(git rev-list -n 1 v1.2.2)" --label v1.3.0-rcN-d4s_v5`
+   (`--previous` is the newest stable release before this one, and the gate
+   checks its commit against the tag; if another rustc built its binaries than
+   the candidate's, give builds of the tag by the candidate's rustc instead,
+   `--previous <default build> --previous-full <lua,tls build> --previous-tag v1.2.2`)
    (`--candidate-full` takes the RC's `full` tarball, or a `lua,tls` build of
    the same commit; without it suite 25's `scripts` is skipped and the release
    gate refuses the run). The Actions workflow (below) builds both. Suites
@@ -539,7 +544,7 @@ re-record that hides a regression defeats the suite.
    (`needs_more_cpus` in `env.json`, their metrics "not run").
 2. For those suites, the same candidate with `FULL=1` on a machine with at
    least that many CPUs (`Standard_D8s_v5` for `min_cpus=8`):
-   `run-all.sh --candidate v1.3.0-rcN --candidate-full v1.3.0-rcN --min-cpus-only --label v1.3.0-rcN-d8s_v5`.
+   `run-all.sh --candidate v1.3.0-rcN --candidate-full v1.3.0-rcN --previous v1.2.2 --previous-commit "$(git rev-list -n 1 v1.2.2)" --min-cpus-only --label v1.3.0-rcN-d8s_v5`.
    Their baseline values were recorded on that machine (`recorded.vm`), and
    each metric is judged on the machine size it was recorded on. Host-speed
    scaling (below) works per run: each run's factors come from the v1.2.2

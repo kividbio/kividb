@@ -394,6 +394,8 @@ pair_run() { # build bin suite config io threads self_hosted rows out -> 0 if th
     engine_start kividb "$bin" "$io" "$threads" || return 1
     srv=(--port "$ENGINE_PORT" --pid "$ENGINE_PID")
   fi
+  left=$(pair_left)  # again: the server took its time to start
+  if [ "$left" -le 0 ]; then engine_stop; return 1; fi
   # --engine candidate for both: a suite may do something else for v1.2.2.
   REGRESS_ROWS=$rows timeout $((left < SUITE_TIMEOUT ? left : SUITE_TIMEOUT)) "$PYTHON" "$here/suites/$suite.py" \
     --config "$name" --engine candidate --kind kividb "${srv[@]}" --bin "$bin" --out "$out" </dev/null &
@@ -403,6 +405,8 @@ pair_run() { # build bin suite config io threads self_hosted rows out -> 0 if th
   reap_nodes
   [ $rc -eq 0 ] || tail -c 65536 "$ENGINE_LOG" >"$WORK/raw/logs/paired-$build-$suite-$name.log" 2>/dev/null || true
   engine_stop
+  # The time covers the whole round: one that ended past it does not count.
+  [ "$(pair_left)" -gt 0 ] || return 1
   return $rc
 }
 if [ -n "$PREVIOUS" ]; then

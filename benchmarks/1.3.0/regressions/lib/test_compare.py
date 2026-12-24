@@ -707,7 +707,39 @@ class Paired(unittest.TestCase):
         self.assertFalse(rows["qps"]["pair"]["within"])
         self.assertFalse(rows["qps"]["pair"]["loss"])
 
-    def test_three_percent_in_every_round_fails(self):
+    def test_a_row_that_had_passed_fails_past_its_own_limit(self):
+        # 12 % worse by the median; one slow round of the previous release
+        # makes the ranges overlap, and does not save the row.
+        paired = self.pairs("s/c/qps", [1000, 1200, 1210, 1190, 1205], [1056, 1050, 1060, 1055, 1058])
+        rows, problems = self.judge({}, paired, always={"s/c": ("qps",)})
+        self.assertEqual((rows["qps"]["first"], rows["qps"]["status"], problems), ("pass", "FAIL", []))
+        self.assertFalse(rows["qps"]["pair"]["loss"])
+        # A jitter row likewise, by its own limit.
+        gates = {"t1_ms": [{"kind": "rel", "pct": 50, "speed": False}]}
+        for slow, status in ((14.0, "pass"), (16.0, "FAIL")):
+            paired = self.pairs("s/c/t1_ms", [10.0] * 5, [slow] * 5)
+            rows, _ = self.judge({}, paired, always={"s/c": ("t1_ms",)}, gates=gates)
+            self.assertEqual((rows["t1_ms"]["first"], rows["t1_ms"]["status"]), ("pass", status))
+
+    def test_exactly_at_a_limit(self):
+        # 10.2 is 2 % over 10.0, and (10.2 - 10.0) / 10.0 is a little under 0.02.
+        rows, _ = self.judge({"t1_ms": 1.3}, self.pairs("s/c/t1_ms", [10.0] * 5, [10.2] * 5))
+        self.assertEqual(rows["t1_ms"]["status"], "FAIL")
+        # 10 % over 0.7, the row's own limit, is within it: 0.77 - 0.7 is a little over 0.07.
+        gates = {"t1_ms": [{"kind": "rel", "pct": 10, "speed": False}]}
+        rows, _ = self.judge({"t1_ms": 1.3}, self.pairs("s/c/t1_ms", [0.7] * 5, [0.77] * 5), gates=gates)
+        self.assertEqual(rows["t1_ms"]["status"], "cleared")
+
+    def test_a_configuration_with_a_round_absent_clears_none_of_its_rows(self):
+        paired = self.pairs("s/c/qps", [1200] * 5, [1200] * 5)
+        paired.update(self.pairs("s/c/t1_ms", [10.0] * 5, [10.0] * 4))
+        rows, problems = self.judge({"qps": 0.8, "t1_ms": 1.3}, paired)
+        self.assertEqual((rows["qps"]["status"], rows["t1_ms"]["status"]), ("FAIL", "FAIL"))
+        self.assertNotIn("pair", rows["qps"])
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].endswith(": t1_ms"), problems)
+
+    def test_three_percent_with_the_ranges_apart_fails(self):
         # Within the row's 10 %, but the ranges do not meet.
         slow = self.pairs("s/c/qps", [1200, 1205, 1195, 1202, 1198], [1164, 1168, 1160, 1166, 1162])
         rows, _ = self.judge(self.SLOW, slow)
