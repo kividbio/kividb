@@ -5219,7 +5219,10 @@ fn the_replica_that_read_further_wins_the_election() {
         "the replica that had read further must win"
     );
     for k in &keys {
-        assert_eq!(a.conn().cmd(&["GET", k]).text(), "v", "{k}");
+        // It may answer CLUSTERDOWN for a moment after the promotion.
+        wait_until("the promoted replica to serve", Duration::from_secs(20), || {
+            a.conn().cmd(&["GET", k]) == Resp::Bulk(b"v".to_vec())
+        });
     }
 }
 
@@ -7984,10 +7987,15 @@ fn keys_of_an_import_cut_short_by_a_restart_are_dropped() {
     for key in inside.iter().step_by(13) {
         assert_eq!(s.cmd(&["STRLEN", key]).int(), 20_000, "{key}");
     }
-    let reply = d.cmd(&["GET", &inside[0]]);
-    assert!(
-        reply.err().is_some_and(|e| e.starts_with("MOVED")),
-        "{reply:?}"
+    // It answers CLUSTERDOWN until it has heard from the source.
+    wait_until(
+        "the restarted destination to send clients to the source",
+        Duration::from_secs(20),
+        || {
+            d.cmd(&["GET", &inside[0]])
+                .err()
+                .is_some_and(|e| e.starts_with("MOVED"))
+        },
     );
     // And a later import of the same slots starts from nothing and completes.
     let again = d
