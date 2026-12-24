@@ -1,0 +1,926 @@
+--- harness/src/bin/bench.rs	2026-12-22 11:13:17
++++ harness/src/bin/bench.rs	2026-12-24 16:42:58
+@@ -2,6 +2,7 @@
+ //!
+ //! bsync1  B only, one record per write, fdatasync before the append completes.
+ //! bgroup  B only, up to --group records per write, one fdatasync before any of them completes.
++//! bpipe   as bgroup, but a second thread syncs while the next batch is written.
+ //! ab      A+B, up to --group records per write, completes once written; a root thread
+ //!         fdatasyncs what was written at each publication (--root-ms).
+ //!
+@@ -11,10 +12,10 @@
+ 
+ use ab_harness::store::encode_record;
+ use std::alloc::{alloc_zeroed, dealloc, Layout};
+-use std::collections::VecDeque;
++use std::collections::{HashMap, VecDeque};
+ use std::fs::{self, File, OpenOptions};
+ use std::io::Write;
+-use std::os::unix::fs::{FileExt, OpenOptionsExt};
++use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+@@ -27,6 +28,7 @@
+ enum Contract {
+     BSync1,
+     BGroup,
++    BPipe,
+     AB,
+ }
+ 
+@@ -35,11 +37,30 @@
+         match self {
+             Contract::BSync1 => "bsync1",
+             Contract::BGroup => "bgroup",
++            Contract::BPipe => "bpipe",
+             Contract::AB => "ab",
+         }
+     }
+ }
+ 
++/// Deliberately broken acknowledgement rules, the negative controls for the checks.
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Fault {
++    None,
++    /// Also acknowledges batches that arrived while the sync ran.
++    AckEarly,
++    /// Never syncs odd-numbered segments: the sync goes to the wrong file.
++    SkipFile,
++    /// Acknowledges every fourth round without syncing.
++    AckNoSync,
++    /// Retries a failed sync and acknowledges if the retry succeeds (the fsyncgate mistake).
++    RetrySync,
++    /// Never syncs segments; whatever else syncs the device makes them durable, if anything does.
++    NoSync,
++    /// Reuses a segment a snapshot still links to.
++    ReusePinned,
++}
++
+ #[derive(Clone)]
+ struct Cfg {
+     dir: PathBuf,
+@@ -58,6 +79,8 @@
+     max_bytes: u64,
+     keep: usize,
+     prealloc: bool,
++    /// Reuse reclaimed segment files, so appends overwrite written space (as WAL recycling does).
++    recycle: bool,
+     raw: Option<PathBuf>,
+     label: String,
+     /// A+B only: a flusher syncs segments whenever this much is unsynced (0 = never).
+@@ -69,6 +92,17 @@
+     rate: f64,
+     /// Block device whose /sys/class/block/<dev>/stat write counter is read over the window.
+     diskstat: Option<String>,
++    fault: Fault,
++    /// bpipe: the most written-but-unsynced bytes the appender may run ahead of the syncer.
++    pipe_max_bytes: u64,
++    /// One line per acknowledged batch, written before its acknowledgements (crash tests).
++    ack_log: Option<PathBuf>,
++    /// Hard-links every Nth reclaimed segment, as a snapshot would, to test reuse safety.
++    pin_every: u64,
++    /// A growing dataset: segments are never reclaimed during the run.
++    grow: bool,
++    /// Negative controls: stop the process right after the first acknowledgement a fault makes.
++    fault_stop: bool,
+ }
+ 
+ #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+@@ -236,6 +270,16 @@
+     acked: AtomicU64,
+     truncated: AtomicBool,
+     created: Mutex<Vec<PathBuf>>,
++    pool: Mutex<Vec<PathBuf>>,
++    poisoned: AtomicBool,
++    failure: Mutex<String>,
++    batches: Mutex<Vec<BatchEv>>,
++    recycle_skipped: AtomicU64,
++    recycle_misses: AtomicU64,
++    /// When the first write or sync failed.
++    failed_at: Mutex<Option<Instant>>,
++    reclaim_log: Mutex<Option<File>>,
++    pins: Mutex<Vec<(PathBuf, u64)>>,
+     /// Completion time of the oldest unsynced append, or 0; written under `segs`.
+     oldest_unsynced_ns: AtomicU64,
+     age_flushes: AtomicU64,
+@@ -252,8 +296,82 @@
+     start: u64,
+     end: u64,
+     bytes: u64,
++    /// Segment id synced; 0 for anything else.
++    seg: u64,
++}
++
++/// One acknowledged batch of a B contract.
++#[derive(Clone, Copy)]
++struct BatchEv {
++    seg: u64,
++    off: u64,
++    len: u64,
++    records: u64,
++    written_ns: u64,
++    acked_ns: u64,
++    hash: u64,
++}
++
++struct AckLog(Option<File>);
++
++impl AckLog {
++    fn open(cfg: &Cfg) -> Self {
++        AckLog(cfg.ack_log.as_ref().map(|p| OpenOptions::new().create(true).append(true).open(p).expect("opening --ack-log")))
++    }
++
++    fn log(&mut self, b: &BatchEv) {
++        if let Some(f) = &mut self.0 {
++            f.write_all(format!("{} {} {} {} {:016x}\n", b.seg, b.off, b.len, b.records, b.hash).as_bytes()).expect("writing --ack-log");
++        }
++    }
+ }
+ 
++/// Records acknowledged with no sync of their segment between their write and the acknowledgement.
++fn uncovered_acks(batches: &[BatchEv], syncs: &[SyncEv], failed_ns: u64) -> u64 {
++    let mut by_seg: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
++    for e in syncs.iter().filter(|e| e.seg != 0) {
++        by_seg.entry(e.seg).or_default().push((e.start, e.end));
++    }
++    for v in by_seg.values_mut() {
++        v.sort_unstable();
++    }
++    let covered = |b: &BatchEv| {
++        by_seg.get(&b.seg).is_some_and(|v| {
++            let i = v.partition_point(|e| e.0 < b.written_ns);
++            v[i..].iter().take_while(|e| e.0 <= b.acked_ns).any(|e| e.1 <= b.acked_ns)
++        })
++    };
++    // After a failed sync, a later success proves nothing (fsyncgate): later acknowledgements don't count.
++    batches.iter().filter(|b| b.acked_ns > failed_ns || !covered(b)).map(|b| b.records).sum()
++}
++
++fn note_failure(sh: &Shared) {
++    sh.failed_at.lock().unwrap().get_or_insert_with(Instant::now);
++}
++
++/// Stops the process after a fault's acknowledgement, so a crash test cuts power there.
++fn stop_here(cfg: &Cfg) {
++    if cfg.fault_stop {
++        extern "C" {
++            fn raise(sig: i32) -> i32;
++        }
++        const SIGSTOP: i32 = 19;
++        // SAFETY: raise() with a valid signal number; SIGSTOP is 19 on Linux x86-64 and aarch64.
++        unsafe { raise(SIGSTOP) };
++    }
++}
++
++/// Stops the run after a failed write or sync; nothing is acknowledged afterwards.
++fn poison(sh: &Shared, what: &str, e: std::io::Error) {
++    note_failure(sh);
++    let mut f = sh.failure.lock().unwrap();
++    if f.is_empty() {
++        *f = format!("{what}: {e}");
++    }
++    sh.poisoned.store(true, Ordering::Release);
++    sh.stop.store(true, Ordering::Release);
++}
++
+ #[derive(Clone, Copy)]
+ struct RootEv {
+     start: u64,
+@@ -263,8 +381,12 @@
+ }
+ 
+ fn open_seg(cfg: &Cfg, path: &Path) -> std::io::Result<File> {
++    open_file(cfg, path, true)
++}
++
++fn open_file(cfg: &Cfg, path: &Path, create: bool) -> std::io::Result<File> {
+     let mut o = OpenOptions::new();
+-    o.read(true).write(true).create_new(true);
++    o.read(true).write(true).create_new(create);
+     if cfg.direct {
+         o.custom_flags(O_DIRECT);
+     }
+@@ -277,10 +399,22 @@
+ 
+ fn new_segment(cfg: &Cfg, sh: &Shared, id: u64) -> std::io::Result<Seg> {
+     let path = cfg.dir.join(format!("seg-{id:08}.dat"));
+-    let file = open_seg(cfg, &path)?;
++    let reused = if cfg.recycle { sh.pool.lock().unwrap().pop() } else { None };
++    let file = match &reused {
++        Some(old) => {
++            fs::rename(old, &path)?;
++            open_file(cfg, &path, false)?
++        }
++        None => {
++            if cfg.recycle {
++                sh.recycle_misses.fetch_add(1, Ordering::Relaxed);
++            }
++            open_seg(cfg, &path)?
++        }
++    };
+     sh.created.lock().unwrap().push(path);
+     #[cfg(target_os = "linux")]
+-    if cfg.prealloc {
++    if (cfg.prealloc || cfg.recycle) && reused.is_none() {
+         use std::os::fd::AsRawFd;
+         // SAFETY: fallocate on a descriptor this File owns.
+         if unsafe { fallocate(file.as_raw_fd(), 0, 0, cfg.seg_bytes as i64) } != 0 {
+@@ -302,8 +436,88 @@
+     Ok(seg)
+ }
+ 
++/// Fills the reuse pool with written segment files before the run starts.
++fn preseed_pool(cfg: &Cfg, sh: &Shared) -> u64 {
++    let chunk = 1 << 20;
++    let mut zeros = ABuf::new(chunk, cfg.align);
++    zeros.slice(chunk).fill(0);
++    let mut bytes = 0;
++    // Room for A+B at full rate between two reclaims, so reuse never falls back.
++    for i in 0..cfg.keep + 24 {
++        let path = cfg.dir.join(format!("seg-pre-{i:04}.dat"));
++        let file = open_seg(cfg, &path).expect("creating a pool file");
++        let mut off = 0;
++        while off < cfg.seg_bytes {
++            file.write_all_at(zeros.slice(chunk), off).expect("writing a pool file");
++            off += chunk as u64;
++        }
++        file.sync_data().expect("syncing a pool file");
++        bytes += off;
++        sh.created.lock().unwrap().push(path.clone());
++        sh.pool.lock().unwrap().push(path);
++    }
++    sync_dir(&cfg.dir).expect("syncing the run directory");
++    bytes
++}
++
++/// After a crash, checks that every batch the ack log names reads back intact.
++fn verify(dir: &Path, log: &Path) {
++    let text = fs::read_to_string(log).expect("reading the ack log");
++    let reclaimed: std::collections::HashSet<u64> =
++        fs::read_to_string(log.with_extension("reclaimed")).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect();
++    let (mut checked, mut bad, mut missing, mut skipped) = (0u64, 0u64, 0u64, 0u64);
++    let mut first_bad = String::new();
++    let mut files: HashMap<u64, Option<File>> = HashMap::new();
++    for line in text.lines() {
++        let f: Vec<&str> = line.split_whitespace().collect();
++        // A line cut short when the writer was stopped names nothing.
++        if f.len() != 5 {
++            continue;
++        }
++        let (Ok(seg), Ok(off), Ok(len), Ok(hash)) = (f[0].parse::<u64>(), f[1].parse::<u64>(), f[2].parse::<usize>(), u64::from_str_radix(f[4], 16)) else {
++            continue;
++        };
++        if reclaimed.contains(&seg) {
++            skipped += 1;
++            continue;
++        }
++        checked += 1;
++        let file = files.entry(seg).or_insert_with(|| File::open(dir.join(format!("seg-{seg:08}.dat"))).ok());
++        let ok = match file {
++            None => {
++                missing += 1;
++                false
++            }
++            Some(file) => {
++                let mut b = vec![0u8; len];
++                file.read_exact_at(&mut b, off).is_ok() && fnv64(&b) == hash
++            }
++        };
++        if !ok {
++            bad += 1;
++            if first_bad.is_empty() {
++                first_bad = line.to_string();
++            }
++        }
++    }
++    println!("{{\"checked_batches\":{checked},\"bad_batches\":{bad},\"missing_segment_files\":{missing},\"skipped_reclaimed\":{skipped},\"first_bad\":\"{first_bad}\"}}");
++    std::process::exit(if bad == 0 && checked > 0 { 0 } else { 3 });
++}
++
++// Not CRC32C: over records ending in their own CRC32C it is constant.
++fn fnv64(data: &[u8]) -> u64 {
++    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3))
++}
++
++fn file_hash(path: &Path) -> u64 {
++    fnv64(&fs::read(path).unwrap_or_default())
++}
++
+ /// Deletes the oldest closed segments that are fully durable, keeping `keep` of them.
+ fn reclaim(cfg: &Cfg, sh: &Shared) {
++    if cfg.grow {
++        return;
++    }
+     let mut segs = sh.segs.lock().unwrap();
+     let closed_durable: Vec<u64> = segs.iter().filter(|s| s.closed && s.synced >= s.written && s.dir_synced).map(|s| s.id).collect();
+     if closed_durable.len() <= cfg.keep {
+@@ -313,16 +527,148 @@
+     segs.retain(|s| !victims.contains(&s.id));
+     drop(segs);
+     for id in victims {
+-        let _ = fs::remove_file(cfg.dir.join(format!("seg-{id:08}.dat")));
++        let path = cfg.dir.join(format!("seg-{id:08}.dat"));
++        // Logged before the file goes, so a crash check never expects a reclaimed segment.
++        if let Some(f) = sh.reclaim_log.lock().unwrap().as_mut() {
++            f.write_all(format!("{id}\n").as_bytes()).expect("writing the reclaim log");
++        }
++        if cfg.pin_every > 0 && id % cfg.pin_every == 0 {
++            let pin = cfg.dir.join(format!("snap-{id:08}.dat"));
++            if fs::hard_link(&path, &pin).is_ok() {
++                let hash = file_hash(&pin);
++                sh.created.lock().unwrap().push(pin.clone());
++                sh.pins.lock().unwrap().push((pin, hash));
++            }
++        }
++        if cfg.recycle {
++            // Rename first, then check links: a file a snapshot still links is never overwritten.
++            // Named seg-* so run.sh cleans it up after a crash.
++            let pooled = cfg.dir.join(format!("seg-pool-{id:08}.dat"));
++            if fs::rename(&path, &pooled).is_err() {
++                continue;
++            }
++            let shared = fs::metadata(&pooled).map(|m| m.nlink() > 1).unwrap_or(true);
++            if shared && cfg.fault != Fault::ReusePinned {
++                sh.recycle_skipped.fetch_add(1, Ordering::Relaxed);
++                let _ = fs::remove_file(pooled);
++            } else {
++                sh.created.lock().unwrap().push(pooled.clone());
++                sh.pool.lock().unwrap().push(pooled);
++            }
++        } else {
++            let _ = fs::remove_file(path);
++        }
+     }
+ }
+ 
++/// A batch written by the appender and waiting for the syncer (bpipe).
++struct Pending {
++    seg: u64,
++    file: Arc<File>,
++    end: u64,
++    lsn: u64,
++    len: u64,
++    written_ns: u64,
++    hash: u64,
++    producers: Vec<usize>,
++}
++
++/// Syncs whatever the appender has written since the last round, then acknowledges it.
++fn syncer(cfg: Cfg, sh: Arc<Shared>, rx: mpsc::Receiver<Pending>, acks: Vec<Sender<u64>>, t0: Instant) -> Vec<SyncEv> {
++    let ns = |t: Instant| t.duration_since(t0).as_nanos() as u64;
++    let mut syncs = Vec::new();
++    let mut log = AckLog::open(&cfg);
++    let mut round = 0u64;
++    let mut failed_round: Option<u64> = None;
++    while let Ok(first) = rx.recv() {
++        let mut items = vec![first];
++        items.extend(rx.try_iter());
++        if sh.poisoned.load(Ordering::Acquire) {
++            // Drained unacknowledged, so the appender never blocks on a full pipe.
++            continue;
++        }
++        round += 1;
++        let mut files: Vec<(u64, Arc<File>, u64, u64)> = Vec::new();
++        for p in &items {
++            match files.iter_mut().find(|f| f.0 == p.seg) {
++                Some(f) => {
++                    f.2 += p.len;
++                    f.3 = f.3.max(p.end);
++                }
++                None => files.push((p.seg, p.file.clone(), p.len, p.end)),
++            }
++        }
++        let skip_sync = cfg.fault == Fault::NoSync || (cfg.fault == Fault::AckNoSync && round % 4 == 0);
++        // The round after a retried failure acknowledges batches written while the failing flush was pending.
++        let mut faulted = skip_sync || failed_round.is_some_and(|r| round > r);
++        let mut round_s0: Vec<(u64, u64)> = Vec::new();
++        let mut failed = None;
++        for (seg, file, bytes, _) in &files {
++            if skip_sync || (cfg.fault == Fault::SkipFile && seg % 2 == 1) {
++                faulted = true;
++                continue;
++            }
++            let s0 = Instant::now();
++            let mut r = file.sync_data();
++            if let (Err(e), Fault::RetrySync) = (&r, cfg.fault) {
++                note_failure(&sh);
++                failed_round.get_or_insert(round);
++                eprintln!("retrysync: sync of segment {seg} failed ({e}); retrying");
++                r = file.sync_data();
++                eprintln!("retrysync: retry {}", if r.is_ok() { "succeeded; acknowledging anyway" } else { "failed too" });
++            }
++            if let Err(e) = r {
++                failed = Some(e);
++                break;
++            }
++            round_s0.push((*seg, ns(s0)));
++            syncs.push(SyncEv { start: ns(s0), end: ns(Instant::now()), bytes: *bytes, seg: *seg });
++        }
++        if let Some(e) = failed {
++            poison(&sh, "sync", e);
++            continue;
++        }
++        {
++            let mut segs = sh.segs.lock().unwrap();
++            for (seg, _, _, end) in &files {
++                if let Some(s) = segs.iter_mut().find(|s| s.id == *seg) {
++                    s.synced = s.synced.max(*end);
++                }
++            }
++        }
++        if cfg.fault == Fault::AckEarly {
++            let before = items.len();
++            items.extend(rx.try_iter());
++            // Stop only at a real violation: a batch written after its segment's sync began.
++            faulted |= items[before..].iter().any(|p| round_s0.iter().any(|(seg, s0)| *seg == p.seg && p.written_ns > *s0));
++        }
++        if sh.poisoned.load(Ordering::Acquire) {
++            continue;
++        }
++        sh.durable_lsn.fetch_max(items.iter().map(|p| p.lsn).max().unwrap(), Ordering::AcqRel);
++        let acked_ns = ns(Instant::now());
++        let mut done = sh.batches.lock().unwrap();
++        for p in &items {
++            let b = BatchEv { seg: p.seg, off: p.end - p.len, len: p.len, records: p.producers.len() as u64, written_ns: p.written_ns, acked_ns, hash: p.hash };
++            log.log(&b);
++            done.push(b);
++            for &producer in &p.producers {
++                sh.acked.fetch_add(1, Ordering::Relaxed);
++                let _ = acks[producer].send(p.lsn);
++            }
++        }
++        drop(done);
++        if faulted {
++            stop_here(&cfg);
++        }
++    }
++    syncs
++}
++
+ struct AppOut {
+     syncs: Vec<SyncEv>,
+     /// (completion time, records) per batch.
+     batch_ev: Vec<(u64, u64)>,
+-    /// B contracts: acks sent before a sync covered the record. Must be 0.
+-    acks_before_durable: u64,
+     bytes_written: u64,
+     record_bytes: u64,
+     payload: u64,
+@@ -337,12 +683,24 @@
+     let mut buf = ABuf::new(cap, cfg.align);
+     let mut syncs = Vec::new();
+     let mut batch_ev = Vec::new();
+-    let mut acks_before_durable = 0u64;
++    // Under bpipe the syncer acknowledges, and logs.
++    let mut log = if cfg.contract == Contract::BPipe { AckLog(None) } else { AckLog::open(&cfg) };
+     let (mut bytes_written, mut payload, mut batches, mut record_bytes) = (0u64, 0u64, 0u64, 0u64);
+     let mut next_id = 1u64;
++    let mut batches_since_sync = 0u64;
++    let mut faulted = false;
+     let mut active: Option<u64> = None;
+     let ns = |t: Instant| t.duration_since(t0).as_nanos() as u64;
++    let pipe_batches = (cfg.pipe_max_bytes / cap as u64).max(1) as usize;
++    let pipe = (cfg.contract == Contract::BPipe).then(|| {
++        let (ptx, prx) = mpsc::sync_channel::<Pending>(pipe_batches);
++        let (cfg, sh, acks) = (cfg.clone(), sh.clone(), acks.clone());
++        (ptx, std::thread::spawn(move || syncer(cfg, sh, prx, acks, t0)))
++    });
+     loop {
++        if sh.poisoned.load(Ordering::Acquire) {
++            break;
++        }
+         let first = match rx.recv_timeout(Duration::from_millis(5)) {
+             Ok(r) => r,
+             Err(RecvTimeoutError::Timeout) => {
+@@ -371,7 +729,13 @@
+             None => true,
+         };
+         if need_new {
+-            let seg = new_segment(&cfg, &sh, next_id).expect("creating a segment failed");
++            let seg = match new_segment(&cfg, &sh, next_id) {
++                Ok(seg) => seg,
++                Err(e) => {
++                    poison(&sh, "segment", e);
++                    break;
++                }
++            };
+             let mut segs = sh.segs.lock().unwrap();
+             if let Some(id) = active {
+                 segs.iter_mut().find(|s| s.id == id).unwrap().closed = true;
+@@ -396,7 +760,12 @@
+             pos += r.rec.len();
+         }
+         b[pos..].fill(0);
+-        file.write_all_at(b, off).expect("segment write failed");
++        if let Err(e) = file.write_all_at(b, off) {
++            poison(&sh, "write", e);
++            break;
++        }
++        let written_ns = ns(Instant::now());
++        let hash = if cfg.ack_log.is_some() { fnv64(b) } else { 0 };
+         let lsn = {
+             let mut segs = sh.segs.lock().unwrap();
+             segs.iter_mut().find(|s| s.id == id).unwrap().written += len as u64;
+@@ -405,11 +774,34 @@
+             }
+             sh.written_lsn.fetch_add(len as u64, Ordering::AcqRel) + len as u64
+         };
+-        if cfg.contract != Contract::AB {
+-            let s0 = Instant::now();
+-            file.sync_data().expect("fdatasync failed");
+-            let s1 = Instant::now();
+-            syncs.push(SyncEv { start: ns(s0), end: ns(s1), bytes: len as u64 });
++        if let Some((ptx, _)) = &pipe {
++            let end = off + len as u64;
++            let producers = batch.iter().map(|r| r.producer).collect();
++            let p = Pending { seg: id, file: file.clone(), end, lsn, len: len as u64, written_ns, hash, producers };
++            if ptx.send(p).is_err() {
++                break;
++            }
++        } else if cfg.contract != Contract::AB {
++            batches_since_sync += 1;
++            let skip_sync = cfg.fault == Fault::NoSync || (cfg.fault == Fault::AckNoSync && batches_since_sync % 4 == 0);
++            faulted = skip_sync;
++            if !skip_sync {
++                let s0 = Instant::now();
++                let mut r = file.sync_data();
++                if r.is_err() && cfg.fault == Fault::RetrySync {
++                    note_failure(&sh);
++                    faulted = true;
++                    r = file.sync_data();
++                }
++                if let Err(e) = r {
++                    poison(&sh, "sync", e);
++                    break;
++                }
++                syncs.push(SyncEv { start: ns(s0), end: ns(Instant::now()), bytes: len as u64, seg: id });
++            }
++            if sh.poisoned.load(Ordering::Acquire) {
++                break;
++            }
+             let mut segs = sh.segs.lock().unwrap();
+             let s = segs.iter_mut().find(|s| s.id == id).unwrap();
+             s.synced = s.written;
+@@ -419,21 +811,33 @@
+         record_bytes += total as u64;
+         batches += 1;
+         batch_ev.push((ns(Instant::now()), batch.len() as u64));
+-        if cfg.contract != Contract::AB && sh.durable_lsn.load(Ordering::Acquire) < lsn {
+-            acks_before_durable += batch.len() as u64;
++        if pipe.is_none() && cfg.contract != Contract::AB {
++            let b = BatchEv { seg: id, off, len: len as u64, records: batch.len() as u64, written_ns, acked_ns: ns(Instant::now()), hash };
++            log.log(&b);
++            sh.batches.lock().unwrap().push(b);
+         }
+         for r in &batch {
+             payload += r.payload as u64;
+-            sh.acked.fetch_add(1, Ordering::Relaxed);
+-            let _ = acks[r.producer].send(lsn);
++            if pipe.is_none() {
++                sh.acked.fetch_add(1, Ordering::Relaxed);
++                let _ = acks[r.producer].send(lsn);
++            }
+         }
++        if faulted {
++            faulted = false;
++            stop_here(&cfg);
++        }
+         if bytes_written > cfg.max_bytes {
+             sh.truncated.store(true, Ordering::Release);
+             sh.stop.store(true, Ordering::Release);
+         }
+     }
++    if let Some((ptx, handle)) = pipe {
++        drop(ptx);
++        syncs.extend(handle.join().unwrap());
++    }
+     sh.appender_done.store(true, Ordering::Release);
+-    AppOut { syncs, batch_ev, acks_before_durable, bytes_written, record_bytes, payload, batches, segments: next_id - 1 }
++    AppOut { syncs, batch_ev, bytes_written, record_bytes, payload, batches, segments: next_id - 1 }
+ }
+ 
+ /// Syncs (A+B only) everything written so far; returns the covered LSN and the bytes synced.
+@@ -452,14 +856,20 @@
+         (snap, snap_t, todo, dir_dirty)
+     };
+     let mut bytes = 0;
+-    for (_, f, w, s) in &todo {
++    for (id, f, w, s) in &todo {
+         let s0 = Instant::now();
+-        f.sync_data().expect("root fdatasync failed");
+-        syncs.push(SyncEv { start: ns(s0), end: ns(Instant::now()), bytes: w - s });
++        if let Err(e) = f.sync_data() {
++            poison(sh, "root sync", e);
++            return (0, 0);
++        }
++        syncs.push(SyncEv { start: ns(s0), end: ns(Instant::now()), bytes: w - s, seg: *id });
+         bytes += w - s;
+     }
+     if !dir_dirty.is_empty() {
+-        sync_dir(&cfg.dir).expect("directory sync failed");
++        if let Err(e) = sync_dir(&cfg.dir) {
++            poison(sh, "directory sync", e);
++            return (0, 0);
++        }
+     }
+     let mut segs = sh.segs.lock().unwrap();
+     for s in segs.iter_mut() {
+@@ -484,15 +894,18 @@
+     let start = Instant::now();
+     let (snap, bytes) = sync_segments(cfg, sh, t0, syncs);
+     // The engine's own checkpoint publication, the same under every contract.
+-    let tmp = cfg.dir.join("ckpt.tmp");
+-    {
+-        let mut f = File::create(&tmp).expect("checkpoint create failed");
+-        f.write_all(&[7u8; 4096]).unwrap();
+-        f.sync_data().expect("checkpoint sync failed");
++    let publish = || -> std::io::Result<()> {
++        let tmp = cfg.dir.join("ckpt.tmp");
++        let mut f = File::create(&tmp)?;
++        f.write_all(&[7u8; 4096])?;
++        f.sync_data()?;
++        fs::rename(&tmp, cfg.dir.join("ckpt"))?;
++        sync_dir(&cfg.dir)
++    };
++    match publish() {
++        Ok(()) => reclaim(cfg, sh),
++        Err(e) => poison(sh, "checkpoint", e),
+     }
+-    fs::rename(&tmp, cfg.dir.join("ckpt")).unwrap();
+-    sync_dir(&cfg.dir).unwrap();
+-    reclaim(cfg, sh);
+     RootEv { start: ns(start), end: ns(Instant::now()), snap, bytes }
+ }
+ 
+@@ -693,9 +1106,20 @@
+         acked: AtomicU64::new(0),
+         truncated: AtomicBool::new(false),
+         created: Mutex::new(Vec::new()),
++        pool: Mutex::new(Vec::new()),
++        poisoned: AtomicBool::new(false),
++        failure: Mutex::new(String::new()),
++        // Reserved up front so the ack path never pays for the log growing.
++        batches: Mutex::new(if cfg.contract == Contract::AB { Vec::new() } else { Vec::with_capacity(1 << 21) }),
++        recycle_skipped: AtomicU64::new(0),
++        recycle_misses: AtomicU64::new(0),
++        failed_at: Mutex::new(None),
++        reclaim_log: Mutex::new(cfg.ack_log.as_ref().map(|l| OpenOptions::new().create(true).append(true).open(l.with_extension("reclaimed")).expect("opening the reclaim log"))),
++        pins: Mutex::new(Vec::new()),
+         oldest_unsynced_ns: AtomicU64::new(0),
+         age_flushes: AtomicU64::new(0),
+     });
++    let preseed_bytes = if cfg.recycle { preseed_pool(&cfg, &sh) } else { 0 };
+     let t0 = Instant::now();
+     let win = ((cfg.warmup * 1e9) as u64, ((cfg.warmup + cfg.duration) * 1e9) as u64);
+     let cooldown = (cfg.root_ms * 2_000_000).max(200_000_000);
+@@ -769,12 +1193,18 @@
+     }
+     let stopped_at = t0.elapsed().as_nanos() as u64;
+     sh.stop.store(true, Ordering::Release);
+-    let AppOut { mut syncs, batch_ev, acks_before_durable, bytes_written, record_bytes, payload, batches, segments } = app.join().unwrap();
++    let AppOut { mut syncs, batch_ev, bytes_written, record_bytes, payload, batches, segments } = app.join().unwrap();
+     let (roots, root_syncs) = roots.join().unwrap();
+     let (flushes, flush_syncs) = flush.join().unwrap();
+     let series = sampler.join().unwrap();
+     syncs.extend(root_syncs);
+     syncs.extend(flush_syncs);
++    let acked_batches = sh.batches.lock().unwrap().clone();
++    let failed_ns = sh.failed_at.lock().unwrap().map_or(u64::MAX, |t| t.saturating_duration_since(t0).as_nanos() as u64);
++    let acks_before_durable = if cfg.contract == Contract::AB { "null".to_string() } else { uncovered_acks(&acked_batches, &syncs, failed_ns).to_string() };
++    let pins = sh.pins.lock().unwrap().clone();
++    let pins_changed = pins.iter().filter(|(p, hash)| file_hash(p) != *hash).count();
++    let failure = sh.failure.lock().unwrap().clone();
+     // A record is durable at the end of the first root or flush whose snapshot covers it.
+     let mut points: Vec<(u64, u64)> = roots.iter().chain(flushes.iter()).map(|r| (r.snap, r.end)).collect();
+     points.sort_unstable();
+@@ -819,7 +1249,7 @@
+     let json = format!(
+         concat!(
+             "{{\"label\":\"{}\",\"contract\":\"{}\",\"value\":{},\"producers\":{},\"depth\":{},\"group\":{},\"queue\":{},",
+-            "\"root_ms\":{},\"io\":\"{}\",\"align\":{},\"prealloc\":{},\"warmup_s\":{},\"duration_s\":{},\"truncated\":{},",
++            "\"root_ms\":{},\"io\":\"{}\",\"align\":{},\"prealloc\":{},\"recycle\":{},\"warmup_s\":{},\"duration_s\":{},\"truncated\":{},",
+             "\"offered_appends_per_s\":{},\"overloaded\":{},\"unsent_in_window\":{},\"unfinished_at_end\":{},\"schedule_max_lag_ns\":{},\"late_submits\":{},",
+             "\"appends\":{},\"appends_per_s\":{:.1},\"payload_mb_per_s\":{:.2},\"write_amplification\":{:.3},\"records_per_write\":{:.2},",
+             "\"wa_record_overhead\":{:.3},\"wa_batch_padding\":{:.3},\"segment_header_bytes\":{},\"checkpoint_file_bytes\":{},\"device_write_bytes_in_window\":{},\"device_bytes_per_payload_byte\":{},",
+@@ -827,7 +1257,7 @@
+             "\"syncs\":{},\"syncs_per_s\":{:.1},\"sync_ns\":{},\"mean_bytes_per_sync\":{:.0},",
+             "\"roots\":{},\"root_ns\":{},\"mean_bytes_per_root\":{:.0},",
+             "\"unsynced_bytes_max\":{},\"unsynced_bytes_mean\":{:.0},\"queued_max\":{},\"queued_mean\":{:.1},\"queued_bytes_max\":{},",
+-            "\"batch_records\":{},\"acks_before_durable\":{},\"bg_flush_mib\":{},\"bg_flush_ms\":{},\"flushes\":{},\"age_flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"maxrss\":{}}}"
++            "\"batch_records\":{},\"acks_before_durable\":{},\"bg_flush_mib\":{},\"bg_flush_ms\":{},\"flushes\":{},\"age_flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"fault\":\"{:?}\",\"failure\":\"{}\",\"acks_checked_batches\":{},\"pipe_max_bytes\":{},\"preseed_bytes\":{},\"recycle_skipped_links\":{},\"recycle_misses\":{},\"grow\":{},\"pins_checked\":{},\"pins_changed\":{},\"maxrss\":{}}}"
+         ),
+         cfg.label,
+         cfg.contract.name(),
+@@ -840,6 +1270,7 @@
+         if cfg.direct { "direct" } else { "buffered" },
+         cfg.align,
+         cfg.prealloc,
++        cfg.recycle,
+         cfg.warmup,
+         cfg.duration,
+         sh.truncated.load(Ordering::Acquire),
+@@ -891,6 +1322,16 @@
+         resident_checked,
+         cpu / cfg.duration,
+         if completed == 0.0 { 0.0 } else { cpu * 1e6 / completed },
++        cfg.fault,
++        failure.replace('"', "'"),
++        acked_batches.len(),
++        if cfg.contract == Contract::BPipe { cfg.pipe_max_bytes } else { 0 },
++        preseed_bytes,
++        sh.recycle_skipped.load(Ordering::Relaxed),
++        sh.recycle_misses.load(Ordering::Relaxed),
++        cfg.grow,
++        pins.len(),
++        pins_changed,
+         ru1.maxrss
+     );
+     println!("{json}");
+@@ -909,9 +1350,9 @@
+             writeln!(f, "{},{},{},{}", r.start, r.end, r.snap, r.bytes).unwrap();
+         }
+         let mut f = File::create(raw.join("syncs.csv")).unwrap();
+-        writeln!(f, "start_ns,end_ns,bytes").unwrap();
++        writeln!(f, "start_ns,end_ns,bytes,seg").unwrap();
+         for s in &syncs {
+-            writeln!(f, "{},{},{}", s.start, s.end, s.bytes).unwrap();
++            writeln!(f, "{},{},{},{}", s.start, s.end, s.bytes, s.seg).unwrap();
+         }
+         let mut f = File::create(raw.join("series.csv")).unwrap();
+         writeln!(f, "t_ns,unsynced_bytes,queued").unwrap();
+@@ -920,11 +1361,16 @@
+         }
+     }
+ 
+-    for p in sh.created.lock().unwrap().iter() {
+-        let _ = fs::remove_file(p);
++    if cfg.ack_log.is_none() {
++        for p in sh.created.lock().unwrap().iter() {
++            let _ = fs::remove_file(p);
++        }
++        for n in ["ckpt", "ckpt.tmp"] {
++            let _ = fs::remove_file(cfg.dir.join(n));
++        }
+     }
+-    for n in ["ckpt", "ckpt.tmp"] {
+-        let _ = fs::remove_file(cfg.dir.join(n));
++    if !failure.is_empty() {
++        std::process::exit(4);
+     }
+ }
+ 
+@@ -1038,16 +1484,18 @@
+     let dir = PathBuf::from(get("dir", ""));
+     match a.get(1).map(|s| s.as_str()) {
+         Some("probe") => probe(&dir),
++        Some("verify") => verify(&dir, Path::new(&get("ack-log", ""))),
+         Some("run") => {
+             let contract = match get("contract", "ab").as_str() {
+                 "bsync1" => Contract::BSync1,
+                 "bgroup" => Contract::BGroup,
++                "bpipe" => Contract::BPipe,
+                 "ab" => Contract::AB,
+                 c => panic!("unknown --contract {c}"),
+             };
+             let producers: usize = get("producers", "1").parse().unwrap();
+             let depth: usize = get("depth", "1").parse().unwrap();
+-            run(Cfg {
++            let cfg = Cfg {
+                 dir,
+                 contract,
+                 value: get("value", "1024").parse().unwrap(),
+@@ -1063,15 +1511,34 @@
+                 seg_bytes: get("segment-mib", "64").parse::<u64>().unwrap() << 20,
+                 max_bytes: get("max-gib", "4").parse::<f64>().map(|g| (g * (1u64 << 30) as f64) as u64).unwrap(),
+                 keep: get("keep", "4").parse().unwrap(),
+-                prealloc: get("prealloc", "no") == "yes",
++                prealloc: matches!(get("prealloc", "no").as_str(), "yes" | "grow"),
++                grow: get("prealloc", "no") == "grow",
++                recycle: get("prealloc", "no") == "recycle",
++                fault: match get("fault", "none").as_str() {
++                    "none" => Fault::None,
++                    "ackearly" => Fault::AckEarly,
++                    "skipfile" => Fault::SkipFile,
++                    "acknosync" => Fault::AckNoSync,
++                    "retrysync" => Fault::RetrySync,
++                    "nosync" => Fault::NoSync,
++                    "reusepinned" => Fault::ReusePinned,
++                    f => panic!("unknown --fault {f}"),
++                },
++                pipe_max_bytes: get("pipe-max-mib", "64").parse::<u64>().unwrap() << 20,
++                ack_log: m.get("ack-log").map(PathBuf::from),
++                pin_every: get("pin-every", "0").parse().unwrap(),
++                fault_stop: get("fault-stop", "no") == "yes",
+                 raw: m.get("raw").map(PathBuf::from),
+                 label: get("label", ""),
+                 bg_flush: get("bg-flush-mib", "0").parse::<u64>().unwrap() << 20,
+                 bg_flush_ms: get("bg-flush-ms", "0").parse().unwrap(),
+                 rate: get("rate", "0").parse().unwrap(),
+                 diskstat: m.get("diskstat").filter(|d| !d.is_empty()).cloned(),
+-            })
++            };
++            // A fault breaks a run on purpose: refuse it unless labelled a negative control.
++            assert!(cfg.fault == Fault::None || cfg.label.contains("neg-"), "--fault {:?} needs a label containing \"neg-\"", cfg.fault);
++            run(cfg);
+         }
+-        _ => eprintln!("usage: bench probe --dir D | bench run --dir D --contract bsync1|bgroup|ab [--value N --producers N --depth N --group N --queue N --root-ms N --warmup S --duration S --io buffered|direct --align N --segment-mib N --max-gib N --keep N --prealloc yes|no --raw DIR --label L --bg-flush-mib N --bg-flush-ms N --rate APPENDS_PER_S --diskstat DEV]"),
++        _ => eprintln!("usage: bench probe --dir D | bench verify --dir D --ack-log L | bench run --dir D --contract bsync1|bgroup|bpipe|ab [--value N --producers N --depth N --group N --queue N --root-ms N --warmup S --duration S --io buffered|direct --align N --segment-mib N --max-gib N --keep N --prealloc yes|no|grow|recycle --pipe-max-mib N --raw DIR --label L --bg-flush-mib N --bg-flush-ms N --rate APPENDS_PER_S --diskstat DEV --ack-log FILE --pin-every N --fault none|ackearly|skipfile|acknosync|retrysync|nosync|reusepinned --fault-stop yes|no]"),
+     }
+ }
+--- linux-bench/summarize.py	2026-12-22 11:13:17
++++ linux-bench/summarize.py	2026-12-24 16:42:58
+@@ -7,7 +7,7 @@
+ import sys
+ from collections import defaultdict
+ 
+-KEY = ("io", "value", "producers", "depth", "group", "root_ms", "bg_flush_mib", "queue", "offered_appends_per_s", "prealloc")
++KEY = ("io", "value", "producers", "depth", "group", "root_ms", "bg_flush_mib", "queue", "offered_appends_per_s", "prealloc", "recycle")
+ 
+ 
+ def load(path):
+@@ -53,7 +53,7 @@
+         r.setdefault("offered_appends_per_s", "closed")
+         r.setdefault("bg_flush_ms", 0)
+         r["bg"] = f'{r["bg_flush_mib"]}+{r["bg_flush_ms"]}ms' if r["bg_flush_ms"] else r["bg_flush_mib"]
+-        k = tuple(str(r[x]) for x in KEY)
++        k = tuple(str(r.get(x)) for x in KEY)
+         groups[k][(r["contract"], r["group"], r["bg"])].append(r)
+ 
+     print("# X06 append-contract comparison\n")
+@@ -88,12 +88,12 @@
+     storage = []
+     unstable = []
+     for k in sorted(groups):
+-        io, value, producers, depth, _group, root_ms, _bg, queue, offered, prealloc = k
+-        producers = f"{producers}{' prealloc' if prealloc == 'True' else ''}"
++        io, value, producers, depth, _group, root_ms, _bg, queue, offered, prealloc, recycle = k
++        producers = f"{producers}{' prealloc' if prealloc == 'True' else ''}{' recycle' if recycle == 'True' else ''}"
+         byc = groups[k]
+         base = [r["appends_per_s"] for (c, _, _), rs in byc.items() if c == "bgroup" for r in rs]
+         base_med = med(base)
+-        for (contract, group, bg) in sorted(byc, key=lambda x: ({"bsync1": 0, "bgroup": 1, "ab": 2}[x[0]], x[1], str(x[2]))):
++        for (contract, group, bg) in sorted(byc, key=lambda x: ({"bsync1": 0, "bgroup": 1, "bpipe": 2, "ab": 3}[x[0]], x[1], str(x[2]))):
+             rs = byc[(contract, group, bg)]
+             rate = [r["appends_per_s"] for r in rs]
+             if cv(rate) > 10:
+@@ -129,9 +129,9 @@
+     print("| io | value | producers x depth | offered/s | contract | bg flush MiB(+age) | batch p50 / p99 / max | outstanding mean / max | syncs/s | age flushes | durable p50 / p99 ms | acks before durable |")
+     print("|" + "---|" * 12)
+     for k in sorted(groups):
+-        io, value, producers, depth, _group, root_ms, _bg, queue, offered, prealloc = k
+-        producers = f"{producers}{' prealloc' if prealloc == 'True' else ''}"
+-        for (contract, group, bg), rs in sorted(groups[k].items(), key=lambda x: ({"bsync1": 0, "bgroup": 1, "ab": 2}[x[0][0]], x[0][1], str(x[0][2]))):
++        io, value, producers, depth, _group, root_ms, _bg, queue, offered, prealloc, recycle = k
++        producers = f"{producers}{' prealloc' if prealloc == 'True' else ''}{' recycle' if recycle == 'True' else ''}"
++        for (contract, group, bg), rs in sorted(groups[k].items(), key=lambda x: ({"bsync1": 0, "bgroup": 1, "bpipe": 2, "ab": 3}[x[0][0]], x[0][1], str(x[0][2]))):
+             def m(f):
+                 return med([f(r) for r in rs])
+             b = lambda f: m(lambda r: r.get("batch_records", {}).get(f, 0))
+--- linux-bench/check-results.py	2026-12-22 11:13:17
++++ linux-bench/check-results.py	2026-12-24 16:42:58
+@@ -73,25 +73,39 @@
+                 note("ERROR", f"{r['label']}: {r['acks_before_durable']} acknowledgements before a sync covered the record")
+             if r["durable_ns"] != r["ack_ns"]:
+                 note("ERROR", f"{r['label']}: group-sync durable latency differs from append latency")
++            if "acks_checked_batches" in r and r["acks_checked_batches"] == 0:
++                note("ERROR", f"{r['label']}: no acknowledged batch was checked against the syncs")
++        if r.get("failure"):
++            note("ERROR", f"{r['label']}: the run stopped on a failure: {r['failure']}")
++        if r.get("recycle"):
++            if not r.get("preseed_bytes"):
++                note("ERROR", f"{r['label']}: segment reuse without a pre-filled pool")
++            if r.get("recycle_misses"):
++                note("RERUN", f"{r['label']}: {r['recycle_misses']} segments were fresh files because the reuse pool ran dry")
+         if r["truncated"]:
+             note("RERUN", f"{r['label']}: truncated by --max-gib")
+-        if r["io"] == "direct" and r.get("segment_pages_resident_fraction", 0) > 0.01:
+-            note("RERUN", f"{r['label']}: segment pages resident; not direct I/O")
++        resident = r.get("segment_pages_resident_fraction")
++        if r["io"] == "direct" and not (isinstance(resident, (int, float)) and resident <= 0.01):
++            note("RERUN", f"{r['label']}: segment pages resident ({resident}); not direct I/O")
+         if r.get("overloaded") or r.get("unsent_in_window") or r.get("unfinished_at_end"):
+             note("FLAG", f"{r['label']}: overloaded or incomplete in window (latency includes lower bounds)")
+         if r.get("not_durable_at_end"):
+             note("FLAG", f"{r['label']}: {r['not_durable_at_end']} appends never covered by a root or flush")
++        # The analysis rule for A+B: a flush that falls behind measures writes, not durable appends.
++        if r["contract"] == "ab" and r.get("bg_flush_mib") and not (
++                r["unsynced_bytes_max"] <= 2 * r["bg_flush_mib"] * 2**20 and r["roots"] >= 1 and r["flushes"] > 0):
++            note("RERUN", f"{r['label']}: A+B flush fell behind (unsynced max {r['unsynced_bytes_max'] / 2**20:,.0f} MiB, {r['flushes']} flushes, {r['roots']} roots)")
+ 
+     # Rows that set prealloc or an age trigger must be identifiable in the results.
+     def col(row, i, default):
+         return row[i] if len(row) > i else default
+-    pre_rows = sum(1 for row in rows if col(row, 9, "-") == "yes")
++    pre_rows = sum(1 for row in rows if col(row, 9, "-") in ("yes", "grow"))
+     age_rows = sum(1 for row in rows if col(row, 10, "0") != "0")
+     pre = [r for r in runs if r["prealloc"]]
+     if config.get("prealloc", "no") == "no" and len(pre) != pre_rows * repeats * len(ios):
+         note("ERROR", f"{len(pre)} preallocated runs, expected {pre_rows * repeats * len(ios)}")
+-    if any("-ayes-" not in r["label"] for r in pre):
+-        note("ERROR", "a preallocated run is not labelled -ayes-")
++    if any("-ayes-" not in r["label"] and "-agrow-" not in r["label"] for r in pre):
++        note("ERROR", "a preallocated run is not labelled -ayes- or -agrow-")
+     age = [r for r in runs if r.get("bg_flush_ms")]
+     if len(age) != age_rows * repeats * len(ios):
+         note("ERROR", f"{len(age)} size+age flush runs, expected {age_rows * repeats * len(ios)}")

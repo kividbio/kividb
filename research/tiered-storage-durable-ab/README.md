@@ -1,6 +1,6 @@
 # Tiered storage research: durability contracts for the disk tier
 
-Two standalone tools from an independent study of the durable disk tier proposed for KiviDB 1.4 (kividbio/kividb#1225 and #1214).
+Standalone tools and experiments from an independent study of the durable disk tier proposed for KiviDB 1.4 (kividbio/kividb#1225 and #1214).
 
 Nothing in this directory is part of KiviDB. The crate is its own Cargo project with no dependencies. It isn't a workspace member, and KiviDB's build, tests, CI and Docker image don't see it.
 
@@ -17,6 +17,10 @@ Nothing in this directory is part of KiviDB. The crate is its own Cargo project 
 | `harness/src/bin/bench.rs` | **Append-contract benchmark (X06).** Throughput and latency of four configurations on real files |
 | `linux-bench/` | Scripts to run `bench` safely on a Linux machine and summarize the results. See [`linux-bench/README.md`](linux-bench/README.md) |
 | `batch-experiment/` | A follow-up session at batch caps of 64, 256 and 1,024 records, run with the unchanged benchmark. See [`batch-experiment/README.md`](batch-experiment/README.md) |
+| `pipeline-experiment/` | Plain group sync, pipelined group sync and A+B at 1 KiB and 4 KiB and three concurrencies, with a revised benchmark and its functional and crash tests. See [`pipeline-experiment/README.md`](pipeline-experiment/README.md); [`pipeline-experiment/NATIVE-SESSION.md`](pipeline-experiment/NATIVE-SESSION.md) runs it together with `batch-experiment/` |
+| `memory-experiment/` | Memory per key once its value is on disk, measured on the engine up to 60M keys, and a compact extent id that saves 16 B a key, with its capacity and reuse rules. See [`memory-experiment/README.md`](memory-experiment/README.md) |
+| `REPORT.md` | A short report on the two experiments above: what was measured, what is proposed, and what is still open |
+| `RUNS.md` | Every run behind this directory: the command as run, its parameters and its raw results |
 
 The two contracts compared:
 - **B only:** an append completes once its record is synced. The checkpoint's locators are the durable mapping, and there is no metadata journal.
@@ -40,11 +44,14 @@ Experiment labels in the code: X00 is the validation of the crash layers (canari
   - `linux-bench/run.sh` passed its safety-refusal tests and a smoke run in Docker, with buffered and direct I/O on ext4, from both the tarball and the checkout layout;
   - direct I/O was confirmed on that ext4 volume (0 of 2,048 pages cached), and correctly *not* confirmed on tmpfs (which accepts O_DIRECT but caches every page).
   - the `targeted` profile, its results checker and its new options passed functional runs in Docker on ext4 and XFS loop devices (not measurements).
+  - `pipeline-experiment/`'s revised benchmark passed its functional and crash tests in Docker, on ext4 and XFS: loop devices and a simulated volatile-cache device. See its `TESTING.md`.
+  - `memory-experiment/` measured memory on a release build of KiviDB in Docker on arm64. See its README for what is measured and what is stood in.
+  - `memory-experiment/extent-ids/`'s model of id reuse passed its tests, and each rule broken on purpose was caught.
 - **Run elsewhere:** the engine side ran the `short` profile on native Linux NVMe (Azure L8s_v3, x86-64, ext4). Those results are theirs and are not in this directory.
 - **Not checked:**
   - real power loss.
 - **The crash results are model results.** The harness enumerates crash states of a modelled filesystem and checks what recovery returns. That is not exhaustive verification, and not evidence about ext4, XFS or any device.
-- **No performance result is claimed in this directory.**
+- **No throughput or latency result is claimed in this directory.** The only measurements are `memory-experiment/`'s, made in Docker on arm64, with the limits its README states.
 
 ## Quick start (Linux)
 

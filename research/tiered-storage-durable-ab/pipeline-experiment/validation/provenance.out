@@ -1,0 +1,20 @@
+ok   refuses an unknown profile
+ok   refuses a file changed against SHA256SUMS
+ok   refuses a changed shared benchmark source
+ok   cargo keeps the stale binary once the source is restored
+ok   the work tree still has the expected source hash
+ok   run-pipeline.sh completes over a stale build
+ok   it rebuilt: the recorded binary is not the stale one
+ok   no run used the stale binary
+ok   .provenance records the binary run.sh used
+ok   the analysis accepts that record
+ok   cargo keeps the stale binary once the source is restored
+ok   the work tree still has the expected source hash
+ok   run.sh called directly used the stale binary for every run
+ok   and recorded the expected source hash
+ok   the analysis refuses it: no build record
+ok   a source changed during the build: run-pipeline.sh exits 2
+ok   and writes PROVENANCE-MISMATCH
+ok   with no .provenance or .check.txt
+ok   the analysis gives no reading
+0 failed

@@ -1,0 +1,39 @@
+# Separate factors: batch size and segment reuse, each alone and together, against A+B. Run with --io direct --repeats 5 --max-gib 64, the same file on ext4 and on XFS.
+# Columns: contract value producers depth group root_ms bg_flush_mib queue rate prealloc bg_flush_ms
+# prealloc "grow" = fresh preallocated segments, never reclaimed during the run (a growing dataset);
+# "recycle" = reused, already-written segments from a pre-filled pool (steady state); "no" = as on 22 Dec.
+#
+# F. 1 KiB, closed loop, 16 x 256 outstanding: contract x cap x space. bgroup at cap 4096 (= outstanding)
+#    is the largest batch a sequential commit can form, to separate pipelining from a bigger effective batch.
+#    The three "no" rows join F to G: depth changes, space and cap don't.
+bgroup 1024 16 256 64 1000 0 0 0 no 0
+bpipe 1024 16 256 64 1000 0 0 0 no 0
+ab 1024 16 256 64 1000 64 0 0 no 0
+bgroup 1024 16 256 64 1000 0 0 0 grow 0
+bgroup 1024 16 256 1024 1000 0 0 0 grow 0
+bgroup 1024 16 256 4096 1000 0 0 0 grow 0
+bpipe 1024 16 256 64 1000 0 0 0 grow 0
+bpipe 1024 16 256 1024 1000 0 0 0 grow 0
+ab 1024 16 256 64 1000 64 0 0 grow 0
+ab 1024 16 256 1024 1000 64 0 0 grow 0
+bgroup 1024 16 256 64 1000 0 0 0 recycle 0
+bgroup 1024 16 256 1024 1000 0 0 0 recycle 0
+bgroup 1024 16 256 4096 1000 0 0 0 recycle 0
+bpipe 1024 16 256 64 1000 0 0 0 recycle 0
+bpipe 1024 16 256 1024 1000 0 0 0 recycle 0
+ab 1024 16 256 64 1000 64 0 0 recycle 0
+ab 1024 16 256 1024 1000 64 0 0 recycle 0
+# G. Anchors to the 22 Dec rows (16 x 8, cap 64, prealloc no), and the pipelined commit at that shallow depth.
+bgroup 1024 16 8 64 1000 0 0 0 no 0
+bpipe 1024 16 8 64 1000 0 0 0 no 0
+ab 1024 16 8 64 1000 64 0 0 no 0
+# bgroup at cap 128 (= outstanding): the largest sync group a bpipe round reaches here.
+bgroup 1024 16 8 128 1000 0 0 0 no 0
+# H. 4 KiB, closed loop, 16 x 256, cap 256, growing.
+bgroup 4096 16 256 256 1000 0 0 0 grow 0
+bpipe 4096 16 256 256 1000 0 0 0 grow 0
+ab 4096 16 256 256 1000 64 0 0 grow 0
+# I. Equal offered load, 200,000 appends/s, 1 KiB, cap 1024, growing: acknowledgement and durable latency.
+bgroup 1024 16 256 1024 1000 0 0 200000 grow 0
+bpipe 1024 16 256 1024 1000 0 0 200000 grow 0
+ab 1024 16 256 1024 1000 64 0 200000 grow 0
