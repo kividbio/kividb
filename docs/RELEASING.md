@@ -44,12 +44,29 @@ seconds and nothing is built or published.
    what the suites need before it builds (Garnet, the Redis modules, the open-file limit, the
    tools) and stops within minutes, with a list, when one is absent
    (`scripts/ci/regression-suite-vm.sh`).
-3. Read `summary.md`. The verdict must be `ok`:
-   - `REGRESSED`: a gate failed. Either fix the cause (and tag a new build),
-     or, for an intended change, explain it in the release PR and re-record
-     the baseline (below).
+   After the suites, each machine runs the configurations with failed rows
+   again, the previous release and the candidate in turn, five rounds each, and
+   judges those rows a second time between the two; suite 35 and the `SET` rows
+   of suite 27 always run this way
+   ([how](../benchmarks/1.3.0/regressions/README.md#judged-again-beside-the-previous-release)).
+   `previous` names that release; empty is the newest stable release before the
+   version in the candidate's `Cargo.toml`, the only one the gate accepts. It
+   takes what is left of the job's time, up to 330 minutes from the start.
+3. Read `summary.md`. The verdict must be `ok`. A row that failed against its
+   recorded value and is `cleared` beside the previous release counts as passed;
+   the table "Judged again beside vX.Y.Z" shows both judgements.
+   - `REGRESSED`: a gate failed and was not cleared, or a row of the runs beside
+     the previous release failed there: its median is past the row's own limit, or
+     2 % or more worse with no overlap between the ranges of the two builds'
+     rounds (`jitter` rows have their own limit only). Either fix the cause (and
+     tag a new build), or, for an intended change, explain it in the release PR
+     and re-record the baseline (below). Re-recording settles a failure against a
+     recorded value only: it changes nothing between the two builds, and the gate
+     has no exception for an intended loss there. That takes a reviewed change of
+     the rule itself (`lib/compare.py`) and a new run.
    - `INVALID`: the run cannot be judged, so it proves nothing. A suite or
-     server failed, a recorded metric has no value, or the VM size or a
+     server failed, a recorded metric has no value, the rounds beside the
+     previous release are not all there (out of time, for one), or the VM size or a
      reference binary (v1.2.2, Redis) differs from the recorded one. Fix the
      cause and run again; never commit an `INVALID` run as the release's
      result.
@@ -71,10 +88,13 @@ seconds and nothing is built or published.
    why each committed run does not count, or `OK`.
 
    It does not trust a run's `summary.json`: it judges each run again from
-   its `raw.tar.gz` (`env.json`, `results.jsonl`) with the tagged tree's
+   its `raw.tar.gz` (`env.json`, `results.jsonl`, and `paired.jsonl`, the rounds
+   beside the previous release) with the tagged tree's
    `lib/compare.py` and `baseline.json`, so an edited summary or a baseline
    loosened after the run is seen. It refuses a run made with
-   `ALLOW_VM_CHANGE=1` or `REGRESS_ALLOW_RUSTC=1`, a run on another machine
+   `ALLOW_VM_CHANGE=1` or `REGRESS_ALLOW_RUSTC=1`, a run of suite 35 or 27
+   without the rounds beside the previous release, or beside another release
+   than the newest stable one before the tag (by tag and commit), a run on another machine
    size than a covered suite was recorded on, rows with no recorded value
    (`new`), a suite of the tree with no rows in `baseline.json`, and any
    change to `benchmarks/X.Y.0/regressions/` since the candidate commit other
@@ -129,6 +149,12 @@ FULL=1 benchmarks/1.3.0/regressions/run-all.sh --candidate target/release/kividb
 engines and a null value. Review the diff of `baseline.json`, then commit it
 with `results/<label>/`. The suite's README ("Baselines") has the details; the
 Actions workflow never records.
+
+A run made before that commit does not count for the release, the `--record` run
+included: the gate refuses one whose candidate commit has another
+`baseline.json`, and `--record` does not run beside the previous release. So
+after the baseline is committed, tag a new build that contains it and run the
+workflow on that (steps 1 and 2 above).
 
 If the Azure workflow's Redis differs from the one the pin names (the workflow
 builds 8.10.2 from its tag on the machine, where the pin is the build on our

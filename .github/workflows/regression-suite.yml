@@ -39,6 +39,10 @@ on:
         description: "Only these suites, comma separated (e.g. 01,04). The release gate accepts a partial run only when every suite in it declares min_cpus and it ran on a machine that big."
         required: false
         default: ""
+      previous:
+        description: "The release that rows are judged beside a second time (vX.Y.Z; empty: the newest stable release before the candidate's version, which is what the release gate asks for)."
+        required: false
+        default: ""
       full:
         description: "Also the long configurations (FULL=1, about 8 minutes more). The release gate requires them."
         type: boolean
@@ -344,7 +348,11 @@ jobs:
     # about 3.5 hours, with the setup (and the datasets and modules the suites need, which
     # the old runs lacked) about 4 to 4.5 hours; the suites that declare min_cpus add up
     # to about 6 hours, so they are split over two D8s_v5 machines, about 3 and 3.5 hours
-    # each with the setup. The longest a GitHub-hosted job may run is 360 minutes.
+    # each with the setup. After the suites each machine judges again beside the
+    # previous release: the configurations that always do take 21 minutes (measured
+    # on a D4s_v5), a build of that release 6 to 17 when its rustc differs, and
+    # the failed rows what is left up to RUN_MINUTES. The longest a
+    # GitHub-hosted job may run is 360 minutes.
     timeout-minutes: 355
     env:
       HOST: ${{ matrix.machine == 'big' && needs.create_big.outputs.host || matrix.machine == 'big2' && needs.create_big2.outputs.host || needs.create.outputs.host }}
@@ -390,6 +398,7 @@ jobs:
           INPUT_ONLY: ${{ inputs.only }}
           INPUT_SUITE: ${{ inputs.suite }}
           INPUT_FULL: ${{ inputs.full }}
+          INPUT_PREVIOUS: ${{ inputs.previous }}
           MACHINE: ${{ matrix.machine }}
           ONLY_BIG: ${{ needs.plan.outputs.only_big }}
           ONLY_BIG2: ${{ needs.plan.outputs.only_big2 }}
@@ -417,6 +426,18 @@ jobs:
           dir="benchmarks/$INPUT_SUITE/regressions"
           [[ -f "harness/$dir/run-all.sh" ]] || { echo "::error::$dir/run-all.sh is not on this branch"; exit 1; }
           full=0; [[ "$INPUT_FULL" == "true" ]] && full=1
+          # The release before the candidate's version: rows that fail, and a
+          # few that always do, are judged again beside it (--previous).
+          previous="$INPUT_PREVIOUS"
+          if [[ -z "$previous" ]]; then
+            version="$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\(.*\)".*/\1/p' cand/Cargo.toml | head -1)"
+            previous="$(git -C cand ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' \
+              | python3 harness/scripts/release/regression_gate.py --previous-of "$version")" \
+              || { echo "::error::no stable release before $version found"; exit 1; }
+          fi
+          [[ "$previous" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::previous must look like v1.3.0"; exit 1; }
+          git -C cand fetch -q --depth 1 origin "refs/tags/$previous:refs/tags/$previous"
+          previous_commit="$(git -C cand rev-parse "$previous^{commit}")"
           {
             echo "commit=$commit"
             echo "label=$label"
@@ -424,15 +445,19 @@ jobs:
             echo "full=$full"
             echo "min_only=$min_only"
             echo "only=$only"
+            echo "previous=$previous"
+            echo "previous_commit=$previous_commit"
           } >> "$GITHUB_OUTPUT"
-          echo "Candidate $INPUT_REF is commit $commit; label $label; suite $dir; FULL=$full; only='$only'"
+          echo "Candidate $INPUT_REF is commit $commit; label $label; suite $dir; FULL=$full; only='$only'; beside $previous"
 
       - name: Ship the candidate and the suite
         env:
           DIR: ${{ steps.what.outputs.dir }}
+          PREVIOUS: ${{ steps.what.outputs.previous }}
         run: |
           set -euo pipefail
           git -C cand -c core.autocrlf=false archive --format=tar HEAD > cand.tar
+          git -C cand -c core.autocrlf=false archive --format=tar "$PREVIOUS" > prev.tar
           # The suite and the harnesses next to it that suites run:
           # 09-vector-sets runs <suite>/../vector-sets/bench.py, 10-redisvl
           # runs benchmarks/redisvl-compat (without them both fail, INVALID);
@@ -443,7 +468,7 @@ jobs:
             [[ -d "harness/$d" ]] && extra+=("$d")
           done
           tar -C harness -cf harness.tar "$DIR" "${extra[@]}"
-          scp -i "$SSH_KEY_PATH" $SSH_OPTS cand.tar harness.tar \
+          scp -i "$SSH_KEY_PATH" $SSH_OPTS cand.tar prev.tar harness.tar \
             harness/scripts/ci/regression-suite-vm.sh ubuntu@"$HOST":/home/ubuntu/
 
       # Under nohup, polled with short SSH calls: a dropped connection must not
@@ -457,11 +482,16 @@ jobs:
           FULL: ${{ steps.what.outputs.full }}
           ONLY: ${{ steps.what.outputs.only }}
           MIN_ONLY: ${{ steps.what.outputs.min_only }}
+          PREVIOUS: ${{ steps.what.outputs.previous }}
+          PREVIOUS_COMMIT: ${{ steps.what.outputs.previous_commit }}
+          # The poll below ends after 345 minutes and the job after 355: the
+          # rounds beside the previous release stop in time to be judged.
+          RUN_MINUTES: "330"
         run: |
           set -uo pipefail
           SSH="ssh -i $SSH_KEY_PATH $SSH_OPTS ubuntu@$HOST"
           code=""
-          if ! $SSH "rm -f run.exit run.log; SUITE_DIR='$DIR' LABEL='$LABEL' CAND_COMMIT='$COMMIT' FULL='$FULL' ONLY='$ONLY' MIN_CPUS_ONLY='$MIN_ONLY' nohup bash /home/ubuntu/regression-suite-vm.sh > /home/ubuntu/run.log 2>&1 < /dev/null &"; then
+          if ! $SSH "rm -f run.exit run.log; SUITE_DIR='$DIR' LABEL='$LABEL' CAND_COMMIT='$COMMIT' FULL='$FULL' ONLY='$ONLY' MIN_CPUS_ONLY='$MIN_ONLY' PREV_TAG='$PREVIOUS' PREV_COMMIT='$PREVIOUS_COMMIT' RUN_MINUTES='$RUN_MINUTES' nohup bash /home/ubuntu/regression-suite-vm.sh > /home/ubuntu/run.log 2>&1 < /dev/null &"; then
             echo "::error::Could not start the run on the machine."
             code=125
           fi

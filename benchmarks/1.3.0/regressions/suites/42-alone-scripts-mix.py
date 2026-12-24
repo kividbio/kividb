@@ -356,6 +356,11 @@ def run(ctx):
     loads = workloads(sha)
     ctx.raw["monitor"], ctx.raw["runs"], ctx.raw["script_counts"] = {}, {}, {}
     ctx.raw["cad_deleted"] = {}
+    # The last row is the ratio of two workloads: asked for, both run.
+    ratio_rows = ["nextcloud_p99_over_noscript_c%d" % n for n in CONNS]
+    loads = {name: load for name, load in loads.items() if ctx.wants(*(
+        ["%s_%s_c%d" % (name, q, n) for q in ("ops", "p50_ms", "p99_ms", "p999_ms", "cad_deleted_pct") for n in CONNS]
+        + (ratio_rows if name in ("nextcloud", "nextcloud_noscript") else [])))}
     for name, (commands, want) in loads.items():
         big = name == "superset"
         n_keys = scaled(SUPERSET_KEYS, step=1000) if big else keys
@@ -400,7 +405,7 @@ def run(ctx):
                     gate = jitter([rel(50, abs=1.0), vs_redis(P99_VS_REDIS)])
                 ctx.emit("%s_%s_ms_c%d" % (name, q, conns), median(vals), "ms", "lower",
                          gate=gate, samples=vals)
-    for conns in CONNS:
+    for conns in CONNS if {"nextcloud", "nextcloud_noscript"} <= set(loads) else ():
         mix = median([r["p99"] for r in ctx.raw["runs"]["nextcloud"][conns]])
         alone = median([r["p99"] for r in ctx.raw["runs"]["nextcloud_noscript"][conns]])
         ctx.emit("nextcloud_p99_over_noscript_c%d" % conns, mix / alone, "x", "lower",
