@@ -218,6 +218,42 @@ fn a_restore_payload_that_lies_about_its_sizes_is_refused() {
     }
 }
 
+/// A string stored compressed in a Redis `DUMP` payload says how long it is
+/// decompressed. One that says 48 MiB and holds 192 KiB (within the
+/// 256-to-1 rule) is refused, `Bad data format`, as Redis refuses it. (What
+/// memory that takes is measured by the unit tests of `snapshot::lzf`.)
+#[test]
+fn a_restore_of_a_compressed_string_longer_than_its_data_is_refused() {
+    let port = start_server("");
+    let mut c = Conn::connect(port);
+    // Literal runs of 32 bytes: 6144 of them, 198 KiB, decompress to 192 KiB.
+    let mut packed = Vec::new();
+    for i in 0..6144usize {
+        packed.push(31u8);
+        packed.extend((0..32).map(|j| (i * 7 + j) as u8));
+    }
+    let lzf = |declared: u32| {
+        let mut data = vec![0u8, 0xC3, 0x80];
+        data.extend_from_slice(&(packed.len() as u32).to_be_bytes());
+        data.push(0x80);
+        data.extend_from_slice(&declared.to_be_bytes());
+        data.extend_from_slice(&packed);
+        data.extend_from_slice(&[12, 0]); // RDB 12, as Redis 7.4 writes
+        let crc = kividb::snapshot::redis_crc64(&data);
+        data.extend_from_slice(&crc.to_le_bytes());
+        data
+    };
+    let reply = c.call(&[b"RESTORE", b"s", b"0", &lzf(48 << 20), b"REPLACE"]);
+    assert_eq!(reply, Reply::Error("ERR Bad data format".into()));
+    c.still_answers();
+    assert_eq!(c.cmd(&["EXISTS", "s"]), Reply::Int(0));
+
+    // Saying what it holds, it is restored.
+    let reply = c.call(&[b"RESTORE", b"s", b"0", &lzf(6144 * 32)]);
+    assert_eq!(reply, Reply::Simple("OK".into()));
+    assert_eq!(c.cmd(&["STRLEN", "s"]), Reply::Int(6144 * 32));
+}
+
 /// A sorted set with a NaN score is refused, as Redis refuses it ("Zset
 /// with NAN score detected"): no command makes one, and the score ranges
 /// take there to be none (#414). The same payload with its real score, and

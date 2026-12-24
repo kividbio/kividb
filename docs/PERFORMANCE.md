@@ -913,6 +913,109 @@ Suite `28-ft-hnsw` of
 the 50,000 × 384-d build and KNN against 1.2.2 (and Redis, given its query
 engine module) and fails a build that loses it.
 
+## Vectors written beside KNN searches
+
+Connections write vectors, each write after the reply to the one before it, while others
+search one KNN after another and fill the workers. Where a search takes 0.3 ms or more on
+average, the searches and the links of the written vectors run on threads of their own
+beside vector writes ([SEARCH.md](SEARCH.md#index-builds-and-ef_runtime) has the rule), so
+a write waits for no search. While searches wait, links have a third of those threads'
+time, however many writes are asked for. Where searches are shorter, both stay on the
+workers.
+
+`scripts/perf/knn-writes.sh` measures it (`DIM`, `DOCS` and `ROWS` in the environment).
+Azure D8s_v5, the server on 4 vCPUs (`--threads 4`; Redis 8.12 `--io-threads 4
+--search-workers 4`), the load on the other 4; 50,000 HASH documents (100,000 with 128
+dimensions), HNSW FLOAT32 COSINE, M 16, EF_CONSTRUCTION 200, KNN 10, writes over documents
+that are there. Medians of 3 runs of 4 s, the builds taking turns; of 5 runs of 5 s,
+measured after them, for `*` beside 8 writers and 8 searchers with 768 and 1,536 dimensions.
+Redis: one run. The filter lets in all documents (`*`), a tenth of them (`kb`) or 100
+(`file`). "Before" is the tree without the change.
+
+**Writers with no pace of their own**, each writing again as soon as it is answered:
+searches a second / writes a second, before → now.
+
+| dimensions | filter | 1 writer, 8 searchers | 1, 32 | 4, 8 | 4, 32 | 8, 8 | 8, 32 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 128 | `*` | 22,464 / 1,521 → 22,542 / 1,549 | 26,916 / 734 → 27,079 / 748 | 11,209 / 4,318 → 11,319 / 4,372 | 20,716 / 2,074 → 20,165 / 2,276 | 6,273 / 5,644 → 5,994 / 5,992 | 14,237 / 3,343 → 15,486 / 3,339 |
+| 128 | `kb` | 7,076 / 724 → 3,838 / 3,206 | 7,708 / 256 → 3,776 / 3,166 | 4,895 / 2,716 → 3,784 / 3,113 | 7,100 / 914 → 3,722 / 3,044 | 3,666 / 3,897 → 3,770 / 3,056 | 6,205 / 1,606 → 3,707 / 3,023 |
+| 128 | `file` | 31,630 / 1,644 → 31,085 / 1,978 | 37,805 / 803 → 36,896 / 884 | 14,887 / 4,616 → 10,319 / 5,149 | 26,013 / 2,680 → 26,987 / 2,579 | 6,287 / 6,152 → 6,424 / 6,173 | 16,991 / 3,938 → 16,964 / 4,011 |
+| 384 | `*` | 13,915 / 1,116 → 13,706 / 1,142 | 17,284 / 480 → 17,230 / 472 | 6,707 / 3,113 → 7,928 / 2,961 | 14,546 / 1,641 → 14,796 / 1,688 | 4,918 / 4,408 → 5,178 / 4,432 | 12,237 / 2,624 → 12,105 / 2,587 |
+| 384 | `kb` | 1,330 / 258 → 772 / 2,060 | 1,366 / 48 → 765 / 2,068 | 1,132 / 756 → 768 / 2,080 | 1,272 / 167 → 761 / 2,046 | 1,045 / 1,247 → 774 / 2,039 | 1,223 / 346 → 774 / 2,078 |
+| 384 | `file` | 28,806 / 1,473 → 29,148 / 1,400 | 34,784 / 801 → 34,176 / 698 | 9,094 / 4,506 → 13,658 / 4,000 | 22,830 / 2,365 → 23,102 / 2,300 | 5,160 / 5,158 → 6,087 / 5,197 | 16,195 / 3,403 → 15,283 / 3,498 |
+| 768 | `*` | 8,379 / 631 → 6,236 / 1,022 | 10,040 / 264 → 6,278 / 1,060 | 5,592 / 1,434 → 6,542 / 1,106 | 8,168 / 920 → 6,641 / 1,152 | 2,768 / 2,444 → 6,138 / 1,005 | 6,714 / 1,574 → 6,838 / 1,264 |
+| 768 | `kb` | 922 / 114 → 584 / 1,210 | 984 / 34 → 584 / 1,247 | 828 / 546 → 591 / 1,284 | 926 / 123 → 579 / 1,289 | 735 / 836 → 578 / 1,324 | 894 / 255 → 574 / 1,334 |
+| 768 | `file` | 22,406 / 1,092 → 22,326 / 1,140 | 27,168 / 521 → 27,534 / 564 | 10,109 / 2,638 → 10,575 / 2,723 | 17,804 / 1,756 → 19,906 / 1,572 | 3,562 / 3,539 → 3,535 / 3,488 | 11,082 / 2,532 → 11,877 / 2,437 |
+| 1536 | `*` | 4,926 / 285 → 3,672 / 567 | 5,591 / 142 → 3,708 / 604 | 2,676 / 920 → 3,824 / 627 | 4,481 / 496 → 3,935 / 650 | 1,540 / 1,358 → 3,628 / 555 | 3,868 / 804 → 4,148 / 691 |
+| 1536 | `kb` | 607 / 70 → 390 / 659 | 616 / 22 → 384 / 660 | 509 / 319 → 392 / 689 | 596 / 80 → 390 / 695 | 439 / 503 → 393 / 720 | 563 / 154 → 379 / 725 |
+| 1536 | `file` | 15,690 / 559 → 16,210 / 622 | 19,102 / 352 → 19,243 / 378 | 6,887 / 1,505 → 7,294 / 1,654 | 11,692 / 1,063 → 11,992 / 1,114 | 2,534 / 2,057 → 2,696 / 2,151 | 7,022 / 1,660 → 7,441 / 1,586 |
+
+What to expect of it:
+
+- **One writer** beside searches of 0.3 ms or more writes 1.6 to 43 times as much, for
+  25 to 51% fewer searches: before, its writes waited behind the searches. With 1,536
+  dimensions and 32 searchers the searches come to 0.8 times Redis's, for 1.9 to 14 times
+  its writes.
+- **Many writers beside few searchers lose writes.** Each writer's links had a CPU of its
+  own as often as the searches had; now all links together have a third of the time. With 8
+  writers and 8 unfiltered searchers, 41% of the writes are left (1,536 dimensions: 555 a
+  second for 1,358; 768: 1,005 for 2,444), and the searches are 2.2 to 2.4 times as many.
+  With 4 writers and 8 searchers 68 to 77% of the writes are left, for 1.2 to 1.4 times the
+  searches.
+- **With 8 writers and 32 unfiltered searchers** (768 and 1,536 dimensions), and with 8 and
+  8 on `kb` with 128, 78 to 86% of the writes are left for about as many searches
+  (1.02 to 1.07 times).
+- **Short searches are as they were**: `*` with 128 and 384 dimensions and `file` with any.
+  What the table shows there is the spread between runs. `file` with 1,536 dimensions, 0.16
+  ms a search, is among them: one writer makes about 340 to 560 writes a second beside it,
+  each waiting its turn on the worker.
+
+With 1,536 dimensions, beside Redis, searches a second (p99 ms) and writes a second:
+
+| filter | writers | searchers | searches/s: before | now | Redis 8.12 | writes/s: before | now | Redis 8.12 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `*` | 1 | 8 | 4,926 (3.8) | 3,672 (3.89) | 2,398 (7.95) | 285 | 567 | 568 |
+| `kb` | 1 | 8 | 607 (15.5) | 390 (23.9) | 384 (37.4) | 70 | 659 | 122 |
+| `file` | 1 | 8 | 15,690 (1.79) | 16,210 (1.78) | 2,971 (7.48) | 559 | 622 | 711 |
+| `*` | 1 | 32 | 5,591 (8.32) | 3,708 (10.5) | 4,544 (13.7) | 142 | 604 | 317 |
+| `kb` | 1 | 32 | 616 (58.6) | 384 (87.1) | 492 (108) | 22 | 660 | 48 |
+| `file` | 1 | 32 | 19,102 (3.16) | 19,243 (3.03) | 5,877 (10.9) | 352 | 378 | 446 |
+| `*` | 4 | 8 | 2,676 (6.27) | 3,824 (3.66) | 918 (19.9) | 920 | 627 | 1,101 |
+| `kb` | 4 | 8 | 509 (20.6) | 392 (23.8) | 266 (53.4) | 319 | 689 | 312 |
+| `file` | 4 | 8 | 6,887 (3.79) | 7,294 (3.5) | 1,068 (15.8) | 1,505 | 1,654 | 1,274 |
+| `*` | 4 | 32 | 4,481 (10.6) | 3,935 (9.99) | 2,580 (21.6) | 496 | 650 | 747 |
+| `kb` | 4 | 32 | 596 (60) | 390 (85.8) | 400 (115) | 80 | 695 | 131 |
+| `file` | 4 | 32 | 11,692 (5.63) | 11,992 (5.25) | 2,970 (19) | 1,063 | 1,114 | 856 |
+| `*` | 8 | 8 | 1,540 (8.72) | 3,628 (3.99) | 586 (32.5) | 1,358 | 555 | 1,334 |
+| `kb` | 8 | 8 | 439 (23.4) | 393 (23.9) | 202 (133) | 503 | 720 | 497 |
+| `file` | 8 | 8 | 2,534 (6.39) | 2,696 (6.26) | 616 (31.6) | 2,057 | 2,151 | 1,476 |
+| `*` | 8 | 32 | 3,868 (13.6) | 4,148 (9.45) | 1,779 (31.9) | 804 | 691 | 1,026 |
+| `kb` | 8 | 32 | 563 (67.2) | 379 (87) | 342 (125) | 154 | 725 | 222 |
+| `file` | 8 | 32 | 7,022 (6.96) | 7,441 (7.81) | 2,029 (27) | 1,660 | 1,586 | 1,147 |
+
+**One writer at 500 writes a second**, 32 searchers:
+
+| dimensions | filter | writes/s (p99 ms): before | now | Redis 8.12 | searches/s: before | now | Redis 8.12 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 128 | `*` | 500 (1.56) | 500 (1.68) | 494 (4.61) | 28,860 | 28,165 | 12,584 |
+| 128 | `kb` | 228 (5.23) | 500 (3.11) | 244 (12.3) | 7,664 | 7,034 | 3,182 |
+| 128 | `file` | 500 (1.31) | 500 (1.44) | 489 (5.18) | 41,327 | 39,314 | 12,010 |
+| 384 | `*` | 410 (3.12) | 452 (2.82) | 489 (5.2) | 16,768 | 17,138 | 10,056 |
+| 384 | `kb` | 48 (22.7) | 500 (2.98) | 82 (27.9) | 1,379 | 1,211 | 961 |
+| 384 | `file` | 500 (1.52) | 500 (1.61) | 485 (5.23) | 36,534 | 36,120 | 10,765 |
+| 768 | `*` | 263 (4.96) | 500 (3.3) | 452 (6.04) | 9,898 | 8,178 | 6,736 |
+| 768 | `kb` | 32 (32.4) | 500 (3.49) | 66 (36.1) | 976 | 791 | 704 |
+| 768 | `file` | 500 (2.52) | 500 (2.03) | 472 (6.16) | 28,126 | 27,808 | 8,812 |
+| 1536 | `*` | 141 (9.12) | 500 (2.62) | 318 (7.82) | 5,503 | 3,916 | 4,186 |
+| 1536 | `kb` | 20 (53.4) | 500 (3.36) | 46 (56.1) | 623 | 435 | 495 |
+| 1536 | `file` | 337 (4.58) | 366 (3.6) | 420 (6.48) | 19,300 | 18,927 | 5,801 |
+
+With no writes the searches run where they ran.
+
+Inside `MULTI`/`EXEC` a write waits for the searches that have begun, since a transaction
+runs alone. If the backlog is full, the transaction's own thread links the vector once
+the transaction has ended.
+
 ## Filtered KNN on a FLAT index
 
 Since 1.3.0 a FLAT index keeps its vectors in fixed blocks of slots, each
@@ -1257,6 +1360,41 @@ KiviDB does not spin by default.
 
 Suite `49-request-response` of `benchmarks/1.3.0/regressions` measures the same shape with a Python client of
 its own (see its [recorded run](../benchmarks/1.3.0/regressions/README.md#recorded-run-suite-49)).
+
+### Hundreds of busy connections on the Tokio loop
+
+The Tokio loop is what runs where io_uring is not allowed, as under Docker's default
+seccomp profile. In 1.3.0 a worker with more than 256 ready connections served part of them
+again and again while the rest waited. Each ready connection now has its turn in every
+round. One worker on one CPU of a Standard_D8s_v5, memtier_benchmark on the others, 100,000
+keys of 100 B, snapshots off, the servers up side by side and measured in turn, medians of 5
+runs of 2 s in December 2026; thousands of ops/s, p99 in ms:
+
+| connections, pipeline | command | 1.3.0 | 1.3.1 | Redis 8.12.2 |
+|---|---|---:|---:|---:|
+| 50, 1 | `GET` | 142, 0.44 | **148**, 0.46 | 141, 0.71 |
+| 50, 1 | `SET` | 139, 0.45 | **145**, 0.47 | 137, 0.73 |
+| 50, 16 | `GET` | 1,018, 0.97 | **1,206**, 0.98 | 1,094, 1.13 |
+| 50, 16 | `SET` | 873, 1.11 | **1,025**, 1.27 | 923, 1.29 |
+| 500, 1 | `GET` | 134, 67 | **144**, 4.0 | 142, 6.3 |
+| 500, 1 | `SET` | 131, 68 | 139, 4.1 | **142**, 5.0 |
+| 500, 16 | `GET` | 962, 72 | **1,206**, 8.1 | 1,069, 11.8 |
+| 500, 16 | `SET` | 827, 75 | **992**, 9.5 | 895, 13.6 |
+| 1,000, 1 | `GET` | **134**, 166 | 130, 9.2 | 132, 10.2 |
+| 1,000, 1 | `SET` | 131, 166 | 128, 9.3 | **132**, 12.4 |
+| 1,000, 16 | `GET` | 959, 172 | **1,100**, 16.6 | 1,005, 26.4 |
+| 1,000, 16 | `SET` | 839, 156 | **936**, 18.8 | 855, 29.3 |
+
+Runs differ by up to about 10 %: at pipeline 1 with 500 connections or more 1.3.1 and Redis
+are level. Two loads pay for the turns:
+
+- **Two workers and 2,000 connections at pipeline 1:** `GET` is 4 to 10 % slower than on
+  1.3.0 and `SET` 5 to 8 %. The p99 is four to five times lower (47 to 11 ms for `GET`). A
+  worker that serves 1,000 connections in turn finds less of each in its CPU's cache than
+  one that serves 200 of them over and over.
+- **One worker that 1,000 connections keep busy with pipelines:** the request of another
+  client waits for a round of theirs. The median of its `PING` rises from 3.1 to 16.7 ms,
+  and its p99 falls from 174 to 18 ms.
 
 ## Probabilistic types on one key
 

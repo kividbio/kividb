@@ -145,6 +145,13 @@ other files:
   `string.format('%d')`), integers are exact 64-bit numbers, and 5.4's
   syntax (`//`, bitwise operators, `goto`) and `table.unpack` are there.
   The full list, with workarounds: [SCRIPTS.md](SCRIPTS.md#lua-54-and-how-it-differs-from-rediss-lua-51).
+- Valkey's scripts say `server.call`, `server.pcall` and so on: `server` is the same table as
+  `redis` (the constants are Redis's, and `server.SERVER_NAME` and `server.VALKEY_VERSION` are
+  not there): [SCRIPTS.md](SCRIPTS.md#what-a-script-may-do).
+- The globals and the library tables are read-only to scripts, as in Redis
+  7 and later (`Attempt to modify a readonly table`). `next(_G)` and
+  `next(string)` find nothing, where `pairs` lists them:
+  [SCRIPTS.md](SCRIPTS.md#what-a-script-may-do).
 - `save <points>` has no effect: KiviDB doesn't snapshot on a schedule. Use
   the AOF or `BGSAVE`.
 - `appendfsync no` is taken as `everysec`; `always` and `everysec` do what
@@ -415,8 +422,15 @@ other files:
     float (Redis, 12 significant digits); `FT.AGGREGATE` with a `GROUPBY` and
     no `LIMIT` returns every group (Redis, 10); in the expressions of `APPLY`
     and `FILTER`, `-x`, `a+b` with no space and `round`/`pow` are accepted
-    (Redis refuses them), `^` is not a power, a text that is not a number is
-    0 in arithmetic (Redis refuses it), `SORTBY` on a TEXT field of numbers
+    (Redis refuses them), a text that is not a number is
+    0 in arithmetic and on no side of a number in `<` and `>` (Redis refuses
+    both), the text `0` is false as a condition (Redis, true), a character
+    that is no part of an expression
+    and a quote that is not closed are errors (Redis can pass over them), the
+    escapes of a string are read once (Redis reads `"a\\*"` as `a*`),
+    `"price $5"` finds a document that holds `price $5` (Redis, from dialect 2
+    on, looks for the word `$5`, which no document is split into),
+    `SORTBY` on a TEXT field of numbers
     sorts them as numbers (Redis, as text); `COUNT_DISTINCTISH` is exact and
     `TOLIST` lists in the order the values came, where Redis's order is its
     own; `QUANTILE` is exact (the value at rank `ceil(q * n)`), which is what
@@ -586,6 +600,11 @@ other files:
   it on, and overrides a raised `repl-replica-max-backlog-bytes` earlier in
   the file (the last line wins). The limits count the bytes waiting, not
   the allocator's rounding of them.
+- A `GET` of 64 KB or more is written from the value itself. `omem` in `CLIENT LIST` and
+  `mem_clients_normal` in `INFO` count that value for each client being sent it, though they
+  share it: their sum can be more than the memory in use. `used_memory` and
+  `mem_clients_normal` show the room reserved for a large value on its way in a `SET`, 32 MB
+  at most before that much has come; `maxmemory` does not count what has not come.
 - `MONITOR` shows every command once, as Redis does: nothing is dropped.
   A monitor that reads more slowly than commands run has what it has not
   read kept for it, held to `client-output-buffer-limit normal` (the class
@@ -623,6 +642,45 @@ other files:
   cluster of one master answers it.
 - Without `tls-cluster`, traffic between nodes is unencrypted, as in Redis.
 - KiviDB nodes cluster only with KiviDB nodes.
+- A master that starts serves its slots once it knows that no other node
+  has taken them over while it was down. Until then it answers commands on
+  its keys, reads on a `READONLY` connection included, and searches with
+  `CLUSTERDOWN The cluster is down`, `CLUSTER INFO` says
+  `cluster_state:fail`, and a replica that asks for its dataset is told to
+  ask again (`LOADING`). So it answers writes that name no key too
+  (`FLUSHALL`, `FUNCTION LOAD`), which Redis runs while the cluster is down;
+  `SCAN`, `KEYS`, `RANDOMKEY` and `CLUSTER GETKEYSINSLOT` are answered from
+  what the node holds, as in Redis. Redis waits two seconds after every
+  start; KiviDB asks every node it knows:
+  - When all of them say that its slots are its own, it serves at once, a few
+    milliseconds after the start. A node that the others hold failed is left
+    out.
+  - Else, with a node that does not answer or is of a version before 1.3.1,
+    it serves two seconds after so many masters have answered that a majority
+    of them cannot have elected a replica without one of those knowing: one
+    other master of 3 or 4, two of 5 or 6; none in a cluster of 1 or 2.
+    Without them it goes on waiting, as the cluster is down without its
+    majority; with `cluster-require-full-coverage no`, for two node timeouts.
+  - While a node says that a replica of it may be taking over (it is held
+    failed, or a vote was given), it waits until one has, or until no node
+    says so: two node timeouts as a rule, and up to four when a vote was given
+    late.
+  - While a node says that another one owns its slots, it waits until it has
+    heard that one. If the node named is up, and a replica (it restarted
+    before it had saved that it is a master), run `CLUSTER FAILOVER TAKEOVER`
+    on it: it has the writes made since. Only if it is gone for good, remove it
+    with `CLUSTER FORGET` on every node, or run `CLUSTER BUMPEPOCH` here to
+    serve what this node holds.
+  - A cluster of one node, a node without slots and a replica do not wait.
+
+  What remains possible: a write acknowledged after those two seconds is
+  undone if a new owner exists that this node cannot reach and that none of
+  the nodes that answered has heard of (a `CLUSTER FAILOVER TAKEOVER` on the
+  far side of a network partition, for example). So is one acknowledged by a
+  master that stops during a `CLUSTER FAILOVER` and is back before its replica
+  has caught up and taken over. In a rolling upgrade, fail each master over to
+  a replica first: a master restarted in place answers `CLUSTERDOWN` for two
+  seconds while a node of an earlier version is in the cluster.
 - `cluster-node-timeout` is read only at startup: `CONFIG SET` refuses a
   new value, where Redis takes it at runtime. Set it in the config file or
   with `--cluster-node-timeout` and restart the node. The announce settings

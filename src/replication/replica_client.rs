@@ -495,6 +495,23 @@ async fn guarded<T, E: std::fmt::Display>(
     }
 }
 
+/// How much of the memory for a reply is readied (zeroed) at a time.
+const READY_AT_ONCE: usize = 1 << 20;
+
+/// Readies the next part of `buf`, which is to hold a reply of `len` bytes
+/// and is filled so far. The memory for the whole reply is asked for once,
+/// the first time, and it is an error if it is refused: the reply is never
+/// copied to a larger buffer. Its pages are touched a part at a time, as
+/// the reply comes, so what is resident follows what has been received, and
+/// no call holds the thread for the size of a large payload.
+fn more_room(buf: &mut Vec<u8>, len: usize) -> Result<(), std::collections::TryReserveError> {
+    if buf.capacity() < len {
+        buf.try_reserve_exact(len - buf.len())?;
+    }
+    buf.resize(len.min(buf.len() + READY_AT_ONCE), 0);
+    Ok(())
+}
+
 /// Ask the kernel to notice a dead peer too, as a second line of defence.
 ///
 /// The application-level timeout needs the master to send heartbeats, which a
@@ -617,7 +634,7 @@ async fn run_replication_session(
     }
 
     // ── Phase 1: PING ────────────────────────────────────────────────────
-    writer.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+    crate::server::write_whole(&mut writer, b"*1\r\n$4\r\nPING\r\n").await?;
     let pong = guarded(
         read_line(&mut reader),
         timeout,
@@ -762,15 +779,24 @@ async fn run_replication_session(
     .await?;
     let mut master_info = None;
     if let Some(len) = head.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) {
-        let mut body = vec![0u8; len + 2];
-        guarded(
-            reader.read_exact(&mut body),
-            timeout,
-            repl_state,
-            my_generation,
-            "INFO server",
-        )
-        .await?;
+        let len = len
+            .checked_add(2)
+            .ok_or_else(|| SessionError::Link(format!("INFO server: bad reply length: {head}")))?;
+        let mut body = Vec::new();
+        while body.len() < len {
+            let filled = body.len();
+            more_room(&mut body, len).map_err(|_| {
+                SessionError::Link(format!("INFO server: no memory for {len} bytes"))
+            })?;
+            guarded(
+                reader.read_exact(&mut body[filled..]),
+                timeout,
+                repl_state,
+                my_generation,
+                "INFO server",
+            )
+            .await?;
+        }
         master_info = Some(String::from_utf8_lossy(&body).into_owned());
     }
     let master_version = master_info.as_deref().and_then(|info| {
@@ -1197,9 +1223,17 @@ async fn run_replication_session(
 
         // Read in pieces so the timeout measures *silence*, not total transfer
         // time: a large payload on a slow link is fine, a stalled one is not.
-        let mut rdb_bytes = vec![0u8; rdb_len];
+        // Its memory is readied as the payload arrives (see `more_room`).
+        let mut rdb_bytes = Vec::new();
         let mut filled = 0usize;
         while filled < rdb_len {
+            if filled == rdb_bytes.len() {
+                more_room(&mut rdb_bytes, rdb_len).map_err(|_| {
+                    SessionError::Link(format!(
+                        "no memory for a {rdb_len}-byte payload, {filled} bytes into it"
+                    ))
+                })?;
+            }
             let n = guarded(
                 reader.read(&mut rdb_bytes[filled..]),
                 timeout,
@@ -2514,7 +2548,7 @@ async fn send_command(
     for p in parts {
         buf.push_str(&format!("${}\r\n{}\r\n", p.len(), p));
     }
-    writer.write_all(buf.as_bytes()).await
+    crate::server::write_whole(writer, buf.as_bytes()).await
 }
 
 /// The most a replica may have sent that is not yet a whole `REPLCONF ACK`.
@@ -2724,7 +2758,8 @@ async fn send_ack(
         offset_s.len(),
         offset_s
     );
-    match tokio::time::timeout(timeout, writer.write_all(ack.as_bytes())).await {
+    let write = crate::server::write_whole(writer, ack.as_bytes());
+    match tokio::time::timeout(timeout, write).await {
         Ok(res) => Ok(res?),
         Err(_) => Err(SessionError::Link(format!(
             "could not write to master for {}s — master is unreachable",
@@ -3183,12 +3218,13 @@ where
     let write_batch = move |batch: Vec<u8>| {
         let writer = Arc::clone(&writer_fwd);
         async move {
-            use tokio::io::AsyncWriteExt;
             crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(batch.len() as u64, Ordering::Relaxed);
             crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
                 .fetch_add(batch.len() as u64, Ordering::Relaxed);
             crate::stats::record_write();
-            writer.lock().await.write_all(&batch).await.is_ok()
+            crate::server::write_whole(&mut *writer.lock().await, &batch)
+                .await
+                .is_ok()
         }
     };
     let pending_bytes_fwd = Arc::clone(&pending_bytes);
@@ -4114,5 +4150,43 @@ mod stream_transaction_tests {
         let t = whole(transaction_at(&stream, &mut 0));
         assert_eq!(t.len, stream.len());
         assert!(t.commands.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod announced_length_tests {
+    use super::{READY_AT_ONCE, more_room};
+
+    #[test]
+    fn a_reply_is_asked_for_once_and_readied_a_part_at_a_time() {
+        let len = 5 * READY_AT_ONCE / 2;
+        let mut buf = Vec::new();
+        let mut steps = Vec::new();
+        let mut at = None;
+        while buf.len() < len {
+            more_room(&mut buf, len).unwrap();
+            assert_eq!(*at.get_or_insert(buf.as_ptr()), buf.as_ptr(), "moved");
+            assert_eq!(buf.capacity(), len);
+            steps.push(buf.len());
+        }
+        assert_eq!(
+            steps,
+            [READY_AT_ONCE, 2 * READY_AT_ONCE, len],
+            "it stops at the length"
+        );
+        // A short one is ready at once.
+        let mut buf = Vec::new();
+        more_room(&mut buf, 3000).unwrap();
+        assert_eq!((buf.len(), buf.capacity()), (3000, 3000));
+    }
+
+    #[test]
+    fn a_length_there_is_no_memory_for_is_an_error() {
+        // More than an address space holds.
+        for len in [1 << 60, usize::MAX] {
+            let mut buf = Vec::new();
+            assert!(more_room(&mut buf, len).is_err());
+            assert!(buf.is_empty());
+        }
     }
 }

@@ -17,6 +17,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 
 pub mod blocks;
+pub(crate) mod lzf;
 mod rdb_dialect;
 pub use rdb_dialect::is_rdb_header;
 mod rdb_extensions;
@@ -1859,11 +1860,10 @@ fn read_filter_section(r: &mut impl Read, schemas: &mut [IndexSchema]) -> io::Re
         let expr = String::from_utf8(read_bytes(r)?).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "bad FILTER expression utf8")
         })?;
-        if crate::commands::expr::parse_strict(&expr).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("bad FILTER expression for index `{index}`"),
-            ));
+        // The section is whole, and one definition in it does not read: the
+        // keys, and the other indexes, are loaded all the same.
+        if let Err(e) = crate::commands::expr::parse_stored(&expr) {
+            log_error!("{}", crate::vector::unreadable_filter(&index, &e));
         }
         if let Some(schema) = schemas.iter_mut().find(|s| s.name == index) {
             schema.filter = Some(expr);
@@ -4257,6 +4257,8 @@ fn rdb_read_length(r: &mut impl Read) -> io::Result<(u64, bool)> {
     }
 }
 
+/// A string in the RDB encoding. It takes the bytes there are; one stored
+/// compressed is as long as it says, within [`lzf::longest`].
 pub(crate) fn rdb_read_string(r: &mut impl Read) -> io::Result<Vec<u8>> {
     let (len, is_encoded) = rdb_read_length(r)?;
 
@@ -4288,21 +4290,17 @@ pub(crate) fn rdb_read_string(r: &mut impl Read) -> io::Result<Vec<u8>> {
                 // Wire format: compressed_len, original_len, compressed_bytes
                 let (clen, _) = rdb_read_length(r)?;
                 let (olen, _) = rdb_read_length(r)?;
-                // The lengths are the payload's word: a length near 2^64
-                // made room for that many bytes at once, and the process
-                // aborted (a `RESTORE`, a replica's full sync). LZF cannot
-                // grow its input much over 88 times (264 bytes from a 3-byte
-                // back reference); a larger claim is not LZF.
-                let compressed = read_exactly(r, usize::try_from(clen).map_err(|_| too_long())?)?;
-                if olen > clen.saturating_mul(256) {
+                // LZF cannot grow its input much over 88 times (264 bytes from a
+                // 3-byte back reference); a larger length is not LZF. Room is
+                // made as the data decompresses (`lzf`).
+                if olen > clen.saturating_mul(256) || olen > lzf::longest() as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "LZF original length out of range",
                     ));
                 }
-                return lzf::decompress(&compressed, olen as usize).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "LZF decompression failed")
-                });
+                let compressed = read_exactly(r, usize::try_from(clen).map_err(|_| too_long())?)?;
+                return lzf::decompress(&compressed, olen as usize);
             }
             _ => {
                 return Err(io::Error::new(
@@ -4715,6 +4713,31 @@ pub fn rdb_written_by_dragonfly(path: &str) -> io::Result<bool> {
         let value = rdb_read_string(&mut r)?;
         if key == b"df-ver" || (key == b"redis-ver" && value == b"999.999.999") {
             return Ok(true);
+        }
+    }
+}
+
+/// The `ctime` aux field of the RDB file at `path`: the second, by the clock
+/// of the machine that wrote it, at which its save began. `None` for a file
+/// that has none. Only the fields at the start of the file are read.
+pub fn rdb_ctime(path: &str) -> io::Result<Option<u64>> {
+    let mut r = BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 9];
+    r.read_exact(&mut magic)?;
+    if !is_rdb_header(&magic[..6]) {
+        return Ok(None);
+    }
+    loop {
+        let mut opcode = [0u8];
+        if r.read_exact(&mut opcode).is_err() || opcode[0] != 0xFA {
+            return Ok(None);
+        }
+        let key = rdb_read_string(&mut r)?;
+        let value = rdb_read_string(&mut r)?;
+        if key == b"ctime" {
+            return Ok(std::str::from_utf8(&value)
+                .ok()
+                .and_then(|v| v.parse().ok()));
         }
     }
 }
@@ -9667,24 +9690,27 @@ mod field_option_tests {
             Some("@active == 1")
         );
 
-        // A stored filter that does not parse must fail with InvalidData.
-        let mut bad_image = Vec::new();
-        write_kdb_image(
-            &mut bad_image,
-            &[HashMap::<Key, KiviDBValue>::new()],
-            Some(&store),
-        )
-        .unwrap();
+        // One whose filter does not read is there, and holds no document.
+        let loaded_schema = load_snapshot_from(image.as_slice())
+            .unwrap()
+            .index_schemas
+            .remove(0);
+        let mut bad_image = image;
         let needle = b"@active == 1";
         let pos = bad_image
             .windows(needle.len())
             .position(|w| w == needle)
             .unwrap();
-        bad_image[pos..pos + needle.len()].copy_from_slice(b"@active =  1");
-        let Err(err) = load_snapshot_from(bad_image.as_slice()) else {
-            panic!("expected InvalidData for bad FILTER expression");
+        bad_image[pos..pos + needle.len()].copy_from_slice(b"@active == )");
+        let mut loaded = load_snapshot_from(bad_image.as_slice()).unwrap();
+        let schema = loaded.index_schemas.remove(0);
+        assert_eq!(schema.filter.as_deref(), Some("@active == )"));
+        let fields = [("active".to_string(), std::sync::Arc::from(&b"1"[..]))];
+        let accepts = |schema: IndexSchema| {
+            crate::vector::matches_filter_pairs(&schema.into_def(), "k", &fields)
         };
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!accepts(schema));
+        assert!(accepts(loaded_schema));
     }
 
     /// An image of no keys with `section` after it.

@@ -3460,7 +3460,7 @@ pub fn checkpoint(
     index_store: &crate::vector::IndexStore,
 ) -> std::io::Result<()> {
     let turn = checkpoint_turn()?;
-    checkpoint_noting(&turn, store, index_store, &mut || {})
+    checkpoint_noting(&turn, store, index_store, None, &mut || {})
 }
 
 /// Held by whatever writes `dump.kdb`, from a checkpoint's choice of save
@@ -3504,10 +3504,18 @@ pub fn checkpoint_turn() -> std::io::Result<CheckpointTurn> {
 /// [`checkpoint`], with its turn already taken, calling `at_cut` while
 /// writes are held for the capture: what it reads is as of the dataset
 /// written.
+///
+/// `applier`: a replica's applier lock (`ReplState::apply_lock`), taken for
+/// the capture alone, right before writes are held and until they go on, so
+/// that `at_cut` finds the applier between two commands. Not for the write
+/// to disk: the applier waits for the lock holding a slot of the command
+/// gate, or all of it, and an `EXEC` or a script waiting for the gate alone
+/// then holds up every other client for as long.
 pub fn checkpoint_noting(
     _turn: &CheckpointTurn,
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
+    applier: Option<&parking_lot::Mutex<()>>,
     at_cut: &mut dyn FnMut(),
 ) -> std::io::Result<()> {
     /// Cleared however the checkpoint ends, a panic included.
@@ -3525,7 +3533,7 @@ pub fn checkpoint_noting(
     let _active = Active;
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let result = checkpoint_inner(store, index_store, at_cut);
+    let result = checkpoint_inner(store, index_store, applier, at_cut);
     // With the AOF on, a checkpoint is its rewrite (#149): these were never
     // set.
     if aof_on {
@@ -3546,6 +3554,7 @@ pub fn checkpoint_noting(
 fn checkpoint_inner(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
+    applier: Option<&parking_lot::Mutex<()>>,
     at_cut: &mut dyn FnMut(),
 ) -> std::io::Result<()> {
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
@@ -3563,6 +3572,12 @@ fn checkpoint_inner(
         failpoint("turn-over-prepared");
     }
 
+    // Before the cut, as the applier takes the two: its lock, then the write
+    // gate for each command.
+    let applying = applier.map(|lock| lock.lock());
+    if applying.is_some() {
+        failpoint("save-applying");
+    }
     // Between whole writes: a write is either in what is captured, with its
     // record in the old log, or after it, with its record in the new one.
     let cut = crate::write_gate::cut();
@@ -3580,6 +3595,7 @@ fn checkpoint_inner(
         _ => None,
     };
     drop(cut);
+    drop(applying);
     let held = started.elapsed();
     let frozen = match frozen {
         Ok(frozen) => frozen,
@@ -4655,7 +4671,8 @@ impl Drop for DeferIndexing {
 /// Two things are deliberately *not* done per record. Records a later flush
 /// invalidates are never applied ([`live_after_flushes`]), and index
 /// maintenance is suppressed ([`DeferIndexing`]) so the caller can rebuild the
-/// indexes in one pass — see [`recover_from_aof`], which must run that pass.
+/// indexes in one pass — see [`recover_local`], which names the indexes that
+/// pass is to walk.
 #[allow(clippy::too_many_arguments)]
 pub fn replay_aof(
     path: &str,
@@ -4879,6 +4896,206 @@ pub struct LocalRecovery {
     pub dump_fingerprint: Option<crate::replication::DumpFingerprint>,
 }
 
+/// What Redis leaves in a data directory that KiviDB does not read: its
+/// append-only folder (`appendonlydir`, or the name `appenddirname` gives it;
+/// Redis 7 and later, Valkey) and a log written by Redis 6 or older with an
+/// RDB preamble (`appendonly.aof` beginning with `REDIS`). A start on such a
+/// directory would load `dump.rdb`, which can be older than the log, or
+/// nothing, and then serve as if that were the dataset.
+///
+/// Called once, from [`recover_local`], before anything is written:
+///
+/// 1. With a `dump.kdb` the directory is KiviDB's own: no check.
+/// 2. With no `dump.kdb` but an `appendonly.aof` KiviDB wrote (its own
+///    header, or, beside a folder, a first command: an earlier release
+///    wrote none), the directory was started on before: one warning, and
+///    the start goes on.
+/// 3. Otherwise a folder holding a `.manifest` file, or a log with a
+///    preamble, is refused, unless `dump.rdb` holds everything: its `ctime`
+///    (the second Redis began the save, in the file itself, so a copy keeps
+///    it) is later than the modification time of every file that is not
+///    read, or the files hold no data. A node with `replicaof` syncs from
+///    its master anyway: it is warned, not refused.
+///
+/// The start is refused with the exit code of a `dump.rdb` that cannot be
+/// read. Moving the folder away is the way to start without it.
+fn check_unread_redis_files(aof_enabled: bool, config: &crate::config::Config) {
+    use std::io::Read as _;
+    if std::path::Path::new(SNAPSHOT_PATH).exists() {
+        return;
+    }
+    // The first bytes of the log: whose it is. A log that cannot be opened or
+    // read is not reported here: with the AOF on, the load below does.
+    let mut head = [0u8; 8];
+    let mut n = 0;
+    if let Ok(mut file) = std::fs::File::open(AOF_PATH) {
+        while n < head.len() {
+            match file.read(&mut head[n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => n += read,
+            }
+        }
+    }
+    let head = &head[..n];
+
+    let folder = std::path::Path::new(&config.appenddirname);
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut manifest = false;
+    // A folder that cannot be listed is taken for Redis's: it has its name.
+    let mut unreadable: Option<std::io::Error> = None;
+    if folder.is_dir() {
+        match std::fs::read_dir(folder) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            manifest |= is_manifest(&path);
+                            if path.is_file() {
+                                files.push(path);
+                            }
+                        }
+                        Err(e) => {
+                            unreadable = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => unreadable = Some(e),
+        }
+    }
+    manifest |= unreadable.is_some();
+    // Beside Redis's folder, a log that begins with a command is KiviDB's
+    // (Redis 7 moves its own old log into the folder): one an earlier release
+    // wrote has no header.
+    let kividb_log = head.starts_with(AOF_MAGIC)
+        || head.starts_with(AOF_DELTA_MAGIC)
+        || (manifest && head.starts_with(b"*"));
+    let redis_log = head.starts_with(b"REDIS");
+    if kividb_log {
+        if manifest {
+            log_warn!(
+                "{} is a Redis append-only folder and is not read: {AOF_PATH} was written by \
+                 KiviDB, which started here before",
+                config.appenddirname
+            );
+        }
+        return;
+    }
+    if !manifest && !redis_log {
+        // Written by Redis 6 or older without a preamble, or by an earlier
+        // KiviDB: replayed with the AOF on, and not read with it off.
+        if !aof_enabled && head.starts_with(b"*") {
+            log_warn!("{AOF_PATH} is not read: the append-only file is off");
+        }
+        return;
+    }
+    if !manifest {
+        files.clear();
+    }
+    let mut names = Vec::new();
+    if manifest {
+        names.push(config.appenddirname.as_str());
+    }
+    if redis_log {
+        files.push(AOF_PATH.into());
+        names.push(AOF_PATH);
+    }
+    let at = std::env::current_dir().unwrap_or_default();
+    let unread = names
+        .iter()
+        .map(|name| at.join(name).display().to_string())
+        .collect::<Vec<_>>()
+        .join(" and ");
+
+    if !redis_log && unreadable.is_none() && files_hold_nothing(&files) {
+        log_info!(
+            "{} is a Redis append-only folder with no data in it: it is not read",
+            config.appenddirname
+        );
+        return;
+    }
+    // A log with a preamble is read when the AOF is on, and cannot be.
+    if unreadable.is_none() && (!redis_log || !aof_enabled) && redis_dump_is_newer(&files) {
+        log_info!(
+            "{unread}: not read, dump.rdb was saved after the last change to it, and holds the \
+             same data"
+        );
+        return;
+    }
+    if config.replicaof.is_some() {
+        log_warn!(
+            "{unread} is not read, and dump.rdb may be older than it. This server is a replica: \
+             what it starts with is replaced when it syncs from its master"
+        );
+        return;
+    }
+    let cannot = unreadable
+        .map(|e| format!(" It cannot be read either: {e}."))
+        .unwrap_or_default();
+    log_fatal!(
+        "{unread} is Redis's, and KiviDB does not read it. Nothing in the data directory has \
+         been changed. Starting now would give an empty dataset, or the older data of \
+         dump.rdb.{cannot}"
+    );
+    log_fatal!(
+        "To go on: (a) in Redis run SAVE, stop it cleanly (SHUTDOWN), move {} out of the data \
+         directory and start KiviDB again: it loads dump.rdb. If the files were copied, KiviDB \
+         can only tell that dump.rdb is current when the copy kept the files' times (cp -p, \
+         rsync -a). (b) Or start KiviDB on an empty directory with REPLICAOF to the running \
+         Redis. (c) Or, to start without that data, move {} out of the data directory.",
+        names.join(" and "),
+        names.join(" and "),
+    );
+    std::process::exit(1);
+}
+
+/// Whether `dump.rdb` was saved after every one of `files` was last written:
+/// its `ctime` is a whole second later than theirs (a save and a write in
+/// one second cannot be told apart). Redis's clock against the file system's:
+/// a copy that gave the files an older time than their data is not met. The
+/// manifest only lists the files that hold the data, and Redis 8.12 writes it
+/// again as it stops, after the save: its time is not asked.
+fn redis_dump_is_newer(files: &[std::path::PathBuf]) -> bool {
+    let Ok(Some(saved)) = crate::snapshot::rdb_ctime("dump.rdb") else {
+        return false;
+    };
+    files.iter().filter(|file| !is_manifest(file)).all(|file| {
+        file.metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .map_or(true, |since| since.as_secs() < saved)
+            })
+    })
+}
+
+fn is_manifest(file: &std::path::Path) -> bool {
+    file.extension().is_some_and(|ext| ext == "manifest")
+}
+
+/// Whether the files of a Redis append-only folder hold no data: each is
+/// empty, the manifest, or a small RDB (the base file Redis writes at its
+/// first start) with no key and no function.
+fn files_hold_nothing(files: &[std::path::PathBuf]) -> bool {
+    files.iter().all(|file| {
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if meta.len() == 0 || is_manifest(file) {
+            return true;
+        }
+        meta.len() <= 4096
+            && file.extension().is_some_and(|ext| ext == "rdb")
+            && std::fs::File::open(file)
+                .and_then(|f| crate::snapshot::load_redis_rdb_from(std::io::BufReader::new(f)))
+                .is_ok_and(|(dbs, _, functions)| {
+                    dbs.iter().all(|db| db.is_empty()) && functions.is_none()
+                })
+    })
+}
+
 /// Load `dump.kdb` (or `dump.rdb`) first, then replay the AOF on top.
 ///
 /// The dump is the bulk of the dataset. The AOF is the delta since the last
@@ -4942,6 +5159,7 @@ pub fn recover_local(
         }
     }
 
+    check_unread_redis_files(aof_enabled, config);
     warn_of_kept_logs();
     let kdb_path = std::path::Path::new("dump.kdb");
     let rdb_path = std::path::Path::new("dump.rdb");
@@ -5240,14 +5458,9 @@ pub fn recover_local(
                 Err(e) => fatal_persistence(&format!("{AOF_PATH} cannot be read: {e}")),
             };
         }
-        if cut_at_old_log_end {
-            // As the replay of a log would have: every index there is now,
-            // and the snapshot's graphs brought up to date by the walk.
-            recovery.index_names = crate::vector::index_names(index_store);
-            if dump_loaded {
-                recovery.hnsw_loaded = false;
-            }
-        } else if !left_out {
+        // Whether records were replayed, of the old log or of the log.
+        let mut replayed = resumed_checkpoint;
+        if !cut_at_old_log_end && !left_out {
             if dump_loaded {
                 log_info!("Replaying {AOF_PATH} on top of the snapshot (writes since the dump)");
                 if aof_delta_generation(&buf).is_none() {
@@ -5260,11 +5473,12 @@ pub fn recover_local(
             }
             let empty_delta =
                 aof_delta_generation(&buf).is_some() && buf.len() <= records_start(&buf);
-            if empty_delta {
-                // dump.kdb is the whole dataset; the log has nothing to add.
-            } else {
+            // An empty one has nothing to add: the dump, with the old log if
+            // its checkpoint did not finish, is the whole dataset.
+            if !empty_delta {
                 recovery.exact_dump = false;
-                let names = recover_from_aof(
+                replayed = true;
+                recover_from_aof(
                     store,
                     index_store,
                     dict_store,
@@ -5275,16 +5489,20 @@ pub fn recover_local(
                     repl_state,
                     dump_loaded,
                 );
-                // Every index there is now, not the snapshot's alone: one
-                // created since the dump is in the log, and its documents
-                // are indexed by the walk after this as well.
-                recovery.index_names = names;
-                // Delta writes are not in the snapshot's HNSW graph: the
-                // backfill after this brings it up to date with the keys.
-                if dump_loaded {
-                    recovery.hnsw_loaded = false;
-                }
             }
+        }
+        // A replay indexes nothing ([`DeferIndexing`]), whichever log it was
+        // of: the walk after this indexes the documents.
+        if replayed {
+            // Every index there is now, not the snapshot's alone: one created
+            // since the dump is in a log.
+            recovery.index_names = crate::vector::index_names(index_store);
+            // The writes replayed are not in the snapshot's HNSW graphs: the
+            // walk brings them up to date with the keys.
+            recovery.hnsw_loaded = false;
+            // Nor is any vector set's graph written: they are made now, in
+            // the background, as after a snapshot load.
+            crate::vector::vset_graph::request_builds(store);
         }
         if left_out && let Err(e) = start_new_log(NewLogWhy::Older, &[]) {
             fatal_persistence(&format!(
@@ -5419,7 +5637,7 @@ fn preload(
             incr.display()
         );
         // The replay wrote no vector set's graph: they are made now, in the
-        // background, as after `recover_from_aof`'s replay.
+        // background, as after a log's replay ([`recover_local`]).
         crate::vector::vset_graph::request_builds(store);
         if stats.truncated_tail {
             return Err(std::io::Error::new(
@@ -5438,9 +5656,11 @@ fn preload(
 ///
 /// When `dump_already_loaded` is set, a KDB preamble in the AOF is skipped —
 /// the dump is the base, the command stream is the delta.
+///
+/// The indexes are left as the replay leaves them, without the documents it
+/// wrote: [`recover_local`] says which are to be walked.
 #[allow(clippy::too_many_arguments)]
-#[must_use = "indexes are left empty by the replay and must be backfilled"]
-pub fn recover_from_aof(
+fn recover_from_aof(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     dict_store: &crate::vector::DictStore,
@@ -5450,7 +5670,7 @@ pub fn recover_from_aof(
     compaction_tx: &crate::vector::CompactionTx,
     repl_state: &std::sync::Arc<crate::replication::ReplState>,
     dump_already_loaded: bool,
-) -> Vec<String> {
+) {
     log_info!("Found {AOF_PATH} — recovering from the append-only file");
     let started = std::time::Instant::now();
     match replay_aof(
@@ -5466,9 +5686,6 @@ pub fn recover_from_aof(
         dump_already_loaded,
     ) {
         Ok(stats) => {
-            // The replay wrote no vector set's graph: they are made now, in
-            // the background, as after a snapshot load.
-            crate::vector::vset_graph::request_builds(store);
             let keys: usize = store
                 .iter()
                 .map(|db| {
@@ -5539,8 +5756,6 @@ pub fn recover_from_aof(
         }
         Err(e) => fatal_persistence(&format!("{AOF_PATH} cannot be loaded: {e}")),
     }
-
-    crate::vector::index_names(index_store)
 }
 
 // ── Test hooks ───────────────────────────────────────────────────────────────

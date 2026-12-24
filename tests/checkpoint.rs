@@ -3204,14 +3204,20 @@ fn log_files(dir: &Path) -> [bool; 3] {
     [LOG, OLD_LOG, NEW_LOG].map(|name| dir.join(name).exists())
 }
 
-/// A checkpoint that fails before its turn-over (its capture's spill cannot
-/// be made), with the log moved aside for it: the log has its name back,
-/// the new log is removed, `INFO` gives the log's size, and every write is
-/// in it, made before or after.
-#[test]
-fn a_checkpoint_that_fails_before_its_turn_over_leaves_the_log_under_its_name() {
-    for &io in io_models() {
-        let mut server = Server::start(io, "snapshot-spill-open-fails");
+/// A server with the AOF on whose `SAVE` failed before its turn-over: its
+/// capture's spill could not be made. `before` is called before the save.
+///
+/// The spill is opened by a thread of its own. Should that thread get to it
+/// only after the capture, the save fails after its turn-over, and the old
+/// log is kept beside the new one: another server, then.
+fn save_failed_before_turn_over(
+    io: &'static str,
+    failpoints: &str,
+    before: impl Fn(&Server),
+) -> (Server, Conn) {
+    for _ in 0..10 {
+        let mut server = Server::start(io, failpoints);
+        before(&server);
         let mut c = server.conn();
         fill(&mut c, "k", 200);
         fill_zsets(&mut c, 300);
@@ -3220,6 +3226,24 @@ fn a_checkpoint_that_fails_before_its_turn_over_leaves_the_log_under_its_name() 
             matches!(c.cmd(&["SAVE"]), V::Err(_)),
             "{io}: the save did not fail"
         );
+        if log_files(&server.dir) != [true, true, false] {
+            return (server, c);
+        }
+        drop(c);
+        server.kill();
+    }
+    panic!("{io}: ten saves failed after their turn-over");
+}
+
+/// A checkpoint that fails before its turn-over (its capture's spill cannot
+/// be made), with the log moved aside for it: the log has its name back,
+/// the new log is removed, `INFO` gives the log's size, and every write is
+/// in it, made before or after.
+#[test]
+fn a_checkpoint_that_fails_before_its_turn_over_leaves_the_log_under_its_name() {
+    for &io in io_models() {
+        let (mut server, mut c) =
+            save_failed_before_turn_over(io, "snapshot-spill-open-fails", |_| {});
         assert_eq!(log_files(&server.dir), [true, false, false], "{io}");
         let len = std::fs::metadata(server.dir.join(LOG)).unwrap().len();
         assert_eq!(
@@ -3248,15 +3272,12 @@ fn a_log_whose_name_cannot_be_given_back_is_written_to_and_turned_over_from_wher
     for &io in io_models() {
         for then in ["restart", "checkpoint"] {
             let what = format!("{io}, then {then}");
-            let mut server = Server::start(io, "snapshot-spill-open-fails,log-put-back-fails");
-            std::fs::write(server.dir.join("inject.log-put-back-fails"), b"").unwrap();
-            let mut c = server.conn();
-            fill(&mut c, "k", 200);
-            fill_zsets(&mut c, 300);
-            durable(&mut c);
-            assert!(
-                matches!(c.cmd(&["SAVE"]), V::Err(_)),
-                "{what}: the save did not fail"
+            let (mut server, mut c) = save_failed_before_turn_over(
+                io,
+                "snapshot-spill-open-fails,log-put-back-fails",
+                |server| {
+                    std::fs::write(server.dir.join("inject.log-put-back-fails"), b"").unwrap();
+                },
             );
             assert_eq!(log_files(&server.dir), [false, true, false], "{what}");
             let said = std::fs::read_to_string(server.dir.join("server.log")).unwrap();
@@ -4433,5 +4454,536 @@ fn info_shows_a_save_and_a_rewrite_while_they_run() {
         );
         assert!(field(&mut c, "persistence", "rdb_last_bgsave_time_sec") >= 0);
         assert_eq!(field(&mut c, "stats", "latest_fork_usec"), 0);
+    }
+}
+
+// ── The indexes after a checkpoint that did not finish ───────────────────────
+
+/// A search index of the tests below.
+struct Index {
+    name: &'static str,
+    /// The database it is in, and the prefix of its documents.
+    db: &'static str,
+    prefix: &'static str,
+    /// Its vectors are in a graph (`FT.INFO`'s `hnsw_live_count`).
+    graph: bool,
+    /// It holds the fields `t`, `g` and `n` beside the vector.
+    words: bool,
+    create: &'static [&'static str],
+}
+
+const HNSW: [&str; 9] = [
+    "VECTOR",
+    "HNSW",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "4",
+    "DISTANCE_METRIC",
+    "L2",
+];
+const FLAT: [&str; 9] = [
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "4",
+    "DISTANCE_METRIC",
+    "L2",
+];
+const WORDS: [&str; 6] = ["t", "TEXT", "g", "TAG", "n", "NUMERIC"];
+
+/// Of hashes and JSON documents, of every kind of field, in two databases;
+/// `late` is made with `SKIPINITIALSCAN`, `altered` is given its last
+/// fields by an `FT.ALTER`.
+const INDEXES: [Index; 6] = [
+    Index {
+        name: "every",
+        db: "0",
+        prefix: "h:",
+        graph: true,
+        words: true,
+        create: &["ON", "HASH", "PREFIX", "1", "h:", "SCHEMA"],
+    },
+    Index {
+        name: "vectors",
+        db: "0",
+        prefix: "h:",
+        graph: false,
+        words: false,
+        create: &["ON", "HASH", "PREFIX", "1", "h:", "SCHEMA"],
+    },
+    Index {
+        name: "json",
+        db: "0",
+        prefix: "j:",
+        graph: true,
+        words: true,
+        create: &["ON", "JSON", "PREFIX", "1", "j:", "SCHEMA"],
+    },
+    Index {
+        name: "other",
+        db: "1",
+        prefix: "o:",
+        graph: true,
+        words: true,
+        create: &["ON", "HASH", "PREFIX", "1", "o:", "SCHEMA"],
+    },
+    Index {
+        name: "late",
+        db: "0",
+        prefix: "h:",
+        graph: true,
+        words: true,
+        create: &[
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "h:",
+            "SKIPINITIALSCAN",
+            "SCHEMA",
+        ],
+    },
+    Index {
+        name: "altered",
+        db: "0",
+        prefix: "h:",
+        graph: true,
+        words: true,
+        create: &["ON", "HASH", "PREFIX", "1", "h:", "SCHEMA"],
+    },
+];
+
+/// The commands that make `index`.
+fn made_by(index: &Index) -> Vec<Vec<&'static str>> {
+    let mut create = vec!["FT.CREATE", index.name];
+    create.extend(index.create);
+    let vector = if index.graph { HNSW } else { FLAT };
+    let mut commands = Vec::new();
+    match index.name {
+        "json" => {
+            create.extend(["$.t", "AS", "t", "TEXT", "$.g", "AS", "g", "TAG"]);
+            create.extend(["$.n", "AS", "n", "NUMERIC", "$.v", "AS", "v"]);
+            create.extend(vector);
+        }
+        "altered" => {
+            create.extend(["t", "TEXT", "g", "TAG"]);
+            let mut alter = vec!["FT.ALTER", index.name, "SCHEMA", "ADD", "n", "NUMERIC", "v"];
+            alter.extend(vector);
+            commands.push(alter);
+        }
+        _ => {
+            if index.words {
+                create.extend(WORDS);
+            }
+            create.push("v");
+            create.extend(vector);
+        }
+    }
+    commands.insert(0, create);
+    commands
+}
+
+fn make_index(c: &mut Conn, index: &Index) {
+    assert!(c.cmd(&["SELECT", index.db]).ok());
+    for command in made_by(index) {
+        assert!(c.cmd(&command).ok(), "{command:?}");
+    }
+    assert!(c.cmd(&["SELECT", "0"]).ok());
+}
+
+/// The commands that write document `i`, in the group `g`: in each database
+/// and of each kind the [`INDEXES`] are of.
+fn written_by(i: usize, g: &str) -> Vec<Vec<String>> {
+    // Four floats of 2.0 to 4.0, whose bytes are text; no two alike.
+    let byte = |n: usize| char::from((n % 128) as u8);
+    let vector: String = [i, i / 128, 7, 1]
+        .iter()
+        .flat_map(|&n| ['\0', '\0', byte(n), '@'])
+        .collect();
+    let text = format!("word w{i}");
+    let of = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let hash = |key: String| {
+        let (i, args) = (i.to_string(), ["HSET", &key, "t", &text, "g", g]);
+        of(&[&args[..], &["n", &i, "v", &vector]].concat())
+    };
+    let json = format!(r#"{{"t":"{text}","g":"{g}","n":{i},"v":[{i},1,2,3]}}"#);
+    vec![
+        hash(format!("h:{i}")),
+        of(&["JSON.SET", &format!("j:{i}"), "$", &json]),
+        of(&["SELECT", "1"]),
+        hash(format!("o:{i}")),
+        of(&["SELECT", "0"]),
+    ]
+}
+
+/// The documents there are, by number, and the group of each.
+#[derive(Default, Clone)]
+struct Documents(std::collections::BTreeMap<usize, &'static str>);
+
+impl Documents {
+    fn write(&mut self, c: &mut Conn, numbers: std::ops::Range<usize>, group: &'static str) {
+        for i in numbers {
+            for command in written_by(i, group) {
+                let command: Vec<&str> = command.iter().map(String::as_str).collect();
+                let reply = c.cmd(&command);
+                assert!(!matches!(reply, V::Err(_)), "{command:?}: {reply:?}");
+            }
+            self.0.insert(i, group);
+        }
+    }
+
+    fn delete(&mut self, c: &mut Conn, i: usize) {
+        assert_eq!(
+            c.cmd(&["DEL", &format!("h:{i}"), &format!("j:{i}")]),
+            V::Int(2)
+        );
+        assert!(c.cmd(&["SELECT", "1"]).ok());
+        assert_eq!(c.cmd(&["DEL", &format!("o:{i}")]), V::Int(1));
+        assert!(c.cmd(&["SELECT", "0"]).ok());
+        self.0.remove(&i);
+    }
+
+    /// Every index holds each of these documents, once, and nothing else.
+    fn assert_indexed(&self, c: &mut Conn, indexes: &[&Index], what: &str) {
+        for index in indexes {
+            let what = format!("{what}: {}", index.name);
+            assert!(c.cmd(&["SELECT", index.db]).ok());
+            let keys = |of: &dyn Fn(usize, &str) -> bool| -> Vec<String> {
+                let there = self.0.iter().filter(|(i, g)| of(**i, g));
+                let mut keys: Vec<_> = there.map(|(i, _)| format!("{}{i}", index.prefix)).collect();
+                keys.sort();
+                keys
+            };
+            let mut found = |query: &str| -> Vec<String> {
+                let vector: String = ["\0\0\0@"; 4].concat();
+                let mut args = vec!["FT.SEARCH", index.name, query, "NOCONTENT"];
+                args.extend(["LIMIT", "0", "1000", "DIALECT", "2"]);
+                if query.contains("KNN") {
+                    args.extend(["PARAMS", "2", "q", &vector]);
+                }
+                let reply = c.cmd(&args);
+                assert!(matches!(reply, V::Arr(_)), "{what}, {query}: {reply:?}");
+                let mut keys: Vec<_> = reply.arr()[1..].iter().map(|k| k.s().into()).collect();
+                keys.sort();
+                keys
+            };
+            let all = keys(&|_, _| true);
+            assert_eq!(found("*"), all, "{what}");
+            assert_eq!(
+                found("*=>[KNN 1000 @v $q EF_RUNTIME 1000]"),
+                all,
+                "{what}: by vector"
+            );
+            if index.words {
+                assert_eq!(found("@t:word"), all, "{what}: by word");
+                assert_eq!(found("@t:w7"), keys(&|i, _| i == 7), "{what}: by its word");
+                for group in ["a", "b", "c", "d"] {
+                    let tagged = keys(&|_, g| g == group);
+                    assert_eq!(
+                        found(&format!("@g:{{{group}}}")),
+                        tagged,
+                        "{what}: by tag {group}"
+                    );
+                }
+                assert_eq!(
+                    found("@n:[5 34]"),
+                    keys(&|i, _| (5..=34).contains(&i)),
+                    "{what}: by number"
+                );
+            }
+            // Counted once each, in the graph too, when nothing waits to be
+            // linked to it.
+            let deadline = Instant::now() + LONG;
+            loop {
+                let info = c.cmd(&["FT.INFO", index.name]);
+                let of = |name: &str| {
+                    let mut fields = info.arr().chunks(2);
+                    let at = fields.find(|f| f[0] == V::Str(name.into()));
+                    match &at.unwrap_or_else(|| panic!("{what}: no {name}"))[1] {
+                        V::Int(n) => *n as usize,
+                        other => other.s().parse().unwrap(),
+                    }
+                };
+                assert_eq!(of("num_docs"), all.len(), "{what}: num_docs");
+                if !index.graph {
+                    break;
+                }
+                if of("hnsw_backlog") == 0 {
+                    assert_eq!(of("hnsw_live_count"), all.len(), "{what}: in the graph");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{what}: vectors wait");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(c.cmd(&["SELECT", "0"]).ok());
+    }
+}
+
+/// A node that starts from a checkpoint's old log indexes the documents of
+/// every index there is once the logs are replayed: made in the old log, in
+/// the new one, or in the snapshot, altered, given an alias or dropped since.
+/// Killed at each step of a checkpoint that leaves other files behind (the
+/// log alone, the old log alone, the old log and a new one with nothing in
+/// it or with writes in it, a snapshot and its log), with no snapshot before
+/// it, one of documents alone, and one of indexes too. An index made with
+/// `SKIPINITIALSCAN` holds every document after any restart. Restarted once
+/// more, and killed again, the indexes are the same.
+#[test]
+fn every_index_holds_its_documents_after_a_stop_at_any_step_of_a_checkpoint() {
+    let all: Vec<&Index> = INDEXES.iter().collect();
+    // (the step, whether writes follow it)
+    let steps = [
+        ("checkpoint-cutting", true),
+        ("turn-over-moved-aside", false),
+        ("checkpoint-turned-over", false),
+        ("checkpoint-turned-over", true),
+        ("dump-installing", false),
+        ("checkpoint-finished", true),
+    ];
+    for &io in io_models() {
+        for before in ["no snapshot", "documents", "indexes and documents"] {
+            for (step, writes) in steps {
+                let what = format!("{io}, {before}, stopped at {step}, then writes: {writes}");
+                let mut server = Server::start(io, "");
+                let mut c = server.conn();
+                let mut documents = Documents::default();
+                let mut made = 0;
+                if before != "no snapshot" {
+                    documents.write(&mut c, 0..20, "a");
+                    if before != "documents" {
+                        assert!(
+                            c.cmd(&["FT.CREATE", "gone", "SCHEMA", "t", "TEXT"]).ok(),
+                            "{what}"
+                        );
+                        made = 3;
+                        all[..made]
+                            .iter()
+                            .for_each(|index| make_index(&mut c, index));
+                    }
+                    assert!(c.cmd(&["SAVE"]).ok(), "{what}");
+                    drop(c);
+                    server.kill();
+                    server.failpoints = step.into();
+                    c = server.restart();
+                } else {
+                    drop(c);
+                    server.kill();
+                    server.failpoints = step.into();
+                    c = server.restart();
+                }
+
+                // The old log.
+                documents.write(&mut c, 15..30, "b");
+                if before != "indexes and documents" {
+                    assert!(
+                        c.cmd(&["FT.CREATE", "gone", "SCHEMA", "t", "TEXT"]).ok(),
+                        "{what}"
+                    );
+                }
+                all[made..]
+                    .iter()
+                    .for_each(|index| make_index(&mut c, index));
+                assert!(c.cmd(&["FT.ALIASADD", "alias", "every"]).ok(), "{what}");
+                assert!(c.cmd(&["FT.DROPINDEX", "gone"]).ok(), "{what}");
+                documents.write(&mut c, 28..40, "c");
+                documents.delete(&mut c, 16);
+                documents.delete(&mut c, 38);
+                durable(&mut c);
+
+                assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED, "{what}");
+                assert!(server.reached(&format!("{step}.1"), LONG), "{what}");
+                if writes {
+                    documents.write(&mut c, 39..45, "d");
+                    documents.delete(&mut c, 17);
+                    durable(&mut c);
+                }
+                drop(c);
+                server.kill();
+                server.failpoints.clear();
+
+                for start in ["first", "second"] {
+                    let what = format!("{what}, {start} start");
+                    let mut c = server.restart();
+                    documents.assert_indexed(&mut c, &all, &what);
+                    let aliased = c.cmd(&["FT.SEARCH", "alias", "*", "LIMIT", "0", "0"]);
+                    assert_eq!(aliased.arr()[0].i() as usize, documents.0.len(), "{what}");
+                    assert!(
+                        matches!(c.cmd(&["FT.INFO", "gone"]), V::Err(_)),
+                        "{what}: a dropped index is back"
+                    );
+                    // And they go on from there.
+                    let next = 50 + documents.0.len();
+                    documents.write(&mut c, next..next + 2, "d");
+                    documents.delete(&mut c, next);
+                    documents.assert_indexed(&mut c, &all, &format!("{what}, then a write"));
+                    durable(&mut c);
+                    drop(c);
+                    server.kill();
+                }
+            }
+        }
+    }
+}
+
+/// The records a log holds of `commands`.
+fn records<S: AsRef<str>>(commands: &[Vec<S>]) -> Vec<u8> {
+    let mut log = Vec::new();
+    for command in commands {
+        log.extend_from_slice(format!("*{}\r\n", command.len()).as_bytes());
+        for arg in command {
+            let arg = arg.as_ref();
+            log.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+        }
+    }
+    log
+}
+
+/// The same of an old log cut short, whose new log is not replayed, and of
+/// one that is whole, beside a new log that holds nothing but where it ended.
+#[test]
+fn an_index_made_in_an_old_log_holds_the_documents_loaded_of_it() {
+    let index = &INDEXES[0];
+    for torn in [false, true] {
+        let what = format!("cut short: {torn}");
+        let mut old = delta_header(1);
+        old.extend_from_slice(&records(&made_by(index)));
+        let mut documents = Documents::default();
+        for i in 0..10 {
+            // The hash alone: the last record is one of the index's.
+            old.extend_from_slice(&records(&written_by(i, "a")[..1]));
+            documents.0.insert(i, "a");
+        }
+        let mut new = delta_header(2);
+        new.extend_from_slice(&old_log_end(&old));
+        if torn {
+            new.extend_from_slice(&records(&written_by(20, "b")[..1]));
+            old.truncate(old.len() - 5);
+            documents.0.remove(&9);
+        }
+        let dir = tempfile::tempdir().unwrap().keep();
+        std::fs::write(dir.join(OLD_LOG), &old).unwrap();
+        std::fs::write(dir.join(LOG), &new).unwrap();
+        let server = Server::start_in(dir, "tokio", "");
+        documents.assert_indexed(&mut server.conn(), &[index], &what);
+    }
+}
+
+/// Logs beside a dump saved with the AOF off since: older than it, they are
+/// left out, and the indexes are the dump's; with an index and documents
+/// added to them after that save, those are replayed, and indexed.
+#[test]
+fn indexes_beside_a_dump_saved_with_the_aof_off_hold_what_is_loaded() {
+    let (first, second) = (&INDEXES[0], &INDEXES[4]);
+    for &io in io_models() {
+        for added in ["nothing", "to the log", "to the old log"] {
+            let what = format!("{io}, added: {added}");
+            let mut server = Server::start(io, "checkpoint-turned-over");
+            let mut c = server.conn();
+            let mut documents = Documents::default();
+            make_index(&mut c, first);
+            documents.write(&mut c, 0..10, "a");
+            durable(&mut c);
+            assert_eq!(c.cmd(&["BGREWRITEAOF"]).s(), STARTED, "{what}");
+            assert!(server.reached("checkpoint-turned-over.1", LONG), "{what}");
+            drop(c);
+            server.kill();
+            server.failpoints.clear();
+            let mut c = server.restart();
+            documents.assert_indexed(&mut c, &[first], &what);
+            assert!(c.cmd(&["CONFIG", "SET", "appendonly", "no"]).ok());
+            documents.write(&mut c, 10..15, "b");
+            documents.delete(&mut c, 3);
+            assert!(c.cmd(&["SAVE"]).ok(), "{what}");
+            drop(c);
+            server.kill();
+
+            let mut indexes = vec![first];
+            if added != "nothing" {
+                let name = if added == "to the log" { LOG } else { OLD_LOG };
+                let path = server.dir.join(name);
+                let mut log = std::fs::read(&path).unwrap();
+                if name == OLD_LOG {
+                    // The log's records first, as a turn-over adds them to
+                    // an old log still needed.
+                    let beside = std::fs::read(server.dir.join(LOG)).unwrap();
+                    log.extend_from_slice(&beside[delta_header(0).len()..]);
+                }
+                log.extend_from_slice(&records(&made_by(second)));
+                for i in 20..25 {
+                    log.extend_from_slice(&records(&written_by(i, "c")));
+                    documents.0.insert(i, "c");
+                }
+                std::fs::write(&path, &log).unwrap();
+                if name == OLD_LOG {
+                    // As the checkpoint that turned the log over left it.
+                    let (number, _) = saved_number(&server.dir);
+                    std::fs::write(server.dir.join(LOG), delta_header(number + 1)).unwrap();
+                }
+                indexes.push(second);
+            }
+            let mut c = server.restart();
+            documents.assert_indexed(&mut c, &indexes, &what);
+            durable(&mut c);
+            drop(c);
+            server.kill();
+            let mut c = server.restart();
+            documents.assert_indexed(&mut c, &indexes, &format!("{what}, started again"));
+        }
+    }
+}
+
+/// A start from a sealed backup (`preload-file`): the indexes of its base
+/// snapshot and those made in its incremental file hold the documents of
+/// both.
+#[test]
+fn indexes_preloaded_from_a_backup_hold_the_documents_of_both_its_files() {
+    for &io in io_models() {
+        let mut server = Server::start(io, "");
+        let mut c = server.conn();
+        let mut documents = Documents::default();
+        let (first, second) = INDEXES.split_at(2);
+        first.iter().for_each(|index| make_index(&mut c, index));
+        documents.write(&mut c, 0..10, "a");
+        assert!(c.cmd(&["SAVE"]).ok(), "{io}");
+        drop(c);
+        server.kill();
+
+        let backup = server.dir.join("backup");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::rename(server.dir.join("dump.kdb"), backup.join("base.kdb")).unwrap();
+        for left in [LOG, "dump.kdb.gen"] {
+            std::fs::remove_file(server.dir.join(left)).unwrap();
+        }
+        let mut written = Vec::new();
+        for index in second {
+            written.extend_from_slice(&records(&[vec!["SELECT", index.db]]));
+            written.extend_from_slice(&records(&made_by(index)));
+        }
+        written.extend_from_slice(&records(&[vec!["SELECT", "0"]]));
+        for i in 8..15 {
+            written.extend_from_slice(&records(&written_by(i, "b")));
+            documents.0.insert(i, "b");
+        }
+        std::fs::write(backup.join("incr.aof"), &written).unwrap();
+        std::fs::write(
+            backup.join("manifest"),
+            "file base.kdb seq 1 type b\nfile incr.aof seq 1 type i\n",
+        )
+        .unwrap();
+        std::fs::write(
+            server.dir.join("kividb.conf"),
+            "preload-file aof:backup/manifest\n",
+        )
+        .unwrap();
+        server.aof = false;
+        let mut c = server.restart();
+        let all: Vec<&Index> = INDEXES.iter().collect();
+        documents.assert_indexed(&mut c, &all, io);
     }
 }

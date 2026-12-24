@@ -63,7 +63,7 @@ pub struct Activity {
     /// written, commands run, reads, and commands per read (sum and count).
     /// Written only by the connection's own loop (or the script it is
     /// waiting on), so each is a load and a store, no locked instruction.
-    io: [AtomicU64; 7],
+    io: [AtomicU64; 8],
     /// When the idle sweep ([`ClientRegistryInner::close_idle`]) last saw
     /// the connection in a command (blocked in one included), on the clock
     /// of `last_interaction`. Written only by the sweep: a command that runs
@@ -87,6 +87,9 @@ pub struct Activity {
     /// frame buffers, #851): memory the client holds, not output waiting,
     /// so it is in `tot-mem` and `mem_clients_normal` and not in `omem`.
     pubsub_kept: AtomicU64,
+    /// The connection is the source's of a slot import under way here. See
+    /// [`Activity::set_import_source`].
+    import_source: std::sync::atomic::AtomicBool,
 }
 
 /// A batch of replies this large or larger is shown in `omem` while it is
@@ -113,6 +116,8 @@ const IO_PIPE_CNT: usize = 5;
 /// in `IO_CMDS` from the start (one store more a command than that alone),
 /// and `tot-cmds` is `IO_CMDS` less this.
 const IO_RUNNING: usize = 6;
+/// Of `IO_CMDS`, those that scripts ran (`add_commands`).
+const IO_IN_SCRIPTS: usize = 7;
 
 /// A connection's current RESP query buffer, published without taking the
 /// registry lock. `free` is the spare capacity at the end of the backing Vec.
@@ -219,6 +224,13 @@ impl ReplyGate {
         if self.open {
             self.mark = out.len();
         }
+    }
+
+    /// Whether replies are sent, as to a connection that never said
+    /// otherwise.
+    #[cfg(all(feature = "lua", target_os = "linux"))]
+    pub fn is_open(&self) -> bool {
+        self.mode == ReplyMode::On
     }
 
     /// The command that has just begun is one whose reply is not wanted
@@ -371,6 +383,19 @@ fn unpack<const N: usize>(from: &[AtomicU64; N], len: usize) -> String {
 }
 
 impl Activity {
+    /// Whether the connection carries a slot import under way here: set by a
+    /// `CLUSTER SYNCSLOTS APPLY` that is taken, and unset by one that is
+    /// refused, its import over, and once the slots are taken over.
+    /// `client-query-buffer-limit` does not hold it meanwhile.
+    pub fn set_import_source(&self, carries: bool) {
+        self.import_source.store(carries, Ordering::Relaxed);
+    }
+
+    /// See [`Activity::set_import_source`].
+    pub fn import_source(&self) -> bool {
+        self.import_source.load(Ordering::Relaxed)
+    }
+
     /// See [`Activity::reply_output`].
     pub fn set_reply_output(&self, bytes: usize) {
         self.reply_output.store(bytes as u64, Ordering::Relaxed);
@@ -538,6 +563,19 @@ impl Activity {
     /// the client's.
     pub fn add_commands(&self, n: u64) {
         self.bump(IO_CMDS, n);
+        self.bump(IO_IN_SCRIPTS, n);
+    }
+
+    /// Reads made of the connection.
+    #[cfg(all(feature = "lua", target_os = "linux"))]
+    pub fn reads_made(&self) -> u64 {
+        self.io(IO_READS)
+    }
+
+    /// Commands the client sent: its scripts, and not what they ran.
+    #[cfg(all(feature = "lua", target_os = "linux"))]
+    pub fn sent_commands(&self) -> u64 {
+        self.commands_run().wrapping_sub(self.io(IO_IN_SCRIPTS))
     }
 
     #[inline]
@@ -1403,6 +1441,12 @@ impl ClientRegistryInner {
     #[inline]
     pub fn get_glide(&self, id: u64) -> bool {
         self.clients.read().get(&id).is_some_and(|c| c.glide)
+    }
+
+    /// Whether the client has `CLIENT TRACKING` on.
+    #[cfg(all(feature = "lua", target_os = "linux"))]
+    pub fn is_tracking(&self, id: u64) -> bool {
+        self.clients.read().get(&id).is_some_and(|c| c.tracking)
     }
 
     /// The `NO-TOUCH` flag. A connection's loop keeps its own copy for the

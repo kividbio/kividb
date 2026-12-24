@@ -4,7 +4,8 @@ KiviDB keeps its data on disk in two files in `dir`:
 
 * **`dump.kdb`**, a snapshot of the whole dataset in KiviDB's own format.
   A Redis `dump.rdb` in the same directory is read at startup if there is no
-  `dump.kdb`: Redis's files up to 8.12 (RDB version 17), and Valkey 9.0's and
+  `dump.kdb` (Redis 7's `appendonlydir/` is not read:
+  [a directory Redis wrote](#a-directory-redis-wrote)): Redis's files up to 8.12 (RDB version 17), and Valkey 9.0's and
   9.1's. A file from a newer Redis is refused, naming its RDB version, and so
   is one that holds a roaring bitmap or a set with member TTLs (Redis 8.12's
   `bitmap` and `SPEXPIRE` sets), which KiviDB has no type for; the same holds
@@ -333,6 +334,46 @@ what to do.
 
 Replay runs each command as the replica applier does, so a replayed write is
 neither sent to replicas nor appended again to the file it came from.
+
+### A directory Redis wrote
+
+Redis 7 and later, and Valkey, keep their append-only file in a folder,
+`appendonlydir/` (the name `appenddirname` gives it), with a `.manifest` file
+in it. KiviDB does not read it. Before anything is loaded or written, a start
+with **no `dump.kdb`** looks at the folder, and at an `appendonly.aof` that
+Redis 6 or earlier wrote with an RDB preamble (it begins with `REDIS`):
+
+* If `appendonly.aof` is KiviDB's (its own header, or, beside the folder, a
+  first command: releases before 1.2 wrote no header), KiviDB started in this
+  directory before: it starts as usual, with the AOF on or off, and logs one
+  warning naming the folder that is not read. A log that cannot be opened or
+  read is not looked at here: with the AOF on the load reports it.
+* If the folder holds no data (a base file with no key, and empty logs), the
+  start goes on.
+* If `dump.rdb` holds everything, it is loaded as always, and the log says the
+  folder is not read. That is so when `dump.rdb`'s `ctime` (seconds, written
+  by Redis when the save began, inside the file) is later, by a whole second,
+  than the modification time of every file in the folder (but the manifest,
+  which Redis 8.12 writes again as it stops). File times of
+  `dump.rdb` are not used: a copy changes them. A copy that changes the
+  times of the folder's files makes the dump look older: the start is refused,
+  although the dump is current.
+* Otherwise the server exits with status 1 and changes nothing. The message
+  gives the path and three ways to go on: `SAVE` in Redis, a clean stop, and
+  the folder moved out of the data directory; or an empty directory with
+  `REPLICAOF` to the running Redis; or, to start without the data, the folder
+  moved away. There is no setting: moving the folder is the switch. A folder
+  that cannot be listed is refused the same way, and the message says so.
+  A folder with data Redis never saved to `dump.rdb` stays refused where KiviDB
+  ran with the AOF off and never saved either (it wrote no `dump.kdb`): move
+  the folder away to go on.
+
+With a `dump.kdb` the directory is KiviDB's and nothing of this applies;
+neither with `--preload-file`. A node with `replicaof` in its configuration
+logs a warning where the others refuse. A log of Redis 6 or earlier without a
+preamble is replayed like any other log when the AOF is on; with it off the
+server logs that `appendonly.aof` is not read. See
+[MIGRATING_FROM_REDIS.md](MIGRATING_FROM_REDIS.md).
 
 ### Logs kept aside
 

@@ -34,10 +34,16 @@ pub fn shard_index_of_bytes(shards: usize, key: &[u8]) -> usize {
     if BY_SLOT.load(Ordering::Relaxed) {
         return shard_index_by_slot(shards, key);
     }
+    let step = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
     let mut hash: u64 = 0xcbf29ce484222325;
-    for &byte in key {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+    // Four at a time: half the instructions of a byte at a time.
+    let mut rest = key;
+    while let Some((&[a, b, c, d], after)) = rest.split_first_chunk() {
+        hash = step(step(step(step(hash, a), b), c), d);
+        rest = after;
+    }
+    for &byte in rest {
+        hash = step(hash, byte);
     }
     (hash as usize) & (shards - 1)
 }
@@ -1198,5 +1204,27 @@ mod shard_by_slot_tests {
         assert_eq!(picks, [2, 2, 2, 2, 2, 4, 4, 4, 2, 2, 2, 2, 2, 4, 4, 4]);
         assert_eq!(pick_weighted(&[], 7), None);
         assert_eq!(pick_weighted(&[0, 0], 7), None);
+    }
+}
+
+#[cfg(test)]
+mod shard_hash_tests {
+    use super::*;
+
+    /// A key's shard is its 64-bit FNV-1a hash's, whatever its length.
+    #[test]
+    fn a_shard_is_the_keys_fnv_hash() {
+        let bytes: Vec<u8> = (0..60u8).map(|i| i.wrapping_mul(37)).collect();
+        for len in 0..bytes.len() {
+            let hash = bytes[..len]
+                .iter()
+                .fold(0xcbf29ce484222325u64, |hash, &byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+                });
+            assert_eq!(
+                shard_index_of_bytes(1 << 20, &bytes[..len]),
+                hash as usize & 0xfffff
+            );
+        }
     }
 }

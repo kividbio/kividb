@@ -691,8 +691,8 @@ impl Entry {
             unreachable!("a string, as read just above")
         };
         // SAFETY: the bytes' only holder, out of everybody else's reach, and
-        // nothing keeps their address: a reply copies them, and whatever
-        // keeps them holds them.
+        // nothing keeps their address: a reply copies them or holds them
+        // (`big_reply`), and whatever keeps them holds them.
         Some(unsafe { bytes.append(gap, extra) })
     }
 

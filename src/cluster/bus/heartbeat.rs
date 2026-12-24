@@ -167,6 +167,7 @@ pub async fn run_failure_detection_loop(
             );
         }
         state.check_lost_dataset_fence();
+        state.look_at_start_check();
         check_election(&state, &repl_state).await;
         check_held_writes(&state);
         state.reconcile_replication();
@@ -1272,8 +1273,8 @@ async fn ask_whether_still_owner(state: &Arc<ClusterState>) -> Result<(), String
 
 // ── For the tests of a bus that falls behind ─────────────────────────────────
 
-/// `KIVIDB_TEST_BUS_CONTROL`, never set otherwise: a file, read on every
-/// tick of the failure detector, that says what this node's bus is to do.
+/// `KIVIDB_TEST_BUS_CONTROL`, never set otherwise: a file, read as the bus
+/// starts and on every tick of the failure detector, that says what this node's bus is to do.
 /// `stall`: stop, as a bus stuck behind a slow disk does — the bus thread
 /// waits on the file, and nothing is sent, taken in or decided until it says
 /// otherwise. `mute`: send nothing and answer nothing, but take in what
@@ -1299,7 +1300,7 @@ pub(crate) fn set_test_bus_muted(muted: bool) {
     TEST_BUS_MUTED.store(muted, Ordering::Relaxed);
 }
 
-fn apply_test_bus_control() {
+pub(crate) fn apply_test_bus_control() {
     let Some(path) = test_bus_control() else {
         return;
     };

@@ -28,17 +28,47 @@ pub(crate) fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
     out.extend_from_slice(&digits[at..]);
 }
 
+/// `00` to `99`.
+static TWO_DIGITS: [[u8; 2]; 100] = {
+    let mut all = [[b'0'; 2]; 100];
+    let mut n = 0;
+    while n < 100 {
+        all[n] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+        n += 1;
+    }
+    all
+};
+
 /// `{prefix}{n}\r\n` at the end of `out`: the line that begins a bulk
 /// string, an array, a map.
 #[inline]
 pub(crate) fn push_header(out: &mut Vec<u8>, prefix: u8, n: usize) {
-    out.push(prefix);
-    push_decimal(out, n as u64);
-    out.extend_from_slice(b"\r\n");
+    match n {
+        0..10 => out.extend_from_slice(&[prefix, b'0' + n as u8, b'\r', b'\n']),
+        10..100 => {
+            let [tens, ones] = TWO_DIGITS[n];
+            out.extend_from_slice(&[prefix, tens, ones, b'\r', b'\n']);
+        }
+        100..1000 => {
+            let [tens, ones] = TWO_DIGITS[n % 100];
+            let hundreds = b'0' + (n / 100) as u8;
+            out.extend_from_slice(&[prefix, hundreds, tens, ones, b'\r', b'\n']);
+        }
+        _ => {
+            out.push(prefix);
+            push_decimal(out, n as u64);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
 }
 
 pub fn resp_bulk(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 16);
+    // A size known when this is compiled takes a third of the instructions.
+    let mut out = if data.len() <= 112 {
+        Vec::with_capacity(128)
+    } else {
+        Vec::with_capacity(data.len() + 16)
+    };
     push_header(&mut out, b'$', data.len());
     out.extend_from_slice(data);
     out.extend_from_slice(b"\r\n");
@@ -421,6 +451,11 @@ mod decimal_tests {
         assert_eq!(resp_bulk(b"hello"), b"$5\r\nhello\r\n");
         let long = vec![b'x'; 1024];
         assert!(resp_bulk(&long).starts_with(b"$1024\r\n"));
+        for n in (0..1100).chain([9_999, 10_000, 123_456]) {
+            let mut header = b"before".to_vec();
+            super::push_header(&mut header, b'*', n);
+            assert_eq!(header, format!("before*{n}\r\n").as_bytes());
+        }
     }
 
     /// Appended, a command is the bytes `encode_resp_command` gives it,

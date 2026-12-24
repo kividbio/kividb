@@ -432,7 +432,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // The value and its time to live, in one step: the key's own
             // with KEEPTTL, else the one given, or none. Over the old value
             // in its own entry when it can be (`ShardMap::set_str`).
-            let replaced = if keepttl {
+            let replaced = if cmd[2].len() >= crate::big_argument::MIN {
+                let expiry = (!keepttl).then(|| expiry.map(unix_ms));
+                crate::big_argument::set(ctx.blocking.as_mut(), &mut map, key, cmd[2], expiry)
+            } else if keepttl {
                 map.set_str(key, cmd[2])
             } else {
                 map.set_str_expiring(key, cmd[2], expiry.map(unix_ms))
@@ -481,7 +484,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 }
                 store::Lookup::Live(ValueRef::String(v)) => {
                     crate::stats::record_hit();
-                    resp_bulk(&v)
+                    match v.shared() {
+                        None => resp_bulk(v.as_bytes()),
+                        Some(value) => crate::big_reply::of(ctx, value),
+                    }
                 }
                 store::Lookup::Live(_) => {
                     crate::stats::record_hit();

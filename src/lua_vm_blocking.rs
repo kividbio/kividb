@@ -321,6 +321,8 @@ fn ran_quick(key: u64, db: usize, run: impl FnOnce() -> (Vec<u8>, usize)) -> Don
         // A panic must not take the runner thread, or a worker, with it.
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         let elapsed_us = t0.elapsed().as_micros() as u64;
+        #[cfg(target_os = "linux")]
+        crate::script_home::ran_here(elapsed_us);
         // By the time it ran for, not the time it took: a quick script that
         // waited for the gate behind other commands is still a quick script.
         // Sent to the pool for that, it would wait there with a thread of its

@@ -186,6 +186,7 @@ pub fn load(path: &Path) -> std::io::Result<Option<LoadedConfig>> {
                 // new one, as Redis gives it one, and its replicas take it
                 // below.
                 shard_id: shard_id.unwrap_or_else(generate_node_id),
+                said_replica_at: None,
             },
         );
     }
@@ -1485,6 +1486,7 @@ mod tests {
                 announced_client_port: 0,
                 client_ips: Default::default(),
                 shard_id: generate_node_id(),
+                said_replica_at: None,
             },
         );
         let slots: Box<[Option<NodeId>; CLUSTER_SLOTS]> = vec![None; CLUSTER_SLOTS]
@@ -1522,6 +1524,7 @@ mod tests {
                 announced_client_port: 0,
                 client_ips: Default::default(),
                 shard_id: generate_node_id(),
+                said_replica_at: None,
             },
         );
         // Assign slots 0..=99, 200..=200, 5000..=5474 to me.

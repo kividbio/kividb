@@ -1,4 +1,5 @@
 pub mod backlog;
+pub mod beside;
 pub mod doc_keys;
 pub mod filter;
 pub mod flat;
@@ -744,8 +745,9 @@ pub struct IndexDef {
     /// `FILTER <expr>`: index-time filter expression restricting which
     /// documents are included in this index.
     pub filter: Option<String>,
-    /// Parsed AST of [`IndexDef::filter`].
-    pub filter_expr: Option<Arc<crate::commands::expr::Expr>>,
+    /// Parsed AST of [`IndexDef::filter`]. The inner `None` is a filter that
+    /// does not read ([`unreadable_filter`]): it accepts no document.
+    pub filter_expr: Option<Arc<Option<crate::commands::expr::Expr>>>,
     /// Keeps [`FILTERED_ANYWHERE`] in sync with the number of live filtered indexes.
     #[allow(dead_code)]
     filter_count: Option<Arc<FilterCount>>,
@@ -1247,13 +1249,79 @@ pub struct Indexes {
     /// found no index: `any` stays true while there are any. Changed, and
     /// read, with `map` held to change.
     raising: AtomicUsize,
+    /// The drops of indexes that ran here lately, in a cluster, oldest first:
+    /// when, of what, and the drop's id. Taken last.
+    dropped: parking_lot::Mutex<std::collections::VecDeque<(std::time::Instant, String, u64)>>,
 }
+
+/// For how long a drop that ran here is held against a definition from a node
+/// that has not heard of it: longer than another master takes to hear.
+const DROP_HOLDS: std::time::Duration = std::time::Duration::from_secs(20);
+/// The same for [`DROP_UNKNOWN`], of which nobody can say that it has heard.
+const DROP_UNKNOWN_HOLDS: std::time::Duration = std::time::Duration::from_secs(2);
+/// For how long a node can say that it has heard of a drop. A node that heard
+/// of it later holds it for longer, by the time it was under way.
+const DROP_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+const DROPS_MOST: usize = 10_000;
+/// How many drops of one index are held against a definition, and how many a
+/// node says it has heard of.
+const DROPS_HELD: usize = 32;
+const DROPS_SAID: usize = 64;
+/// The id of a drop that came without one (from an earlier release).
+pub const DROP_UNKNOWN: u64 = 0;
 
 #[derive(Default)]
 #[repr(align(128))]
 struct OwnLine(AtomicBool);
 
 impl Indexes {
+    /// The drop `id` of `name` (`FT.DROPINDEX`) runs here: the same id on every
+    /// master. See [`Self::dropped_unheard`].
+    pub fn note_dropped(&self, name: &str, id: u64) {
+        let mut dropped = self.dropped.lock();
+        while dropped.len() >= DROPS_MOST
+            || dropped
+                .front()
+                .is_some_and(|(at, _, _)| at.elapsed() >= DROP_KEPT)
+        {
+            dropped.pop_front();
+        }
+        dropped.push_back((std::time::Instant::now(), name.to_string(), id));
+    }
+
+    /// The drops of `name` that ran here lately. Read with the indexes held: an
+    /// index of that name there is was created after them.
+    pub fn drops_of(&self, name: &str) -> Vec<u64> {
+        self.dropped
+            .lock()
+            .iter()
+            .rev()
+            .filter(|(_, other, id)| other == name && *id != DROP_UNKNOWN)
+            .take(DROPS_SAID)
+            .map(|(_, _, id)| *id)
+            .collect()
+    }
+
+    /// Whether a drop of `name` ran here lately that is not one of `heard`.
+    /// Another master gives this node the definition of an index it lacks
+    /// (`cluster::ddl::give`), and says which drops it has heard of
+    /// ([`Self::drops_of`]). If it has heard of them all, its index was created
+    /// after them; if not, it may be the one dropped. Asked, and `note_dropped`
+    /// told, with the indexes held to change, so that the one or the other is
+    /// first.
+    pub fn dropped_unheard(&self, name: &str, heard: &[u64]) -> bool {
+        self.dropped
+            .lock()
+            .iter()
+            .rev()
+            .filter(|(_, other, _)| other == name)
+            .take(DROPS_HELD)
+            .any(|(at, _, id)| match *id {
+                DROP_UNKNOWN => at.elapsed() < DROP_UNKNOWN_HOLDS,
+                id => at.elapsed() < DROP_HOLDS && !heard.contains(&id),
+            })
+    }
+
     /// The indexes, shared.
     #[inline]
     pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, AHashMap<String, IndexDef>> {
@@ -1533,8 +1601,7 @@ impl IndexSchema {
         let filter_expr = self
             .filter
             .as_deref()
-            .and_then(|s| crate::commands::expr::parse_strict(s).ok())
-            .map(Arc::new);
+            .map(|s| Arc::new(crate::commands::expr::parse_stored(s).ok()));
         let filter_count = filter_expr.as_ref().map(|_| FilterCount::new());
         IndexDef {
             skipped_scan: false,
@@ -3731,6 +3798,7 @@ fn index_fields(
                 }
                 continue;
             };
+            beside::note_write();
             let idx = match live {
                 LiveIndex::Flat(idx) => {
                     // Decoded into its slot.
@@ -3851,13 +3919,38 @@ fn bytes_to_expr_value(bytes: &[u8], json: bool) -> crate::commands::expr::Value
     }
 }
 
+/// What the log says of an index whose `FILTER`, from a snapshot, the log or
+/// another node, does not read.
+pub(crate) fn unreadable_filter(index: &str, why: &str) -> String {
+    format!(
+        "The FILTER of the search index `{index}` cannot be read ({why}). The index is kept, and \
+         holds no document: drop it with FT.DROPINDEX and create it again"
+    )
+}
+
+/// [`crate::commands::expr::eval_index_filter`] for `def`, whose `FILTER` is
+/// `expr`.
+fn accepted(
+    def: &IndexDef,
+    expr: &Option<crate::commands::expr::Expr>,
+    lookup: &dyn Fn(&str) -> crate::commands::expr::Value,
+) -> bool {
+    expr.as_ref().is_some_and(|expr| {
+        crate::commands::expr::eval_index_filter(expr, lookup, &|name| {
+            def.fields
+                .iter()
+                .any(|f| f.attribute() == name && matches!(f.field_type, FieldType::Numeric))
+        })
+    })
+}
+
 /// Whether `doc` satisfies `def.filter_expr` (always `true` when no `FILTER` is set).
 pub fn matches_filter_doc(def: &IndexDef, key: &str, doc: &DocFields<'_>) -> bool {
-    let Some(expr) = &def.filter_expr else {
+    let Some(expr) = def.filter_expr.as_deref() else {
         return true;
     };
     let json = matches!(def.on, IndexOn::Json);
-    crate::commands::expr::eval_index_filter(expr, &|name| {
+    accepted(def, expr, &|name| {
         if name == "__key" {
             return crate::commands::expr::Value::Str(key.to_owned());
         }
@@ -3874,12 +3967,16 @@ pub fn matches_filter_doc(def: &IndexDef, key: &str, doc: &DocFields<'_>) -> boo
     })
 }
 
-fn matches_filter_pairs(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)]) -> bool {
-    let Some(expr) = &def.filter_expr else {
+pub(crate) fn matches_filter_pairs(
+    def: &IndexDef,
+    key: &str,
+    fields: &[(String, Arc<[u8]>)],
+) -> bool {
+    let Some(expr) = def.filter_expr.as_deref() else {
         return true;
     };
     let json = matches!(def.on, IndexOn::Json);
-    crate::commands::expr::eval_index_filter(expr, &|name| {
+    accepted(def, expr, &|name| {
         if name == "__key" {
             return crate::commands::expr::Value::Str(key.to_owned());
         }
@@ -5972,6 +6069,40 @@ fn graphs_past_threshold(index_store: &IndexStore) -> Vec<CompactionRequest> {
     out
 }
 
+/// Keeps compactions off the graphs of an index that is on its way out, until
+/// it is dropped.
+pub(crate) struct NotCompacted(Vec<Arc<HnswIndex>>);
+
+impl Drop for NotCompacted {
+    fn drop(&mut self) {
+        for graph in &self.0 {
+            graph.compaction_in_progress.store(false, Release);
+        }
+    }
+}
+
+/// [`NotCompacted`] of the index `name`, whose documents are about to be
+/// deleted, and the index with them (`FT.DROPINDEX ... DD`). A compaction
+/// started part way would build a graph that nothing will search, on a CPU
+/// the searches and the deletes want, and have every delete made twice. A
+/// graph that is being compacted already is left to it.
+pub(crate) fn leaves_uncompacted(index_store: &IndexStore, name: &str) -> NotCompacted {
+    let store = index_store.read();
+    let graphs = store.get(name).into_iter().flat_map(|def| {
+        def.indexes.values().filter_map(|live| match live {
+            LiveIndex::Hnsw(graph) => Some(Arc::clone(graph)),
+            LiveIndex::Flat(_) => None,
+        })
+    });
+    let ours = graphs.filter(|graph| {
+        let being = &graph.compaction_in_progress;
+        being
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, Acquire)
+            .is_ok()
+    });
+    NotCompacted(ours.collect())
+}
+
 /// Whether graph `idx` is past the compaction thresholds and no compaction
 /// of it is under way.
 fn wants_compaction(idx: &HnswIndex) -> bool {
@@ -6636,15 +6767,8 @@ mod compaction_catch_up_tests {
         }
     }
 
-    /// A key written over, and one deleted, while a compaction rebuilds the
-    /// graph (after it copied them, before the new graph replaces the old)
-    /// are found as they are now in the new graph: the catch-up pass used
-    /// to skip every key the rebuild had copied.
-    #[test]
-    fn writes_during_the_rebuild_are_in_the_compacted_graph() {
-        let store = crate::store::new_store(1);
-        let indexes = new_index_store();
-        let def = IndexSchema {
+    fn schema() -> IndexSchema {
+        IndexSchema {
             name: "cmp".into(),
             db_index: 0,
             on: IndexOn::Hash,
@@ -6672,7 +6796,43 @@ mod compaction_catch_up_tests {
             nofreqs: false,
             filter: None,
         }
-        .into_def();
+    }
+
+    /// An index on its way out with its documents is not compacted, and can be
+    /// again if it is not dropped after all.
+    #[test]
+    fn an_index_that_is_leaving_is_not_compacted() {
+        let store = crate::store::new_store(1);
+        let indexes = new_index_store();
+        indexes.write().insert("cmp".into(), schema().into_def());
+        for i in 0..300 {
+            hset(&store, &indexes, &format!("cmp:{i}"), &point(i));
+        }
+        let leaving = leaves_uncompacted(&indexes, "cmp");
+        for i in 0..200 {
+            del(&store, &indexes, &format!("cmp:{i}"));
+        }
+        assert!(graphs_past_threshold(&indexes).is_empty());
+        assert!(compact_hnsw(&indexes, &store, "cmp", "v").is_err());
+        drop(leaving);
+        assert_eq!(graphs_past_threshold(&indexes).len(), 1);
+        assert!(compact_hnsw(&indexes, &store, "cmp", "v").is_ok());
+        // One being compacted already is left to it.
+        let graph = graph(&indexes);
+        graph.compaction_in_progress.store(true, Release);
+        drop(leaves_uncompacted(&indexes, "cmp"));
+        assert!(graph.compaction_in_progress.load(Relaxed));
+    }
+
+    /// A key written over, and one deleted, while a compaction rebuilds the
+    /// graph (after it copied them, before the new graph replaces the old)
+    /// are found as they are now in the new graph: the catch-up pass used
+    /// to skip every key the rebuild had copied.
+    #[test]
+    fn writes_during_the_rebuild_are_in_the_compacted_graph() {
+        let store = crate::store::new_store(1);
+        let indexes = new_index_store();
+        let def = schema().into_def();
         indexes.write().insert("cmp".into(), def);
         for i in 0..600 {
             hset(&store, &indexes, &format!("cmp:{i}"), &point(i));

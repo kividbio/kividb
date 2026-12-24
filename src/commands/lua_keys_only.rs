@@ -16,9 +16,10 @@
 //
 // * every `redis.call(...)` and `redis.pcall(...)` names its command with a
 //   string literal, of the commands in `key_rule`, and gives each argument
-//   that command takes as a key exactly as `KEYS[<number>]`;
-// * `redis` is used for nothing else but its other functions
-//   (`redis.sha1hex`, `redis.log`, ...): never as a value, never assigned;
+//   that command takes as a key exactly as `KEYS[<number>]`; so does every
+//   `server.call(...)` and `server.pcall(...)`, which is the same table;
+// * `redis` and `server` are used for nothing else but their other functions
+//   (`redis.sha1hex`, `server.log`, ...): never as a value, never assigned;
 // * `KEYS` is used only as `KEYS[<number>]`, where it is read: never
 //   assigned, passed on, iterated, measured or shadowed;
 // * nothing that reaches the globals, or functions, another way is named
@@ -368,7 +369,7 @@ pub(crate) fn keeps_to_its_keys(source: &str) -> bool {
                     return false;
                 }
             }
-            Tok::Name("redis") if !a_field => {
+            Tok::Name("redis" | "server") if !a_field => {
                 let Some(Tok::Op(".")) = at(i + 1) else {
                     return false;
                 };
@@ -608,5 +609,60 @@ mod tests {
         assert!(!keeps("--[[ open"));
         assert!(!keeps("#!lua"));
         assert!(!keeps("return redis.call('GET', KEYS[1]) end"));
+    }
+
+    /// `server` is the same table as `redis` (Valkey's name for it), and is
+    /// read as strictly: a script that calls through it, or does anything
+    /// with it but call its functions, is not taken for one that keeps to
+    /// its keys unless it does.
+    #[test]
+    fn server_is_read_as_redis_is() {
+        assert!(keeps(
+            "if server.call('GET', KEYS[1]) == ARGV[1] then return server.call('DEL', KEYS[1]) else return 0 end"
+        ));
+        assert!(keeps(
+            "return server.pcall('hget', KEYS[1], 'a') .. server.sha1hex('x')"
+        ));
+        assert!(keeps(
+            "server.log(server.LOG_NOTICE, 'x') return redis.call('GET', KEYS[1]) .. server.call('GET', KEYS[2])"
+        ));
+        // A call that touches no key but its own is not one that keeps to
+        // `KEYS`: not for `server` either, whether `redis` is named or not.
+        assert!(!keeps("return server.call('SET', 'elsewhere', 1)"));
+        assert!(!keeps(
+            "return redis.call('GET', KEYS[1]) .. server.call('GET', ARGV[1])"
+        ));
+        assert!(!keeps("return server.call('GET', 'q:' .. ARGV[1])"));
+        assert!(!keeps("local k = KEYS[1] return server.call('GET', k)"));
+        assert!(!keeps("return server.call(ARGV[1], KEYS[1])"));
+        assert!(!keeps("return server.call('RENAME', KEYS[1], KEYS[2])"));
+        assert!(!keeps("return server.pcall('KEYS', '*')"));
+        assert!(!keeps("return server.call('EVAL', 'return 1', 0)"));
+        assert!(!keeps("return server.call [[GET]]"));
+        assert!(!keeps("return server.call('GET', KEYS[1]"));
+        // As a value, assigned, shadowed or reached another way: unknown.
+        assert!(!keeps(
+            "server.call = function() end return server.call('GET', KEYS[1])"
+        ));
+        assert!(!keeps("local c = server.call return c('GET', 'x')"));
+        assert!(!keeps("return pcall(server.call, 'GET', 'x')"));
+        assert!(!keeps("local s = server return s.call('SET', 'x', 1)"));
+        assert!(!keeps(
+            "local server = {call = function() end} return server.call('GET', KEYS[1])"
+        ));
+        assert!(!keeps("return _G.server.call('GET', 'x')"));
+        assert!(!keeps("return server['call']('SET', 'x', 1)"));
+        assert!(!keeps("return server"));
+        // Inside a function the script defines.
+        assert!(!keeps(
+            "local f = function() return server.call('DEL', 'other') end return f()"
+        ));
+        // In a comment or a string, it is not a call.
+        assert!(keeps(
+            "-- server.call('SET','o','1')\nreturn server.call('GET', KEYS[1])"
+        ));
+        assert!(!keeps(
+            "return server.call('GET', KEYS[1]) .. 'a' server.call('SET','o','1')"
+        ));
     }
 }

@@ -1540,8 +1540,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // the size its payload declares, before that is allocated
             // (room for it was made before the command took its key:
             // `sketch::room`).
+            let longest = longest_compressed(stream);
             let (value, no_room) = crate::sketch::room::loading_for_client(ctx, || {
-                crate::snapshot::restore_payload_checked(payload)
+                crate::snapshot::lzf::at_most(longest, || {
+                    crate::snapshot::restore_payload_checked(payload)
+                })
             });
             let value = match value {
                 Ok(v) => v,
@@ -2087,7 +2090,29 @@ pub(crate) fn restore_wanted(ctx: &Ctx) {
         }
     }
     if crate::snapshot::payload_may_hold_sketch(payload) {
-        let _ = crate::snapshot::restore_payload_checked(payload);
+        let _ = crate::snapshot::lzf::at_most(longest_compressed(applying_stream(ctx)), || {
+            crate::snapshot::restore_payload_checked(payload)
+        });
+    }
+}
+
+/// How long a compressed string in a `RESTORE` or `FUNCTION RESTORE`
+/// payload may be once decompressed: as long as a client can write one, from a client; a master's
+/// stream or the AOF (`stream`) is applied as it is.
+pub(crate) fn longest_compressed(stream: bool) -> usize {
+    if stream {
+        usize::MAX
+    } else {
+        crate::snapshot::lzf::CLIENT_MAX_LEN
+    }
+}
+
+#[cfg(test)]
+mod restore_limit_tests {
+    #[test]
+    fn a_client_s_payload_is_held_to_a_client_s_string_length() {
+        assert_eq!(super::longest_compressed(false), 512 << 20);
+        assert_eq!(super::longest_compressed(true), usize::MAX);
     }
 }
 

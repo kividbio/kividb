@@ -10,8 +10,40 @@ Lua: the `lua` and `full` variants.
   `string.dump`, and `load` takes source text only, not bytecode. (Before
   1.1.0, `package`, `require`, `loadfile`, `dofile`, `debug` and
   `string.dump` were reachable, and with them the host.)
+- **`server` is `redis` (since 1.3.1).** Scripts written for Valkey say
+  `server.call`, `server.pcall`, `server.sha1hex`, `server.error_reply`,
+  `server.status_reply`, `server.log` (with `server.LOG_*`),
+  `server.setresp`, `server.set_repl` (with `server.REPL_*`),
+  `server.acl_check_cmd` and, in a library's code, `server.register_function`.
+  All of these are the functions of `redis`: `server` is the same table
+  (`server == redis` is true), in `EVAL`, in a library while it loads and in
+  its functions, in every thread's VM and after `SCRIPT FLUSH` and
+  `FUNCTION FLUSH`; it is read-only as `redis` is, and the errors and the
+  ACL checks are the same. A script or function that names `server` as a
+  local or a parameter of its own (`local server = ...`) has that one. The
+  constants are Redis's: `server.REDIS_VERSION` is what `redis.REDIS_VERSION`
+  is, and Valkey's `server.SERVER_NAME`, `server.VALKEY_VERSION` and
+  `server.VALKEY_VERSION_NUM` are not there (`nil`), because this is not
+  Valkey. `redis.breakpoint` and `redis.debug`, which Valkey has under both
+  names, are not there under either.
+- **The libraries and the globals are read-only (since 1.3.1), as in Redis
+  7 and later.** A script or a function cannot assign to a global or to a
+  field of `string`, `table`, `math`, `os`, `redis` (`server`), `cjson`, `cmsgpack`,
+  `bit` or `struct`, nor change one with `rawset`, `setmetatable`, the
+  `table` functions, `load` or through `getmetatable`: the answer is
+  `Attempt to modify a readonly table`, and nothing is changed. Keep your
+  own helpers in locals or in a table of your own; `local format =
+  string.format` works as ever. Two things differ from Redis, because the
+  read-only tables are made with metatables (Lua 5.4 has none of its own):
+  `next(_G)` and `next(string)` find nothing (`pairs` lists them), and `#`
+  of a library table is 0. `struct` and `bit` are made when a script first
+  uses one: until then `pairs` lists nothing in them.
+- **What a script changes with `collectgarbage` ends with the script (since
+  1.3.1).** `collectgarbage('stop')`, `setpause`, `setstepmul`,
+  `incremental` and `generational` hold until the script ends, and return
+  what Lua 5.4's return.
 - **A command a script runs is checked against the user's ACL**: `redis.call`
-  of a command or key the user may not use fails, as it would if the user
+  (or `server.call`) of a command or key the user may not use fails, as it would if the user
   had sent it.
 - **A script that runs longer than `lua-time-limit`** (default 5000 ms; also
   `busy-reply-threshold`) is not stopped, but every other client is told
@@ -413,9 +445,11 @@ and script), and holds when:
 - every `redis.call(...)` and `redis.pcall(...)` names its command with a
   string literal (`"GET"`, `'del'`), of the commands below, and gives each
   argument that command takes as a key written exactly as `KEYS[1]`,
-  `KEYS[2]`, ...;
-- `redis` is used only for its functions (`redis.call`, `redis.sha1hex`,
-  `redis.log`, ...), never as a value or assigned to;
+  `KEYS[2]`, ...; `server.call(...)` and `server.pcall(...)` are read the
+  same way, and a script that mixes the two is read as one;
+- `redis` and `server` are used only for their functions (`redis.call`,
+  `redis.sha1hex`, `server.log`, ...), never as a value or assigned to
+  (`local s = server` and a local called `server` run alone);
 - `KEYS` is used only as `KEYS[<number>]`, where it is read: never assigned,
   passed on (`unpack(KEYS)`), counted (`#KEYS`), iterated or shadowed;
 - nothing that reaches the globals or functions another way is named:
@@ -590,6 +624,78 @@ on its main thread and leaves the I/O to the others. With 2 threads it is
 ahead of Redis. Suite 63 of `benchmarks/1.3.0`
 keeps these rows.
 
+### Connections of a busy tag
+
+On io_uring each connection is served by one worker thread, the one with the
+fewest connections when it was accepted. Scripts on one hash tag (or one
+key) run one at a time whatever threads their connections are on, so with
+those connections on several threads the tag's values go from one CPU's
+cache to another's, and most replies are handed from the thread that ran the
+script to the connection's own. And which connections will be busy is not known
+when they are accepted: two busy queues can be on one thread while another
+has nothing to do. Scripts that run alone run one at a time all together:
+here they are as the scripts of one tag.
+
+So, with `lua-connection-affinity yes` (the default), a tag whose scripts
+take a tenth of a CPU or more is given a thread. If several connections send
+them, that is the one with the fewest such tags, and the connections move
+there. If one does, as with one BullMQ worker process for each queue, it is
+the thread the connection is on.
+
+And the busy tags are kept spread over the threads: when a thread with two or
+more has little time left (it is busy for three quarters of it or more) and
+another has a good deal less to do, or two busy tags fewer, for half a second,
+one of them goes there with its connections. So eight busy queues end up two
+on each of four threads, wherever their connections were accepted. A tag that
+has gone from one thread to another stays for ten seconds at least, and twice
+as long each time after.
+
+A connection moves when
+
+- its last 64 scripts were all on that tag, took 8 µs or more on average,
+  and it sent little else meanwhile;
+- each read of its socket brought two scripts or more, on average, or
+  scripts that took 45 µs or more together;
+- nothing of it is under way: every request that has arrived has been
+  answered (a part of one that has not goes along); and
+- it is in no transaction, watches no key, has no subscription, is not in
+  `MONITOR`, has `CLIENT TRACKING` off and replies on.
+
+BullMQ sends its scripts so: a worker with some concurrency, or a producer
+that adds many jobs, has many under way on one connection. A connection that
+sends a short script only when the one before it is answered stays where it
+is: one thread would do the reads and writes of all of them one after the
+other, and that takes longer than handing short scripts between threads does.
+So does one that runs scripts of several tags in turn, or scripts shorter than
+8 µs, or mostly plain commands.
+
+A connection that has moved keeps everything else: its id, name, user,
+database, protocol, flags and counters. It moves to another thread once in ten
+seconds at most, and back from it once: when its last 512 scripts were short
+and nearly all sent one at a time (unless it is the only one of its tag), or
+when its tag is left to several threads.
+Connections over TLS do not move. In a build without Lua, and on Tokio
+(`--io-model tokio`), the setting does nothing.
+
+A thread that spends two fifths of its time or more on other connections is
+given no tag. A tag's connections go back to the threads they came from when
+its thread has no time left and several would serve it better: when its
+requests and replies are long to read and to write (11 µs a script or more,
+as those of 30 KB are), or when other connections take every thread. The tag
+is then left alone for ten seconds, and twice as long each time after. When
+other connections come to crowd its thread and another has nothing to do, it
+is given that one.
+
+**What it costs beside plain commands.** Connections of plain commands on the
+same thread as a busy tag wait for its scripts, and connections that were
+accepted while a tag was on one thread are not moved when it leaves. On a
+server that is kept busy by both, plain commands can be a few percent slower
+with it. `lua-connection-affinity no`, in the configuration file, on the
+command line or with `CONFIG SET`, leaves every connection on the thread that
+accepted it: each one that has moved goes back when it has run its next
+script. `INFO stats` counts the moves (`scripts_connections_moved`): where it
+stays 0, the setting changes nothing.
+
 ### What to know
 
 - A script that declares tagged keys and also uses a key outside their
@@ -635,6 +741,7 @@ that a server running its scripts one at a time shows it without
 | `scripts_handed_to_runner` | (alone, and quick) came while another script was running, and was run by the thread running that one, or by the script-runner thread |
 | `scripts_offloaded_to_pool` | (not yet seen to be quick, or seen to be slow) was run on a thread of the blocking pool |
 | `scripts_run_by_turn_holder` | (beside others, on one key or one tag) was queued for its key's turn and run by the thread holding it (see "Scripts on one key") |
+| `scripts_connections_moved` | (not a script: a connection) was moved to the thread that serves its scripts' hash tag, or back (see "Connections of a busy tag") |
 | `scripts_in_alone_runs` | (alone, and quick) took the gate in a run of such scripts, the other commands held back once for the run: counted per take, so a script sent back to wait (a slot handoff, a `MIGRATE` of its key) and run again counts twice |
 
 `scripts_alone_runs` counts the runs: the times the other commands were

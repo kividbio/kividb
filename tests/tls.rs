@@ -69,7 +69,11 @@ struct BlockingTls {
 
 impl Read for BlockingTls {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.rt.block_on(async { self.stream.read(buf).await })
+        self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), self.stream.read(buf))
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+        })
     }
 }
 
@@ -1295,6 +1299,197 @@ fn test_tls_pipelined_commands() {
     for i in 0..5u8 {
         send_cmd(&mut conn, &["GET", &format!("pipe_key_{i}")]);
         assert_eq!(read_resp(&mut conn), value(i));
+    }
+}
+
+/// A large value over TLS comes back whole, to its last byte, alone and in a
+/// pipeline, also to a client that begins to read once the socket has filled.
+#[test]
+fn large_values_over_tls_come_back_whole() {
+    let certs = generate_certs();
+    let plain = free_port();
+    let tls = free_port();
+    start_server_with_tls(plain, tls, &certs);
+
+    let mut conn = make_tls_client(tls, &certs.cert_der);
+    for (key, len) in [("a", 64 * 1024), ("b", 1_000_003), ("c", 12 << 20)] {
+        let value: String = (0..len)
+            .map(|i| char::from(b'a' + (i * 7 / 5 % 26) as u8))
+            .collect();
+        send_cmd(&mut conn, &["SET", key, &value]);
+        conn.flush().unwrap();
+        assert_eq!(read_resp(&mut conn), "OK");
+        for wait in [0, 300] {
+            for _ in 0..3 {
+                send_cmd(&mut conn, &["GET", key]);
+                send_cmd(&mut conn, &["STRLEN", key]);
+            }
+            conn.flush().unwrap();
+            thread::sleep(Duration::from_millis(wait));
+            for _ in 0..3 {
+                assert!(read_resp(&mut conn) == value, "{key} after {wait} ms");
+                assert_eq!(read_resp(&mut conn), len.to_string());
+            }
+        }
+        send_cmd(&mut conn, &["GET", key]);
+        conn.flush().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(read_resp(&mut conn) == value, "{key} alone");
+    }
+}
+
+/// As the next test, of a worker that is busy, which writes the replies of
+/// the requests that are ready together: over TLS too each goes out whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_worker_writes_its_replies_over_tls_whole() {
+    struct Killed(std::process::Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let certs = generate_certs();
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, tls) = (free_port(), free_port());
+    let _server = Killed(
+        std::process::Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .args(["--port", &plain.to_string(), "--bind", "127.0.0.1"])
+            .args(["--io-model", "tokio", "--threads", "1"])
+            .args(["--tls-port", &tls.to_string()])
+            .args(["--tls-cert-file", certs.cert_path.to_str().unwrap()])
+            .args(["--tls-key-file", certs.key_path.to_str().unwrap()])
+            .current_dir(dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to start kividb"),
+    );
+    wait_open(plain);
+    wait_open(tls);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let busy = {
+        let stop = std::sync::Arc::clone(&stop);
+        let mut clients: Vec<TcpStream> = (0..60)
+            .map(|_| TcpStream::connect(("127.0.0.1", plain)).unwrap())
+            .collect();
+        thread::spawn(move || {
+            let mut pong = [0u8; 7];
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for client in &mut clients {
+                    client.write_all(b"PING\r\n").unwrap();
+                }
+                for client in &mut clients {
+                    client.read_exact(&mut pong).unwrap();
+                }
+            }
+        })
+    };
+    let piece = "0123456789abcdef".repeat(3000);
+    let mut conn = make_tls_client(tls, &certs.cert_der);
+    send_cmd(&mut conn, &["SET", "v", &piece]);
+    conn.flush().unwrap();
+    assert_eq!(read_resp(&mut conn), "OK");
+    for n in 1..=130 {
+        let mut mget = vec!["MGET"];
+        mget.resize(n + 1, "v");
+        send_cmd(&mut conn, &mget);
+        conn.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(read_line(&mut conn), format!("*{n}"));
+        for _ in 0..n {
+            assert!(read_resp(&mut conn) == piece, "{n} values");
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    busy.join().unwrap();
+}
+
+/// The end of what is written is not kept back over TLS when it finds no room
+/// in the socket: replies, messages and a replica's stream, of every size up
+/// to past what the socket takes, each to a client that begins to read once
+/// it is full, and that sends nothing meanwhile.
+#[test]
+fn the_end_of_what_is_written_over_tls_is_not_kept_back() {
+    let certs = generate_certs();
+    let plain = free_port();
+    let tls = free_port();
+    start_server_with_tls(plain, tls, &certs);
+    const SIZES: std::ops::RangeInclusive<usize> = 1..=130;
+    let piece = "0123456789abcdef".repeat(3000);
+    let full = || thread::sleep(Duration::from_millis(20));
+
+    let mut conn = make_tls_client(tls, &certs.cert_der);
+    send_cmd(&mut conn, &["SET", "v", &piece]);
+    conn.flush().unwrap();
+    assert_eq!(read_resp(&mut conn), "OK");
+    for n in SIZES {
+        send_cmd(&mut conn, &["RPUSH", "l", &piece]);
+        conn.flush().unwrap();
+        assert_eq!(read_resp(&mut conn), n.to_string());
+        let mut mget = vec!["MGET"];
+        mget.resize(n + 1, "v");
+        for request in [&mget[..], &["LRANGE", "l", "0", "-1"]] {
+            send_cmd(&mut conn, request);
+            conn.flush().unwrap();
+            full();
+            assert_eq!(read_line(&mut conn), format!("*{n}"));
+            for _ in 0..n {
+                assert!(read_resp(&mut conn) == piece, "{n} of {}", request[0]);
+            }
+        }
+    }
+
+    let mut other = make_tls_client(tls, &certs.cert_der);
+    send_cmd(&mut conn, &["SUBSCRIBE", "c"]);
+    conn.flush().unwrap();
+    for want in ["*3", "subscribe", "c", "1"] {
+        let got = if want == "*3" {
+            read_line(&mut conn)
+        } else {
+            read_resp(&mut conn)
+        };
+        assert_eq!(got, want);
+    }
+    for n in SIZES {
+        let message = piece.repeat(n);
+        send_cmd(&mut other, &["PUBLISH", "c", &message]);
+        other.flush().unwrap();
+        assert_eq!(read_resp(&mut other), "1");
+        full();
+        for want in ["*3", "message", "c", &message] {
+            let got = if want == "*3" {
+                read_line(&mut conn)
+            } else {
+                read_resp(&mut conn)
+            };
+            assert!(got == want, "{n} published");
+        }
+    }
+
+    // A replica's stream: a full sync, and then writes. The master's PINGs,
+    // every ten seconds, would bring the rest of one kept back.
+    let mut replica = make_tls_client(tls, &certs.cert_der);
+    send_cmd(&mut replica, &["PSYNC", "?", "-1"]);
+    replica.flush().unwrap();
+    let line = read_line(&mut replica);
+    assert!(line.starts_with("+FULLRESYNC "), "{line}");
+    let len: usize = read_line(&mut replica)[1..].parse().unwrap();
+    replica.read_exact(&mut vec![0; len]).unwrap();
+    for n in 1..=200 {
+        let value = piece.repeat(n) + "the end";
+        send_cmd(&mut other, &["SET", "v", &value]);
+        other.flush().unwrap();
+        assert_eq!(read_resp(&mut other), "OK");
+        full();
+        let asked = std::time::Instant::now();
+        let mut stream = Vec::new();
+        let mut chunk = vec![0; 1 << 16];
+        while !stream.ends_with(b"the end\r\n") {
+            let got = replica.read(&mut chunk).unwrap();
+            stream.extend_from_slice(&chunk[..got]);
+        }
+        assert!(asked.elapsed() < Duration::from_secs(3), "{n}: the stream");
     }
 }
 

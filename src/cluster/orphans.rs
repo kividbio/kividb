@@ -413,6 +413,9 @@ pub(crate) fn check_droppable(cluster: &ClusterState, slots: &[u16]) -> Result<(
                 .into(),
         );
     }
+    if cluster.checking_its_slots() {
+        return Err(super::CHECKING_ITS_SLOTS.into());
+    }
     let deleting = cluster.slot_deletions.running_slots();
     // Peers not heard from since this node started: until a node timeout
     // has passed, nothing marks one that is down as failing.

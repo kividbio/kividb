@@ -182,12 +182,14 @@ pub fn sent_as_it_came(name: &str, cmd: &[&[u8]]) -> bool {
 pub fn propagation_count(ctx: &Ctx<'_>, name: &str, cmd: &[&[u8]], resp: &[u8]) -> usize {
     // What the commands scripts write most with always give, read without
     // building it: `set_feed`, `setex_feed` one command; `expire_feed` one
-    // (a `PEXPIREAT` or a `DEL`) for a call answered 1 and none otherwise.
+    // (a `PEXPIREAT` or a `DEL`) for a call answered 1 and none otherwise;
+    // and `sort_feed`, which copies the list a `SORT` stored.
     match name {
         "SET" | "SETEX" | "PSETEX" => return 1,
         "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
             return usize::from(cmd.len() >= 3 && parse_resp_integer(resp) == Some(1));
         }
+        "SORT" => return sort_feed_count(ctx, cmd),
         _ => {}
     }
     rewritten_for_propagation(ctx, name, cmd, resp)
@@ -237,6 +239,7 @@ fn rewritten_for_propagation(
         }
         // A SET of the result, or DEL/UNLINK; see `cmd_increx`.
         "INCREX" => effects_take(),
+        "SORT" => return sort_feed(ctx, cmd),
         "RESTORE" => restore_feed(ctx, cmd),
         "INCRBYFLOAT" => incrbyfloat_feed(cmd, resp),
         "HINCRBYFLOAT" => hincrbyfloat_feed(cmd, resp),
@@ -249,6 +252,7 @@ fn rewritten_for_propagation(
         // as DELs, then the drop without `DD` (`vector::ft_dropindex`); by a
         // replica to its own AOF too.
         "FT.DROPINDEX" => Vec::new(),
+        "FT.CREATE" => return crate::commands::search::create_as_stored(ctx).map(|cmd| vec![cmd]),
         // Sent by the command itself, as one `DEL` of the keys it deleted
         // (`cluster::delete_moved`): which they are, its reply does not say.
         "MIGRATE" => Vec::new(),
@@ -274,6 +278,52 @@ fn rewritten_for_propagation(
         "BRPOPLPUSH" => blocking_move_feed(cmd, resp, "RPOPLPUSH", 3),
         _ => return None,
     })
+}
+
+/// Where a `SORT ... STORE` run here stores its result. `None` for a `SORT`
+/// sent as it came: one without a `STORE`, and one applied from a master's
+/// stream or an AOF.
+fn sort_destination<'a>(ctx: &Ctx<'_>, cmd: &[&'a [u8]]) -> Option<&'a [u8]> {
+    if ctx.apply_replication {
+        return None;
+    }
+    let stored = crate::keyspec::key_positions("SORT", cmd).iter().nth(1)?;
+    cmd.get(stored).copied()
+}
+
+/// A `SORT ... STORE` as the list it stored: its destination deleted, and
+/// the elements pushed, in order, by one `RPUSH`; the deletion alone when
+/// it stored nothing. The two are one step to replicas and the AOF
+/// (`replication::replicate_feeds`).
+///
+/// Read from the destination, which the command still holds the order of
+/// writes of.
+fn sort_feed(ctx: &Ctx<'_>, cmd: &[&[u8]]) -> Option<Vec<Vec<Vec<u8>>>> {
+    let dst = sort_destination(ctx, cmd)?;
+    let mut feeds = vec![vec![b"DEL".to_vec(), dst.to_vec()]];
+    let shard = crate::store::get_shard(&ctx.store[*ctx.selected_db], dst);
+    if let Some(crate::store::ValueRef::List(list)) = read_lock!(shard).peek(dst) {
+        let list = list.read();
+        let mut push = Vec::with_capacity(list.len() + 2);
+        push.extend([b"RPUSH".to_vec(), dst.to_vec()]);
+        push.extend(list.iter().map(|element| element.to_vec()));
+        feeds.push(push);
+    }
+    Some(feeds)
+}
+
+/// How many commands [`sort_feed`] gives, or 1 for a `SORT` sent as it came,
+/// with nothing copied.
+fn sort_feed_count(ctx: &Ctx<'_>, cmd: &[&[u8]]) -> usize {
+    let Some(dst) = sort_destination(ctx, cmd) else {
+        return usize::from(!cmd.is_empty());
+    };
+    let shard = crate::store::get_shard(&ctx.store[*ctx.selected_db], dst);
+    let stored = matches!(
+        read_lock!(shard).peek(dst),
+        Some(crate::store::ValueRef::List(_))
+    );
+    1 + usize::from(stored)
 }
 
 /// Replace an auto-generated `XADD` ID (`*`, or `ms-*`) with the concrete ID the
@@ -1485,8 +1535,8 @@ mod tests {
         });
     }
 
-    /// `propagation_count` (which knows SET, SETEX, PSETEX and the EXPIRE
-    /// family without building their feeds, #901) gives what
+    /// `propagation_count` (which knows SET, SETEX, PSETEX, the EXPIRE family
+    /// and SORT without building their feeds, #901) gives what
     /// `commands_for_propagation` builds, for every reply, arity, case and
     /// option of those commands.
     #[test]
@@ -1578,7 +1628,30 @@ v
 ", b"-ERR x
 ",
         ];
+        for sort in [
+            &["SORT"][..],
+            &["SORT", "l"],
+            &["SORT", "l", "STORE"],
+            &["SORT", "l", "STORE", "l"],
+            &["SORT", "l", "BY", "nosort", "STORE", "stored"],
+            &["SORT", "l", "BY", "w_*", "STORE", "nothing"],
+            &["SORT", "l", "GET", "STORE", "LIMIT", "0", "STORE"],
+        ] {
+            commands.push(sort.iter().map(|arg| arg.to_string()).collect());
+        }
         with_ctx(|ctx| {
+            for key in ["l", "stored"] {
+                let list: crate::types::ListValues = [&b"b"[..], b"a"].into_iter().collect();
+                crate::store::get_shard(&ctx.store[0], key.as_bytes())
+                    .write()
+                    .insert_expiring(
+                        key.as_bytes(),
+                        crate::types::KiviDBValue::List(std::sync::Arc::new(
+                            parking_lot::RwLock::new(list),
+                        )),
+                        None,
+                    );
+            }
             for c in &commands {
                 let parts: Vec<&[u8]> = c.iter().map(|s| s.as_bytes()).collect();
                 for resp in replies {

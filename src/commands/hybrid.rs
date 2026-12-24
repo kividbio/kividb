@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use ahash::AHashMap;
 
-use crate::commands::aggregate_pipeline::Row;
+use crate::commands::aggregate_pipeline::{Row, number_value};
 use crate::commands::ctx::Ctx;
 use crate::resp::write::{
     resp_array, resp_bulk, resp_bulk_str, resp_double_resp3, resp_error, resp_integer, resp_map_for,
@@ -505,38 +505,6 @@ fn similarity(metric: &DistanceMetric, distance: f64) -> f64 {
     }
 }
 
-/// A score as Redis writes it in a row: `%.12g`.
-fn score_text(value: f64) -> String {
-    if value == 0.0 {
-        return "0".to_string();
-    }
-    if !value.is_finite() {
-        return if value.is_nan() {
-            "nan".to_string()
-        } else if value > 0.0 {
-            "inf".to_string()
-        } else {
-            "-inf".to_string()
-        };
-    }
-    let scientific = format!("{value:.11e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let trim = |s: &str| -> String {
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        } else {
-            s.to_string()
-        }
-    };
-    if !(-4..12).contains(&exponent) {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
-    } else {
-        trim(&format!("{:.*}", (11 - exponent) as usize, value))
-    }
-}
-
 /// Best first; a tie by key, so a reply is the same each time.
 fn rank(list: &mut [(String, f64)], higher_first: bool) {
     list.sort_unstable_by(|a, b| {
@@ -872,6 +840,18 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
     let json = matches!(def.on, crate::vector::IndexOn::Json);
     let load_all = q.tail.windows(2).any(|w| is(&w[0], "LOAD") && w[1] == b"*");
     let db = &ctx.store[*ctx.selected_db];
+    let numeric: ahash::AHashSet<String> = def
+        .fields
+        .iter()
+        .filter(|f| matches!(f.field_type, crate::vector::FieldType::Numeric))
+        .map(|f| {
+            if json {
+                f.attribute().to_string()
+            } else {
+                f.name.clone()
+            }
+        })
+        .collect();
     let mut rows: Vec<Row> = Vec::with_capacity(fused.len());
     for (key, score) in fused {
         let mut row: Row = AHashMap::new();
@@ -892,10 +872,17 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
                         Some(f) => f.attribute().to_string(),
                         None => name.to_string(),
                     };
-                    row.insert(
-                        shown,
-                        crate::commands::aggregate_pipeline::escaped(value).into_owned(),
-                    );
+                    // A NUMERIC field's value is a number in the row, as in
+                    // `FT.AGGREGATE`'s.
+                    let number = numeric
+                        .contains(&shown)
+                        .then(|| value.trim().parse::<f64>().ok())
+                        .flatten();
+                    let value = match number {
+                        Some(x) => number_value(x),
+                        None => crate::commands::aggregate_pipeline::escaped(value).into_owned(),
+                    };
+                    row.insert(shown, value);
                 }
                 if load_all && let Some(doc) = doc {
                     row.insert("$".to_string(), doc.to_string());
@@ -903,15 +890,15 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
             });
         }
         if let (Some(name), Some(s)) = (&q.text_yield, text_of.get(key.as_str())) {
-            row.insert(name.clone(), score_text(*s));
+            row.insert(name.clone(), number_value(*s));
         }
         if let (Some(name), Some(s)) = (&q.vsim_yield, vsim_of.get(key.as_str())) {
-            row.insert(name.clone(), score_text(*s));
+            row.insert(name.clone(), number_value(*s));
         }
         if let Some(name) = &q.hybrid_yield {
-            row.insert(name.clone(), score_text(score));
+            row.insert(name.clone(), number_value(score));
         }
-        row.insert("__score".to_string(), score_text(score));
+        row.insert("__score".to_string(), number_value(score));
         row.insert(
             "__key".to_string(),
             crate::commands::aggregate_pipeline::escaped(&key).into_owned(),
@@ -925,6 +912,9 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
         let tail: Vec<&[u8]> = q.tail.iter().map(Vec::as_slice).collect();
         let (after, cut) =
             crate::commands::aggregate_pipeline::run_within(rows, &tail, 0, deadline);
+        if let Some(e) = crate::commands::aggregate_pipeline::refused() {
+            return Err(e.to_string());
+        }
         rows = after;
         tail_cut = cut;
     }
@@ -1095,6 +1085,7 @@ fn row_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::aggregate_pipeline::redis_number_text as number_text;
 
     fn args(words: &[&str]) -> Vec<Vec<u8>> {
         words.iter().map(|w| w.as_bytes().to_vec()).collect()
@@ -1567,13 +1558,13 @@ mod tests {
 
     #[test]
     fn scores_are_written_as_redis_writes_them() {
-        assert_eq!(score_text(0.032266458496023), "0.032266458496");
-        assert_eq!(score_text(2.0682214534039685), "2.0682214534");
-        assert_eq!(score_text(1.0), "1");
-        assert_eq!(score_text(0.0), "0");
-        assert_eq!(score_text(2.0 / 3.0), "0.666666666667");
-        assert_eq!(score_text(0.1), "0.1");
-        assert_eq!(score_text(1.5e-7), "1.5e-07");
+        assert_eq!(number_text(0.032266458496023), "0.032266458496");
+        assert_eq!(number_text(2.0682214534039685), "2.0682214534");
+        assert_eq!(number_text(1.0), "1");
+        assert_eq!(number_text(0.0), "0");
+        assert_eq!(number_text(2.0 / 3.0), "0.666666666667");
+        assert_eq!(number_text(0.1), "0.1");
+        assert_eq!(number_text(1.5e-7), "1.5e-07");
     }
 
     #[test]

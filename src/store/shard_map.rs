@@ -95,7 +95,7 @@ impl<'a> StrRef<'a> {
 
     /// The `SharedBytes` the bytes are in, when they are not in the entry.
     #[inline]
-    pub(super) fn shared(self) -> Option<&'a SharedBytes> {
+    pub(crate) fn shared(self) -> Option<&'a SharedBytes> {
         match self.0 {
             Bytes::Inline(_) => None,
             Bytes::Shared(shared) => Some(shared),
@@ -721,6 +721,13 @@ impl ShardMap {
     #[inline(always)]
     fn id(&self) -> u64 {
         self as *const Self as usize as u64
+    }
+
+    /// Ask for the lines a look at `key` reads, for one about to be made.
+    #[inline(always)]
+    pub fn ask_for(&self, key: &[u8]) {
+        let hash = self.hash_of(key);
+        let _ = self.table.find(hash, |s| s.may_be(hash));
     }
 
     /// `key`'s value: a use of the key (see the module).

@@ -432,7 +432,12 @@ fn script_key_refusal(ctx: &Ctx, name: &str) -> Option<Vec<u8>> {
     let mut slots = keys
         .iter()
         .map(|pos| crate::cluster::slot::key_hash_slot(ctx.cmd[pos]));
-    let first = slots.next()?;
+    let Some(first) = slots.next() else {
+        // A write that names no key: see `routing::route_named`.
+        return (ctx.cluster.checking_its_slots()
+            && replication::is_denied_on_readonly_replica(name, &ctx.cmd))
+        .then(|| script_route_refusal(&crate::cluster::routing::RouteDecision::ClusterDown));
+    };
     if slots.any(|slot| slot != first) {
         return Some(resp_error(
             "ERR Script attempted to access keys that do not hash to the same slot",
@@ -3891,11 +3896,9 @@ fn side_effects(ctx: &Ctx, name: &str, result: &[u8], writes_operation: bool) {
             // except for a write the hub alone reads that goes out as it came:
             // encoded from `ctx.cmd` itself (`write_as_it_came`, #894).
             if !replication::write_as_it_came(ctx, name, &ctx.cmd) {
-                for parts in
-                    replication::script_feed::commands_for_propagation(ctx, name, &ctx.cmd, result)
-                {
-                    replication::replicate_one_write(ctx, &parts);
-                }
+                let feeds =
+                    replication::script_feed::commands_for_propagation(ctx, name, &ctx.cmd, result);
+                replication::replicate_feeds(ctx, name, &feeds);
             }
         }
 

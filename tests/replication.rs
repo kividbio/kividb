@@ -3760,10 +3760,27 @@ fn syncs_after_empty_lines(before_reply: bool) {
         ..replica_of(master.port)
     });
     let mut c = Conn::connect(node);
+    // While the node puts the payload in place it answers `LOADING`, which
+    // it may begin to between two commands.
     wait_until("the full sync", Duration::from_secs(20), || {
-        c.cmds(&["DBSIZE"]).as_int() == 1
+        match c.cmds(&["GET", "k"]) {
+            RespValue::Error(e) if e.starts_with("LOADING") => false,
+            RespValue::Nil => false,
+            value => {
+                assert_eq!(value.as_str(), "v");
+                true
+            }
+        }
     });
-    assert_eq!(c.cmds(&["GET", "k"]).as_str(), "v");
+    wait_until("the dataset", Duration::from_secs(20), || {
+        match c.cmds(&["DBSIZE"]) {
+            RespValue::Error(e) if e.starts_with("LOADING") => false,
+            keys => {
+                assert_eq!(keys.as_int(), 1);
+                true
+            }
+        }
+    });
     assert_eq!(master.psyncs.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
