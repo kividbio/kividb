@@ -82,10 +82,16 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Pool {
     queue: parking_lot::Mutex<Queue>,
     ready: parking_lot::Condvar,
+    /// Its threads' name, and the most it starts.
+    name: &'static str,
+    most: usize,
 }
 
 struct Queue {
-    jobs: VecDeque<Job>,
+    /// By kind: work a command sent here ([`SEARCH`], the only one on
+    /// [`pool`]), and links of vectors ([`LINK`]).
+    jobs: [VecDeque<Job>; 2],
+    shares: Shares,
     /// Threads started, and of them those waiting for a job.
     threads: usize,
     idle: usize,
@@ -100,28 +106,134 @@ fn max_threads() -> usize {
 
 fn pool() -> &'static Pool {
     static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| Pool {
-        queue: parking_lot::Mutex::new(Queue {
-            jobs: VecDeque::new(),
-            threads: 0,
-            idle: 0,
-        }),
-        ready: parking_lot::Condvar::new(),
-    })
+    POOL.get_or_init(|| Pool::new("kividb-long", max_threads()))
+}
+
+/// The threads KNN searches and links go to while both keep the workers busy
+/// (`vector::beside`): as many as there are workers, so that the searches
+/// take no more CPUs than `--threads` gives them on the workers. Apart from
+/// [`pool`], whose jobs do not wait behind searches.
+fn search_pool() -> &'static Pool {
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Pool::new("kividb-search", crate::vector::beside::workers()))
+}
+
+/// Of a thread's time, in hundredths, what links get while searches wait
+/// ([`Shares`]): a third. On 4 threads at 1,536 dimensions, where a link takes
+/// 2 ms, that is some 600 writes a second beside any number of searches; with
+/// a quarter, a writer that asks for 500 falls short beside searches of 6 ms.
+/// It does not depend on whether writers wait for room: a share that shrank
+/// when they do would keep them waiting, so that a writer that asked for a
+/// little more got much less.
+const LINKS_SHARE: i64 = 33;
+/// How far one kind may fall behind the other in time given, in ns of
+/// [`Shares`]' reckoning, and still be made up for: what it did not ask for
+/// while it had nothing queued is not kept for it beyond this.
+const KEPT: i64 = 20_000_000;
+/// How far ahead links made by the writes themselves can put the links:
+/// past this, one of the pool's runs again.
+const MOST_AHEAD: i64 = 4 * KEPT;
+
+/// How links and searches share a pool's threads: by the time they take, not
+/// by how many there are, for a link may take many times as long as a search,
+/// or less. Each kind has the time it was given, divided by its share, and
+/// where both wait the one with less of it runs. So while searches wait, links
+/// have [`LINKS_SHARE`] of the time, on one thread as on many; where only one
+/// kind waits, it has all of it; and neither waits for ever, since the
+/// other's figure goes up with each of its jobs.
+#[derive(Default)]
+struct Shares {
+    /// The time given, divided by the share, of searches and of links.
+    given: [i64; 2],
+    /// What one took on average: charged when it starts, and put right when
+    /// it ends, so that the other threads see it meanwhile.
+    average: [i64; 2],
+}
+
+const SEARCH: usize = 0;
+const LINK: usize = 1;
+
+impl Shares {
+    fn weighed(kind: usize, ns: i64) -> i64 {
+        ns * 100 / [100 - LINKS_SHARE, LINKS_SHARE][kind]
+    }
+
+    /// The first of `kind` is queued, where none waited.
+    fn back(&mut self, kind: usize) {
+        self.given[kind] = self.given[kind].max(self.given[1 - kind] - KEPT);
+    }
+
+    /// Which kind runs next, both waiting.
+    fn next(&self) -> usize {
+        usize::from(self.given[LINK] < self.given[SEARCH])
+    }
+
+    /// One of `kind` starts: what it is charged.
+    fn start(&mut self, kind: usize) -> i64 {
+        let charged = self.average[kind];
+        self.given[kind] += Self::weighed(kind, charged);
+        charged
+    }
+
+    /// It ended, after `took` ns.
+    fn end(&mut self, kind: usize, charged: i64, took: i64) {
+        self.given[kind] += Self::weighed(kind, took - charged);
+        self.average[kind] += (took - self.average[kind]) / 8;
+    }
+
+    /// A write linked its own vector, in `took` ns of its worker's time.
+    fn linked_in_a_write(&mut self, took: i64) {
+        self.given[LINK] = (self.given[LINK] + Self::weighed(LINK, took))
+            .min(self.given[SEARCH] + MOST_AHEAD)
+            .max(self.given[LINK]);
+    }
+}
+
+impl Queue {
+    /// The next job to run, its kind, and what it is charged.
+    fn next(&mut self) -> Option<(Job, usize, i64)> {
+        let kind = match (self.jobs[SEARCH].is_empty(), self.jobs[LINK].is_empty()) {
+            (false, false) => self.shares.next(),
+            (true, _) => LINK,
+            (_, true) => SEARCH,
+        };
+        let job = self.jobs[kind].pop_front()?;
+        let charged = self.shares.start(kind);
+        Some((job, kind, charged))
+    }
 }
 
 impl Pool {
-    fn submit(&'static self, job: Job) {
+    fn new(name: &'static str, most: usize) -> Self {
+        Pool {
+            queue: parking_lot::Mutex::new(Queue {
+                jobs: [VecDeque::new(), VecDeque::new()],
+                shares: Shares::default(),
+                threads: 0,
+                idle: 0,
+            }),
+            ready: parking_lot::Condvar::new(),
+            name,
+            most,
+        }
+    }
+
+    fn submit(&'static self, job: Job, kind: usize) {
         let mut queue = self.queue.lock();
-        queue.jobs.push_back(job);
-        if queue.idle > 0 {
+        if queue.jobs[kind].is_empty() {
+            queue.shares.back(kind);
+        }
+        queue.jobs[kind].push_back(job);
+        // An idle thread for each job: one woken for a job before this is
+        // counted as idle until it runs.
+        if queue.idle >= queue.jobs[SEARCH].len() + queue.jobs[LINK].len() {
             drop(queue);
             self.ready.notify_one();
             return;
         }
-        if queue.threads < max_threads() {
+        if queue.threads < self.most {
             let started = std::thread::Builder::new()
-                .name("kividb-long".into())
+                .name(self.name.into())
                 .spawn_released(move || self.work());
             match started {
                 Ok(_) => queue.threads += 1,
@@ -132,7 +244,7 @@ impl Pool {
                 // None: it runs here, as it would have without the pool.
                 Err(e) => {
                     crate::log_warn!("could not start a thread for long commands: {e}");
-                    let job = queue.jobs.pop_back().expect("pushed above");
+                    let job = queue.jobs[kind].pop_back().expect("pushed above");
                     drop(queue);
                     job();
                 }
@@ -143,13 +255,16 @@ impl Pool {
     fn work(&self) {
         let mut queue = self.queue.lock();
         loop {
-            match queue.jobs.pop_front() {
-                Some(job) => {
+            match queue.next() {
+                Some((job, kind, charged)) => {
                     drop(queue);
+                    let started = std::time::Instant::now();
                     // A panic is the command's, and its connection is told
                     // (the reply's sender is dropped): the thread goes on.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    let took = started.elapsed().as_nanos() as i64;
                     queue = self.queue.lock();
+                    queue.shares.end(kind, charged, took);
                 }
                 None => {
                     queue.idle += 1;
@@ -166,11 +281,157 @@ impl Pool {
 pub fn spawn<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> tokio::sync::oneshot::Receiver<R> {
+    spawn_on(pool(), f)
+}
+
+fn spawn_on<R: Send + 'static>(
+    pool: &'static Pool,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<R> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    pool().submit(Box::new(move || {
-        let _ = tx.send(f());
-    }));
+    pool.submit(
+        Box::new(move || {
+            let _ = tx.send(f());
+        }),
+        SEARCH,
+    );
     rx
+}
+
+/// Run `link`, of a vector that waits in its graph's backlog, on the threads
+/// searches run on meanwhile (`vector::beside`), in the links' share of their
+/// time ([`Shares`]).
+pub(crate) fn link_beside_searches(link: impl FnOnce() + Send + 'static) {
+    search_pool().submit(Box::new(link), LINK);
+}
+
+/// Run `link` here, in a write that can neither leave its vector to
+/// [`link_beside_searches`] nor wait for room: its time comes off the links'
+/// share.
+pub(crate) fn link_in_a_write(link: impl FnOnce()) {
+    let started = std::time::Instant::now();
+    link();
+    let took = started.elapsed().as_nanos() as i64;
+    search_pool().queue.lock().shares.linked_in_a_write(took);
+}
+
+/// Whether a command left what [`beside`] waits for.
+pub(crate) fn is_beside(offload: &Offload) -> bool {
+    matches!(offload, Offload::Search(_) | Offload::Room(_))
+}
+
+/// Wait for what a command beside searches left: the reply of a search run
+/// elsewhere, with `env` and `at` as [`run_search`] takes them, or room in a
+/// graph's backlog, for a write whose reply is `response`.
+pub(crate) async fn beside(
+    offload: Offload,
+    env: impl FnOnce() -> ClientExecEnv,
+    at: (usize, bool, u8),
+    response: Vec<u8>,
+) -> Vec<u8> {
+    match offload {
+        Offload::Search(cmd) => run_search(cmd, env(), at).await,
+        Offload::Room(room) => {
+            room.wait().await;
+            response
+        }
+        _ => response,
+    }
+}
+
+/// Run a search that left its worker ([`Offload::Search`]) with its
+/// connection's `env`, database, `aof_enabled` and protocol: its reply.
+pub(crate) async fn run_search(
+    cmd: Vec<Vec<u8>>,
+    env: ClientExecEnv,
+    (db, aof_enabled, resp): (usize, bool, u8),
+) -> Vec<u8> {
+    spawn_on(search_pool(), move || {
+        crate::command_gate::after_takers(Duration::from_millis(50));
+        env.run_sent_here(cmd, db, aof_enabled, resp)
+    })
+    .await
+    .unwrap_or_else(|_| crate::resp::write::resp_error("ERR the command could not be run"))
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    /// What links had of the time, in hundredths, on `threads` threads with
+    /// both kinds always waiting, a search taking `search` ns and a link
+    /// `link`.
+    fn links_had(threads: usize, search: i64, link: i64) -> i64 {
+        let mut shares = Shares::default();
+        // Each thread's job: when it ends, its kind, and what it was charged.
+        let mut running: Vec<(i64, usize, i64)> = Vec::new();
+        let mut had = [0i64; 2];
+        let mut now = 0;
+        while had[SEARCH] + had[LINK] < 5_000 * (search + link) {
+            while running.len() < threads {
+                let kind = shares.next();
+                let took = [search, link][kind];
+                running.push((now + took, kind, shares.start(kind)));
+                had[kind] += took;
+            }
+            let first = (0..threads).min_by_key(|&n| running[n].0).unwrap();
+            let (ended, kind, charged) = running.swap_remove(first);
+            now = ended;
+            shares.end(kind, charged, [search, link][kind]);
+        }
+        had[LINK] * 100 / (had[SEARCH] + had[LINK])
+    }
+
+    #[test]
+    fn links_have_their_share_of_the_time_whatever_one_takes() {
+        for threads in [1, 2, 4, 16] {
+            for (search, link) in [
+                (600_000, 2_000_000),
+                (6_000_000, 2_000_000),
+                (100_000, 10_000_000),
+                (10_000_000, 20_000),
+            ] {
+                let had = links_had(threads, search, link);
+                assert!(
+                    (LINKS_SHARE - 3..=LINKS_SHARE + 3).contains(&had),
+                    "{threads} threads, search {search}, link {link}: links had {had}%"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn time_not_asked_for_is_not_saved_up() {
+        let mut shares = Shares::default();
+        // Ten seconds of searches alone.
+        for _ in 0..10_000 {
+            let charged = shares.start(SEARCH);
+            shares.end(SEARCH, charged, 1_000_000);
+        }
+        shares.back(LINK);
+        let mut links = 0;
+        while shares.next() == LINK {
+            let charged = shares.start(LINK);
+            shares.end(LINK, charged, 1_000_000);
+            links += 1;
+        }
+        assert!((1..=10).contains(&links), "{links} links before a search");
+    }
+
+    #[test]
+    fn links_go_on_beside_writes_that_link_their_own() {
+        let mut shares = Shares::default();
+        for _ in 0..1_000 {
+            shares.linked_in_a_write(10_000_000);
+        }
+        let mut searches = 0;
+        while shares.next() == SEARCH {
+            let charged = shares.start(SEARCH);
+            shares.end(SEARCH, charged, 1_000_000);
+            searches += 1;
+        }
+        assert!((1..=100).contains(&searches), "{searches} before a link");
+    }
 }
 
 // ── What a command hands its connection ────────────────────────────────────
@@ -185,8 +446,28 @@ pub enum Offload {
     /// takeover waits up to seconds for the AOF and the replicas), and is not
     /// to hold up a thread of the pool, which other commands' work shares.
     RerunAlone(Vec<Vec<u8>>),
+    /// [`Self::Rerun`] of a KNN search, on the threads kept for searches
+    /// beside writes ([`search_elsewhere`]).
+    Search(Vec<Vec<u8>>),
+    /// The write has run: its reply waits until the graph's backlog, which it
+    /// found with enough in it, has room (`vector::backlog`).
+    Room(crate::vector::backlog::Room),
     /// Free these values on the pool: the reply is the command's own.
     Free(Freeing),
+    /// The command has run, and its reply is what comes here once other nodes
+    /// have answered (`cluster::ddl::spread`).
+    Answer(tokio::sync::oneshot::Receiver<Vec<u8>>),
+    /// Not work for another thread: a `GET` has run, and its connection
+    /// writes this value after its reply (`big_reply`), having taken it with
+    /// `BlockingWait::take_value`.
+    Value(crate::types::SharedBytes),
+}
+
+impl Offload {
+    /// Whether the command is to be run again elsewhere: it has not run here.
+    pub fn runs_again(&self) -> bool {
+        matches!(self, Self::Rerun(_) | Self::RerunAlone(_) | Self::Search(_))
+    }
 }
 
 /// Values a write let go of, to be freed before its reply.
@@ -230,18 +511,28 @@ impl Freeing {
 /// On the Tokio I/O model, what a command left for its connection: values
 /// to free, freed here as long work (`helpers::long_work`), and the time
 /// that took counted with the command ([`count_freed`]). A command is sent
-/// to be run again only from an io_uring worker ([`run_elsewhere`]); should
-/// one come here, it is told it could not be run.
-pub fn finish_on_tokio(offload: Offload, response: &mut Vec<u8>) {
+/// to be run again only from an io_uring worker ([`run_elsewhere`]), but for
+/// a search ([`search_elsewhere`]), which its connection waits for itself
+/// ([`beside`]); should one come here, it is told it could not be run.
+///
+/// `response` is the command's reply; the reply to send is returned.
+pub async fn finish_on_tokio(offload: Offload, response: Vec<u8>) -> Vec<u8> {
+    let could_not = || crate::resp::write::resp_error("ERR the command could not be run");
     match offload {
         Offload::Free(freeing) => {
             let started = std::time::Instant::now();
             freeing.free_here();
             count_freed(started.elapsed());
+            response
         }
-        Offload::Rerun(_) | Offload::RerunAlone(_) => {
+        Offload::Answer(answer) => answer.await.unwrap_or_else(|_| could_not()),
+        Offload::Rerun(_)
+        | Offload::RerunAlone(_)
+        | Offload::Search(_)
+        | Offload::Room(_)
+        | Offload::Value(_) => {
             debug_assert!(false, "a command sent to be run again on Tokio");
-            *response = crate::resp::write::resp_error("ERR the command could not be run");
+            could_not()
         }
     }
 }
@@ -305,6 +596,29 @@ pub fn run_alone_elsewhere(blocking: &mut Option<&mut BlockingCtl>, cmd: &[&[u8]
     let cmd = cmd.iter().map(|arg| arg.to_vec()).collect();
     slot.parked = Some(crate::commands::blocking::BlockingWait::offload(
         Offload::RerunAlone(cmd),
+    ));
+    true
+}
+
+/// For a KNN search that is to leave its thread to the writes beside it
+/// (`vector::beside`): whether it stops here, to be run again on the threads
+/// kept for that ([`Offload::Search`]), as [`run_elsewhere`] has a command
+/// run again on the pool, and on either I/O model.
+#[cold]
+#[inline(never)]
+pub fn search_elsewhere(blocking: &mut Option<&mut BlockingCtl>, cmd: &[&[u8]]) -> bool {
+    let Some(slot) = blocking
+        .as_mut()
+        .filter(|slot| slot.awaitable && slot.parked.is_none())
+    else {
+        return false;
+    };
+    if crate::command_gate::alone_on_this_thread() {
+        return false;
+    }
+    let cmd = cmd.iter().map(|arg| arg.to_vec()).collect();
+    slot.parked = Some(crate::commands::blocking::BlockingWait::offload(
+        Offload::Search(cmd),
     ));
     true
 }

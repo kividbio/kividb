@@ -943,6 +943,40 @@ pub fn long_work<R>(units: usize, f: impl FnOnce() -> R) -> R {
 pub const RUNTIME_THREAD_KEEP_ALIVE: std::time::Duration =
     std::time::Duration::from_secs(6 * 60 * 60);
 
+/// Have the Tokio runtime being built, of `workers` workers, serve the
+/// connections that are ready in turn.
+///
+/// A worker's queue has 256 places, and what does not fit goes to a queue
+/// all workers share, which by default a busy one takes from about once in
+/// 30 polls. With 500 busy connections to one worker 300 of them wait there,
+/// some 65 ms each, while the other 200 are served every 1.5 ms.
+///
+/// One worker takes no more ready connections from the kernel at a time than
+/// its queue holds: the kernel keeps the others in the order they became
+/// ready. 64 at a time always fit, each connection polled twice a turn (once
+/// for its requests, once for their replies) and 256 polls or an empty queue
+/// between two looks at the sockets.
+///
+/// Several workers look at the sockets one at a time, and one that took few
+/// connections would have the others wait for it. They take as many as
+/// there are, and look in the shared queue first, where the longest wait is.
+/// Nor do they group their replies ([`crate::server::worker_sleeps`]): a
+/// connection that waits to write is one that another worker may take over.
+pub fn serve_in_turn(
+    runtime: &mut tokio::runtime::Builder,
+    workers: usize,
+) -> &mut tokio::runtime::Builder {
+    if workers == 1 {
+        runtime
+            .max_io_events_per_tick(64)
+            .event_interval(256)
+            .on_thread_start(crate::server::works_alone)
+            .on_thread_park(crate::server::worker_sleeps)
+    } else {
+        runtime.global_queue_interval(1)
+    }
+}
+
 /// How many keys database `db` holds, expired ones not yet removed included:
 /// `DBSIZE`. A shard's lock at a time.
 pub fn db_len(db: &crate::store::Db) -> usize {
@@ -1464,7 +1498,7 @@ pub fn prefetched<I: Iterator>(
 
 /// Ask for the cache line at `at`. A hint: nothing is read.
 #[inline(always)]
-fn prefetch_line(at: *const u8) {
+pub fn prefetch_line(at: *const u8) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     // SAFETY: a prefetch reads nothing and faults on nothing.
     unsafe {

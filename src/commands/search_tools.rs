@@ -1063,12 +1063,14 @@ pub(crate) fn ft_profile(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let started = Instant::now();
     // The search inside keeps the Redis shape, unless it is the valkey one.
     let profiling = (!valkey).then(crate::commands::search::Profiling::start);
+    let profiled = crate::cluster::search::Profiled::of(&saved);
     let reply = match kind.as_str() {
         "SEARCH" => crate::commands::search::ft_search(ctx),
         "AGGREGATE" => crate::commands::vector::ft_aggregate(ctx),
         _ => crate::commands::hybrid::ft_hybrid(ctx),
     };
     drop(profiling);
+    drop(profiled);
     let total = started.elapsed();
     ctx.cmd = saved;
     let reply = reply?;

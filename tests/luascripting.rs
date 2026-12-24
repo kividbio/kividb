@@ -4466,3 +4466,587 @@ fn test_script_numkeys_uses_redis_integer_form() {
         }
     }
 }
+
+// ── Read-only library tables and globals ─────────────────────────────────────
+
+const READ_ONLY: &str = "Attempt to modify a readonly table";
+
+/// Ways a script might try to change a library table, a global or a
+/// metatable of the server's, as statements, and what each is answered.
+const WRITES_TO_WHAT_SCRIPTS_SHARE: &[(&str, &str)] = &[
+    ("string.format = function() return 'x' end", READ_ONLY),
+    ("string.format = nil", READ_ONLY),
+    ("string.added = 1", READ_ONLY),
+    ("table.insert = nil", READ_ONLY),
+    ("math.floor = nil", READ_ONLY),
+    ("os.clock = nil", READ_ONLY),
+    ("redis.call = nil", READ_ONLY),
+    ("redis.added = 1", READ_ONLY),
+    ("cjson.encode = nil", READ_ONLY),
+    ("cmsgpack.pack = nil", READ_ONLY),
+    ("bit.band = nil", READ_ONLY),
+    ("struct.pack = nil", READ_ONLY),
+    ("local s = string s.format = nil", READ_ONLY),
+    ("for k in pairs(string) do string[k] = nil end", READ_ONLY),
+    ("tostring = nil", READ_ONLY),
+    ("string = nil", READ_ONLY),
+    ("redis = nil", READ_ONLY),
+    ("added = 1", READ_ONLY),
+    ("_G.tostring = nil", READ_ONLY),
+    ("_G.added = 1", READ_ONLY),
+    ("_ENV.tostring = nil", READ_ONLY),
+    ("rawset(_G, 'tostring', nil)", READ_ONLY),
+    ("rawset(_ENV, 'tostring', nil)", READ_ONLY),
+    ("rawset(string, 'format', nil)", READ_ONLY),
+    ("rawset(redis, 'call', nil)", READ_ONLY),
+    ("rawset(getmetatable(''), '__index', nil)", READ_ONLY),
+    ("table.insert(string, 1)", READ_ONLY),
+    ("setmetatable(string, {})", READ_ONLY),
+    ("setmetatable(_G, {})", READ_ONLY),
+    ("setmetatable(_ENV, nil)", READ_ONLY),
+    ("setmetatable(getmetatable(''), {})", READ_ONLY),
+    ("getmetatable('').__index = nil", READ_ONLY),
+    ("getmetatable('').__index.format = nil", READ_ONLY),
+    // A library has no metatable that a script can see.
+    (
+        "getmetatable(string).__index.format = nil",
+        "attempt to index a nil value",
+    ),
+    (
+        "getmetatable(redis).__index.call = nil",
+        "attempt to index a nil value",
+    ),
+    (
+        "rawset(getmetatable(string), '__index', nil)",
+        "table expected",
+    ),
+    ("getmetatable(_G).__index = nil", READ_ONLY),
+    (
+        "getmetatable(_G).__index.tostring = nil",
+        "attempt to index a function value",
+    ),
+    ("getmetatable(_G).__newindex = nil", READ_ONLY),
+    (
+        "getmetatable(getmetatable(_G)).__newindex = nil",
+        "attempt to index a nil value",
+    ),
+    ("load('tostring = nil')()", READ_ONLY),
+    ("load('string.format = nil')()", READ_ONLY),
+    // The metatable of cjson's decoded arrays, by name and from an array.
+    (
+        "__cjson_array_mt.__index.__newindex = nil",
+        "nonexistent global variable '__cjson_array_mt'",
+    ),
+    (
+        "cjson.decode_array_with_array_mt(true) \
+         getmetatable(cjson.decode('[]')).__len = function() return 7 end",
+        READ_ONLY,
+    ),
+    (
+        "cjson.decode_array_with_array_mt(true) \
+         rawset(getmetatable(cjson.decode('[]')), '__len', function() return 7 end)",
+        READ_ONLY,
+    ),
+    (
+        "cjson.decode_array_with_array_mt(true) \
+         getmetatable(cjson.decode('[]')).__index.__newindex = nil",
+        "attempt to index a nil value",
+    ),
+    (
+        "debug.setmetatable('', nil)",
+        "nonexistent global variable 'debug'",
+    ),
+];
+
+/// What a script finds of the libraries when nothing has changed them.
+const USES_THE_LIBRARIES: &str = "local t = {} \
+    table.insert(t, string.format('%d', 5)) \
+    table.insert(t, tostring(math.floor(2.5))) \
+    table.insert(t, ('x'):rep(2)) \
+    table.insert(t, cjson.encode({1})) \
+    table.insert(t, tostring(bit.band(3, 1))) \
+    for _, f in ipairs({redis.call, redis.pcall, cmsgpack.pack, struct.pack, os.clock, \
+        getmetatable('').__index.format, rawset, setmetatable, load}) do \
+        table.insert(t, type(f)) \
+    end \
+    return table.concat(t, ' ')";
+const THE_LIBRARIES_UNCHANGED: &str =
+    "5 2 xx [1] 1 function function function function function function function function function";
+
+/// A script cannot change a library table, the globals or a metatable of
+/// the server's, by any of the ways there are, and the script after it, on
+/// another connection, finds every function as it was. So too in a VM made
+/// anew by `SCRIPT FLUSH`.
+#[test]
+fn a_script_cannot_change_a_library_table() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let mut other = Conn::connect(port);
+
+    for round in 0..2 {
+        for (code, said) in WRITES_TO_WHAT_SCRIPTS_SHARE {
+            let reply = c.cmds(&["EVAL", code, "0"]);
+            assert!(reply.as_error().contains(said), "{round} {code}: {reply:?}");
+            assert_eq!(
+                other.cmds(&["EVAL", USES_THE_LIBRARIES, "0"]).as_str(),
+                THE_LIBRARIES_UNCHANGED,
+                "{round} after {code}"
+            );
+        }
+        assert_eq!(c.cmds(&["SCRIPT", "FLUSH"]).as_str(), "OK");
+    }
+}
+
+/// As for a script, for a function when it is called, and in the VM a
+/// `FUNCTION FLUSH` leaves.
+#[test]
+fn a_function_cannot_change_a_library_table() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let mut other = Conn::connect(port);
+
+    for round in 0..2 {
+        c.cmds(&["FUNCTION", "FLUSH"]);
+        let mut library = format!(
+            "#!lua name=shared\nredis.register_function('uses', function() {USES_THE_LIBRARIES} end)\n"
+        );
+        for (i, (code, _)) in WRITES_TO_WHAT_SCRIPTS_SHARE.iter().enumerate() {
+            library.push_str(&format!(
+                "redis.register_function('writes{i}', function() {code} end)\n"
+            ));
+        }
+        assert_eq!(c.cmds(&["FUNCTION", "LOAD", &library]).as_str(), "shared");
+        for (i, (code, said)) in WRITES_TO_WHAT_SCRIPTS_SHARE.iter().enumerate() {
+            let reply = c.cmds(&["FCALL", &format!("writes{i}"), "0"]);
+            assert!(reply.as_error().contains(said), "{round} {code}: {reply:?}");
+            assert_eq!(
+                other.cmds(&["FCALL", "uses", "0"]).as_str(),
+                THE_LIBRARIES_UNCHANGED,
+                "{round} after {code}"
+            );
+        }
+    }
+    c.cmds(&["FUNCTION", "FLUSH"]);
+}
+
+/// Nor can a library while it loads change what the next one is given.
+#[test]
+fn a_library_cannot_change_what_the_next_one_loads_with() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    c.cmds(&["FUNCTION", "FLUSH"]);
+
+    for (code, said) in [
+        ("redis.register_function = nil", READ_ONLY),
+        ("redis.log = nil", READ_ONLY),
+        ("redis.added = 1", READ_ONLY),
+        ("redis = nil", READ_ONLY),
+        ("_ENV.redis = nil", READ_ONLY),
+        (
+            "rawset(redis, 'log', nil)",
+            "nonexistent global variable 'rawset'",
+        ),
+        (
+            "setmetatable(redis, nil)",
+            "nonexistent global variable 'setmetatable'",
+        ),
+    ] {
+        let reply = c.cmds(&[
+            "FUNCTION",
+            "LOAD",
+            &format!("#!lua name=changes\n{code}\nredis.register_function('f', function() end)"),
+        ]);
+        assert!(reply.as_error().contains(said), "{code}: {reply:?}");
+        let loaded = c.cmds(&[
+            "FUNCTION",
+            "LOAD",
+            "REPLACE",
+            "#!lua name=next\n\
+             redis.log(redis.LOG_DEBUG, 'loads')\n\
+             redis.register_function('found', function() return 'unchanged' end)",
+        ]);
+        assert_eq!(loaded.as_str(), "next", "after {code}");
+        assert_eq!(
+            c.cmds(&["FCALL", "found", "0"]).as_str(),
+            "unchanged",
+            "after {code}"
+        );
+    }
+    c.cmds(&["FUNCTION", "FLUSH"]);
+}
+
+/// What scripts do with the libraries without changing them works:
+/// functions kept in locals, the Lua 5.1 functions made when first
+/// named, `rawget(_G, name)` and `pairs(_G)`, a script's own metatables.
+#[test]
+fn a_script_reads_the_libraries() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    // A new VM: no script has named a library yet, and the Lua 5.1 functions
+    // are not made. `string` is as closed found through a string as by name.
+    assert_eq!(c.cmds(&["SCRIPT", "FLUSH"]).as_str(), "OK");
+    let reply = c.cmds(&["EVAL", "getmetatable('').__index.format = nil", "0"]);
+    assert!(reply.as_error().contains(READ_ONLY), "{reply:?}");
+
+    for (script, gives) in [
+        (
+            "local format, insert = string.format, table.insert \
+             local t = {} insert(t, format('%03d', 7)) return t[1]",
+            "007",
+        ),
+        (
+            "return table.getn({1, 2}) .. type(gcinfo()) .. math.mod(5, 3) .. type(string.gfind)",
+            "2number2function",
+        ),
+        (
+            "return tostring(rawget(_G, 'redis') == redis) .. tostring(rawget(_G, 'absent')) \
+             .. tostring(rawget(string, 'format') == string.format)",
+            "trueniltrue",
+        ),
+        (
+            "local n = 0 for k, v in pairs(_G) do if v == string or v == tostring then n = n + 1 end end \
+             for k, v in pairs(string) do if k == 'format' then n = n + 1 end end return tostring(n)",
+            "3",
+        ),
+        (
+            "return tostring(getmetatable('').__index == string) .. tostring(_G._G == _G)",
+            "truetrue",
+        ),
+        (
+            "local mt = {} local t = setmetatable({}, mt) \
+             getmetatable(t).__index = function() return 'mine' end \
+             return t.x .. tostring(getmetatable(t) == mt)",
+            "minetrue",
+        ),
+        ("table.sort(string) return string.format('%d', 5)", "5"),
+        (
+            "return tostring(getmetatable(string)) .. type(getmetatable(_G).__index)",
+            "nilfunction",
+        ),
+    ] {
+        let reply = c.cmds(&["EVAL", script, "0"]);
+        assert_eq!(reply.as_str(), gives, "{script}");
+    }
+}
+
+/// What the server keeps for one script is not there for the next:
+/// `redis.setresp(3)` is the script's own.
+#[test]
+fn what_a_script_set_for_itself_is_not_the_next_script_s() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let mut other = Conn::connect(port);
+    c.cmds(&["HSET", "ro:h", "f", "v"]);
+
+    let shape = "return type(redis.call('HGETALL', KEYS[1]).map)";
+    let own = format!("redis.setresp(3) redis.set_repl(redis.REPL_ALL) {shape}");
+    assert_eq!(c.cmds(&["EVAL", &own, "1", "ro:h"]).as_str(), "table");
+    assert_eq!(other.cmds(&["EVAL", shape, "1", "ro:h"]).as_str(), "nil");
+    assert_eq!(c.cmds(&["EVAL", shape, "1", "ro:h"]).as_str(), "nil");
+}
+
+/// Visits every table a script can reach (fields, metatables, what their
+/// `__index` gives, the metatables of strings, decoded arrays and errors)
+/// and tries every way there is to write to each but the script's own.
+/// Gives how many it visited, the names of those met on the way to an
+/// array's metatable, and each write that was not refused.
+const WRITES_TO_ALL_THAT_IS_REACHED: &str = r#"
+local function f() end
+local seen, count, taken = {}, 0, {}
+seen[KEYS] = true seen[ARGV] = true
+local function try(name, t)
+    local ways = {
+        new = function() t.planted = 1 end,
+        array = function() t[1] = 1 end,
+        rawset = function() rawset(t, 'planted', 1) end,
+        setmetatable = function() setmetatable(t, {}) end,
+        insert = function() table.insert(t, 1) end,
+    }
+    for _, k in ipairs({'__index', '__newindex', '__len', '__pairs', '__gc', '__metatable', '__is_cjson_array'}) do
+        ways[k] = function() t[k] = f end
+        ways['rawset ' .. k] = function() rawset(t, k, f) end
+    end
+    for k in pairs(t) do
+        ways['field ' .. tostring(k)] = function() t[k] = nil end
+    end
+    for way, write in pairs(ways) do
+        if pcall(write) then taken[#taken + 1] = name .. ': ' .. way end
+    end
+end
+local visit
+local function visit_metatable(name, v)
+    local ok, mt = pcall(getmetatable, v)
+    if ok and mt ~= nil then visit(name .. '<mt>', mt) end
+end
+function visit(name, v)
+    if v == nil then return end
+    if type(v) == 'table' then
+        if seen[v] then return end
+        seen[v] = true
+        count = count + 1
+        try(name, v)
+        for k, x in pairs(v) do visit(name .. '.' .. tostring(k), x) end
+        for _, k in ipairs({'__index', '__newindex'}) do
+            local ok, x = pcall(function() return v[k] end)
+            if ok then visit(name .. '.' .. k, x) end
+            ok, x = pcall(rawget, v, k)
+            if ok then visit(name .. ' raw ' .. k, x) end
+        end
+    end
+    visit_metatable(name, v)
+end
+visit('_G', _G)
+visit('_ENV', _ENV)
+for name in pairs({redis = 1, cjson = 1, cmsgpack = 1, bit = 1, struct = 1, string = 1, table = 1, math = 1, os = 1}) do
+    visit(name, _G[name])
+    local ok, found = pcall(getmetatable(_G).__index, _G, name)
+    if ok then visit(name .. ' found', found) end
+end
+visit('string', '') visit('number', 1) visit('boolean', true) visit('function', f)
+visit('thread', coroutine.create(f))
+local _, raised = coroutine.resume(coroutine.create(function() redis.call('NOSUCHCOMMAND') end))
+visit_metatable('raised', raised)
+_, raised = pcall(redis.call, 'NOSUCHCOMMAND')
+visit_metatable('caught', raised)
+visit_metatable('reply', redis.pcall('NOSUCHCOMMAND'))
+_, raised = pcall(cjson.decode, '[')
+visit_metatable('cjson error', raised)
+visit_metatable('KEYS', KEYS)
+cjson.decode_array_with_array_mt(true)
+local list = cjson.decode('[[]]')
+cjson.decode_array_with_array_mt(false)
+local before = count
+visit_metatable('list', list)
+visit_metatable('inner', list[1])
+visit_metatable('object', cjson.decode('{}'))
+return {count, count - before, table.concat(taken, ', ')}
+"#;
+
+/// No table a script reaches and did not make takes a write: alone, beside
+/// others, in a function, and in the VMs made after a flush.
+#[test]
+fn no_table_a_script_reaches_takes_a_write() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let check = |reply: RespValue, how: &str| {
+        let RespValue::Array(items) = &reply else {
+            panic!("{how}: {reply:?}");
+        };
+        let (RespValue::Int(visited), RespValue::Int(array)) = (&items[0], &items[1]) else {
+            panic!("{how}: {reply:?}");
+        };
+        // The globals and their metatable, the nine libraries, the string
+        // metatable, and the one decoded arrays share.
+        assert!(*visited >= 13, "{how}: {reply:?}");
+        assert_eq!(*array, 1, "{how}: {reply:?}");
+        assert_eq!(items[2].as_str(), "", "{how}");
+    };
+    let library = format!(
+        "#!lua name=walks\nredis.register_function('walks', function(keys, argv) {WRITES_TO_ALL_THAT_IS_REACHED} end)"
+    );
+    for round in 0..2 {
+        for key in ["plain", "{tag}:k"] {
+            // Twice: what a first run made is there for the second.
+            for _ in 0..2 {
+                let reply = c.cmds(&["EVAL", WRITES_TO_ALL_THAT_IS_REACHED, "1", key]);
+                check(reply, &format!("round {round}, {key}"));
+            }
+        }
+        c.cmds(&["FUNCTION", "LOAD", "REPLACE", &library]);
+        for key in ["plain", "{tag}:k"] {
+            let reply = c.cmds(&["FCALL", "walks", "1", key]);
+            check(reply, &format!("round {round}, function, {key}"));
+        }
+        assert_eq!(c.cmds(&["SCRIPT", "FLUSH"]).as_str(), "OK");
+        assert_eq!(c.cmds(&["FUNCTION", "FLUSH"]).as_str(), "OK");
+    }
+}
+
+/// An array decoded with `cjson.decode_array_with_array_mt(true)` is encoded
+/// as one when it is empty, and so is a table a script gives its metatable.
+#[test]
+fn a_decoded_empty_array_stays_an_array() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let reply = c.cmds(&[
+        "EVAL",
+        "cjson.decode_array_with_array_mt(true) local list = cjson.decode('[]') \
+         local own = setmetatable({}, getmetatable(list)) \
+         cjson.decode_array_with_array_mt(false) \
+         return cjson.encode({list, own, cjson.decode('[]'), \
+             getmetatable(list).__is_cjson_array, #list})",
+        "0",
+    ]);
+    assert_eq!(reply.as_str(), "[[],[],{},true,0]");
+}
+
+/// A script that puts another table in the place of its environment has it
+/// for that run only.
+#[test]
+fn an_environment_a_script_sets_is_for_that_run() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    for script in [
+        "_ENV = {KEYS = KEYS}; return KEYS[1]",
+        "local env = _ENV; _ENV = {KEYS = KEYS}; return KEYS[1]",
+        "local function set() _ENV = {KEYS = KEYS} end set() return KEYS[1]",
+    ] {
+        let sha = c.cmds(&["SCRIPT", "LOAD", script]);
+        for key in ["a", "b", "{t}a", "{t}b"] {
+            assert_eq!(c.cmds(&["EVAL", script, "1", key]).as_str(), key);
+            let reply = c.cmds(&["EVALSHA", sha.as_str(), "1", key]);
+            assert_eq!(reply.as_str(), key, "{script}");
+        }
+    }
+    // A function's is its library's: another library has its own.
+    for (name, code) in [
+        ("sets", "_ENV = {} return 1"),
+        ("reads", "return tostring(redis.call('EXISTS', 'none'))"),
+    ] {
+        let library =
+            format!("#!lua name={name}\nredis.register_function('{name}', function() {code} end)");
+        assert_eq!(c.cmds(&["FUNCTION", "LOAD", &library]).as_str(), name);
+    }
+    for _ in 0..2 {
+        assert_eq!(c.cmds(&["FCALL", "sets", "0"]).as_int(), 1);
+        assert_eq!(c.cmds(&["FCALL", "reads", "0"]).as_str(), "0");
+    }
+    c.cmds(&["FUNCTION", "FLUSH"]);
+}
+
+/// What a script changes of the collector ends with it: later scripts find
+/// it running, incremental and with Lua's parameters, whether the script
+/// returned or failed, alone, beside others and in a function; and memory
+/// stays bounded while scripts that allocate follow one that stops it.
+#[test]
+fn a_script_s_changes_to_the_collector_end_with_it() {
+    const STATE: &str = "local mode = collectgarbage('incremental') \
+        return table.concat({tostring(collectgarbage('isrunning')), mode, \
+        tostring(collectgarbage('setpause', 150)), \
+        tostring(collectgarbage('setstepmul', 300))}, ' ')";
+    const NEW: &str = "true incremental 200 100";
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let changes = [
+        "collectgarbage('stop')",
+        "collectgarbage('setpause', 1000)",
+        "collectgarbage('setstepmul', 1000)",
+        "collectgarbage('generational', 50, 300)",
+        "collectgarbage('generational') collectgarbage('stop')",
+        "collectgarbage('generational', 50) collectgarbage('incremental', 900, 900, 20)",
+    ];
+    let library = format!(
+        "#!lua name=collects\n\
+         redis.register_function('state', function() {STATE} end)\n\
+         redis.register_function('change', function(keys, argv) load(argv[1])() end)"
+    );
+    c.cmds(&["FUNCTION", "LOAD", "REPLACE", &library]);
+    for key in ["plain", "{tag}:k"] {
+        for change in changes {
+            for ends in [
+                "return 1",
+                "error('ends')",
+                "return redis.call('NOSUCHCOMMAND')",
+            ] {
+                let code = format!("{change} {ends}");
+                let reply = c.cmds(&["EVAL", &code, "1", key]);
+                assert_eq!(reply.is_error(), ends != "return 1", "{code}: {reply:?}");
+                let state = c.cmds(&["EVAL", STATE, "1", key]);
+                assert_eq!(state.as_str(), NEW, "{key} after {code}");
+                c.cmds(&["FCALL", "change", "1", key, &code]);
+                let state = c.cmds(&["FCALL", "state", "1", key]);
+                assert_eq!(state.as_str(), NEW, "{key}, a function, after {code}");
+            }
+        }
+        // In the script itself the change holds.
+        let reply = c.cmds(&[
+            "EVAL",
+            "local was = collectgarbage('stop') \
+             return {was, tostring(collectgarbage('isrunning')), \
+                 collectgarbage('generational'), collectgarbage('incremental'), \
+                 collectgarbage('setpause', 100), collectgarbage('setpause', 80), \
+                 collectgarbage('restart'), tostring(collectgarbage('isrunning')), \
+                 type(collectgarbage('count')), collectgarbage(), \
+                 type(collectgarbage('step'))}",
+            "1",
+            key,
+        ]);
+        let RespValue::Array(items) = &reply else {
+            panic!("{reply:?}");
+        };
+        let texts: Vec<String> = items
+            .iter()
+            .map(|item| match item {
+                RespValue::Int(n) => n.to_string(),
+                other => other.as_str().to_string(),
+            })
+            .collect();
+        assert_eq!(
+            texts.join(" "),
+            "0 false incremental generational 200 100 0 true number 0 boolean"
+        );
+        let reply = c.cmds(&["EVAL", "return collectgarbage('nosuch')", "1", key]);
+        assert!(
+            reply
+                .as_error()
+                .contains("bad argument #1 to 'collectgarbage' (invalid option 'nosuch')"),
+            "{reply:?}"
+        );
+
+        // Some 125 KB a script: 3,000 of them make 370 MB.
+        let allocates = "local t = {} for i = 1, 2000 do t[i] = {} end return 1";
+        let stops = format!("collectgarbage('stop') {allocates}");
+        for i in 0..3000 {
+            let code = if i % 10 == 0 { &stops } else { allocates };
+            assert_eq!(c.cmds(&["EVAL", code, "1", key]).as_int(), 1);
+        }
+        let kb = c
+            .cmds(&["EVAL", "return collectgarbage('count')", "1", key])
+            .as_int();
+        assert!(kb < 8192, "{key}: {kb} KB");
+    }
+    c.cmds(&["FUNCTION", "FLUSH"]);
+}
+
+/// A script that stopped the collector and is killed leaves it running.
+#[test]
+fn a_killed_script_s_changes_to_the_collector_end_with_it() {
+    let _serial = LUA_SCRIPTING_SERIAL.lock().unwrap();
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    c.cmds(&["CONFIG", "SET", "lua-time-limit", "50"]);
+    for key in ["plain", "{tag}:k"] {
+        let looping = thread::spawn(move || {
+            let mut c = Conn::connect(port);
+            c.cmds(&["EVAL", "collectgarbage('stop') while true do end", "1", key])
+        });
+        let killed = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(50));
+            c.cmds(&["SCRIPT", "KILL"]) == RespValue::SimpleStr("OK".into())
+        });
+        assert!(killed, "{key}");
+        assert!(looping.join().unwrap().is_error(), "{key}");
+        let running = "return tostring(collectgarbage('isrunning'))";
+        assert_eq!(c.cmds(&["EVAL", running, "1", key]).as_str(), "true");
+    }
+    c.cmds(&["CONFIG", "SET", "lua-time-limit", "5000"]);
+}

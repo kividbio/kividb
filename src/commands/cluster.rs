@@ -1994,13 +1994,12 @@ fn cmd_syncslots(ctx: &mut Ctx) -> Vec<u8> {
                 .get(4)
                 .and_then(|e| std::str::from_utf8(e).ok())
                 .and_then(|e| e.parse().ok());
-            done(migration::take_over(
-                ctx.cluster,
-                &task_id,
-                ctx.client_id,
-                pause_ms,
-                source_epoch,
-            ))
+            let taken =
+                migration::take_over(ctx.cluster, &task_id, ctx.client_id, pause_ms, source_epoch);
+            if taken.is_ok() {
+                note_import_source(ctx, false);
+            }
+            done(taken)
         }
         "FAIL" => {
             let reason = ctx
@@ -2092,9 +2091,20 @@ fn cmd_syncslots(ctx: &mut Ctx) -> Vec<u8> {
             );
             resp_simple(&answer)
         }
+        // `CLUSTER SYNCSLOTS SERVED -`: the slots this node serves, which the
+        // coordinator of a search asks before the search and after it.
+        "SERVED" => resp_bulk_str(&crate::cluster::search::Served::answer(ctx.cluster)),
         other => resp_error(&format!(
             "ERR unknown CLUSTER SYNCSLOTS subcommand '{other}'"
         )),
+    }
+}
+
+/// Whether this connection carries a slot import under way here
+/// (`Activity::set_import_source`).
+fn note_import_source(ctx: &Ctx, carries: bool) {
+    if let Some(activity) = ctx.client_registry.activity(ctx.client_id) {
+        activity.set_import_source(carries);
     }
 }
 
@@ -2107,7 +2117,9 @@ fn syncslots_apply(ctx: &mut Ctx, task_id: &str) -> Vec<u8> {
     if ctx.cmd.len() < 5 {
         return resp_error("ERR syntax error");
     }
-    if let Err(e) = migration::accept_apply(ctx.cluster, task_id, ctx.client_id) {
+    let accepted = migration::accept_apply(ctx.cluster, task_id, ctx.client_id);
+    note_import_source(ctx, accepted.is_ok());
+    if let Err(e) = accepted {
         return resp_error(&format!("ERR {e}"));
     }
     let inner: Vec<&[u8]> = ctx.cmd[4..].to_vec();

@@ -143,6 +143,19 @@ pub enum BlockState {
         deadline: Option<std::time::Instant>,
         ticket: std::sync::Arc<crate::wait_table::Ticket>,
     },
+    /// A search across a cluster that waits for what the other masters
+    /// answer, or for slots on the move (`cluster::search`).
+    Search(Box<crate::cluster::search::Pending>),
+}
+
+impl BlockState {
+    /// The client of a command that waits for [`BlockingWait::only_a_moment`]
+    /// has shut its side for writing.
+    pub fn client_shut(&self) {
+        if let BlockState::Search(pending) = self {
+            pending.client_shut();
+        }
+    }
 }
 
 /// `CLIENT UNBLOCK id [TIMEOUT | ERROR]`: how the blocked client is to be
@@ -431,6 +444,16 @@ pub struct BlockingCtl {
     /// (`deferred::free_weighed`, #762): not a wait, so not in `parked`,
     /// which says the command has not run.
     pub(crate) freeing: Option<Box<crate::deferred::Freeing>>,
+    /// The room in a graph's backlog that a write that has run waits for
+    /// before its reply (`vector::backlog::waiting_for_room`): as `freeing`.
+    pub(crate) room: Option<crate::vector::backlog::Room>,
+    /// The value a `GET` that has run left for its connection to write from
+    /// where it is, after the reply, which is the line in front of it
+    /// (`big_reply`): as `freeing`.
+    pub(crate) value: Option<crate::types::SharedBytes>,
+    /// The block the running command's value is in, if its connection has
+    /// one for it (`big_argument`): for `SET` to keep, instead of a copy.
+    pub(crate) argument: Option<crate::types::SharedBytes>,
 }
 
 /// The connection loop's end of the parking mechanism.
@@ -531,6 +554,12 @@ impl BlockingSlot {
         &mut self.ctl
     }
 
+    /// The block the next command's value is in: see `BlockingCtl::argument`.
+    #[cold]
+    pub fn give_argument(&mut self, block: crate::types::SharedBytes) {
+        self.ctl.argument = Some(block);
+    }
+
     /// Collect what the dispatch about to run wakes, for this connection.
     #[inline(never)]
     fn collect(&mut self) {
@@ -616,6 +645,14 @@ impl BlockingSlot {
             if let Some(freeing) = self.ctl.freeing.take() {
                 return Some(BlockingWait::offload(crate::deferred::Offload::Free(
                     *freeing,
+                )));
+            }
+            if let Some(room) = self.ctl.room.take() {
+                return Some(BlockingWait::offload(crate::deferred::Offload::Room(room)));
+            }
+            if let Some(value) = self.ctl.value.take() {
+                return Some(BlockingWait::offload(crate::deferred::Offload::Value(
+                    value,
                 )));
             }
         }
@@ -1244,6 +1281,33 @@ impl BlockingWait {
         self.offload.take().map(|offload| *offload)
     }
 
+    /// The value a `GET` left to be written after its reply (`big_reply`).
+    pub fn take_value(&mut self) -> Option<crate::types::SharedBytes> {
+        let offload = self.offload.take()?;
+        match *offload {
+            crate::deferred::Offload::Value(value) => Some(value),
+            _ => {
+                self.offload = Some(offload);
+                None
+            }
+        }
+    }
+
+    /// The search, or the write waiting for room, that the command left
+    /// (`deferred::beside`), if that is what it left.
+    pub fn take_beside(&mut self) -> Option<crate::deferred::Offload> {
+        if !crate::deferred::is_beside(self.offload.as_deref()?) {
+            return None;
+        }
+        self.take_offload()
+    }
+
+    /// Whether the command is to be run again elsewhere, and so has taken no
+    /// time here.
+    pub fn runs_again(&self) -> bool {
+        self.offload.as_deref().is_some_and(|o| o.runs_again())
+    }
+
     /// Take the state stashed at park time, so the loop can hand it to the
     /// resume dispatch. Called before [`wait`](Self::wait), which consumes self.
     pub fn take_state(&mut self) -> Option<BlockState> {
@@ -1285,6 +1349,16 @@ impl BlockingWait {
         )
     }
 
+    /// Whether this is the wait of a command that does not block
+    /// ([`BlockState::Search`]): the client is not listed or counted as
+    /// blocked, `CLIENT UNBLOCK` does not find it, a change of this node's
+    /// role does not end it, and a client that has only shut its side for
+    /// writing is sent the reply. Asked before
+    /// [`take_state`](Self::take_state).
+    pub fn only_a_moment(&self) -> bool {
+        matches!(self.state, Some(BlockState::Search(_)))
+    }
+
     /// Whether parking this from a resume dispatch is intended rather than a
     /// handler that forgot its resume check. Each such park awaits a new
     /// signal, so it cannot spin.
@@ -1296,6 +1370,7 @@ impl BlockingWait {
                     | BlockState::TsRead { .. }
                     | BlockState::GroupRead { .. }
                     | BlockState::StreamIds { .. }
+                    | BlockState::Search(_)
             )
         )
     }

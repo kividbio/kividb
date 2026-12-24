@@ -53,14 +53,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             };
 
             // Now update any matching vector indexes — outside the shard lock
-            crate::vector::maybe_index_pairs(
-                ctx.index_store,
-                ctx.store,
-                *ctx.selected_db,
-                key,
-                pairs,
-                crate::vector::Write::Fields,
-            );
+            if !ctx.index_store.none() {
+                crate::vector::backlog::waiting_for_room(&mut ctx.blocking, || {
+                    crate::vector::maybe_index_pairs(
+                        ctx.index_store,
+                        ctx.store,
+                        *ctx.selected_db,
+                        key,
+                        pairs,
+                        crate::vector::Write::Fields,
+                    );
+                });
+            }
             notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key);
             let fields = pairs.iter().map(|[f, _]| *f);
             notify_subkeys(ctx.pubsub, *ctx.selected_db, "hset", key, fields);
@@ -185,14 +189,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(e);
             }
 
-            crate::vector::maybe_index_pairs(
-                ctx.index_store,
-                ctx.store,
-                *ctx.selected_db,
-                key,
-                pairs,
-                crate::vector::Write::Fields,
-            );
+            if !ctx.index_store.none() {
+                crate::vector::backlog::waiting_for_room(&mut ctx.blocking, || {
+                    crate::vector::maybe_index_pairs(
+                        ctx.index_store,
+                        ctx.store,
+                        *ctx.selected_db,
+                        key,
+                        pairs,
+                        crate::vector::Write::Fields,
+                    );
+                });
+            }
             notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key);
             let fields = pairs.iter().map(|[f, _]| *f);
             notify_subkeys(ctx.pubsub, *ctx.selected_db, "hset", key, fields);

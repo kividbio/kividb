@@ -97,18 +97,22 @@ fn socket_says_gone(_fd: Option<i32>) -> bool {
 /// command, a pause, `WAIT` — would be read into memory without end.
 /// `base` is what it already holds unread elsewhere — its `buffer` past
 /// what has run — and `from` the prefix of `carried` already moved on:
-/// the limit binds the two together, not each alone (#869).
-pub(crate) fn carried_too_much(base: usize, carried: &[u8], from: usize) -> bool {
+/// the limit binds the two together, not each alone (#869). The source of a
+/// slot import under way here (`activity`) is held to
+/// [`resp::parse::REQUEST_MAX`] alone, or the limit if it is higher.
+pub(crate) fn carried_too_much(
+    base: usize,
+    carried: &[u8],
+    from: usize,
+    activity: &crate::client_registry::Activity,
+) -> bool {
     let held = base + carried.len() - from;
-    // Only past a megabyte, the least the limit can be set to, is the
-    // setting looked up.
-    if held <= 1 << 20 {
+    // Only past the least the limit can be set to is the setting looked up.
+    if held <= resp::parse::QUERY_BUFFER_LIMIT_MIN {
         return false;
     }
-    let limit = crate::commands::server::remembered_config("client-query-buffer-limit")
-        .and_then(|limit| limit.parse::<usize>().ok())
-        .unwrap_or(1 << 30);
-    if held <= limit {
+    let limit = query_buffer_limit();
+    if held <= limit || (held <= resp::parse::REQUEST_MAX && activity.import_source()) {
         return false;
     }
     log_warn!(
@@ -116,6 +120,94 @@ pub(crate) fn carried_too_much(base: usize, carried: &[u8], from: usize) -> bool
     );
     crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// `client-query-buffer-limit` as it is set now.
+#[cold]
+fn query_buffer_limit() -> usize {
+    crate::commands::server::remembered_config("client-query-buffer-limit")
+        .and_then(|limit| limit.parse::<usize>().ok())
+        .unwrap_or(1 << 30)
+}
+
+/// A client is closed for a request that needs `held` bytes unread: said in
+/// the log, and counted.
+#[cold]
+fn close_for_request(client_id: u64, held: usize, limit: usize) -> bool {
+    log_warn!(
+        "Closing client id={client_id}: its request needs {held} bytes held unread, past \
+         client-query-buffer-limit ({limit})"
+    );
+    crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Whether a client whose request is still arriving is past
+/// `client-query-buffer-limit`, by the argument that is arriving
+/// (`Progress::held`) and the arguments its open transaction has queued, and
+/// is to be closed: with no error, as Redis closes one, after the replies it
+/// is owed. `request` is what is unread from that request on.
+///
+/// Not the source of a slot import under way here, whose writes are its own
+/// clients', as Redis exempts the link of one. What a master sends its
+/// replica, and a replica its master, is not read by the connection loops.
+///
+/// `cut_out` is the length of the argument that was cut out of the request,
+/// and has arrived (`big_argument`): it is of the whole.
+#[inline(never)]
+pub(crate) fn request_past_limit(
+    progress: &resp::parse::Progress,
+    request: &[u8],
+    cut_out: usize,
+    tx: &commands::transaction::TxState,
+    cluster: &crate::cluster::ClusterState,
+    client_id: u64,
+) -> bool {
+    let queued = tx.queued_bytes();
+    // Only past the least the limit can be set to is the setting looked up.
+    if request.len().max(progress.minimum_capacity()) + cut_out + queued
+        <= resp::parse::QUERY_BUFFER_LIMIT_MIN
+    {
+        return false;
+    }
+    let Some((argument, whole)) = progress.held(request) else {
+        return false;
+    };
+    let whole = whole + cut_out;
+    let limit = query_buffer_limit();
+    if whole > limit.max(resp::parse::REQUEST_MAX) {
+        return close_for_request(client_id, whole, limit);
+    }
+    if argument + queued <= limit
+        || crate::cluster::migration::is_import_data(cluster, request, client_id)
+    {
+        return false;
+    }
+    close_for_request(client_id, argument + queued, limit)
+}
+
+/// Whether an argument that is being read into a block of its own
+/// (`big_argument`) is past `client-query-buffer-limit`, by the bytes
+/// `counted`: the client is then closed.
+pub(crate) fn argument_past_limit(counted: usize, client_id: u64) -> bool {
+    if counted <= resp::parse::QUERY_BUFFER_LIMIT_MIN {
+        return false;
+    }
+    let limit = query_buffer_limit();
+    counted > limit && close_for_request(client_id, counted, limit)
+}
+
+/// Whether the arguments of the open transaction, `tx`, are past
+/// `client-query-buffer-limit`, which counts them as it counts what is
+/// unread: the client is then closed.
+#[inline]
+pub(crate) fn transaction_past_limit(tx: &commands::transaction::TxState, client_id: u64) -> bool {
+    let queued = tx.queued_bytes();
+    if queued <= resp::parse::QUERY_BUFFER_LIMIT_MIN {
+        return false;
+    }
+    let limit = query_buffer_limit();
+    queued > limit && close_for_request(client_id, queued, limit)
 }
 
 #[inline(always)]
@@ -187,7 +279,7 @@ async fn park_blocking<S, R>(
     limit: HardLimit,
 ) -> Result<(), Vec<u8>>
 where
-    S: AsyncWrite + Unpin + Send,
+    S: AsyncWrite + Unpin + Send + 'static,
     R: tokio::io::AsyncRead + Unpin + Send,
 {
     // No wait: a write that got past a `CLIENT PAUSE` before it was set
@@ -249,6 +341,7 @@ where
     }
 
     let refused_on_replica = wait.refused_on_replica();
+    let only_a_moment = wait.only_a_moment();
     let park_epoch = wait.role_epoch();
     let block_state = wait.take_state();
     #[cfg(debug_assertions)]
@@ -260,24 +353,30 @@ where
     // the count it has (#896).
     let mut counted = slot.take_count();
     let (unblock_tx, mut unblock_rx) = tokio::sync::oneshot::channel();
-    waiter
-        .client_registry
-        .set_blocked(waiter.client_id, Some(unblock_tx), wait.has_timeout());
-    let mut unblockable = true;
-    let delivery = if crate::commands::blocking::ended_by_role_change(
-        park_epoch,
-        refused_on_replica,
-        waiter.repl_state,
-    ) {
+    if !only_a_moment {
+        waiter
+            .client_registry
+            .set_blocked(waiter.client_id, Some(unblock_tx), wait.has_timeout());
+    }
+    let mut unblockable = !only_a_moment;
+    let delivery = if !only_a_moment
+        && crate::commands::blocking::ended_by_role_change(
+            park_epoch,
+            refused_on_replica,
+            waiter.repl_state,
+        ) {
         // This node became a replica before the client was listed as
         // blocked, so the sweep that ends blocked clients passed it by.
         waiter.interrupted.role_changed = true;
         None
     } else {
-        counted.get_or_insert_with(crate::commands::blocking::BlockedCount::enter);
+        if !only_a_moment {
+            counted.get_or_insert_with(crate::commands::blocking::BlockedCount::enter);
+        }
         let waiting = wait.wait();
         tokio::pin!(waiting);
         let mut temp = [0u8; 4096];
+        let mut reading = true;
         loop {
             tokio::select! {
                 delivery = &mut waiting => {
@@ -286,7 +385,7 @@ where
                     // gone in the meantime must not take it — and its end,
                     // ready at the same moment, may not have been the arm
                     // picked — so the socket is looked at now.
-                    if gone_by_now(
+                    if !only_a_moment && gone_by_now(
                         waiter.reader,
                         ReadAhead {
                             carried: waiter.carried,
@@ -311,7 +410,15 @@ where
                 // commands, which wait their turn — or the end of it. A
                 // client that has gone must not be left in line for an
                 // element nobody will receive.
-                read = waiter.reader.read(&mut temp) => match read {
+                read = waiter.reader.read(&mut temp), if reading => match read {
+                    // It has shut its side, and may be reading still: it is
+                    // sent the reply, as if the command had run here.
+                    Ok(0) if only_a_moment => {
+                        reading = false;
+                        if let Some(state) = &block_state {
+                            state.client_shut();
+                        }
+                    }
                     Ok(n) if n > 0 => {
                         crate::stats::TOTAL_NET_INPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                         crate::stats::record_read();
@@ -323,7 +430,14 @@ where
                             waiter.held_elsewhere,
                             waiter.carried,
                             waiter.carried_from,
+                            waiter.activity,
                         ) {
+                            // Not a command that blocks: the rest stays on the
+                            // socket until it is done.
+                            if only_a_moment {
+                                reading = false;
+                                continue;
+                            }
                             waiter.interrupted.gone = true;
                             break None;
                         }
@@ -378,6 +492,7 @@ where
     // Woken, or unblocked otherwise, at the moment this node became a
     // replica: ended as the sweep ends it.
     if !waiter.interrupted.gone
+        && !only_a_moment
         && crate::commands::blocking::ended_by_role_change(
             park_epoch,
             refused_on_replica,
@@ -432,7 +547,7 @@ async fn wait_for_tags<S, R>(
     limit: HardLimit,
 ) -> Result<(), Vec<u8>>
 where
-    S: AsyncWrite + Unpin + Send,
+    S: AsyncWrite + Unpin + Send + 'static,
     R: tokio::io::AsyncRead + Unpin + Send,
 {
     // A resume sent back keeps what its wait produced, as one a pause sends
@@ -470,7 +585,7 @@ async fn asleep_until<S, R, F>(
     limit: HardLimit,
 ) -> Option<F::Output>
 where
-    S: AsyncWrite + Unpin + Send,
+    S: AsyncWrite + Unpin + Send + 'static,
     R: tokio::io::AsyncRead + Unpin + Send,
     F: std::future::Future,
 {
@@ -519,6 +634,7 @@ where
                         waiter.held_elsewhere,
                         waiter.carried,
                         waiter.carried_from,
+                        waiter.activity,
                     ) {
                         return None;
                     }
@@ -546,7 +662,7 @@ async fn exec_waits_for_scripts<W, S, R>(
 ) -> Option<W>
 where
     W: std::borrow::Borrow<crate::tag_locks::ExecWaits>,
-    S: AsyncWrite + Unpin + Send,
+    S: AsyncWrite + Unpin + Send + 'static,
     R: tokio::io::AsyncRead + Unpin + Send,
 {
     let done = crate::tag_locks::scripts_beside_done_then(waits.borrow());
@@ -597,6 +713,7 @@ fn gone_by_now<R: tokio::io::AsyncRead + Unpin>(
                     read_ahead.held_elsewhere,
                     read_ahead.carried,
                     read_ahead.carried_from,
+                    activity,
                 ) {
                     return true;
                 }
@@ -636,6 +753,7 @@ fn until_gone<'a, R: tokio::io::AsyncRead + Unpin + Send>(
                             read_ahead.held_elsewhere,
                             read_ahead.carried,
                             read_ahead.carried_from,
+                            activity,
                         ) {
                             return;
                         }
@@ -688,6 +806,7 @@ fn read_while_writing<'a, R: tokio::io::AsyncRead + Unpin + Send>(
                             read_ahead.held_elsewhere,
                             read_ahead.carried,
                             read_ahead.carried_from,
+                            activity,
                         ) {
                             return Err(std::io::Error::other("client-query-buffer-limit"));
                         }
@@ -754,6 +873,81 @@ impl HardLimit {
     }
 }
 
+/// What [`write_value`] needs of a connection.
+struct ValueReply<'a, S, R> {
+    writer: &'a Arc<Mutex<tokio::io::WriteHalf<S>>>,
+    /// The replies before the value and the line that begins its own.
+    out_buf: &'a mut Vec<u8>,
+    limits: &'a crate::output_limits::OutputLimits,
+    subscriptions: Option<&'a crate::pubsub::Subscriptions>,
+    reader: &'a mut R,
+    kill_rx: &'a mut crate::client_registry::KillRx,
+    carried: &'a mut Vec<u8>,
+    carried_from: usize,
+    held_elsewhere: usize,
+    /// What was read ahead and has not run.
+    owed: usize,
+    activity: &'a crate::client_registry::Activity,
+    client_id: u64,
+}
+
+/// Write a `GET`'s reply with its value from where it is: see
+/// `server_uring::write_value`.
+async fn write_value<S, R>(value: crate::types::SharedBytes, at: ValueReply<'_, S, R>) -> bool
+where
+    S: AsyncWrite + Unpin + Send,
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
+    // The command has run: a pause that let it go does not wait for its client
+    // to read the reply.
+    crate::pause::went_on(at.client_id);
+    let waiting = crate::big_reply::len(at.out_buf, &value);
+    crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(waiting as u64, Ordering::Relaxed);
+    crate::stats::record_write();
+    at.activity.note_flush(waiting, at.activity.commands_run());
+    at.activity.set_reply_output(waiting);
+    let written = {
+        let before: &[u8] = at.out_buf;
+        let write = std::pin::pin!(async {
+            let mut writer = at.writer.lock().await;
+            crate::big_reply::write(&mut *writer, before, &value).await
+        });
+        let limit = HardLimit::new(
+            at.limits,
+            at.subscriptions.is_some(),
+            waiting + at.owed,
+            at.client_id,
+        );
+        read_while_writing(
+            write,
+            at.reader,
+            ReadAhead {
+                carried: at.carried,
+                carried_from: at.carried_from,
+                held_elsewhere: at.held_elsewhere,
+            },
+            at.kill_rx,
+            at.activity,
+            limit,
+        )
+        .await
+    };
+    at.activity.set_reply_output(0);
+    at.out_buf.clear();
+    // Nor is one kept that grew to hold a large reply before this one.
+    if at.out_buf.capacity() > BIG_BUFFER {
+        *at.out_buf = Vec::with_capacity(8192);
+    }
+    if at.carried.is_empty() {
+        // The room it was read ahead into, if nothing came.
+        *at.carried = Vec::new();
+    }
+    if let Some(subs) = at.subscriptions {
+        subs.flushed();
+    }
+    written.is_ok()
+}
+
 /// What a connection lends its parked command: the means of noticing that
 /// the wait should end early.
 struct Waiter<'a, R> {
@@ -802,6 +996,118 @@ const READ_BUFFER: usize = 32 * 1024;
 /// sooner, from the idle timer below.
 const UNUSED_TURNS: u32 = 16;
 
+/// Write `bytes` whole, and hand them to the kernel whole. A TLS stream takes
+/// bytes into a buffer of its own and says they are written when the socket
+/// has no room for them, or when the task has used up its turn: what is left
+/// there goes out with the next write, which for the last reply does not come.
+/// Nothing for a TCP stream, whose flush does nothing.
+pub(crate) async fn write_whole<W>(to: &mut W, bytes: &[u8]) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    to.write_all(bytes).await?;
+    to.flush().await
+}
+
+/// Whether a stream may keep bytes it says are written, until it is flushed:
+/// every one but the plain one. Known when this is compiled.
+#[inline(always)]
+fn keeps_bytes<S: 'static>() -> bool {
+    std::any::TypeId::of::<S>() != std::any::TypeId::of::<TcpStream>()
+}
+
+/// What `reader` has for `buffer`, read into its spare room, which is not
+/// none; how much it was.
+#[inline]
+fn poll_read_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cx: &mut std::task::Context<'_>,
+    buffer: &mut Vec<u8>,
+) -> std::task::Poll<std::io::Result<usize>> {
+    let mut room = tokio::io::ReadBuf::uninit(buffer.spare_capacity_mut());
+    std::task::ready!(std::pin::Pin::new(reader).poll_read(cx, &mut room))?;
+    let read = room.filled().len();
+    // SAFETY: `read` bytes of the spare room have been filled in.
+    unsafe { buffer.set_len(buffer.len() + read) };
+    std::task::Poll::Ready(Ok(read))
+}
+
+/// A batch of replies whose first write did not take all of it: the socket's
+/// writer, if it was free, held from that write on, and how much is written.
+type BegunWrite<'a, S> = (
+    Option<tokio::sync::MutexGuard<'a, tokio::io::WriteHalf<S>>>,
+    usize,
+);
+
+/// Write a response batch where that takes one write, which nearly every
+/// batch does: `None` once it is written. What is left otherwise is for
+/// [`write_rest`].
+#[inline]
+fn write_at_once<'a, S>(
+    w: &'a Mutex<tokio::io::WriteHalf<S>>,
+    held: Option<tokio::sync::MutexGuard<'a, tokio::io::WriteHalf<S>>>,
+    combined: &mut Vec<u8>,
+    cx: &mut std::task::Context<'_>,
+) -> std::io::Result<Option<BegunWrite<'a, S>>>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+{
+    use std::task::Poll;
+    if combined.is_empty() {
+        return Ok(None);
+    }
+    crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(combined.len() as u64, Ordering::Relaxed);
+    crate::stats::record_write();
+    let Some(mut held) = held.or_else(|| w.try_lock().ok()) else {
+        return Ok(Some((None, 0)));
+    };
+    match std::pin::Pin::new(&mut *held).poll_write(cx, combined) {
+        Poll::Ready(Ok(n)) if n == combined.len() => {
+            if keeps_bytes::<S>() {
+                match std::pin::Pin::new(&mut *held).poll_flush(cx) {
+                    Poll::Ready(flushed) => flushed?,
+                    Poll::Pending => return Ok(Some((Some(held), n))),
+                }
+            }
+            drop(held);
+            batch_written(combined);
+            Ok(None)
+        }
+        Poll::Ready(Ok(0)) => Err(std::io::ErrorKind::WriteZero.into()),
+        Poll::Ready(Ok(n)) => Ok(Some((Some(held), n))),
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Pending => Ok(Some((Some(held), 0))),
+    }
+}
+
+/// What [`write_at_once`] left of a batch.
+async fn write_rest<S>(
+    w: &Mutex<tokio::io::WriteHalf<S>>,
+    (held, written): BegunWrite<'_, S>,
+    combined: &mut Vec<u8>,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut held = match held {
+        Some(held) => held,
+        None => w.lock().await,
+    };
+    write_whole(&mut *held, &combined[written..]).await?;
+    batch_written(combined);
+    Ok(())
+}
+
+/// The replies' buffer once they are written: empty, and not kept if it grew
+/// to hold one large reply.
+#[inline]
+fn batch_written(combined: &mut Vec<u8>) {
+    combined.clear();
+    if combined.capacity() > BIG_BUFFER {
+        *combined = Vec::with_capacity(8192);
+    }
+}
+
 /// Write one response batch straight to TCP (normal client hot path).
 #[inline]
 async fn write_tcp_batch<S>(
@@ -809,7 +1115,7 @@ async fn write_tcp_batch<S>(
     combined: &mut Vec<u8>,
 ) -> Result<(), std::io::Error>
 where
-    S: AsyncWrite + Unpin + Send,
+    S: AsyncWrite + Unpin + Send + 'static,
 {
     if combined.is_empty() {
         return Ok(());
@@ -818,11 +1124,11 @@ where
     crate::stats::record_write();
     let mut g = w.lock().await;
     g.write_all(combined).await?;
-    combined.clear();
-    // Nor is one that grew to hold one large reply.
-    if combined.capacity() > BIG_BUFFER {
-        *combined = Vec::with_capacity(8192);
+    // As `write_whole`; known when this is compiled, for the plain stream.
+    if keeps_bytes::<S>() {
+        g.flush().await?;
     }
+    batch_written(combined);
     Ok(())
 }
 
@@ -847,7 +1153,7 @@ where
             }
             crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(frames.len() as u64, Ordering::Relaxed);
             crate::stats::record_write();
-            if g.write_all(&frames).await.is_err() {
+            if write_whole(&mut *g, &frames).await.is_err() {
                 break;
             }
             batch.written(frames);
@@ -899,7 +1205,7 @@ where
             let mut g = writer.lock().await;
             crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(lines.len() as u64, Ordering::Relaxed);
             crate::stats::record_write();
-            if g.write_all(&lines).await.is_err() {
+            if write_whole(&mut *g, &lines).await.is_err() {
                 break;
             }
             drop(g);
@@ -931,7 +1237,7 @@ where
     ) -> bool {
         crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         crate::stats::record_write();
-        writer.lock().await.write_all(bytes).await.is_ok()
+        write_whole(&mut *writer.lock().await, bytes).await.is_ok()
     }
     tokio::spawn(async move {
         let mut out_buf = Vec::with_capacity(65536);
@@ -1012,6 +1318,130 @@ fn exec_fast_apply_sets(
         .collect()
 }
 
+thread_local! {
+    /// The turns connections have had on this worker since it last had
+    /// nothing to run.
+    static TURNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The turns after which this worker is busy ([`worker_is_busy`]): never,
+    /// but for one that works alone.
+    static BUSY_FROM: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// Where the state of the connection being polled begins, while one is
+    /// ([`Connection`]).
+    static STATE: std::cell::Cell<*const u8> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// A thread of a runtime with one worker starts.
+pub fn works_alone() {
+    BUSY_FROM.set(32);
+}
+
+/// This worker has nothing to run, and is about to sleep.
+pub fn worker_sleeps() {
+    TURNS.set(0);
+}
+
+/// Whether this worker is its runtime's only one and has served many turns
+/// without a sleep. Asked once a turn, which it counts.
+#[inline(always)]
+fn worker_is_busy() -> bool {
+    let turns = TURNS.get();
+    TURNS.set(turns.wrapping_add(1));
+    turns >= BUSY_FROM.get()
+}
+
+/// Let what is ready on this worker run first.
+#[inline(always)]
+async fn after_the_ready() {
+    let mut waited = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut waited, true) {
+            return std::task::Poll::Ready(());
+        }
+        // Woken while it runs, a task goes to the end of the worker's queue.
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+/// A connection's task: as it is polled, where its state is is noted, for
+/// [`ask_for_state`].
+pub struct Connection<F>(pub F);
+
+impl<F: std::future::Future> std::future::Future for Connection<F> {
+    type Output = F::Output;
+
+    #[inline]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        // SAFETY: the inner future is not moved out of `self`, which is
+        // pinned.
+        let task = unsafe { self.map_unchecked_mut(|connection| &mut connection.0) };
+        STATE.set(std::ptr::from_ref(&*task).cast());
+        let polled = task.poll(cx);
+        STATE.set(std::ptr::null());
+        polled
+    }
+}
+
+/// Ask for the cache lines of the state of the connection being polled.
+///
+/// Between two requests of a client the other connections are served, and
+/// with hundreds of them the state is no longer in the CPU's own caches: a
+/// request reads and writes some 25 lines of it, one miss after another.
+/// Asked for together the misses overlap, and most of them pass while the
+/// kernel is asked for the request.
+#[inline(always)]
+fn ask_for_state() {
+    /// The part of the state that a request uses: the rest, about a
+    /// kilobyte, is for what waits.
+    const USED: usize = 3 * 1024;
+    let state = STATE.get();
+    if state.is_null() {
+        return;
+    }
+    let mut line = 0;
+    while line < USED {
+        commands::helpers::prefetch_line(state.wrapping_add(line));
+        line += 64;
+    }
+}
+
+/// Ask for the cache lines of `value`, up to `most` bytes of it.
+#[inline(always)]
+fn ask_for<T>(value: &T, most: usize) {
+    let at = std::ptr::from_ref(value).cast::<u8>();
+    let mut line = 0;
+    while line < std::mem::size_of::<T>().min(most) {
+        commands::helpers::prefetch_line(at.wrapping_add(line));
+        line += 64;
+    }
+}
+
+/// Ask for what the keys of the requests after the first in `requests`, up to
+/// 16 requests in all, are found with: a pipeline's looks at its keys are then
+/// not one miss after another. Returns how many bytes those requests take, 1
+/// at least.
+#[inline(never)]
+pub fn ask_for_keys(requests: &[u8], db: &store::Db) -> usize {
+    /// Keys in a shard: some 8,000 in the database, of 64 shards, which take
+    /// about a megabyte with short values.
+    const SMALL: usize = 128;
+    resp::parse::next_keys(requests, 16, |key| {
+        let shard = store::get_shard_of_bytes(db, key);
+        // Not for a small table, which the CPU has in its own cache. Nor
+        // waited for: a writer that has the shard goes first.
+        if shard.key_count() >= SMALL
+            && let Some(map) = shard.try_read()
+        {
+            map.ask_for(key);
+        }
+    })
+    .max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 // `'commands` is used only with Lua (an `EXEC` that waits for scripts).
 #[cfg_attr(not(feature = "lua"), allow(unused_labels))]
@@ -1050,7 +1480,7 @@ where
     // (#847): its family does not change while it is connected.
     let peer_ipv6 = crate::cluster::is_ipv6_peer(&peer_addr);
     if let Some(denied) = crate::protected_mode::refusal(&acl_store, &peer_addr) {
-        let _ = stream.write_all(denied).await;
+        let _ = write_whole(&mut stream, denied).await;
         return Ok(());
     }
 
@@ -1106,7 +1536,7 @@ where
             let mut g = writer_for_push.lock().await;
             crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(msg.len() as u64, Ordering::Relaxed);
             crate::stats::record_write();
-            if g.write_all(&msg).await.is_err() {
+            if write_whole(&mut *g, &msg).await.is_err() {
                 break;
             }
         }
@@ -1195,6 +1625,40 @@ where
     }
     // `MONITOR` mode, while the connection is in it.
     let mut monitoring: Option<crate::monitor::Monitoring> = None;
+    // What a search sent to a thread of its own runs with
+    // (`deferred::run_search`): the connection as it is now.
+    macro_rules! client_env {
+        () => {
+            crate::deferred::ClientExecEnv::snapshot(
+                &store,
+                &lastsave,
+                crate::deferred::AofBridge::Tokio(aof_tx.clone()),
+                &config,
+                &started_at,
+                &index_store,
+                &dict_store,
+                &wait_table,
+                &ts_index,
+                &pubsub,
+                &hub_tx,
+                &repl_state,
+                &watch_registry,
+                &client_registry,
+                &acl_store,
+                &acl_log,
+                &slowlog,
+                &latency,
+                &compaction_tx,
+                &cluster_state,
+                &monitor_registry,
+                &tracking_table,
+                &peer_addr,
+                client_id,
+                resp_version & crate::commands::ctx::RESP_NO_TOUCH != 0,
+                authenticated_user.as_deref().unwrap_or("default"),
+            )
+        };
+    }
     // What a script run for this connection is given: see where it is made.
     #[cfg(feature = "lua")]
     let mut lua_env: Option<crate::lua_vm_blocking::ClientExecEnv> = None;
@@ -1211,6 +1675,11 @@ where
     // turn into a second, doubling, one — and a read's worth is offered a
     // turn, as a chunk moved a turn was (#865).
     let mut unpresented = 0usize;
+    // The value of the request that is arriving, cut out of it and read into a
+    // block of its own (`big_argument`); and `output_limits::ARGUMENT` while
+    // there is one.
+    let mut argument: Option<crate::types::SharedBytes> = None;
+    let mut argument_due = 0u8;
     let mut interrupted = crate::commands::blocking::Interrupted::default();
 
     // After a `SHUTDOWN` that failed: what follows it in the buffer is read
@@ -1362,20 +1831,40 @@ where
                     _ = &mut kill_rx => break,
                 }
             } else {
-                tokio::select! {
-                    // Normal case: data arrived from the client
-                    result = reader.read_buf(&mut buffer) => {
-                        match result? {
-                            0 => break,
-                            n => n,
+                // Whether the client was killed is asked once a turn, before its
+                // bytes: a client that never stops sending is closed too.
+                let mut woken = false;
+                let read = std::future::poll_fn(|cx| {
+                    // Woken: what this turn uses beside the task's own state is
+                    // asked for before the kernel is asked for the request.
+                    let again = std::mem::replace(&mut woken, true);
+                    if again {
+                        ask_for_state();
+                        ask_for(&*activity, 256);
+                        ask_for(&*query_buffer, 64);
+                        ask_for(&*writer, 64);
+                        commands::helpers::prefetch_line(combined.as_ptr());
+                    } else if std::pin::Pin::new(&mut kill_rx).poll(cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    match poll_read_into(&mut reader, cx, &mut buffer) {
+                        std::task::Poll::Ready(read) => std::task::Poll::Ready(Some(read)),
+                        // Woken with nothing to read: killed, it may be.
+                        std::task::Poll::Pending if again => {
+                            std::pin::Pin::new(&mut kill_rx).poll(cx).map(|_| None)
                         }
+                        std::task::Poll::Pending => std::task::Poll::Pending,
                     }
-                    // CLIENT KILL was called — close this connection immediately
-                    _ = &mut kill_rx => {
-                        // Send a final error so the client knows it was killed,
-                        // then break. Redis sends no response on kill — we match that.
-                        break;
-                    }
+                })
+                .await;
+                match read {
+                    Some(read) => match read? {
+                        0 => break,
+                        n => n,
+                    },
+                    // CLIENT KILL was called: the connection is closed at
+                    // once, with no reply, as in Redis.
+                    None => break,
                 }
             };
             // A full read means more is waiting: give the next one more room.
@@ -1471,7 +1960,8 @@ where
         // to be held. It is the same command: not recorded, settled or begun
         // again. WATCH: the replies have room to be over an output limit,
         // and are looked at before each command (#893).
-        let mut due = crate::output_limits::due_at_turn_start(&combined, pubsub.limits());
+        let mut due =
+            crate::output_limits::due_at_turn_start(&combined, pubsub.limits()) | argument_due;
         // Closed for its output buffer between two commands of this turn.
         let mut output_limit_closed = false;
 
@@ -1490,8 +1980,54 @@ where
             free: buffer.capacity().saturating_sub(buffer.len()),
         };
         let was_private_query_buffer = private_query_buffer;
+        // Write the reply `$response` of a `GET` and the value it left, with the
+        // replies before it: see `write_value`. Not one that is not wanted
+        // (`CLIENT REPLY OFF`): the line goes with the reply it begins. Nor one
+        // to a client held to an output limit, which counts all the replies to
+        // what one read brought: that one is built, as any other command's.
+        macro_rules! write_value_left {
+            ($value:ident, $response:ident, $consumed:ident) => {
+                if pubsub.limits().any_for(subscriptions.is_some()) {
+                    crate::big_reply::build(&mut $response, &$value);
+                } else if !reply_gate.drops_reply() {
+                    combined.append(&mut $response);
+                    let goes_on = Box::pin(write_value(
+                        $value,
+                        ValueReply {
+                            writer: &writer,
+                            out_buf: &mut combined,
+                            limits: pubsub.limits(),
+                            subscriptions: subscriptions.as_ref(),
+                            reader: &mut reader,
+                            kill_rx: &mut kill_rx,
+                            owed: carried.len() - carried_from + unpresented,
+                            carried: &mut carried,
+                            carried_from,
+                            held_elsewhere: lengths.len - (parse_offset + $consumed),
+                            activity: &activity,
+                            client_id,
+                        },
+                    ))
+                    .await;
+                    if !goes_on {
+                        // Nothing can follow a reply cut short.
+                        output_limit_closed = true;
+                        break;
+                    }
+                }
+            };
+        }
+        let first_offset = parse_offset;
+        let mut asked_to = 0usize;
         'commands: while parse_offset < lengths.presented
-            && let Some((consumed, cmd)) = match if buffer.get(parse_offset) == Some(&b'*') {
+            && {
+                if parse_offset != first_offset && parse_offset >= asked_to {
+                    asked_to = parse_offset
+                        + crate::server::ask_for_keys(&buffer[parse_offset..], &store[selected_db]);
+                }
+                true
+            }
+            && let Some((consumed, mut cmd)) = match if buffer.get(parse_offset) == Some(&b'*') {
                 progress.next_resp_request(&mut buffer, parse_offset, authenticated_user.is_some())
             } else {
                 progress.next_inline_request(&mut buffer, parse_offset, &mut lengths)
@@ -1558,6 +2094,20 @@ where
                     activity.record(&cmd, selected_db);
                 }
             } else {
+                // The value that was read into a block of its own.
+                if due & crate::output_limits::ARGUMENT != 0 {
+                    use crate::output_limits::{ARGUMENT, GIVEN, REDISPATCH};
+                    if due & GIVEN != 0 && due & REDISPATCH == 0 {
+                        // That command is over: this is another.
+                        due &= !(ARGUMENT | GIVEN);
+                        argument = None;
+                        argument_due = 0;
+                    } else if let (Some(block), Some(value)) = (&argument, cmd.get_mut(2)) {
+                        *value = block;
+                        blocking_slot.give_argument(block.clone());
+                        due |= GIVEN;
+                    }
+                }
                 // `client-output-buffer-limit`, after each reply once the
                 // replies could be over it (#893): a client over its hard
                 // limit is closed before this command runs, as Redis closes
@@ -1642,6 +2192,12 @@ where
                 #[cfg(feature = "lua")]
                 if let Some(waits) = &script_waits {
                     waits.release();
+                }
+                // What a slot import's source sends behind this command while
+                // it is held, the import's first one included, is read ahead
+                // as the import's (`carried_too_much`).
+                if crate::cluster::migration::applies_to_import(&cluster_state, &cmd, client_id) {
+                    activity.set_import_source(true);
                 }
                 let gated: std::pin::Pin<
                     Box<
@@ -1889,10 +2445,24 @@ where
                         if crate::aof::take_wait(&mut aof_wait, &mut aof_refused_from) {
                             crate::aof::written(&aof_tx).await;
                         }
-                        // Values the command left to free before its reply: freed
-                        // here, out of its gates, as long work (#762).
-                        if let Some(offload) = wait.take_offload() {
-                            crate::deferred::finish_on_tokio(offload, &mut response);
+                        if let Some(value) = wait.take_value() {
+                            write_value_left!(value, response, consumed);
+                        } else if let Some(left) = wait.take_beside() {
+                            let aof =
+                                crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+                            let at = (selected_db, aof, resp_version);
+                            let env = || client_env!();
+                            let done = crate::deferred::beside(left, env, at, response);
+                            response = Box::pin(done).await;
+                            // Sent back by a `CLIENT PAUSE` set meanwhile.
+                            if crate::pause::is_held(&response) {
+                                due |= crate::output_limits::REDISPATCH;
+                                continue;
+                            }
+                        } else if let Some(offload) = wait.take_offload() {
+                            let ran = std::mem::take(&mut response);
+                            response =
+                                Box::pin(crate::deferred::finish_on_tokio(offload, ran)).await;
                         } else {
                             let limit = HardLimit::new(
                                 pubsub.limits(),
@@ -1960,7 +2530,7 @@ where
                     parse_offset += consumed;
                     continue;
                 }
-                let mut waited_from: Option<u64> = None;
+                let mut waited_from: Option<(u64, u64)> = None;
                 let mut response = commands::execute_command(Ctx {
                     cmd,
                     store: &store,
@@ -2001,14 +2571,36 @@ where
                     // Before its reply: what its client is told of what it did
                     // before it parked, or stopped to be run again.
                     crate::tracking::put_what_came_before(&mut combined);
-                    waited_from = Some(now_us());
+                    // What it took here, read before anything is awaited: another
+                    // connection's command has its own time put there meanwhile.
+                    let ran = if wait.runs_again() {
+                        0
+                    } else {
+                        crate::cmdstats::last_command_us()
+                    };
+                    waited_from = Some((ran, now_us()));
                     if crate::aof::take_wait(&mut aof_wait, &mut aof_refused_from) {
                         crate::aof::written(&aof_tx).await;
                     }
-                    // Values the command left to free before its reply: freed
-                    // here, out of its gates, as long work (#762).
-                    if let Some(offload) = wait.take_offload() {
-                        crate::deferred::finish_on_tokio(offload, &mut response);
+                    if let Some(value) = wait.take_value() {
+                        write_value_left!(value, response, consumed);
+                        // The command's time, without its client's to read the reply.
+                        waited_from = Some((ran, now_us()));
+                    } else if let Some(left) = wait.take_beside() {
+                        let aof =
+                            crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+                        let at = (selected_db, aof, resp_version);
+                        let env = || client_env!();
+                        let done = crate::deferred::beside(left, env, at, response);
+                        response = Box::pin(done).await;
+                        // Sent back by a `CLIENT PAUSE` set meanwhile.
+                        if crate::pause::is_held(&response) {
+                            due |= crate::output_limits::REDISPATCH;
+                            continue;
+                        }
+                    } else if let Some(offload) = wait.take_offload() {
+                        let ran = std::mem::take(&mut response);
+                        response = Box::pin(crate::deferred::finish_on_tokio(offload, ran)).await;
                     } else {
                         let limit = HardLimit::new(
                             pubsub.limits(),
@@ -2069,8 +2661,10 @@ where
                 // What the handler measured, and for a command that waited
                 // (`BLPOP`) the wait as well: the clock is not read again
                 // around every command for this.
-                let elapsed_us = crate::cmdstats::last_command_us()
-                    + waited_from.map_or(0, |from| now_us().saturating_sub(from));
+                let elapsed_us = match waited_from {
+                    None => crate::cmdstats::last_command_us(),
+                    Some((ran, from)) => ran + now_us().saturating_sub(from),
+                };
 
                 if elapsed_us >= slowlog.threshold_us() {
                     let client_name = client_registry
@@ -2080,9 +2674,14 @@ where
                     // The command is still where it was read: it is read
                     // again for the log, now that it has turned out slow,
                     // where every command used to be copied in case it did.
-                    if let Ok(Some((_, slow_cmd))) =
+                    if let Ok(Some((_, mut slow_cmd))) =
                         resp::parse::next_request(&mut buffer, parse_offset)
                     {
+                        if let (Some(block), Some(value)) = (&argument, slow_cmd.get_mut(2))
+                            && due & crate::output_limits::GIVEN != 0
+                        {
+                            *value = block;
+                        }
                         slowlog.record(&slow_cmd, elapsed_us, &peer_addr, client_name);
                     }
                 }
@@ -2231,10 +2830,11 @@ where
             // A replica does not take replicas of its own (#144).
             // Inside MULTI they are refused, as in Redis (`queue_refusal`), and
             // the transaction with them: they do not hand the connection over.
-            if (cmd_name == "PSYNC" || cmd_name == "SYNC") && !tx.active && repl_state.is_slave() {
-                combined.extend_from_slice(&crate::resp::write::resp_error(
-                    crate::replication::NOT_A_MASTER,
-                ));
+            if (cmd_name == "PSYNC" || cmd_name == "SYNC")
+                && !tx.active
+                && let Some(why) = repl_state.takes_no_replica(&cluster_state)
+            {
+                combined.extend_from_slice(&crate::resp::write::resp_error(why));
                 parse_offset += consumed;
                 continue;
             }
@@ -3453,7 +4053,13 @@ where
                             refusal
                         }
                         None => {
-                            tx.queue.push(cmd.iter().map(|s| s.to_vec()).collect());
+                            tx.queue_command(&cmd);
+                            if transaction_past_limit(&tx, client_id) {
+                                combined.extend_from_slice(b"+QUEUED\r\n");
+                                parse_offset += consumed;
+                                quit_requested = true;
+                                break;
+                            }
                             b"+QUEUED\r\n".to_vec()
                         }
                     }
@@ -3747,7 +4353,10 @@ where
                 resp::parse::PRIVATE_QUERY_BUFFER_MIN_CAPACITY.saturating_sub(buffer.len()),
             );
         }
-        if reserve_hint > buffer.capacity() && !fed_from_carried {
+        if reserve_hint > buffer.capacity()
+            && !fed_from_carried
+            && !crate::big_argument::is_cut(&buffer[parse_offset..], crate::big_argument::MIN)
+        {
             buffer.reserve(reserve_hint.saturating_sub(buffer.len()));
         }
         query_buffer_peak = query_buffer_peak.max(reserve_hint);
@@ -3791,6 +4400,19 @@ where
         } else {
             // A request partly held: the buffer is in use.
             unused_turns = 0;
+            if request_past_limit(
+                &progress,
+                &buffer[read_start..],
+                argument.as_ref().map_or(0, |value| value.len()),
+                &tx,
+                &cluster_state,
+                client_id,
+            ) {
+                quit_requested = true;
+            }
+            if progress.minimum_capacity() >= crate::big_argument::MIN {
+                due |= crate::output_limits::CUT;
+            }
             // Only compact when we've consumed a meaningful chunk AND there's
             // data left to preserve. This amortizes the memmove cost.
             if read_start > 0 && read_start > buffer.len() / 2 {
@@ -3847,18 +4469,36 @@ where
             // Polled once here, where nearly every write finishes: the
             // client is read meanwhile only if it does not.
             None => {
-                let mut write = std::pin::pin!(write_tcp_batch(&writer, &mut combined));
-                match std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx)))
-                    .await
+                // A busy worker runs the requests that are ready before it
+                // writes the replies, and then writes those of all of them
+                // one after another, as Redis does: a client process that is
+                // sent several is woken for the first and still awake for
+                // the next, and to wake one costs the server more than to
+                // run a request. The writer is held from now on: what is
+                // pushed to this client meanwhile, that a key it has just
+                // read is written say, follows the replies.
+                let mut held = None;
+                if worker_is_busy() && waiting != 0 {
+                    held = writer.try_lock().ok();
+                    if held.is_some() {
+                        after_the_ready().await;
+                    }
+                }
+                match std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(write_at_once(&writer, held.take(), &mut combined, cx))
+                })
+                .await
                 {
-                    std::task::Poll::Ready(written) => written,
-                    std::task::Poll::Pending => {
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e),
+                    Ok(Some(begun)) => {
                         let limit = HardLimit::new(
                             pubsub.limits(),
                             subscriptions.is_some(),
                             waiting + carried.len() - carried_from + unpresented,
                             client_id,
                         );
+                        let write = std::pin::pin!(write_rest(&writer, begun, &mut combined));
                         read_while_writing(
                             write,
                             &mut reader,
@@ -3919,6 +4559,56 @@ where
         // QUIT: the +OK is on the wire now, so drop the connection.
         if quit_requested {
             break;
+        }
+
+        // A turn that gave a command the value read for it, or that ends inside
+        // the next `SET`'s: cut out of the request and read here, if nothing
+        // else of the connection is under way (`big_argument`).
+        if due & (crate::output_limits::GIVEN | crate::output_limits::CUT) != 0 {
+            if due & crate::output_limits::GIVEN != 0 {
+                argument = None;
+                argument_due = 0;
+            }
+            if due & crate::output_limits::CUT != 0
+                && argument.is_none()
+                && unpresented == 0
+                && carried.is_empty()
+                && shutdown_wait.is_none()
+                && connection_handoff.is_none()
+                && let Some((block, besides)) =
+                    crate::big_argument::cut(&mut buffer, read_start, crate::big_argument::MIN)
+            {
+                progress.argument_cut_out();
+                let request = &buffer[read_start..];
+                let import =
+                    crate::cluster::migration::is_import_data(&cluster_state, request, client_id);
+                let reads = crate::big_argument::Reads {
+                    activity: &activity,
+                    query_buffer: &query_buffer,
+                    besides,
+                    counted: if import {
+                        0
+                    } else {
+                        block.wanted() + 2 + tx.queued_bytes()
+                    },
+                    client_id,
+                };
+                // Boxed, and so polled out of line, as the other cold waits.
+                let read = Box::pin(crate::big_argument::read(
+                    &mut reader,
+                    block,
+                    reads,
+                    query_buffer_idle_resize_after,
+                ));
+                tokio::select! {
+                    read = read => match read {
+                        Some(value) => argument = Some(value),
+                        None => break,
+                    },
+                    _ = &mut kill_rx => break,
+                }
+                argument_due = crate::output_limits::ARGUMENT;
+            }
         }
 
         // SHUTDOWN: what came before it is on the wire now. The connection

@@ -1958,6 +1958,343 @@ fn a_replica_continued_by_a_promoted_master_gets_every_write_after_its_next_resy
     );
 }
 
+/// A write a promoted node accepts the moment it takes writes, the rest of
+/// the promotion still to come (held there by a failpoint), is in its
+/// stream: the old master's other replica, continued from the point where
+/// the two streams part, is sent it. On a node that was a replica from the
+/// start, and on one that kept a backlog of its own as a master before.
+#[test]
+fn a_write_accepted_as_a_node_is_promoted_reaches_the_replicas_it_continues() {
+    for io in io_models() {
+        for was_master in [false, true] {
+            let what = format!("{io}, a master before: {was_master}");
+            let master = Server::start(&["--io-model", io]);
+            let master_port = master.port.to_string();
+            let promoted = Server::start_with_env(
+                &["--io-model", io],
+                &[("KIVIDB_TEST_FAILPOINTS", "promotion-takes-writes")],
+            );
+            let promoted_port = promoted.port.to_string();
+            let follower = Server::start(&["--io-model", io]);
+            let (mut m, mut p, mut f) = (master.conn(), promoted.conn(), follower.conn());
+            if was_master {
+                assert!(p.cmd(&["SET", "own", "1"]).ok(), "{what}");
+                assert!(
+                    f.cmd(&["REPLICAOF", "127.0.0.1", &promoted_port]).ok(),
+                    "{what}"
+                );
+                wait_link_up(&mut f);
+            }
+            write_batch(&mut m, 0, 50);
+            for c in [&mut p, &mut f] {
+                assert!(
+                    c.cmd(&["REPLICAOF", "127.0.0.1", &master_port]).ok(),
+                    "{what}"
+                );
+            }
+            // Both hold the master's dataset and are at its offset.
+            for c in [&mut p, &mut f] {
+                wait_link_up(c);
+                wait_until("the master's dataset", || {
+                    c.cmd(&["GET", "key:0:49"]) == V::Str("value".into())
+                });
+            }
+            assert_same_dataset(&mut m, &mut p);
+            assert_same_dataset(&mut m, &mut f);
+
+            let held = promoted.dir.join("failpoint.promotion-takes-writes.1");
+            let promotion = {
+                let mut c = promoted.conn();
+                std::thread::spawn(move || c.cmd(&["REPLICAOF", "NO", "ONE"]))
+            };
+            wait_until("the promotion to take writes", || held.exists());
+            // On several connections: one served by the worker the promotion
+            // is held on is answered only once it is let go.
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let writers: Vec<_> = (0..8)
+                .map(|i| {
+                    let written = Arc::clone(&written);
+                    let port = promoted.port;
+                    std::thread::spawn(move || {
+                        let mut c = Conn::connect(port);
+                        let reply = c.cmd(&["SET", &format!("held:{i}"), "1"]);
+                        written.fetch_add(1, Ordering::SeqCst);
+                        reply
+                    })
+                })
+                .collect();
+            wait_until("a write while the promotion is held", || {
+                written.load(Ordering::SeqCst) > 0
+            });
+            assert!(held.exists(), "{what}");
+            std::fs::remove_file(&held).unwrap();
+            assert!(promotion.join().unwrap().ok(), "{what}");
+            for writer in writers {
+                let reply = writer.join().unwrap();
+                assert!(reply.ok(), "{what}: {reply:?}");
+            }
+
+            assert!(
+                f.cmd(&["REPLICAOF", "127.0.0.1", &promoted_port]).ok(),
+                "{what}"
+            );
+            wait_until("the follower to be continued", || {
+                p.stat("sync_partial_ok") + p.stat("sync_full") > i64::from(was_master)
+            });
+            wait_link_up(&mut f);
+            assert!(p.cmd(&["SET", "after", "1"]).ok(), "{what}");
+            wait_until("the write made after it was continued", || {
+                f.cmd(&["GET", "after"]) == V::Str("1".into())
+            });
+            for i in 0..8 {
+                assert_eq!(
+                    f.cmd(&["GET", &format!("held:{i}")]),
+                    V::Str("1".into()),
+                    "{what}: held:{i} did not reach the follower"
+                );
+            }
+            assert_same_dataset(&mut p, &mut f);
+            assert_eq!(p.stat("sync_partial_ok"), 1, "{what}: {}", promoted.log());
+        }
+    }
+}
+
+/// A replica keeps what it records of its master's stream for as long as it
+/// is a replica: `repl-backlog-ttl` counts from its promotion. Its timer
+/// running while the promotion sets the stream up (held there by a
+/// failpoint) leaves the backlog on, and a replica continued next is sent
+/// every write made since.
+#[test]
+fn repl_backlog_ttl_does_not_release_the_backlog_of_a_replica_being_promoted() {
+    let master = Server::start(&[]);
+    let master_port = master.port.to_string();
+    let promoted = Server::start_with_env(
+        &[
+            "--repl-backlog-ttl",
+            "1",
+            "--replicaof",
+            "127.0.0.1",
+            &master_port,
+        ],
+        &[("KIVIDB_TEST_FAILPOINTS", "promotion-stream")],
+    );
+    let follower = Server::start(&["--replicaof", "127.0.0.1", &master_port]);
+    let (mut m, mut p, mut f) = (master.conn(), promoted.conn(), follower.conn());
+    wait_link_up(&mut p);
+    wait_link_up(&mut f);
+    // Longer than the time to live, never a second without a write.
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut round = 0;
+    while Instant::now() < until {
+        write_batch(&mut m, round, 1);
+        round += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_same_dataset(&mut m, &mut p);
+    assert_same_dataset(&mut m, &mut f);
+    assert!(
+        !promoted.log().contains("backlog released"),
+        "{}",
+        promoted.log()
+    );
+
+    let held = promoted.dir.join("failpoint.promotion-stream.1");
+    let promotion = {
+        let mut c = promoted.conn();
+        std::thread::spawn(move || c.cmd(&["REPLICAOF", "NO", "ONE"]))
+    };
+    wait_until("the promotion to set its stream up", || held.exists());
+    // The timer runs once a second.
+    std::thread::sleep(Duration::from_millis(2500));
+    std::fs::remove_file(&held).unwrap();
+    assert!(promotion.join().unwrap().ok());
+    write_batch(&mut p, round, 10);
+
+    let promoted_port = promoted.port.to_string();
+    assert!(f.cmd(&["REPLICAOF", "127.0.0.1", &promoted_port]).ok());
+    wait_until("the follower to be synced", || {
+        p.stat("sync_partial_ok") + p.stat("sync_full") > 0
+    });
+    wait_link_up(&mut f);
+    write_batch(&mut p, round + 1, 10);
+    assert_same_dataset(&mut p, &mut f);
+}
+
+/// A master whose replica is away gives its backlog up, and goes on taking
+/// writes that are in no stream. The replica comes back when another has
+/// synced since: it is sent the dataset, not continued. Asked for under the
+/// master's own id, under the id of the stream the master followed before it
+/// was promoted, and with the fingerprint of the dataset it started with;
+/// the AOF off (the offset stands still meanwhile), on, and switched off
+/// once the backlog is gone.
+#[test]
+fn a_replica_away_since_before_the_backlog_was_released_is_sent_the_dataset() {
+    for by in ["id", "second id", "fingerprint"] {
+        for aof in ["off", "on", "on, then off"] {
+            let what = format!("by {by}, AOF {aof}");
+            let old = Server::start(&[]);
+            let old_port = old.port.to_string();
+            let mut master = Server::start_with_env(
+                if aof == "off" {
+                    &[]
+                } else {
+                    &["--appendonly", "yes"]
+                },
+                &[("KIVIDB_TEST_FAILPOINTS", "repl-backlog-ttl")],
+            );
+            let away = Server::start(&[]);
+            let mut a = away.conn();
+            let follow = |c: &mut Conn, port: &str| {
+                assert!(c.cmd(&["REPLICAOF", "127.0.0.1", port]).ok(), "{what}");
+                wait_link_up(c);
+            };
+            if by == "second id" {
+                let mut o = old.conn();
+                let mut m = master.conn();
+                follow(&mut m, &old_port);
+                follow(&mut a, &old_port);
+                write_batch(&mut o, 0, 10);
+                assert_same_dataset(&mut o, &mut m);
+                assert_same_dataset(&mut o, &mut a);
+                // Both cut off at one point of the stream: nothing is
+                // written, and no heartbeat is due for ten seconds.
+                assert!(a.cmd(&["REPLICAOF", "127.0.0.1", "1"]).ok(), "{what}");
+                assert!(m.cmd(&["REPLICAOF", "NO", "ONE"]).ok(), "{what}");
+            } else {
+                let mut m = master.conn();
+                write_batch(&mut m, 0, 10);
+                follow(&mut a, &master.port.to_string());
+                assert_same_dataset(&mut m, &mut a);
+                assert!(a.cmd(&["REPLICAOF", "127.0.0.1", "1"]).ok(), "{what}");
+                if by == "fingerprint" {
+                    assert!(m.cmd(&["SAVE"]).ok(), "{what}");
+                    let _ = std::fs::remove_file(master.dir.join("dump.kdb.repl"));
+                    master.kill();
+                    master.restart();
+                }
+            }
+            let mut m = master.conn();
+            let released = "replication backlog released";
+            assert!(!master.log().contains(released), "{what}");
+            let over = master.dir.join("inject.repl-backlog-ttl");
+            std::fs::write(&over, "").unwrap();
+            wait_until("the backlog to be released", || {
+                master.log().contains(released)
+            });
+            std::fs::remove_file(&over).unwrap();
+            if aof == "on, then off" {
+                assert!(m.cmd(&["CONFIG", "SET", "appendonly", "no"]).ok(), "{what}");
+            }
+            write_batch(&mut m, 1, 10);
+
+            let new = Server::start(&[]);
+            let master_port = master.port.to_string();
+            let mut n = new.conn();
+            follow(&mut n, &master_port);
+            let continued = m.stat("sync_partial_ok");
+            follow(&mut a, &master_port);
+            write_batch(&mut m, 2, 10);
+            assert_eq!(m.stat("sync_partial_ok"), continued, "{what}: continued");
+            assert_same_dataset(&mut m, &mut n);
+            assert_same_dataset(&mut m, &mut a);
+        }
+    }
+}
+
+/// A master that releases its backlog moves its offset by one: a replica
+/// that syncs afterwards is ahead of one that was away since before, though
+/// the writes in between are in no stream. From that step on the offset is
+/// one and the same everywhere: `INFO`, the full sync, the backlog, the
+/// acknowledgements (`WAIT`), the saved point, and a promotion of the
+/// replica that synced.
+#[test]
+fn a_replica_synced_after_the_backlog_was_released_is_ahead_of_one_away_since_before() {
+    fn offset(c: &mut Conn, field: &str) -> u64 {
+        c.info("replication", field).parse().unwrap()
+    }
+    for aof in [false, true] {
+        let what = format!("AOF {aof}");
+        let args: &[&str] = if aof { &["--appendonly", "yes"] } else { &[] };
+        let master =
+            Server::start_with_env(args, &[("KIVIDB_TEST_FAILPOINTS", "repl-backlog-ttl")]);
+        let master_port = master.port.to_string();
+        let away = Server::start(args);
+        let (mut m, mut a) = (master.conn(), away.conn());
+        write_batch(&mut m, 0, 10);
+        assert!(a.cmd(&["REPLICAOF", "127.0.0.1", &master_port]).ok());
+        wait_link_up(&mut a);
+        write_batch(&mut m, 1, 10);
+        assert_same_dataset(&mut m, &mut a);
+        assert!(a.cmd(&["REPLICAOF", "127.0.0.1", "1"]).ok());
+        wait_until("the master to have no replica", || {
+            m.info("replication", "connected_slaves") == "0"
+        });
+        let before = offset(&mut m, "master_repl_offset");
+        let away_at = offset(&mut a, "slave_repl_offset");
+        assert!(away_at <= before, "{what}");
+
+        let over = master.dir.join("inject.repl-backlog-ttl");
+        std::fs::write(&over, "").unwrap();
+        wait_until("the backlog to be released", || {
+            master.log().contains("replication backlog released")
+        });
+        std::fs::remove_file(&over).unwrap();
+        assert_eq!(offset(&mut m, "master_repl_offset"), before + 1, "{what}");
+        write_batch(&mut m, 2, 10);
+        let base = offset(&mut m, "master_repl_offset");
+        assert_eq!(base > before + 1, aof, "{what}: counted for the AOF only");
+
+        let new = Server::start(args);
+        let mut n = new.conn();
+        assert!(n.cmd(&["REPLICAOF", "127.0.0.1", &master_port]).ok());
+        wait_link_up(&mut n);
+        assert_eq!(offset(&mut a, "slave_repl_offset"), away_at, "{what}");
+        assert!(offset(&mut n, "slave_repl_offset") > away_at, "{what}");
+        // The backlog begins with the byte after the full sync.
+        write_batch(&mut m, 3, 10);
+        assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{what}");
+        wait_until("the backlog to be reported", || {
+            offset(&mut m, "repl_backlog_first_byte_offset") == base + 1
+        });
+        assert_same_dataset(&mut m, &mut n);
+        let replica_at = offset(&mut n, "slave_repl_offset");
+        assert!(
+            replica_at <= offset(&mut m, "master_repl_offset"),
+            "{what}: ahead of its master"
+        );
+
+        // What a save records, on the master (with the AOF on) and on the
+        // replica: heartbeats may move the offset around it.
+        for (c, server, field, saves) in [
+            (&mut m, &master, "master_repl_offset", aof),
+            (&mut n, &new, "slave_repl_offset", true),
+        ] {
+            let from = offset(c, field);
+            assert!(c.cmd(&["SAVE"]).ok(), "{what}");
+            let to = offset(c, field);
+            let point = std::fs::read_to_string(server.dir.join("dump.kdb.repl"));
+            assert_eq!(point.is_ok(), saves, "{what}: {field}");
+            if let Ok(point) = point {
+                let saved: u64 = point.lines().nth(2).unwrap().parse().unwrap();
+                assert!((from..=to).contains(&saved), "{what}: {field}: {saved}");
+            }
+        }
+
+        // The replica that synced is promoted, and goes on from there: the
+        // one that was away is sent its dataset.
+        assert!(n.cmd(&["REPLICAOF", "NO", "ONE"]).ok());
+        assert!(offset(&mut n, "master_repl_offset") >= replica_at);
+        write_batch(&mut n, 4, 10);
+        let new_port = new.port.to_string();
+        assert!(a.cmd(&["REPLICAOF", "127.0.0.1", &new_port]).ok());
+        wait_link_up(&mut a);
+        write_batch(&mut n, 5, 10);
+        assert_same_dataset(&mut n, &mut a);
+        assert_eq!(n.stat("sync_full"), 1, "{what}");
+        assert_eq!(n.stat("sync_partial_ok"), 0, "{what}");
+    }
+}
+
 /// Several connections writing the same keys at once: the replica — and the
 /// append-only file — must take those writes in the order the master did.
 /// They did not; with six writers, hundreds of list elements were out of
@@ -6761,5 +7098,97 @@ fn a_replica_is_continued_by_a_node_promoted_after_a_save() {
             "{io}: continued, not sent everything"
         );
         assert_eq!(r.stat("sync_full"), 0, "{io}");
+    }
+}
+
+// ── A save on a replica ─────────────────────────────────────────────────────
+
+/// While a background save on a replica writes its snapshot, the stream goes
+/// on being applied and clients are answered, one that runs a transaction
+/// among them. The point saved beside the dump is the one the dump was
+/// captured at: a replica killed after it continues from there, and every
+/// write made during the save is applied once.
+#[test]
+fn a_replica_serves_its_clients_while_it_saves() {
+    for io in io_models() {
+        for aof in [false, true] {
+            let what = format!("{io}, aof={aof}");
+            let master = Server::start(&["--io-model", io]);
+            let port = master.port.to_string();
+            let mut args = vec!["--io-model", io, "--replicaof", "127.0.0.1", &port];
+            if aof {
+                args.push("--aof");
+            }
+            let mut replica =
+                Server::start_with_env(&args, &[("KIVIDB_TEST_FAILPOINTS", "snapshot-writing")]);
+            let holder = Holder::releasing(&replica.dir);
+            let mut m = master.conn();
+            let mut r = replica.conn();
+            wait_link_up(&mut r);
+            write_batch(&mut m, 0, 20);
+            assert_same_dataset(&mut m, &mut r);
+
+            let (mut transaction, mut other) = (replica.conn(), answered_conn(&replica));
+            assert!(transaction.cmd(&["MULTI"]).ok());
+            assert_eq!(transaction.cmd(&["GET", "counter"]).s(), "QUEUED");
+            holder.hold();
+            assert!(!matches!(r.cmd(&["BGSAVE"]), V::Err(_)), "{what}");
+            wait_until("the save to write its snapshot", || {
+                std::fs::read_dir(&replica.dir).unwrap().flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("failpoint.snapshot-writing.")
+                })
+            });
+
+            // A write of one key, then a transaction, which the applier
+            // takes the command gate for in the two ways it does.
+            write_batch(&mut m, 1, 1);
+            std::thread::sleep(Duration::from_millis(300));
+            send_only(&mut transaction, &["EXEC"]);
+            let answered = replied_within(&mut transaction, Duration::from_secs(5));
+            send_only(&mut other, &["GET", "counter"]);
+            let served = replied_within(&mut other, Duration::from_secs(5));
+            assert!(
+                answered && served,
+                "{what}: during the save, EXEC answered: {answered}, another client's GET: \
+                 {served}"
+            );
+            assert!(matches!(transaction.read(), V::Arr(_)));
+            assert!(matches!(other.read(), V::Str(_)));
+            assert!(m.cmd(&["MULTI"]).ok());
+            for _ in 0..3 {
+                m.cmd(&["INCR", "counter"]);
+            }
+            assert!(matches!(m.cmd(&["EXEC"]), V::Arr(_)));
+            write_batch(&mut m, 2, 20);
+            assert_same_dataset(&mut m, &mut other);
+            assert_eq!(
+                other.info("persistence", "rdb_bgsave_in_progress"),
+                "1",
+                "{what}: the save was held all the while"
+            );
+
+            holder.release();
+            wait_until("the save to end", || {
+                other.info("persistence", "rdb_bgsave_in_progress") == "0"
+            });
+            assert_eq!(other.info("persistence", "rdb_last_bgsave_status"), "ok");
+            assert!(replica.dir.join("dump.kdb.repl").exists(), "{what}");
+            drop((r, transaction, other));
+
+            // Killed, so that nothing is saved again: with no AOF it comes
+            // back as the dump, and goes on from the point beside it.
+            let full = m.stat("sync_full");
+            replica.kill();
+            write_batch(&mut m, 3, 5);
+            replica.restart();
+            let mut r = replica.conn();
+            wait_link_up(&mut r);
+            assert_same_dataset(&mut m, &mut r);
+            if !aof {
+                assert_eq!(m.stat("sync_full"), full, "{what}: {}", replica.log());
+            }
+        }
     }
 }

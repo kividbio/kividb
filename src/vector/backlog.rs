@@ -96,6 +96,9 @@ pub struct Backlog {
     jobs: AtomicUsize,
     tickets: AtomicU64,
     keys: Box<[parking_lot::Mutex<()>]>,
+    /// Writes that found enough in the backlog and wait for room, the first come
+    /// first ([`Room`]): one a connection at most.
+    room: parking_lot::Mutex<VecDeque<tokio::sync::oneshot::Sender<()>>>,
     /// The helpers leave this graph's jobs alone ([`Backlog::hold`]).
     #[cfg(test)]
     held: std::sync::atomic::AtomicBool,
@@ -110,6 +113,7 @@ impl Default for Backlog {
             #[cfg(test)]
             held: std::sync::atomic::AtomicBool::new(false),
             tickets: AtomicU64::new(0),
+            room: parking_lot::Mutex::new(VecDeque::new()),
             keys: (0..KEY_LOCKS)
                 .map(|_| parking_lot::Mutex::new(()))
                 .collect(),
@@ -296,6 +300,92 @@ impl Backlog {
     }
 }
 
+// ── Writes that wait for room ────────────────────────────────────────────────
+//
+// Beside searches that keep the workers busy (`beside`), a write that finds
+// more vectors in the backlog than there are threads to link them leaves its vector there all the same, and its connection
+// waits, its worker serving others, until a link has ended for it. A link made
+// in the write would take a CPU from the searches outside the links' share of
+// the time (`deferred::Shares`). So a writer with no pace of its own is held
+// to the pace of the links.
+
+/// How long a write waits for room at most. The links go on whatever else
+/// runs, so this is not reached unless they stop.
+const ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Room in a backlog that a write waits for before its reply.
+pub struct Room(tokio::sync::oneshot::Receiver<()>);
+
+impl Room {
+    /// Until there is room, the graph is gone, or [`ROOM_WAIT`] is over.
+    pub async fn wait(self) {
+        let _ = tokio::time::timeout(ROOM_WAIT, self.0).await;
+    }
+}
+
+thread_local! {
+    /// The write running on this thread can wait for room.
+    static CAN_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The room it is to wait for.
+    static ROOM: std::cell::Cell<Option<Room>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `index`, which indexes what a client's command wrote. Where a backlog
+/// it writes to has enough in it and the command's connection can wait, it is
+/// given the wait, to have before the reply.
+pub(crate) fn waiting_for_room(
+    blocking: &mut Option<&mut crate::commands::blocking::BlockingCtl>,
+    index: impl FnOnce(),
+) {
+    let slot = match blocking {
+        Some(slot) if slot.awaitable && super::beside::busy() => slot,
+        _ => return index(),
+    };
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CAN_WAIT.with(|can| can.set(false));
+        }
+    }
+    CAN_WAIT.with(|can| can.set(true));
+    let back = Back;
+    index();
+    drop(back);
+    if let Some(room) = ROOM.with(|room| room.take()) {
+        slot.room = Some(room);
+        slot.after = true;
+    }
+}
+
+impl Backlog {
+    /// Have the write that runs on this thread wait for room, if links are
+    /// queued to make it.
+    fn wait_for_room(&self) {
+        let mut waiting = self.room.lock();
+        // Looked at under the lock, which the last link takes after it is
+        // counted out: it sees this write, or this write sees it gone.
+        if self.queued() > 0 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            waiting.push_back(tx);
+            ROOM.with(|room| room.set(Some(Room(rx))));
+        }
+    }
+
+    /// A queued link has ended, and is counted out.
+    fn made_room(&self) {
+        let mut waiting = self.room.lock();
+        if self.queued() == 0 {
+            waiting.clear(); // each is told
+            return;
+        }
+        while let Some(write) = waiting.pop_front() {
+            if write.send(()).is_ok() {
+                return;
+            } // else it waits no more
+        }
+    }
+}
+
 /// Index `vector` of the document at `key` (`doc` its id): into the
 /// backlog for a helper to link, or, when the backlog is full or there is
 /// no helper, into the graph here and now.
@@ -332,10 +422,17 @@ pub(super) fn write_one(
     // The first vector makes the slots (and sets the dimension).
     let first_or_small = index.slots().is_none_or(|s| s.dim() != vector.len())
         || index.live_count.load(Relaxed) < HERE_BELOW;
-    if !first_or_small && helpers() == 0 && link_after_alone(index, key, &vector, metric, doc) {
+    // The threads searches go to link it while searches keep the workers
+    // busy: see `beside`.
+    let beside = !first_or_small && super::beside::busy() && !none_configured();
+    if !first_or_small
+        && !beside
+        && helpers() == 0
+        && link_after_alone(index, key, &vector, metric, doc)
+    {
         return;
     }
-    let here = first_or_small || helpers() == 0;
+    let here = first_or_small || (!beside && helpers() == 0);
     if here {
         let _key = index.backlog.lock_key(key);
         let seen = index.backlog.ticket(key);
@@ -350,22 +447,63 @@ pub(super) fn write_one(
     // A full backlog, or a queue of this graph's jobs twice that long (left
     // behind by writes that linked their own vectors while the helpers had
     // no CPU time): the write links its vector itself.
-    if waiting > most || (job.is_some() && index.backlog.queued() >= 2 * most) {
-        link_own(index, key, ticket, metric);
+    let queued = index.backlog.queued();
+    let full = waiting > most || (job.is_some() && queued >= 2 * most);
+    // Beside searches its connection waits for room instead, and from fewer
+    // vectors on: every search measures them all, and a full backlog of long
+    // vectors made each take a tenth more. A few keep the links going.
+    let waits = beside
+        && CAN_WAIT.with(|c| c.get())
+        && (waiting > super::beside::workers().max(4) || full)
+        && waiting <= 2 * most
+        && queued < 4 * most;
+    if full && !waits {
+        if beside {
+            link_own_beside(index, key, ticket, metric);
+        } else {
+            link_own(index, key, ticket, metric);
+        }
         return;
     }
     let Some(key) = job else {
+        if waits {
+            index.backlog.wait_for_room();
+        }
         return; // the key's queued job takes this vector
     };
     index.backlog.jobs.fetch_add(1, AcqRel);
-    let mut jobs = POOL.jobs.lock();
-    jobs.push_back(Job {
+    if waits {
+        index.backlog.wait_for_room();
+    }
+    let job = Job {
         index: Arc::downgrade(index),
         key,
         metric: metric.clone(),
-    });
+    };
+    if beside {
+        crate::deferred::link_beside_searches(move || job.run());
+        return;
+    }
+    let mut jobs = POOL.jobs.lock();
+    jobs.push_back(job);
     drop(jobs);
     POOL.ready.notify_one();
+}
+
+/// A write beside searches links its vector itself, where it can neither leave
+/// it queued nor wait: in its share of the links' time, and, inside an `EXEC`,
+/// once the gate is open.
+fn link_own_beside(index: &Arc<HnswIndex>, key: &str, ticket: u64, metric: &DistanceMetric) {
+    let graph = Arc::downgrade(index);
+    let (key, metric) = (Arc::<str>::from(key), metric.clone());
+    let link = move || {
+        if let Some(index) = graph.upgrade() {
+            crate::deferred::link_in_a_write(|| link_own(&index, &key, ticket, &metric));
+        }
+    };
+    if let Some(link) = crate::command_gate::after_alone(link) {
+        link();
+    }
 }
 
 /// With no helper, a write made while its thread holds the command gate
@@ -493,6 +631,8 @@ fn insert_then_done(
     metric: &DistanceMetric,
     doc: u32,
 ) {
+    #[cfg(test)]
+    crate::test_hooks::at("backlog: linking");
     super::insert_unit(index, key.to_string(), vector.to_vec(), metric, doc);
     #[cfg(test)]
     crate::test_hooks::at("backlog: linked");
@@ -571,6 +711,14 @@ struct Job {
     index: std::sync::Weak<HnswIndex>,
     key: Arc<str>,
     metric: DistanceMetric,
+}
+
+impl Job {
+    fn run(self) {
+        if let Some(index) = self.index.upgrade() {
+            link_job(&index, self);
+        } // else the graph is gone
+    }
 }
 
 struct Pool {
@@ -819,9 +967,7 @@ fn helper(n: usize) {
                 POOL.ready.wait(&mut jobs);
             }
         };
-        if let Some(index) = job.index.upgrade() {
-            link_job(&index, job);
-        } // else the graph is gone
+        job.run();
         if ADAPTIVE.load(Relaxed) {
             clock.job_done();
             adapt();
@@ -841,6 +987,7 @@ fn link_job(index: &Arc<HnswIndex>, job: Job) {
         link_queued(index, &job.key, &job.metric)
     }));
     index.backlog.jobs.fetch_sub(1, AcqRel);
+    index.backlog.made_room();
     if linked.is_err() {
         crate::log_warn!("an HNSW insert failed in a helper thread");
     }
@@ -1009,16 +1156,19 @@ fn note_write_cpu(used: u64) {
     WRITE_CPU_NS.store(new, Relaxed);
 }
 
-/// The CPU time a write spends linking a vector, when `auto` adapts.
-struct Linking(Option<u64>);
+/// The time a write spends linking a vector: as the clock has it, for
+/// `beside`, and of the CPU, when `auto` adapts.
+struct Linking(std::time::Instant, Option<u64>);
 
 impl Linking {
     fn start() -> Self {
-        Self(ADAPTIVE.load(Relaxed).then(thread_cpu_ns))
+        let cpu = ADAPTIVE.load(Relaxed).then(thread_cpu_ns);
+        Self(std::time::Instant::now(), cpu)
     }
 
     fn end(self) {
-        if let Some(from) = self.0 {
+        super::beside::note_link(self.0.elapsed());
+        if let Some(from) = self.1 {
             let used = thread_cpu_ns().saturating_sub(from);
             LINK_CPU_NS.fetch_add(used, Relaxed);
             WRITER.with(|cell| {
@@ -1783,6 +1933,35 @@ mod tests {
         assert_eq!(got[0].key, "k7");
         assert_eq!(got[0].score, 0.0);
         assert_eq!(got.iter().filter(|r| r.key == "k7").count(), 1);
+        g.backlog.hold(false);
+    }
+
+    /// A vector whose link has been taken up and not made yet is still in the
+    /// backlog, for the searches that begin meanwhile: the graph does not have
+    /// it. New, or written over one the graph has.
+    #[test]
+    fn a_search_that_begins_before_the_link_finds_the_vector() {
+        let g = big_graph(8);
+        let metric = DistanceMetric::L2;
+        g.backlog.hold(true);
+        for (key, at) in [("k7", 50.0), ("new", -50.0)] {
+            let v = vec![at; 8];
+            write(&g, key, v.clone(), &metric, 0);
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            {
+                let (g, seen) = (Arc::clone(&g), Arc::clone(&seen));
+                crate::test_hooks::set("backlog: linking", move || {
+                    seen.lock()
+                        .push(knn_hnsw(&g, &v, 5, 64, &DistanceMetric::L2));
+                });
+            }
+            link_queued(&g, key, &metric);
+            crate::test_hooks::clear("backlog: linking");
+            let seen = seen.lock();
+            assert_eq!(seen.len(), 1, "the hook did not run");
+            assert_eq!((&*seen[0][0].key, seen[0][0].score), (key, 0.0));
+            assert_eq!(seen[0].iter().filter(|r| r.key == key).count(), 1);
+        }
         g.backlog.hold(false);
     }
 

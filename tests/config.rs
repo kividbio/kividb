@@ -2458,6 +2458,34 @@ fn non_loopback_ip() -> Option<std::net::IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
+/// `lua-connection-affinity` is on unless it is set, from the file or with
+/// `CONFIG SET`; `CONFIG REWRITE` writes the value it has now.
+#[test]
+fn config_rewrite_keeps_lua_connection_affinity() {
+    for (from_file, set) in [(None, "no"), (Some("yes"), "no"), (Some("no"), "yes")] {
+        let port = free_port();
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = tmp.path().join("kividb.conf");
+        let line = from_file.map(|value| format!("lua-connection-affinity {value}\n"));
+        std::fs::write(&conf, format!("port {port}\n{}", line.unwrap_or_default())).unwrap();
+        let mut value = from_file.unwrap_or("yes");
+        for next in [set, set] {
+            let mut server = start_from_file(&conf, tmp.path(), port);
+            let mut c = Conn::connect(port);
+            let now = |c: &mut Conn| config_get_all(c)["lua-connection-affinity"].clone();
+            assert_eq!(now(&mut c), value);
+            let change = ["CONFIG", "SET", "lua-connection-affinity", next];
+            assert!(c.cmds(&change).is_ok());
+            assert_eq!(now(&mut c), next);
+            assert!(c.cmds(&["CONFIG", "REWRITE"]).is_ok());
+            value = next;
+            drop(c);
+            server.kill().unwrap();
+            let _ = server.wait();
+        }
+    }
+}
+
 /// `lua-parallel-scripts` takes `yes`, `tags` and `no` from the file and
 /// from `CONFIG SET`, and `CONFIG REWRITE` writes the value it has now, which
 /// a restart from the file reads back. A build without Lua runs no script

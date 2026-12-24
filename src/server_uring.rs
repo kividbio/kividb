@@ -561,19 +561,23 @@ async fn offloaded(
             let Some(env) = env else {
                 return could_not();
             };
-            // What the slow log has is the whole wait (`waited_from`): none
-            // of it was spent here.
-            crate::cmdstats::note_last_command(std::time::Duration::ZERO);
             crate::deferred::spawn(move || env.run_sent_here(cmd, db, aof_enabled, resp))
                 .await
                 .unwrap_or_else(|_| could_not())
+        }
+        crate::deferred::Offload::Search(cmd) => match env {
+            Some(env) => crate::deferred::run_search(cmd, env, (db, aof_enabled, resp)).await,
+            None => could_not(),
+        },
+        crate::deferred::Offload::Room(room) => {
+            room.wait().await;
+            response
         }
         crate::deferred::Offload::RerunAlone(cmd) => {
             use crate::cpus::BuilderExt as _;
             let Some(env) = env else {
                 return could_not();
             };
-            crate::cmdstats::note_last_command(std::time::Duration::ZERO);
             let (tx, rx) = tokio::sync::oneshot::channel();
             let started = std::thread::Builder::new()
                 .name("kividb-wait".into())
@@ -585,13 +589,87 @@ async fn offloaded(
             }
             rx.await.unwrap_or_else(|_| could_not())
         }
+        crate::deferred::Offload::Answer(answer) => answer.await.unwrap_or_else(|_| could_not()),
         crate::deferred::Offload::Free(freeing) => {
             let started = std::time::Instant::now();
             let _ = freeing.free_elsewhere().await;
             crate::deferred::count_freed(started.elapsed());
             response
         }
+        // Taken before this is asked (`write_value`).
+        crate::deferred::Offload::Value(_) => could_not(),
     }
+}
+
+/// What [`write_value`] needs of a connection.
+struct ValueReply<'a> {
+    stream: &'a Rc<TcpStream>,
+    write_guard: &'a Rc<tokio::sync::Mutex<()>>,
+    /// The replies before the value and the line that begins its own.
+    out_buf: &'a mut Vec<u8>,
+    limits: &'a crate::output_limits::OutputLimits,
+    subscriptions: Option<&'a crate::pubsub::Subscriptions>,
+    watch: &'a PeerWatch,
+    carried: &'a mut Vec<u8>,
+    carried_from: usize,
+    held_elsewhere: usize,
+    /// What was read ahead and has not run.
+    owed: usize,
+    activity: &'a crate::client_registry::Activity,
+    client_id: u64,
+}
+
+/// Write a `GET`'s reply with its value from where it is (`big_reply`), and
+/// the replies before it, reading what the client sends meanwhile, to be run
+/// after it. Whether the connection goes on: not when the client has gone.
+async fn write_value(value: crate::types::SharedBytes, at: ValueReply<'_>) -> bool {
+    // The command has run: a pause that let it go does not wait for its client
+    // to read the reply.
+    crate::pause::went_on(at.client_id);
+    let waiting = crate::big_reply::len(at.out_buf, &value);
+    crate::stats::TOTAL_NET_OUTPUT_BYTES
+        .fetch_add(waiting as u64, std::sync::atomic::Ordering::Relaxed);
+    crate::stats::record_write();
+    at.activity.note_flush(waiting, at.activity.commands_run());
+    at.activity.set_reply_output(waiting);
+    let before = std::mem::take(at.out_buf);
+    let write = std::pin::pin!(async {
+        let _w = at.write_guard.lock().await;
+        crate::big_reply::send(at.stream, before, value).await
+    });
+    let limit = crate::server::HardLimit::new(
+        at.limits,
+        at.subscriptions.is_some(),
+        waiting + at.owed,
+        at.client_id,
+    );
+    let (written, mut before) = read_while_writing(
+        write,
+        at.watch,
+        crate::server::ReadAhead {
+            carried: at.carried,
+            carried_from: at.carried_from,
+            held_elsewhere: at.held_elsewhere,
+        },
+        at.activity,
+        limit,
+    )
+    .await;
+    at.activity.set_reply_output(0);
+    before.clear();
+    *at.out_buf = before;
+    // Nor is one kept that grew to hold a large reply before this one.
+    if at.out_buf.capacity() > BIG_BUFFER {
+        *at.out_buf = Vec::with_capacity(8192);
+    }
+    if at.carried.is_empty() {
+        // The room it was read ahead into, if nothing came.
+        *at.carried = Vec::new();
+    }
+    if let Some(subs) = at.subscriptions {
+        subs.flushed();
+    }
+    written.is_ok()
 }
 
 /// Wait, for an `EXEC` that found scripts running beside others
@@ -732,6 +810,7 @@ async fn park_blocking_uring(
     }
 
     let refused_on_replica = wait.refused_on_replica();
+    let only_a_moment = wait.only_a_moment();
     let park_epoch = wait.role_epoch();
     let block_state = wait.take_state();
     #[cfg(debug_assertions)]
@@ -743,20 +822,25 @@ async fn park_blocking_uring(
     // in `commandstats` (see `server::park_blocking`, #896).
     let mut counted = slot.take_count();
     let (unblock_tx, mut unblock_rx) = tokio::sync::oneshot::channel();
-    client_registry.set_blocked(client_id, Some(unblock_tx), wait.has_timeout());
+    if !only_a_moment {
+        client_registry.set_blocked(client_id, Some(unblock_tx), wait.has_timeout());
+    }
     let fd = watch.fd;
-    let mut unblockable = true;
-    let delivery = if crate::commands::blocking::ended_by_role_change(
-        park_epoch,
-        refused_on_replica,
-        repl_state,
-    ) {
+    let mut unblockable = !only_a_moment;
+    let delivery = if !only_a_moment
+        && crate::commands::blocking::ended_by_role_change(
+            park_epoch,
+            refused_on_replica,
+            repl_state,
+        ) {
         // This node became a replica before the client was listed as
         // blocked, so the sweep that ends blocked clients passed it by.
         interrupted.role_changed = true;
         None
     } else {
-        counted.get_or_insert_with(crate::commands::blocking::BlockedCount::enter);
+        if !only_a_moment {
+            counted.get_or_insert_with(crate::commands::blocking::BlockedCount::enter);
+        }
         let waiting = wait.wait();
         tokio::pin!(waiting);
         // Whether the client is still there. A read cannot be raced against
@@ -765,6 +849,7 @@ async fn park_blocking_uring(
         // killed, which shuts the socket down) must not be left in line for
         // an element nobody will receive. See `PeerWatch`.
         let mut gone = watch.gone();
+        let mut shut = false;
         loop {
             tokio::select! {
                 delivery = &mut waiting => {
@@ -773,7 +858,7 @@ async fn park_blocking_uring(
                     // gone in the meantime must not take it, and the watch
                     // below may not have had its turn yet, so the socket is
                     // looked at now.
-                    if peer_has_gone(fd) {
+                    if !only_a_moment && peer_has_gone(fd) {
                         interrupted.gone = true;
                         break None;
                     }
@@ -785,9 +870,25 @@ async fn park_blocking_uring(
                     }
                     break delivery;
                 }
-                () = &mut gone => {
+                () = &mut gone, if !shut => {
+                    // It has shut its side only, and may be reading still: it
+                    // is sent the reply, as if the command had run here.
+                    if only_a_moment && !peer_has_hung_up(fd) {
+                        shut = true;
+                        if let Some(state) = &block_state {
+                            state.client_shut();
+                        }
+                        continue;
+                    }
                     interrupted.gone = true;
                     break None;
+                }
+                // Killed, or reset, since.
+                () = tokio::time::sleep(std::time::Duration::from_millis(100)), if shut => {
+                    if peer_has_hung_up(fd) {
+                        interrupted.gone = true;
+                        break None;
+                    }
                 }
                 how = &mut unblock_rx, if unblockable => match how {
                     Ok(how) => {
@@ -827,6 +928,7 @@ async fn park_blocking_uring(
     // Woken, or unblocked otherwise, at the moment this node became a
     // replica: ended as the sweep ends it.
     if !interrupted.gone
+        && !only_a_moment
         && crate::commands::blocking::ended_by_role_change(
             park_epoch,
             refused_on_replica,
@@ -861,6 +963,20 @@ async fn park_blocking_uring(
 /// those bytes ahead of its end, and a peek finds the bytes and never the
 /// end (#384).
 fn peer_has_gone(fd: std::os::fd::RawFd) -> bool {
+    socket_shows(
+        fd,
+        libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL,
+    )
+}
+
+/// [`peer_has_gone`], but not of a client that has closed its sending side
+/// only: as far as the socket shows, which a client that has closed the whole
+/// of its connection looks like until something is written to it.
+fn peer_has_hung_up(fd: std::os::fd::RawFd) -> bool {
+    socket_shows(fd, libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+}
+
+fn socket_shows(fd: std::os::fd::RawFd, events: i16) -> bool {
     let mut look = libc::pollfd {
         fd,
         events: libc::POLLRDHUP,
@@ -869,8 +985,7 @@ fn peer_has_gone(fd: std::os::fd::RawFd) -> bool {
     // SAFETY: one `pollfd` that outlives the call, on a descriptor the
     // caller holds open; a timeout of 0 returns at once.
     let ready = unsafe { libc::poll(&mut look, 1, 0) };
-    ready > 0
-        && look.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    ready > 0 && look.revents & events != 0
 }
 
 /// A connection's watch on its client's end of the socket, for when the
@@ -1146,6 +1261,7 @@ async fn read_while_writing<T>(
                         read_ahead.held_elsewhere,
                         read_ahead.carried,
                         read_ahead.carried_from,
+                        activity,
                     )
                         || limit.over_after(n)
                     {
@@ -1153,6 +1269,10 @@ async fn read_while_writing<T>(
                         unsafe { libc::shutdown(watch.fd, libc::SHUT_RDWR) };
                         reading = false;
                     }
+                    // The write's end is seen when the ring is next entered:
+                    // a client that sends faster than this reads would be
+                    // read on past it, and no other connection served.
+                    tokio::task::yield_now().await;
                 }
                 // The client's end, or an error: the connection's next read
                 // sees it again.
@@ -1359,6 +1479,33 @@ fn start_monitoring(
     monitoring
 }
 
+/// What `receiver` is sent, while it is there: it is lent, and may be taken
+/// back meanwhile. Taken out once it has been sent something: it is not to be
+/// asked again, here or by who takes it back.
+async fn lent<T>(
+    receiver: &std::cell::RefCell<Option<tokio::sync::oneshot::Receiver<T>>>,
+) -> Result<T, tokio::sync::oneshot::error::RecvError> {
+    std::future::poll_fn(|cx| {
+        let mut lent = receiver.borrow_mut();
+        let Some(asked) = &mut *lent else {
+            return std::task::Poll::Pending;
+        };
+        let sent = std::task::ready!(std::pin::Pin::new(asked).poll(cx));
+        *lent = None;
+        std::task::Poll::Ready(sent)
+    })
+    .await
+}
+
+/// Another handle on the socket of `stream`, for the worker it moves to.
+#[cfg(feature = "lua")]
+fn second_handle(stream: &TcpStream) -> std::io::Result<std::net::TcpStream> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
+    // SAFETY: `stream` owns `fd` and outlives this borrow of it.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    Ok(fd.try_clone_to_owned()?.into())
+}
+
 /// The address a client connected to: `laddr` in `CLIENT LIST`.
 fn local_address(stream: &TcpStream) -> Option<std::net::SocketAddr> {
     let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
@@ -1367,9 +1514,77 @@ fn local_address(stream: &TcpStream) -> Option<std::net::SocketAddr> {
     socket2::SockRef::from(&fd).local_addr().ok()?.as_socket()
 }
 
+/// What is kept for a client for as long as it is connected, whichever
+/// worker serves it.
+struct Client {
+    guard: ClientGuard,
+    activity: Arc<crate::client_registry::Activity>,
+    query_buffer: Arc<crate::client_registry::QueryBufferMetrics>,
+    /// `CLIENT KILL`. `None` once it has been taken along to another worker,
+    /// or has come.
+    kill_rx: Option<crate::client_registry::KillRx>,
+    /// What is pushed to it (`CLIENT TRACKING`). `None` likewise.
+    push_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    push_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+}
+
+/// However a connection ends — the client leaving, an error, a kill — what
+/// was kept for it goes: the keys it was tracking, and its entry in the
+/// registry (which is where a tracking client stops being counted).
+struct ClientGuard {
+    id: u64,
+    registry: crate::client_registry::ClientRegistry,
+    tracking: crate::tracking::TrackingTable,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.tracking.unregister_client(self.id);
+        self.registry.unregister(self.id);
+    }
+}
+
+/// A connection on its way from one worker to another (`script_home`). It
+/// leaves between two turns of its loop, with nothing under way and in no
+/// state but this: the rest is as it is for a new connection.
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+pub struct Moving {
+    /// The worker it goes to.
+    pub to: usize,
+    client: Client,
+    session: Session,
+}
+
+/// What a client has set on its connection, as far as one that moves can
+/// have set it, and the part of its next request that has arrived: the
+/// locals of these names in [`handle_client`].
+struct Session {
+    selected_db: usize,
+    authenticated_user: Option<String>,
+    key_restricted: bool,
+    cmd_restricted: bool,
+    acl_epoch_seen: u64,
+    resp_version: u8,
+    #[cfg(feature = "lua")]
+    scripts: crate::script_home::Scripts,
+    parse_buf: Vec<u8>,
+    parse_start: usize,
+    progress: resp::parse::Progress,
+    private_query_buffer: bool,
+    read_small: bool,
+}
+
+/// A connection for another worker to go on with: a handle on its socket
+/// (the one its last worker had is closed), the client's address, and the
+/// rest.
+pub type Leaving = (std::net::TcpStream, String, Box<Moving>);
+
+/// Serve a client until it goes (`None`), or until another worker is to go
+/// on serving it, which is then given it as `moved`.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_client(
     stream: TcpStream,
+    moved: Option<Box<Moving>>,
     store: store::Store,
     lastsave: Arc<RwLock<i64>>,
     aof_tx: crate::aof::AofTx,
@@ -1394,89 +1609,115 @@ pub async fn handle_client(
     cluster_state: Arc<crate::cluster::ClusterState>,
     monitor_registry: crate::monitor::SharedMonitorRegistry,
     tracking_table: crate::tracking::TrackingTable,
-) -> Result<(), Box<dyn std::error::Error>> {
-    {
+) -> Result<Option<Leaving>, Box<dyn std::error::Error>> {
+    if moved.is_none() {
         let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
         // SAFETY: `stream` owns `fd` and outlives this borrow of it.
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
         crate::listen::keep_alive(socket2::SockRef::from(&fd));
+        stream.set_nodelay(true)?;
     }
-    stream.set_nodelay(true)?;
     // Which client address of a node this client is told in a cluster
     // (#847): its family does not change while it is connected.
     let peer_ipv6 = crate::cluster::is_ipv6_peer(&peer_addr);
-    if let Some(denied) = crate::protected_mode::refusal(&acl_store, &peer_addr) {
+    if moved.is_none()
+        && let Some(denied) = crate::protected_mode::refusal(&acl_store, &peer_addr)
+    {
         let _ = stream.write_all(denied.to_vec()).await;
-        return Ok(());
+        return Ok(None);
     }
 
     // ── Client registry bookkeeping ──────────────────────────────────────
-    let client_id = crate::client_registry::next_client_id();
-    let (mut client_info, mut kill_rx) =
-        crate::client_registry::ClientInfo::new(client_id, peer_addr.clone());
-    // The socket's own address, as Redis shows it (#566): not the bind
-    // setting, which can be 0.0.0.0.
-    client_info.laddr = local_address(&stream).map_or_else(
-        || crate::config::host_port(&config.first_bind_ip(), config.port),
-        |a| a.to_string(),
-    );
-    let activity = Arc::clone(&client_info.activity);
-    let query_buffer = Arc::clone(&client_info.query_buffer);
+    let new_client = || {
+        let client_id = crate::client_registry::next_client_id();
+        let (mut client_info, kill_rx) =
+            crate::client_registry::ClientInfo::new(client_id, peer_addr.clone());
+        // The socket's own address, as Redis shows it (#566): not the bind
+        // setting, which can be 0.0.0.0.
+        client_info.laddr = local_address(&stream).map_or_else(
+            || crate::config::host_port(&config.first_bind_ip(), config.port),
+            |a| a.to_string(),
+        );
+        // Push channel for out-of-band invalidation messages (CLIENT TRACKING).
+        let (push_tx, push_rx) =
+            tokio::sync::mpsc::channel::<Vec<u8>>(crate::client_registry::PUSH_QUEUE_FRAMES);
+        client_info.push_tx = Some(push_tx.clone());
+        let activity = Arc::clone(&client_info.activity);
+        let query_buffer = Arc::clone(&client_info.query_buffer);
+        client_registry.register(client_info);
+        Client {
+            guard: ClientGuard {
+                id: client_id,
+                registry: Arc::clone(&client_registry),
+                tracking: Arc::clone(&tracking_table),
+            },
+            activity,
+            query_buffer,
+            kill_rx: Some(kill_rx),
+            push_tx,
+            push_rx: Some(push_rx),
+        }
+    };
+    let (client, mut session) = match moved {
+        Some(moved) => (moved.client, Some(moved.session)),
+        None => (new_client(), None),
+    };
+    let Client {
+        guard: _guard,
+        activity,
+        query_buffer,
+        kill_rx,
+        push_tx: _push_tx,
+        push_rx,
+    } = client;
+    let client_id = _guard.id;
     // `CLIENT REPLY`.
     let mut reply_gate = crate::client_registry::ReplyGate::default();
-    client_registry.register(client_info);
-
-    // However the connection ends — the client leaving, an error, a kill —
-    // what was kept for it goes: the keys it was tracking, and its entry in
-    // the registry (which is where a tracking client stops being counted).
-    struct ClientGuard {
-        id: u64,
-        registry: crate::client_registry::ClientRegistry,
-        tracking: crate::tracking::TrackingTable,
-    }
-    impl Drop for ClientGuard {
-        fn drop(&mut self) {
-            self.tracking.unregister_client(self.id);
-            self.registry.unregister(self.id);
-        }
-    }
-    let _guard = ClientGuard {
-        id: client_id,
-        registry: Arc::clone(&client_registry),
-        tracking: Arc::clone(&tracking_table),
-    };
 
     // ── Connection state ─────────────────────────────────────────────────
     // Small to start with, as a connection that is opened and left idle
     // holds it: see `READ_SIZE`.
-    let mut parse_buf: Vec<u8> = Vec::with_capacity(READ_SIZE);
+    // One that has moved here goes on with its own, and what is in it.
+    let mut parse_buf: Vec<u8> = session.as_mut().map_or_else(
+        || Vec::with_capacity(READ_SIZE),
+        |session| std::mem::take(&mut session.parse_buf),
+    );
     // Whether the next read is given `READ_SIZE`'s room rather than
     // `READ_BUFFER`'s; and the turns in a row that did not need more than
     // `READ_SIZE` of the read buffer (see `UNUSED_TURNS`).
-    let mut read_small = true;
+    let mut read_small = session.as_ref().is_none_or(|session| session.read_small);
     let mut unused_turns = 0u32;
     // The capacity past which the reply buffer just written is let go of
     // rather than kept: `BIG_BUFFER`, or none when the buffers are given
     // back while a reply larger than `READ_SIZE` waits to be written.
     let mut keep_written = BIG_BUFFER;
-    let mut private_query_buffer = false;
+    let mut private_query_buffer = session
+        .as_ref()
+        .is_some_and(|session| session.private_query_buffer);
     let mut last_query_buffer_activity = Instant::now();
     let query_buffer_idle_resize_after =
         std::time::Duration::from_millis(config.query_buffer_idle_resize_after_ms);
     let mut query_buffer_peak = 0usize;
-    query_buffer.update(0, 0, private_query_buffer);
-    let mut parse_start = 0usize;
+    let mut parse_start = session.as_ref().map_or(0, |session| session.parse_start);
     // How far the request still arriving has been read.
-    let mut progress = resp::parse::Progress::default();
+    let mut progress = session.as_mut().map_or_else(Default::default, |session| {
+        std::mem::take(&mut session.progress)
+    });
+    if session.is_none() {
+        query_buffer.update(0, 0, private_query_buffer);
+    } else {
+        let arrived = parse_buf.len() - parse_start;
+        query_buffer_peak = arrived.max(progress.minimum_capacity());
+        query_buffer.update(
+            arrived,
+            parse_buf.capacity() - parse_buf.len(),
+            private_query_buffer,
+        );
+    }
     // The reply buffers grow with the replies they are given, and keep that
     // size: a connection that has sent nothing holds none.
     let mut out_buf: Vec<u8> = Vec::new();
     let mut spare_buf: Vec<u8> = Vec::new();
-    // Push channel for out-of-band invalidation messages (CLIENT TRACKING).
-    let (push_tx, mut push_rx) =
-        tokio::sync::mpsc::channel::<Vec<u8>>(crate::client_registry::PUSH_QUEUE_FRAMES);
-    client_registry.register_push_tx(client_id, push_tx.clone());
-
     // Out-of-band pushes (CLIENT TRACKING invalidations, RESP3 pub/sub
     // deliveries) are written by their own task rather than being drained by
     // the read loop.
@@ -1505,11 +1746,23 @@ pub async fn handle_client(
     // the descriptor it watches is still open when it is taken out of the
     // reactor.
     let peer_watch = PeerWatch::new(std::os::fd::AsRawFd::as_raw_fd(&*stream));
+    // Both this task's queue and the next one's receiver are lent to them, to
+    // be taken back should the connection move to another worker. Neither
+    // holds anything of theirs but while it runs: a push taken out of the
+    // queue is written, or waits, by a task that has or awaits `write_guard`.
+    let push_rx = Rc::new(std::cell::RefCell::new(push_rx));
+    let kill_rx = Rc::new(std::cell::RefCell::new(kill_rx));
     let push_task = {
         let stream = Rc::clone(&stream);
         let write_guard = Rc::clone(&write_guard);
+        let push_rx = Rc::clone(&push_rx);
         tokio_uring::spawn(async move {
-            while let Some(msg) = push_rx.recv().await {
+            while let Some(msg) = std::future::poll_fn(|cx| match &mut *push_rx.borrow_mut() {
+                Some(push_rx) => push_rx.poll_recv(cx),
+                None => std::task::Poll::Pending,
+            })
+            .await
+            {
                 let _w = write_guard.lock().await;
                 crate::stats::TOTAL_NET_OUTPUT_BYTES
                     .fetch_add(msg.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1550,10 +1803,11 @@ pub async fn handle_client(
     let kill_task = {
         let kill_fd = std::os::fd::AsRawFd::as_raw_fd(&*stream);
         let activity = Arc::clone(&activity);
+        let kill_rx = Rc::clone(&kill_rx);
         tokio_uring::spawn(async move {
             // Resolves with Err when the sender is dropped at deregistration,
             // i.e. the connection ended on its own — nothing to do then.
-            if (&mut kill_rx).await.is_ok() {
+            if lent(&kill_rx).await.is_ok() {
                 let how = if activity.closes_after_reply() {
                     libc::SHUT_RD
                 } else {
@@ -1596,7 +1850,14 @@ pub async fn handle_client(
     // Read first, so a change racing with the lookup below is noticed.
     let mut acl_epoch_seen = crate::acl::ACL_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     // None = not authenticated, Some(name) = authenticated as this user
-    let mut authenticated_user: Option<String> = if crate::acl::default_user_is_open(&acl_store) {
+    let mut authenticated_user: Option<String> = if let Some(session) = &session {
+        // It moved here, its counts and all.
+        selected_db = session.selected_db;
+        key_restricted = session.key_restricted;
+        cmd_restricted = session.cmd_restricted;
+        acl_epoch_seen = session.acl_epoch_seen;
+        session.authenticated_user.clone()
+    } else if crate::acl::default_user_is_open(&acl_store) {
         // Connections start implicitly authenticated as "default" when that
         // user needs no password — asked of the user table, where a password
         // from `--requirepass`, from the ACL file or from `ACL SETUSER` all
@@ -1629,7 +1890,7 @@ pub async fn handle_client(
     // state (not read from client_registry per command) so execute_command's
     // per-command null-encoding check doesn't hit the shared client_registry lock
     // on every single command across every worker thread.
-    let mut resp_version: u8 = 2;
+    let mut resp_version: u8 = session.as_ref().map_or(2, |session| session.resp_version);
     // Its top bit is `CLIENT NO-TOUCH` (`RESP_NO_TOUCH`): it goes into each
     // command's `Ctx::resp` with the protocol at no cost of its own, and is
     // read back from `client_registry` only after a `CLIENT` (#566). The
@@ -1682,6 +1943,12 @@ pub async fn handle_client(
         };
     }
 
+    // The worker this connection is to move to, once it can (`script_home`).
+    #[cfg(feature = "lua")]
+    let mut move_to: Option<usize> = None;
+    #[cfg(feature = "lua")]
+    let mut scripts = session.map_or_else(Default::default, |session| session.scripts);
+
     // After a `SHUTDOWN` that failed: what follows it in the buffer is read
     // before anything more is, and was not answered before it.
     let mut reparse = false;
@@ -1703,6 +1970,11 @@ pub async fn handle_client(
     // turn into a second, doubling, one — and a read's worth is offered a
     // turn, as a chunk moved a turn was (#865).
     let mut unpresented = 0usize;
+    // The value of the request that is arriving, cut out of it and read into a
+    // block of its own (`big_argument`); and `output_limits::ARGUMENT` while
+    // there is one.
+    let mut argument: Option<crate::types::SharedBytes> = None;
+    let mut argument_due = 0u8;
     loop {
         let was_private_at_read = private_query_buffer;
         // No `kill_rx` check here any more — the watcher task above shuts the
@@ -1925,7 +2197,8 @@ pub async fn handle_client(
         // to be held. It is the same command: not recorded, settled or begun
         // again. WATCH: the replies have room to be over an output limit,
         // and are looked at before each command (#893).
-        let mut due = crate::output_limits::due_at_turn_start(&out_buf, pubsub.limits());
+        let mut due =
+            crate::output_limits::due_at_turn_start(&out_buf, pubsub.limits()) | argument_due;
         // Closed for its output buffer between two commands of this turn.
         let mut output_limit_closed = false;
 
@@ -1944,8 +2217,57 @@ pub async fn handle_client(
             free: parse_buf.capacity().saturating_sub(parse_buf.len()),
         };
         let was_private_query_buffer = private_query_buffer;
+        // Write the reply `$response` of a `GET` and the value it left, with the
+        // replies before it: see `write_value`. Not one that is not wanted
+        // (`CLIENT REPLY OFF`): the line goes with the reply it begins. Nor one
+        // to a client held to an output limit, which counts all the replies to
+        // what one read brought: that one is built, as any other command's.
+        macro_rules! write_value_left {
+            ($value:ident, $response:ident, $consumed:ident) => {
+                if pubsub.limits().any_for(subscriptions.is_some()) {
+                    crate::big_reply::build(&mut $response, &$value);
+                } else if !reply_gate.drops_reply() {
+                    out_buf.append(&mut $response);
+                    let goes_on = Box::pin(write_value(
+                        $value,
+                        ValueReply {
+                            stream: &stream,
+                            write_guard: &write_guard,
+                            out_buf: &mut out_buf,
+                            limits: pubsub.limits(),
+                            subscriptions: subscriptions.as_ref(),
+                            watch: &peer_watch,
+                            owed: carried.len() - carried_from + unpresented,
+                            carried: &mut carried,
+                            carried_from,
+                            held_elsewhere: parse_buf.len() - (parse_offset + $consumed),
+                            activity: &activity,
+                            client_id,
+                        },
+                    ))
+                    .await;
+                    if !goes_on {
+                        // Nothing can follow a reply cut short.
+                        output_limit_closed = true;
+                        break;
+                    }
+                }
+            };
+        }
+        let first_offset = parse_offset;
+        let mut asked_to = 0usize;
         while parse_offset < lengths.presented
-            && let Some((consumed, cmd)) = match if parse_buf.get(parse_offset) == Some(&b'*') {
+            && {
+                if parse_offset != first_offset && parse_offset >= asked_to {
+                    asked_to = parse_offset
+                        + crate::server::ask_for_keys(
+                            &parse_buf[parse_offset..],
+                            &store[selected_db],
+                        );
+                }
+                true
+            }
+            && let Some((consumed, mut cmd)) = match if parse_buf.get(parse_offset) == Some(&b'*') {
                 progress.next_resp_request(
                     &mut parse_buf,
                     parse_offset,
@@ -2016,6 +2338,20 @@ pub async fn handle_client(
                     activity.record(&cmd, selected_db);
                 }
             } else {
+                // The value that was read into a block of its own.
+                if due & crate::output_limits::ARGUMENT != 0 {
+                    use crate::output_limits::{ARGUMENT, GIVEN, REDISPATCH};
+                    if due & GIVEN != 0 && due & REDISPATCH == 0 {
+                        // That command is over: this is another.
+                        due &= !(ARGUMENT | GIVEN);
+                        argument = None;
+                        argument_due = 0;
+                    } else if let (Some(block), Some(value)) = (&argument, cmd.get_mut(2)) {
+                        *value = block;
+                        blocking_slot.give_argument(block.clone());
+                        due |= GIVEN;
+                    }
+                }
                 // `client-output-buffer-limit` after each reply: see the
                 // matching arm in `src/server.rs` (#893), which settles a
                 // dropped reply first.
@@ -2261,6 +2597,9 @@ pub async fn handle_client(
                             .unwrap_or_default();
                         slowlog.record(&cmd, elapsed_us, &peer_addr, client_name);
                     }
+                    if let Some(home) = scripts.ran(&cmd, elapsed_us, &activity) {
+                        move_to = Some(home);
+                    }
                     crate::output_limits::append_reply(
                         &mut out_buf,
                         &response,
@@ -2322,13 +2661,10 @@ pub async fn handle_client(
                         // its side for writing, having sent all it had, is owed
                         // the replies, as when the command ran here; a killed or
                         // reset one is found when the reply is written.
-                        if let Some(offload) = wait.take_offload() {
-                            let env = matches!(
-                                offload,
-                                crate::deferred::Offload::Rerun(_)
-                                    | crate::deferred::Offload::RerunAlone(_)
-                            )
-                            .then(|| client_env!());
+                        if let Some(value) = wait.take_value() {
+                            write_value_left!(value, response, consumed);
+                        } else if let Some(offload) = wait.take_offload() {
+                            let env = offload.runs_again().then(|| client_env!());
                             // Boxed, as the park below is: cold.
                             let reply = Box::pin(offloaded(
                                 offload,
@@ -2407,7 +2743,7 @@ pub async fn handle_client(
                     parse_offset += consumed;
                     continue;
                 }
-                let mut waited_from: Option<u64> = None;
+                let mut waited_from: Option<(u64, u64)> = None;
                 let mut response = commands::execute_command(Ctx {
                     cmd,
                     store: &store,
@@ -2448,7 +2784,14 @@ pub async fn handle_client(
                     // Before its reply: what its client is told of what it did
                     // before it parked, or stopped to be run again.
                     crate::tracking::put_what_came_before(&mut out_buf);
-                    waited_from = Some(now_us());
+                    // What it took here, read before anything is awaited: another
+                    // connection's command has its own time put there meanwhile.
+                    let ran = if wait.runs_again() {
+                        0
+                    } else {
+                        crate::cmdstats::last_command_us()
+                    };
+                    waited_from = Some((ran, now_us()));
                     if crate::aof::take_wait(&mut aof_wait, &mut aof_refused_from) {
                         crate::aof::written(&aof_tx).await;
                     }
@@ -2459,13 +2802,12 @@ pub async fn handle_client(
                     // its side for writing, having sent all it had, is owed
                     // the replies, as when the command ran here; a killed or
                     // reset one is found when the reply is written.
-                    if let Some(offload) = wait.take_offload() {
-                        let env = matches!(
-                            offload,
-                            crate::deferred::Offload::Rerun(_)
-                                | crate::deferred::Offload::RerunAlone(_)
-                        )
-                        .then(|| client_env!());
+                    if let Some(value) = wait.take_value() {
+                        write_value_left!(value, response, consumed);
+                        // The command's time, without its client's to read the reply.
+                        waited_from = Some((ran, now_us()));
+                    } else if let Some(offload) = wait.take_offload() {
+                        let env = offload.runs_again().then(|| client_env!());
                         // Boxed, as the park below is: cold.
                         let reply = Box::pin(offloaded(
                             offload,
@@ -2537,8 +2879,10 @@ pub async fn handle_client(
                 // What the handler measured, and for a command that waited
                 // (`BLPOP`) the wait as well: the clock is not read again
                 // around every command for this.
-                let elapsed_us = crate::cmdstats::last_command_us()
-                    + waited_from.map_or(0, |from| now_us().saturating_sub(from));
+                let elapsed_us = match waited_from {
+                    None => crate::cmdstats::last_command_us(),
+                    Some((ran, from)) => ran + now_us().saturating_sub(from),
+                };
 
                 if elapsed_us >= slowlog.threshold_us() {
                     let client_name = client_registry
@@ -2548,9 +2892,14 @@ pub async fn handle_client(
                     // The command is still where it was read: it is read
                     // again for the log, now that it has turned out slow,
                     // where every command used to be copied in case it did.
-                    if let Ok(Some((_, slow_cmd))) =
+                    if let Ok(Some((_, mut slow_cmd))) =
                         resp::parse::next_request(&mut parse_buf, parse_offset)
                     {
+                        if let (Some(block), Some(value)) = (&argument, slow_cmd.get_mut(2))
+                            && due & crate::output_limits::GIVEN != 0
+                        {
+                            *value = block;
+                        }
                         slowlog.record(&slow_cmd, elapsed_us, &peer_addr, client_name);
                     }
                 }
@@ -2690,10 +3039,11 @@ pub async fn handle_client(
             // A replica does not take replicas of its own (#144).
             // Inside MULTI they are refused, as in Redis (`queue_refusal`), and
             // the transaction with them: they do not hand the connection over.
-            if (cmd_name == "PSYNC" || cmd_name == "SYNC") && !tx.active && repl_state.is_slave() {
-                out_buf.extend_from_slice(&crate::resp::write::resp_error(
-                    crate::replication::NOT_A_MASTER,
-                ));
+            if (cmd_name == "PSYNC" || cmd_name == "SYNC")
+                && !tx.active
+                && let Some(why) = repl_state.takes_no_replica(&cluster_state)
+            {
+                out_buf.extend_from_slice(&crate::resp::write::resp_error(why));
                 parse_offset += consumed;
                 continue;
             }
@@ -3870,7 +4220,13 @@ pub async fn handle_client(
                             refusal
                         }
                         None => {
-                            tx.queue.push(cmd.iter().map(|s| s.to_vec()).collect());
+                            tx.queue_command(&cmd);
+                            if crate::server::transaction_past_limit(&tx, client_id) {
+                                out_buf.extend_from_slice(b"+QUEUED\r\n");
+                                parse_offset += consumed;
+                                quit_requested = true;
+                                break;
+                            }
                             b"+QUEUED\r\n".to_vec()
                         }
                     }
@@ -4160,7 +4516,13 @@ pub async fn handle_client(
                 resp::parse::PRIVATE_QUERY_BUFFER_MIN_CAPACITY.saturating_sub(parse_buf.len()),
             );
         }
-        if reserve_hint > parse_buf.capacity() && !fed_from_carried {
+        if reserve_hint > parse_buf.capacity()
+            && !fed_from_carried
+            && !crate::big_argument::is_cut(
+                &parse_buf[parse_offset..],
+                crate::big_argument::MIN_ON_RING,
+            )
+        {
             parse_buf.reserve(reserve_hint.saturating_sub(parse_buf.len()));
         }
         query_buffer_peak = query_buffer_peak.max(reserve_hint);
@@ -4230,6 +4592,19 @@ pub async fn handle_client(
         } else {
             // A request partly held: the buffer is in use.
             unused_turns = 0;
+            if crate::server::request_past_limit(
+                &progress,
+                &parse_buf[parse_start..],
+                argument.as_ref().map_or(0, |value| value.len()),
+                &tx,
+                &cluster_state,
+                client_id,
+            ) {
+                quit_requested = true;
+            }
+            if progress.minimum_capacity() >= crate::big_argument::MIN_ON_RING {
+                due |= crate::output_limits::CUT;
+            }
             if parse_start > 0 && parse_start > parse_buf.len() / 2 {
                 let remaining = parse_buf.len() - parse_start;
                 parse_buf.copy_within(parse_start.., 0);
@@ -4502,7 +4877,111 @@ pub async fn handle_client(
 
         // QUIT: the +OK is on the wire now, so drop the connection.
         if quit_requested {
-            return Ok(());
+            return Ok(None);
+        }
+
+        // A turn that gave a command the value read for it, or that ends inside
+        // the next `SET`'s: cut out of the request and read here, if nothing
+        // else of the connection is under way (`big_argument`).
+        if due & (crate::output_limits::GIVEN | crate::output_limits::CUT) != 0 {
+            if due & crate::output_limits::GIVEN != 0 {
+                argument = None;
+                argument_due = 0;
+            }
+            if due & crate::output_limits::CUT != 0
+                && argument.is_none()
+                && unpresented == 0
+                && carried.is_empty()
+                && early.is_none()
+                && early_got.is_none()
+                && shutdown_wait.is_none()
+                && connection_handoff.is_none()
+                && let Some((block, besides)) = crate::big_argument::cut(
+                    &mut parse_buf,
+                    parse_start,
+                    crate::big_argument::MIN_ON_RING,
+                )
+            {
+                progress.argument_cut_out();
+                let request = &parse_buf[parse_start..];
+                let import =
+                    crate::cluster::migration::is_import_data(&cluster_state, request, client_id);
+                let reads = crate::big_argument::Reads {
+                    activity: &activity,
+                    query_buffer: &query_buffer,
+                    besides,
+                    counted: if import {
+                        0
+                    } else {
+                        block.wanted() + 2 + tx.queued_bytes()
+                    },
+                    client_id,
+                };
+                // Boxed, and so polled out of line, as the other cold waits.
+                let read = crate::big_argument::receive(&stream, block, reads);
+                match Box::pin(read).await {
+                    Some(value) => argument = Some(value),
+                    None => break,
+                }
+                argument_due = crate::output_limits::ARGUMENT;
+            }
+        }
+
+        // Its scripts are better run by another worker (`script_home`). It
+        // goes there now if nothing of it is under way here: every request
+        // that has all arrived has been answered, the answers are written, no
+        // read has been submitted, nothing is being pushed to it, and it is in
+        // no state that `Session` does not hold. If not, it stays, until its
+        // scripts are looked at again.
+        #[cfg(feature = "lua")]
+        if move_to.is_some()
+            && let Some(to) = move_to.take()
+            && unpresented == 0
+            && carried.is_empty()
+            && early.is_none()
+            && early_got.is_none()
+            && argument.is_none()
+            && !tx.active
+            && tx.watched_keys.is_empty()
+            && subscriptions.is_none()
+            && monitoring.is_none()
+            && shutdown_wait.is_none()
+            && connection_handoff.is_none()
+            && reply_gate.is_open()
+            && let Ok(_writing) = write_guard.try_lock()
+            && !client_registry.is_tracking(client_id)
+        {
+            scripts.moved(to);
+            if let Ok(handle) = second_handle(&stream) {
+                crate::stats::scripts::connection_moved();
+                let moving = Moving {
+                    to,
+                    client: Client {
+                        guard: _guard,
+                        activity,
+                        query_buffer,
+                        // Taken: the tasks that had them wait for nothing now.
+                        kill_rx: kill_rx.take(),
+                        push_tx: _push_tx,
+                        push_rx: push_rx.take(),
+                    },
+                    session: Session {
+                        selected_db,
+                        authenticated_user,
+                        key_restricted,
+                        cmd_restricted,
+                        acl_epoch_seen,
+                        resp_version,
+                        scripts,
+                        parse_buf,
+                        parse_start,
+                        progress,
+                        private_query_buffer,
+                        read_small,
+                    },
+                };
+                return Ok(Some((handle, peer_addr, Box::new(moving))));
+            }
         }
 
         // SHUTDOWN: what came before it is on the wire now. The connection
@@ -4574,7 +5053,7 @@ pub async fn handle_client(
                 )
                 .await?;
 
-                return Ok(());
+                return Ok(None);
             }
         }
     }
@@ -4586,7 +5065,32 @@ pub async fn handle_client(
         crate::acl::count_cmd_restricted(false);
     }
     // What was kept for tracking goes with `_guard`.
-    Ok(())
+    Ok(None)
+}
+
+#[cfg(test)]
+mod lent_tests {
+    /// A receiver that has been sent what it waited for is not there to be
+    /// taken along, nor asked again.
+    #[tokio::test]
+    async fn a_receiver_is_not_asked_again_once_it_was_sent_to() {
+        let pending = |receiver: &std::cell::RefCell<_>| {
+            let mut asked = std::pin::pin!(super::lent::<()>(receiver));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            std::future::Future::poll(asked.as_mut(), &mut cx).is_pending()
+        };
+        let (kill, killed) = tokio::sync::oneshot::channel();
+        let receiver = std::cell::RefCell::new(Some(killed));
+        assert!(pending(&receiver));
+        // Taken along to another worker, it is asked there.
+        let receiver = std::cell::RefCell::new(receiver.take());
+        kill.send(()).unwrap();
+        assert!(!pending(&receiver));
+        assert!(receiver.borrow().is_none());
+        // And from there to a third.
+        let receiver = std::cell::RefCell::new(receiver.take());
+        assert!(pending(&receiver));
+    }
 }
 
 #[cfg(test)]

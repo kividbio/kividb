@@ -291,6 +291,8 @@ pub struct TxState {
     pub active: bool,
     /// Queued commands — each is the raw parsed Vec<Vec<u8>>
     pub queue: Vec<Vec<Vec<u8>>>,
+    /// What the arguments of `queue` come to, while it holds any.
+    queued_bytes: usize,
     /// Keys being watched — if any are modified, EXEC returns nil
     pub watched_keys: Vec<(usize, crate::store::Key)>, // (db_index, key)
     /// For each of `watched_keys`, in the same order, whether it had already
@@ -309,6 +311,7 @@ impl TxState {
         Self {
             active: false,
             queue: Vec::new(),
+            queued_bytes: 0,
             watched_keys: Vec::new(),
             watched_expired: Vec::new(),
             dirty: false,
@@ -322,6 +325,26 @@ impl TxState {
         self.unwatch_keys();
         self.dirty = false;
         self.aborted = false;
+    }
+
+    /// Queue `cmd` for `EXEC`.
+    pub fn queue_command(&mut self, cmd: &[&[u8]]) {
+        // `EXEC` takes the queue: the count starts again with it.
+        let before = self.queued_bytes();
+        self.queued_bytes = before + cmd.iter().map(|arg| arg.len()).sum::<usize>();
+        self.queue
+            .push(cmd.iter().map(|arg| arg.to_vec()).collect());
+    }
+
+    /// What the arguments of the queued commands come to:
+    /// `client-query-buffer-limit` counts them, as they have been read and
+    /// not run.
+    pub fn queued_bytes(&self) -> usize {
+        if self.queue.is_empty() {
+            0
+        } else {
+            self.queued_bytes
+        }
     }
 
     /// Watch `key` in `db`; `expired`: whether its time had already run out.

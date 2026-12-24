@@ -62,6 +62,8 @@ pub mod replication;
 pub mod resize_background;
 pub mod resp;
 pub mod script_clock;
+#[cfg(all(feature = "lua", target_os = "linux"))]
+mod script_home;
 pub mod server;
 pub mod shared_bytes;
 pub mod shutdown;
@@ -85,6 +87,8 @@ pub mod write_gate;
 pub mod write_order;
 pub mod zset_table;
 use crate::replication::{ReplState, start_hub};
+pub mod big_argument;
+pub mod big_reply;
 pub mod client_registry;
 pub mod keyspace_events;
 pub mod keyspec;
@@ -126,7 +130,8 @@ pub fn run_for_test(config: config::Config) {
     crate::commands::memory::note_startup();
     let started_at = std::time::Instant::now();
 
-    tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    crate::commands::helpers::serve_in_turn(&mut runtime, 2)
         .worker_threads(2)
         .thread_keep_alive(crate::commands::helpers::RUNTIME_THREAD_KEEP_ALIVE)
         .enable_all()

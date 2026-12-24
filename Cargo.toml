@@ -91,7 +91,6 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde = "1"
 ordered-float = "4"
 sha2 = "0.10"
-lzf = "0.3"
 # Compressed snapshots (#879): zstd at level 1, a block at a time, on the
 # threads that write a snapshot, never the serving threads. Bundles libzstd
 # (C, BSD-3-Clause), built with the platform's C compiler; no system library.
@@ -182,6 +181,8 @@ cc = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# What the LZF decoder (`snapshot::lzf`) is checked against.
+lzf = "0.3"
 libc = "0.2"
 rcgen = "0.13"
 tokio = { version = "1", features = ["test-util"] }
