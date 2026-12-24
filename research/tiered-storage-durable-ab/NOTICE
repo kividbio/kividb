@@ -30,6 +30,10 @@ Third-party material
   PRIVATE LIMITED, AGPL-3.0-only); it is an independent model written from
   that reading, not a copy.
 - The crate has no dependencies. Cargo.lock lists none.
+- batch-experiment/README.md quotes figures derived from murtazayusuf's
+  native run of the targeted profile, published at
+  https://gist.github.com/murtazayusuf/3da25377637855d4a572ff9f6bb03651
+  (revision c939429d). Those results remain theirs and are not included.
 
 This research is independent work. It is not part of KiviDB, and nothing in
 KiviDB builds or uses it.

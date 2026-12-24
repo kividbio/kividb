@@ -16,6 +16,7 @@ Nothing in this directory is part of KiviDB. The crate is its own Cargo project 
 | `harness/src/bin/ab.rs` | **Crash-consistency harness.** Compares two durability contracts against a deterministic model of a POSIX filesystem, with crash-state enumeration, fault injection and deliberately broken variants as negative controls |
 | `harness/src/bin/bench.rs` | **Append-contract benchmark (X06).** Throughput and latency of four configurations on real files |
 | `linux-bench/` | Scripts to run `bench` safely on a Linux machine and summarize the results. See [`linux-bench/README.md`](linux-bench/README.md) |
+| `batch-experiment/` | A follow-up session at batch caps of 64, 256 and 1,024 records, run with the unchanged benchmark. See [`batch-experiment/README.md`](batch-experiment/README.md) |
 
 The two contracts compared:
 - **B only:** an append completes once its record is synced. The checkpoint's locators are the durable mapping, and there is no metadata journal.
