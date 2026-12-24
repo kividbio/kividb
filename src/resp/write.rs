@@ -64,8 +64,12 @@ pub(crate) fn push_header(out: &mut Vec<u8>, prefix: u8, n: usize) {
 
 pub fn resp_bulk(data: &[u8]) -> Vec<u8> {
     // A size known when this is compiled takes a third of the instructions.
-    let mut out = if data.len() <= 112 {
-        Vec::with_capacity(128)
+    // 120 bytes are the most that glibc's `malloc` takes from its lists of
+    // small blocks, which are neither split nor merged: a command that makes
+    // many replies at once (an `MGET`) has more of them than a thread's cache
+    // holds.
+    let mut out = if data.len() <= 104 {
+        Vec::with_capacity(120)
     } else {
         Vec::with_capacity(data.len() + 16)
     };
