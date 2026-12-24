@@ -101,12 +101,14 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$INPUT_SUITE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::suite must look like 1.3.0"; exit 1; }
-          # Suite(..., min_cpus=N) with N >= 1 (the declaration README.md documents).
-          declared=$(grep -lE 'min_cpus *= *[1-9]' "benchmarks/$INPUT_SUITE/regressions/suites/"[0-9][0-9]-*.py 2>/dev/null || true)
+          # Suite(..., min_cpus=N) with N above the 4 CPUs of the small machine
+          # (the declaration README.md documents). It runs a suite with N up to
+          # 4 itself, and such a suite is recorded on that size.
+          declared=$(grep -lE '^[^#`]*min_cpus *= *([5-9]|[1-9][0-9])' "benchmarks/$INPUT_SUITE/regressions/suites/"[0-9][0-9]-*.py 2>/dev/null || true)
           big=false
           if [[ "$INPUT_BIG" == "true" && -n "$declared" ]]; then big=true; fi
           if [[ "$INPUT_BIG" == "true" && -z "$declared" ]]; then
-            echo "No suite declares min_cpus: no Standard_D8s_v5 is made."
+            echo "No suite declares min_cpus above 4: no Standard_D8s_v5 is made."
           fi
           echo "big=$big" >> "$GITHUB_OUTPUT"
           if [[ "$big" == true ]]; then echo 'machines=["small","big","big2"]'; else echo 'machines=["small"]'; fi >> "$GITHUB_OUTPUT"
@@ -119,7 +121,7 @@ jobs:
           join() { local IFS=,; echo "$*"; }
           echo "only_big=$(join "${nums[@]:0:half}")" >> "$GITHUB_OUTPUT"
           echo "only_big2=$(join "${nums[@]:half}")" >> "$GITHUB_OUTPUT"
-          echo "suites that declare min_cpus: ${declared:-none}"
+          echo "suites that declare min_cpus above 4: ${declared:-none}"
 
   # ── The machine (Azure, infra/benchmark-azure) ─────────────────────────────
   create:
