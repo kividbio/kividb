@@ -53,11 +53,11 @@ sudo dnf install -y kividb
 ```bash
 brew install kividbio/tap/kividb                  # macOS（Homebrew）
 cargo install --locked kividb                     # Linux 和 macOS，从 crates.io 安装
-docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.3.0
+docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.3.1
 ```
 
 Docker 镜像发布在 Docker Hub 和 GitHub Container Registry（`ghcr.io/kividbio/kividb`），
-标签为 `v1.3.0`、`1.3` 和 `latest`；镜像基于 distroless（不含 shell）。数据位于
+标签为 `v1.3.1`、`1.3` 和 `latest`；镜像基于 distroless（不含 shell）。数据位于
 `/home/kividb`：如果没有在该路径挂载卷，删除或重建容器时数据会丢失。
 
 apt 和 dnf 软件源使用以下密钥签名：

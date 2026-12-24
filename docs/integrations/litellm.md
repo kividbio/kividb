@@ -5,7 +5,7 @@ LiteLLM's Redis features work on KiviDB: the response cache (`type: redis`), the
 routing counters, and the proxy's per-key rate limits. Point LiteLLM's Redis host and port at KiviDB
 (port `6380` by default) and nothing else changes.
 
-**Use the `-lua` image for the proxy** (`kividb/kividb:v1.3.0-lua`). The proxy's rate limiters, budget
+**Use the `-lua` image for the proxy** (`kividb/kividb:v1.3.1-lua`). The proxy's rate limiters, budget
 limiters, login throttle and locks run Lua scripts, and the default `kividb/kividb` image has no Lua. The
 SDK's caches and the router work on the default image.
 
@@ -26,7 +26,7 @@ yourself.
 ## Install
 
 ```bash
-docker run -d -p 6380:6380 kividb/kividb:v1.3.0-lua
+docker run -d -p 6380:6380 kividb/kividb:v1.3.1-lua
 pip install "litellm[proxy,caching]"
 ```
 
@@ -74,7 +74,7 @@ response = litellm.completion(model="openai/gpt-6-luna", messages=[{"role": "use
 - **Lua.** On the default image, `EVAL` fails with `ERR this build of KiviDB has no Lua`, and the proxy
   features that run scripts don't work. The per-key rate limiter is the quiet one: it falls back to
   counting in each proxy process's memory, so limits still trigger on one worker but are not shared across
-  workers or replicas. Use `kividb/kividb:v1.3.0-lua` or `-full`.
+  workers or replicas. Use `kividb/kividb:v1.3.1-lua` or `-full`.
 - **redis-py 8.** LiteLLM resolves redis-py 5.3.1 (RESP2). With redis-py 8, which speaks RESP3 by default,
   KiviDB 1.2.0 sends a Lua script's `false` in a form redis-py 8 rejects
   ([#431](https://github.com/kividbio/kividb/issues/431)); on 1.2.0, use `protocol=2` with redis-py 8.

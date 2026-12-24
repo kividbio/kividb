@@ -15,7 +15,7 @@ a smoke test.
 ## Start KiviDB
 
 ```bash
-docker run -d --name kividb -p 6380:6380 kividb/kividb:v1.3.0-lua
+docker run -d --name kividb -p 6380:6380 kividb/kividb:v1.3.1-lua
 ```
 
 The `-lua` image is needed only for the BullMQ example. Job queues such as

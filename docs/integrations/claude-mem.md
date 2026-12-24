@@ -3,7 +3,7 @@
 claude-mem's server runtime (Claude-Mem Server, the Docker deployment) keeps its generation job queue in
 BullMQ, on Redis or Valkey. KiviDB works as that server: jobs are enqueued, processed, retried, failed,
 cancelled and kept across restarts the same way they are on Redis 8 and on the Valkey claude-mem ships with.
-Use the **`-lua` image** (`kividb/kividb:v1.3.0-lua`): BullMQ runs its queue operations as Lua scripts, and
+Use the **`-lua` image** (`kividb/kividb:v1.3.1-lua`): BullMQ runs its queue operations as Lua scripts, and
 the default KiviDB image has no Lua.
 
 **Checked:** with claude-mem `v15.9.0` (BullMQ `5.81.5`, ioredis `5.11.1`), 18 of 18 queue checks pass on
@@ -29,7 +29,7 @@ the `valkey` service, so `CLAUDE_MEM_REDIS_URL` (`redis://valkey:6379`) stays as
 ```yaml
 services:
   valkey:
-    image: kividb/kividb:v1.3.0-lua
+    image: kividb/kividb:v1.3.1-lua
     # What claude-mem asks of Valkey: append-only file on (fsync every second) and noeviction.
     command: ["--port", "6379", "--protected-mode", "no", "--aof", "--maxmemory-policy", "noeviction"]
     volumes:

@@ -8,11 +8,11 @@
 #   docker compose --profile load down      # stop it all
 services:
   kividb:
-    image: kividb/kividb:v1.3.0
+    image: kividb/kividb:v1.3.1
     ports: ["127.0.0.1:6380:6380"]
 
   kividb-replica:
-    image: kividb/kividb:v1.3.0
+    image: kividb/kividb:v1.3.1
     command: ["--protected-mode", "no", "--replicaof", "kividb", "6380"]
     depends_on: [kividb]
 

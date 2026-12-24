@@ -3,7 +3,7 @@
 OpenViking can use Redis in four places, all optional: the RAGFS cache runtime (read cache, QueueFS and the
 PathLock provider, in Rust), the gateway's storage, the expiry scheduler (session, compile and TTL callbacks),
 and the account store (`redis_mysql`). KiviDB works for all the ones tested here. Use the **`-lua` image**
-(`kividb/kividb:v1.3.0-lua`): every one of them runs Lua scripts (`EVALSHA`, `SCRIPT LOAD`).
+(`kividb/kividb:v1.3.1-lua`): every one of them runs Lua scripts (`EVALSHA`, `SCRIPT LOAD`).
 
 **Checked** with OpenViking `v0.5.3`, on KiviDB 1.2.0 and on Redis 8.10.3, with the same pins. The runner,
 pins and raw results are in [`benchmarks/openviking-compat/`](../../benchmarks/openviking-compat/)
@@ -45,7 +45,7 @@ With it, all 1197 gateway tests pass on KiviDB.
 ## Configure OpenViking for KiviDB
 
 ```bash
-docker run -d -p 6380:6380 kividb/kividb:v1.3.0-lua
+docker run -d -p 6380:6380 kividb/kividb:v1.3.1-lua
 ```
 
 Point the Redis endpoints at KiviDB (port `6380`), for example the RAGFS cache in `ov.conf`:
