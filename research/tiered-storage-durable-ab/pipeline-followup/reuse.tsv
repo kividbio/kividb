@@ -1,0 +1,23 @@
+# Reused segments: the cells of ../pipeline-experiment/matrix.tsv with a pre-filled pool of written segments.
+# Plain group sync (bgroup), pipelined group sync (bpipe) and A+B (ab, 64 MiB flush): 1 KiB and 4 KiB values,
+# 16x1, 64x1 and 16x8 outstanding, batches of at most 64 records, closed loop. Run with --io direct, on ext4 and on XFS.
+# Columns: contract value producers depth group root_ms bg_flush_mib queue rate prealloc bg_flush_ms
+# rate 0 = closed loop; queue 0 = producers x depth; prealloc "recycle" = reused, already-written 64 MiB segments.
+bgroup 1024 16 1 64 1000 0 0 0 recycle 0
+bpipe 1024 16 1 64 1000 0 0 0 recycle 0
+ab 1024 16 1 64 1000 64 0 0 recycle 0
+bgroup 4096 16 1 64 1000 0 0 0 recycle 0
+bpipe 4096 16 1 64 1000 0 0 0 recycle 0
+ab 4096 16 1 64 1000 64 0 0 recycle 0
+bgroup 1024 64 1 64 1000 0 0 0 recycle 0
+bpipe 1024 64 1 64 1000 0 0 0 recycle 0
+ab 1024 64 1 64 1000 64 0 0 recycle 0
+bgroup 4096 64 1 64 1000 0 0 0 recycle 0
+bpipe 4096 64 1 64 1000 0 0 0 recycle 0
+ab 4096 64 1 64 1000 64 0 0 recycle 0
+bgroup 1024 16 8 64 1000 0 0 0 recycle 0
+bpipe 1024 16 8 64 1000 0 0 0 recycle 0
+ab 1024 16 8 64 1000 64 0 0 recycle 0
+bgroup 4096 16 8 64 1000 0 0 0 recycle 0
+bpipe 4096 16 8 64 1000 0 0 0 recycle 0
+ab 4096 16 8 64 1000 64 0 0 recycle 0

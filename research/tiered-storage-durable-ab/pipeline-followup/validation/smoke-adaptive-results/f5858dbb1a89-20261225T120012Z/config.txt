@@ -1,0 +1,12 @@
+profile=targeted io=direct repeats=1 duration=2 warmup=0.5 max_gib=64 prealloc=no
+target=/mnt/fsmoke/t/a fstype=ext4 source=/dev/loop0 device=loop0 load_at_start=0.00 force_busy=yes
+package_sha256=none (not run from a release tarball)
+git_commit=none (not a git checkout)
+source_sha256=832e0d7328ee6074e8fbac937154820ecaf62135bd46bb485d3ae0d12a05621d
+bench_binary_sha256=6f81b53d5796f27a0b5cf2c0aa6ab5c7cbaf52edf2933b91143f129698b68fca
+rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+command=/tmp/tmp.bRiXWYfbVn/pipeline-followup/work/adaptive/linux-bench/run.sh --profile targeted --io direct --repeats 5 --max-gib 64 --target /mnt/fsmoke/t/a --repeats 1 --duration 2 --warmup 0.5 --quiesce-s 5 --force-busy
+block_warmup=1 quiesce_s=5
+ext4lazyinit_threads=0
+0
+mount_options=rw,noatime

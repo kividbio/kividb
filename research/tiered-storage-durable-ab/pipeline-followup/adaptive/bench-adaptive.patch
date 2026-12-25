@@ -1,0 +1,291 @@
+--- a/pipeline-followup/src/bench.rs
++++ b/pipeline-followup/adaptive/bench.rs
+@@ -3,6 +3,8 @@
+ //! bsync1  B only, one record per write, fdatasync before the append completes.
+ //! bgroup  B only, up to --group records per write, one fdatasync before any of them completes.
+ //! bpipe   as bgroup, but a second thread syncs while the next batch is written.
++//! badapt  as bpipe, but the appender writes during a sync only while more appends are waiting;
++//!         otherwise it waits until its last batch is durable, as bgroup waits for its own sync.
+ //! ab      A+B, up to --group records per write, completes once written; a root thread
+ //!         fdatasyncs what was written at each publication (--root-ms).
+ //!
+@@ -19,7 +21,7 @@
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Condvar, Mutex};
+ use std::time::{Duration, Instant};
+ 
+ const MARKER: &str = ".ab-bench-run";
+@@ -29,6 +31,7 @@
+     BSync1,
+     BGroup,
+     BPipe,
++    BAdapt,
+     AB,
+ }
+ 
+@@ -38,6 +41,7 @@
+             Contract::BSync1 => "bsync1",
+             Contract::BGroup => "bgroup",
+             Contract::BPipe => "bpipe",
++            Contract::BAdapt => "badapt",
+             Contract::AB => "ab",
+         }
+     }
+@@ -68,6 +72,8 @@
+     value: usize,
+     producers: usize,
+     depth: usize,
++    /// Changing load: producers keep schedule[i] appends outstanding in turn, PHASE_NS each; empty = depth.
++    schedule: Vec<usize>,
+     group: usize,
+     queue: usize,
+     root_ms: u64,
+@@ -283,6 +289,9 @@
+     /// Completion time of the oldest unsynced append, or 0; written under `segs`.
+     oldest_unsynced_ns: AtomicU64,
+     age_flushes: AtomicU64,
++    /// badapt: the syncer signals here after each round's acknowledgements.
++    round_lock: Mutex<()>,
++    round_cv: Condvar,
+ }
+ 
+ struct Req {
+@@ -343,6 +352,11 @@
+     };
+     // After a failed sync, a later success proves nothing (fsyncgate): later acknowledgements don't count.
+     batches.iter().filter(|b| b.acked_ns > failed_ns || !covered(b)).map(|b| b.records).sum()
++}
++
++fn round_done(sh: &Shared) {
++    let _held = sh.round_lock.lock().unwrap();
++    sh.round_cv.notify_all();
+ }
+ 
+ fn note_failure(sh: &Shared) {
+@@ -635,6 +649,9 @@
+         }
+         if let Some(e) = failed {
+             poison(&sh, "sync", e);
++            if cfg.contract == Contract::BAdapt {
++                round_done(&sh);
++            }
+             continue;
+         }
+         {
+@@ -667,6 +684,9 @@
+             }
+         }
+         drop(done);
++        if cfg.contract == Contract::BAdapt {
++            round_done(&sh);
++        }
+         if faulted {
+             stop_here(&cfg);
+         }
+@@ -678,6 +698,8 @@
+     syncs: Vec<SyncEv>,
+     /// (completion time, records) per batch.
+     batch_ev: Vec<(u64, u64)>,
++    /// badapt: (decision time, waited for the round, ns waited) per batch.
++    adapt: Vec<(u64, bool, u64)>,
+     bytes_written: u64,
+     record_bytes: u64,
+     payload: u64,
+@@ -693,7 +715,7 @@
+     let mut syncs = Vec::new();
+     let mut batch_ev = Vec::new();
+     // Under bpipe the syncer acknowledges, and logs.
+-    let mut log = if cfg.contract == Contract::BPipe { AckLog(None) } else { AckLog::open(&cfg) };
++    let mut log = if matches!(cfg.contract, Contract::BPipe | Contract::BAdapt) { AckLog(None) } else { AckLog::open(&cfg) };
+     let (mut bytes_written, mut payload, mut batches, mut record_bytes) = (0u64, 0u64, 0u64, 0u64);
+     let mut next_id = 1u64;
+     let mut batches_since_sync = 0u64;
+@@ -701,7 +723,9 @@
+     let mut active: Option<u64> = None;
+     let ns = |t: Instant| t.duration_since(t0).as_nanos() as u64;
+     let pipe_batches = (cfg.pipe_max_bytes / cap as u64).max(1) as usize;
+-    let pipe = (cfg.contract == Contract::BPipe).then(|| {
++    let mut carry: Option<Req> = None;
++    let mut adapt = Vec::with_capacity(if cfg.contract == Contract::BAdapt { 1 << 20 } else { 0 });
++    let pipe = matches!(cfg.contract, Contract::BPipe | Contract::BAdapt).then(|| {
+         let (ptx, prx) = mpsc::sync_channel::<Pending>(pipe_batches);
+         let (cfg, sh, acks) = (cfg.clone(), sh.clone(), acks.clone());
+         (ptx, std::thread::spawn(move || syncer(cfg, sh, prx, acks, t0)))
+@@ -710,7 +734,11 @@
+         if sh.poisoned.load(Ordering::Acquire) {
+             break;
+         }
+-        let first = match rx.recv_timeout(Duration::from_millis(5)) {
++        let next = match carry.take() {
++            Some(r) => Ok(r),
++            None => rx.recv_timeout(Duration::from_millis(5)),
++        };
++        let first = match next {
+             Ok(r) => r,
+             Err(RecvTimeoutError::Timeout) => {
+                 if sh.stop.load(Ordering::Acquire) {
+@@ -789,6 +817,28 @@
+             let p = Pending { seg: id, file: file.clone(), end, lsn, len: len as u64, written_ns, hash, producers };
+             if ptx.send(p).is_err() {
+                 break;
++            }
++            if cfg.contract == Contract::BAdapt {
++                // Write the next batch during this sync only if appends are already waiting; otherwise
++                // let them gather until this batch is durable, as bgroup lets them gather during its sync.
++                let t = Instant::now();
++                match rx.try_recv() {
++                    Ok(r) => {
++                        carry = Some(r);
++                        adapt.push((ns(t), false, 0));
++                    }
++                    Err(_) => {
++                        let mut held = sh.round_lock.lock().unwrap();
++                        while sh.durable_lsn.load(Ordering::Acquire) < lsn
++                            && !sh.poisoned.load(Ordering::Acquire)
++                            && !sh.stop.load(Ordering::Acquire)
++                        {
++                            held = sh.round_cv.wait_timeout(held, Duration::from_millis(1)).unwrap().0;
++                        }
++                        drop(held);
++                        adapt.push((ns(t), true, ns(Instant::now()) - ns(t)));
++                    }
++                }
+             }
+         } else if cfg.contract != Contract::AB {
+             batches_since_sync += 1;
+@@ -846,7 +896,7 @@
+         syncs.extend(handle.join().unwrap());
+     }
+     sh.appender_done.store(true, Ordering::Release);
+-    AppOut { syncs, batch_ev, bytes_written, record_bytes, payload, batches, segments: next_id - 1 }
++    AppOut { syncs, batch_ev, adapt, bytes_written, record_bytes, payload, batches, segments: next_id - 1 }
+ }
+ 
+ /// Syncs (A+B only) everything written so far; returns the covered LSN and the bytes synced.
+@@ -963,6 +1013,17 @@
+         if next < Instant::now() {
+             next = Instant::now() + period;
+         }
++    }
++}
++
++/// Changing load: how long each phase of the depth schedule lasts.
++const PHASE_NS: u64 = 500_000_000;
++
++fn depth_at(cfg: &Cfg, t: u64) -> usize {
++    if cfg.schedule.is_empty() {
++        cfg.depth
++    } else {
++        cfg.schedule[(t / PHASE_NS) as usize % cfg.schedule.len()]
+     }
+ }
+ 
+@@ -1001,7 +1062,7 @@
+     loop {
+         let now = ns();
+         let open = now < end && !sh.stop.load(Ordering::Acquire);
+-        if open && inflight.len() < cfg.depth && (interval == 0 || now >= due) {
++        if open && inflight.len() < depth_at(&cfg, now) && (interval == 0 || now >= due) {
+             seq += 1;
+             // Packed: records share alignment blocks inside a batch; only the batch is padded, as in the #1225 design.
+             let (mut rec, len, _) = encode_record((id as u64) << 40 | seq, &value);
+@@ -1037,7 +1098,7 @@
+             continue;
+         };
+         // Wait for the oldest completion, but not past the next due time when a slot is free.
+-        let wait = if open && interval > 0 && inflight.len() < cfg.depth { due.saturating_sub(now) } else { 30_000_000_000 };
++        let wait = if open && interval > 0 && inflight.len() < depth_at(&cfg, now) { due.saturating_sub(now) } else { 30_000_000_000 };
+         match rx.recv_timeout(Duration::from_nanos(wait.max(1))) {
+             Ok(lsn) => {
+                 inflight.pop_front();
+@@ -1137,6 +1198,8 @@
+         pins: Mutex::new(Vec::new()),
+         oldest_unsynced_ns: AtomicU64::new(0),
+         age_flushes: AtomicU64::new(0),
++        round_lock: Mutex::new(()),
++        round_cv: Condvar::new(),
+     });
+     let preseed_bytes = if cfg.recycle { preseed_pool(&cfg, &sh) } else { 0 };
+     let t0 = Instant::now();
+@@ -1214,7 +1277,7 @@
+     }
+     let stopped_at = t0.elapsed().as_nanos() as u64;
+     sh.stop.store(true, Ordering::Release);
+-    let AppOut { mut syncs, batch_ev, bytes_written, record_bytes, payload, batches, segments } = app.join().unwrap();
++    let AppOut { mut syncs, batch_ev, adapt, bytes_written, record_bytes, payload, batches, segments } = app.join().unwrap();
+     let (roots, root_syncs) = roots.join().unwrap();
+     let (flushes, flush_syncs) = flush.join().unwrap();
+     let series = sampler.join().unwrap();
+@@ -1266,6 +1329,8 @@
+     let queued: Vec<u64> = wseries.iter().map(|x| x.2).collect();
+     let cpu = (cpu_us(&ru1) - cpu_us(&ru0)) / 1e6;
+     let (resident_frac, resident_checked) = segment_residency(&sh);
++    let wadapt: Vec<&(u64, bool, u64)> = adapt.iter().filter(|a| inwin(a.0)).collect();
++    let adaptive = |v: String| if cfg.contract == Contract::BAdapt { v } else { "null".to_string() };
+     let dev_delta = |f: fn(&DiskStat) -> Option<u64>| match (dev0.as_ref().and_then(f), dev1.as_ref().and_then(f)) {
+         (Some(a), Some(b)) => (b - a).to_string(),
+         _ => "null".to_string(),
+@@ -1282,7 +1347,7 @@
+             "\"syncs\":{},\"syncs_per_s\":{:.1},\"sync_ns\":{},\"mean_bytes_per_sync\":{:.0},",
+             "\"roots\":{},\"root_ns\":{},\"mean_bytes_per_root\":{:.0},",
+             "\"unsynced_bytes_max\":{},\"unsynced_bytes_mean\":{:.0},\"queued_max\":{},\"queued_mean\":{:.1},\"queued_bytes_max\":{},",
+-            "\"batch_records\":{},\"acks_before_durable\":{},\"bg_flush_mib\":{},\"bg_flush_ms\":{},\"flushes\":{},\"age_flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"fault\":\"{:?}\",\"failure\":\"{}\",\"acks_checked_batches\":{},\"pipe_max_bytes\":{},\"preseed_bytes\":{},\"recycle_skipped_links\":{},\"recycle_misses\":{},\"grow\":{},\"pins_checked\":{},\"pins_changed\":{},\"sync_calls_in_window\":{},\"device_write_ios_in_window\":{},\"device_flushes_in_window\":{},\"device_flush_ms_in_window\":{},\"maxrss\":{}}}"
++            "\"batch_records\":{},\"acks_before_durable\":{},\"bg_flush_mib\":{},\"bg_flush_ms\":{},\"flushes\":{},\"age_flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"fault\":\"{:?}\",\"failure\":\"{}\",\"acks_checked_batches\":{},\"pipe_max_bytes\":{},\"preseed_bytes\":{},\"recycle_skipped_links\":{},\"recycle_misses\":{},\"grow\":{},\"pins_checked\":{},\"pins_changed\":{},\"sync_calls_in_window\":{},\"device_write_ios_in_window\":{},\"device_flushes_in_window\":{},\"device_flush_ms_in_window\":{},\"adaptive_plain_batches\":{},\"adaptive_pipelined_batches\":{},\"adaptive_switches\":{},\"adaptive_wait_ns\":{},\"depth_schedule\":\"{}\",\"maxrss\":{}}}"
+         ),
+         cfg.label,
+         cfg.contract.name(),
+@@ -1350,7 +1415,7 @@
+         cfg.fault,
+         failure.replace('"', "'"),
+         acked_batches.len(),
+-        if cfg.contract == Contract::BPipe { cfg.pipe_max_bytes } else { 0 },
++        if matches!(cfg.contract, Contract::BPipe | Contract::BAdapt) { cfg.pipe_max_bytes } else { 0 },
+         preseed_bytes,
+         sh.recycle_skipped.load(Ordering::Relaxed),
+         sh.recycle_misses.load(Ordering::Relaxed),
+@@ -1361,6 +1426,11 @@
+         dev_delta(|d| Some(d.write_ios)),
+         dev_delta(|d| d.flushes),
+         dev_delta(|d| d.flush_ms),
++        adaptive(wadapt.iter().filter(|a| a.1).count().to_string()),
++        adaptive(wadapt.iter().filter(|a| !a.1).count().to_string()),
++        adaptive(wadapt.windows(2).filter(|w| w[0].1 != w[1].1).count().to_string()),
++        adaptive(dist(wadapt.iter().filter(|a| a.1).map(|a| a.2).collect())),
++        cfg.schedule.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(":"),
+         ru1.maxrss
+     );
+     println!("{json}");
+@@ -1519,17 +1589,21 @@
+                 "bsync1" => Contract::BSync1,
+                 "bgroup" => Contract::BGroup,
+                 "bpipe" => Contract::BPipe,
++                "badapt" => Contract::BAdapt,
+                 "ab" => Contract::AB,
+                 c => panic!("unknown --contract {c}"),
+             };
+             let producers: usize = get("producers", "1").parse().unwrap();
+-            let depth: usize = get("depth", "1").parse().unwrap();
++            let schedule: Vec<usize> = get("depth", "1").split(':').map(|d| d.parse().unwrap()).collect();
++            assert!(schedule.iter().all(|&d| d > 0), "--depth must be at least 1 in every phase");
++            let depth = *schedule.iter().max().unwrap();
+             let cfg = Cfg {
+                 dir,
+                 contract,
+                 value: get("value", "1024").parse().unwrap(),
+                 producers,
+                 depth,
++                schedule: if schedule.len() > 1 { schedule } else { Vec::new() },
+                 group: get("group", "64").parse().unwrap(),
+                 queue: get("queue", &(producers * depth).max(1).to_string()).parse().unwrap(),
+                 root_ms: get("root-ms", "1000").parse().unwrap(),
+@@ -1568,6 +1642,6 @@
+             assert!(cfg.fault == Fault::None || cfg.label.contains("neg-"), "--fault {:?} needs a label containing \"neg-\"", cfg.fault);
+             run(cfg);
+         }
+-        _ => eprintln!("usage: bench probe --dir D | bench verify --dir D --ack-log L | bench run --dir D --contract bsync1|bgroup|bpipe|ab [--value N --producers N --depth N --group N --queue N --root-ms N --warmup S --duration S --io buffered|direct --align N --segment-mib N --max-gib N --keep N --prealloc yes|no|grow|recycle --pipe-max-mib N --raw DIR --label L --bg-flush-mib N --bg-flush-ms N --rate APPENDS_PER_S --diskstat DEV --ack-log FILE --pin-every N --fault none|ackearly|skipfile|acknosync|retrysync|nosync|reusepinned --fault-stop yes|no]"),
++        _ => eprintln!("usage: bench probe --dir D | bench verify --dir D --ack-log L | bench run --dir D --contract bsync1|bgroup|bpipe|badapt|ab [--value N --producers N --depth N|N:N... --group N --queue N --root-ms N --warmup S --duration S --io buffered|direct --align N --segment-mib N --max-gib N --keep N --prealloc yes|no|grow|recycle --pipe-max-mib N --raw DIR --label L --bg-flush-mib N --bg-flush-ms N --rate APPENDS_PER_S --diskstat DEV --ack-log FILE --pin-every N --fault none|ackearly|skipfile|acknosync|retrysync|nosync|reusepinned --fault-stop yes|no]"),
+     }
+ }

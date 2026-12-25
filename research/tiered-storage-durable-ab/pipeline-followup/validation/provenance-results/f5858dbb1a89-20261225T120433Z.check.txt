@@ -1,0 +1,5 @@
+RERUN direct-ab-v4096-p16-d8-g64-r1000-f64-t0-q0-o0-arecycle-rep1: 23 segments were fresh files because the reuse pool ran dry
+RERUN direct-ab-v4096-p16-d8-g64-r1000-f64-t0-q0-o0-arecycle-rep1: A+B flush fell behind (unsynced max 2,906 MiB, 0 flushes, 1 roots)
+RERUN direct-ab-v4096-p64-d1-g64-r1000-f64-t0-q0-o0-arecycle-rep1: A+B flush fell behind (unsynced max 138 MiB, 25 flushes, 2 roots)
+FLAG  direct-ab-v4096-p16-d8-g64-r1000-f64-t0-q0-o0-arecycle-rep1: 343872 appends never covered by a root or flush
+RERUN the runs listed (1 flags to investigate)

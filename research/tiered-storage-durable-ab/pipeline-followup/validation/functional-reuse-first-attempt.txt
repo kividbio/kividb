@@ -1,0 +1,16 @@
+The first run of tests/functional-reuse.sh, kept as found. Its raw output was not kept: these lines are copied
+from the console output of that run and of the inspection that followed it.
+
+It differed from the final script in two ways. The sync-call check allowed a difference of 2 calls (now 95 %),
+and A+B ran with the profile's 64 MiB flush trigger on the test's 8 MiB segments (now one segment, 8 MiB).
+
+FAIL re4-bpipe-v1024-p16-d1: sync calls 3515 < segment syncs 3520  (syncs 3520, sync calls 3515, device flushes 3521)
+FAIL re4-ab-v4096-p16-d8: segments not reused  (syncs 430, sync calls 448, device flushes 467)
+FAIL rxfs-ab-v4096-p16-d8: segments not reused  (syncs 364, sync calls 390, device flushes 406)
+33 of 36 as expected
+
+The two A+B runs (their pool of reused segments ran dry while the flush lagged):
+re4-ab-v4096-p16-d8 misses 66 unsynced_max_MiB 674 flushes 12 appends/s 393435.0
+rxfs-ab-v4096-p16-d8 misses 28 unsynced_max_MiB 342 flushes 18 appends/s 295589.0
+
+None of these runs is a valid measurement.

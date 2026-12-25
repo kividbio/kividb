@@ -1,0 +1,4 @@
+work/
+# Validation records are committed, though the root .gitignore ignores *.txt and *.log.
+!validation/**/*.txt
+!validation/*.log

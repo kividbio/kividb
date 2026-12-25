@@ -1,0 +1,18 @@
+ok   refuses an unknown profile
+ok   refuses a missing --target
+ok   refuses a file changed against SHA256SUMS
+ok   refuses a changed published pipeline-experiment
+ok   refuses a changed shared benchmark source
+ok   completes the reuse profile (run-followup.sh exit 0)
+ok   writes the build record, the check and both device records
+ok   the device records hold the write-cache state and the flush counter
+ok   the device record names the device whose counters the runs read
+ok   18 runs, all on reused segments
+ok   every run records sync calls and device flushes
+ok   config.txt records the expected source hash
+ok   the analysis gives a smoke run no reading, and says why
+ok   and prints its tables with the device's class
+ok   refuses a changed work/ copy
+ok   the analysis refuses results without the build record
+ok   and results without the device record
+0 failed

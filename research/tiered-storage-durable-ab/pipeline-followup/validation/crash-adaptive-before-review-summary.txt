@@ -1,0 +1,2 @@
+12 of 12 protocol, fault and checker cases as expected
+4 of 4 negative-control runs lost acknowledged data
