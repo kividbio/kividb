@@ -15,11 +15,19 @@ BIN=$1
 VB=$2
 CHECKPOINTS=$3
 PORT=${PORT:-6399}
+# The load must reach only the server started here: refuse a port that is taken.
+if ! python3 -I -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$PORT" 2>/dev/null; then
+  echo "native-memory.sh: port $PORT is in use; pick a free one with PORT=" >&2
+  exit 1
+fi
 DIR=$(mktemp -d)
 taskset -c 0-3 "$BIN" --dir "$DIR" --save "" --appendonly no --port "$PORT" > "$DIR/server.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null; rm -rf "$DIR"' EXIT
-for _ in $(seq 1 100); do redis-cli -p "$PORT" PING 2>/dev/null | grep -q PONG && break; sleep 0.1; done
+owner() { redis-cli -p "$PORT" INFO server 2>/dev/null | tr -d '\r' | sed -n 's/^process_id://p' || true; }
+refuse() { echo "native-memory.sh: the server on port $PORT is not the one started here (pid $PID)" >&2; exit 1; }
+for _ in $(seq 1 100); do got=$(owner); [ -n "$got" ] && break; kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
+[ "${got:-}" = "$PID" ] || refuse
 sample() {  # label keys
   python3 -I - "$PID" "$PORT" "$1" "$2" "$VB" <<'PY'
 import json, subprocess, sys
@@ -38,6 +46,7 @@ sample baseline 0
 done=0
 for m in ${CHECKPOINTS//,/ }; do
   n=$((m * 1000000))
+  [ "$(owner)" = "$PID" ] || refuse
   python3 -I "$HERE/gen_range.py" "$done" "$n" 16 "$VB" | redis-cli -p "$PORT" --pipe > /dev/null
   done=$n
   prev=""
