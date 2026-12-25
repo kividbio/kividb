@@ -1,0 +1,5 @@
+direct_io align=512: ok
+direct_io align=4096: ok
+statx_dioalign: memory=512 offset=512
+page_cache_after_direct_write: 0 of 2048 pages resident
+direct_io_verdict: confirmed

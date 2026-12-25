@@ -1,0 +1,14 @@
+[package]
+name = "extent-table"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+description = "Resident memory of an extent table stand-in at N extents (research, not part of KiviDB)"
+
+[dependencies]
+
+[profile.release]
+debug = 0
+
+[workspace]

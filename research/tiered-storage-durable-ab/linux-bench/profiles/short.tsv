@@ -1,0 +1,15 @@
+# contract value producers depth group root_ms bg_flush_mib queue rate   (rate 0 = closed loop; queue 0 = producers x depth)
+# The four configurations at saturation (closed loop), 16 producers.
+bsync1 1024 16 1 1 1000 0 0 0
+bgroup 1024 16 1 64 1000 0 0 0
+ab 1024 16 1 64 1000 0 0 0
+ab 1024 16 1 64 1000 64 0 0
+bsync1 4096 16 1 1 1000 0 0 0
+bgroup 4096 16 1 64 1000 0 0 0
+ab 4096 16 1 64 1000 0 0 0
+ab 4096 16 1 64 1000 64 0 0
+# The same offered load for all four (open loop, latency from the due time), 16 producers x 8 outstanding.
+bsync1 1024 16 8 1 1000 0 0 1000
+bgroup 1024 16 8 64 1000 0 0 1000
+ab 1024 16 8 64 1000 0 0 1000
+ab 1024 16 8 64 1000 64 0 1000

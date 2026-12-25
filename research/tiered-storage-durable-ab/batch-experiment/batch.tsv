@@ -1,0 +1,26 @@
+# Batch size: both contracts with batches above 64 records. Run with --io direct --max-gib 64, the same file on ext4 and on XFS.
+# Columns: contract value producers depth group root_ms bg_flush_mib queue rate prealloc bg_flush_ms
+# rate 0 = closed loop; queue 0 = producers x depth; prealloc "-" = the run's --prealloc (no).
+#
+# A. 1 KiB, closed loop. Rows 1-2 repeat the 22 Dec 16x8 rows; the rest hold depth at 16 x 128 and raise the cap.
+bgroup 1024 16 8 64 1000 0 0 0 - 0
+ab 1024 16 8 64 1000 64 0 0 - 0
+bgroup 1024 16 128 64 1000 0 0 0 - 0
+ab 1024 16 128 64 1000 64 0 0 - 0
+bgroup 1024 16 128 256 1000 0 0 0 - 0
+ab 1024 16 128 256 1000 64 0 0 - 0
+bgroup 1024 16 128 1024 1000 0 0 0 - 0
+ab 1024 16 128 1024 1000 64 0 0 - 0
+# B. 4 KiB, closed loop, 16 x 128, caps 64, 256 and 1024.
+bgroup 4096 16 128 64 1000 0 0 0 - 0
+ab 4096 16 128 64 1000 64 0 0 - 0
+bgroup 4096 16 128 256 1000 0 0 0 - 0
+ab 4096 16 128 256 1000 64 0 0 - 0
+bgroup 4096 16 128 1024 1000 0 0 0 - 0
+ab 4096 16 128 1024 1000 64 0 0 - 0
+# C. Equal offered load at the demotion rate the 1.0M keys/s load target implies (about 750,000/s), 1 KiB, cap 1024.
+bgroup 1024 16 128 1024 1000 0 0 750000 - 0
+ab 1024 16 128 1024 1000 64 0 750000 - 0
+# D. A latency comparison group sync can hold if it can't reach 750,000/s: 500,000/s, 1 KiB, cap 1024.
+bgroup 1024 16 128 1024 1000 0 0 500000 - 0
+ab 1024 16 128 1024 1000 64 0 500000 - 0

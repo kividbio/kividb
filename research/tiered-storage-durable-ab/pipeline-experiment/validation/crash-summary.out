@@ -1,0 +1,4 @@
+52 of 52 protocol, fault and checker cases as expected
+47 of 50 negative-control runs lost acknowledged data
+  xfs bpipe-ackearly: lost data in 0 of 3 runs
+UNDETECTED xfs bpipe-ackearly: no run lost data
