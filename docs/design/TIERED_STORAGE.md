@@ -27,7 +27,7 @@ with the tier on has to be at these figures or better on the same machine.
 | Skewed reads (Zipf) at 4x | 225k ops/s or more, p99 under 2 ms |
 | Keys in memory while others are read from disk | p99 under 1.2 ms; throughput at least 55% of the same clients alone |
 | `SET` over a value on disk | no disk read; 300k ops/s |
-| Disk used per 1 KiB value | 1,056 bytes written; at most 2x the live data at rest, held there by segment compaction |
+| Disk used per 1 KiB value | 1,056 bytes written; 2x the live data at rest as a target, held by segment compaction; snapshots, full syncs and backups can hold more while they last, within `maxdisk` |
 | Restart at 4x | under 10 s from a snapshot |
 | Full sync of a 4 GB primary | under 20 s; the replica tiers what it receives |
 
@@ -68,25 +68,72 @@ And on behaviour, where the bar is KiviDB's own, tier off:
 An entry (`src/store/entry.rs`) is one block: a 12-byte header, an optional
 time to live, the key, and the value, in one of two forms: `INLINE` (a
 string's bytes) or `WHOLE` (a `KiviDBValue`). A demoted key gets a third
-form, `ON_DISK`:
+form, `ON_DISK`, which keeps only its record's extent id after the key:
 
 ```text
-header (12)  [time to live (12)]  [long key length (4)]  key  locator (12)
-
-locator:  u32 extent id | u32 record length | u8 type | u8 encoding | u16 spare
+header (12)  [time to live (12)]  [long key length (4)]  key  extent id (4)  [record length (4)]  [record identity (10)]
 ```
 
-- The header's form bits say `ON_DISK`; no flag byte changes for keys that
-  were never demoted, and a key in memory is laid out as it is today.
+- The header's form bits say `ON_DISK`, with one form value per record
+  kind (type and encoding), so `TYPE`, `SCAN ... TYPE` and `WRONGTYPE`
+  checks need no read. The form is 8 bits, and only `INLINE` and `WHOLE`
+  use it today (`src/store/entry.rs` at `b21d8866`, lines 96 and
+  109-111). No flag byte changes for keys that were never demoted, and a
+  key in memory is laid out as it is today.
+- The record's length is the header's u16 at offset 10, which only
+  `INLINE` entries use today. A record of 65,535 bytes or more stores
+  65,535 there and its length in a u32 after the id. The length feeds
+  `MEMORY USAGE` and the accounting of what a promotion will need.
+- The record identity is there only for a key renamed or moved while its
+  value is on disk (the extended form, see
+  [How a command meets a value on disk](#how-a-command-meets-a-value-on-disk)):
+  the record hash of the key the record was written for (8 bytes) and that
+  database's identity (2 bytes). A bit of the flags byte says it is there;
+  that byte holds `HAS_TTL` and `BLESSED` and has six bits free (line 17).
+- The id follows the key unpadded, accessed unaligned as the long key's
+  length is (lines 309-313), or at a 4-byte boundary. Padded to 8, as
+  `WHOLE` values are (`whole_at`, lines 157-160), it would cancel the
+  saving below.
+- Six sites assume two forms (lines 431, 450, 565, 599, 636 and 765), and
+  `write_in_place` and `write_at_in_place` write the u16 for anything that
+  is not `WHOLE`. They name `ON_DISK`, checked in release builds, since
+  the u16 now holds a length. `Entry::remade` (line 510), which rebuilds
+  an entry for a new time to live, must copy everything after the key.
 - The time to live stays where it is, so expiry, `TTL` and the
   `volatile-*` policies work on the entry alone.
-- The type is in the locator so `TYPE`, `SCAN ... TYPE` and `WRONGTYPE`
-  checks need no read. The record length feeds `MEMORY USAGE` and the
-  accounting of what a promotion will need.
 - The access word stays, so a promoted key keeps its LRU/LFU history.
-- A 16-byte key with a 1 KiB value goes from about 1,060 bytes of memory to
-  40 for its entry plus 8 for the extent table: about 48 bytes a key on
-  disk, before the 8-byte bucket.
+
+What a key on disk costs, for a 16-byte key without a time to live and a
+record under 65,535 bytes: 32 bytes of entry (its slab class), 8 for the
+extent table, and its share of the hash table: 9 bytes a bucket, 10 to 21
+bytes a key as tables fill to 7/8 and double. Measured with stand-ins on
+`b21d8866`, from 1M to 60M keys (the memory experiment in #1247): no
+`ON_DISK` form exists yet, so inline strings whose entries have exactly the
+cold form's size stood in for it, and the extent table was a separate
+stand-in measured on its own (8.06 bytes a key, a floor). That gives 52 to
+60 bytes a key, against 68 to 76 with a 12-byte locator, and 16.02 to 16.05
+bytes saved at every scale. An implementation is to be measured again.
+While the tables double, the old ones add about 19 bytes a key.
+
+The 16 bytes are one slab class, so the saving depends on the key's
+length:
+- **Records under 65,535 bytes:** 16 bytes for the lengths at which the
+  shorter entry drops a class, 16 and 32 among them, and nothing for the
+  rest. That is 126 of the lengths from 1 to 255 without a time to live,
+  127 with one: about 8 bytes a key on average if every length were
+  equally likely.
+- **Records of 65,535 bytes or more** take the longer layout: 16 bytes for
+  a quarter of the lengths, 4 on average, and nothing for a 16-byte key
+  without a time to live (16 with one).
+- These averages assume a spread of key lengths; they are not measured.
+  A key set saves 16 bytes for each key at a length that gains.
+
+The extended form adds 10 bytes, which rounded to a slab class cost 16
+bytes for 158 to 161 of the key lengths from 1 to 255 and nothing for the
+rest: about 10 bytes on average, 2 more than the 12-byte locator for short
+records and 6 more for long ones. A 16-byte key without a time to live and
+with a short record goes from 32 to 48 bytes. Only keys renamed or moved
+while on disk pay it, and `RENAME` back to the record's own key drops it.
 
 ### How a command meets a value on disk
 
@@ -122,6 +169,45 @@ Lookups that do not want the value never set the field, and so never
 promote: existence, type, time to live, deletion, rename of the entry,
 `SET` and the other writes that replace a value whole (the old record's
 extent is released; nothing is read).
+
+A record carries the record hash of the key it was written for and its
+database's identity, and every read checks them
+([The disk module](#the-disk-module)). Commands that give a value another
+name keep that check without touching the disk:
+- `RENAME`, `RENAMENX` and `MOVE` of a key on disk hand its extent id to
+  the destination's entry. The record stays as it is and is not released.
+  The destination's entry takes the extended form, with the record's own
+  hash and database identity, unless those are the destination's (`RENAME`
+  back to the record's own key). An entry that already has them passes
+  them on, so they name the key and database the record was written for
+  however often the key moves.
+- `MOVE` moves the entry block itself today (`src/commands/generics.rs`,
+  `put_back`), and an extended block still does. A plain one is rebuilt in
+  the extended form with its access word, time to live and `BLESS` flag,
+  so the first `MOVE` of a key on disk allocates a block where today it
+  allocates none. `RENAME` builds the destination's entry, as it does for
+  a key in memory.
+- None of these reads or writes the disk, or takes an extent id or a pool
+  buffer, so a full disk, `-TIERBUSY` and a lack of ids cannot fail them.
+  They run with memory full, as `src/eviction.rs` allows
+  (`allowed_when_out_of_memory`), with the one entry block each allocates.
+- `COPY` reads its source before it looks at the destination
+  (`src/commands/generics.rs`, `COPY`), so a source on disk is promoted
+  and the command runs again, as for any command that wants a value. The
+  copy is a value of its own in memory, admitted as any write is, and is
+  demoted later, if at all, into a record of its own. With memory full
+  `COPY` is refused before it runs, since `allowed_when_out_of_memory`
+  does not list it. A failed read answers `-IOERR` and changes nothing. A
+  `COPY` onto a key that exists, without `REPLACE`, still promotes its
+  source and then answers 0; promotion is not a write, so the dataset is as
+  it was.
+- `SWAPDB` moves each database's identity with its keys, so no record
+  changes database and no entry changes.
+- `EXPIRE`, `PERSIST` and the other changes to a time to live rebuild the
+  entry with its record identity.
+- Replicas applying the stream and AOF replay run these commands the same
+  way: entry changes for `RENAME`, `RENAMENX` and `MOVE`, a promotion in
+  place for `COPY`.
 
 The cost for a key in memory is the form test in the lookup, on a header
 word the lookup has already loaded to compare the key, and the runner's
@@ -191,11 +277,30 @@ With the tier on, reaching `maxmemory` demotes before it evicts.
 - Demotion runs on its own threads, ahead of need (`tier-demote-ahead`,
   a fraction of `maxmemory`), so that a writer at the limit normally finds
   room. A writer that still finds none waits for a demotion in flight,
-  bounded, before the policy's last resort applies.
-- `maxdisk` bounds the segments. At that bound the configured policy
-  applies to keys on disk as it applies to keys in memory today:
-  `noeviction` refuses writes that need room, the others delete keys,
-  sampled across both tiers.
+  bounded, before the policy's last resort applies. A demotion takes its
+  extent id when it appends, before anything is written; when the module
+  has none to give, the value stays in memory.
+- `maxdisk` bounds every segment file on disk, each counted once however
+  many directories link it: those the tier links, those only snapshots
+  link (the published one, an older base still needed, both candidates of
+  a publication whose outcome is unknown), those full syncs and backups
+  link while they stream ([Captures](#captures)), and those reads and
+  compaction pin. Compaction's output counts from its first byte, and
+  manifests count too; `INFO` shows the bytes by holder. Demotion stops
+  short of `maxdisk` by a reserve (a segment and a manifest), so that
+  compaction and the next checkpoint's publication still have room.
+- When demotion stops: compaction frees what only the tier links; if files
+  only snapshots link take space, a checkpoint is requested, since
+  publishing it removes the directory it supersedes and settles an unknown
+  outcome; files a full sync or backup holds go when it ends. If space is
+  still short after `tier-capture-disk-timeout`, the capture holding the
+  most bytes that nothing else links is cancelled: a full sync is dropped,
+  as one past its queue limit is today (`src/replication/mod.rs`), and the
+  replica syncs again; a backup fails with an error. Meanwhile the
+  configured policy applies to keys on disk as it applies to keys in memory
+  today: `noeviction` refuses writes that need room, the others delete
+  keys, sampled across both tiers, but only for space that deleting keys
+  frees.
 - Values under `tier-min-value-size` (default 64 bytes) are not demoted:
   the entry on disk would save nothing.
 - Collections are demoted whole and promoted whole. A collection in use
@@ -248,11 +353,13 @@ move is decided from Linux RSS measurements, not ahead of them.
 ### Persistence, restart, replication
 
 - **Snapshot.** A snapshot holds every key. For keys on disk it does not
-  copy the values: the disk module seals its current segment and returns a
-  manifest (the segments, hard-linked into the snapshot's directory); the
-  snapshot stores, per key on disk, the key, time to live and locator.
-  Loading it restores the entries and the extent table without reading a
-  value: restart time follows the number of keys, not the bytes on disk.
+  copy the values. It stores, per key on disk, the key, time to live,
+  record kind and length, extent id, the record's location (segment number
+  and offset) and, for an entry in the extended form, the record's
+  identity; and with each database, its identity. The segments it names
+  are hard-linked into its directory ([Captures](#captures)). Loading it
+  restores the entries and the extent table without reading a value:
+  restart time follows the number of keys, not the bytes on disk.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the
@@ -272,6 +379,68 @@ move is decided from Linux RSS measurements, not ahead of them.
   without promoting them; the replica demotes under its own limit.
   `MIGRATE` and slot migration do the same per key.
 
+### Captures
+
+A checkpoint (and `SAVE`), a full sync and a backup each capture the
+dataset: they take the write gate's cut, freeze the dataset
+(`freeze_dataset`, `src/snapshot.rs`, which holds string entries as
+`EntryRef`s), and write it out after the cut, with writes going on. Only
+what writes `dump.kdb` takes `CHECKPOINT_LOCK` (`src/aof.rs`); a full sync
+(`begin_full_sync`, `src/replication/mod.rs`) and a backup (`run_backup`,
+`src/commands/backup.rs`) take only the cut, so they overlap checkpoints
+and each other. With keys on disk a capture has two phases:
+
+1. **Resolution, one capture at a time.** The capture takes the tier's
+   capture turn, then the cut, and freezes the dataset. From the moment it
+   has the turn, a release marks its slot instead of freeing it, so every
+   id it froze keeps its location. A key on disk of any type is frozen as
+   its entry, as strings are, never encoded. For each frozen id it reads
+   the slot under the slot's lock and pins the segment, links that segment
+   into its own directory, and drops the pin. The location (12 bytes a key
+   on disk) is kept with the capture, in its spill file where it has one.
+   Resolution then ends: the marked slots are freed chunk by chunk, each
+   under its own lock, with foreground work going on between chunks, and
+   only after that does the next capture take the turn.
+2. **Streaming, side by side.** The capture writes out what it froze. For
+   a key on disk a checkpoint writes the location, and a full sync or
+   backup reads the record through its own link. Neither looks an id up
+   again: ids released now are free at once, and compaction may move or
+   reclaim anything, since the capture's links keep the files it named.
+
+The turn covers taking the entries, not only resolving them. A slot's mark
+bit does not say which capture set it: a capture that froze while another
+was resolving would have ids it froze freed by the other's sweep, and
+reused, before it resolved them. For the same reason the next capture
+waits for the sweep. The turn comes after `CHECKPOINT_LOCK` and before the
+cut, in the order `checkpoint_turn` already keeps; a caller inside a write
+(a `SAVE` in a `MULTI`) only tries it, and is told that a capture is in
+progress, as it is told about a checkpoint today.
+
+A capture cancelled while resolving drops its links and ends resolution,
+sweep included; one cancelled while streaming drops its links. A slow
+replica holds files, never ids: checkpoints complete and ids are reused
+while it streams, and the files it holds count against `maxdisk`. The
+directories of full syncs and backups are removed when they end, and at
+start.
+
+A checkpoint is published in this order:
+1. every record it names is synced (`durable`), with the tier directory's
+   entries for their segments;
+2. its segments are linked into its directory (during resolution);
+3. its files and its directory are synced, so that the links are durable;
+4. the directory is renamed into place;
+5. the parent directory is synced.
+
+The engine installs the dump that names the directory after step 5. A crash
+before step 3 completes can lose links that were made, so a rename before
+it could publish a directory without them. If a rename succeeded and the
+sync after it failed, the outcome is unknown and a start may find either
+snapshot: both directories stay, with all their links, until a later
+snapshot is published or a start has loaded one of them. A later directory
+sync that succeeds does not settle it: Linux reports a failed writeback
+once, and a sync after that can succeed even if the rename never reached
+the disk.
+
 ### When a record is synced
 
 Two contracts were measured. Which one 1.4 takes is open (see
@@ -286,7 +455,7 @@ Two contracts were measured. Which one 1.4 takes is open (see
   which does not complete until every record its locators name is synced.
   *B:* the engine's checkpoint is the only durable map from keys to
   records. The module keeps no durable index of its own; it rebuilds its
-  extent table from the checkpoint's manifest and the segment footers.
+  extent table from the locations the checkpoint names.
 
 Why root sync holds after a crash: a restart loads the last completed
 checkpoint and replays the AOF written after it. Every record that
@@ -351,9 +520,14 @@ calls back only where said.
 ```rust
 pub struct ExtentId(u32);
 
+pub struct Location {
+    pub segment: u64,        // never reused, also across restarts
+    pub offset: u32,
+}
+
 pub struct Record<'a> {
-    pub key_hash: u64,       // for compaction's callback and for recovery checks
-    pub db: u16,
+    pub key_hash: u64,       // the record hash of its key: XXH3-64 with the tier's seed
+    pub db: u16,             // the database's identity, which SWAPDB moves with it
     pub kind: u8,            // type + encoding, opaque to the module
     pub payload: &'a [u8],
 }
@@ -366,29 +540,59 @@ pub trait SegmentStore: Send + Sync {
     /// as `tier-fsync` asks. Batched across callers.
     fn durable(&self) -> Completion<io::Result<()>>;
 
+    /// Where the record is now, pinned: called at the lookup, with the
+    /// shard locked. A read then needs neither the id nor the entry, and
+    /// the segment stays until the pin is dropped.
+    fn pin(&self, extent: ExtentId) -> Pinned;
+
     /// Reads one record and verifies its checksum. Never blocks the caller:
     /// admitted through the bounded queue, completed on the module's
     /// threads (io_uring where available, O_DIRECT).
-    fn read(&self, extent: ExtentId, deadline: Instant) -> Completion<io::Result<Buf>>;
+    fn read(&self, pinned: Pinned, deadline: Instant) -> Completion<io::Result<Buf>>;
 
     /// The same, in place, for the callers that cannot park.
-    fn read_now(&self, extent: ExtentId, deadline: Instant) -> io::Result<Buf>;
+    fn read_now(&self, pinned: Pinned, deadline: Instant) -> io::Result<Buf>;
 
-    /// No entry names the record from here on.
+    /// No entry names the record from here on: deleted, overwritten,
+    /// expired, flushed, promoted, or never installed. Called once per
+    /// record. An entry rebuilt, renamed or moved still names it, and a
+    /// block let go of by its last holder never calls it.
     fn release(&self, extent: ExtentId);
 
-    /// Another holder of the same record (COPY, a snapshot in progress).
-    fn retain(&self, extent: ExtentId);
+    /// Takes the capture turn once the previous capture's sweep is done.
+    /// Releases mark their slots from here until `resolved`. The engine
+    /// takes the write gate's cut and freezes the dataset next.
+    fn capture(&self, kind: CaptureKind) -> io::Result<Capture>;
 
-    /// Seals the current segment and returns what a snapshot must keep.
-    fn checkpoint(&self) -> io::Result<Manifest>;
+    /// Where a frozen id's record is: the slot read under its lock, the
+    /// segment pinned, linked into the capture's directory, then unpinned.
+    fn resolve(&self, capture: &mut Capture, extent: ExtentId) -> io::Result<Location>;
 
-    /// Opens a directory after a restart, given the manifest the loaded
-    /// snapshot names, and rebuilds the extent table from segment footers
-    /// without reading payloads.
+    /// Ends resolution. Marked slots are freed chunk by chunk, each under
+    /// its own lock, and then the turn passes to the next capture.
+    fn resolved(&self, capture: &mut Capture);
+
+    /// Reads a captured record through the capture's own link.
+    fn read_captured(&self, capture: &Capture, at: Location, deadline: Instant) -> Completion<io::Result<Buf>>;
+
+    /// A checkpoint's capture published (in the five steps of
+    /// Captures), failed or of unknown outcome; or a full sync, backup or
+    /// cancelled capture ended, its directory removed.
+    fn finish(&self, capture: Capture, outcome: Outcome);
+
+    /// Opens a directory after a restart, given the manifest of the
+    /// snapshot being loaded. Every segment the manifest lists must be
+    /// linked in that snapshot's own directory, with the tier's id and its
+    /// number in its header; a link anywhere else does not count. The
+    /// record-hash seed comes from the tier's identity file.
     fn recover(dir: &Path, manifest: &Manifest) -> io::Result<Self> where Self: Sized;
 
-    fn stats(&self) -> TierStats;   // bytes live, bytes on disk, queue depth, read latency
+    /// Binds an id the loaded snapshot names to the location it names,
+    /// without reading the record. Fails if that segment is not in the
+    /// manifest or the location lies past its end. Ids never bound are free.
+    fn bind(&self, extent: ExtentId, at: Location) -> io::Result<()>;
+
+    fn stats(&self) -> TierStats;   // bytes live; files on disk, each once, by holder; extent table size; queue depth; read latency
 }
 ```
 
@@ -396,24 +600,112 @@ What the module guarantees:
 
 - **Extent ids are stable.** Segment compaction moves a record and updates
   the module's own extent table (id to segment and offset); entries are
-  not touched and the engine is not called. An id is reused only after
-  `release` has brought its holders to zero.
+  not touched and the engine is not called. A slot is 8 bytes: a 31-bit
+  index into the module's table of segments, which holds each segment's
+  64-bit number, a mark bit (below), and a 32-bit offset.
+- **Compaction moves a slot only from where it copied.** Under the slot's
+  lock it compares the whole slot with the exact location it copied from
+  (segment and offset, unmarked), and moves it only if they are equal; a
+  free or marked slot, or any other location, means the record died or was
+  released meanwhile, and the copy is dropped. A live slot is not enough:
+  an id freed and reused, even by the same key, is live at another
+  location. A segment's index is not reused while compaction holds that
+  segment, so the comparison cannot match a newer record.
+- **A record is checked against the key it was written for.** Its header
+  carries the record hash of that key and that database's identity. Every
+  read compares them with what the entry expects: the record identity of
+  an extended entry, otherwise the record hash of the entry's own key and
+  its database's identity. A match is a check, not proof: two keys can
+  share a hash. What names a key's record is its location. No record is
+  shared, so the extent table keeps no hold counts.
+- **The record hash is persistent.** It is XXH3-64 of the key's bytes, as
+  the client sent them and nothing else, with a 64-bit seed. KiviDB
+  already relies on XXH3-64 values that outlive the process (`xxhash-rust`;
+  `hash_of_end`, `src/aof.rs` at `b21d8866`, line 452), and its output is
+  fixed by its specification. The seed is drawn from the operating system
+  when the tier directory is made, and stored with the tier's id in its
+  identity file, which is written, synced and renamed into place, and its
+  directory synced, before the first segment exists. It never changes, and
+  every manifest carries it too. A start that finds segments but no
+  identity file refuses to load rather than draw a new seed. The hash the
+  shard map uses (`ahash::RandomState::new()` per shard,
+  `src/store/shard_map.rs`, lines 360 and 524) is seeded anew in every
+  process and never goes into a record.
+- **Reads pin at the lookup.** `pin` reads the slot and pins its segment
+  under the slot's lock, with the shard locked, so a read needs neither
+  the id nor the entry while it waits or runs. Moving a slot takes the same
+  lock; a segment is reclaimed only once no slot points into it and its
+  pin count is zero, so a read that saw the old location has pinned it
+  first.
+- **An id is reused once nothing can still resolve it.** Snapshots record
+  locations, so no checkpoint depends on an id, and captures stream from
+  locations, so apart from a lookup only a capture's resolution resolves
+  ids. An id released
+  while no capture resolves is free at once. One released while a capture
+  resolves sets its slot's mark bit and keeps its location until that
+  resolution ends; the sweep that follows frees the marked slots chunk by
+  chunk, and the next capture takes the turn only after it. An id taken by
+  a demotion that never installed follows the same rule. Free ids sit on
+  per-chunk lists threaded through their own slots, so a release writes
+  only into its own slot and allocates nothing.
+- **The extent table grows only for demotion.** It is allocated in chunks
+  of 65,536 ids. An append takes the lowest chunk with a free id, or a new
+  chunk; the id is taken before anything is written, so appends in flight
+  cannot overshoot. A top chunk whose ids are all free is returned. The
+  table spans the most ids in use at once (named by entries, in flight, or
+  marked), rounded up to a chunk. It has no cap of its own: all of its
+  allocations (a chunk, the chunk directory, the map of chunks with free
+  ids) happen in `append`, which can refuse, and count against
+  `maxmemory`, and `INFO` shows its size. Deletion, expiry and every other
+  release never allocate. Ids left in top chunks after large deletions
+  stay there in 1.4.
+- **Segments are kept while anything may need them.** The slot of a record
+  in flight holds its location from `append`, so its segment is kept. The
+  module unlinks a segment once no slot points into it and nothing pins
+  it. A capture links each segment it names while that segment is pinned,
+  so the file stays while a published, running or possibly published
+  snapshot, a full sync or a backup may read it. A file is reused for a
+  new segment only while the module holds its only link. Segment numbers
+  never repeat: a reused file takes a new number, each segment's header
+  carries the tier's id and its number, the manifest records the highest
+  number used, and after a restart numbering continues above it and above
+  every segment present.
 - **Records are immutable.** A value that changes is a new record.
 - **A read returns the bytes appended or an error.** A torn or damaged
   record is `io::ErrorKind::InvalidData`, never other bytes.
 - **Bounded memory and bounded queues.** Buffers come from a fixed pool;
   `read` past the queue's depth waits until `deadline` and then fails with
   `WouldBlock`.
-- **Segment compaction keeps disk use within `tier-compaction-target`**
-  (default 2x live bytes), paced to `tier-compaction-cycle-max` per cent
-  of one core and a share of the I/O queue, and yields to reads.
-- **After a crash**, `recover` with a manifest returns a store in which
-  every extent the manifest's snapshot names reads back, plus every record
-  made durable since; the rest is free space.
+- **Segment compaction aims at `tier-compaction-target`** (default 2x live
+  bytes) for the files only the tier links, paced to
+  `tier-compaction-cycle-max` per cent of one core and a share of the I/O
+  queue, and yields to reads. It is a target, not a bound: files that
+  snapshots, full syncs and backups link stay until those let go, and
+  `maxdisk` bounds the total.
+- **A snapshot is published** in five steps: its records synced, its
+  segments linked (during resolution), its files and directory synced, the
+  directory renamed into place, the parent directory synced
+  ([Captures](#captures)). If the rename succeeded and a sync after it
+  failed, the outcome is unknown: both directories stay, with all their
+  links, until a later snapshot is published or a start has loaded one of
+  them. Nothing else settles it.
+- **After a crash**, `recover` with a manifest, then `bind` for each key on
+  disk, returns a store in which every extent the snapshot names reads
+  back exactly the record it named: the location is the snapshot's, the
+  file is the one that snapshot's own directory links, and that file has
+  not been rewritten. A segment linked only in the tier's directory or
+  another snapshot's does not count. Footers do not choose: a compaction
+  copy, an orphan, a record written after the snapshot or one torn by the
+  crash is never selected. A segment or directory that is missing fails the
+  load with an error that names it, never an older snapshot, as #1225
+  requires too. The rest is free space.
 
 What it needs from the engine: a directory, the configuration values named
-above, and calls in the order `append` → `durable` → (install locator) and
-(drop locator) → `release`. Under root sync the order is `append` →
+above, and calls in the order `append` → `durable` → (install locator),
+(drop locator) → `release` (once per record), `pin` at the lookup before
+a `read`, `capture` → (cut, freeze) → `resolve` for each id on disk →
+`resolved` → `read_captured` → `finish`, and after a restart `recover` →
+`bind`. Under root sync the order is `append` →
 (install locator), with `durable` awaited by the checkpoint before it
 completes; the module then also reports which records a failed sync
 covered.
@@ -428,7 +720,7 @@ Linux NVMe; the hot-path check runs on every one.
 | 1 | `ON_DISK` form, `ValueRef::OnDisk`, the re-run in the runner, with a module stub that keeps records in memory. The every-command equivalence test. | Segment files, extent table, checksums, `append`/`read_now`/`release`, model and fault tests. |
 | 2 | Parked promotion for single commands on both I/O models; `MULTI`, scripts, blocking commands, replica apply. | Async `read` with the bounded queue and deadlines; `durable` batching. |
 | 3 | Demotion from the eviction sampler, `maxmemory`/`maxdisk`, slabs handed to active defrag; reads served from the record. | Segment compaction with stable extent ids; pacing. |
-| 4 | Snapshot with a manifest, restart, bounded-memory loading, AOF rewrite, full sync, `MIGRATE`, slot migration. | `checkpoint`, `recover`, crash tests with power-cut injection. |
+| 4 | Captures in two phases (checkpoint, full sync, backup), snapshot with a manifest, restart, bounded-memory loading, AOF rewrite, `MIGRATE`, slot migration. | `capture`, `resolve`, `resolved`, `finish` and publication, `recover`, crash tests with power-cut injection. |
 | 5 | Configuration, `INFO` section, metrics, documentation, the benchmark suite that records every target above. | Tuning against the targets. |
 
 ## Open points
@@ -445,3 +737,14 @@ Linux NVMe; the hot-path check runs on every one.
 - Indexed documents on disk (search, vectors): after 1.4.
 - Demotion of single large collections piecewise: after 1.4; whole-key
   demotion comes first.
+- Moving ids out of the extent table's top chunks after large deletions
+  (a callback that rewrites the entry's id): after 1.4.
+- Inside `MULTI` and scripts, keys on disk are promoted before the
+  transaction starts. `RENAME`, `RENAMENX` and `MOVE` no longer need that.
+  Whether that step can leave their keys on disk, so that they still run
+  with memory full inside a transaction, is open: their key specs mark the
+  source as accessed.
+- `tier-capture-disk-timeout`, and which capture to cancel first when a
+  checkpoint cannot free the space.
+- The memory figures above come from stand-ins and are to be measured
+  again on an implementation.
