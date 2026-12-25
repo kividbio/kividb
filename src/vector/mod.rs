@@ -3798,15 +3798,16 @@ fn index_fields(
                 }
                 continue;
             };
-            beside::note_write();
             let idx = match live {
                 LiveIndex::Flat(idx) => {
+                    beside::note_flat_write();
                     // Decoded into its slot.
                     idx.insert_with(key, dim, doc, |slot| data_type.decode_into(blob, slot));
                     continue;
                 }
                 LiveIndex::Hnsw(idx) => idx,
             };
+            beside::note_write();
             let Some(vec) = data_type.decode(blob, dim) else {
                 continue;
             };

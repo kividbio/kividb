@@ -250,24 +250,24 @@ or use a `FLAT` index, which measures them all.
   documents already there (`FT.CREATE` on existing keys, a restart, a replica's full sync)
   hands its vectors over the same way. A graph of fewer than 1,000 nodes links each vector
   in the write.
-- **Vectors written while KNN searches keep the server busy do not wait behind them.** A
-  worker runs its connections' commands one after another. While vectors are being
-  written (one in the last second) and KNN `FT.SEARCH`es, with the links made in the
-  writes, take half the workers' time or more (the searches a tenth at least), the
-  searches (from 0.3 ms each on average) and the links of the written vectors
-  run on threads of their own, as many as `--threads`; the connection that sent a search
-  waits for it there. While searches wait, the links have a third of those threads' time,
-  whatever a link takes, and all of it while none does. A written vector is in the backlog
-  when its write is answered. A write (`HSET`, `HMSET`) that finds as many vectors there as
-  there are threads (4 at least) is answered once a link has ended for it, its worker
-  serving others meanwhile: so a client that writes as fast as it is answered writes at the
-  pace of the links and leaves the searches two thirds of the time. Where a write cannot
-  wait (in `EXEC` or a script, `JSON.SET`, a replica's stream), one that finds the backlog
-  full links its own vector, and that comes off the links' third. The time the slow log has
-  for such a search or write includes what it waited for a thread or for room. With
-  `search-index-threads 0` each write links its own vector all the same. With no vector
-  written, or with searches shorter than that, all of it stays on the workers. In a cluster, a search that asks other masters
-  stays on its worker. The searches get what CPU time the links leave: the numbers are in
+- **Vectors written while KNN searches keep the server busy do not wait behind them.** A worker runs
+  its connections' commands one after another. While vectors are being written (one in the last
+  second) and KNN `FT.SEARCH`es, with the links made in the writes, take half the workers' time or
+  more (the searches a tenth at least), the searches (from 0.3 ms each on average) and the links of
+  the written vectors run on threads of their own, as many as `--threads`; the connection that sent
+  a search waits for it there. While searches wait, the links have a third of those threads' time,
+  whatever a link takes, and all of it while none does. A written vector is in the backlog when its
+  write is answered. A write (`HSET`, `HMSET`) that finds as many vectors there as there are threads
+  (4 at least) is answered once a link has ended for it, its worker serving others meanwhile: so a
+  client that writes as fast as it is answered writes at the pace of the links and leaves the
+  searches two thirds of the time. Where a write cannot wait (in `EXEC` or a script, `JSON.SET`, a
+  replica's stream), one that finds the backlog full links its own vector, and that comes off the
+  links' third. The time the slow log has for such a search or write includes what it waited for a
+  thread or for room. With `search-index-threads 0` each write links its own vector all the same.
+  With no vector written, or with searches shorter than that, all of it stays on the workers, and so
+  it does where the only vectors written go to a FLAT index in `MULTI`/`EXEC` or in a script that
+  runs alone. In a cluster, a search that asks other masters stays on its worker. The searches get
+  what CPU time the links leave: the numbers are in
   [PERFORMANCE.md](PERFORMANCE.md#vectors-written-beside-knn-searches).
 - `FT.INFO` shows the backlog as `hnsw_backlog` (and `backlog` per field under
   `hnsw_indexes`), and as `hnsw_backlog_bytes` the memory it holds, the helpers' queued

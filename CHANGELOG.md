@@ -244,22 +244,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with it: the new graph would never be searched, and building it takes a CPU
   from the searches and the deletes, each of which is then made twice.
 - **Vector index: a vector written while KNN searches keep the server busy is
-  written without waiting behind them.** While vectors are being written and
-  KNN `FT.SEARCH`es of 0.3 ms or more on average keep the workers busy, the
-  searches and the links of the written vectors run on threads of their own,
-  as many as `--threads`; every search measures a written vector from the
-  moment its write is answered. While searches wait, links have a third of
-  those threads' time, and a client that writes as fast as it is answered is
-  held to their pace. With 1,536 dimensions and 4 workers, unfiltered or with
-  a filter that lets in a tenth: one writer at 500 writes a second beside 32
-  searchers completes them where it completed 141 and 20 (Redis 8.12: 318 and
-  46), with 29 and 30% fewer searches; one writer with no pace makes 567 to
-  660 writes a second (before: 22 to 285), with 25 to 38% fewer searches.
-  Many writers beside few searchers lose writes and the searches gain: 8
-  writers beside 8 unfiltered searchers make 555 writes a second for 1,358,
-  and the searches go from 1,540 a second to 3,628. Shorter searches (128 and
-  384 dimensions unfiltered, a filter that lets in 100 documents) and the
-  links beside them stay on the workers, and with no vector written nothing
+  written without waiting behind them.** While vectors are being written and KNN
+  `FT.SEARCH`es of 0.3 ms or more on average keep the workers busy, the searches
+  and the links of the written vectors run on threads of their own, as many as
+  `--threads`; every search measures a written vector from the moment its write
+  is answered. While searches wait, links have a third of those threads' time,
+  and a client that writes as fast as it is answered is held to their pace. With
+  1,536 dimensions and 4 workers, unfiltered or with a filter that lets in a
+  tenth: one writer at 500 writes a second beside 32 searchers completes them
+  where it completed 141 and 20 (Redis 8.12: 318 and 46), with 29 and 30% fewer
+  searches; one writer with no pace makes 567 to 660 writes a second (before: 22
+  to 285), with 25 to 38% fewer searches. Many writers beside few searchers lose
+  writes and the searches gain: 8 writers beside 8 unfiltered searchers make 555
+  writes a second for 1,358, and the searches go from 1,540 a second to 3,628.
+  Shorter searches (128 and 384 dimensions unfiltered, a filter that lets in 100
+  documents) and the links beside them stay on the workers, and with no vector
+  written, or with vectors written to FLAT indexes in transactions only, nothing
   changes. The slow log's time for such a search or write includes what it
   waited. `scripts/perf/knn-writes.sh` measures it.
   Fixes [#1209](https://github.com/kividbio/kividb/issues/1209).
