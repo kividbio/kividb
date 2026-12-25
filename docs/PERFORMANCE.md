@@ -978,8 +978,8 @@ average, the searches and the links of the written vectors run on threads of the
 beside vector writes ([SEARCH.md](SEARCH.md#index-builds-and-ef_runtime) has the rule), so
 a write waits for no search. While searches wait, links have a third of those threads'
 time, however many writes are asked for. Where searches are shorter, both stay on the
-workers, and so do searches beside transactions that write to a FLAT index: each would stop
-them all, and has no links to make.
+workers. So do searches while the only vectors written go to a FLAT index in transactions:
+each transaction would stop them all, and has no links to make.
 
 `scripts/perf/knn-writes.sh` measures it (`DIM`, `DOCS` and `ROWS` in the environment).
 Azure D8s_v5, the server on 4 vCPUs (`--threads 4`; Redis 8.12 `--io-threads 4

@@ -368,13 +368,18 @@ impl Load {
 }
 
 /// How many searches are answered for each write of one connection, beside
-/// [`SEARCHERS`] others over one worker.
-fn searches_a_write(algo: &str, extra: &[&str]) -> f64 {
+/// [`SEARCHERS`] others over one worker; `exec`: each write in `MULTI`/`EXEC`.
+fn searches_a_write(algo: &str, exec: bool, extra: &[&str]) -> f64 {
     let server = loaded(algo, &[&["--threads", "1"], extra].concat());
     let mut writer = server.conn();
     let load = Load::start(&server, dim(algo));
     let write = |writer: &mut Conn, n: usize| {
         let args = hset(&format!("d:w{n}"), "new", &vector(DOCS + n, dim(algo)));
+        if exec {
+            let replies = writer.pipeline(&[vec![b"MULTI".to_vec()], args, vec![b"EXEC".to_vec()]]);
+            assert_eq!(replies[2].arr(), [V::Int(2)]);
+            return;
+        }
         let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
         assert_eq!(writer.raw(&args), V::Int(2));
     };
@@ -399,7 +404,7 @@ fn searches_a_write(algo: &str, extra: &[&str]) -> f64 {
 fn a_write_does_not_wait_behind_every_search() {
     for algo in ["HNSW", "FLAT"] {
         for io in ["auto", "tokio"] {
-            let each = searches_a_write(algo, &["--io-model", io]);
+            let each = searches_a_write(algo, false, &["--io-model", io]);
             eprintln!("{algo}, {io}: {each:.1} searches a write");
             assert!(
                 each < SEARCHERS as f64 / 2.0,
@@ -407,6 +412,18 @@ fn a_write_does_not_wait_behind_every_search() {
             );
         }
     }
+}
+
+/// A transaction that writes to a FLAT index waits its turn on the worker: it
+/// would stop every search that had left it, and has no links to make.
+#[test]
+fn searches_stay_beside_transactions_that_write_to_a_flat_index() {
+    let each = searches_a_write("FLAT", true, &[]);
+    eprintln!("{each:.1} searches a transaction");
+    assert!(
+        each > SEARCHERS as f64 / 4.0,
+        "only {each:.1} searches a transaction: the searches left the worker"
+    );
 }
 
 /// The searches keep most of the time beside writers with no pace of their own,
