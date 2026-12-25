@@ -251,7 +251,7 @@ or use a `FLAT` index, which measures them all.
   hands its vectors over the same way. A graph of fewer than 1,000 nodes links each vector
   in the write.
 - **Vectors written while KNN searches keep the server busy do not wait behind them.** A worker runs
-  its connections' commands one after another. While vectors are being written to an HNSW index (one
+  its connections' commands one after another. While vectors are being written (one
   in the last second) and KNN `FT.SEARCH`es, with the links made in the writes, take half the
   workers' time or more (the searches a tenth at least), the searches (from 0.3 ms each on average)
   and the links of the written vectors run on threads of their own, as many as `--threads`; the
@@ -265,7 +265,7 @@ or use a `FLAT` index, which measures them all.
   that comes off the links' third. The time the slow log has for such a search or write includes
   what it waited for a thread or for room. With `search-index-threads 0` each write links its own
   vector all the same. With no vector written, or with searches shorter than that, all of it stays
-  on the workers, and so it does with vectors written to a FLAT index only, which have no links. In
+  on the workers, and so it does where the only vectors written go to a FLAT index in `MULTI`/`EXEC` or in a script that runs alone. In
   a cluster, a search that asks other masters stays on its worker. The searches get what CPU time
   the links leave: the numbers are in
   [PERFORMANCE.md](PERFORMANCE.md#vectors-written-beside-knn-searches).
