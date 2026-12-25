@@ -9,13 +9,17 @@
 #
 #   DOCS=50000 DIM=1536 SHAPES="all kb file" SEARCHERS="8 32" RATES="0 500"
 #   SECS=10 REPS=3 WRITE=new ARGS="" (extra arguments for kividb)
-#   SERVER_CPUS=0-3 THREADS=4 LOAD_CPUS=4-7
+#   SERVER_CPUS=0-3 THREADS=4 LOAD_CPUS=4-7 PER=100 (documents a `file`)
 #   WRITERS=1 (connections that write, each at RATES; 100000: with no pace)
 #   ROWS="4:kb:8:100000 ..." (writers:filter:searchers:rate, instead of every
 #   combination of SHAPES, SEARCHERS and RATES)
 #
 # A server is loaded once for each repetition, and the servers take turns.
 # What each line says: scripts/perf/knn-writes.c.
+#
+# A semantic cache on 2 cores (WRITE=cache, FLAT):
+#   ALGO=FLAT WRITE=cache PER=1000 DOCS=100000 SERVER_CPUS=0,2 THREADS=2 \
+#     ARGS='--io-model tokio' ROWS='64:file:64:8 64:file:64:32' knn-writes.sh OUT SERVER...
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: knn-writes.sh OUT SERVER...}
