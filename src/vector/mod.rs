@@ -3798,7 +3798,6 @@ fn index_fields(
                 }
                 continue;
             };
-            beside::note_write();
             let idx = match live {
                 LiveIndex::Flat(idx) => {
                     // Decoded into its slot.
@@ -3807,6 +3806,9 @@ fn index_fields(
                 }
                 LiveIndex::Hnsw(idx) => idx,
             };
+            // Not for a FLAT index: a write to it has no links to make, and is
+            // no reason for the searches to leave the workers.
+            beside::note_write();
             let Some(vec) = data_type.decode(blob, dim) else {
                 continue;
             };
