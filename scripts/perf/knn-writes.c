@@ -6,9 +6,9 @@
  *   knn-writes PORT recall DIM DOCS
  *
  * load    creates the index `idx` (HASH, ALGO HNSW or FLAT, FLOAT32 COSINE,
- *         M 16, EF_CONSTRUCTION 200, TAG fields `kb` and `file`, a NUMERIC
- *         `t` no document has), writes a string of 1,000 bytes for each
- *         document, and then writes
+ *         M 16, EF_CONSTRUCTION 200, TAG fields `kb` and `file`; for
+ *         `cache` also a NUMERIC `t`, and a string of 1,000 bytes for each
+ *         document) and writes
  *         DOCS documents over 8 connections; returns when none waits to be
  *         linked. `kb` has 10 values, `file` one for each 100 documents.
  * run     SEARCHERS connections each send KNN 10 after KNN 10, and one
@@ -17,8 +17,10 @@
  *         (a tenth of the documents), `file` (100 documents). WRITE: `new`
  *         (a new document each, the default), `cache` (a semantic cache's
  *         write, as Octelium sends it: FT._LIST; HSET, SET and PERSIST in
- *         MULTI/EXEC; a count of the `file`'s documents; its oldest; a DEL;
- *         and each search is followed by an MGET of 8), `update` (one that is there),
+ *         MULTI/EXEC; a count of the `file`'s documents; its oldest; a DEL,
+ *         here of the document written, so that the index keeps its size.
+ *         Each search is followed by an MGET of 8, which its time
+ *         includes. Load with WRITE=cache in the environment), `update` (one that is there),
  *         `multi` (new, inside MULTI/EXEC), `ping` (a PING in its place:
  *         what a command that costs nothing waits for its turn). WRITERS in
  *         the environment: how many connections write, 1 if not set, each at
@@ -175,9 +177,12 @@ static size_t arg(char *b, const void *v, size_t n) {
 }
 static size_t word(char *b, const char *s) { return arg(b, s, strlen(s)); }
 
+/* How many values `file` has. */
+static long files(void) { return docs > per ? docs / per : 1; }
+
 static size_t hset(char *b, long id, uint64_t seed, float *v) {
     char t[32];
-    size_t n = sprintf(b, "*8\r\n");
+    size_t n = sprintf(b, cache ? "*10\r\n" : "*8\r\n");
     vector(seed, v);
     n += word(b + n, "HSET");
     sprintf(t, "d:%ld", id);
@@ -186,8 +191,13 @@ static size_t hset(char *b, long id, uint64_t seed, float *v) {
     sprintf(t, "k%ld", id % 10);
     n += word(b + n, t);
     n += word(b + n, "file");
-    sprintf(t, "f%ld", id % (docs / per));
+    sprintf(t, "f%ld", id % files());
     n += word(b + n, t);
+    if (cache) {
+        n += word(b + n, "t");
+        sprintf(t, "%ld", id);
+        n += word(b + n, t);
+    }
     n += word(b + n, "v");
     n += arg(b + n, v, 4 * dim);
     return n;
@@ -198,7 +208,7 @@ static size_t knn(char *b, const char *shape, uint64_t *s, float *v, const char 
     long r = next(s) >> 1;
     if (!strcmp(shape, "all")) strcpy(f, "*");
     else if (!strcmp(shape, "kb")) sprintf(f, "(@kb:{k%ld})", r % 10);
-    else sprintf(f, "(@file:{f%ld})", r % (docs / per));
+    else sprintf(f, "(@file:{f%ld})", r % files());
     snprintf(q, sizeof q, "%s=>[KNN 10 @v $q%s AS s]", f, tail);
     vector((1ull << 40) + (next(s) >> 24), v);
     size_t n = sprintf(b, "*13\r\n");
@@ -274,7 +284,7 @@ static void *searcher(void *p) {
 /* What `cache` sends after its transaction wrote document `id`. */
 static void make_room(Conn *c, char *b, long id) {
     char f[32], k[32];
-    int l = sprintf(f, "@file:{f%ld}", id % (docs / per));
+    int l = sprintf(f, "@file:{f%ld}", id % files());
     put(c, b, sprintf(b, "*8\r\n$9\r\nFT.SEARCH\r\n$3\r\nidx\r\n$%d\r\n%s\r\n$5\r\nLIMIT\r\n"
                          "$1\r\n0\r\n$1\r\n0\r\n$7\r\nDIALECT\r\n$1\r\n2\r\n", l, f));
     reply(c, NULL, NULL);
@@ -341,7 +351,7 @@ static void *loader(void *p) {
     Conn c = dial();
     char *b = malloc(4 * dim + 8192);
     float *v = malloc(4 * dim);
-    for (long id = w->n; id < docs; id += 8) {
+    for (long id = w->n; cache && id < docs; id += 8) {
         put(&c, b, set_data(b, id));
         reply(&c, NULL, NULL);
     }
@@ -382,6 +392,8 @@ int main(int argc, char **argv) {
     if (argc < 5) return fprintf(stderr, "see the top of the file\n"), 1;
     port = atoi(argv[1]);
     if (getenv("PER")) per = atoi(getenv("PER"));
+    if (per < 1) return fprintf(stderr, "PER is a number of documents, 1 or more\n"), 1;
+    cache = getenv("WRITE") && !strcmp(getenv("WRITE"), "cache");
     if (!strcmp(argv[2], "load")) {
         docs = atoi(argv[3]);
         dim = atoi(argv[4]);
@@ -391,9 +403,9 @@ int main(int argc, char **argv) {
         char q[512];
         int flat = !strcmp(algo, "FLAT");
         snprintf(q, sizeof q,
-                 "FT.CREATE idx ON HASH PREFIX 1 d: SCHEMA kb TAG file TAG t NUMERIC SORTABLE "
+                 "FT.CREATE idx ON HASH PREFIX 1 d: SCHEMA kb TAG file TAG %s"
                  "v VECTOR %s %d TYPE FLOAT32 DIM %d DISTANCE_METRIC COSINE%s\r\n",
-                 algo, flat ? 6 : 10, dim, flat ? "" : " M 16 EF_CONSTRUCTION 200");
+                 cache ? "t NUMERIC SORTABLE " : "", algo, flat ? 6 : 10, dim, flat ? "" : " M 16 EF_CONSTRUCTION 200");
         put(&c, q, strlen(q));
         reply(&c, NULL, NULL);
         double t = now();
