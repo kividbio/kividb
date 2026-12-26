@@ -294,10 +294,14 @@ With the tier on, reaching `maxmemory` demotes before it evicts.
   manifests count too; `INFO` shows the bytes by holder. Demotion stops
   short of `maxdisk` by a reserve (a segment and a manifest), so that
   compaction and the next checkpoint's publication still have room.
+  `maxdisk` bounds the tier directory only: a capture's spill file is the
+  engine's, in its data directory, and is not counted.
 - When demotion stops: compaction frees what only the tier links; if files
   only snapshots link take space, a checkpoint is requested, since
   publishing it removes the directory it supersedes and settles an unknown
-  outcome; files a full sync or backup holds go when it ends. If space is
+  outcome. With the AOF off none is requested, since it would change what
+  a restart returns; the policy below applies, and `INFO` and the log say
+  how much the last save holds. Files a full sync or backup holds go when it ends. If space is
   still short after `tier-capture-disk-timeout`, the capture holding the
   most bytes that nothing else links is cancelled: a full sync is dropped,
   as one past its queue limit is today (`src/replication/mod.rs`), and the
@@ -368,7 +372,8 @@ move is decided from Linux RSS measurements, not ahead of them.
   on disk come first in the file, before any value: a load binds every id
   the snapshot names, and only then appends, so a demotion during the load
   cannot take an id that is still to be bound. The locations are
-  checksummed, and a mismatch stops the load.
+  checksummed, each part with XXH3-64 as the parts of a spill file are
+  today, and a mismatch stops the load.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the
@@ -378,7 +383,15 @@ move is decided from Linux RSS measurements, not ahead of them.
 - **Loading with less memory than data.** Every loader (snapshot, AOF
   base, full sync, `RESTORE`, slot import) demotes as it goes once memory
   reaches the limit, so a dataset larger than memory loads in bounded
-  memory.
+  memory. A start (snapshot, then AOF) deletes no key for room, as today,
+  and no checkpoint can be published during it to free the files of the
+  snapshot being loaded. A server that was near `maxdisk` when it stopped
+  could therefore need more than `maxdisk` to start. Demotion during a
+  start may pass `maxdisk`, up to the space the filesystem has: the log
+  says so, and compaction and, with the AOF on, a checkpoint bring it back
+  under the bound once the start is done. If the filesystem is full too,
+  the start fails with an error that says so, and every file the snapshot
+  and the AOF need is kept.
 - **Crash consistency.** After a crash, the entries recovered from the
   snapshot and the AOF name only records that exist and were synced;
   records nothing names are reclaimed by segment compaction. A record's
@@ -458,7 +471,11 @@ Two contracts were measured here. Which one 1.4 takes is open (see
 
 - **Group sync.** The demoter appends, waits for `durable()` (one sync
   serves every caller waiting at that moment), and only then swaps the
-  entry. A key on disk never depends on bytes that are not synced.
+  entry. A key on disk never depends on bytes that are not synced. When
+  the sync fails, the demotions waiting for it fail: their records are
+  released and their keys stay in memory. Demotion and compaction stop,
+  and the module retries on a new segment, with a growing delay; both
+  resume when a sync there succeeds.
 - **Root sync** (proposals A and B of #1225, together).
   *A:* the demoter swaps as soon as the record is in the segment. Records
   are synced in the background, and at the latest by the next checkpoint,
@@ -519,7 +536,9 @@ What root sync brings with it:
   the key is not deleted; its value comes back from the last checkpoint
   and the AOF (a restart does that; doing it for single keys on a live
   server is step 4 work). With the AOF off the last saved value is what
-  comes back, as today.
+  comes back, as today. Demotion and compaction resume once every record
+  the failed sync covered has been appended again and synced, or released,
+  and a checkpoint has published.
 
 ## The disk module
 
@@ -607,8 +626,8 @@ pub trait SegmentStore: Send + Sync {
     /// manifest or the location lies past the end the manifest gives it.
     fn bind(&self, extent: ExtentId, at: Location) -> io::Result<()>;
 
-    /// Every id of the snapshot is bound: the others are free, and `append`
-    /// is allowed from here on.
+    /// Every id of the snapshot is bound: the others are free, what the
+    /// crash left behind is unlinked, and `append` is allowed from here on.
     fn bound(&self);
 
     fn stats(&self) -> TierStats;   // bytes live; files on disk, each once, by holder; extent table size; queue depth; read latency
@@ -644,7 +663,8 @@ What the module guarantees:
   fixed by its specification. The seed is drawn from the operating system
   when the tier directory is made, and stored with the tier's id in its
   identity file, which is written, synced and renamed into place, and its
-  directory synced, before the first segment exists. It never changes, and
+  directory synced, before the first segment exists. The seed never changes
+  when that file is written again (for segment numbers, below), and
   every manifest carries it too. A start that finds segments but no
   identity file refuses to load rather than draw a new seed. The hash the
   shard map uses (`ahash::RandomState::new()` per shard,
@@ -685,11 +705,28 @@ What the module guarantees:
   it. A capture links each segment it names while that segment is pinned,
   so the file stays while a published, running or possibly published
   snapshot, a full sync or a backup may read it. A file is reused for a
-  new segment only while the module holds its only link. Segment numbers
-  never repeat: a reused file takes a new number, each segment's header
-  carries the tier's id and its number, the manifest records the highest
-  number used, and after a restart numbering continues above it and above
-  every segment present.
+  new segment only while the module holds its only link. A reused
+  file takes a new number, and each segment's header carries the tier's id
+  and its number.
+- **Segment numbers never repeat, across restarts too.** The manifest and
+  the files present do not ensure that alone: a segment made after the
+  loaded snapshot can be unlinked with nothing left to record its number.
+  The tier's identity file therefore holds a limit, and a number is used
+  only while it is below a limit already synced. To pass it, the module
+  writes the file again with the limit raised by 1,024, synced, renamed
+  into place and its directory synced, before it makes the segment. A
+  start numbers from the limit it finds, and refuses to load if the
+  manifest or a segment file has a number at or above it. That is one
+  small write for every 1,024 segments, and a restart skips at most 1,024
+  of the 2^64 numbers. If the write fails, no segment is made, as when a
+  segment's own sync fails.
+- **What a crash leaves is unlinked, never reused.** At `bound()` the
+  module unlinks from the tier directory every segment and temporary file
+  the loaded snapshot does not name, before the AOF is replayed, so that
+  the replay has the space. No restart needs them: a start that fails
+  after that loads the same snapshot again. Links in other directories are
+  not touched. A name the module does not know refuses the start and is
+  never removed, except `lost+found`, which is left alone.
 - **Records are immutable.** A value that changes is a new record.
 - **A read returns the bytes appended or an error.** A torn or damaged
   record is `io::ErrorKind::InvalidData`, never other bytes. A record's
