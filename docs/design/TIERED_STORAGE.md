@@ -387,11 +387,20 @@ move is decided from Linux RSS measurements, not ahead of them.
   and no checkpoint can be published during it to free the files of the
   snapshot being loaded. A server that was near `maxdisk` when it stopped
   could therefore need more than `maxdisk` to start. Demotion during a
-  start may pass `maxdisk`, up to the space the filesystem has: the log
-  says so, and compaction and, with the AOF on, a checkpoint bring it back
-  under the bound once the start is done. If the filesystem is full too,
-  the start fails with an error that says so, and every file the snapshot
-  and the AOF need is kept.
+  start may therefore pass `maxdisk`, until the filesystem's free space is
+  down to the reserve (a segment and a manifest), and the log says so. If
+  the start needs more than that, it fails with an error that says so, and
+  every file the snapshot and the AOF need is kept.
+  The engine calls `started()` once the AOF is replayed and before the
+  first client is served; from then on `maxdisk` bounds demotion again.
+  A tier above `maxdisk` at that point demotes nothing until it is back
+  under the bound less the reserve. With the AOF on, the engine requests a
+  checkpoint first, since the files of the loaded snapshot go only when
+  that publishes. While the tier is above the bound, compaction takes only
+  files that nothing but the tier links, and has one output segment at a
+  time: it starts the next only when the files it emptied are gone. The
+  tier therefore never holds more than it did at `started()` plus the
+  reserve.
 - **Crash consistency.** After a crash, the entries recovered from the
   snapshot and the AOF name only records that exist and were synced;
   records nothing names are reclaimed by segment compaction. A record's
@@ -630,6 +639,10 @@ pub trait SegmentStore: Send + Sync {
     /// crash left behind is unlinked, and `append` is allowed from here on.
     fn bound(&self);
 
+    /// The start is done: the AOF is replayed. `maxdisk` bounds `append`
+    /// from here on; before it, only the filesystem's free space does.
+    fn started(&self);
+
     fn stats(&self) -> TierStats;   // bytes live; files on disk, each once, by holder; extent table size; queue depth; read latency
 }
 ```
@@ -725,7 +738,11 @@ What the module guarantees:
   the loaded snapshot does not name, before the AOF is replayed, so that
   the replay has the space. No restart needs them: a start that fails
   after that loads the same snapshot again. Links in other directories are
-  not touched. A name the module does not know refuses the start and is
+  not touched. An unlink that fails does not fail the start: it is logged
+  and tried again with a growing delay, and at the next start. Until it
+  succeeds the file counts against `maxdisk` and shows in `INFO`; its
+  number and its name are never used again, so nothing can read it for
+  another. A name the module does not know refuses the start and is
   never removed, except `lost+found`, which is left alone.
 - **Records are immutable.** A value that changes is a new record.
 - **A read returns the bytes appended or an error.** A torn or damaged
@@ -768,7 +785,7 @@ above, and calls in the order `append` → `durable` → (install locator),
 (drop locator) → `release` (once per record), `pin` at the lookup before
 a `read`, `capture` → (cut, freeze) → `resolve` for each id on disk →
 `resolved` → `read_captured` → `finish`, and after a restart `recover` →
-`bind` → `bound`. Under root sync the order is `append` →
+`bind` → `bound` → (AOF replay) → `started`. Under root sync the order is `append` →
 (install locator), with `durable` awaited by the checkpoint before it
 completes; the module then also reports which records a failed sync
 covered.
