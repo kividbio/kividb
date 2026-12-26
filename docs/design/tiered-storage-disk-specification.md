@@ -10,7 +10,7 @@ This is the companion to [tiered-storage-disk-architecture.md](tiered-storage-di
 - the engine behaviour the design relies on;
 - the commit method candidates, which are still open.
 
-The two files must agree, and both follow the engine design (`docs/design/TIERED_STORAGE.md`, #1214 at `59644ea3`). Decision labels (Requirement, Accepted, Proposed, Pending, Gate) mean the same as in the design.
+The two files must agree, and both follow the engine design (`docs/design/TIERED_STORAGE.md`, #1214 at `e052f392`). Decision labels (Requirement, Accepted, Proposed, Pending, Gate) mean the same as in the design.
 
 ## 1. Engine behaviour this design relies on
 
@@ -244,7 +244,7 @@ Append alignment is a checked common multiple of the read and write requirements
 - Free ids sit on per-chunk lists threaded through their own slots. A release allocates nothing.
 - Every change to a slot's 8 bytes happens under its slot lock; freeing an id, taking one or moving its slot also holds its chunk's lock first (Accepted, design §2).
 - The table grows only in `append`, which refuses (`Capacity`) when no id can be had; the value then stays in memory. A top chunk whose ids are all free is returned.
-- At restart every id is free until `bind` names it, and `bind` allocates the chunks the snapshot's ids need. The snapshot lists its keys on disk first, so every id is bound before the first `append`; `bound()` then frees the ids not bound, unlinks what the crash left behind (§6.2) and allows appends (Accepted).
+- At restart every id is free until `bind` names it, and `bind` allocates the chunks the snapshot's ids need. The snapshot lists its keys on disk first, so every id is bound before the first `append`; `bound()` then frees the ids not bound, unlinks what the crash left behind (§6.2) and allows appends (Accepted). `started()` ends the start (§6.3).
 
 ### 3.2 Segments and files
 
@@ -337,6 +337,8 @@ The guarantees are in design §6.4. This section gives each resource and each ca
 | While the segment-number limit is raised, before the directory sync completes | The start finds the old limit or the new one. No number at or above the old limit was used, so either is safe |
 | After the limit is raised, before a segment uses it | The start numbers from the new limit; the numbers below it that were not used are skipped |
 | During a start, after `bound()` unlinked the leftovers | The next start loads the same snapshot again, which names none of them |
+| An unlink fails at `bound()` | The start goes on. The module logs it and tries again with a growing delay, and at the next start; until the file is gone it counts against `maxdisk` and shows in `INFO` (§6.2) |
+| Free space is down to the reserve during a start | Demotion stops. If the start needs more, it fails with an error that says so, and every file the snapshot and the AOF need is kept |
 | During an append, before its sync | Nothing names the record durably; it is free space after the restart. With the AOF on, the key comes back from the snapshot and the AOF. With it off, the key is as of the last save: one created since does not come back |
 | After a demotion installed, before the next checkpoint | The loaded snapshot does not name the record, which is free space. The key comes back as in the row above, by whether the AOF is on |
 | During resolution | The capture's directory has a temporary name and is not published; it is removed at start |
@@ -364,6 +366,8 @@ A failed sync is in §11 and design §7.3.
 - **Old segments** are never appended to again; a fresh segment is created before any append.
 - **Directories.** Those of full syncs and backups, and any capture directory never renamed into place, are removed at start. Of two candidates (an unknown outcome, or a published directory whose installation was not durable), the one not loaded goes once the start has loaded the other. Any other snapshot directory goes only when the engine confirms that no permitted recovery path can choose it.
 - **Leftovers (Accepted).** At `bound()`, before the AOF is replayed, every segment and temporary file in the tier directory that the loaded snapshot does not name is unlinked, never reused for a new segment. No `append` has run yet, so no segment of this run is among them. Files the loaded snapshot names stay, and links in other directories are not touched. Dead records inside named segments are left to compaction.
+  - An unlink that fails does not fail the start (Accepted). The module owns the cleanup: it logs the failure and tries again with a growing delay, and at the next start. A file that is already gone counts as removed.
+  - Until it is gone, the file counts against `maxdisk` and shows in `INFO`. Its number and name are never used again.
 - **Unknown files.** Any file outside the tier's naming is unknown. Opening the store refuses it, and the store never deletes it. A file with a segment name that the loaded snapshot does not link is the tier's own leftover and is unlinked in the same way, whatever its header says (Accepted). `lost+found` at the tier directory's root, which ext4 creates there, is allowed: the store neither reads, enters nor removes it, and any other unexpected name still refuses the start (Accepted).
 - **No racing.** Discovery and cleanup never race another process.
 
@@ -374,8 +378,9 @@ A failed sync is in §11 and design §7.3.
 3. **Bind.** For each key on disk, which the snapshot lists before any value, `bind(id, location)`: the segment must be in the manifest and the location before the end it gives. Nothing is read.
 4. **Bound.** `bound()` frees the ids that were not bound and unlinks the leftovers (§6.2), and `append` is allowed from here on.
 5. **Validate.** Every read checks the checksum, with its segment's number, the record identity and the segment's end. A normal load therefore does not detect a damaged record. Strict mode reads every named record at start, through fixed scratch buffers, and fails the load on a damaged one (Proposed). It costs I/O and time, not resident payload RAM.
-6. **Engine recovery.** As in design §8.1: the engine replays its AOF, promoting in place and demoting as memory fills. Demotion during a start may pass `maxdisk` (§8.3).
-7. **Failure.** If recovery fails, release in-memory staging, but keep every file the snapshot and the AOF need. If the filesystem fills during the start, the error says so (Accepted). Leftovers unlinked at `bound()` are gone, and no retry needs them.
+6. **Engine recovery.** As in design §8.1: the engine replays its AOF, promoting in place and demoting as memory fills. Demotion may pass `maxdisk` until step 7 (§8.3).
+7. **Started.** Once the AOF is replayed and before the first client is served, the engine calls `started()`, and `maxdisk` bounds `append` from here on (Accepted). A new, empty tier gets the same call.
+8. **Failure.** If recovery fails, release in-memory staging, but keep every file the snapshot and the AOF need. If the start needs more disk space than the filesystem has above the reserve, the error says so (Accepted). No retry needs the leftovers that `bound()` unlinks.
 
 **Budget components:**
 - the extent table: 8 bytes a bound id, in chunks of 65,536;
@@ -387,7 +392,7 @@ All of it counts against `maxmemory`; there is no separate metadata cap.
 
 ### 6.4 Compaction rules
 
-- **Candidates** are sealed, synced segments, ranked by dead/live ratio and reclaim benefit (Proposed). A victim that a snapshot also links frees its space when that snapshot is superseded.
+- **Candidates** are sealed, synced segments, ranked by dead/live ratio and reclaim benefit (Proposed). A victim that a snapshot also links frees its space when that snapshot is superseded. While the tier is above `maxdisk` after a start, only files that nothing but the tier links are candidates, and there is one output segment at a time (Accepted, §8.3).
 - **Hold.** A victim's segment index is not reused while compaction holds it (Accepted).
 - **Copy.** Records are read up to the victim's logical end and CRC-checked with its segment number; bytes past the end are not records. The extent id in each header names the slot to compare. Copies get a CRC computed for their destination segment. Corrupt live data stops compaction of that segment and is reported; the record is never dropped.
 - **Sync, then move.** Copies are synced before any slot moves (Proposed). Under the slot's lock the whole slot is compared with the exact location copied from (segment and offset, unmarked); it moves only if equal. Otherwise the copy is dropped (Accepted).
@@ -465,15 +470,22 @@ Current modes ([PERSISTENCE.md, "Settings"](../PERSISTENCE.md#settings) and ["Wh
 - files only snapshots link: the published one, an older base still needed, both candidates of an unknown publication;
 - files full syncs and backups link while they stream;
 - files that reads and compaction pin;
-- compaction's output, from its first byte, and manifests.
+- compaction's output, from its first byte, and manifests;
+- leftovers whose unlink failed, until they are gone (§6.2).
 
 A file with several holders is shown under the first in that list (Proposed). The compaction target applies to files only the tier links.
 
 **The reserve (Accepted).** Demotion stops short of `maxdisk` by a segment and a manifest, so that compaction and the next checkpoint's publication still have room.
 
-**A start (Accepted).** No checkpoint can publish during a start (snapshot, then AOF). Demotion may then pass `maxdisk`, up to the space the filesystem has, and the log says so; the files are counted as always. Afterwards the bound applies to demotion again, and compaction and, with the AOF on, a checkpoint reclaim the space, except what a snapshot, full sync or backup still links. With the AOF off, the last save's files stay until the next save. Until the tier is back under the bound, compaction and publication may write past it by what the reserve would have held (Proposed). How `append` learns that the start has ended is Pending (design §8.3, §13.4).
+**A start (Accepted).** No checkpoint can publish during a start (snapshot, then AOF). Until `started()`, the reserve is kept on the filesystem instead of under `maxdisk`: demotion may pass `maxdisk`, which is logged, and stops when free space is down to the reserve. The files are counted as always.
 
-**When demotion stops (Accepted).** Outside a start, space is reclaimed according to who holds it: compaction for dead records in files only the tier links; a requested checkpoint, with the AOF on, for files only snapshots link; and for files a full sync or backup links, its end, or after `tier-capture-disk-timeout` the cancellation of the capture holding the most bytes that nothing else links. Compaction is not used for space it cannot free. The timeout's value and the order between captures are Pending (engine), open until step 4. With the AOF off, no checkpoint is requested at the bound; the eviction policy applies, and `INFO` and the log say how much the last save holds.
+**After a start that ended above `maxdisk` (Accepted).**
+- Nothing is demoted until the tier is under `maxdisk` less the reserve.
+- With the AOF on, the engine requests a checkpoint first. With it off, none is requested, and the last save's files stay until the next save.
+- While the tier is above `maxdisk`, compaction takes only files that nothing but the tier links. It has one output segment at a time, and starts the next only when the files it emptied are gone.
+- The tier never holds more than it did at `started()` plus the reserve: one output segment and one manifest. This is the accepted design's guarantee, not a verified result (I25). Files that a snapshot, full sync or backup links can delay the return under the bound (design §8.3).
+
+**When demotion stops (Accepted).** In normal operation, space is reclaimed according to who holds it: compaction for dead records in files only the tier links; a requested checkpoint, with the AOF on, for files only snapshots link; and for files a full sync or backup links, its end, or after `tier-capture-disk-timeout` the cancellation of the capture holding the most bytes that nothing else links. Compaction is not used for space it cannot free. The timeout's value and the order between captures are Pending (engine), open until step 4. With the AOF off, no checkpoint is requested at the bound; the eviction policy applies, and `INFO` and the log say how much the last save holds.
 
 **Spill files.** They are the engine's, in its data directory: 12 bytes a key on disk for every capture. They are not counted against `maxdisk`, which bounds the tier directory (Accepted). Their memory is bounded by the spill writer's queue, and a spill write that fails, a full disk included, fails the capture.
 
@@ -493,10 +505,10 @@ The design's guarantees, numbered, each with its planned test and the engine des
 | I6 | Compaction moves a slot only if it still holds the exact location copied from; a victim's index is not reused while held | A stale copy after reuse by the same key; Loom: release against the move on one slot, and compare against release and reuse (3) |
 | I7 | Reads pin at the lookup. A segment is reclaimed only when no slot points into it and its pin count is zero, so a reader that saw an old location completes | Loom pin against slot move; compaction races (2, 3) |
 | I8 | A record is checked against the key it was written for. `RENAME`, `RENAMENX` and `MOVE` carry its identity; `COPY` promotes; `SWAPDB` moves database identities; the seed never changes | Renames across TTL changes, snapshots, `SWAPDB` and restart; `COPY` promoting; a start without the identity file refuses (1, 4) |
-| I9 | Segment numbers never repeat, across restarts too: a number is used only below a limit already durable in the identity file. A file is reused only while the module holds its only link, and what a crash leaves is unlinked, never reused | Restart numbering, with a segment newer than the manifest unlinked before a second crash; a crash or failure at each step of raising the limit; a number at or above the limit refuses the load; overflow; leftovers never reused; reuse against snapshot links (1, 4) |
+| I9 | Segment numbers never repeat, across restarts too: a number is used only below a limit already durable in the identity file. A file is reused only while the module holds its only link, and what a crash leaves is unlinked, never reused | Restart numbering, with a segment newer than the manifest unlinked before a second crash; a crash or failure at each step of raising the limit; a number at or above the limit refuses the load; overflow; leftovers never reused, also when their unlink failed; reuse against snapshot links (1, 4) |
 | I10 | The capture turn is taken before the freeze and covers resolution and the sweep; streaming never resolves ids; cancellation in either phase drops links and ends resolution with its sweep | Overlapping checkpoints, full syncs and backups; a slow full sync while checkpoints and reuse go on; cancellation (4) |
 | I11 | After an unknown publication both directories keep all their links until a later publication or a start has loaded one | A failed sync after the rename; restarts choosing either (4) |
-| I12 | `maxdisk` counts each file once; outside a start demotion stops at the reserve, and during one it may pass `maxdisk`, which is logged; space is reclaimed by holder | Files counted once; a checkpoint publishes at the bound; a start that needs more than `maxdisk`, with the AOF on and off, and one that fills the filesystem; capture cancellation after the timeout (3, 4) |
+| I12 | `maxdisk` counts each file once; after `started()` demotion stops at the reserve under `maxdisk`; before it, at the reserve on the filesystem, and passing `maxdisk` is logged; space is reclaimed by holder | Files counted once, a leftover whose unlink failed included; a checkpoint publishes at the bound; free space down to the reserve during replay, where the start completes or fails with every needed file kept; capture cancellation after the timeout (3, 4) |
 | I13 | Outside a load the extent table allocates only in `append`, which may refuse; at a load `bind` also allocates the chunks the snapshot's ids need. All of it counts against `maxmemory` | Id exhaustion refused before writing; memory-limit tests (1, 4) |
 | I14 | Operation resources are released only at terminal state, never by dropping a submitted operation's ticket; one delivery or discard | Loom bundle model; fault tests with late completion and drops in every state (2) |
 | I15 | Abandoned buffers held by a backend stay charged and reported | Stalled device with the budget at its limit (2) |
@@ -506,9 +518,10 @@ The design's guarantees, numbered, each with its planned test and the engine des
 | I19 | All-hot GET/SET stays within 3 instructions per command of the tier-off build, built in, disabled, and enabled without demotion | Instruction counts and native throughput (every step) |
 | I20 | A failed sync is never treated as a success; the segment is sealed, the records it covered are reported, and none counts as durable until appended again and synced | Failed-fsync injection under each method still in contention (2, 4) |
 | I21 | Corrupted location data in a snapshot is detected, with the probability its XXH3-64 part checksums give, and stops the load | Bit flips in the snapshot's location data (4) |
-| I22 | No `append` before `bound()`: every id the snapshot names is bound first, and `bound()` frees the rest and unlinks what the crash left behind, keeping every file the loaded snapshot names and every link in another directory | Leftovers gone before AOF replay; a crash after `bound()`; loads that demote, with sparse and high ids; an append attempted before `bound()` (4) |
+| I22 | No `append` before `bound()`: every id the snapshot names is bound first, and `bound()` frees the rest and unlinks what the crash left behind, keeping every file the loaded snapshot names and every link in another directory. An unlink that fails does not fail the start | Leftovers gone before AOF replay; a crash after `bound()`; an unlink that fails at `bound()`: retried with a growing delay and at the next start, counted and shown in `INFO` until gone, and a file already gone taken as removed; loads that demote, with sparse and high ids; an append attempted before `bound()` (4) |
 | I23 | Bytes past a segment's logical end are never taken for records, and a record that crosses the end is refused | A reused file longer than its end; records appended after the snapshot in a linked file; compaction after a restart reports no corruption past the end (3, 4) |
 | I24 | Every change to a slot happens under its slot lock; locks are taken in the order shard, table, chunk, slot, never across I/O (Accepted by the engine side; Loom validation is a gate) | Loom: release against compaction's move, release against the sweep of its chunk, `append` against release on one free list, returning a top chunk against `append`, compaction's move and the sweep; lock-order assertions in debug builds (1, 3, 4) |
+| I25 | After a start that ended above `maxdisk`, the tier never holds more than it did at `started()` plus the reserve, and demotes nothing until it is under `maxdisk` less the reserve | A start that ends above `maxdisk`, with the AOF on (checkpoint requested first) and off (none requested, the last save's files kept until the next save); peak tier bytes sampled from `started()` until under the bound, with victims held by read pins and by a full sync that starts meanwhile; no second output while an emptied file remains (4) |
 
 Invariants that depend on the commit method are in §11.
 
@@ -520,8 +533,8 @@ Invariants that depend on the commit method are in §11.
 | I/O ownership | Queue, byte and buffer caps; reject before reservation; short read/write, EINTR, ENOSPC; timeout and disconnect; slow result consumer; shutdown; ticket dropped in every state of §5 on both backends; charges and permits released only at terminal state; abandoned buffers stay charged and visible |
 | Loom | Pin against slot move; release against compaction's move on one slot; release against the capture turn, `resolved` and the sweep of its chunk; `append` against release on one chunk's free list; returning a top chunk against `append`, compaction's move and the sweep; compaction's compare against release and reuse; completion against abandon and drop; release on any thread; the resource bundle through admit, submit, abandon, completion and drop. No stale value, early free, leak or double completion |
 | Fault/crash | Kill or inject failure at every publication step, during resolution and the sweep, and at compaction's copy, move and unlink; failed fsync, rename and directory sync; unsynced links dropped; unknown publications; a missing segment; repeated restart; operations that complete late or never, with the budget at its limit. Under each commit method still in contention. Compare recovered keys and values with a reference model |
-| Recovery | Payload larger than available RAM with keys and the extent table fitting, under a fixed memory or cgroup limit; exact locations bound; ids never bound free; a start without the identity file; numbering from the identity file's limit; leftovers unlinked at `bound()`; loads that demote after `bound()`, past `maxdisk` included; segment ends after a restart; `lost+found` at the root |
-| Compaction | Churn to steady state, relocation/read race, release against the move, a reused victim longer than its end after a restart, held old segment, files a snapshot links, a stale copy after id reuse, insufficient reserve, restart mid-copy, mid-move and mid-unlink, reclaimed bytes and write amplification |
+| Recovery | Payload larger than available RAM with keys and the extent table fitting, under a fixed memory or cgroup limit; exact locations bound; ids never bound free; a start without the identity file; numbering from the identity file's limit; leftovers unlinked at `bound()`; loads that demote after `bound()`, past `maxdisk` included; a start that ends above `maxdisk`, with the AOF on and off; free space down to the reserve during replay; an unlink that fails at `bound()`; `started()` on a new, empty tier; segment ends after a restart; `lost+found` at the root |
+| Compaction | Churn to steady state, relocation/read race, release against the move, a reused victim longer than its end after a restart, held old segment, files a snapshot links, a stale copy after id reuse, insufficient reserve, one output at a time above `maxdisk` after a start, restart mid-copy, mid-move and mid-unlink, reclaimed bytes and write amplification |
 | Captures | Overlapping kinds; the turn before the freeze; cancellation in both phases; a slow full sync while ids are reused; spill and link failures; a full sync stopped by a damaged record names its key; disk at the bound with the capture timeout |
 | Integration (joint) | All-hot with the feature off and on; every command at every key position with that key demoted (the engine design's equivalence test); TTL, `COPY`, `RENAME`, `MOVE` and `SWAPDB`; every execution context in §4; Tokio and TLS clients; snapshots and AOF policies; restart; failover, full sync and backup beyond RAM; restore and downgrade |
 

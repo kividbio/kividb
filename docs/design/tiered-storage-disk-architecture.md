@@ -1,6 +1,6 @@
 # Durable disk storage for tiered values (v1.4)
 
-**Status:** design for review, aligned with the engine design in `docs/design/TIERED_STORAGE.md` (#1214, commit `59644ea3`). Nothing here is implemented.\
+**Status:** design for review, aligned with the engine design in `docs/design/TIERED_STORAGE.md` (#1214, commit `e052f392`). Nothing here is implemented.\
 **Author:** Parikalp Bhardwaj\
 **Scope:** the disk module (`src/tier/`) and its contract with the KiviDB engine.\
 **Companion:** [tiered-storage-disk-specification.md](tiered-storage-disk-specification.md) has the exact formats, state machines, crash cases, ownership and test tables, the benchmark method, and the engine behaviour this design relies on. The two files must agree. This one is enough to review the architecture and the interface.
@@ -125,7 +125,7 @@ The trait in the engine design ("The disk module") is the interface. In summary:
 
 | Call | What the module does |
 | --- | --- |
-| `append(record) -> ExtentId` | Takes an id before anything is written, then puts the record in the current segment's buffer. The slot holds the record's location from here, so its segment is kept. Refuses when no id can be had (the table cannot grow within `maxmemory`) or, outside a start, demotion has reached the disk reserve; the value then stays in memory. During a start it may pass `maxdisk` (§8.3). Allowed only after `bound()` at a load |
+| `append(record) -> ExtentId` | Takes an id before anything is written, then puts the record in the current segment's buffer. The slot holds the record's location from here, so its segment is kept. Refuses when no id can be had (the table cannot grow within `maxmemory`) or, outside a start, demotion has reached the disk reserve; the value then stays in memory. Until `started()` only the filesystem's free space, less the reserve, bounds it (§8.3). Allowed only after `bound()` at a load |
 | `durable()` | Completes when every record appended before the call is as durable as `tier-fsync` asks, batched across callers. Who waits for it depends on the commit method (§7.2) |
 | `record_hash(key) -> u64` | The record hash of a key, with the tier's seed (§3.2) |
 | `pin(id, expect) -> Pinned` | Called at the lookup with the shard locked. `expect` is what the entry says of the record: its length, and the key hash and database it was written for. Reads the slot and pins its segment under the slot's lock. The read then needs neither the id nor the entry |
@@ -133,12 +133,13 @@ The trait in the engine design ("The disk module") is the interface. In summary:
 | `release(id)` | No entry names the record any more. Called once per record |
 | `capture(kind)`, `resolve`, `resolved`, `read_captured(capture, at, expect, deadline)`, `finish` | The two phases of a capture and its end (§10.3, §10.4). `read_captured` takes `expect` from the frozen entry |
 | `recover(dir, manifest)`, `bind(id, location)`, `bound()` | Restart from the snapshot being loaded (§8.2) |
+| `started()` | The start is done: the AOF is replayed and no client has been served yet. `maxdisk` bounds `append` from here on (§8.3). A new, empty tier gets the same call |
 | `stats()` | Live bytes; files on disk, each once, by holder; extent table size; queue depth; read latency |
 
 **Interface rules (Accepted).**
 - Ids are runtime names. They never go into the AOF, replication or a portable file. A snapshot stores each key's id together with its location, so that `bind` can rebuild the table under the same ids.
 - The engine calls `release` exactly once per record, when no entry names it: deleted, overwritten, expired, flushed, promoted, or never installed. An entry rebuilt, renamed or moved still names its record, and a block let go of by its last holder never calls `release`.
-- Calls come in the order `append` -> `durable` -> (install), (drop) -> `release`; `pin` at the lookup before a read; `capture` -> (cut, freeze) -> `resolve` for each id on disk -> `resolved` -> `read_captured` -> `finish`; and after a restart `recover` -> `bind` for every key on disk -> `bound` -> appends. Under root sync the install does not wait for `durable` (§7.2).
+- Calls come in the order `append` -> `durable` -> (install), (drop) -> `release`; `pin` at the lookup before a read; `capture` -> (cut, freeze) -> `resolve` for each id on disk -> `resolved` -> `read_captured` -> `finish`; and after a restart `recover` -> `bind` for every key on disk -> `bound` -> (AOF replay, with appends) -> `started` -> (first client). Under root sync the install does not wait for `durable` (§7.2).
 - **Ids at a load.** The snapshot lists its keys on disk before any value, so a load binds every id before its first `append`, and a demotion during the load cannot take an id that is still to be bound. `bound()` frees the ids that were not bound, unlinks what the crash left behind (§8.2) and allows appends. No id range is set aside, and the table spans what it did before the restart.
 
 ### 3.1 Record ownership (Accepted)
@@ -389,14 +390,17 @@ B applies to all four (§7.1); what differs between them is whether the entry is
 
 ### 8.2 Disk-side recovery
 
-**Steps.** Steps 2 to 5 follow the engine design.
+**Steps.** Steps 2 to 6 follow the engine design.
 1. Take the directory lock (Accepted) and read the identity file (tier id, seed and segment-number limit). Segments without an identity file refuse the start (Accepted).
 2. `recover(dir, manifest)` with the manifest of the snapshot the engine loads. Every segment the manifest lists must be linked in that snapshot's own directory, with the tier id and its number in its header. A link anywhere else does not count. A missing segment or directory fails the load with an error that names it, never an older snapshot. A number at or above the limit, in the manifest or on a segment file, refuses the load (Accepted, §2), before anything is unlinked.
 3. `bind(id, location)` for each key on disk, as the engine loads it: the segment must be in the manifest and the location before the end the manifest gives it. Nothing is read. The snapshot lists its keys on disk before any value, so every id is bound before the first `append`.
 4. `bound()`, before the AOF is replayed (Accepted): the ids that were not bound become free. Every segment and temporary file in the tier directory that the loaded snapshot does not name is unlinked, never reused, whatever its header says, so that the replay has the space. `append` is allowed from here on, so no segment of this run can be among them. The unlinking holds none of the module's locks (§2).
 5. New segments are numbered from the limit read in step 1 (§2).
+6. `started()`, once the AOF is replayed and before the first client is served (Accepted): `maxdisk` bounds demotion from here on (§8.3). A new, empty tier gets the same call.
 
 **What `bound()` leaves alone.** It keeps every file the loaded snapshot names, and does not touch links in other directories, so another snapshot that may still be needed keeps its files through its own directory. No restart needs what it unlinks: a start that fails later loads the same snapshot again (Accepted). The directories of full syncs and backups are removed at start. Of the two candidates of a publication whose outcome was unknown, the one not loaded goes once the start has loaded the other.
+
+**An unlink that fails at `bound()` (Accepted)** does not fail the start. The module logs it and tries again with a growing delay, and at the next start. A file that is already gone counts as removed. Until the file is gone it counts against `maxdisk` and shows in `INFO`. Its number and name are never used again, so nothing can read it for another.
 
 Footers never choose: a compaction copy, an orphan, a record written after the snapshot or one torn by the crash is never selected. Every read still verifies the checksum and record identity; a normal load reads no record, so a damaged one is found only when something reads it. An optional strict mode reads every named record at start, and fails the load on a damaged one (Proposed).
 
@@ -418,17 +422,21 @@ For loading, full sync, backup and export:
 - **Appends during load,** so loaders can demote.
 - **The reserve.** Demotion stops short of `maxdisk` by a segment and a manifest, so that compaction and the next checkpoint's publication still have room (Accepted).
 - **A start near `maxdisk` (Accepted).** No checkpoint can publish during a start (snapshot, then AOF), so the files of the snapshot being loaded cannot be freed, and a server that stopped near the bound could need more than `maxdisk` to come back.
-  - Demotion during a start may therefore pass `maxdisk`, up to the space the filesystem has, and the log says so. `append` has to tell a start from normal operation; the engine design's trait has no call that marks the end of a start (Pending, §13.4). Loads on a running server, a replica's full sync included, are not a start and keep the bound.
-  - If the filesystem is full too, the start fails with an error that says so, and every file the snapshot and the AOF need is kept.
-  - Once the start is done the bound applies to demotion again. Compaction and, with the AOF on, a checkpoint reclaim the space. Until the tier is back under the bound, each may write past it by what the reserve would have held, if the filesystem has room; otherwise neither could run (Proposed).
-  - The return is not unconditional. Files that a snapshot, full sync or backup links stay until those let go. With the AOF off no checkpoint is requested, so the last save's files stay until the next save (§10.6).
+  - Until `started()`, demotion may therefore pass `maxdisk`, and the log says so. The reserve is kept on the filesystem instead of under `maxdisk`: demotion stops when free space is down to it. Loads on a running server, a replica's full sync included, are not a start and keep the bound.
+  - If the start needs more than that, it fails with an error that says so, and every file the snapshot and the AOF need is kept.
+- **Getting back under `maxdisk` (Accepted).** After `started()`, `maxdisk` bounds demotion again. A tier above it at that point follows these rules:
+  - Nothing is demoted until the tier is under `maxdisk` less the reserve.
+  - With the AOF on, the engine requests a checkpoint first, since the loaded snapshot's files go only when that publishes. With it off, none is requested, and those files stay until the next save (§10.6).
+  - While the tier is above `maxdisk`, compaction takes only files that nothing but the tier links, so that emptying one frees it. It has one output segment at a time, and starts the next only when the files it emptied are gone. Every victim has dead records, so filling one output empties at least one victim.
+  - The tier therefore never holds more than it did at `started()` plus the reserve. This is a guarantee of the accepted design; the tests for it are planned, not run (I25 in [details §9](tiered-storage-disk-specification.md#9-correctness-invariants-and-test-matrix)).
+  - When it is back under the bound is not guaranteed: files that a snapshot, full sync or backup links stay until those let go.
 - **Accounting by holder** (§10.6).
 
 ## 9. Segment compaction and concurrent readers
 
 Compaction copies the live records out of sparse segments so that the tier can unlink them. It never changes entries or ids, and the engine is not called. A victim that a snapshot, full sync or backup also links stays on disk until they let go; for a snapshot, that is usually when the next checkpoint publishes.
 
-**Choosing victims (Proposed).** Sealed, fully synced segments, ranked by dead/live ratio. Compaction's output counts against `maxdisk` from its first byte, and it may use the reserve (§8.3, which also covers a start that passed `maxdisk`). If nothing fits, it stops; it never overwrites live bytes.
+**Choosing victims (Proposed).** Sealed, fully synced segments, ranked by dead/live ratio. Compaction's output counts against `maxdisk` from its first byte, and it may use the reserve. After a start that ended above `maxdisk`, the rules of §8.3 apply instead. If nothing fits, it stops; it never overwrites live bytes.
 
 **For each bounded batch of a victim (compare-and-move: Accepted).**
 1. **Hold the victim.** Its segment index is not reused while compaction holds it, so the comparison below cannot match a newer record.
@@ -534,7 +542,7 @@ Details and examples: [details §8](tiered-storage-disk-specification.md#8-persi
 
 **Spill files.** A capture's spill file is the engine's, in the engine's data directory, not in the tier directory. With locations spilled in every case it holds 12 bytes a key on disk, and full syncs and backups gain a spill file they do not have today. Spill files are not counted against `maxdisk`, which bounds the tier directory (Accepted). Their memory stays bounded by the spill writer's queue, the data directory needs room for them, and a spill write that fails, a full disk included, fails the capture (§10.3).
 
-**When demotion stops (Accepted).** This is normal operation; a start may pass the bound (§8.3). Space is reclaimed according to who holds it:
+**When demotion stops (Accepted).** This is normal operation; §8.3 has the rules for a start and for a tier still above the bound after one. Space is reclaimed according to who holds it:
 - **Dead records in files only the tier links** go to compaction.
 - **Files only snapshots link** go once a newer snapshot is installed, so a checkpoint is requested, with the AOF on; publishing it also settles an unknown outcome.
 - **Files a full sync or backup links** go when it ends. If space is still short after `tier-capture-disk-timeout`, the capture holding the most bytes that nothing else links is cancelled: a full sync is dropped (the replica syncs again), a backup fails with an error.
@@ -588,7 +596,7 @@ The engine design's order of work is the plan: each step is one pull request wit
 | 1 | Segment files, extent table, record format and checksums (with the segment number in the CRC), `append`/`read_now`/`release`/`record_hash`, the identity file with its seed and segment-number limit, model and fault tests | Golden and fault fixtures, including a stale record left in a reused file; numbers never repeating across restarts and crashes while the limit is raised; table rules (chunks, reuse, never-installed ids) under the reviewed model's cases; Loom on `append` against release and on returning a top chunk; bounded allocations |
 | 2 | Async `read` with the bounded queue and deadlines; `durable()` batching; module-thread reads first, then a worker-ring adapter measured against them (§6.2); the positional backend | Loom and fault tests for every ownership transition in §6.4; verified Linux direct I/O; no hot-path engine changes |
 | 3 | Segment compaction with stable ids (compare-and-move, logical ends); pacing; accounting by holder and the reserve | Loom on release against compaction's move, and on compare against release and reuse; crash matrix; sustained bounded disk use under a stated workload |
-| 4 | `capture`, `resolve`, `resolved`, `read_captured`, `finish`, publication, `recover`, `bind` and `bound`; crash tests with power-cut injection | Overlapping captures, cancellation in both phases, unknown publications, links lost in a crash, restart binding exact locations before any append, leftovers unlinked at `bound()`, a start that passes `maxdisk`, segment ends after a restart; Loom on the marking-to-sweep contract (§5) |
+| 4 | `capture`, `resolve`, `resolved`, `read_captured`, `finish`, publication, `recover`, `bind`, `bound` and `started`; crash tests with power-cut injection | Overlapping captures, cancellation in both phases, unknown publications, links lost in a crash, restart binding exact locations before any append, leftovers unlinked at `bound()` and an unlink that fails there, a start that ends above `maxdisk` with the AOF on and off, free space down to the reserve during replay, the disk bound after `started()`, segment ends after a restart; Loom on the marking-to-sweep contract (§5) |
 | 5 | Tuning against the targets | The engine design's targets evaluated; evidence shared, no unsupported parity claims |
 
 The commit method (§7.2) must be chosen before step 2's `durable()` batching is final and before step 4's crash tests are complete. Cross-team contract changes return to design review, and good throughput never waives a correctness gate.
@@ -646,7 +654,10 @@ These are not maintainer approval: the engine design is a proposal under review.
 | Segment files kept while anything may read them; reuse only with the module's only link, under a new number | §2 | Engine design |
 | Segment numbers never repeat, across restarts too: the identity file holds an exclusive limit, made durable before a number below it is used and raised by 1,024 at a time | §2, §8.2 | Engine design |
 | What a crash leaves is unlinked at `bound()`, before AOF replay, and never reused | §2, §8.2 | Engine design |
-| Demotion during a start may pass `maxdisk`, up to the filesystem's space, and the log says so | §8.3 | Engine design |
+| An unlink that fails at `bound()` does not fail the start: logged, retried with a growing delay and at the next start, counted against `maxdisk` until it succeeds; a file already gone counts as removed | §8.2 | Engine design; already gone: review |
+| `started()` ends the start, after AOF replay and before the first client; a new, empty tier gets it too | §3, §8.2 | Engine design; empty tier: review |
+| Until `started()`, demotion may pass `maxdisk` while the filesystem keeps the reserve free, and the log says so | §8.3 | Engine design |
+| A tier above `maxdisk` at `started()` demotes nothing until under the bound less the reserve, requests a checkpoint first with the AOF on, and compacts one output at a time, from files only the tier links; it never holds more than at `started()` plus the reserve | §8.3, §9 | Engine design |
 | The locking order and table; a slot changes only under its slot lock (Loom validation is a gate) | §2 | Review |
 | Directory publication in five steps; installation after it; both candidates kept after an unknown outcome | §10.4 | Engine design |
 | `maxdisk` counts every segment file once, by holder, and bounds the tier directory; spill files are not counted | §10.6 | Engine design |
@@ -670,7 +681,6 @@ These are not maintainer approval: the engine design is a proposal under review.
 | I/O backends | A bounded positional backend for Tokio, TLS, `read_now`, captures and maintenance; abandon-only cancellation and one admission contract, whichever ring form is chosen (§6.2) |
 | Compaction | Sealed, synced victims; copies synced before any slot moves; corrupt live data reported, never dropped (§9) |
 | Segment files | New and reused files written under a temporary name and renamed once their header is synced (§2) |
-| Disk space after a start that passed `maxdisk` | Compaction and checkpoint publication may write past the bound by what the reserve would have held, until the tier is back under it (§8.3) |
 | Streaming failures | End the full sync or backup; never stream wrong bytes or skip a damaged record (§10.3) |
 | Failed sync | Seal the segment and report what it covered, under every method (§7.3) |
 | Files at start | Optional strict read of every named record (§8.2) |
@@ -692,8 +702,7 @@ These are not maintainer approval: the engine design is a proposal under review.
 | Decision | Owner | Waits on |
 | --- | --- | --- |
 | Where reads complete, finally: the module's threads or a worker-ring adapter (§6.2) | Both | Measuring the adapter against module threads in step 2 |
-| How the module learns that a start has ended, so that `append` applies the bound again (§8.3); the trait has no call for it | Both | — |
-| What a failed unlink at `bound()` does to the start (§8.2); the trait's `bound()` returns nothing | Both | — |
+| Disk capacity for a replica's full sync while its previous snapshot's files still count against `maxdisk` (§10.6) | Both | — |
 | Flush triggers (size, age) and their defaults, if A+B | Both | Native measurements |
 | `tier-capture-disk-timeout`, and which capture to cancel first (§10.6) | Engine | Step 4 |
 | Local snapshot file name and format; `dump.kdb` with tiering on; `--preload-file`; generation file (§10.2) | Engine | Step 4 |
@@ -731,7 +740,7 @@ Both sides:
 
 ## 14. References
 
-- The engine design: `docs/design/TIERED_STORAGE.md` (#1214, commit `59644ea3`).
+- The engine design: `docs/design/TIERED_STORAGE.md` (#1214, commit `e052f392`).
 - [tiered-storage-disk-specification.md](tiered-storage-disk-specification.md): supporting detail and the engine behaviour behind this design.
 - KiviDB: [PERSISTENCE.md](../PERSISTENCE.md), [EXEC_ATOMICITY.md](../EXEC_ATOMICITY.md), [IO_URING_BLOCKING_COMMANDS.md](../IO_URING_BLOCKING_COMMANDS.md).
 - tokio-uring 0.5: [source at v0.5.0](https://github.com/tokio-rs/tokio-uring/tree/v0.5.0), [DESIGN.md](https://github.com/tokio-rs/tokio-uring/blob/v0.5.0/DESIGN.md).
