@@ -408,6 +408,15 @@ move is decided from Linux RSS measurements, not ahead of them.
   the subject of the next section.
 - **Full sync.** The primary streams keys on disk from their records
   without promoting them; the replica demotes under its own limit.
+  The replica keeps its last snapshot, and the files that one links, until
+  a checkpoint of the new dataset has published: if the primary goes away
+  part-way, that snapshot is what a restart returns. For a time it can
+  therefore hold two datasets on disk. The load follows the rules of a
+  start: the engine calls `loading()` before it, demotion may pass
+  `maxdisk` until the filesystem's free space is down to the reserve, and
+  `started()` ends it, with the same way back under the bound. If the
+  filesystem has no room for both, the full sync fails with an error that
+  says so, and the last snapshot is kept.
   `MIGRATE` and slot migration do the same per key.
 
 ### Captures
@@ -639,8 +648,13 @@ pub trait SegmentStore: Send + Sync {
     /// crash left behind is unlinked, and `append` is allowed from here on.
     fn bound(&self);
 
-    /// The start is done: the AOF is replayed. `maxdisk` bounds `append`
-    /// from here on; before it, only the filesystem's free space does.
+    /// A full sync is about to be loaded into a running store: until
+    /// `started()`, `append` is bounded as during a start.
+    fn loading(&self);
+
+    /// The start, or the load of a full sync, is done. `maxdisk` bounds
+    /// `append` from here on; before it, only the filesystem's free space
+    /// does. A load that fails ends with this call too.
     fn started(&self);
 
     fn stats(&self) -> TierStats;   // bytes live; files on disk, each once, by holder; extent table size; queue depth; read latency
