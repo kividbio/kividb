@@ -228,8 +228,13 @@ A promotion is a disk read, and no worker thread waits for one.
 - **`MULTI`/`EXEC`, scripts with declared keys, functions.** Their keys are
   known before they start. Those on disk are promoted first, with the
   connection parked as above, and the keys are pinned in memory until the
-  transaction or script ends. Then it runs alone, as today, and meets no
-  value on disk.
+  transaction or script ends. Then it runs alone, as today.
+  `RENAME`, `RENAMENX` and `MOVE` only move the entry, which a key-spec
+  flag says, so their source stays on disk, unless a later command of the
+  same transaction names the destination (names are compared without
+  regard to the database, which can only promote more). A value on disk
+  that a transaction still meets, through `SORT ... BY` for one, is read
+  in place, as for an undeclared key of a script, below.
 - **A script that reaches an undeclared key on disk.** It holds the gate
   alone and has no connection to park. The read is done in place, bounded
   by `tier-read-timeout`, and counted (`tier_reads_in_script` in `INFO`);
@@ -359,7 +364,11 @@ move is decided from Linux RSS measurements, not ahead of them.
   identity; and with each database, its identity. The segments it names
   are hard-linked into its directory ([Captures](#captures)). Loading it
   restores the entries and the extent table without reading a value:
-  restart time follows the number of keys, not the bytes on disk.
+  restart time follows the number of keys, not the bytes on disk. The keys
+  on disk come first in the file, before any value: a load binds every id
+  the snapshot names, and only then appends, so a demotion during the load
+  cannot take an id that is still to be bound. The locations are
+  checksummed, and a mismatch stops the load.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the
@@ -397,7 +406,8 @@ and each other. With keys on disk a capture has two phases:
    its entry, as strings are, never encoded. For each frozen id it reads
    the slot under the slot's lock and pins the segment, links that segment
    into its own directory, and drops the pin. The location (12 bytes a key
-   on disk) is kept with the capture, in its spill file where it has one.
+   on disk) goes to the capture's spill file in every case, a full sync's
+   and a backup's too, never to a list in memory.
    Resolution then ends: the marked slots are freed chunk by chunk, each
    under its own lock, with foreground work going on between chunks, and
    only after that does the next capture take the turn.
@@ -443,8 +453,8 @@ the disk.
 
 ### When a record is synced
 
-Two contracts were measured. Which one 1.4 takes is open (see
-[Open points](#open-points)); the engine side recommends the second.
+Two contracts were measured here. Which one 1.4 takes is open (see
+[Open points](#open-points)).
 
 - **Group sync.** The demoter appends, waits for `durable()` (one sync
   serves every caller waiting at that moment), and only then swaps the
@@ -540,10 +550,15 @@ pub trait SegmentStore: Send + Sync {
     /// as `tier-fsync` asks. Batched across callers.
     fn durable(&self) -> Completion<io::Result<()>>;
 
+    /// The record hash of a key, with the tier's seed.
+    fn record_hash(&self, key: &[u8]) -> u64;
+
     /// Where the record is now, pinned: called at the lookup, with the
-    /// shard locked. A read then needs neither the id nor the entry, and
-    /// the segment stays until the pin is dropped.
-    fn pin(&self, extent: ExtentId) -> Pinned;
+    /// shard locked. `expect` is what the entry says of the record: its
+    /// length, and the key hash and database it was written for. A read then
+    /// needs neither the id nor the entry, and the segment stays until the
+    /// pin is dropped.
+    fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned;
 
     /// Reads one record and verifies its checksum. Never blocks the caller:
     /// admitted through the bounded queue, completed on the module's
@@ -573,7 +588,7 @@ pub trait SegmentStore: Send + Sync {
     fn resolved(&self, capture: &mut Capture);
 
     /// Reads a captured record through the capture's own link.
-    fn read_captured(&self, capture: &Capture, at: Location, deadline: Instant) -> Completion<io::Result<Buf>>;
+    fn read_captured(&self, capture: &Capture, at: Location, expect: Expect, deadline: Instant) -> Completion<io::Result<Buf>>;
 
     /// A checkpoint's capture published (in the five steps of
     /// Captures), failed or of unknown outcome; or a full sync, backup or
@@ -589,8 +604,12 @@ pub trait SegmentStore: Send + Sync {
 
     /// Binds an id the loaded snapshot names to the location it names,
     /// without reading the record. Fails if that segment is not in the
-    /// manifest or the location lies past its end. Ids never bound are free.
+    /// manifest or the location lies past the end the manifest gives it.
     fn bind(&self, extent: ExtentId, at: Location) -> io::Result<()>;
+
+    /// Every id of the snapshot is bound: the others are free, and `append`
+    /// is allowed from here on.
+    fn bound(&self);
 
     fn stats(&self) -> TierStats;   // bytes live; files on disk, each once, by holder; extent table size; queue depth; read latency
 }
@@ -655,7 +674,8 @@ What the module guarantees:
   table spans the most ids in use at once (named by entries, in flight, or
   marked), rounded up to a chunk. It has no cap of its own: all of its
   allocations (a chunk, the chunk directory, the map of chunks with free
-  ids) happen in `append`, which can refuse, and count against
+  ids) happen in `append`, which can refuse, or at a load in `bind`, which
+  fails the load, and count against
   `maxmemory`, and `INFO` shows its size. Deletion, expiry and every other
   release never allocate. Ids left in top chunks after large deletions
   stay there in 1.4.
@@ -672,7 +692,13 @@ What the module guarantees:
   every segment present.
 - **Records are immutable.** A value that changes is a new record.
 - **A read returns the bytes appended or an error.** A torn or damaged
-  record is `io::ErrorKind::InvalidData`, never other bytes.
+  record is `io::ErrorKind::InvalidData`, never other bytes. A record's
+  checksum also covers its segment's number, which is not stored in it, so
+  that a record left in a reused file by the segment before does not pass
+  for one of this segment.
+- **A manifest gives each segment's end,** the end of its synced records
+  when the snapshot was taken. After a restart, `bind` and compaction go by
+  that end, not by the file's length: a reused file is longer.
 - **Bounded memory and bounded queues.** Buffers come from a fixed pool;
   `read` past the queue's depth waits until `deadline` and then fails with
   `WouldBlock`.
@@ -705,7 +731,7 @@ above, and calls in the order `append` → `durable` → (install locator),
 (drop locator) → `release` (once per record), `pin` at the lookup before
 a `read`, `capture` → (cut, freeze) → `resolve` for each id on disk →
 `resolved` → `read_captured` → `finish`, and after a restart `recover` →
-`bind`. Under root sync the order is `append` →
+`bind` → `bound`. Under root sync the order is `append` →
 (install locator), with `durable` awaited by the checkpoint before it
 completes; the module then also reports which records a failed sync
 covered.
@@ -726,8 +752,9 @@ Linux NVMe; the hot-path check runs on every one.
 ## Open points
 
 - Group sync or root sync ([When a record is synced](#when-a-record-is-synced)):
-  the maintainer's decision. The measurements favour root sync with a
-  flush bound and direct I/O.
+  the maintainer's decision. It waits on two measurements: reused segments
+  with few appends outstanding, and a drive with a volatile write cache.
+  Under either, the module keeps no durable index of its own.
 - Which types 1.4 demotes: strings first, with collections once their
   write generation exists (see [Demotion and `maxmemory`](#demotion-and-maxmemory)),
   or all of them in 1.4.
@@ -739,11 +766,6 @@ Linux NVMe; the hot-path check runs on every one.
   demotion comes first.
 - Moving ids out of the extent table's top chunks after large deletions
   (a callback that rewrites the entry's id): after 1.4.
-- Inside `MULTI` and scripts, keys on disk are promoted before the
-  transaction starts. `RENAME`, `RENAMENX` and `MOVE` no longer need that.
-  Whether that step can leave their keys on disk, so that they still run
-  with memory full inside a transaction, is open: their key specs mark the
-  source as accessed.
 - `tier-capture-disk-timeout`, and which capture to cancel first when a
   checkpoint cannot free the space.
 - The memory figures above come from stand-ins and are to be measured
