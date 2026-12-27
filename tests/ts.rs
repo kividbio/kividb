@@ -1565,34 +1565,36 @@ fn test_ts_del_that_needs_a_trimmed_sample_is_refused() {
         ("23", "7"),
         ("31", "8"),
     ];
+    // A bucket that overlaps the retention's window is held whole, so it is
+    // opened again with all its samples.
     series(&mut c, "15", &trimmed);
-    assert!(c.cmds(&["TS.DEL", "raw", "23", "31"]).is_error());
     assert_eq!(samples_of(&mut c, "raw", &[]).len(), 3);
-    assert_eq!(
-        samples_of(&mut c, "sum", &[]),
-        own(&[(10, "11"), (20, "7")])
-    );
-    // The bucket before the open one has all its samples.
-    assert_eq!(c.cmds(&["TS.DEL", "raw", "31", "31"]).as_int(), 1);
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "23", "31"]).as_int(), 2);
+    assert_eq!(samples_of(&mut c, "raw", &[]).len(), 3);
+    assert!(samples_of(&mut c, "sum", &[]).is_empty());
+    assert_eq!(samples_of(&mut c, "sum", &["LATEST"]), own(&[(10, "11")]));
+    c.cmds(&["TS.ADD", "raw", "33", "1"]);
     assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "11")]));
-    assert_eq!(
-        samples_of(&mut c, "sum", &["LATEST"]),
-        own(&[(10, "11"), (20, "7")])
-    );
-    // The window has moved back, and the trimmed samples have not come back.
+
+    // With the window moved back, a bucket it reaches can be deleted from,
+    // and is aggregated from all it has left.
+    series(&mut c, "15", &trimmed);
     assert!(c.cmds(&["TS.DEL", "raw", "17", "17"]).is_error());
-    assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "11")]));
-    // Nor do they with a longer retention, or none.
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "31", "31"]).as_int(), 1);
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "17", "17"]).as_int(), 1);
+    assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "10")]));
+    // One whose samples were trimmed cannot, with a longer retention either.
     for retention in ["1000", "0"] {
         series(&mut c, "15", &trimmed);
+        c.cmds(&["TS.ADD", "raw", "39", "1"]);
+        c.cmds(&["TS.ADD", "raw", "41", "1"]);
         assert!(c.cmds(&["TS.ALTER", "raw", "RETENTION", retention]).is_ok());
         assert!(c.cmds(&["TS.DEL", "raw", "17", "17"]).is_error());
+        assert_eq!(c.cmds(&["TS.DEL", "raw", "23", "23"]).as_int(), 1);
         assert_eq!(
             samples_of(&mut c, "sum", &[]),
-            own(&[(10, "11"), (20, "7")])
+            own(&[(10, "11"), (30, "9")])
         );
-        assert_eq!(c.cmds(&["TS.DEL", "raw", "23", "23"]).as_int(), 1);
-        assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "11")]));
     }
 
     // A sample with a time far ahead trims all the others. Once it is
@@ -1603,8 +1605,124 @@ fn test_ts_del_that_needs_a_trimmed_sample_is_refused() {
         c.cmds(&["TS.ADD", "raw", at, value]);
     }
     assert_eq!(c.cmds(&["TS.DEL", "raw", "25", "25"]).as_int(), 1);
-    let last = samples_of(&mut c, "sum", &[]).pop();
-    assert_eq!(last, Some((20, "7".to_string())));
+    assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "5"), (20, "7")]));
+}
+
+/// A compaction's bucket has all the samples of its bucket, whatever the
+/// series' retention: shorter than the bucket, or than the time the series
+/// was quiet for. Every expected value here is what Redis 8.12.2 answers.
+#[test]
+fn test_ts_compaction_buckets_are_whole_with_any_retention() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    let own = |rows: &[(i64, &str)]| -> Vec<(i64, String)> {
+        rows.iter().map(|(t, v)| (*t, v.to_string())).collect()
+    };
+    for retention in ["1", "5", "9", "10", "15", "25", "0"] {
+        compacted(&mut c, &["RETENTION", retention]);
+        let what = format!("RETENTION {retention}");
+        assert_eq!(
+            samples_of(&mut c, "sum", &[]),
+            own(&[(0, "109"), (10, "10"), (20, "8")]),
+            "{what}"
+        );
+        assert_eq!(
+            samples_of(&mut c, "count", &[]),
+            own(&[(0, "2"), (10, "2"), (20, "2")]),
+            "{what}"
+        );
+        // The open bucket too.
+        c.cmds(&["TS.ADD", "raw", "39", "1"]);
+        assert_eq!(
+            samples_of(&mut c, "sum", &["LATEST"]).pop(),
+            Some((30, "9".to_string())),
+            "{what}"
+        );
+    }
+
+    // Quiet for longer than the retention.
+    compacted(&mut c, &["RETENTION", "100"]);
+    c.cmds(&["TS.ADD", "raw", "5000", "3"]);
+    assert_eq!(
+        samples_of(&mut c, "sum", &[]),
+        own(&[(0, "109"), (10, "10"), (20, "8"), (30, "8")])
+    );
+    assert_eq!(samples_of(&mut c, "raw", &[]), own(&[(5000, "3")]));
+
+    // A late sample, in a bucket that starts before the retention's window.
+    compacted(&mut c, &["RETENTION", "9"]);
+    c.cmds(&["TS.ADD", "raw", "29", "5"]);
+    assert_eq!(
+        samples_of(&mut c, "sum", &[]),
+        own(&[(0, "109"), (10, "10"), (20, "13")])
+    );
+}
+
+/// The samples a series holds past its retention for its compactions are
+/// not given to a reader, and go when its last compaction does.
+#[test]
+fn test_ts_samples_held_for_a_compaction_are_not_read() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    let kept = [(27, "1".to_string()), (34, "8".to_string())];
+    // The bucket at 20 is held whole, 23 with it.
+    compacted(&mut c, &["RETENTION", "9"]);
+    assert_eq!(samples_of(&mut c, "raw", &[]), kept);
+    assert_eq!(info_field(&mut c, "raw", "totalSamples"), "2");
+    assert_eq!(info_field(&mut c, "raw", "firstTimestamp"), "27");
+    assert_eq!(
+        samples_of(&mut c, "raw", &["AGGREGATION", "count", "100"]),
+        [(0, "2".to_string())]
+    );
+    assert_eq!(c.cmds(&["TS.READ", "raw", "-"]).as_array().len(), 2);
+
+    // A copy and a dump have no compactions.
+    c.cmds(&["COPY", "raw", "copy"]);
+    let RespValue::Bulk(payload) = c.cmd(&[b"DUMP", b"raw"]) else {
+        panic!("DUMP")
+    };
+    assert!(c.cmd(&[b"RESTORE", b"restored", b"0", &payload]).is_ok());
+    for key in ["copy", "restored"] {
+        assert_eq!(samples_of(&mut c, key, &[]), kept, "{key}");
+        assert_eq!(info_field(&mut c, key, "totalSamples"), "2", "{key}");
+    }
+
+    for dest in ["sum", "count"] {
+        assert_eq!(samples_of(&mut c, "raw", &[]), kept);
+        assert!(c.cmds(&["TS.DELETERULE", "raw", dest]).is_ok());
+    }
+    assert_eq!(samples_of(&mut c, "raw", &[]), kept);
+    // They do not come back with a longer retention: they are gone.
+    c.cmds(&["TS.ALTER", "raw", "RETENTION", "0"]);
+    assert_eq!(samples_of(&mut c, "raw", &[]), kept);
+}
+
+/// A transaction that watches a compaction does not run once a write to its
+/// source has changed it, and does when none has.
+#[test]
+fn test_ts_a_compaction_that_changes_is_seen_by_watch() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    let mut other = Conn::connect(port);
+    for (write, runs) in [
+        (vec!["TS.ADD", "raw", "36", "1"], true),
+        (vec!["TS.ADD", "raw", "41", "1"], false),
+        (vec!["TS.ADD", "raw", "3", "1"], false),
+        (vec!["TS.MADD", "raw", "41", "1"], false),
+        (vec!["TS.INCRBY", "raw", "1", "TIMESTAMP", "41"], false),
+        (vec!["TS.DEL", "raw", "1", "1"], false),
+        (vec!["TS.DEL", "raw", "12", "15"], false),
+        (vec!["TS.DEL", "raw", "34", "34"], false),
+        (vec!["TS.DEL", "raw", "16", "20"], true),
+    ] {
+        compacted(&mut c, &[]);
+        c.cmds(&["WATCH", "sum"]);
+        assert!(!other.cmds(&write).is_error(), "{write:?}");
+        c.cmds(&["MULTI"]);
+        c.cmds(&["PING"]);
+        let ran = matches!(c.cmds(&["EXEC"]), RespValue::Array(_));
+        assert_eq!(ran, runs, "{write:?}");
+    }
 }
 
 /// `TS.DEL` and `TS.ADD` on one series from several clients: afterwards each

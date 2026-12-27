@@ -1317,8 +1317,16 @@ fn write_series(w: &mut impl Write, inner: &TsInner, links: &mut SeriesLinks) ->
     } else {
         TAG_TIMESERIES
     }])?;
-    w.write_all(&(inner.samples.len() as u32).to_le_bytes())?;
-    for (ts, val) in inner.samples.iter() {
+    // What is held for the compactions alone goes where they go: not in a
+    // `DUMP`, but for a slot migration, which makes them again.
+    let whole = linked || WHOLE_SERIES.get();
+    let (from, held) = if whole {
+        (0, 0)
+    } else {
+        (inner.visible_from(), inner.held_back())
+    };
+    w.write_all(&((inner.samples.len() - held) as u32).to_le_bytes())?;
+    for (ts, val) in inner.samples.range(from..) {
         w.write_all(&ts.to_le_bytes())?;
         w.write_all(&val.to_bits().to_le_bytes())?;
     }
@@ -7999,6 +8007,27 @@ pub fn dump_payload(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     out.extend_from_slice(&DUMP_VERSION);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
+}
+
+thread_local! {
+    /// Set while [`dump_payload_to_move`] writes a payload.
+    static WHOLE_SERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`dump_payload`] for a key an atomic slot migration moves: a time series
+/// goes with the samples it holds for its compactions alone
+/// (`TsInner::visible_from`), as the migration makes them again on the
+/// destination.
+pub fn dump_payload_to_move(value: &KiviDBValue) -> io::Result<Vec<u8>> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WHOLE_SERIES.set(false);
+        }
+    }
+    WHOLE_SERIES.set(true);
+    let _reset = Reset;
+    dump_payload(value)
 }
 
 /// Parse a `DUMP` payload back into a value. `None` if the payload is

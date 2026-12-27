@@ -701,26 +701,11 @@ impl TsInner {
         if *policy == DuplicatePolicy::Block && self.samples.contains_key(&ts) {
             return Err(BLOCKED_DUPLICATE);
         }
-        // Enforce retention: trim samples older than (ts - retention)
-        if self.retention > 0 && ts >= self.retention {
-            let cutoff = ts - self.retention;
-            // Only trim if the oldest entry is actually expired
-            // This avoids a full scan when the tree is clean
-            if self
-                .samples
-                .keys()
-                .next()
-                .map(|&oldest| oldest <= cutoff)
-                .unwrap_or(false)
-            {
-                // split_off gives us O(log N) to find the cutoff point,
-                // then we discard the left side
-                let keep = self.samples.split_off(&(cutoff + 1));
-                if let Some((&newest, _)) = self.samples.last_key_value() {
-                    self.trimmed_to = self.trimmed_to.max(newest + 1);
-                }
-                self.samples = keep;
-            }
+        // Enforce retention: trim samples older than (ts - retention). A
+        // series with compactions is trimmed once they have the sample, and
+        // by whole buckets (`commands::ts::after_append`).
+        if self.rules.is_empty() {
+            self.trim_before(self.window_start(ts));
         }
 
         if let Some(&existing) = self.samples.get(&ts) {
@@ -748,6 +733,53 @@ impl TsInner {
             self.last_ts = Some(ts);
         }
         Ok(AddResult::Added(ts))
+    }
+
+    /// The first timestamp the retention keeps with `newest` the newest
+    /// sample: 0 without a retention.
+    pub fn window_start(&self, newest: u64) -> u64 {
+        if self.retention > 0 && newest >= self.retention {
+            newest - self.retention + 1
+        } else {
+            0
+        }
+    }
+
+    /// The first timestamp a reader is given. A series with compaction rules
+    /// holds every bucket that overlaps the retention's window whole, so
+    /// that it can be aggregated again: the samples of those buckets that are
+    /// past the retention are kept from readers.
+    pub fn visible_from(&self) -> u64 {
+        match self.last_ts {
+            Some(last) if !self.rules.is_empty() => self.window_start(last),
+            _ => 0,
+        }
+    }
+
+    /// How many samples are held for the compactions alone
+    /// ([`Self::visible_from`]).
+    pub fn held_back(&self) -> usize {
+        self.samples.range(..self.visible_from()).count()
+    }
+
+    /// Trim the samples before `from`.
+    pub fn trim_before(&mut self, from: u64) {
+        // Only trim if the oldest entry is actually expired
+        // This avoids a full scan when the tree is clean
+        if self
+            .samples
+            .first_key_value()
+            .is_none_or(|(&oldest, _)| oldest >= from)
+        {
+            return;
+        }
+        // split_off gives us O(log N) to find the cutoff point,
+        // then we discard the left side
+        let keep = self.samples.split_off(&from);
+        if let Some((&newest, _)) = self.samples.last_key_value() {
+            self.trimmed_to = self.trimmed_to.max(newest + 1);
+        }
+        self.samples = keep;
     }
 
     /// Current wall-clock time in milliseconds.
