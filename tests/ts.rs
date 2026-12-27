@@ -1465,6 +1465,13 @@ fn test_ts_del_updates_compactions() {
         );
     }
 
+    // One that deletes nothing is no write: it does not stop a transaction.
+    c.cmds(&["WATCH", "raw"]);
+    c.cmds(&["TS.DEL", "raw", "20", "10"]);
+    c.cmds(&["MULTI"]);
+    c.cmds(&["PING"]);
+    assert_eq!(c.cmds(&["EXEC"]).as_array().len(), 1);
+
     // A bucket open again is written once it closes, with what it holds then.
     compacted(&mut c, &[]);
     c.cmds(&["TS.DEL", "raw", "27", "40"]);
@@ -1509,6 +1516,69 @@ fn test_ts_del_past_the_retention_of_a_compacted_series_is_refused() {
     }
     assert!(!c.cmds(&["TS.DEL", "raw", "0", "27"]).is_error());
     assert_eq!(samples_of(&mut c, "raw", &[]), [(34, "8".to_string())]);
+}
+
+/// The retention trims the sample at `newest - retention` too, so a bucket
+/// that starts there is past it. Nor is a bucket past it opened again by the
+/// newest samples going (#1249).
+#[test]
+fn test_ts_del_that_needs_a_trimmed_sample_is_refused() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    let series = |c: &mut Conn, retention: &str, samples: &[(&str, &str)]| {
+        c.cmds(&["FLUSHALL"]);
+        c.cmds(&["TS.CREATE", "raw", "RETENTION", retention]);
+        c.cmds(&["TS.CREATE", "sum"]);
+        c.cmds(&["TS.CREATERULE", "raw", "sum", "AGGREGATION", "sum", "10"]);
+        for (at, value) in samples {
+            c.cmds(&["TS.ADD", "raw", at, value]);
+        }
+    };
+    let own = |rows: &[(i64, &str)]| -> Vec<(i64, String)> {
+        rows.iter().map(|(t, v)| (*t, v.to_string())).collect()
+    };
+
+    let edge = [
+        ("10", "100"),
+        ("15", "1"),
+        ("17", "2"),
+        ("20", "1"),
+        ("30", "1"),
+    ];
+    series(&mut c, "20", &edge);
+    assert!(c.cmds(&["TS.DEL", "raw", "17", "17"]).is_error());
+    assert_eq!(
+        samples_of(&mut c, "sum", &[]),
+        own(&[(10, "103"), (20, "1")])
+    );
+    series(&mut c, "21", &edge);
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "17", "17"]).as_int(), 1);
+    assert_eq!(
+        samples_of(&mut c, "sum", &[]),
+        own(&[(10, "101"), (20, "1")])
+    );
+
+    let trimmed = [
+        ("12", "4"),
+        ("15", "6"),
+        ("17", "1"),
+        ("23", "7"),
+        ("31", "8"),
+    ];
+    series(&mut c, "15", &trimmed);
+    assert!(c.cmds(&["TS.DEL", "raw", "23", "31"]).is_error());
+    assert_eq!(samples_of(&mut c, "raw", &[]).len(), 3);
+    assert_eq!(
+        samples_of(&mut c, "sum", &[]),
+        own(&[(10, "11"), (20, "7")])
+    );
+    // The bucket before the open one has all its samples.
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "31", "31"]).as_int(), 1);
+    assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "11")]));
+    assert_eq!(
+        samples_of(&mut c, "sum", &["LATEST"]),
+        own(&[(10, "11"), (20, "7")])
+    );
 }
 
 /// `TS.DEL` and `TS.ADD` on one series from several clients: afterwards each

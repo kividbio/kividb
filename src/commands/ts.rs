@@ -743,8 +743,6 @@ pub(crate) fn copied(ctx: &Ctx, to: &[u8], series: &Arc<RwLock<TsInner>>) {
 /// `LATEST` ([`ts_query::open_bucket`]). The open bucket was written as
 /// samples came, so a reader saw partial values as final (#128).
 fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64) {
-    let has_rules = !series.read().rules.is_empty();
-    let _turn = has_rules.then(|| compaction_turn(series));
     let updates: Vec<BucketUpdate> = {
         let source = series.read();
         let Some(&newest) = source.samples.keys().next_back() else {
@@ -773,11 +771,6 @@ fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64) {
                     let (&before, _) = source.samples.range(..first).next_back()?;
                     bucket_of(before)
                 };
-                // Emptied since by another client's `TS.DEL`, which brings
-                // the compaction up to date itself, or by the retention,
-                // which leaves a compaction as it is.
-                let (first, last) = ts_query::bucket_bounds(closed, rule.bucket_duration);
-                source.samples.range(first..=last).next()?;
                 let (first, value) = ts_query::bucket_value(&source, rule, closed);
                 Some(BucketUpdate {
                     dest: rule.dest_key.clone(),
@@ -802,17 +795,6 @@ struct BucketUpdate {
     /// The first timestamp of the source's open bucket, when an earlier
     /// bucket became the open one: it and all after it leave the compaction.
     reopened: Option<u64>,
-}
-
-/// Held by a command from reading the buckets of `source` until its
-/// compactions have them, so that two commands on one series cannot write
-/// their buckets in the other order than they read them. One of a fixed set
-/// of locks, by the series' address. Taken with no shard or series held,
-/// and never two at once.
-fn compaction_turn(source: &Series) -> parking_lot::MutexGuard<'static, ()> {
-    static TURNS: [parking_lot::Mutex<()>; 64] = [const { parking_lot::Mutex::new(()) }; 64];
-    let at = Arc::as_ptr(source) as usize;
-    TURNS[(at >> 6) % TURNS.len()].lock()
 }
 
 /// Write `updates` to the compactions of the series at `key`, and wake who
@@ -1267,8 +1249,11 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
 /// open again: it leaves the compaction until it closes.
 ///
 /// A bucket that reaches back past the retention cannot be aggregated again,
-/// its older samples being gone: the command is refused. A record of a
-/// version that did not refuse it (AOF, or a master) is applied, and leaves
+/// its older samples being gone: a command that deletes from one, or would
+/// open one again, is refused. RedisTimeSeries refuses the first; the second
+/// it can do while it still holds the samples past the retention, which are
+/// not kept here. A record of a version that did not refuse it (from the
+/// AOF, a master, or the source of a slot migration) is applied, and leaves
 /// such a bucket as it is, as that version did.
 fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
@@ -1302,32 +1287,35 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
     if from > to {
         return Some(resp_integer(0));
     }
-    let has_rules = !series.read().rules.is_empty();
-    let _turn = has_rules.then(|| compaction_turn(&series));
-    let live = if has_rules {
-        live_links(ctx, &key, &series).1
-    } else {
-        Vec::new()
-    };
+    let live = live_links(ctx, &key, &series).1;
 
     let mut ts = series.write();
-    // What the retention keeps starts here.
+    // What the retention keeps starts here: `TsInner::add_sample_as` trims
+    // the sample at `last - retention` too.
     let kept_from = match (ts.retention, ts.last_ts) {
-        (0, _) | (_, None) => 0,
-        (retention, Some(last)) => last.saturating_sub(retention),
+        (retention, Some(last)) if retention > 0 && last >= retention => last - retention + 1,
+        _ => 0,
     };
     let past_retention = |start: i128| start.max(0) < kept_from as i128;
+    let newest_goes = ts.last_ts.is_some_and(|last| last >= from && last <= to);
+    // The newest sample there will be, if the newest there is goes.
+    let next_newest = if newest_goes {
+        ts.samples.range(..from).next_back().map(|(&at, _)| at)
+    } else {
+        None
+    };
+    // The source of a slot migration has applied the command already.
     if strict_options(ctx)
+        && !ctx.bypass_cluster_check
         && ts
             .rules
             .iter()
             .filter(|rule| rule.bucket_duration > 0 && live.contains(&rule.dest_key))
             .any(|rule| {
-                past_retention(ts_query::bucket_start(
-                    from,
-                    rule.align_timestamp,
-                    rule.bucket_duration,
-                ))
+                let bucket_of =
+                    |t: u64| ts_query::bucket_start(t, rule.align_timestamp, rule.bucket_duration);
+                past_retention(bucket_of(from))
+                    || next_newest.is_some_and(|at| past_retention(bucket_of(at)))
             })
     {
         return Some(resp_error(
@@ -1343,8 +1331,7 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
         ts.samples.remove(k);
     }
     // Rebuild last_ts if it was in the deleted range
-    let newest_went = ts.last_ts.is_some_and(|last| last >= from && last <= to);
-    if newest_went {
+    if newest_goes {
         ts.last_ts = ts.samples.keys().next_back().copied();
     }
 
@@ -1362,9 +1349,15 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 dest: rule.dest_key.clone(),
                 set: Vec::new(),
                 remove: Vec::new(),
-                reopened: open
-                    .filter(|_| newest_went)
-                    .map(|start| ts_query::bucket_bounds(start, rule.bucket_duration).0),
+                reopened: open.filter(|_| newest_goes).map(|start| {
+                    let start = if past_retention(start) {
+                        // Left as it is: the ones after it go.
+                        start + rule.bucket_duration as i128
+                    } else {
+                        start
+                    };
+                    start.clamp(0, u64::MAX as i128) as u64
+                }),
             };
             let mut before = None;
             for start in removed.iter().map(|&t| bucket_of(t)) {

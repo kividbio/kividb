@@ -3030,8 +3030,9 @@ fn changed_nothing(name: &str, cmd: &[&[u8]], result: &[u8]) -> bool {
         // reply is a timestamp (an array of them), which does not say so.
         "TS.ADD" | "TS.MADD" => crate::commands::ts::ts_changed_nothing(),
         // `BLESS SET` of a key kept out of eviction already, `BLESS CLEAR`
-        // of one that is not.
-        "BLESS" => zero,
+        // of one that is not. `TS.DEL` of no sample: 1.3.1 and earlier
+        // cannot apply one whose range ends before it starts.
+        "BLESS" | "TS.DEL" => zero,
         _ => popped_nothing(name, result),
     }
 }

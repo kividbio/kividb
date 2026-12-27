@@ -107,10 +107,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`TS.DEL` brings a series' compactions up to date.** A closed bucket
   that samples are deleted from is aggregated again from those it has left,
   and removed when it has none. When the newest samples are deleted, the
-  bucket that is open again leaves the compaction until it closes. A range
-  that reaches a bucket older than the series' retention is refused, as that
-  bucket cannot be aggregated again. A range that ends before it starts
-  deletes nothing, and the reply is 0. As in Redis 8.12
+  bucket that is open again leaves the compaction until it closes. This is
+  as in Redis 8.12. A command that needs samples the series' retention has
+  trimmed, to aggregate a bucket again, is refused. A range that ends before
+  it starts deletes nothing, and the reply is 0
   ([#1249](https://github.com/kividbio/kividb/issues/1249)).
 - **Vector sets: `VSIM`'s scores and attributes in full.** Over RESP2,
   `WITHSCORES` gives each score in full (`0.8535534143447876`, `1`) rather than
