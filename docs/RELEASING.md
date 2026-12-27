@@ -5,7 +5,9 @@ pushed. This page covers the parts of a release that need an owner to set
 something up or to act by hand.
 
 - [Before tagging: the regression suite](#before-tagging-the-regression-suite)
+- [Before tagging: the operator and the documentation](#before-tagging-the-operator-and-the-documentation)
 - [What a stable release publishes](#what-a-stable-release-publishes)
+- [After publishing: what follows the same day](#after-publishing-what-follows-the-same-day)
 - [crates.io](#cratesio)
 - [Withdrawing a release](#withdrawing-a-release)
 
@@ -162,6 +164,25 @@ VM image), it accepts the built binary's SHA-256 for that run; the gates
 that compare with Redis compare within the same session, so the pin only
 exists to keep the reference fixed for the recorded values.
 
+## Before tagging: the operator and the documentation
+
+For every stable tag, patch releases included. The request to approve a
+release lists each of these with its state, and names the ones still open.
+
+1. **[kividb-operator](https://github.com/kividbio/kividb-operator) works with
+   the build that is to be released.** With that build's images, on kind:
+   - every suite of its `hack/e2e/run-all.sh`, none skipped. The end-to-end
+     job on that repository's pull requests leaves out snapshots, failover,
+     restore, fencing and the unsynced replica;
+   - an upgrade from the previous operator and engine releases to the new pair
+     while clients write, for a replicated cluster and for a sharded one. Every
+     acknowledged write is read back at the end.
+2. **The operator's patch release is ready**: a green pull request that makes
+   the new version the default engine image.
+3. **The documentation is ready**: `CHANGELOG.md`, `docs/releases/`, the pages
+   in [kividb-docs](https://github.com/kividbio/kividb-docs) and the website's
+   copy of them.
+
 ## What a stable release publishes
 
 A stable tag (`vX.Y.Z`, with no `-`) runs, besides the builds and the checks
@@ -188,6 +209,18 @@ above:
 A tag with a `-` is built and its images are pushed and tested. It gets no
 GitHub Release, no packages in the apt and dnf repositories, no tap update,
 no `-src` tag and no crate.
+
+## After publishing: what follows the same day
+
+1. Check what was published: the files and checksums on the release page, the
+   image tags in both registries, the `-src` tag, crates.io, the Homebrew tap
+   and the package repositories.
+2. Publish the operator's patch release, then the documentation and the
+   website's copy of it.
+3. Update what names a version: the OpenEverest provider, the Terraform
+   provider's examples and `setup-kividb`.
+4. Bring a release branch's version, changelog section, release notes and
+   regression results to `master`.
 
 ## crates.io
 

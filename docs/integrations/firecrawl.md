@@ -3,7 +3,7 @@
 Self-hosted Firecrawl works on KiviDB 1.2.0 as its Redis: scrape, map, batch scrape and crawl jobs, and
 Firecrawl's own self-hosted test suite, with the same results as on Redis 8.
 
-Use the **`-lua` image** (`kividb/kividb:v1.3.0-lua`, or `-full` for TLS as well). Firecrawl's BullMQ
+Use the **`-lua` image** (`kividb/kividb:v1.3.1-lua`, or `-full` for TLS as well). Firecrawl's BullMQ
 queues, its team semaphore (`SCRIPT LOAD` and `EVALSHA`) and its Redlock locks run Lua scripts, so the
 default image, which has no Lua, does not work.
 
@@ -42,7 +42,7 @@ add a compose override next to it, `docker-compose.kividb.yaml`:
 ```yaml
 services:
   kividb:
-    image: kividb/kividb:v1.3.0-lua
+    image: kividb/kividb:v1.3.1-lua
     command: ["--protected-mode", "no", "--aof"]
     volumes:
       - kividb-data:/home/kividb
