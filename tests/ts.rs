@@ -1594,6 +1594,17 @@ fn test_ts_del_that_needs_a_trimmed_sample_is_refused() {
         assert_eq!(c.cmds(&["TS.DEL", "raw", "23", "23"]).as_int(), 1);
         assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "11")]));
     }
+
+    // A sample with a time far ahead trims all the others. Once it is
+    // deleted, buckets filled after it have all their samples.
+    series(&mut c, "15", &[("12", "4"), ("17", "1"), ("1000000", "1")]);
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "1000000", "1000000"]).as_int(), 1);
+    for (at, value) in [("23", "7"), ("25", "1"), ("31", "8")] {
+        c.cmds(&["TS.ADD", "raw", at, value]);
+    }
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "25", "25"]).as_int(), 1);
+    let last = samples_of(&mut c, "sum", &[]).pop();
+    assert_eq!(last, Some((20, "7".to_string())));
 }
 
 /// `TS.DEL` and `TS.ADD` on one series from several clients: afterwards each

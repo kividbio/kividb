@@ -7080,6 +7080,14 @@ mod ts_option_replay_tests {
         records.push(vec!["TS.DEL", "s", "23", "31"]);
         assert_eq!(samples(&records, "s"), [(18, 2.0)]);
         assert_eq!(samples(&records, "d"), [(10, 13.0)]);
+
+        // With the window back before the bucket, the command did change the
+        // compaction where it ran: here too, whatever was trimmed here.
+        records.truncate(9);
+        records.push(vec!["TS.DEL", "s", "31", "31"]);
+        assert_eq!(samples(&records, "d"), [(10, 13.0)]);
+        records.push(vec!["TS.DEL", "s", "17", "17"]);
+        assert_eq!(samples(&records, "d"), [(10, 2.0)]);
     }
 
     #[test]

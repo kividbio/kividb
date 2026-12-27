@@ -1290,14 +1290,22 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let live = live_links(ctx, &key, &series).1;
 
     let mut ts = series.write();
+    // The source of a slot migration has applied the command already.
+    let may_refuse = strict_options(ctx) && !ctx.bypass_cluster_check;
     // What the retention keeps starts here: `TsInner::add_sample_as` trims
-    // the sample at `last - retention` too. Not before what it has trimmed,
-    // when the window has moved back since.
-    let kept_from = match (ts.retention, ts.last_ts) {
+    // the sample at `last - retention` too.
+    let window = match (ts.retention, ts.last_ts) {
         (retention, Some(last)) if retention > 0 && last >= retention => last - retention + 1,
         _ => 0,
-    }
-    .max(ts.trimmed_to);
+    };
+    // Nor before what was trimmed, when the window has moved back since. Not
+    // for a command applied elsewhere already: what was trimmed there may
+    // not be known to be the same, and it is to do here what it did there.
+    let kept_from = if may_refuse {
+        window.max(ts.trimmed_to)
+    } else {
+        window
+    };
     let past_retention = |start: i128| start.max(0) < kept_from as i128;
     let newest_goes = ts.last_ts.is_some_and(|last| last >= from && last <= to);
     // The newest sample there will be, if the newest there is goes.
@@ -1306,9 +1314,7 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
     } else {
         None
     };
-    // The source of a slot migration has applied the command already.
-    if strict_options(ctx)
-        && !ctx.bypass_cluster_check
+    if may_refuse
         && ts
             .rules
             .iter()
