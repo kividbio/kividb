@@ -1579,6 +1579,21 @@ fn test_ts_del_that_needs_a_trimmed_sample_is_refused() {
         samples_of(&mut c, "sum", &["LATEST"]),
         own(&[(10, "11"), (20, "7")])
     );
+    // The window has moved back, and the trimmed samples have not come back.
+    assert!(c.cmds(&["TS.DEL", "raw", "17", "17"]).is_error());
+    assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "11")]));
+    // Nor do they with a longer retention, or none.
+    for retention in ["1000", "0"] {
+        series(&mut c, "15", &trimmed);
+        assert!(c.cmds(&["TS.ALTER", "raw", "RETENTION", retention]).is_ok());
+        assert!(c.cmds(&["TS.DEL", "raw", "17", "17"]).is_error());
+        assert_eq!(
+            samples_of(&mut c, "sum", &[]),
+            own(&[(10, "11"), (20, "7")])
+        );
+        assert_eq!(c.cmds(&["TS.DEL", "raw", "23", "23"]).as_int(), 1);
+        assert_eq!(samples_of(&mut c, "sum", &[]), own(&[(10, "11")]));
+    }
 }
 
 /// `TS.DEL` and `TS.ADD` on one series from several clients: afterwards each

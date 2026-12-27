@@ -617,6 +617,12 @@ pub struct TsInner {
     /// Max timestamp ever seen (for TS.GET and INCRBY/DECRBY).
     pub last_ts: Option<u64>,
 
+    /// Every sample before this may have been trimmed by the retention: it
+    /// stays when `TS.DEL` of the newest samples or a longer retention
+    /// moves the retention's window back. 0 for a series that was loaded
+    /// (snapshot, full sync, `RESTORE`): the window alone says it then.
+    pub trimmed_to: u64,
+
     /// The series this one is a compaction of (`TS.CREATERULE`): `sourceKey`
     /// in `TS.INFO`, and where `LATEST` finds the bucket still open (#128).
     /// By name: `key_bytes::text_of` of its key.
@@ -639,6 +645,7 @@ impl TsInner {
             labels: Labels::default(),
             rules: Vec::new(),
             last_ts: None,
+            trimmed_to: 0,
             source: None,
             ignore_max_time_diff: 0,
             ignore_max_val_diff: 0.0,
@@ -708,6 +715,7 @@ impl TsInner {
                 // then we discard the left side
                 let keep = self.samples.split_off(&(cutoff + 1));
                 self.samples = keep;
+                self.trimmed_to = self.trimmed_to.max(cutoff + 1);
             }
         }
 

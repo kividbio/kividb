@@ -1291,11 +1291,13 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     let mut ts = series.write();
     // What the retention keeps starts here: `TsInner::add_sample_as` trims
-    // the sample at `last - retention` too.
+    // the sample at `last - retention` too. Not before what it has trimmed,
+    // when the window has moved back since.
     let kept_from = match (ts.retention, ts.last_ts) {
         (retention, Some(last)) if retention > 0 && last >= retention => last - retention + 1,
         _ => 0,
-    };
+    }
+    .max(ts.trimmed_to);
     let past_retention = |start: i128| start.max(0) < kept_from as i128;
     let newest_goes = ts.last_ts.is_some_and(|last| last >= from && last <= to);
     // The newest sample there will be, if the newest there is goes.
