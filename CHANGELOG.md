@@ -109,9 +109,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a series with compaction rules holds each bucket that reaches into its
   retention whole, so a bucket's value is the same as without a retention:
   with one shorter than the bucket, in a series quiet for longer than its
-  retention, and after a late sample. Readers see only what the retention keeps. It takes the memory of at most
-  one bucket more than the retention for each series with rules: little when
-  the retention is many buckets, and most of it when it is shorter than one.
+  retention, and after a late sample. Readers see only what the retention
+  keeps. It takes the memory of at most one bucket more than the retention for
+  each series with rules: little when the retention is many buckets, and most
+  of it when it is shorter than one.
   A sample a second kept for an hour and compacted by the day takes 1.4 MB
   instead of 58 KB. Buckets closed by an earlier version keep the value they
   have, so in a rolling upgrade a master and a replica of different versions

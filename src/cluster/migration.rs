@@ -2539,9 +2539,10 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
         capture.round_done();
         debug_assert!(!finish || capture.done());
         let rules = compaction_rules(&round);
+        // Each is `TS.CREATERULE source ...`.
+        let sources: HashSet<&[u8]> = rules.iter().map(|rule| rule[1].as_slice()).collect();
         for key in round {
-            // Each is `TS.CREATERULE source ...`.
-            let with_rules = rules.iter().any(|rule| rule[1] == key.key.as_bytes());
+            let with_rules = sources.contains(key.key.as_bytes());
             capture
                 .restore(key, &mut commands, with_rules)
                 .map_err(|e| format!("could not serialise the slots' keys: {e}"))?;

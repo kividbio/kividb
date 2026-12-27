@@ -1696,6 +1696,20 @@ fn test_ts_replacing_the_open_sample_leaves_closed_buckets() {
         assert_eq!(samples_of(&mut c, "a", &[]), own(&[(60, "1"), (70, "5")]));
         assert_eq!(samples_of(&mut c, "b", &[]), own(&[(50, "3")]), "{again:?}");
         assert_eq!(samples_of(&mut c, "w", &[]), weighted, "{again:?}");
+
+        // Without the `twa` rule, 60 is trimmed and 72 held when 77 is
+        // written again: the bucket at 50 has a part of its samples.
+        c.cmds(&["FLUSHALL"]);
+        c.cmds(&["TS.CREATE", "raw", "RETENTION", "1"]);
+        for (dest, bucket) in [("a", "10"), ("b", "25")] {
+            c.cmds(&["TS.CREATE", dest]);
+            c.cmds(&["TS.CREATERULE", "raw", dest, "AGGREGATION", "sum", bucket]);
+        }
+        for (at, value) in [("60", "1"), ("72", "2"), ("77", "3")] {
+            c.cmds(&["TS.ADD", "raw", at, value]);
+        }
+        assert!(!c.cmds(&write).is_error(), "{write:?}");
+        assert_eq!(samples_of(&mut c, "b", &[]), own(&[(50, "3")]), "{write:?}");
     }
 }
 
