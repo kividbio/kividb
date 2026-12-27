@@ -121,7 +121,9 @@ pub struct Ctx<'a> {
     /// When true, skip the cluster slot ownership check. Set to true only
     /// by the replica applier — incoming writes from the master are
     /// already-validated, so the replica must apply them regardless of
-    /// what it locally thinks the slot ownership is.
+    /// what it locally thinks the slot ownership is — and by a slot import
+    /// for the writes its source sends (`syncslots_apply`), which the source
+    /// has applied: a command that may refuse them asks this.
     pub bypass_cluster_check: bool,
     /// True only when applying replicated commands from the master stream.
     /// Normal clients attached to a replica must not mutate data (read-only replica).

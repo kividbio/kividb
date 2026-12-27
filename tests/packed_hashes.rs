@@ -1416,17 +1416,18 @@ fn a_hash_that_gets_its_first_field_ttl_mid_growth_is_still_finished() {
         let reply = c.read();
         assert!(!matches!(reply, Resp::Error(_)), "{cmd}: {reply:?}");
         assert_eq!(c.encoding(key), "hashtable");
-        let mid = c.cmd(&["MEMORY", "USAGE", key]).int();
-        // The old array of 2^15 groups is 2 MiB: it goes within seconds.
+        // 16.5 MB with both arrays, 13.9 MB once the old one is gone, which
+        // takes seconds at most and may be before this looks first.
+        let finished = 15_000_000;
         let deadline = Instant::now() + Duration::from_secs(20);
-        let mut now = mid;
-        while now > mid - (1 << 20) && Instant::now() < deadline {
+        let mut now = c.cmd(&["MEMORY", "USAGE", key]).int();
+        while now > finished && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(100));
             now = c.cmd(&["MEMORY", "USAGE", key]).int();
         }
         assert!(
-            now <= mid - (1 << 20),
-            "{cmd}: MEMORY USAGE {mid} after the growth began, still {now} 20 s later"
+            now <= finished,
+            "{cmd}: MEMORY USAGE still {now} 20 s after the growth began"
         );
         assert_eq!(c.cmd(&["HLEN", key]).int(), (n + 1) as i64);
     }

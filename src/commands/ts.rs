@@ -743,7 +743,7 @@ pub(crate) fn copied(ctx: &Ctx, to: &[u8], series: &Arc<RwLock<TsInner>>) {
 /// `LATEST` ([`ts_query::open_bucket`]). The open bucket was written as
 /// samples came, so a reader saw partial values as final (#128).
 fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64) {
-    let updates: Vec<(String, u64, f64)> = {
+    let updates: Vec<BucketUpdate> = {
         let source = series.read();
         let Some(&newest) = source.samples.keys().next_back() else {
             return;
@@ -772,33 +772,64 @@ fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64) {
                     bucket_of(before)
                 };
                 let (first, value) = ts_query::bucket_value(&source, rule, closed);
-                Some((rule.dest_key.clone(), first, value))
+                Some(BucketUpdate {
+                    dest: rule.dest_key.clone(),
+                    set: vec![(first, value)],
+                    remove: Vec::new(),
+                    reopened: None,
+                })
             })
             .collect()
     };
-    // A rule whose destination is gone, or names another source (it was
-    // replaced, by `RESTORE … REPLACE` among others), is dead: passed over,
-    // and left in the list (see `live_links`) (#593).
+    update_compactions(ctx, key, updates);
+    ctx.wait_table.notify_signal(key);
+}
+
+/// What one compaction (`dest`, by name) takes from a change to its source.
+struct BucketUpdate {
+    dest: String,
+    /// Closed buckets, by their first timestamp, and their values.
+    set: Vec<(u64, f64)>,
+    /// Buckets with no samples left.
+    remove: Vec<u64>,
+    /// The first timestamp of the source's open bucket, when an earlier
+    /// bucket became the open one: it and all after it leave the compaction.
+    reopened: Option<u64>,
+}
+
+/// Write `updates` to the compactions of the series at `key`, and wake who
+/// waits in `TS.READ` on one that was given a bucket.
+///
+/// A rule whose destination is gone, or names another source (it was
+/// replaced, by `RESTORE … REPLACE` among others), is dead: passed over,
+/// and left in the list (see `live_links`) (#593).
+fn update_compactions(ctx: &Ctx, key: &[u8], updates: Vec<BucketUpdate>) {
     let name = crate::key_bytes::text_of(key);
-    for (rule_dest, bucket, value) in updates {
-        // A rule names its destination (`key_bytes::text_of`).
-        let dest_key = crate::key_bytes::bytes_of(&rule_dest);
-        let Some(dest) = series_named(ctx, &rule_dest) else {
+    for update in updates {
+        let Some(dest) = series_named(ctx, &update.dest) else {
             continue;
         };
         if dest.read().source.as_deref() != Some(&*name) {
             continue;
         }
+        let wrote = !update.set.is_empty();
         {
             let mut dest = dest.write();
-            dest.samples.insert(bucket, value);
-            if dest.last_ts.is_none_or(|last| bucket > last) {
-                dest.last_ts = Some(bucket);
+            for at in update.remove {
+                dest.samples.remove(&at);
             }
+            if let Some(from) = update.reopened {
+                dest.samples.split_off(&from);
+            }
+            dest.samples.extend(update.set);
+            dest.last_ts = dest.samples.keys().next_back().copied();
         }
-        ctx.wait_table.notify_signal(&dest_key);
+        if wrote {
+            // A rule names its destination (`key_bytes::text_of`).
+            ctx.wait_table
+                .notify_signal(&crate::key_bytes::bytes_of(&update.dest));
+        }
     }
-    ctx.wait_table.notify_signal(key);
 }
 
 // ── Main dispatcher ───────────────────────────────────────────────────────────
@@ -1211,6 +1242,19 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
 
 // ── TS.DEL ────────────────────────────────────────────────────────────────────
 
+/// `TS.DEL key from to`. The series' compactions follow, as in
+/// RedisTimeSeries (#1249): each closed bucket samples were deleted from is
+/// aggregated again from those it has left, or removed when it has none. If
+/// the newest samples went, the bucket that holds the newest one left is
+/// open again: it leaves the compaction until it closes.
+///
+/// A bucket that reaches back past the retention cannot be aggregated again,
+/// its older samples being gone: a command that deletes from one, or would
+/// open one again, is refused. RedisTimeSeries refuses the first; the second
+/// it can do while it still holds the samples past the retention, which are
+/// not kept here. A record of a version that did not refuse it (from the
+/// AOF, a master, or the source of a slot migration) is applied, and leaves
+/// such a bucket as it is, as that version did.
 fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
     if cmd.len() != 4 {
@@ -1234,31 +1278,117 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
         None => return Some(resp_error("ERR invalid to-timestamp")),
     };
 
-    let db = &ctx.store[*ctx.selected_db];
-    let shard = store::get_shard(db, &key);
-    let map = read_lock!(shard);
-
-    match map.get(key.as_slice()) {
-        Some(ValueRef::TimeSeries(inner)) => {
-            let mut ts = inner.write();
-            // BTreeMap has no retain-with-range, so we collect keys to remove first
-            // Teaching: this is O(N) over the range — unavoidable for correctness
-            let to_remove: Vec<u64> = ts.samples.range(from..=to).map(|(&k, _)| k).collect();
-            let count = to_remove.len() as i64;
-            for k in to_remove {
-                ts.samples.remove(&k);
-            }
-            // Rebuild last_ts if it was in the deleted range
-            if ts.last_ts.map(|lt| lt >= from && lt <= to).unwrap_or(false) {
-                ts.last_ts = ts.samples.keys().next_back().copied();
-            }
-            Some(resp_integer(count))
-        }
-        Some(_) => Some(resp_error(
-            "WRONGTYPE Operation against a key holding the wrong kind of value",
-        )),
-        None => Some(resp_error("TSDB: the key does not exist")),
+    let series = match ts_query::series_at(ctx, &key) {
+        Ok(Some(series)) => series,
+        Ok(None) => return Some(resp_error("TSDB: the key does not exist")),
+        Err(e) => return Some(e),
+    };
+    // `BTreeMap::range` panics on a range that ends before it starts.
+    if from > to {
+        return Some(resp_integer(0));
     }
+    let live = live_links(ctx, &key, &series).1;
+
+    let mut ts = series.write();
+    // The source of a slot migration has applied the command already.
+    let may_refuse = strict_options(ctx) && !ctx.bypass_cluster_check;
+    // What the retention keeps starts here: `TsInner::add_sample_as` trims
+    // the sample at `last - retention` too.
+    let window = match (ts.retention, ts.last_ts) {
+        (retention, Some(last)) if retention > 0 && last >= retention => last - retention + 1,
+        _ => 0,
+    };
+    // Nor before what was trimmed, when the window has moved back since. Not
+    // for a command applied elsewhere already: what was trimmed there may
+    // not be known to be the same, and it is to do here what it did there.
+    let kept_from = if may_refuse {
+        window.max(ts.trimmed_to)
+    } else {
+        window
+    };
+    let past_retention = |start: i128| start.max(0) < kept_from as i128;
+    let newest_goes = ts.last_ts.is_some_and(|last| last >= from && last <= to);
+    // The newest sample there will be, if the newest there is goes.
+    let next_newest = if newest_goes {
+        ts.samples.range(..from).next_back().map(|(&at, _)| at)
+    } else {
+        None
+    };
+    if may_refuse
+        && ts
+            .rules
+            .iter()
+            .filter(|rule| rule.bucket_duration > 0 && live.contains(&rule.dest_key))
+            .any(|rule| {
+                let bucket_of =
+                    |t: u64| ts_query::bucket_start(t, rule.align_timestamp, rule.bucket_duration);
+                past_retention(bucket_of(from))
+                    || next_newest.is_some_and(|at| past_retention(bucket_of(at)))
+            })
+    {
+        return Some(resp_error(
+            "TSDB: When a series has compactions, deleting samples or compaction buckets \
+             beyond the series retention period is not possible",
+        ));
+    }
+
+    // BTreeMap has no retain-with-range, so we collect keys to remove first
+    // Teaching: this is O(N) over the range — unavoidable for correctness
+    let removed: Vec<u64> = ts.samples.range(from..=to).map(|(&k, _)| k).collect();
+    for k in &removed {
+        ts.samples.remove(k);
+    }
+    // Rebuild last_ts if it was in the deleted range
+    if newest_goes {
+        ts.last_ts = ts.samples.keys().next_back().copied();
+    }
+
+    let mut updates: Vec<BucketUpdate> = Vec::new();
+    if !removed.is_empty() {
+        let newest = ts.samples.keys().next_back().copied();
+        for rule in &ts.rules {
+            if rule.bucket_duration == 0 || !live.contains(&rule.dest_key) {
+                continue;
+            }
+            let bucket_of =
+                |t: u64| ts_query::bucket_start(t, rule.align_timestamp, rule.bucket_duration);
+            let open = newest.map(bucket_of);
+            let mut update = BucketUpdate {
+                dest: rule.dest_key.clone(),
+                set: Vec::new(),
+                remove: Vec::new(),
+                reopened: open.filter(|_| newest_goes).map(|start| {
+                    let start = if past_retention(start) {
+                        // Left as it is: the ones after it go.
+                        start + rule.bucket_duration as i128
+                    } else {
+                        start
+                    };
+                    start.clamp(0, u64::MAX as i128) as u64
+                }),
+            };
+            let mut before = None;
+            for start in removed.iter().map(|&t| bucket_of(t)) {
+                if before == Some(start) {
+                    continue;
+                }
+                before = Some(start);
+                if past_retention(start) {
+                    continue;
+                }
+                let (first, last) = ts_query::bucket_bounds(start, rule.bucket_duration);
+                if ts.samples.range(first..=last).next().is_none() {
+                    update.remove.push(first);
+                } else if open.is_some_and(|open| start < open) {
+                    update.set.push(ts_query::bucket_value(&ts, rule, start));
+                }
+            }
+            updates.push(update);
+        }
+    }
+    drop(ts);
+    update_compactions(ctx, &key, updates);
+    Some(resp_integer(removed.len() as i64))
 }
 
 // ── TS.GET ────────────────────────────────────────────────────────────────────

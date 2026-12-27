@@ -7043,6 +7043,53 @@ mod ts_option_replay_tests {
         assert_eq!(series("b").samples.get(&0), Some(&1.0));
     }
 
+    /// `TS.DEL` as 1.3.1 logged it, where this version refuses it: the
+    /// samples go, a bucket that starts before what the retention keeps
+    /// stays as it is, and those after the newest sample left go (#1249).
+    #[test]
+    fn a_ts_del_past_the_retention_replays() {
+        let mut records = vec![
+            vec!["TS.CREATE", "s", "RETENTION", "15"],
+            vec!["TS.CREATE", "d"],
+            vec!["TS.CREATERULE", "s", "d", "AGGREGATION", "sum", "10"],
+            vec!["TS.ADD", "s", "12", "4"],
+            vec!["TS.ADD", "s", "15", "6"],
+            vec!["TS.ADD", "s", "17", "1"],
+            vec!["TS.ADD", "s", "18", "2"],
+            vec!["TS.ADD", "s", "23", "7"],
+            vec!["TS.ADD", "s", "31", "8"],
+        ];
+        let samples = |records: &[Vec<&str>], key: &str| {
+            let store = replayed(records);
+            let shard = crate::store::get_shard(&store[0], key);
+            let map = shard.read();
+            match map.get(key.as_bytes()) {
+                Some(ValueRef::TimeSeries(inner)) => inner
+                    .read()
+                    .samples
+                    .iter()
+                    .map(|(t, v)| (*t, *v))
+                    .collect::<Vec<_>>(),
+                _ => panic!("{key} is not a series"),
+            }
+        };
+        assert_eq!(samples(&records, "d"), [(10, 13.0), (20, 7.0)]);
+        records.push(vec!["TS.DEL", "s", "17", "17"]);
+        assert_eq!(samples(&records, "s"), [(18, 2.0), (23, 7.0), (31, 8.0)]);
+        assert_eq!(samples(&records, "d"), [(10, 13.0), (20, 7.0)]);
+        records.push(vec!["TS.DEL", "s", "23", "31"]);
+        assert_eq!(samples(&records, "s"), [(18, 2.0)]);
+        assert_eq!(samples(&records, "d"), [(10, 13.0)]);
+
+        // With the window back before the bucket, the command did change the
+        // compaction where it ran: here too, whatever was trimmed here.
+        records.truncate(9);
+        records.push(vec!["TS.DEL", "s", "31", "31"]);
+        assert_eq!(samples(&records, "d"), [(10, 13.0)]);
+        records.push(vec!["TS.DEL", "s", "17", "17"]);
+        assert_eq!(samples(&records, "d"), [(10, 2.0)]);
+    }
+
     #[test]
     fn options_replay_as_they_ran() {
         let (store, index) = replayed_with_index(&[
