@@ -3345,6 +3345,12 @@ fn for_each_changed_key(
             changed(key);
         }
     };
+    // The compactions a sample was written to or deleted from as well.
+    if name.starts_with("TS.") {
+        for compaction in crate::commands::ts::ts_compacted() {
+            tell(&compaction);
+        }
+    }
     if keys.iter().nth(1).is_none() {
         tell(ctx.cmd[first]);
         return true;

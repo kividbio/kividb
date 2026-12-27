@@ -737,7 +737,7 @@ KiviDB implements the RedisTimeSeries command surface. Time series are stored na
 |---------|--------|-------------|
 | `TS.CREATE` | `TS.CREATE key [RETENTION ms] [ENCODING COMPRESSED\|UNCOMPRESSED] [CHUNK_SIZE size] [DUPLICATE_POLICY BLOCK\|FIRST\|LAST\|MIN\|MAX\|SUM] [IGNORE maxTimeDiff maxValDiff] [LABELS label value ...]` | Create a new time series. ENCODING is accepted but ignored — storage is always BTreeMap. `CHUNK_SIZE` is a multiple of 8 from 48 to 1048576; it is reported by `TS.INFO`. Without `DUPLICATE_POLICY`, a series (made here or by `TS.ADD`) takes `ts-duplicate-policy`: `last` unless set; RedisTimeSeries's default is `block`. `IGNORE` suppresses duplicate/near-duplicate samples within the given time and value thresholds. See [Time series options](#time-series-options) |
 | `TS.ALTER` | `TS.ALTER key [RETENTION ms] [CHUNK_SIZE size] [DUPLICATE_POLICY policy] [IGNORE maxTimeDiff maxValDiff] [LABELS label value ...]` | Update retention, chunk size, duplicate policy, ignore thresholds, or labels; what is given is set, `RETENTION 0` and `LABELS` with no pairs too. Updating labels atomically rebuilds the label index |
-| `TS.DEL` | `TS.DEL key fromTimestamp toTimestamp` | Delete all samples in the inclusive timestamp range. Returns the count of deleted samples. The compactions of the series (`TS.CREATERULE`) follow: a bucket is aggregated again from the samples it has left, or removed when it has none. Refused when that needs samples the series' `RETENTION` has trimmed: for a bucket that starts before what the retention keeps, or when deleting the newest samples would open such a bucket again |
+| `TS.DEL` | `TS.DEL key fromTimestamp toTimestamp` | Delete all samples in the inclusive timestamp range. Returns the count of deleted samples. The compactions of the series (`TS.CREATERULE`) follow: a bucket is aggregated again from the samples it has left, or removed when it has none. Refused when a bucket it deletes from starts before what the series' `RETENTION` keeps, or when aggregating one again needs samples that were trimmed |
 
 ### Adding samples
 
@@ -778,7 +778,7 @@ KiviDB implements the RedisTimeSeries command surface. Time series are stored na
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `TS.CREATERULE` | `TS.CREATERULE sourceKey destKey AGGREGATION agg bucketDuration [alignTimestamp]` | Create a compaction rule from source to destination. A bucket is written to the destination once it has closed (when the first sample of a later bucket arrives), and again if a sample is added to it after; the bucket still open is reported only with `LATEST`, as in RedisTimeSeries. A destination has one source |
+| `TS.CREATERULE` | `TS.CREATERULE sourceKey destKey AGGREGATION agg bucketDuration [alignTimestamp]` | Create a compaction rule from source to destination. A bucket is written to the destination once it has closed (when the first sample of a later bucket arrives), and again if a sample is added to it after; the bucket still open is reported only with `LATEST`, as in RedisTimeSeries. A destination has one source. A source holds the samples of every bucket that reaches into its `RETENTION`, and of the open one, so a retention shorter than the bucket takes the memory of a whole bucket; readers see what the retention keeps. They are let go of with the last rule (`TS.DELETERULE`): delete the rule before the destination |
 | `TS.DELETERULE` | `TS.DELETERULE sourceKey destKey` | Delete a compaction rule |
 
 ### Supported aggregation functions

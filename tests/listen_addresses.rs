@@ -632,7 +632,13 @@ fn replica_announce_ip_set_at_run_time_is_sent_on_reconnect() {
                 r.cmd(&["CONFIG", "GET", "replica-announce-ip"]),
                 format!("replica-announce-ip\n{value}")
             );
-            assert_eq!(r.cmd(&["CLIENT", "KILL", "TYPE", "master"]), ":1");
+            // The master lists the replica once it has sent it what it needs;
+            // the replica has the link among its clients a little later.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while r.cmd(&["CLIENT", "KILL", "TYPE", "master"]) != ":1" {
+                assert!(Instant::now() < deadline, "{io}: no link to the master");
+                std::thread::sleep(Duration::from_millis(20));
+            }
             replication_info(&mut m, io, listed_as(ip));
             let role = m.cmd(&["ROLE"]);
             assert!(

@@ -1800,11 +1800,13 @@ impl Captured {
     /// it marked (`marked_there`: a `RESTORE ... REPLACE` keeps the mark of
     /// the key it replaces); a `DEL` for one that is not there, if the
     /// destination may hold a copy of it; nothing for a key the destination
-    /// never had.
+    /// never had. `with_rules`: a time series whose compaction rules are
+    /// sent too ([`compaction_rules`]).
     fn into_restore(
         self,
         commands: &mut Vec<Vec<Vec<u8>>>,
         marked_there: &mut HashSet<Box<[u8]>>,
+        with_rules: bool,
     ) -> std::io::Result<()> {
         let key = self.key.as_bytes();
         let bless = |sub: &[u8]| {
@@ -1817,7 +1819,7 @@ impl Captured {
         };
         match &self.value {
             Some(value) => {
-                commands.push(restore_command(key, value, self.expires_at)?);
+                commands.push(restore_command(key, value, self.expires_at, with_rules)?);
                 if self.blessed {
                     commands.push(bless(b"SET"));
                     marked_there.insert(Box::from(key));
@@ -1839,12 +1841,19 @@ fn restore_command(
     key: &[u8],
     value: &crate::types::KiviDBValue,
     expires_at: u64,
+    with_rules: bool,
 ) -> std::io::Result<Vec<Vec<u8>>> {
+    // The samples a series holds for its compactions alone go with them.
+    let payload = if with_rules {
+        crate::snapshot::dump_payload_to_move(value)?
+    } else {
+        crate::snapshot::dump_payload(value)?
+    };
     let mut restore = vec![
         b"RESTORE".to_vec(),
         key.to_vec(),
         expires_at.to_string().into_bytes(),
-        crate::snapshot::dump_payload(value)?,
+        payload,
         b"REPLACE".to_vec(),
     ];
     if expires_at != 0 {
@@ -2027,8 +2036,13 @@ impl Capture {
 
     /// What makes `key` on the destination as it was at the cut, added to
     /// `commands` ([`Captured::into_restore`]).
-    fn restore(&mut self, key: Captured, commands: &mut Vec<Vec<Vec<u8>>>) -> std::io::Result<()> {
-        key.into_restore(commands, &mut self.marked_there)
+    fn restore(
+        &mut self,
+        key: Captured,
+        commands: &mut Vec<Vec<Vec<u8>>>,
+        with_rules: bool,
+    ) -> std::io::Result<()> {
+        key.into_restore(commands, &mut self.marked_there, with_rules)
     }
 
     /// How many keys are pending.
@@ -2525,9 +2539,12 @@ fn migrate_out(env: &Env, task: &Task) -> Result<u64, String> {
         capture.round_done();
         debug_assert!(!finish || capture.done());
         let rules = compaction_rules(&round);
+        // Each is `TS.CREATERULE source ...`.
+        let sources: HashSet<&[u8]> = rules.iter().map(|rule| rule[1].as_slice()).collect();
         for key in round {
+            let with_rules = sources.contains(key.key.as_bytes());
             capture
-                .restore(key, &mut commands)
+                .restore(key, &mut commands, with_rules)
                 .map_err(|e| format!("could not serialise the slots' keys: {e}"))?;
         }
         commands.extend(rules);
@@ -5910,10 +5927,10 @@ mod tests {
         let mut commands = Vec::new();
         for key in ["a", "b"] {
             capture
-                .restore(captured(key, false, false), &mut commands)
+                .restore(captured(key, false, false), &mut commands, false)
                 .unwrap();
             capture
-                .restore(captured(key, false, true), &mut commands)
+                .restore(captured(key, false, true), &mut commands, false)
                 .unwrap();
         }
         assert_eq!(commands.len(), 4);
@@ -5921,16 +5938,16 @@ mod tests {
 
         let mut commands = Vec::new();
         capture
-            .restore(captured("m", true, false), &mut commands)
+            .restore(captured("m", true, false), &mut commands, false)
             .unwrap();
         capture
-            .restore(captured("m", true, true), &mut commands)
+            .restore(captured("m", true, true), &mut commands, false)
             .unwrap();
         capture
-            .restore(captured("m", false, true), &mut commands)
+            .restore(captured("m", false, true), &mut commands, false)
             .unwrap();
         capture
-            .restore(captured("m", false, true), &mut commands)
+            .restore(captured("m", false, true), &mut commands, false)
             .unwrap();
         assert_eq!(blesses(&commands), ["SET m", "SET m", "CLEAR m"]);
 
@@ -5942,10 +5959,10 @@ mod tests {
             .collect();
         capture.routed(&routed);
         capture
-            .restore(captured("r", false, true), &mut commands)
+            .restore(captured("r", false, true), &mut commands, false)
             .unwrap();
         capture
-            .restore(captured("r", false, true), &mut commands)
+            .restore(captured("r", false, true), &mut commands, false)
             .unwrap();
         assert_eq!(blesses(&commands), ["CLEAR r"]);
     }

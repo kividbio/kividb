@@ -7044,8 +7044,8 @@ mod ts_option_replay_tests {
     }
 
     /// `TS.DEL` as 1.3.1 logged it, where this version refuses it: the
-    /// samples go, a bucket that starts before what the retention keeps
-    /// stays as it is, and those after the newest sample left go (#1249).
+    /// samples go, and a bucket that starts before what the retention keeps
+    /// stays as it is, unless it is the open one again (#1249).
     #[test]
     fn a_ts_del_past_the_retention_replays() {
         let mut records = vec![
@@ -7075,19 +7075,24 @@ mod ts_option_replay_tests {
         };
         assert_eq!(samples(&records, "d"), [(10, 13.0), (20, 7.0)]);
         records.push(vec!["TS.DEL", "s", "17", "17"]);
-        assert_eq!(samples(&records, "s"), [(18, 2.0), (23, 7.0), (31, 8.0)]);
+        assert_eq!(
+            samples(&records, "s"),
+            [(12, 4.0), (15, 6.0), (18, 2.0), (23, 7.0), (31, 8.0)]
+        );
         assert_eq!(samples(&records, "d"), [(10, 13.0), (20, 7.0)]);
         records.push(vec!["TS.DEL", "s", "23", "31"]);
-        assert_eq!(samples(&records, "s"), [(18, 2.0)]);
-        assert_eq!(samples(&records, "d"), [(10, 13.0)]);
+        assert_eq!(samples(&records, "s"), [(12, 4.0), (15, 6.0), (18, 2.0)]);
+        assert_eq!(samples(&records, "d"), []);
+        records.push(vec!["TS.ADD", "s", "33", "1"]);
+        assert_eq!(samples(&records, "d"), [(10, 12.0)]);
 
-        // With the window back before the bucket, the command did change the
-        // compaction where it ran: here too, whatever was trimmed here.
+        // With the window back before the bucket, the command changes the
+        // compaction.
         records.truncate(9);
         records.push(vec!["TS.DEL", "s", "31", "31"]);
         assert_eq!(samples(&records, "d"), [(10, 13.0)]);
         records.push(vec!["TS.DEL", "s", "17", "17"]);
-        assert_eq!(samples(&records, "d"), [(10, 2.0)]);
+        assert_eq!(samples(&records, "d"), [(10, 12.0)]);
     }
 
     #[test]
