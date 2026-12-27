@@ -8014,9 +8014,9 @@ thread_local! {
     static WHOLE_SERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// [`dump_payload`] for a key an atomic slot migration moves: a time series
-/// goes with the samples it holds for its compactions alone
-/// (`TsInner::visible_from`), as the migration makes them again on the
+/// [`dump_payload`] for a time series an atomic slot migration moves with
+/// its compactions: it goes with the samples it holds for them alone
+/// (`TsInner::visible_from`), as the migration makes its rules again on the
 /// destination.
 pub fn dump_payload_to_move(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     struct Reset;

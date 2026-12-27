@@ -762,14 +762,18 @@ pub(crate) fn copied(ctx: &Ctx, to: &[u8], series: &Arc<RwLock<TsInner>>) {
 /// The series is then trimmed to its retention (`trim`: not for a record of
 /// 1.2.0's `TS.INCRBY`, which did not), and not before: the bucket this
 /// sample closed is aggregated from all its samples, however long ago the
-/// last of them was.
-fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64, trim: bool) {
+/// last of them was. A sample that took the place of one at its timestamp
+/// (`replaced`) closed nothing, and the bucket before the open one may have
+/// been trimmed since it closed.
+fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64, replaced: bool, trim: bool) {
+    let mut has_rules = false;
     let updates: Vec<BucketUpdate> = {
         let source = series.read();
         let Some(&newest) = source.samples.keys().next_back() else {
             return;
         };
         let visible = source.visible_from();
+        has_rules |= !source.rules.is_empty();
         source
             .rules
             .iter()
@@ -788,6 +792,8 @@ fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64, trim: bool) {
                         return None;
                     }
                     start
+                } else if replaced {
+                    return None;
                 } else {
                     // The open one: if this is its first sample, the one
                     // before it has just closed.
@@ -809,7 +815,7 @@ fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64, trim: bool) {
             .collect()
     };
     update_compactions(ctx, key, updates);
-    if trim {
+    if trim && has_rules {
         trim_by_buckets(series, ts);
     }
     ctx.wait_table.notify_signal(key);
@@ -822,10 +828,10 @@ fn after_append(ctx: &Ctx, key: &[u8], series: &Series, ts: u64, trim: bool) {
 /// retention, so it is always aggregated from all its samples. Readers are
 /// given what the retention keeps (`TsInner::visible_from`).
 fn trim_by_buckets(series: &Series, newest: u64) {
-    let from = {
+    let (first, before) = {
         let series = series.read();
         let window = series.window_start(newest);
-        if series.rules.is_empty() || window == 0 {
+        if window == 0 {
             return;
         }
         let first = series
@@ -839,28 +845,33 @@ fn trim_by_buckets(series: &Series, newest: u64) {
             })
             .min()
             .unwrap_or(window);
-        // A time-weighted average starts from the sample before its bucket.
+        let mut older = series.samples.range(..first).rev();
+        let Some(last) = older.next() else {
+            return;
+        };
+        // A time-weighted average starts from the sample before its bucket:
+        // that one is kept, alone.
         let weighted = series
             .rules
             .iter()
             .any(|rule| rule.aggregation == TsAggregation::Twa);
-        let before = weighted
-            .then(|| {
-                let mut before = series.samples.range(..first).rev();
-                before.find(|(_, value)| !value.is_nan())
-            })
-            .flatten();
-        let from = before.map_or(first, |(&at, _)| at);
-        if series
-            .samples
-            .first_key_value()
-            .is_none_or(|(&oldest, _)| oldest >= from)
-        {
-            return;
-        }
-        from
+        let before = if !weighted {
+            None
+        } else if !last.1.is_nan() {
+            if older.next().is_none() {
+                return;
+            }
+            Some(last)
+        } else {
+            older.find(|(_, value)| !value.is_nan())
+        };
+        (first, before.map(|(&at, &value)| (at, value)))
     };
-    series.write().trim_before(from);
+    let mut series = series.write();
+    series.trim_before(first);
+    if let Some((at, value)) = before {
+        series.samples.insert(at, value);
+    }
 }
 
 /// What one compaction (`dest`, by name) takes from a change to its source.
@@ -1094,6 +1105,7 @@ fn ts_add(ctx: &mut Ctx) -> Option<Vec<u8>> {
         Ok(found) => found,
         Err(e) => return Some(e),
     };
+    let mut replaced = false;
     let result = {
         let mut ts = series.write();
         // The policy the sample is added under: `ON_DUPLICATE`'s, or the
@@ -1126,6 +1138,7 @@ fn ts_add(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 ts.duplicate_policy = dp.clone();
             }
         }
+        replaced |= !ts.rules.is_empty() && ts.samples.contains_key(&timestamp);
         ts.add_sample_as(timestamp, value, &policy)
     };
     if created {
@@ -1140,7 +1153,7 @@ fn ts_add(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     match result {
         Ok(crate::types::AddResult::Added(stored_ts)) => {
-            after_append(ctx, &key, &series, stored_ts, true);
+            after_append(ctx, &key, &series, stored_ts, replaced, true);
             Some(resp_integer(stored_ts as i64))
         }
         Ok(crate::types::AddResult::Ignored(existing_ts)) => {
@@ -1210,11 +1223,15 @@ fn ts_madd(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 continue;
             }
         };
-        let added = series.write().add_sample(timestamp, value);
+        let (replaced, added) = {
+            let mut ts = series.write();
+            let replaced = !ts.rules.is_empty() && ts.samples.contains_key(&timestamp);
+            (replaced, ts.add_sample(timestamp, value))
+        };
         results.push(match added {
             Ok(crate::types::AddResult::Added(stored_ts)) => {
                 added_any = true;
-                after_append(ctx, key, &series, stored_ts, true);
+                after_append(ctx, key, &series, stored_ts, replaced, true);
                 resp_integer(stored_ts as i64)
             }
             Ok(crate::types::AddResult::Ignored(existing_ts)) => {
@@ -1276,6 +1293,7 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
         Ok(found) => found,
         Err(e) => return Some(e),
     };
+    let mut replaced = false;
     let added = {
         let mut ts = series.write();
         if created {
@@ -1288,6 +1306,7 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
                 "TSDB: timestamp must be equal to or higher than the maximum existing timestamp",
             ));
         }
+        replaced |= ts.last_ts == Some(timestamp);
         let last_val = ts
             .last_ts
             .and_then(|lt| ts.samples.get(&lt))
@@ -1318,7 +1337,7 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
         Ok(
             crate::types::AddResult::Added(stored_ts) | crate::types::AddResult::Ignored(stored_ts),
         ) => {
-            after_append(ctx, &key, &series, stored_ts, trim);
+            after_append(ctx, &key, &series, stored_ts, replaced, trim);
             Some(resp_integer(stored_ts as i64))
         }
         Err(e) => Some(resp_error(e)),
@@ -1340,7 +1359,8 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
 /// has moved back since, or samples trimmed before the series had the rule.
 /// A record of a version that did not refuse it (from the AOF, a master, or
 /// the source of a slot migration) is applied, and leaves a bucket that
-/// starts before what the retention keeps as it is, as that version did.
+/// starts before what the retention keeps as it is, as that version did,
+/// unless it is the open one now.
 fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
     if cmd.len() != 4 {

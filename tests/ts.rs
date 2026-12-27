@@ -1610,7 +1610,9 @@ fn test_ts_del_that_needs_a_trimmed_sample_is_refused() {
 
 /// A compaction's bucket has all the samples of its bucket, whatever the
 /// series' retention: shorter than the bucket, or than the time the series
-/// was quiet for. Every expected value here is what Redis 8.12.2 answers.
+/// was quiet for. Every expected value here is what Redis 8.12.2 answers,
+/// but for the late sample: Redis aggregates that bucket from the samples
+/// its retention keeps.
 #[test]
 fn test_ts_compaction_buckets_are_whole_with_any_retention() {
     let port = start_server();
@@ -1656,6 +1658,63 @@ fn test_ts_compaction_buckets_are_whole_with_any_retention() {
         samples_of(&mut c, "sum", &[]),
         own(&[(0, "109"), (10, "10"), (20, "13")])
     );
+}
+
+/// A write that replaces the only sample of the open bucket closes nothing:
+/// the closed buckets, some of whose samples are trimmed, keep their values.
+#[test]
+fn test_ts_replacing_the_open_sample_leaves_closed_buckets() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    let own = |rows: &[(i64, &str)]| -> Vec<(i64, String)> {
+        rows.iter().map(|(t, v)| (*t, v.to_string())).collect()
+    };
+    for write in [
+        vec!["TS.ADD", "raw", "77", "9"],
+        vec!["TS.MADD", "raw", "77", "9"],
+        vec!["TS.INCRBY", "raw", "1", "TIMESTAMP", "77"],
+    ] {
+        c.cmds(&["FLUSHALL"]);
+        c.cmds(&["TS.CREATE", "raw", "RETENTION", "1"]);
+        for (dest, agg, bucket) in [("a", "sum", "10"), ("b", "sum", "25"), ("w", "twa", "10")] {
+            c.cmds(&["TS.CREATE", dest]);
+            c.cmds(&["TS.CREATERULE", "raw", dest, "AGGREGATION", agg, bucket]);
+        }
+        for (at, value) in [("60", "1"), ("72", "2"), ("77", "3"), ("81", "4")] {
+            c.cmds(&["TS.ADD", "raw", at, value]);
+        }
+        assert_eq!(samples_of(&mut c, "a", &[]), own(&[(60, "1"), (70, "5")]));
+        assert_eq!(samples_of(&mut c, "b", &[]), own(&[(50, "3")]));
+        let weighted = samples_of(&mut c, "w", &[]);
+        let mut again = write.clone();
+        for arg in &mut again {
+            if *arg == "77" {
+                *arg = "81";
+            }
+        }
+        assert!(!c.cmds(&again).is_error(), "{again:?}");
+        assert_eq!(samples_of(&mut c, "a", &[]), own(&[(60, "1"), (70, "5")]));
+        assert_eq!(samples_of(&mut c, "b", &[]), own(&[(50, "3")]), "{again:?}");
+        assert_eq!(samples_of(&mut c, "w", &[]), weighted, "{again:?}");
+    }
+}
+
+/// A `twa` rule needs the sample before its bucket, and no more of what is
+/// past the retention: not the `nan` samples after it.
+#[test]
+fn test_ts_twa_holds_one_sample_before_its_bucket() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    c.cmds(&["TS.CREATE", "raw", "RETENTION", "20"]);
+    c.cmds(&["TS.CREATE", "w"]);
+    c.cmds(&["TS.CREATERULE", "raw", "w", "AGGREGATION", "twa", "10"]);
+    c.cmds(&["TS.ADD", "raw", "1", "5"]);
+    for at in 2..2000 {
+        c.cmds(&["TS.ADD", "raw", &at.to_string(), "nan"]);
+    }
+    // 16 bytes a sample here: at most the retention, a bucket and one.
+    let held: i64 = info_field(&mut c, "raw", "memoryUsage").parse().unwrap();
+    assert!(held <= 31 * 16, "{held} bytes");
 }
 
 /// The samples a series holds past its retention for its compactions are

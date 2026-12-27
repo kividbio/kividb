@@ -778,7 +778,7 @@ KiviDB implements the RedisTimeSeries command surface. Time series are stored na
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `TS.CREATERULE` | `TS.CREATERULE sourceKey destKey AGGREGATION agg bucketDuration [alignTimestamp]` | Create a compaction rule from source to destination. A bucket is written to the destination once it has closed (when the first sample of a later bucket arrives), and again if a sample is added to it after; the bucket still open is reported only with `LATEST`, as in RedisTimeSeries. A destination has one source |
+| `TS.CREATERULE` | `TS.CREATERULE sourceKey destKey AGGREGATION agg bucketDuration [alignTimestamp]` | Create a compaction rule from source to destination. A bucket is written to the destination once it has closed (when the first sample of a later bucket arrives), and again if a sample is added to it after; the bucket still open is reported only with `LATEST`, as in RedisTimeSeries. A destination has one source. A source holds the samples of every bucket that reaches into its `RETENTION`, and of the open one, so a retention shorter than the bucket takes the memory of a whole bucket; readers see what the retention keeps. They are let go of with the last rule (`TS.DELETERULE`): delete the rule before the destination |
 | `TS.DELETERULE` | `TS.DELETERULE sourceKey destKey` | Delete a compaction rule |
 
 ### Supported aggregation functions

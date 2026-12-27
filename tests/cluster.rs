@@ -6534,6 +6534,29 @@ fn atomic_slot_migration_moves_time_series_with_their_rules() {
     let raw_before = s.cmd(&["TS.RANGE", &k("raw"), "-", "+"]);
     let avg_before = s.cmd(&["TS.RANGE", &k("avg"), "-", "+"]);
     assert_eq!(avg_before.array().len(), 1, "{avg_before:?}");
+    // Two that hold samples past their retention for a compaction: one
+    // moves with it, the other's is gone.
+    for (raw, sum) in [("short", "ssum"), ("dead", "dsum")] {
+        assert!(
+            s.cmd(&["TS.CREATE", &k(raw), "RETENTION", "3"]).is_ok()
+                && s.cmd(&["TS.CREATE", &k(sum)]).is_ok()
+        );
+        let rule = [
+            "TS.CREATERULE",
+            &k(raw),
+            &k(sum),
+            "AGGREGATION",
+            "sum",
+            "10",
+        ];
+        assert!(s.cmd(&rule).is_ok());
+        for (at, value) in [("12", "4"), ("15", "6"), ("19", "1")] {
+            s.cmd(&["TS.ADD", &k(raw), at, value]);
+        }
+        let seen = s.cmd(&["TS.RANGE", &k(raw), "-", "+"]);
+        assert_eq!(seen.array().len(), 1, "{seen:?}");
+    }
+    assert_eq!(s.cmd(&["DEL", &k("dsum")]).int(), 1);
 
     let task_id = dst
         .conn()
@@ -6545,6 +6568,14 @@ fn atomic_slot_migration_moves_time_series_with_their_rules() {
     let mut d = dst.conn();
     assert_eq!(d.cmd(&["TS.RANGE", &k("raw"), "-", "+"]), raw_before);
     assert_eq!(d.cmd(&["TS.RANGE", &k("avg"), "-", "+"]), avg_before);
+    for raw in ["short", "dead"] {
+        let seen = d.cmd(&["TS.RANGE", &k(raw), "-", "+"]);
+        assert_eq!(seen.array().len(), 1, "{raw}: {seen:?}");
+    }
+    // Closed here, with the samples from there.
+    d.cmd(&["TS.ADD", &k("short"), "27", "5"]);
+    let sum = d.cmd(&["TS.GET", &k("ssum")]);
+    assert_eq!(sum.array()[1].text(), "11", "{sum:?}");
     let info = d.cmd(&["TS.INFO", &k("raw")]);
     assert_eq!(task_field(&info, "retentionTime").text(), "100000");
     assert_eq!(task_field(&info, "chunkSize").text(), "256");
