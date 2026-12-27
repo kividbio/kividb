@@ -1323,6 +1323,243 @@ fn test_ts_compaction_writes_closed_buckets_and_latest_adds_the_open_one() {
     assert_eq!(source_key(&mut c, "ob:dst"), None);
 }
 
+/// The series `key` as `TS.RANGE` gives it, `extra` added to the command.
+fn samples_of(c: &mut Conn, key: &str, extra: &[&str]) -> Vec<(i64, String)> {
+    let mut args = vec!["TS.RANGE", key, "-", "+"];
+    args.extend_from_slice(extra);
+    c.cmds(&args)
+        .as_array()
+        .iter()
+        .map(|row| {
+            let row = row.as_array();
+            (row[0].as_int(), row[1].as_str().to_string())
+        })
+        .collect()
+}
+
+/// `raw` with a `sum` compaction `sum` and a `count` one `count`, of 10 ms,
+/// and seven samples in four buckets, the last one open.
+fn compacted(c: &mut Conn, options: &[&str]) {
+    c.cmds(&["FLUSHALL"]);
+    let mut create = vec!["TS.CREATE", "raw"];
+    create.extend_from_slice(options);
+    assert!(c.cmds(&create).is_ok());
+    for agg in ["sum", "count"] {
+        c.cmds(&["TS.CREATE", agg]);
+        assert!(
+            c.cmds(&["TS.CREATERULE", "raw", agg, "AGGREGATION", agg, "10"])
+                .is_ok()
+        );
+    }
+    for (at, value) in [
+        ("1", "100"),
+        ("5", "9"),
+        ("12", "4"),
+        ("15", "6"),
+        ("23", "7"),
+        ("27", "1"),
+        ("34", "8"),
+    ] {
+        c.cmds(&["TS.ADD", "raw", at, value]);
+    }
+}
+
+/// `TS.DEL` brings the compactions up to date (#1249). Every expected value
+/// here is what Redis 8.12.2 answers.
+#[test]
+fn test_ts_del_updates_compactions() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    let own = |rows: &[(i64, &str)]| -> Vec<(i64, String)> {
+        rows.iter().map(|(t, v)| (*t, v.to_string())).collect()
+    };
+
+    // from, to, deleted, then `sum`, `count` and `sum` with `LATEST`.
+    type Rows = &'static [(i64, &'static str)];
+    let cases: &[(&str, &str, i64, Rows, Rows, Rows)] = &[
+        // Part of a closed bucket.
+        (
+            "1",
+            "1",
+            1,
+            &[(0, "9"), (10, "10"), (20, "8")],
+            &[(0, "1"), (10, "2"), (20, "2")],
+            &[(0, "9"), (10, "10"), (20, "8"), (30, "8")],
+        ),
+        // All of one.
+        (
+            "12",
+            "15",
+            2,
+            &[(0, "109"), (20, "8")],
+            &[(0, "2"), (20, "2")],
+            &[(0, "109"), (20, "8"), (30, "8")],
+        ),
+        // Several, with samples left in the first and the last.
+        (
+            "5",
+            "23",
+            4,
+            &[(0, "100"), (20, "1")],
+            &[(0, "1"), (20, "1")],
+            &[(0, "100"), (20, "1"), (30, "8")],
+        ),
+        // The open bucket: the one before it is open again.
+        (
+            "34",
+            "34",
+            1,
+            &[(0, "109"), (10, "10")],
+            &[(0, "2"), (10, "2")],
+            &[(0, "109"), (10, "10"), (20, "8")],
+        ),
+        // Into a closed bucket, which is open again with what it has left.
+        (
+            "27",
+            "40",
+            2,
+            &[(0, "109"), (10, "10")],
+            &[(0, "2"), (10, "2")],
+            &[(0, "109"), (10, "10"), (20, "7")],
+        ),
+        ("0", "100", 7, &[], &[], &[]),
+        // Nothing there, and a range that ends before it starts.
+        (
+            "16",
+            "20",
+            0,
+            &[(0, "109"), (10, "10"), (20, "8")],
+            &[(0, "2"), (10, "2"), (20, "2")],
+            &[(0, "109"), (10, "10"), (20, "8"), (30, "8")],
+        ),
+        (
+            "20",
+            "10",
+            0,
+            &[(0, "109"), (10, "10"), (20, "8")],
+            &[(0, "2"), (10, "2"), (20, "2")],
+            &[(0, "109"), (10, "10"), (20, "8"), (30, "8")],
+        ),
+    ];
+    for (from, to, deleted, sum, count, latest) in cases {
+        compacted(&mut c, &[]);
+        let what = format!("TS.DEL raw {from} {to}");
+        assert_eq!(
+            c.cmds(&["TS.DEL", "raw", from, to]).as_int(),
+            *deleted,
+            "{what}"
+        );
+        assert_eq!(samples_of(&mut c, "sum", &[]), own(sum), "{what}");
+        assert_eq!(samples_of(&mut c, "count", &[]), own(count), "{what}");
+        assert_eq!(
+            samples_of(&mut c, "sum", &["LATEST"]),
+            own(latest),
+            "{what}"
+        );
+        // The newest bucket the compaction has left.
+        let newest = c.cmds(&["TS.GET", "sum"]);
+        assert_eq!(
+            newest.as_array().first().map(|at| at.as_int()),
+            sum.last().map(|row| row.0),
+            "{what}"
+        );
+    }
+
+    // A bucket open again is written once it closes, with what it holds then.
+    compacted(&mut c, &[]);
+    c.cmds(&["TS.DEL", "raw", "27", "40"]);
+    c.cmds(&["TS.ADD", "raw", "28", "5"]);
+    c.cmds(&["TS.ADD", "raw", "41", "5"]);
+    assert_eq!(
+        samples_of(&mut c, "sum", &[]),
+        own(&[(0, "109"), (10, "10"), (20, "12")])
+    );
+}
+
+/// A bucket that reaches back past the retention has lost samples its
+/// compaction counts, and is not aggregated again: `TS.DEL` there is
+/// refused, as by Redis 8.12.2, and changes nothing (#1249).
+#[test]
+fn test_ts_del_past_the_retention_of_a_compacted_series_is_refused() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    let whole = [(0, "109"), (10, "10"), (20, "8")].map(|(t, v)| (t, v.to_string()));
+
+    compacted(&mut c, &["RETENTION", "15"]);
+    let reply = c.cmds(&["TS.DEL", "raw", "12", "15"]);
+    assert!(reply.is_error(), "{reply:?}");
+    assert_eq!(samples_of(&mut c, "sum", &[]), whole);
+    assert_eq!(c.cmds(&["TS.DEL", "raw", "23", "23"]).as_int(), 1);
+    assert_eq!(
+        samples_of(&mut c, "sum", &[]),
+        [(0, "109"), (10, "10"), (20, "1")].map(|(t, v)| (t, v.to_string()))
+    );
+
+    // The sample is kept, and the start of its bucket is not.
+    compacted(&mut c, &[]);
+    assert!(c.cmds(&["TS.ALTER", "raw", "RETENTION", "9"]).is_ok());
+    let raw = samples_of(&mut c, "raw", &[]);
+    assert!(c.cmds(&["TS.DEL", "raw", "27", "27"]).is_error());
+    assert_eq!(samples_of(&mut c, "raw", &[]), raw);
+    assert_eq!(samples_of(&mut c, "sum", &[]), whole);
+
+    // Without a compaction there is nothing to refuse for.
+    for dest in ["sum", "count"] {
+        assert!(c.cmds(&["TS.DELETERULE", "raw", dest]).is_ok());
+    }
+    assert!(!c.cmds(&["TS.DEL", "raw", "0", "27"]).is_error());
+    assert_eq!(samples_of(&mut c, "raw", &[]), [(34, "8".to_string())]);
+}
+
+/// `TS.DEL` and `TS.ADD` on one series from several clients: afterwards each
+/// closed bucket of the compaction holds what the series holds.
+#[test]
+fn test_ts_del_and_add_together_leave_the_compaction_right() {
+    let port = start_server();
+    let mut c = Conn::connect(port);
+    c.cmds(&["TS.CREATE", "raw", "DUPLICATE_POLICY", "LAST"]);
+    c.cmds(&["TS.CREATE", "count"]);
+    c.cmds(&[
+        "TS.CREATERULE",
+        "raw",
+        "count",
+        "AGGREGATION",
+        "count",
+        "10",
+    ]);
+    // The open bucket, so that every other one is closed.
+    c.cmds(&["TS.ADD", "raw", "1000", "1"]);
+    let clients: Vec<_> = (0..4u64)
+        .map(|client| {
+            std::thread::spawn(move || {
+                let mut c = Conn::connect(port);
+                for n in 0..1500u64 {
+                    let at = ((n * 7 + client * 3) % 30).to_string();
+                    if client % 2 == 0 {
+                        c.cmds(&["TS.ADD", "raw", &at, "1"]);
+                    } else {
+                        c.cmds(&["TS.DEL", "raw", &at, &at]);
+                    }
+                }
+            })
+        })
+        .collect();
+    for client in clients {
+        client.join().unwrap();
+    }
+    let mut expected: std::collections::BTreeMap<i64, i64> = Default::default();
+    for (at, _) in samples_of(&mut c, "raw", &[]) {
+        if at < 1000 {
+            *expected.entry(at / 10 * 10).or_default() += 1;
+        }
+    }
+    let expected: Vec<(i64, String)> = expected
+        .into_iter()
+        .map(|(at, n)| (at, n.to_string()))
+        .collect();
+    assert_eq!(samples_of(&mut c, "count", &[]), expected);
+}
+
 /// TS.CREATERULE duplicate rule rejected
 #[test]
 fn test_ts_createrule_duplicate() {
