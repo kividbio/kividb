@@ -5841,13 +5841,21 @@ fn wait_counts_a_replica_without_aof_ack_after_write_once_it_has_applied_the_wri
             assert!(m.cmd(&["SET", &format!("k{i}"), "v"]).ok());
             assert_eq!(m.cmd(&["WAIT", "1", "10000"]).i(), 1, "{io}: write {i}");
         }
-        // The replica's AOF writer was held all the while.
-        let held = std::fs::read_dir(&replica.dir).unwrap().flatten().any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("failpoint.aof-write.")
+        // The acknowledgements do not wait for the replica's AOF writer, so it
+        // may not have come to the failpoint yet. It is held there from then on.
+        wait_until("the replica's AOF writer to be held", || {
+            std::fs::read_dir(&replica.dir).unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("failpoint.aof-write.")
+            })
         });
-        assert!(held, "{io}: the replica's AOF writer was never held");
+        assert!(m.cmd(&["SET", "held", "v"]).ok());
+        assert_eq!(
+            m.cmd(&["WAIT", "1", "10000"]).i(),
+            1,
+            "{io}: not acknowledged with the AOF writer held"
+        );
         holder.release();
     }
 }

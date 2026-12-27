@@ -7,6 +7,120 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A GitHub Action, in this repository.** `uses: kividbio/kividb@<ref>` starts
+  KiviDB in a Docker container on a Linux runner and waits until it answers, for
+  testing against KiviDB in CI (port 6379 by default). At a release tag it starts that
+  release; from a branch, the latest release. The inputs (`version`, `variant`, `port`,
+  `args`) are in `action.yml`.
+- **Redis 8.12's RDB files, full syncs and `DUMP` payloads are read whole.**
+  A roaring bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring`
+  is `yes`) loads as a string holding the same bits, so `GETBIT`,
+  `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer on it as Redis 8.12
+  answers; `TYPE` says `string`, as KiviDB keeps every bitmap as a string.
+  One longer than 512 MiB, the longest string KiviDB holds, is refused,
+  naming the key, before anything is allocated. A hash made from a
+  template (`HIMPORT`, `hash-min-template-entries`) loads as a plain hash,
+  an array (`ARSET`) as an array with its next insert position, and a key
+  blessed `NO-EVICT` with its mark (`BLESS`). A roaring bitmap takes its whole length here, and a
+  template hash its own copy of the field names: a `RESTORE` of a bitmap is
+  held to `maxmemory` by its length, and a file or full sync whose bitmaps
+  and template hashes come to more than `maxmemory` (without it, the
+  machine's memory) is refused, naming the key. A replica of a Redis 8.12
+  master applies `BITCONVERT` and `BITROAROP`, the internal commands Redis
+  8.12 sends for bitmap writes. Data of an RDB version before Redis 8.12's
+  types is refused when it holds one. A cut or altered bitmap, template or
+  array is refused with an error and no key made. Part of
+  [#1108](https://github.com/kividbio/kividb/issues/1108).
+- **Sorted sets: `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` (Redis 8.12).**
+  `ZMOVE source destination MIN|MAX|BYSCORE ...` moves the lowest or
+  highest members, or those in a score range, from one sorted set to
+  another in one step; `ZMOVEMEMBER` moves named members, with `NX` and
+  `XX` looking at the destination; `BZMOVE` waits for a member. Replies,
+  errors, keyspace events (`zpopmin`/`zpopmax`/`zrem` on the source, `del`
+  when it is emptied, `zadd` on the destination), `WATCH`, `MULTI` and
+  blocking order (first blocked, first served, across `BZPOPMIN` and
+  `BZMOVE`) are those of Redis 8.12. A member is added to the destination
+  before it leaves the source, and a destination of another type fails the
+  command before anything moves. A replica and the AOF get `ZMOVE` and
+  `ZMOVEMEMBER` as sent, and `BZMOVE` as the `ZMOVE` that served it,
+  without the timeout; a command that moved nothing is not sent. ACL checks
+  the source for read and write and the destination for write, by key and
+  not by command name. Both keys must hash to one slot in cluster mode.
+  Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
+- **`BLESS`: keys kept out of eviction (Redis 8.12).** `BLESS SET key
+  NO-EVICT` marks a key that no `maxmemory-policy` evicts, `BLESS CLEAR`
+  removes the mark, `BLESS GET` shows it and `BLESS SCAN cursor NO-EVICT
+  [COUNT n]` lists the marked keys of a database. Replies, errors, ACL
+  categories (`SET` and `CLEAR` are `@write @fast @dangerous`), keyspace
+  events (`bless`, `unbless`), `INFO stats` `blessed_keys` and the way the
+  mark goes with a key (kept when it is written over, renamed, copied,
+  moved or swapped; not carried by `DUMP`) are those of Redis 8.12.2. When
+  only marked keys are left to evict, writes go on until memory use is a
+  quarter over `maxmemory` and are then refused with `OOM`; `BLESS SET` is
+  refused over the limit as other writes are, and `BLESS CLEAR` runs.
+  Eviction removes a key only if it is still the entry it chose, unmarked,
+  and under a volatile policy still has a TTL. Replicas and the AOF get
+  `BLESS SET` and `BLESS CLEAR` when they change a mark; the snapshot keeps
+  the marks (type tag 19), and a Redis 8.12 RDB file or full sync gives its
+  marks. In cluster mode `BLESS SCAN` returns the keys of the slots the node
+  serves, and a slot migration sends a key's mark after it, and nothing of
+  `BLESS` when no key of the slots is marked. Upgrade replicas and slot
+  migration destinations before using `BLESS`: an older node refuses a
+  snapshot with tag 19 and does not know the command.
+  `scripts/checks/bless/compare.py` compares the replies with a Redis 8.12
+  server. Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
+- **AOF checkpoint timings in `INFO persistence` (#1216).** The
+  `aof_last_rewrite_*` fields show how long the last successful rewrite
+  holds writes, captures the dataset and switches logs. They also report
+  the number of capture workers and their median and longest capture
+  times. `scripts/bench_rewrite_probe.py` measures write latency before,
+  during and after a rewrite with the same hash fields or sorted set
+  members in one key or spread across many keys.
+- **`BITRANGEINTARRAY`, from Redis 8.12 (#1108).** `BITRANGEINTARRAY key
+  start end [BYTE|BIT] [LIMIT count] [ZEROS]` returns the offsets of the set
+  bits in a range of a string, or of the clear bits with `ZEROS`. The range is
+  read as `BITPOS` reads one with an explicit end, and cut to the string: an
+  empty string or a range past its end gives no offsets, even with `ZEROS`.
+  `LIMIT` stops after that many offsets, in `BYTE` units once it has finished
+  the byte, and `LIMIT 0` gives none. The replies and errors are Redis 8.12's,
+  checked against `redis:8.12.0`.
+- **Set member TTLs (Redis 8.12, part of #1108).** `SEXPIRE`, `SPEXPIRE`,
+  `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
+  `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
+  errors, conditions (`NX`, `XX`, `GT`, `LT`; `MNX`, `MXX`, `KEEPTTL` for
+  `SADDEX`), keyspace events and `listpackex` encoding. A member past its
+  time is removed by the sweep, or by the next read on a master, and sent
+  on as an `SREM` (the set's `DEL` if it was the last); TTL changes reach
+  replicas and the AOF as absolute times. `SUNIONSTORE`, `SINTERSTORE`,
+  `SDIFFSTORE` and `SMOVE` carry member TTLs as Redis 8.12 does. Snapshots
+  and `DUMP` payloads keep each member's TTL under a new type tag, which
+  earlier versions refuse; a set without member TTLs keeps the plain set format.
+  Redis 8.12 files, full syncs and `DUMP` payloads with such sets (RDB types
+  34 and 35) are read, TTLs included, and so are Dragonfly's `SADDEX` sets
+  and KeyDB's `EXPIREMEMBER` on a set member, in a file or a replication
+  stream. Plain sets take no more memory.
+
+### Fixed
+
+- **Vector sets: `VSIM`'s scores and attributes in full.** Over RESP2,
+  `WITHSCORES` gives each score in full (`0.8535534143447876`, `1`) rather than
+  with six decimals, and `WITHATTRIBS` a null for an element without attributes
+  rather than `{}`.
+- **Search: `PHONETIC` and yielded distances.** `PHONETIC` takes `dm:en`,
+  `dm:fr`, `dm:pt` and `dm:es` only. One name for two distances of
+  `$YIELD_DISTANCE_AS` is refused, and `FT.SEARCH` writes a distance with 12
+  significant digits, as `FT.AGGREGATE` does. Part of #1139.
+- **ACL: `ACL DRYRUN` answers the number of arguments first.**
+- **Replies of other commands, as in Redis.** `BF.RESERVE` over a key of
+  another probabilistic type answers `WRONGTYPE`, and `SLOWLOG GET` refuses a
+  second argument. Part of #1200.
+
+## [1.3.1] - 2026-12-27
+
+See [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md) for what to check before upgrading.
+
 ### Upgrading
 
 - **A script that assigns to a library table or to a global gets an error,
@@ -54,104 +168,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls through `server` is read for the keys it touches as one that calls through `redis`.
   The version constants are Redis's: there is no `server.SERVER_NAME` or
   `server.VALKEY_VERSION`. See [docs/SCRIPTS.md](docs/SCRIPTS.md#what-a-script-may-do).
-
-- **A GitHub Action, in this repository.** `uses: kividbio/kividb@<ref>` starts
-  KiviDB in a Docker container on a Linux runner and waits until it answers, for
-  testing against KiviDB in CI (port 6379 by default). At a release tag it starts that
-  release; from a branch, the latest release. The inputs (`version`, `variant`, `port`,
-  `args`) are in `action.yml`.
-
-- **Redis 8.12's RDB files, full syncs and `DUMP` payloads are read whole.**
-  A roaring bitmap (`TYPE` `bitmap`, made while `bitmap-default-roaring`
-  is `yes`) loads as a string holding the same bits, so `GETBIT`,
-  `BITCOUNT`, `BITPOS` and `BITRANGEINTARRAY` answer on it as Redis 8.12
-  answers; `TYPE` says `string`, as KiviDB keeps every bitmap as a string.
-  One longer than 512 MiB, the longest string KiviDB holds, is refused,
-  naming the key, before anything is allocated. A hash made from a
-  template (`HIMPORT`, `hash-min-template-entries`) loads as a plain hash,
-  an array (`ARSET`) as an array with its next insert position, and a key
-  blessed `NO-EVICT` with its mark (`BLESS`). A roaring bitmap takes its whole length here, and a
-  template hash its own copy of the field names: a `RESTORE` of a bitmap is
-  held to `maxmemory` by its length, and a file or full sync whose bitmaps
-  and template hashes come to more than `maxmemory` (without it, the
-  machine's memory) is refused, naming the key. A replica of a Redis 8.12
-  master applies `BITCONVERT` and `BITROAROP`, the internal commands Redis
-  8.12 sends for bitmap writes. Data of an RDB version before Redis 8.12's
-  types is refused when it holds one. A cut or altered bitmap, template or
-  array is refused with an error and no key made. Part of
-  [#1108](https://github.com/kividbio/kividb/issues/1108).
-
-- **Sorted sets: `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER` (Redis 8.12).**
-  `ZMOVE source destination MIN|MAX|BYSCORE ...` moves the lowest or
-  highest members, or those in a score range, from one sorted set to
-  another in one step; `ZMOVEMEMBER` moves named members, with `NX` and
-  `XX` looking at the destination; `BZMOVE` waits for a member. Replies,
-  errors, keyspace events (`zpopmin`/`zpopmax`/`zrem` on the source, `del`
-  when it is emptied, `zadd` on the destination), `WATCH`, `MULTI` and
-  blocking order (first blocked, first served, across `BZPOPMIN` and
-  `BZMOVE`) are those of Redis 8.12. A member is added to the destination
-  before it leaves the source, and a destination of another type fails the
-  command before anything moves. A replica and the AOF get `ZMOVE` and
-  `ZMOVEMEMBER` as sent, and `BZMOVE` as the `ZMOVE` that served it,
-  without the timeout; a command that moved nothing is not sent. ACL checks
-  the source for read and write and the destination for write, by key and
-  not by command name. Both keys must hash to one slot in cluster mode.
-  Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
-
-- **`BLESS`: keys kept out of eviction (Redis 8.12).** `BLESS SET key
-  NO-EVICT` marks a key that no `maxmemory-policy` evicts, `BLESS CLEAR`
-  removes the mark, `BLESS GET` shows it and `BLESS SCAN cursor NO-EVICT
-  [COUNT n]` lists the marked keys of a database. Replies, errors, ACL
-  categories (`SET` and `CLEAR` are `@write @fast @dangerous`), keyspace
-  events (`bless`, `unbless`), `INFO stats` `blessed_keys` and the way the
-  mark goes with a key (kept when it is written over, renamed, copied,
-  moved or swapped; not carried by `DUMP`) are those of Redis 8.12.2. When
-  only marked keys are left to evict, writes go on until memory use is a
-  quarter over `maxmemory` and are then refused with `OOM`; `BLESS SET` is
-  refused over the limit as other writes are, and `BLESS CLEAR` runs.
-  Eviction removes a key only if it is still the entry it chose, unmarked,
-  and under a volatile policy still has a TTL. Replicas and the AOF get
-  `BLESS SET` and `BLESS CLEAR` when they change a mark; the snapshot keeps
-  the marks (type tag 19), and a Redis 8.12 RDB file or full sync gives its
-  marks. In cluster mode `BLESS SCAN` returns the keys of the slots the node
-  serves, and a slot migration sends a key's mark after it, and nothing of
-  `BLESS` when no key of the slots is marked. Upgrade replicas and slot
-  migration destinations before using `BLESS`: an older node refuses a
-  snapshot with tag 19 and does not know the command.
-  `scripts/checks/bless/compare.py` compares the replies with a Redis 8.12
-  server. Part of [#1108](https://github.com/kividbio/kividb/issues/1108).
-
-- **AOF checkpoint timings in `INFO persistence` (#1216).** The
-  `aof_last_rewrite_*` fields show how long the last successful rewrite
-  holds writes, captures the dataset and switches logs. They also report
-  the number of capture workers and their median and longest capture
-  times. `scripts/bench_rewrite_probe.py` measures write latency before,
-  during and after a rewrite with the same hash fields or sorted set
-  members in one key or spread across many keys.
-
-- **`BITRANGEINTARRAY`, from Redis 8.12 (#1108).** `BITRANGEINTARRAY key
-  start end [BYTE|BIT] [LIMIT count] [ZEROS]` returns the offsets of the set
-  bits in a range of a string, or of the clear bits with `ZEROS`. The range is
-  read as `BITPOS` reads one with an explicit end, and cut to the string: an
-  empty string or a range past its end gives no offsets, even with `ZEROS`.
-  `LIMIT` stops after that many offsets, in `BYTE` units once it has finished
-  the byte, and `LIMIT 0` gives none. The replies and errors are Redis 8.12's,
-  checked against `redis:8.12.0`.
-- **Set member TTLs (Redis 8.12, part of #1108).** `SEXPIRE`, `SPEXPIRE`,
-  `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
-  `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
-  errors, conditions (`NX`, `XX`, `GT`, `LT`; `MNX`, `MXX`, `KEEPTTL` for
-  `SADDEX`), keyspace events and `listpackex` encoding. A member past its
-  time is removed by the sweep, or by the next read on a master, and sent
-  on as an `SREM` (the set's `DEL` if it was the last); TTL changes reach
-  replicas and the AOF as absolute times. `SUNIONSTORE`, `SINTERSTORE`,
-  `SDIFFSTORE` and `SMOVE` carry member TTLs as Redis 8.12 does. Snapshots
-  and `DUMP` payloads keep each member's TTL under a new type tag, which
-  earlier versions refuse; a set without member TTLs keeps the plain set format.
-  Redis 8.12 files, full syncs and `DUMP` payloads with such sets (RDB types
-  34 and 35) are read, TTLs included, and so are Dragonfly's `SADDEX` sets
-  and KeyDB's `EXPIREMEMBER` on a set member, in a file or a replication
-  stream. Plain sets take no more memory.
 
 ### Changed
 
@@ -235,6 +251,85 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hash tag have 16 places of their own there, so scripts on two tags (two BullMQ queues of
   a dozen keys each, say) meet on none of them, unless the two tags share one of the 1,024
   locks of tags. The table is 128 KiB, and 32 KiB in the default build.
+
+- **Time series: compaction rules kept as 1.1 kept them are linked on a
+  master.** A node that starts as a master on a `dump.kdb` or AOF base in
+  which rules sit on their source alone and no series names its source
+  gives each such compaction its source, as `TS.CREATERULE` gives it, with
+  writes held, and sends each link to its replicas and its AOF as
+  `TS.CREATERULE`. A node that starts as a replica links nothing on its own
+  and takes the links from its master; it links them itself when it is
+  promoted (`REPLICAOF NO ONE`, Sentinel, cluster failover). Data saved by
+  1.2 and 1.3 is read as it is.
+- **Time series: a promotion inside a transaction always ends.** A replica
+  holding compaction rules as 1.1 kept them, promoted inside `MULTI`/`EXEC`
+  (as Sentinel promotes), refuses writes until a thread of its own has
+  linked the rules with writes held. If that thread stops before it gets
+  there, the promotion ends all the same: the node takes writes as a
+  master, says so in the log, and links the rules at its next start as a
+  master. A `REPLICAOF host port` that arrives first makes the node a
+  replica, demoted as a master (it keeps where its own stream stands), and
+  the thread then neither links nor makes it a master; it ends only the
+  promotion it was started for.
+- **Time series: compaction links a stopped thread leaves are made while
+  the node runs.** On a master whose thread making the compaction links
+  (rules kept as 1.1 kept them) stops before it is done, the replication
+  hub's once-a-second clock starts another: at the next second, then 2, 4
+  and up to 64 seconds after the one before while each stops again, never
+  while a linking thread runs, with one line in the log. The thread a
+  master starts at its first write after a saved resync point compares,
+  once it holds writes, the dataset it read the rules from with the one the
+  node has: when a full sync and a promotion came in between, it reads the
+  rules again and links those. A rule whose source a client renamed, moved
+  to another database or swapped with `SWAPDB` after the rules were read is
+  linked on its source as it is then: with writes still held, the rules are
+  read again and those not read before are linked.
+- **Replication: role changes inside `MULTI`/`EXEC` while a full sync or
+  a save runs on the node.** `EXEC` answers at once.
+  - `REPLICAOF NO ONE` (as Sentinel promotes) and `CLUSTER RESET` answer
+    `OK`. Until the full sync or the save is done, the node reports itself
+    a master (`ROLE`, `INFO`), applies nothing more from its old master,
+    and refuses writes (`READONLY`) and `WAIT`; a replica that connects
+    meanwhile is refused and tries again. Then the promotion completes. A
+    `CONFIG REWRITE` in that time keeps the `replicaof` line, and the file
+    is written again without it once the promotion completes, so a node
+    restarted before then starts as the replica it still is. If the full
+    sync dropped the dataset and could not load the master's, the
+    promotion is not completed: the node stays a replica and refuses
+    writes. A `REPLICAOF host port` in that time supersedes the promotion.
+  - `REPLICAOF host port` and `CLUSTER REPLICATE` answer an error while a
+    full sync is putting a dataset in place, and `CLUSTER FAILOVER
+    TAKEOVER` while a full sync or a save is under way, with the node left
+    as it was (no epoch is claimed): send them again outside the
+    transaction, or later.
+  - Outside a transaction each of these waits for the full sync or the
+    save, as it does today. `CLUSTER REPLICATE` and the cluster bus do not
+    each start a session for the same change of master.
+- **Replication: `repl-timeout` also covers a replica receiving a full
+  sync.** The master writes the payload in writes of at most 4 MB and notes
+  each time the replica takes part of it; a replica that takes no part of it
+  for `repl-timeout` is disconnected, with a line in the log, and the
+  payload and the writes queued for it are freed then. A replica that takes
+  the payload slowly but steadily is kept, however long the whole transfer
+  lasts. A replica that closes its connection during the transfer is
+  disconnected at once. Both I/O models.
+- **Cluster: the claim a master keeps for its replicas' full syncs follows
+  its latest config epoch.** When a master's config epoch moves twice in a
+  moment (two epoch collisions handled at once on two bus connections, as
+  a cluster formed with `CLUSTER MEET` alone can see), its claims reach the
+  replication hub in the order their epochs were read. The claim the hub
+  keeps and sends ahead of each full sync's dataset is then at the epoch
+  the master's heartbeats claim, and a replica that syncs in full later
+  claims its master's slots at that epoch when it stands for election. The
+  other masters, which heard the slots at that epoch, grant it their votes.
+- **The builds with Lua: memory freed right after an idle hand-back goes
+  back at the next one.** Two quiet seconds after a busy period the
+  workers hand their free pages back, and the gap that is left between
+  RSS and what is allocated is held as what a hand-back cannot return.
+  That gap is measured a quarter of a second later, and only if the
+  server stayed quiet meanwhile: when a burst of connections arrives in
+  that moment, what it frees is counted for the hand-back that follows
+  the burst, and RSS comes down without a `MEMORY PURGE`.
 - **Slow log: a command that waited has its own time.** A command whose
   connection waits for work on another thread, or that blocks, is logged with
   the time it took and waited, whatever other commands ran on its
@@ -314,84 +409,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   can use more than one worker. Ranges are written in rank order, including
   ties, so the snapshot format stays the same. `aof_last_rewrite_workers`
   can now exceed one even for a database with a single key.
-- **The builds with Lua: memory freed right after an idle hand-back goes
-  back at the next one.** Two quiet seconds after a busy period the
-  workers hand their free pages back, and the gap that is left between
-  RSS and what is allocated is held as what a hand-back cannot return.
-  That gap is measured a quarter of a second later, and only if the
-  server stayed quiet meanwhile: when a burst of connections arrives in
-  that moment, what it frees is counted for the hand-back that follows
-  the burst, and RSS comes down without a `MEMORY PURGE`.
-- **Replication: role changes inside `MULTI`/`EXEC` while a full sync or
-  a save runs on the node.** `EXEC` answers at once.
-  - `REPLICAOF NO ONE` (as Sentinel promotes) and `CLUSTER RESET` answer
-    `OK`. Until the full sync or the save is done, the node reports itself
-    a master (`ROLE`, `INFO`), applies nothing more from its old master,
-    and refuses writes (`READONLY`) and `WAIT`; a replica that connects
-    meanwhile is refused and tries again. Then the promotion completes. A
-    `CONFIG REWRITE` in that time keeps the `replicaof` line, and the file
-    is written again without it once the promotion completes, so a node
-    restarted before then starts as the replica it still is. If the full
-    sync dropped the dataset and could not load the master's, the
-    promotion is not completed: the node stays a replica and refuses
-    writes. A `REPLICAOF host port` in that time supersedes the promotion.
-  - `REPLICAOF host port` and `CLUSTER REPLICATE` answer an error while a
-    full sync is putting a dataset in place, and `CLUSTER FAILOVER
-    TAKEOVER` while a full sync or a save is under way, with the node left
-    as it was (no epoch is claimed): send them again outside the
-    transaction, or later.
-  - Outside a transaction each of these waits for the full sync or the
-    save, as it does today. `CLUSTER REPLICATE` and the cluster bus do not
-    each start a session for the same change of master.
-- **Replication: `repl-timeout` also covers a replica receiving a full
-  sync.** The master writes the payload in writes of at most 4 MB and notes
-  each time the replica takes part of it; a replica that takes no part of it
-  for `repl-timeout` is disconnected, with a line in the log, and the
-  payload and the writes queued for it are freed then. A replica that takes
-  the payload slowly but steadily is kept, however long the whole transfer
-  lasts. A replica that closes its connection during the transfer is
-  disconnected at once. Both I/O models.
-- **Time series: compaction rules kept as 1.1 kept them are linked on a
-  master.** A node that starts as a master on a `dump.kdb` or AOF base in
-  which rules sit on their source alone and no series names its source
-  gives each such compaction its source, as `TS.CREATERULE` gives it, with
-  writes held, and sends each link to its replicas and its AOF as
-  `TS.CREATERULE`. A node that starts as a replica links nothing on its own
-  and takes the links from its master; it links them itself when it is
-  promoted (`REPLICAOF NO ONE`, Sentinel, cluster failover). Data saved by
-  1.2 and 1.3 is read as it is.
-- **Time series: a promotion inside a transaction always ends.** A replica
-  holding compaction rules as 1.1 kept them, promoted inside `MULTI`/`EXEC`
-  (as Sentinel promotes), refuses writes until a thread of its own has
-  linked the rules with writes held. If that thread stops before it gets
-  there, the promotion ends all the same: the node takes writes as a
-  master, says so in the log, and links the rules at its next start as a
-  master. A `REPLICAOF host port` that arrives first makes the node a
-  replica, demoted as a master (it keeps where its own stream stands), and
-  the thread then neither links nor makes it a master; it ends only the
-  promotion it was started for.
-- **Time series: compaction links a stopped thread leaves are made while
-  the node runs.** On a master whose thread making the compaction links
-  (rules kept as 1.1 kept them) stops before it is done, the replication
-  hub's once-a-second clock starts another: at the next second, then 2, 4
-  and up to 64 seconds after the one before while each stops again, never
-  while a linking thread runs, with one line in the log. The thread a
-  master starts at its first write after a saved resync point compares,
-  once it holds writes, the dataset it read the rules from with the one the
-  node has: when a full sync and a promotion came in between, it reads the
-  rules again and links those. A rule whose source a client renamed, moved
-  to another database or swapped with `SWAPDB` after the rules were read is
-  linked on its source as it is then: with writes still held, the rules are
-  read again and those not read before are linked.
-- **Cluster: the claim a master keeps for its replicas' full syncs follows
-  its latest config epoch.** When a master's config epoch moves twice in a
-  moment (two epoch collisions handled at once on two bus connections, as
-  a cluster formed with `CLUSTER MEET` alone can see), its claims reach the
-  replication hub in the order their epochs were read. The claim the hub
-  keeps and sends ahead of each full sync's dataset is then at the epoch
-  the master's heartbeats claim, and a replica that syncs in full later
-  claims its master's slots at that epoch when it stands for election. The
-  other masters, which heard the slots at that epoch, grant it their votes.
 
 ### Fixed
 
@@ -409,9 +426,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   KiviDB's and is not checked; a node with `replicaof` logs a warning instead. See
   [docs/MIGRATING_FROM_REDIS.md](docs/MIGRATING_FROM_REDIS.md) and
   [docs/PERSISTENCE.md](docs/PERSISTENCE.md#a-directory-redis-wrote).
-- **Over TLS a reply is sent whole at once, also to a client that reads slowly.** The same
-  holds for messages, a replica's stream and what cluster nodes send each other: what is
-  written is handed to the socket whole, however full that is.
 - **Search: the strings of `FILTER` and `APPLY` are read as Redis reads them, and an
   expression is read whole or refused.** In `FT.AGGREGATE`, `FT.HYBRID` and `FT.CREATE
   ... FILTER`, a string is in double or in single quotes and ends at the first quote of
@@ -445,6 +459,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Search: a `$name` in a quoted phrase of a text query is text, not a parameter.** A
   parameter is named outside quotes, as in Redis: `$p`, `@title:$p`.
+- **Over TLS a reply is sent whole at once, also to a client that reads slowly.** The same
+  holds for messages, a replica's stream and what cluster nodes send each other: what is
+  written is handed to the socket whole, however full that is.
 
 - **Search: in a TAG filter an escaped or quoted character is a character of the
   tag, as in Redis.** `@country:{US\*}` and `@country:{"US*"}` find the tag `US*`,
@@ -497,44 +514,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   second syncs on the first attempt. A master that sends nothing for
   `repl-timeout` is still given up, and any other unexpected line ends the
   sync. The same holds for Valkey.
-- **Vector sets: `VSIM`'s scores and attributes as Redis gives them.**
-  `WITHSCORES` gives each score in full (`0.8535534143447876`, `1`) rather than
-  with six decimals, `WITHATTRIBS` a null for an element without attributes
-  rather than `{}`, and under RESP3 either makes the reply a map, the scores
-  doubles, which is what client libraries read from Redis. `VADD` refuses a
-  vector with an infinite component (`ERR invalid vector specification`) into
-  a plain set, as into a `Q8` or `BIN` one. No distance to such a vector is a
-  number, and a set that holds one can answer `VSIM` with an empty array;
-  `VREM` of the element puts that right. A replica, the AOF and a snapshot
-  still take one that is there already.
-- **Search: `SKIPINITIALSCAN`, `PHONETIC` and yielded distances.** An index
-  of TEXT fields made with `SKIPINITIALSCAN` does not return the documents
-  that were there before it, nor does `FT.TAGVALS` give their tags; the first
-  write to one, whichever fields it names, indexes the whole document, and so
-  does an `FT.ALTER` without `SKIPINITIALSCAN`.
-  `PHONETIC` takes `dm:en`, `dm:fr`, `dm:pt` and `dm:es` only. Every
-  `VECTOR_RANGE` clause with a `$YIELD_DISTANCE_AS` yields its distance, under
-  a `|` or a `~`, beside another and beside a `KNN` clause; one name for two
-  distances is refused; and `FT.SEARCH` writes a distance with 12 significant
-  digits, as `FT.AGGREGATE` does. Part of #1139.
-- **`FT.AGGREGATE`: `LIMIT` and `MAX` beside `SORTBY`.** A `LIMIT` just before
-  a `SORTBY` pages the sorted rows, as one after it does; of a `LIMIT` and a
-  `MAX` the last given counts; `MAX 0` is no limit; and a `FILTER` after the
-  sort takes the rows it drops off the total. Part of #1135.
-- **ACL: `%R~p` and `%W~p` of one pattern make `~p`.** A user given both may
-  run a command that reads and writes a key (`LMOVE`, `SMOVE`, `INCR`), and
-  `ACL LIST` and `ACL GETUSER` show `~p`, as in Redis. Two different patterns
-  are still taken one at a time. `%R~*` and `%W~*` make every key, and more
-  patterns may follow them; `ACL SAVE` and `CONFIG REWRITE` write the two
-  rules, so that a file reads back to the same user. `ACL DRYRUN` answers the number of arguments
-  first.
-- **Replies of other commands, as in Redis.** `BF.RESERVE` over a key of
-  another probabilistic type answers `WRONGTYPE`; `SLOWLOG GET` refuses a
-  second argument; `CLUSTER SLOT-STATS` is known on a standalone server, where
-  it answers that cluster support is disabled; `CONFIG GET` lists
-  `replica-ignore-maxmemory`; and `SMOVE` announces an emptied source (`del`)
-  before the destination's `sadd`. `--aof-preamble` takes `yes` and `no` as
-  well as `true` and `false`. Part of #1200.
 - **A search across a cluster counts each document once while slots move.**
   Each master's part of `FT.SEARCH` (KNN too), `FT.AGGREGATE` (cursors too),
   `FT.TAGVALS` and `FT.INFO` comes with the slots that master served while the
@@ -599,6 +578,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   character, which Redis takes; the replica then replicates all the same,
   listed by the address it connects from. `CLUSTER FAILOVER` finds the
   replica's link by its node id.
+- **Vector sets: `VSIM`'s RESP3 reply is Redis's.** With `WITHSCORES` or
+  `WITHATTRIBS` it is a map, the scores doubles and a null for an element
+  without attributes, which is what client libraries read: redis-py 8.1 fails
+  on the flat array 1.3.0 sends. Over RESP2 the reply is 1.3.0's.
+- **Vector sets: `VADD` refuses an infinite component** (`ERR invalid vector
+  specification`) into a plain set, as into a `Q8` or `BIN` one. No distance to
+  such a vector is a number, and a set that holds one can answer `VSIM`
+  with an empty array; `VREM` of the element puts that right. A replica, the
+  AOF and a snapshot still take one that is there already.
+- **Search: `SKIPINITIALSCAN` and yielded distances.** An index of TEXT fields
+  made with `SKIPINITIALSCAN` does not return the documents that were there
+  before it, nor does `FT.TAGVALS` give their tags; the first write to one,
+  whichever fields it names, indexes the whole document, and so does an
+  `FT.ALTER` without `SKIPINITIALSCAN`. Every `VECTOR_RANGE` clause with a
+  `$YIELD_DISTANCE_AS` yields its distance, under a `|` or a `~`, beside
+  another and beside a `KNN` clause. Part of #1139.
+- **`FT.AGGREGATE`: `LIMIT` and `MAX` beside `SORTBY`.** A `LIMIT` just before
+  a `SORTBY` pages the sorted rows, as one after it does; of a `LIMIT` and a
+  `MAX` the last given counts; `MAX 0` is no limit; and a `FILTER` after the
+  sort takes the rows it drops off the total. Part of #1135.
+- **ACL: `%R~p` and `%W~p` of one pattern make `~p`.** A user given both may
+  run a command that reads and writes a key (`LMOVE`, `SMOVE`, `INCR`), and
+  `ACL LIST` and `ACL GETUSER` show `~p`, as in Redis. Two different patterns
+  are still taken one at a time. `%R~*` and `%W~*` make every key, and more
+  patterns may follow them; `ACL SAVE` and `CONFIG REWRITE` write the two
+  rules, so that a file reads back to the same user, and 1.3.0 reads it.
+- **Other commands, as in Redis.** `CLUSTER SLOT-STATS` is known on a
+  standalone server, where it answers that cluster support is disabled;
+  `CONFIG GET` lists `replica-ignore-maxmemory`; and `SMOVE` announces an
+  emptied source (`del`) before the destination's `sadd`. `--aof-preamble`
+  takes `yes` and `no` as well as `true` and `false`. Part of #1200.
 - **A compressed value is decoded into memory as its data arrives.** The
   strings of an RDB file, a `RESTORE` payload or a full sync that are stored
   LZF-compressed, and those of the probabilistic types, are read by one

@@ -4,7 +4,7 @@ n8n uses Redis only in **queue mode** (`EXECUTIONS_MODE=queue`): the main instan
 Bull queue and workers run them. Queue mode works on KiviDB 1.2.0, with one known gap on the io_uring
 I/O model (below). In n8n's default mode (`regular`) there is no Redis to replace.
 
-Use the **`-lua` image** (`kividb/kividb:v1.3.0-lua`, or `-full` for TLS as well). Bull runs its queue
+Use the **`-lua` image** (`kividb/kividb:v1.3.1-lua`, or `-full` for TLS as well). Bull runs its queue
 operations as Lua scripts, and n8n's own locks, leader election and instance registry use `EVAL`, so the
 default image, which has no Lua, does not work.
 
@@ -23,7 +23,7 @@ KiviDB with its append-only file on, so queued executions survive a restart:
 ```bash
 docker volume create kividb-data
 docker run -d --name kividb -p 6380:6380 -v kividb-data:/home/kividb \
-  kividb/kividb:v1.3.0-lua --protected-mode no --aof
+  kividb/kividb:v1.3.1-lua --protected-mode no --aof
 ```
 
 The image's own command is `--protected-mode no`; passing flags replaces it, so keep it (or set

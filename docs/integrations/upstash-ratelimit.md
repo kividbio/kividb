@@ -27,7 +27,7 @@ The commands and the logs are in
 ## Run it
 
 ```bash
-docker run -d --name kividb -p 6380:6380 kividb/kividb:v1.3.0-lua
+docker run -d --name kividb -p 6380:6380 kividb/kividb:v1.3.1-lua
 docker run -d --name srh -p 8079:80 \
   -e SRH_MODE=env -e SRH_TOKEN=change-me \
   -e SRH_CONNECTION_STRING=redis://host.docker.internal:6380 \
