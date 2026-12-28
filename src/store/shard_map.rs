@@ -950,28 +950,32 @@ impl ShardMap {
     /// key keeps only that. Gives back the key's old entry, best dropped once
     /// the shard is unlocked.
     ///
-    /// `None`, and nothing changed, if the key has another entry since
-    /// `held` was taken, is past its time, or something besides the table
-    /// and `held` holds the entry: the record is then the caller's to
-    /// release. Of a collection, whose value changes with its entry staying
-    /// the same, the caller knows that it has not.
+    /// `held` back, and nothing changed, if the key has another entry since
+    /// it was taken, is past its time, or something besides the table and
+    /// `held` holds the entry: the record is then the caller's to release.
+    /// The hold may be the value's last, so it too is best dropped once the
+    /// shard is unlocked.
+    ///
+    /// The caller has seen to it that the record is synced, that the key is
+    /// no document of a search index, and, of a collection, whose value
+    /// changes with its entry staying the same, that it has not changed.
     ///
     /// Not a write, and not a use: the key keeps its time to live, its
     /// access word and its mark against eviction.
-    pub fn demote(&mut self, held: EntryRef, at: OnDisk) -> Option<Taken> {
+    pub fn demote(&mut self, held: EntryRef, at: OnDisk) -> Result<Taken, EntryRef> {
         self.exchange(held, 2, |key, expires| Entry::on_disk(key, at, expires))
     }
 
     /// The value of `held`'s key, which is on disk, read back: the key has it
     /// in memory again. Gives back the entry that named the record, whose
-    /// drop releases it. `None`, and nothing changed, if the key has another
-    /// entry since `held` was taken, or is past its time. Not a write, and
+    /// drop releases it. `held` back, and nothing changed, if the key has another
+    /// entry since it was taken, or is past its time. Not a write, and
     /// not a use, as [`demote`](Self::demote).
     ///
     /// By the entry and not by its record's id: the key could have been
     /// written, and demoted again to a record of the same id, since the read
     /// began.
-    pub fn promote(&mut self, held: EntryRef, value: KiviDBValue) -> Option<Taken> {
+    pub fn promote(&mut self, held: EntryRef, value: KiviDBValue) -> Result<Taken, EntryRef> {
         debug_assert!(matches!(held.value(), ValueRef::OnDisk(_)));
         self.exchange(held, u32::MAX, |key, expires| {
             Entry::new(key, value, expires)
@@ -985,16 +989,19 @@ impl ShardMap {
         held: EntryRef,
         holders: u32,
         make: impl FnOnce(&[u8], Option<u64>) -> Entry,
-    ) -> Option<Taken> {
+    ) -> Result<Taken, EntryRef> {
         let key = held.key();
         let hash = self.hash_of(key);
         self.settle(hash, key);
-        let slot = self
+        let Some(slot) = self
             .table
-            .find_mut(hash, |s| s.may_be(hash) && held.is(s.entry()))?;
+            .find_mut(hash, |s| s.may_be(hash) && held.is(s.entry()))
+        else {
+            return Err(held);
+        };
         let old = slot.entry();
         if expired(old) || old.holders() > holders {
-            return None;
+            return Err(held);
         }
         let new = make(key, old.expires());
         new.goes_on_from(old);
@@ -1003,7 +1010,7 @@ impl ShardMap {
         // First, so that the entry the caller drops is held by it alone.
         drop(held);
         // SAFETY: the table's hold on the old entry goes to the caller.
-        Some(unsafe { Taken::new(old) })
+        Ok(unsafe { Taken::new(old) })
     }
 
     /// Put an entry under `key`, and say what became of what the key had,
@@ -3035,8 +3042,8 @@ mod tests {
                             }
                             let value = KiviDBValue::String(SharedBytes::from(&value[..]));
                             let old = map.promote(held, value);
-                            assert_eq!(old.is_some(), meanwhile != 0);
-                            promoted += old.is_some() as u32;
+                            assert_eq!(old.is_ok(), meanwhile != 0);
+                            promoted += old.is_ok() as u32;
                         }
                         ValueRef::String(value) => {
                             let value = value.to_vec();
@@ -3062,9 +3069,9 @@ mod tests {
                             }
                             let access = map.access(&key);
                             let old = map.demote(held, at);
-                            assert_eq!(old.is_some(), meanwhile > 1);
+                            assert_eq!(old.is_ok(), meanwhile > 1);
                             assert_eq!(map.access(&key), access);
-                            if old.is_some() {
+                            if old.is_ok() {
                                 demoted += 1;
                                 assert_eq!(map.get(&key).unwrap().type_name(), "string");
                             } else {
