@@ -716,3 +716,55 @@ fn an_unchanged_value_goes_without_being_written() {
         assert_eq!(number(&mut conn, "DEBUG TIER CLEAN"), 0, "{io}");
     }
 }
+
+/// Active defrag moves values that were read back, and what is kept of them is
+/// not in its way.
+#[test]
+fn values_read_back_are_compacted() {
+    const KEYS: usize = 30_000;
+    for io in io_models() {
+        let server = Server::start(io, &["--activedefrag", "no"]);
+        let mut conn = server.conn();
+        let value = |i: usize| format!("{i}:{}", "v".repeat(400));
+        let mut all = |lines: &mut dyn Iterator<Item = String>| -> Vec<String> {
+            let mut replies = Vec::new();
+            let lines: Vec<String> = lines.collect();
+            for some in lines.chunks(500) {
+                some.iter().for_each(|line| conn.send(line));
+                replies.extend(some.iter().map(|_| conn.read()));
+            }
+            replies
+        };
+        all(&mut (0..KEYS).map(|i| format!("SET k{i} {}", value(i))));
+        let mut other = server.conn();
+        assert_eq!(other.cmd("DEBUG TIER KEEP 0"), "OK");
+        wait_until("all to go", || {
+            number(&mut other, "DEBUG TIER RECORDS") == KEYS as i64
+        });
+        assert_eq!(other.cmd("DEBUG TIER KEEP -1"), "OK");
+        rest(&mut other);
+        all(&mut (0..KEYS).map(|i| format!("GET k{i}")));
+        assert_eq!(number(&mut other, "DEBUG TIER CLEAN"), KEYS as i64, "{io}");
+        let gone = |i: &usize| !i.is_multiple_of(5);
+        all(&mut (0..KEYS).filter(gone).map(|i| format!("DEL k{i}")));
+        for line in [
+            "CONFIG SET active-defrag-ignore-bytes 1mb",
+            "CONFIG SET activedefrag yes",
+        ] {
+            assert_eq!(other.cmd(line), "OK");
+        }
+        wait_until("values to move", || {
+            info(&mut other, "active_defrag_hits:") >= KEYS as i64 / 20
+        });
+        let left: Vec<usize> = (0..KEYS).filter(|i| !gone(i)).collect();
+        let read = all(&mut left.iter().map(|i| format!("GET k{i}")));
+        for (i, read) in left.iter().zip(read) {
+            assert_eq!(read, value(*i), "{io}");
+        }
+        assert_eq!(other.cmd("FLUSHALL"), "OK");
+        wait_until("what is kept to go", || {
+            number(&mut other, "DEBUG TIER CLEAN") == 0
+        });
+        assert_eq!(number(&mut other, "DEBUG TIER RECORDS"), 0, "{io}");
+    }
+}

@@ -404,7 +404,8 @@ fn install(
     let key: Box<[u8]> = held.key().into();
     match value {
         Ok(value) => {
-            let text = matches!(value, KiviDBValue::String(_));
+            let kept = matches!(&value, KiviDBValue::String(text)
+                if text.len() >= super::clean::MIN_SIZE);
             let mut map = crate::write_lock!(get_shard(&store[db], &key));
             let before = match map.promote(held, value) {
                 Ok(before) => before,
@@ -412,7 +413,7 @@ fn install(
             };
             let pin = map.get_ref(&key);
             let before = match &pin {
-                Some(now) if text => {
+                Some(now) if kept => {
                     // The shard is locked, which `SWAPDB` would need.
                     super::clean::keep(super::clean::Clean {
                         now: now.clone(),
@@ -495,7 +496,9 @@ impl Reading {
     }
 
     /// `held` is let go of once its place is nobody's in [`READING`]: until
-    /// then no other entry can be there.
+    /// then no other entry can be there. (One kept by `clean` may go before. A
+    /// command that meets another in its place is told of this read, runs
+    /// again, and meets it again.)
     fn ended<T>(mut self, outcome: Outcome, held: T) {
         self.outcome = outcome;
         self.there = false;

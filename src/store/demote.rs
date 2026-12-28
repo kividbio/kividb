@@ -352,7 +352,12 @@ fn round(store: &Store) -> Round {
             Ok(extent) => extent,
             // Too long: it stays, and the others go.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
-            // Full, or after a failed sync.
+            // Full: the records of values in memory make room.
+            Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+                clean::shed(BATCH);
+                break;
+            }
+            // After a failed sync.
             Err(_) => break,
         };
         bytes += payload.len();

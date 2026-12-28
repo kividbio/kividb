@@ -1004,7 +1004,7 @@ impl Entry {
     }
 
     /// Whether anything holds the entry besides the table, which is letting go
-    /// of it. Not what is kept of a value read back from disk (`clean`): that
+    /// of it, or moving it. Not what is kept of a value read back from disk (`clean`): that
     /// goes with it, now.
     #[inline]
     fn held_by_others(self) -> bool {
@@ -1108,7 +1108,9 @@ impl Entry {
         if !entry_moves && !bytes_move {
             return Relocation::Stays;
         }
-        if self.holders() != 1 {
+        // What is kept of a value read back goes: it would be in the way for as
+        // long as the value does not change.
+        if self.held_by_others() {
             return Relocation::Held;
         }
         if entry_moves {
@@ -1298,6 +1300,12 @@ impl Taken {
     /// Whether the key was kept out of eviction.
     pub fn blessed(&self) -> bool {
         self.0.blessed()
+    }
+
+    /// Whether the entry's block is in a slab compaction is emptying.
+    pub(super) fn is_evacuating(&self, regions: &[usize]) -> bool {
+        value_slab::class_of(self.0.size()).is_some()
+            && value_slab::is_evacuating(self.0.base(), regions)
     }
 
     /// Where the value is, if it is on disk.
