@@ -49,6 +49,7 @@ jobs:
     outputs:
       run_ci: ${{ steps.filter.outputs.source }}
       harness: ${{ steps.filter.outputs.harness }}
+      tier: ${{ steps.filter.outputs.tier }}
     steps:
       - uses: actions/checkout@v4
 
@@ -71,6 +72,10 @@ jobs:
               - 'scripts/key_utf8_allowlist.txt'
               - '.github/workflows/ci.yml'
               - '.github/workflows/linux-verification.yml'
+            tier:
+              - 'src/tier/**'
+              - 'Cargo.toml'
+              - '.github/workflows/ci.yml'
             harness:
               - 'benchmarks/*/regressions/lib/**'
               - 'benchmarks/*/regressions/suites/**'
@@ -136,6 +141,35 @@ jobs:
       # fails on a conversion the list does not know.
       - name: Keys stay bytes
         run: scripts/check_key_utf8.sh
+
+  # The disk store's concurrency, every order of its threads' steps that Loom
+  # finds (`src/tier`, `--cfg kividb_loom`). A release build, as the models are
+  # slow, without the link-time optimization that would take longer than they
+  # do: some six minutes. Only for changes to what they test.
+  tier-loom:
+    needs: detect-changes
+    if: >-
+      always() && needs.detect-changes.result != 'failure' &&
+      (github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.tier == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: --cfg kividb_loom
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Loom
+        run: |
+          set -euo pipefail
+          cargo test --release --lib tier:: | tee loom.log
+          # None would pass too, were they renamed or the cfg changed.
+          grep -q 'loom_tests::.* ok$' loom.log
 
   build-tests:
     needs: detect-changes
@@ -298,7 +332,7 @@ jobs:
   # The check the branch ruleset requires under the name `rust`: it passes
   # only if everything above did. Skipped, like them, when no source changed.
   rust:
-    needs: [detect-changes, lint, build-tests, test, mixed-version, build-release]
+    needs: [detect-changes, lint, tier-loom, build-tests, test, mixed-version, build-release]
     # Also when detect-changes itself failed: the jobs above were skipped, and
     # a skipped check would count as passed. It runs, and fails below.
     if: >-
@@ -313,6 +347,7 @@ jobs:
           RESULTS: >-
             detect-changes=${{ needs.detect-changes.result == 'failure' && 'failure' || 'success' }}
             lint=${{ needs.lint.result }}
+            tier-loom=${{ needs.tier-loom.result == 'skipped' && 'success' || needs.tier-loom.result }}
             build-tests=${{ needs.build-tests.result }}
             test=${{ needs.test.result }}
             mixed-version=${{ needs.mixed-version.result }}
