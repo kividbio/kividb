@@ -35,6 +35,13 @@ impl DiskRef<'_> {
     pub fn at(self) -> OnDisk {
         self.0.disk_at()
     }
+
+    /// The command needs the value after all: it is to be read back before
+    /// the command runs again (`promote`). For what a lookup that does not
+    /// ask for the value found; its shard is still locked.
+    pub fn want(self) {
+        let _ = self.0.wanted();
+    }
 }
 
 /// A value's type, and how it is kept in memory where a type has two ways:

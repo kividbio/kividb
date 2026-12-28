@@ -165,6 +165,17 @@ the command table and every key position, run it with that key demoted and
 with it in memory, and compare the reply, the resulting dataset digest and
 what a replica received.
 
+The rule holds for a command that names one key, whose first look at it
+tells. It does not for one that names several: `BLPOP a b` may have popped
+from `a` by the time it looks at `b`, and would pop again on its second run.
+So a command that names several keys has all of them read back before it
+starts, unless it needs no value of theirs (`DEL`, `EXISTS`, `RENAME`, `MSET`
+and the like). The runner asks this, and whether a value was met, only when
+the tier is on, behind the flags it tests before every command for keyspace
+events. What a lookup keeps is a hold of the entry it met, so it is that
+value that is read back, whatever key and database the command reached it by
+(`src/store/promote.rs`; the test is `tests/on_disk_commands.rs`).
+
 Lookups that do not want the value never set the field, and so never
 promote: existence, type, time to live, deletion, rename of the entry,
 `SET` and the other writes that replace a value whole (the old record's
@@ -273,7 +284,8 @@ With the tier on, reaching `maxmemory` demotes before it evicts.
 
 - The eviction sampler (`src/eviction.rs`) picks candidates as it does
   today. With `tier-enabled yes` a candidate is demoted: its value is
-  serialized (the `DUMP` encoding of the type, without the footer) and
+  serialized (this server's own encoding, whole: a `DUMP` of a sketch leaves
+  out what Redis does not have) and
   appended to a segment; when the record is synced
   ([When a record is synced](#when-a-record-is-synced)), the entry is swapped for an `ON_DISK` one under the shard's
   write lock, if the value has not changed meanwhile (same block, same
@@ -319,6 +331,9 @@ With the tier on, reaching `maxmemory` demotes before it evicts.
 - Collections are demoted whole and promoted whole. A collection in use
   stays in memory by the same access rule as a string; a very large
   collection that is touched often is simply never chosen.
+- Not demoted yet, and to be before 1.4 is released: hashes and sets whose
+  fields or members have deadlines (the sweep that keeps those looks at the
+  value), time series, vector sets, and values longer than a segment.
 - Search and vector indexes hold the documents they index in memory:
   an indexed hash or JSON key is not demoted in 1.4.
 - Demotion and promotion are not writes to the dataset: no keyspace event,

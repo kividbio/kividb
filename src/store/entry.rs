@@ -524,6 +524,20 @@ impl Entry {
     /// The value, for as long as the entry lives.
     #[inline(always)]
     pub(super) fn value<'a>(self) -> ValueRef<'a> {
+        self.value_or(Self::value_apart)
+    }
+
+    /// The value, for a command that needs it: one on disk is noted, to be
+    /// read back before the command runs again (`promote`). The shard is
+    /// locked.
+    #[inline(always)]
+    pub(super) fn wanted<'a>(self) -> ValueRef<'a> {
+        self.value_or(Self::wanted_apart)
+    }
+
+    /// The value, by `apart` unless it is an inline string.
+    #[inline(always)]
+    fn value_or<'a>(self, apart: impl FnOnce(Self) -> ValueRef<'a>) -> ValueRef<'a> {
         let klen = self.klen();
         if self.form() == INLINE {
             let vlen = self.header().vlen as usize;
@@ -537,7 +551,7 @@ impl Entry {
             };
             ValueRef::String(StrRef::bytes(bytes))
         } else {
-            self.value_apart()
+            apart(self)
         }
     }
 
@@ -550,6 +564,24 @@ impl Entry {
         if self.form() == WHOLE {
             ValueRef::from(self.whole())
         } else {
+            ValueRef::OnDisk(DiskRef::new(self))
+        }
+    }
+
+    /// [`wanted`](Self::wanted) of an entry that is not [`INLINE`]: as
+    /// [`value_apart`](Self::value_apart).
+    #[inline(never)]
+    fn wanted_apart<'a>(self) -> ValueRef<'a> {
+        #[cold]
+        #[inline(never)]
+        fn meet(entry: Entry) {
+            // SAFETY: the shard is locked, so the entry lives.
+            super::promote::meet(unsafe { EntryRef::new(entry) });
+        }
+        if self.form() == WHOLE {
+            ValueRef::from(self.whole())
+        } else {
+            meet(self);
             ValueRef::OnDisk(DiskRef::new(self))
         }
     }
@@ -1187,6 +1219,11 @@ impl EntryRef {
         self.0.blessed()
     }
 
+    /// Where the value is, if it is on disk.
+    pub fn disk(&self) -> Option<OnDisk> {
+        self.0.disk()
+    }
+
     /// Whether `entry` is this one.
     pub(super) fn is(&self, entry: Entry) -> bool {
         self.0 == entry
@@ -1244,6 +1281,33 @@ impl Taken {
         self.0.blessed()
     }
 
+    /// Where the value is, if it is on disk: the record is the caller's, to
+    /// give to another key or to release. The entry back if it is not.
+    pub fn into_on_disk(self) -> Result<OnDisk, Taken> {
+        let Some(at) = self.0.disk() else {
+            return Err(self);
+        };
+        let entry = self.into_entry();
+        // SAFETY: the hold was this one's: the table's, given up.
+        unsafe { entry.let_go() };
+        Ok(at)
+    }
+
+    /// The same key with its value where `moved` says, if it is on disk: for
+    /// a key that goes to another database, whose record says which it was
+    /// written for. Everything else of the key goes with it.
+    pub fn with_record(self, moved: impl FnOnce(OnDisk) -> OnDisk) -> Taken {
+        let Some(at) = self.0.disk() else {
+            return self;
+        };
+        let new = Entry::on_disk(self.0.key(), moved(at), self.0.expires());
+        new.goes_on_from(self.0);
+        let old = self.into_entry();
+        // SAFETY: as in `into_on_disk`; the new entry names the record.
+        unsafe { old.let_go() };
+        Taken(new)
+    }
+
     /// The entry, and with it the hold this had: for the table to take it
     /// back (`ShardMap::put_back`).
     pub(super) fn into_entry(self) -> Entry {
@@ -1258,7 +1322,8 @@ impl Taken {
         self.0.held_size(true)
     }
 
-    /// The value, owned, to keep (under another key, say).
+    /// The value, owned, to keep (under another key, say). Not of a value on
+    /// disk: [`into_on_disk`](Self::into_on_disk) takes that first.
     pub fn into_value(self) -> KiviDBValue {
         let entry = self.0;
         std::mem::forget(self);
@@ -1269,8 +1334,12 @@ impl Taken {
     /// The value, owned, to be freed: what `UNLINK` hands to be freed in
     /// the background. Unlike [`Taken::into_value`], what a frozen snapshot
     /// still holds of the entry is all counted as memory deleting keys does
-    /// not give back, as when it is dropped.
+    /// not give back, as when it is dropped. A value on disk leaves an empty
+    /// string to free: its record is released here.
     pub fn into_value_to_free(self) -> KiviDBValue {
+        if self.0.disk().is_some() {
+            return KiviDBValue::String(SharedBytes::from(&b""[..]));
+        }
         let entry = self.0;
         std::mem::forget(self);
         // SAFETY: the hold was this one's.

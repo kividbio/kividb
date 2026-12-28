@@ -3282,7 +3282,7 @@ pub fn reindex_key_naming(
         // not written.
         let there = store
             .get(db)
-            .is_some_and(|d| crate::store::get_shard(d, key).read().peek(key).is_some());
+            .is_some_and(|d| crate::store::get_shard(d, key).read().is_there(key));
         if there {
             note_replayed(index_store, db, key, IndexOn::Hash, |def| {
                 moves(def, &[], how, named)

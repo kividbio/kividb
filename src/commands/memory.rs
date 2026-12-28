@@ -97,8 +97,8 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let shard = store::get_shard(db, key);
     let map = read_lock!(shard);
 
-    let value = match map.get(key) {
-        Some(v) => v,
+    let value = match map.look(key) {
+        Some((v, _)) => v,
         None => return Some(resp_null_bulk()),
     };
 
@@ -121,7 +121,11 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
         // next appends too: memory it holds.
         ValueRef::String(b) => size_class(16 + key.len() + 2 + b.len() + 2) + b.spare(),
 
-        // Its record takes disk, not memory.
+        // Its record takes disk, not memory: a string's key is counted as
+        // above, with what finds the record for a value.
+        ValueRef::OnDisk(disk) if disk.at().kind == crate::store::Kind::String => {
+            size_class(16 + key.len() + 4)
+        }
         ValueRef::OnDisk(_) => entry(),
 
         // Chunks of packed elements are counted as allocated, room to spare

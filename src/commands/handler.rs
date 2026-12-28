@@ -1100,8 +1100,25 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
     // What the command records of its effects is read below whether or not
     // the write is observed (`script_feed::effects_begin_if_read`).
     let script_call = replication::script_feed::ScriptCall::enter();
-    let result = dispatch_command_handlers(ctx, name2)
-        .unwrap_or_else(|| resp_error("ERR Unknown Redis command called from script"));
+    let result = loop {
+        // Values on disk are read back in place: a script has no connection
+        // to wait.
+        let tiered = crate::store::promote::on();
+        if tiered
+            && crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name2, &ctx.cmd)
+            && let Err(e) = crate::store::promote::promote_met(ctx.store)
+        {
+            break disk_error(&e);
+        }
+        let result = dispatch_command_handlers(ctx, name2)
+            .unwrap_or_else(|| resp_error("ERR Unknown Redis command called from script"));
+        if !(tiered && crate::store::promote::met()) {
+            break result;
+        }
+        if let Err(e) = crate::store::promote::promote_met(ctx.store) {
+            break disk_error(&e);
+        }
+    };
     drop(script_call);
     // Counted for `INFO commandstats`, like a command a client sends.
     crate::cmdstats::record(name2, &ctx.cmd, &result, started.elapsed());
@@ -1704,13 +1721,17 @@ fn checked_in_gate(
 const WAIT_OUT_HANDOFF: &[u8] = b"\0wait out the handoff\0";
 /// See [`WAIT_OUT_HANDOFF`].
 const WAIT_UNTIL_MOVED: &[u8] = b"\0wait until its keys have moved\0";
+/// What `run_command` answers for a command that asked for values on disk,
+/// and has changed nothing: they are read back and it runs again.
+const READ_BACK_FIRST: &[u8] = b"\0read its values back first\0";
 
 /// Whether `reply` is a write sent back by [`checked_in_gate`] to wait. No
 /// reply that is sent begins with a zero byte, so this is one compare for
 /// every other.
 #[inline(always)]
 fn sent_back_to_wait(reply: &[u8]) -> bool {
-    reply.first() == Some(&0) && (reply == WAIT_OUT_HANDOFF || reply == WAIT_UNTIL_MOVED)
+    reply.first() == Some(&0)
+        && (reply == WAIT_OUT_HANDOFF || reply == WAIT_UNTIL_MOVED || reply == READ_BACK_FIRST)
 }
 
 /// For a write that [`checked_in_gate`] sent back as `reply`: wait, out of
@@ -1732,6 +1753,13 @@ fn dispatched_again_after_waiting(
     mut reply: Vec<u8>,
 ) -> Vec<u8> {
     while sent_back_to_wait(&reply) {
+        if reply == READ_BACK_FIRST {
+            if let Err(e) = crate::store::promote::promote_met(ctx.store) {
+                return disk_error(&e);
+            }
+            reply = run_command(ctx, name, started);
+            continue;
+        }
         crate::command_gate::reopen_for_a_wait();
         if crate::pause::hands_back_a_wait() {
             return crate::pause::HELD_IN_GATE.to_vec();
@@ -1748,6 +1776,28 @@ fn dispatched_again_after_waiting(
         reply = crate::cluster::routing::dispatched_again(|| run_command(ctx, name, started));
     }
     reply
+}
+
+/// The answer to a command whose value could not be read from disk. Never a
+/// nil: the key is there.
+#[cold]
+fn disk_error(e: &std::io::Error) -> Vec<u8> {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        return resp_error("TIERBUSY the disk did not take the read in time");
+    }
+    resp_error(&format!("IOERR a value could not be read from disk: {e}"))
+}
+
+/// The command asked for values on disk: nothing it began outlives it. The
+/// events held back for `overwritten` are sent: only keys past their time
+/// have any by now.
+#[cold]
+#[inline(never)]
+fn read_back_first(ctx: &Ctx, watch: &KeyspaceWatch) -> Vec<u8> {
+    if watch.replacing.is_some() {
+        crate::keyspace_events::replay(ctx.pubsub, crate::keyspace_events::release());
+    }
+    READ_BACK_FIRST.to_vec()
 }
 
 /// Over `maxmemory`: room made for the command, by eviction in the order of
@@ -2443,15 +2493,21 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     // of the keys before the command runs (see `KeyspaceWatch`). With none
     // of them on, which is the default, this is one load and a branch, and
     // one pointer kept across the command.
-    let keyspace_watch = if crate::keyspace_events::KS_FLAGS
-        .load(std::sync::atomic::Ordering::Relaxed)
-        & KeyspaceWatch::FLAGS
-        != 0
-    {
-        KeyspaceWatch::begin(ctx, name, writes_operation)
-    } else {
-        None
-    };
+    //
+    // The same test finds that values may be on disk: a command that has to
+    // have them before it starts has them read back first (`store::promote`).
+    let watched = crate::keyspace_events::KS_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
+        & KeyspaceWatch::FLAGS;
+    let mut keyspace_watch = None;
+    if watched != 0 {
+        if watched & crate::keyspace_events::KS_TIER == 0 {
+            keyspace_watch = KeyspaceWatch::begin(ctx, name, writes_operation);
+        } else if let Some(first) =
+            KeyspaceWatch::begin_tiered(ctx, name, writes_operation, &mut keyspace_watch)
+        {
+            return first;
+        }
+    }
 
     // Under an eviction policy that goes by use, the command's own lookups
     // write it (see `eviction`): one atomic load when there is none. A
@@ -2509,11 +2565,16 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     }
 
     if let Some(watch) = keyspace_watch {
+        if watch.tiered && crate::store::promote::met() {
+            return read_back_first(ctx, &watch);
+        }
         watch.end(ctx);
     }
     // The events of the commands that announce none of their own (#160).
     if writes_operation
-        && crate::keyspace_events::KS_FLAGS.load(std::sync::atomic::Ordering::Relaxed) != 0
+        && crate::keyspace_events::KS_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
+            & !crate::keyspace_events::KS_TIER
+            != 0
     {
         announce_command_events(ctx, name, &result);
     }
@@ -2743,6 +2804,8 @@ struct KeyspaceWatch {
     missed: Vec<usize>,
     /// `o` / `c` (see `replace_watch_begin`).
     replacing: Option<ReplaceWatch>,
+    /// Values may be on disk: whether the command met one is asked after it.
+    tiered: bool,
 }
 
 impl KeyspaceWatch {
@@ -2750,7 +2813,35 @@ impl KeyspaceWatch {
     const FLAGS: u32 = crate::keyspace_events::KS_NEW
         | crate::keyspace_events::KS_KEY_MISS
         | crate::keyspace_events::KS_OVERWRITTEN
-        | crate::keyspace_events::KS_TYPE_CHANGED;
+        | crate::keyspace_events::KS_TYPE_CHANGED
+        | crate::keyspace_events::KS_TIER;
+
+    /// [`begin`](Self::begin) when values may be on disk: the answer that has
+    /// some read back first, if the command is to have them before it starts.
+    /// Out of line, off the way of a server without a storage tier.
+    #[cold]
+    #[inline(never)]
+    fn begin_tiered(
+        ctx: &Ctx,
+        name: &str,
+        writes_operation: bool,
+        watch: &mut Option<KeyspaceWatch>,
+    ) -> Option<Vec<u8>> {
+        if crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name, &ctx.cmd) {
+            return Some(READ_BACK_FIRST.to_vec());
+        }
+        let begun = Self::begin(ctx, name, writes_operation).unwrap_or(KeyspaceWatch {
+            absent: Vec::new(),
+            missed: Vec::new(),
+            replacing: None,
+            tiered: true,
+        });
+        *watch = Some(KeyspaceWatch {
+            tiered: true,
+            ..begun
+        });
+        None
+    }
 
     /// The watch of the command `name`, if any of those classes is on and
     /// there is something to watch. Inline, as is `end`: with `m` on every
@@ -2778,6 +2869,7 @@ impl KeyspaceWatch {
                 absent: Vec::new(),
                 missed,
                 replacing: None,
+                tiered: false,
             });
         }
         let absent = if flags() & crate::keyspace_events::KS_NEW != 0 {
@@ -2800,6 +2892,7 @@ impl KeyspaceWatch {
             absent,
             missed: Vec::new(),
             replacing,
+            tiered: false,
         })
     }
 
@@ -2810,6 +2903,7 @@ impl KeyspaceWatch {
             absent,
             missed,
             replacing,
+            tiered: _,
         } = self;
         if let Some(watch) = replacing {
             replace_watch_end(ctx, watch);
@@ -3748,8 +3842,7 @@ fn settle_written_keys(ctx: &Ctx, name: &str) {
                     || ctx.store.get(db).is_some_and(|d| {
                         crate::store::get_shard(d, ctx.cmd[1])
                             .read()
-                            .peek(ctx.cmd[1])
-                            .is_some()
+                            .is_there(ctx.cmd[1])
                     }));
             for pos in crate::keyspec::key_positions(name, &ctx.cmd).iter() {
                 let key = ctx.cmd[pos];

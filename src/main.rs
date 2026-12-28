@@ -484,10 +484,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     give_back::set_enabled(config.allocator_give_back);
     snapshot::SNAPSHOT_DATABASES.store(config.databases, std::sync::atomic::Ordering::Relaxed);
     snapshot::SNAPSHOT_CLUSTER.store(config.cluster_enabled, std::sync::atomic::Ordering::Relaxed);
-    keyspace_events::KS_FLAGS.store(
-        keyspace_events::parse_ks_flags(&config.notify_keyspace_events),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    keyspace_events::set_classes(keyspace_events::parse_ks_flags(
+        &config.notify_keyspace_events,
+    ));
     let started_at = Instant::now();
     if let Some(l) = log::parse_level(&config.loglevel) {
         LOG_LEVEL.store(l, std::sync::atomic::Ordering::Relaxed);

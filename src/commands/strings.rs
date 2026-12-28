@@ -734,7 +734,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let mut map = write_lock!(shard);
             // A key of another type is left as it is, with its time to live
             // and its LFU count (#221): looked at, not taken out and put back.
-            match map.remove_if(key, |value| matches!(value, ValueRef::String(_))) {
+            let is_string = |value: ValueRef<'_>| {
+                if let ValueRef::OnDisk(disk) = value {
+                    disk.want();
+                }
+                matches!(value, ValueRef::String(_))
+            };
+            match map.remove_if(key, is_string) {
                 store::Removal::Taken(taken) => {
                     drop(map);
                     let ValueRef::String(v) = taken.value() else {
@@ -1727,7 +1733,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // compare-and-delete exists to prevent.
             let shard = store::get_shard(&ctx.store[db_idx], key);
             let mut map = write_lock!(shard);
-            let should_delete = match map.get(key) {
+            // Without a condition the value is not needed: one on disk is
+            // not read.
+            let found = if cmd.len() == 2 {
+                map.look(key).map(|(value, _)| value)
+            } else {
+                map.get(key)
+            };
+            let should_delete = match found {
                 None => return Some(resp_integer(0)),
                 Some(_) if cmd.len() == 2 => true,
                 Some(ValueRef::String(stored)) => {
