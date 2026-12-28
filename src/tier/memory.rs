@@ -1,0 +1,233 @@
+//! A [`SegmentStore`] that keeps its records in memory: what the engine's
+//! tests run on. It is as strict as the interface allows, so that a caller
+//! that breaks a rule of it panics here: a record released twice, or pinned
+//! after its release. Ids are used again at once, the last one released
+//! first, so that an id kept too long names another record.
+
+use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
+use parking_lot::Mutex;
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+
+struct Kept {
+    key_hash: u64,
+    db: u16,
+    payload: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Table {
+    slots: Vec<Option<Arc<Kept>>>,
+    free: Vec<u32>,
+    live_bytes: u64,
+}
+
+pub struct MemoryStore {
+    seed: u64,
+    /// The bytes of payloads it takes: past them, an append finds it full.
+    most_bytes: u64,
+    table: Mutex<Table>,
+}
+
+/// A record held: it can be read after its release.
+pub struct Pinned {
+    record: Arc<Kept>,
+    expect: Expect,
+}
+
+impl MemoryStore {
+    pub fn new(seed: u64, most_bytes: u64) -> Self {
+        MemoryStore {
+            seed,
+            most_bytes,
+            table: Mutex::default(),
+        }
+    }
+}
+
+impl SegmentStore for MemoryStore {
+    type Pinned = Pinned;
+
+    fn append(&self, record: Record<'_>) -> io::Result<ExtentId> {
+        let mut table = self.table.lock();
+        let bytes = table.live_bytes + record.payload.len() as u64;
+        if bytes > self.most_bytes {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let kept = Arc::new(Kept {
+            key_hash: record.key_hash,
+            db: record.db,
+            payload: record.payload.to_vec(),
+        });
+        let id = match table.free.pop() {
+            Some(id) => {
+                table.slots[id as usize] = Some(kept);
+                id
+            }
+            None => {
+                let id =
+                    u32::try_from(table.slots.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                table.slots.push(Some(kept));
+                id
+            }
+        };
+        table.live_bytes = bytes;
+        Ok(ExtentId(id))
+    }
+
+    fn durable(&self) -> Completion<()> {
+        Completion::ready(Ok(()))
+    }
+
+    fn record_hash(&self, key: &[u8]) -> u64 {
+        xxhash_rust::xxh3::xxh3_64_with_seed(key, self.seed)
+    }
+
+    fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
+        let table = self.table.lock();
+        let record = table.slots.get(extent.0 as usize).cloned().flatten();
+        Pinned {
+            record: record.expect("an entry names a record that was released"),
+            expect,
+        }
+    }
+
+    fn read(&self, pinned: Pinned, _deadline: Instant) -> Completion<Buf> {
+        let Pinned { record, expect } = pinned;
+        let found = (record.key_hash, record.db, record.payload.len());
+        Completion::ready(
+            if found == (expect.key_hash, expect.db, expect.len as usize) {
+                Ok(Buf::new(record.payload.clone()))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the record is not the one its entry names",
+                ))
+            },
+        )
+    }
+
+    fn release(&self, extent: ExtentId) {
+        let mut table = self.table.lock();
+        let record = table
+            .slots
+            .get_mut(extent.0 as usize)
+            .and_then(Option::take);
+        let record = record.expect("a record was released twice");
+        table.live_bytes -= record.payload.len() as u64;
+        table.free.push(extent.0);
+    }
+
+    fn stats(&self) -> TierStats {
+        let table = self.table.lock();
+        TierStats {
+            records: (table.slots.len() - table.free.len()) as u64,
+            live_bytes: table.live_bytes,
+            table_bytes: (table.slots.capacity() * size_of::<Option<Arc<Kept>>>()) as u64,
+            ..TierStats::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn append(store: &MemoryStore, key: &[u8], payload: &[u8]) -> (ExtentId, Expect) {
+        let key_hash = store.record_hash(key);
+        let id = store
+            .append(Record {
+                key_hash,
+                db: 0,
+                kind: 1,
+                payload,
+            })
+            .unwrap();
+        (
+            id,
+            Expect {
+                key_hash,
+                db: 0,
+                len: payload.len() as u32,
+            },
+        )
+    }
+
+    fn read(store: &MemoryStore, id: ExtentId, expect: Expect) -> io::Result<Vec<u8>> {
+        store
+            .read_now(store.pin(id, expect), Instant::now())
+            .map(|buf| buf.to_vec())
+    }
+
+    #[test]
+    fn a_record_reads_back_until_it_is_released() {
+        let store = MemoryStore::new(1, 1 << 20);
+        let (a, a_is) = append(&store, b"a", b"first");
+        let (b, b_is) = append(&store, b"b", b"");
+        assert_ne!(a, b);
+        assert_eq!(read(&store, a, a_is).unwrap(), b"first");
+        assert_eq!(read(&store, b, b_is).unwrap(), b"");
+        assert_eq!((store.stats().records, store.stats().live_bytes), (2, 5));
+        store.release(a);
+        assert_eq!((store.stats().records, store.stats().live_bytes), (1, 0));
+        assert_eq!(read(&store, b, b_is).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_pinned_record_outlives_its_release_and_its_id() {
+        let store = MemoryStore::new(1, 1 << 20);
+        let (id, is) = append(&store, b"a", b"first");
+        let pinned = store.pin(id, is);
+        store.release(id);
+        let (again, _) = append(&store, b"b", b"second");
+        assert_eq!(again, id, "the id is used again at once");
+        assert_eq!(&*store.read_now(pinned, Instant::now()).unwrap(), b"first");
+    }
+
+    #[test]
+    fn a_record_of_another_key_database_or_length_is_an_error() {
+        let store = MemoryStore::new(1, 1 << 20);
+        let (id, is) = append(&store, b"a", b"value");
+        for other in [
+            Expect {
+                key_hash: store.record_hash(b"b"),
+                ..is
+            },
+            Expect { db: 1, ..is },
+            Expect { len: 4, ..is },
+        ] {
+            assert_eq!(
+                read(&store, id, other).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(read(&store, id, is).unwrap(), b"value");
+    }
+
+    #[test]
+    fn a_full_store_keeps_nothing_of_what_it_refuses() {
+        let store = MemoryStore::new(1, 8);
+        let (id, is) = append(&store, b"a", b"12345");
+        let refused = store.append(Record {
+            key_hash: 0,
+            db: 0,
+            kind: 1,
+            payload: b"6789",
+        });
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!((store.stats().records, store.stats().live_bytes), (1, 5));
+        assert_eq!(read(&store, id, is).unwrap(), b"12345");
+        store.release(id);
+        append(&store, b"b", b"6789");
+    }
+
+    #[test]
+    #[should_panic(expected = "released twice")]
+    fn a_second_release_panics() {
+        let store = MemoryStore::new(1, 1 << 20);
+        let (id, _) = append(&store, b"a", b"value");
+        store.release(id);
+        store.release(id);
+    }
+}

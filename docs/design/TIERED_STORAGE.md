@@ -619,6 +619,9 @@ What root sync brings with it:
 Everything below this line is one module (`src/tier/`), with no knowledge
 of keys' meaning, commands or locks above it. The engine calls it; it
 calls back only where said.
+The calls that keep, read and release records are in the code as a trait
+(`src/tier/mod.rs`), which has the exact signatures; those for captures and
+restarts follow with step 4.
 
 ```rust
 pub struct ExtentId(u32);
