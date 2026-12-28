@@ -80,14 +80,16 @@ impl SlotTable {
         }
     }
 
-    /// This node, or the master it replicates, has become the owner of slots.
+    /// This node, or the master it replicates, has become the owner of slots; or
+    /// that master has given some up, and this node is about to follow their
+    /// new owner: for a moment it serves none of them, and then all again.
     /// Said with the table locked, as [`Self::note_moved`] is.
     fn note_gain(&self) {
         self.gains.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// How many times this node, or the master it replicates, has become the
-    /// owner of slots: none has between two reads that find the same count.
+    /// How many times [`Self::note_gain`] was said: between two reads that find
+    /// the same count, no slot this node served went and came back.
     /// An import that begins, or `SETSLOT IMPORTING`, changes no owner and
     /// is not counted.
     pub(crate) fn gains(&self) -> u64 {
@@ -1963,7 +1965,10 @@ impl ClusterState {
             return true;
         };
         let repl_state = &hooks.replica_starter.repl_state;
+        // Its indexes are a part of it: they are filled after a full sync, and go
+        // on being so if the link to the master ends meanwhile.
         !repl_state.dataset_replacing.load(Ordering::SeqCst)
+            && repl_state.rebuilding_indexes.load(Ordering::SeqCst) == 0
             && (self.follows_with_its_data.load(Ordering::Relaxed)
                 || repl_state.holds_dataset_of(node_id_str(&master)))
     }
@@ -2990,6 +2995,8 @@ impl ClusterState {
             if !gains.is_empty() {
                 self.followed_imports.note_gains(owner_id, &gains);
                 self.slots.note_gain();
+            } else if shard_lost_slots {
+                self.slots.note_gain();
             }
             left = moved.len();
             self.slots.note_moved(moved);
@@ -3008,6 +3015,10 @@ impl ClusterState {
         }
         if !changed {
             return;
+        }
+        if shard_lost_slots {
+            // Tests: held here, before this node follows the new owner.
+            crate::aof::failpoint("slots-claimed");
         }
         if yielded {
             self.yielded_to.lock().insert(owner_id);

@@ -19903,6 +19903,66 @@ fn a_search_during_which_a_slot_changes_hands_finds_its_documents() {
     }
 }
 
+/// A master hands its slots to its replica while it reads its own part of a
+/// search it coordinates: between the claim of them and its following the new
+/// owner, it serves none. It is held (`slots-claimed`) between the two while
+/// that part is read, and the search finds every document all the same, or
+/// says that it cannot.
+#[test]
+fn a_search_during_a_handover_to_a_replica_finds_every_document() {
+    const BEGINS: &str = "search-part-begins";
+    const READ: &str = "search-part-read";
+    const CLAIMED: &str = "slots-claimed";
+    let points = [BEGINS, READ, CLAIMED].join(",");
+    let mut first = vec![Node::start_with_env(
+        &["--threads", "8"],
+        &[("KIVIDB_TEST_FAILPOINTS", &points)],
+    )];
+    first.extend((0..2).map(|_| Node::start(&[])));
+    let (mut nodes, _) = form_cluster_of(first);
+    let replica = add_replica(&nodes, &nodes[0]);
+    nodes.push(replica);
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 4);
+    documents_across(&nodes, 0..=2999);
+    assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+
+    let mut c = nodes[0].conn();
+    send_search(&mut c);
+    let begins = wait_hold(&nodes[0], BEGINS, 1);
+    let r = nodes[3].conn().cmd(&["CLUSTER", "FAILOVER"]);
+    assert!(r.is_ok(), "{r:?}");
+    let claimed = wait_hold(&nodes[0], CLAIMED, 1);
+    std::fs::remove_file(begins).unwrap();
+    let read = wait_hold(&nodes[0], READ, 1);
+    std::fs::remove_file(claimed).unwrap();
+    wait_until("it to follow", Duration::from_secs(20), || {
+        !nodes[0].is_master()
+    });
+    std::fs::remove_file(read).unwrap();
+    // Run again, and not held then.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let reply = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                for name in [BEGINS, READ, CLAIMED] {
+                    for hold in holds_of(&nodes[0], name) {
+                        let _ = std::fs::remove_file(hold);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let reply = c.read();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        reply.unwrap()
+    });
+    match reply {
+        Resp::Array(found) => assert_eq!(found[0].int(), 60),
+        Resp::Error(why) => assert!(why.starts_with("CLUSTERDOWN"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A search sent on `c`, its reply not read yet.
 fn send_search(c: &mut Conn) {
     c.stream

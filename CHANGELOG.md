@@ -142,6 +142,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A search across a cluster covers a handover.** A search that runs while a
+  master hands its slots to its replica is run again, and counts the documents of
+  those slots once. A replica answers searches after a full sync once its indexes
+  are filled, also when its link to the master ends meanwhile.
 - **With `maxmemory` set, throughput on many cores is that of a server without a limit.** The check
   every command makes against the limit adds up the threads' counters only when memory has moved by
   enough, or once a millisecond. On 48 cores of a c7i.metal-24xl, 100-byte values at pipeline 16

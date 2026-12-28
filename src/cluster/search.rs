@@ -1343,6 +1343,8 @@ fn done(
 /// ([`ask_again`]), and the error is a placeholder its caller returns, which no
 /// client is sent.
 pub fn fan_out(ctx: &mut Ctx, before: Served) -> Result<Vec<Reply>, String> {
+    // Tests: held here, once this node's part is read.
+    crate::aof::failpoint("search-part-read");
     let after = Served::now(ctx.cluster);
     let moved = ctx.cluster.slots.moved();
     let mut parts = vec![Some(Around {
