@@ -48,20 +48,22 @@ const OVER: usize = 64;
 /// its dispatches. Long, as what comes after is to evict or to refuse: when
 /// memory use does not come down, it is told so much sooner ([`FALLING`]).
 const ROOM_WAIT: Duration = Duration::from_secs(2);
-/// How long a value read back waits for room before it is put in memory.
+/// How long a command whose values were read back waits for room before it runs.
 const READ_WAIT: Duration = Duration::from_millis(100);
 /// For how long memory use may stay over the limit without coming down before
 /// values going to disk are taken to make no room.
 const FALLING: Duration = Duration::from_millis(50);
 /// For how long that holds, before they are waited for again: twice as long
-/// each time in a row, up to the second.
+/// each time in a row, up to the second. Not long: what is written meanwhile may
+/// well go, and keys are evicted for it.
 const STUCK_FIRST: Duration = Duration::from_millis(100);
-const STUCK_LONGEST: Duration = Duration::from_millis(3200);
+const STUCK_LONGEST: Duration = Duration::from_millis(400);
 
 /// Values going to disk make no room at the moment: the policy decides.
 static STUCK: AtomicBool = AtomicBool::new(false);
-/// Bytes that commands wait to have free besides (`sketch::room`).
-static WANTED: AtomicUsize = AtomicUsize::new(0);
+/// Bytes that commands wait to have free besides (`sketch::room`), one for each
+/// that waits. Room is made for the largest: they get it one after another.
+static WANTED: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
 /// A round has ended.
 static ROUND: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Whether a round may be under way.
@@ -107,13 +109,17 @@ fn limit() -> usize {
     }
 }
 
+fn most_wanted() -> usize {
+    WANTED.lock().iter().copied().max().unwrap_or(0)
+}
+
 /// What memory use is kept at: under `maxmemory` by [`AHEAD`] and what is
 /// [`WANTED`], or at [`KEEP`].
 fn mark() -> usize {
     let limit = limit();
     let limit = match limit {
         usize::MAX => limit,
-        _ => (limit - limit / AHEAD).saturating_sub(WANTED.load(Ordering::Relaxed)),
+        _ => (limit - limit / AHEAD).saturating_sub(most_wanted()),
     };
     limit.min(KEEP.load(Ordering::SeqCst))
 }
@@ -154,13 +160,16 @@ pub async fn room(wanted: usize, until: tokio::time::Instant) {
     struct Wants(usize);
     impl Drop for Wants {
         fn drop(&mut self) {
-            WANTED.fetch_sub(self.0, Ordering::Relaxed);
+            let mut wanted = WANTED.lock();
+            if let Some(at) = wanted.iter().position(|bytes| *bytes == self.0) {
+                wanted.swap_remove(at);
+            }
         }
     }
     if !(makes_room() && short_of(wanted)) {
         return;
     }
-    WANTED.fetch_add(wanted, Ordering::Relaxed);
+    WANTED.lock().push(wanted);
     let _wants = Wants(wanted);
     if let Some(thread) = THREAD.get() {
         thread.unpark();
@@ -172,15 +181,11 @@ pub async fn room(wanted: usize, until: tokio::time::Instant) {
     }
 }
 
-/// Before a value read back is put in memory over the limit: until there is
-/// room, for a moment at most. Reads alone would otherwise bring values back
-/// faster than they go.
-pub async fn room_to_read() {
-    let until = tokio::time::Instant::now() + READ_WAIT;
-    while super::promote::on() && short_of(0) && tokio::time::Instant::now() < until {
-        let look = until.min(tokio::time::Instant::now() + LOOK);
-        let _ = tokio::time::timeout_at(look, ROUND.notified()).await;
-    }
+/// After a command's values are back, and before it runs: until there is room,
+/// for a moment at most. Reads alone would otherwise bring values back faster
+/// than they go. Not when values going make no room: it would be for nothing.
+pub async fn room_after_reading() {
+    room(0, tokio::time::Instant::now() + READ_WAIT).await;
 }
 
 /// Whether memory use comes down as values go: the thread's own notes.
@@ -188,9 +193,13 @@ struct Falling {
     /// The least it was since it was last under the limit, and when that was.
     least: usize,
     at: Instant,
+    /// What was wanted then: of another size, it is another wait.
+    wanted: usize,
     /// Not waited for until then.
     stuck_until: Option<Instant>,
     stuck_for: Duration,
+    /// Since when they make room again.
+    good_since: Option<Instant>,
 }
 
 impl Falling {
@@ -198,15 +207,17 @@ impl Falling {
         Falling {
             least: usize::MAX,
             at: Instant::now(),
+            wanted: 0,
             stuck_until: None,
             stuck_for: STUCK_FIRST,
+            good_since: None,
         }
     }
 
     /// After a look, or after a round that moved `went` values: `None` if none
     /// was needed. By what memory use did and not by what went: values that are
     /// read back as fast as they go make no room.
-    fn note(&mut self, went: Option<usize>) {
+    fn note(&mut self, went: Option<Round>) {
         let (now, used) = (Instant::now(), crate::memory_use::counted());
         let Some(went) = went else {
             *self = Falling::new();
@@ -219,14 +230,17 @@ impl Falling {
         if self.stuck_until.take().is_some() {
             (self.least, self.at) = (usize::MAX, now);
         }
-        let limit = limit().saturating_sub(WANTED.load(Ordering::Relaxed));
-        if used < self.least || used <= limit {
-            (self.least, self.at) = (used, now);
+        let wanted = most_wanted();
+        if used < self.least || used <= limit().saturating_sub(wanted) || wanted != self.wanted {
+            (self.least, self.at, self.wanted) = (used, now, wanted);
         }
-        let stuck = went == 0 || now.duration_since(self.at) >= FALLING;
+        let stuck = went.written == 0 || now.duration_since(self.at) >= FALLING;
         if stuck {
             self.stuck_until = Some(now + self.stuck_for);
             self.stuck_for = (self.stuck_for * 2).min(STUCK_LONGEST);
+            self.good_since = None;
+        } else if now.duration_since(*self.good_since.get_or_insert(now)) >= STUCK_LONGEST {
+            self.stuck_for = STUCK_FIRST;
         }
         STUCK.store(stuck, Ordering::Relaxed);
     }
@@ -244,13 +258,15 @@ fn run(store: &Store) {
         if crate::memory_use::counted() > mark() {
             // A panic is one batch's: its values are in memory still.
             let round = std::panic::AssertUnwindSafe(|| round(store));
-            went = Some(std::panic::catch_unwind(round).unwrap_or(0));
+            went = Some(std::panic::catch_unwind(round).unwrap_or_default());
         }
         falling.note(went);
         BUSY.store(false, Ordering::SeqCst);
         ROUND.notify_waiters();
         std::thread::park_timeout(match went {
-            Some(0) => REST,
+            Some(Round { written: 0, .. }) => REST,
+            // All in use: they are let go of soon.
+            Some(Round { went: 0, .. }) => LOOK,
             Some(_) => continue,
             None => LOOK,
         });
@@ -289,10 +305,18 @@ impl Drop for Written {
     }
 }
 
-/// One batch to disk: how many went.
-fn round(store: &Store) -> usize {
+/// What became of a batch: how many values were written, and how many of them
+/// went. The others are in use, or changed meanwhile.
+#[derive(Clone, Copy, Default)]
+struct Round {
+    written: usize,
+    went: usize,
+}
+
+/// One batch to disk.
+fn round(store: &Store) -> Round {
     let Some(tier) = crate::tier::store() else {
-        return 0;
+        return Round::default();
     };
     let mut written: Vec<(usize, EntryRef, Written)> = Vec::new();
     let mut bytes = 0;
@@ -329,7 +353,7 @@ fn round(store: &Store) -> usize {
         }
     }
     if written.is_empty() {
-        return 0;
+        return Round::default();
     }
     let extents: Vec<ExtentId> = written.iter().map(|(_, _, at)| at.extent).collect();
     if let Err(e) = tier.durable(&extents).wait() {
@@ -338,16 +362,20 @@ fn round(store: &Store) -> usize {
             crate::loglevel::WARN,
             "Tiered storage: values could not be written to disk, and stay in memory: {e}"
         );
-        return 0;
+        return Round::default();
     }
+    let tried = written.len();
     let mut went = 0;
     for (db, held, at) in written {
         if swap(store, db, held, at) {
             went += 1;
         }
     }
-    DEMOTED.fetch_add(went, Ordering::Relaxed);
-    went as usize
+    DEMOTED.fetch_add(went as u64, Ordering::Relaxed);
+    Round {
+        written: tried,
+        went,
+    }
 }
 
 /// Have the key of `held` name its record on disk, `at`, in place of its value,

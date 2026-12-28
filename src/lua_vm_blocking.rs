@@ -1004,7 +1004,7 @@ pub(crate) enum ScriptWait {
     /// connection to wait once it runs, and may hold a worker thread.
     Disk(crate::store::promote::Reads),
     /// They are back, or could not be read.
-    Read(std::io::Result<()>),
+    Read(std::io::Result<crate::store::promote::Pins>),
 }
 
 #[cfg(feature = "lua")]

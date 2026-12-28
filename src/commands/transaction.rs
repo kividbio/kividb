@@ -226,26 +226,32 @@ fn no_room(name: &str, cmd: &[&[u8]], repl_state: &crate::replication::ReplState
 }
 
 /// What an `EXEC` waits for before it takes its gates, if for anything: its
-/// queue's values on disk, once (`read`: it has); and room at `maxmemory`, which
-/// those values may have taken.
+/// queue's values on disk, looked for once, and held from then on (`read`); and
+/// room at `maxmemory`, which those values may have taken.
 pub fn first(
     store: &crate::store::Store,
     db: usize,
     queue: &[Vec<Vec<u8>>],
-    read: bool,
+    read: &mut Option<std::io::Result<crate::store::promote::Pins>>,
     activity: &crate::client_registry::Activity,
     repl_state: &crate::replication::ReplState,
 ) -> Option<crate::store::promote::Reads> {
     use crate::store::promote;
-    let reads =
-        (!read && promote::needed_by_transaction(store, db, queue)).then(|| promote::begin(store));
+    let looked = matches!(read, Some(Ok(pins)) if pins.looked);
+    let reads = (!looked && promote::needed_by_transaction(store, db, queue))
+        .then(|| promote::begin(store));
     let room = crate::eviction::exec_waits_for_room(repl_state, queue)
         .then(|| crate::store::demote::deadline(activity))
         .flatten();
-    match (reads, room) {
-        (reads, Some(until)) => Some(reads.unwrap_or_else(promote::nothing).and_room(0, until)),
-        (reads, None) => reads,
+    let mut reads = match (reads, room) {
+        (reads, Some(until)) => reads.unwrap_or_else(promote::nothing).and_room(0, until),
+        (Some(reads), None) => reads,
+        (None, None) => return None,
+    };
+    if let Some(Ok(pins)) = read.take() {
+        reads.pins.join(pins);
     }
+    Some(reads)
 }
 
 /// The reply to an `EXEC` that cannot run its transaction: the server is

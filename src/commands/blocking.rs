@@ -433,6 +433,8 @@ pub struct BlockingCtl {
     /// connection ([`BlockingSlot::runs_again`]): it was shown to `MONITOR`
     /// when it came.
     pub again: u64,
+    /// The values read back for the commands of this turn, held until its end.
+    pub pins: crate::store::promote::Pins,
     /// The values it waited for could not be read ([`BlockingSlot::fails`]):
     /// its dispatch again answers so. With its number, as `again`.
     pub failed: Option<Box<(u64, std::io::Error)>>,
@@ -798,6 +800,12 @@ impl BlockingSlot {
     /// The next dispatch is the command just sent back, the connection's
     /// `nth`, run again with its values read back from disk
     /// ([`hold_for_disk`]).
+    pub fn holds(&mut self, pins: crate::store::promote::Pins) {
+        self.ctl.pins.join(pins);
+    }
+
+    /// The next dispatch is the command just sent back, the connection's
+    /// `nth`: see [`Self::holds`] for what was read back for it.
     pub fn runs_again(&mut self, nth: u64) {
         self.ctl.again = nth;
     }

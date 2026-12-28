@@ -826,8 +826,9 @@ async fn park_blocking_uring(
         match done {
             // As for a client that is woken in line: its end may be there too,
             // and not have been the arm picked.
-            Some(Ok(())) if !a_moment && peer_has_gone(watch.fd) => {}
-            Some(Ok(())) => {
+            Some(Ok(_)) if !a_moment && peer_has_gone(watch.fd) => {}
+            Some(Ok(pins)) => {
+                slot.holds(pins);
                 if shown {
                     slot.runs_again(activity.commands_run());
                 }
@@ -2277,7 +2278,7 @@ pub async fn handle_client(
         let mut exec_waits: Option<crate::tag_locks::ExecWaits> = None;
         // An `EXEC` that waited for values on disk its commands need, for its
         // dispatch again: whether they are back.
-        let mut exec_read: Option<std::io::Result<()>> = None;
+        let mut exec_read: Option<std::io::Result<crate::store::promote::Pins>> = None;
         // A script that runs alone sent back to wait for the scripts running
         // beside others: what it waits with, for its dispatch again
         // (`lua_vm_blocking::run_lua_vm_blocking`).
@@ -3369,7 +3370,7 @@ pub async fn handle_client(
                     let waited = exec_waits.take();
                     // Whether it waited for its values on disk already: not
                     // twice. One that waited for scripts did so before.
-                    let read_back = exec_read.take();
+                    let mut read_back = exec_read.take();
                     #[cfg(feature = "lua")]
                     let waited_before = waited.is_some();
                     #[cfg(not(feature = "lua"))]
@@ -3442,7 +3443,7 @@ pub async fn handle_client(
                             &store,
                             selected_db,
                             &tx.queue,
-                            read_back.is_some(),
+                            &mut read_back,
                             &activity,
                             &repl_state,
                         )

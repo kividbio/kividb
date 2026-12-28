@@ -615,3 +615,38 @@ fn values_that_come_back_at_once_are_not_waited_for() {
         assert!(most < Duration::from_millis(1500), "{io}: {most:?}");
     }
 }
+
+/// Commands that name many keys, most of them on disk, and more between them
+/// than there is memory for: each is answered, with every value.
+#[test]
+fn commands_of_many_keys_are_answered_at_the_limit() {
+    const KEYS: usize = 20_000;
+    for io in io_models() {
+        let (server, mut conn) = at_the_limit(io, "noeviction", KEYS, -(16 << 20));
+        wait_until("values to go for the lower limit", || {
+            number(&mut conn, "DEBUG TIER DEMOTED") >= 14_000
+        });
+        for (clients, of, times) in [(16, 100, 20), (2, 6000, 2)] {
+            std::thread::scope(|scope| {
+                for who in 0..clients {
+                    let mut conn = server.conn();
+                    scope.spawn(move || {
+                        let mut seed = 0x1234_5678_9abc ^ ((who as u64 + 1) << 40);
+                        for _ in 0..times {
+                            let keys: Vec<usize> =
+                                (0..of).map(|_| next(&mut seed) % KEYS).collect();
+                            let names: Vec<String> = keys.iter().map(|i| format!("k{i}")).collect();
+                            let values: Vec<String> = keys.iter().map(|&i| value(i)).collect();
+                            let began = Instant::now();
+                            let reply = conn.cmd(&format!("MGET {}", names.join(" ")));
+                            assert_eq!(reply, format!("[{}]", values.join(" ")));
+                            let took = began.elapsed();
+                            assert!(took < Duration::from_secs(5), "{of} keys: {took:?}");
+                        }
+                    });
+                }
+            });
+        }
+        assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}");
+    }
+}
