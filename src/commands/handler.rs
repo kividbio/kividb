@@ -2580,9 +2580,7 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     }
     // The events of the commands that announce none of their own (#160).
     if writes_operation
-        && crate::keyspace_events::KS_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
-            & !crate::keyspace_events::KS_TIER
-            != 0
+        && crate::keyspace_events::KS_FLAGS.load(std::sync::atomic::Ordering::Relaxed) != 0
     {
         announce_command_events(ctx, name, &result);
     }

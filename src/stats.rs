@@ -272,7 +272,19 @@ pub fn take_back_errors() {
             if *n == 0 {
                 g.remove(&cat);
             }
-            TOTAL_ERROR_REPLIES.fetch_sub(1, Ordering::Relaxed);
+            // Never below nought: the total is reset before the categories.
+            let mut total = TOTAL_ERROR_REPLIES.load(Ordering::Relaxed);
+            while total > 0 {
+                match TOTAL_ERROR_REPLIES.compare_exchange_weak(
+                    total,
+                    total - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => total = now,
+                }
+            }
         }
     }
 }

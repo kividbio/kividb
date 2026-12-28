@@ -172,6 +172,7 @@ fn decimal(n: i64, buf: &mut [u8; 20]) -> &[u8] {
 /// What a `SET` with a condition, or with `GET`, finds at its key. `NX` and
 /// `XX` ask only whether it is there: a value on disk stays there. Out of
 /// line, off the way of a plain `SET`.
+#[cold]
 #[inline(never)]
 fn there_before_set<'a>(map: &'a store::ShardMap, key: &[u8], value: bool) -> Option<ValueRef<'a>> {
     if value {
