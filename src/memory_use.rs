@@ -21,7 +21,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
 /// What the counter is in front of: the system allocator, or mimalloc on
 /// Linux when built with the `mimalloc` feature.
@@ -852,17 +852,44 @@ pub fn limit_changed() {
 
 thread_local! {
     static CALLS: Cell<u32> = const { Cell::new(0) };
+    /// This thread's counters when it last took the sum: what it allocated,
+    /// and what it put in flight.
+    static SUMMED_AT: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
+/// When the sum was last taken for the time gone by, in ms since the first
+/// command ([`over`]).
+static SUMMED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The calling thread's counters: what it allocated, and what it put in
+/// flight.
+#[inline(always)]
+fn own_counters() -> (isize, isize) {
+    let own = &COUNTS[stripe()];
+    (
+        own.counted.load(Ordering::Relaxed),
+        own.aof
+            .load(Ordering::Relaxed)
+            .wrapping_add(own.hub.load(Ordering::Relaxed)),
+    )
 }
 
 /// Whether more than `limit` bytes are allocated, less what deleting keys
 /// would not give back ([`counted`]): the check every command makes against
 /// `maxmemory`, which has to be cheap.
 ///
-/// The sum over the threads' counters is taken on every 32nd call from a
-/// thread and remembered in between — unless what was remembered is near
-/// the limit, and then it is taken every time: far below the limit a figure
-/// a few commands old is as good as a new one, and near it the command
-/// after the one that went over is the one that has to see that it did.
+/// The sum over the threads' counters reads a cache line of every thread, each
+/// just written by its owner, and is remembered for all of them. So it is
+/// taken by a thread whose own counters have moved by enough since it last
+/// took it ([`moved_enough`]), and, for what no thread that runs commands
+/// allocates or frees, on a 32nd call, once a millisecond for all threads
+/// together. Taken by every thread on every 32nd call, it was an eighth of the
+/// server's time at 48 threads (`GET` and `SET` of 100 bytes, pipelined).
+///
+/// Unless what is remembered is near the limit, and then it is taken every
+/// time: far below the limit a figure a little old is as good as a new one,
+/// and near it the command after the one that went over is the one that has to
+/// see that it did.
 ///
 /// Whether it is near is kept for the slabs: see [`near_limit`].
 pub fn over(limit: usize) -> bool {
@@ -872,24 +899,70 @@ pub fn over(limit: usize) -> bool {
         n
     });
     let recent = RECENT.load(Ordering::Relaxed);
-    let near = recent.saturating_add((limit / 8).max(4 << 20)) >= limit;
+    let margin = (limit / 8).max(4 << 20);
+    let near = recent.saturating_add(margin) >= limit;
     if near != NEAR.load(Ordering::Relaxed) {
         NEAR.store(near, Ordering::Relaxed);
     }
-    let now = if near || calls.is_multiple_of(32) {
-        // What is in flight past its cap, reckoned again now and then: a
-        // sum over the threads, like `counted`'s. Every 16th call near the
-        // limit, so that at most 16 writes go by on stale figures there.
-        if calls.is_multiple_of(if near { 16 } else { 64 }) {
+    let own = own_counters();
+    let now = if near
+        || moved_enough(own, SUMMED_AT.get(), margin)
+        || (calls.is_multiple_of(32) && a_millisecond_since_summed())
+    {
+        SUMMED_AT.set(own);
+        // What is in flight past its cap, reckoned again too: a sum over the
+        // threads, like `counted`'s. Every 16th call near the limit, so that
+        // at most 16 writes go by on stale figures there.
+        if !near || calls.is_multiple_of(16) {
             reckon_in_flight_over_cap();
         }
         let now = counted();
-        RECENT.store(now, Ordering::Relaxed);
+        if now != recent {
+            // Not over a sum another thread has put there meanwhile.
+            let _ = RECENT.compare_exchange(recent, now, Ordering::Relaxed, Ordering::Relaxed);
+        }
         now
     } else {
         recent
     };
     now > limit && still_over(limit)
+}
+
+/// Whether a thread whose counters were `then` when it last took the sum, and
+/// are `own` now, is to take it again: all the threads together must not go
+/// further than half of `margin` unseen, which is how far below the limit
+/// memory is called near it. A thread can have moved by twice its share since
+/// the sum remembered, which another thread may have taken with this one that
+/// far below where it was. Never more than a megabyte a thread.
+#[inline(always)]
+fn moved_enough(own: (isize, isize), then: (isize, isize), margin: usize) -> bool {
+    let moved = own
+        .0
+        .wrapping_sub(then.0)
+        .unsigned_abs()
+        .saturating_add(own.1.wrapping_sub(then.1).unsigned_abs());
+    // Most commands move nothing much: told without the division.
+    moved >= 4096
+        && moved >= (margin / (4 * THREADS.load(Ordering::Relaxed).max(1))).clamp(4096, 1 << 20)
+}
+
+/// Whether the sum has not been taken for a millisecond, by any thread that
+/// asked this. The one told so takes it.
+#[cold]
+#[inline(never)]
+fn a_millisecond_since_summed() -> bool {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // From 1: nothing has been summed at 0.
+    let now = BEGAN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = SUMMED_MS.load(Ordering::Relaxed);
+    now > last
+        && SUMMED_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
 }
 
 /// Over `limit`: the old arrays of large sets' and hashes' resizes left to
@@ -912,6 +985,46 @@ fn still_over(limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// All the threads together stay within half of what "near" is below the
+    /// limit before one of them takes the sum again, however they moved.
+    #[test]
+    fn threads_that_have_not_summed_again_stay_within_half_the_margin() {
+        let threads = THREADS.load(Ordering::Relaxed).max(1);
+        for margin in [4 << 20, 32 << 20, 4 << 30] {
+            let most = (4096..=2 << 20)
+                .step_by(4096)
+                .take_while(|&moved| !moved_enough((moved, 0), (0, 0), margin))
+                .last()
+                .unwrap_or(0) as usize;
+            // Below 4 KiB a thread never sums for what it moved.
+            // Twice, for a sum another thread took in between.
+            assert!(2 * most * threads <= (margin / 2).max(2 * 4096 * threads));
+            assert!(moved_enough((1 << 20, 0), (0, 0), margin), "{margin}");
+            // Freed, or put in flight, counts as much.
+            assert!(moved_enough((0, 0), (1 << 20, 0), margin));
+            assert!(moved_enough((0, 1 << 20), (0, 0), margin));
+            assert!(!moved_enough((5000, 7), (5000, 7), margin));
+        }
+    }
+
+    /// What a thread that runs no commands allocates is seen by one that
+    /// does, soon, far below the limit.
+    #[test]
+    fn memory_another_thread_takes_is_seen_within_a_few_calls_and_a_moment() {
+        // Far above what the process has: no call takes the sum for being
+        // near.
+        let limit = counted() + (4 << 30);
+        assert!(!over(limit));
+        let held = std::thread::spawn(|| vec![1u8; 64 << 20]).join().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Counted anew each time: other tests may run beside this one.
+        while RECENT.load(Ordering::Relaxed) + (8 << 20) < counted() {
+            assert!(std::time::Instant::now() < until, "never seen");
+            assert!(!over(limit));
+        }
+        drop(held);
+    }
 
     /// A fake `/sys/kernel/mm/transparent_hugepage`: `enabled` set to
     /// `top`, and one `hugepages-<size>/enabled` for each of `sizes`.
