@@ -115,6 +115,8 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
         }
         Some(b"DEMOTED") => resp_integer(crate::store::demote::demoted() as i64),
         Some(b"BUSY") => resp_integer(crate::store::demote::busy() as i64),
+        Some(b"CLEAN") => resp_integer(crate::store::clean::count() as i64),
+        Some(b"UNWRITTEN") => resp_integer(crate::store::demote::unwritten() as i64),
         Some(b"LEFT") => resp_integer(crate::store::demote::left() as i64),
         // How many of the reads to come fail.
         Some(b"FAIL") if ctx.cmd.len() == 4 => {
@@ -128,7 +130,11 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
         }
         Some(b"PROMOTED") => resp_integer(crate::store::promote::promoted() as i64),
         Some(b"RECORDS") => {
-            resp_integer(crate::tier::store().map_or(0, |store| store.stats().records as i64))
+            // Those that keys name, and not those kept for values read back.
+            let kept = crate::store::clean::count() as i64;
+            resp_integer(
+                crate::tier::store().map_or(0, |store| store.stats().records as i64) - kept,
+            )
         }
         _ => resp_error("ERR DEBUG TIER DEMOTE key [key ...] | PROMOTED | RECORDS"),
     }

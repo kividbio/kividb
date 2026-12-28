@@ -1024,6 +1024,36 @@ impl ShardMap {
         })
     }
 
+    /// The value of `held`'s key goes again, unchanged since it was read back:
+    /// `before`, its entry from then, which names its record, takes its place
+    /// again (`clean`). Gives back the entry with the value. Both back, and
+    /// nothing changed, as [`demote`](Self::demote) says.
+    pub(super) fn back_to(
+        &mut self,
+        held: EntryRef,
+        before: Taken,
+    ) -> Result<Taken, (EntryRef, Taken)> {
+        let key = held.key();
+        let hash = self.hash_of(key);
+        self.settle(hash, key);
+        let found = self
+            .table
+            .find_mut(hash, |s| s.may_be(hash) && held.is(s.entry()));
+        let Some(slot) = found.filter(|s| !expired(s.entry()) && s.entry().holders() <= 2) else {
+            return Err((held, before));
+        };
+        let old = slot.entry();
+        // Whatever changes either makes it another entry.
+        debug_assert!(before.expires() == old.expires() && before.blessed() == old.blessed());
+        let new = before.into_entry();
+        new.set_access(old.access());
+        *slot = Slot::new(new, slot.hash_part());
+        self.ttl.replaced(old, new);
+        drop(held);
+        // SAFETY: the table's hold on the old entry goes to the caller.
+        Ok(unsafe { Taken::new(old) })
+    }
+
     /// Put the entry `make` makes in the place of the one `held` holds, if
     /// that is still its key's and has at most `holders` holds.
     fn exchange(

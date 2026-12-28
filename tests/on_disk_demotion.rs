@@ -650,3 +650,69 @@ fn commands_of_many_keys_are_answered_at_the_limit() {
         assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}");
     }
 }
+
+/// Values that are only read go again without being written. One that is written,
+/// or whose key gets another time to live, goes as it is then.
+#[test]
+fn an_unchanged_value_goes_without_being_written() {
+    const KEYS: usize = 2000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        for i in 0..KEYS {
+            assert_eq!(conn.cmd(&format!("SET k{i} {}", value(i))), "OK");
+        }
+        let all_go = |conn: &mut Conn| {
+            assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+            wait_until("all to go", || {
+                number(conn, "DEBUG TIER RECORDS") == KEYS as i64
+            });
+            assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+            rest(conn);
+        };
+        all_go(&mut conn);
+        assert_eq!(number(&mut conn, "DEBUG TIER UNWRITTEN"), 0, "{io}");
+        let mut now: Vec<String> = (0..KEYS).map(value).collect();
+        for round in 1..=3 {
+            for (i, now) in now.iter().enumerate() {
+                assert_eq!(conn.cmd(&format!("GET k{i}")), *now, "{io}, {round}");
+            }
+            // Some change, each in a way of its own.
+            for i in (0..KEYS).step_by(10) {
+                let line = match i / 10 % 5 {
+                    0 => {
+                        now[i] = format!("{round}{}", value(i));
+                        format!("SET k{i} {}", now[i])
+                    }
+                    1 => {
+                        now[i].push('+');
+                        format!("APPEND k{i} +")
+                    }
+                    2 => {
+                        now[i].replace_range(0..1, "#");
+                        format!("SETRANGE k{i} 0 #")
+                    }
+                    3 => format!("PEXPIRE k{i} {}", 1_000_000 + round),
+                    _ => format!("RENAME k{i} k{i}"),
+                };
+                let reply = conn.cmd(&line);
+                assert!(!reply.starts_with('-'), "{line}: {reply}");
+            }
+            all_go(&mut conn);
+        }
+        // Nine in ten, three times over.
+        let unwritten = number(&mut conn, "DEBUG TIER UNWRITTEN");
+        let least = 3 * (KEYS as i64 * 9 / 10);
+        assert!(unwritten >= least, "{io}: {unwritten}");
+        for (i, now) in now.iter().enumerate() {
+            assert_eq!(conn.cmd(&format!("GET k{i}")), *now, "{io}");
+        }
+        assert!(number(&mut conn, "PTTL k30") > 900_000, "{io}");
+        // And nothing is left of what was kept, once the keys are gone.
+        assert_eq!(conn.cmd("FLUSHALL"), "OK");
+        wait_until("the records to go", || {
+            number(&mut conn, "DEBUG TIER RECORDS") == 0
+        });
+        assert_eq!(number(&mut conn, "DEBUG TIER CLEAN"), 0, "{io}");
+    }
+}

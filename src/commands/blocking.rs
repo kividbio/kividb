@@ -433,8 +433,9 @@ pub struct BlockingCtl {
     /// connection ([`BlockingSlot::runs_again`]): it was shown to `MONITOR`
     /// when it came.
     pub again: u64,
-    /// The values read back for the commands of this turn, held until its end.
-    pub pins: crate::store::promote::Pins,
+    /// The values read back for the command of this number, held until another
+    /// waits, or the turn ends.
+    pub pins: (u64, crate::store::promote::Pins),
     /// The values it waited for could not be read ([`BlockingSlot::fails`]):
     /// its dispatch again answers so. With its number, as `again`.
     pub failed: Option<Box<(u64, std::io::Error)>>,
@@ -801,7 +802,7 @@ impl BlockingSlot {
     /// `nth`, run again with its values read back from disk
     /// ([`hold_for_disk`]).
     pub fn holds(&mut self, pins: crate::store::promote::Pins) {
-        self.ctl.pins.join(pins);
+        self.ctl.pins.1.join(pins);
     }
 
     /// The next dispatch is the command just sent back, the connection's
@@ -994,7 +995,9 @@ pub fn hold_for_disk(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
     if client_gone(ctx) || !ctx.blocking.as_ref().is_some_and(|slot| slot.awaitable) {
         return None;
     }
-    let reads = crate::store::promote::begin(ctx.store).for_command(&ctx.cmd);
+    let reads = crate::store::promote::begin(ctx.store)
+        .for_command(&ctx.cmd)
+        .with_the_others(ctx.store, *ctx.selected_db, &ctx.cmd);
     hold_for(ctx, reads)
 }
 
@@ -1018,7 +1021,13 @@ fn hold_for(
     ctx: &mut crate::commands::ctx::Ctx,
     reads: crate::store::promote::Reads,
 ) -> Option<Vec<u8>> {
+    let activity = ctx.client_registry.activity(ctx.client_id);
+    let nth = activity.map_or(0, |activity| activity.commands_run());
     let slot = ctx.blocking.as_mut()?;
+    if slot.pins.0 != nth {
+        // The last one's: it has run.
+        slot.pins = (nth, Default::default());
+    }
     // Over a wait the dropped run may have parked with.
     slot.parked = Some(BlockingWait {
         rxs: Vec::new(),

@@ -949,6 +949,9 @@ pub(crate) async fn run_lua_vm_blocking(
                 let room = room_for(cmd, env);
                 if reads || room.is_some() {
                     let mut waits = crate::store::promote::begin(&env.store);
+                    if reads {
+                        waits = waits.with_the_others(&env.store, sel, cmd);
+                    }
                     if let Some(until) = room {
                         waits = waits.and_room(0, until);
                     }
@@ -959,7 +962,7 @@ pub(crate) async fn run_lua_vm_blocking(
         }
     }
     let beside = match waited {
-        Some(ScriptWait::Beside(waits)) => Some(waits.clone()),
+        Some(ScriptWait::Beside(waits, _)) => Some(waits.clone()),
         _ => None,
     };
     // `ASKING` is used up by the dispatch that routes the command: one sent
@@ -984,7 +987,12 @@ pub(crate) async fn run_lua_vm_blocking(
         let waits = beside.unwrap_or_else(crate::tag_locks::alone_waits);
         waits.rearm();
         waits.note_counted(counted);
-        *waited = Some(ScriptWait::Beside(waits));
+        // What was read back for it is held on.
+        let pins = match waited.take() {
+            Some(ScriptWait::Read(Ok(pins)) | ScriptWait::Beside(_, pins)) => pins,
+            _ => Default::default(),
+        };
+        *waited = Some(ScriptWait::Beside(waits, pins));
         *selected_db = sel;
         return (resp, 0);
     }
@@ -999,7 +1007,10 @@ pub(crate) async fn run_lua_vm_blocking(
 #[cfg(feature = "lua")]
 pub(crate) enum ScriptWait {
     /// The scripts running beside others, for one that runs alone.
-    Beside(std::sync::Arc<crate::tag_locks::ExecWaits>),
+    Beside(
+        std::sync::Arc<crate::tag_locks::ExecWaits>,
+        crate::store::promote::Pins,
+    ),
     /// The values on disk of the keys it declares. A script has no
     /// connection to wait once it runs, and may hold a worker thread.
     Disk(crate::store::promote::Reads),
@@ -1011,7 +1022,7 @@ pub(crate) enum ScriptWait {
 impl ScriptWait {
     /// It holds no script back meanwhile (`tag_locks::ExecWaits::release`).
     pub(crate) fn release(&self) {
-        if let ScriptWait::Beside(waits) = self {
+        if let ScriptWait::Beside(waits, _) = self {
             waits.release();
         }
     }

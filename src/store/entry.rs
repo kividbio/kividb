@@ -996,11 +996,25 @@ impl Entry {
     /// The caller has the table's hold, and does not use the entry again.
     #[inline]
     pub(super) unsafe fn let_go(self) {
-        if self.header().word.load(Ordering::Relaxed) & HOLDERS != 1 {
+        if self.held_by_others() {
             self.left_held(true);
         }
         // SAFETY: as the caller promises.
         unsafe { self.release() };
+    }
+
+    /// Whether anything holds the entry besides the table, which is letting go
+    /// of it. Not what is kept of a value read back from disk (`clean`): that
+    /// goes with it, now.
+    #[inline]
+    fn held_by_others(self) -> bool {
+        #[cold]
+        #[inline(never)]
+        fn by_others(entry: Entry) -> bool {
+            super::clean::forget(entry);
+            entry.holders() != 1
+        }
+        self.header().word.load(Ordering::Relaxed) & HOLDERS != 1 && by_others(self)
     }
 
     /// The table is letting go of the entry while another holds it: count
@@ -1067,7 +1081,7 @@ impl Entry {
     pub(super) unsafe fn into_value(self, kept: bool) -> KiviDBValue {
         // Before the value has another handle: whether the entry is all
         // that has a string's bytes.
-        if self.header().word.load(Ordering::Relaxed) & HOLDERS != 1 {
+        if self.held_by_others() {
             self.left_held(!kept);
         }
         let value = self.value().to_value();
@@ -1284,6 +1298,11 @@ impl Taken {
     /// Whether the key was kept out of eviction.
     pub fn blessed(&self) -> bool {
         self.0.blessed()
+    }
+
+    /// Where the value is, if it is on disk.
+    pub(super) fn on_disk(&self) -> Option<OnDisk> {
+        self.0.disk()
     }
 
     /// Where the value is, if it is on disk: the record is the caller's, to

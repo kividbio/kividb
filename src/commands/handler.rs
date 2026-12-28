@@ -1104,15 +1104,19 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
     // What the command records of its effects is read below whether or not
     // the write is observed (`script_feed::effects_begin_if_read`).
     let script_call = replication::script_feed::ScriptCall::enter();
+    // What was read back for it, until it has run.
+    let mut pins = crate::store::promote::Pins::default();
     let result = loop {
         // Values on disk are read back in place: a script has no connection
         // to wait.
         let tiered = crate::store::promote::on();
         if tiered
             && crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name2, &ctx.cmd)
-            && let Err(e) = crate::store::promote::promote_met(ctx.store)
         {
-            break disk_error(&e);
+            match crate::store::promote::promote_met(ctx.store) {
+                Ok(read) => pins.join(read),
+                Err(e) => break disk_error(&e),
+            }
         }
         let lookups = crate::stats::lookups_here();
         if tiered {
@@ -1125,10 +1129,12 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
         }
         crate::stats::lookups_back_to(lookups);
         crate::stats::take_back_errors();
-        if let Err(e) = crate::store::promote::promote_met(ctx.store) {
-            break disk_error(&e);
+        match crate::store::promote::promote_met(ctx.store) {
+            Ok(read) => pins.join(read),
+            Err(e) => break disk_error(&e),
         }
     };
+    drop(pins);
     drop(script_call);
     // Counted for `INFO commandstats`, like a command a client sends.
     crate::cmdstats::record(name2, &ctx.cmd, &result, started.elapsed());
@@ -1767,9 +1773,10 @@ fn dispatched_again_after_waiting(
             if let Some(held) = crate::commands::blocking::hold_for_disk(ctx) {
                 return held;
             }
-            if let Err(e) = crate::store::promote::promote_met(ctx.store) {
-                return not_read(ctx.client_registry, ctx.client_id, &e);
-            }
+            let _pins = match crate::store::promote::promote_met(ctx.store) {
+                Ok(read) => read,
+                Err(e) => return not_read(ctx.client_registry, ctx.client_id, &e),
+            };
             reply = crate::store::promote::again(|| run_command(ctx, name, started));
             continue;
         }

@@ -238,8 +238,14 @@ pub fn first(
 ) -> Option<crate::store::promote::Reads> {
     use crate::store::promote;
     let looked = matches!(read, Some(Ok(pins)) if pins.looked);
-    let reads = (!looked && promote::needed_by_transaction(store, db, queue))
-        .then(|| promote::begin(store));
+    let reads = (!looked && promote::needed_by_transaction(store, db, queue)).then(|| {
+        // Held in the database selected at its start: a miss is only a read
+        // as it runs.
+        queue.iter().fold(promote::begin(store), |reads, queued| {
+            let cmd: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
+            reads.with_the_others(store, db, &cmd)
+        })
+    });
     let room = crate::eviction::exec_waits_for_room(repl_state, queue)
         .then(|| crate::store::demote::deadline(activity))
         .flatten();

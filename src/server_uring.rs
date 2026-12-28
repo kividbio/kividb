@@ -716,9 +716,9 @@ async fn script_waits_for(
 ) -> Option<crate::lua_vm_blocking::ScriptWait> {
     use crate::lua_vm_blocking::ScriptWait;
     match wait {
-        ScriptWait::Beside(waits) => exec_waits_for_scripts(waits, at)
+        ScriptWait::Beside(waits, pins) => exec_waits_for_scripts(waits, at)
             .await
-            .map(ScriptWait::Beside),
+            .map(|waits| ScriptWait::Beside(waits, pins)),
         ScriptWait::Disk(reads) => asleep_until(reads.done(), true, at)
             .await
             .map(ScriptWait::Read),
@@ -3568,6 +3568,8 @@ pub async fn handle_client(
                                 {
                                     Some(waits) => {
                                         exec_waits = Some(waits);
+                                        // Held on, over this wait too.
+                                        exec_read = read_back;
                                         due |= crate::output_limits::REDISPATCH;
                                         continue;
                                     }
