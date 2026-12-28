@@ -146,7 +146,10 @@ pub trait SegmentStore: Send + Sync {
     /// No entry names the record any more, or none ever did. Called once for
     /// each record. It never waits for the disk and cannot fail: a deletion
     /// calls it with its shard locked.
-    fn release(&self, extent: ExtentId);
+    ///
+    /// `len` is the payload's length, as in [`Expect`]: the store counts the
+    /// bytes that go without reading the record or keeping its length.
+    fn release(&self, extent: ExtentId, len: u32);
 
     fn stats(&self) -> TierStats;
 }

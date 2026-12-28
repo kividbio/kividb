@@ -1,8 +1,9 @@
 //! A [`SegmentStore`] that keeps its records in memory: what the engine's
 //! tests run on. It is as strict as the interface allows, so that a caller
-//! that breaks a rule of it panics here: a record released twice, or pinned
-//! after its release. Ids are used again at once, the last one released
-//! first, so that an id kept too long names another record.
+//! that breaks a rule of it panics here: a record released twice, or with
+//! another length, or pinned after its release. Ids are used again at once,
+//! the last one released first, so that an id kept too long names another
+//! record.
 
 use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
 use parking_lot::Mutex;
@@ -111,13 +112,18 @@ impl SegmentStore for MemoryStore {
         )
     }
 
-    fn release(&self, extent: ExtentId) {
+    fn release(&self, extent: ExtentId, len: u32) {
         let mut table = self.table.lock();
         let record = table
             .slots
             .get_mut(extent.0 as usize)
             .and_then(Option::take);
         let record = record.expect("a record was released twice");
+        assert_eq!(
+            record.payload.len(),
+            len as usize,
+            "a record was released with another length"
+        );
         table.live_bytes -= record.payload.len() as u64;
         table.free.push(extent.0);
     }
@@ -172,7 +178,7 @@ mod tests {
         assert_eq!(read(&store, a, a_is).unwrap(), b"first");
         assert_eq!(read(&store, b, b_is).unwrap(), b"");
         assert_eq!((store.stats().records, store.stats().live_bytes), (2, 5));
-        store.release(a);
+        store.release(a, a_is.len);
         assert_eq!((store.stats().records, store.stats().live_bytes), (1, 0));
         assert_eq!(read(&store, b, b_is).unwrap(), b"");
     }
@@ -182,7 +188,7 @@ mod tests {
         let store = MemoryStore::new(1, 1 << 20);
         let (id, is) = append(&store, b"a", b"first");
         let pinned = store.pin(id, is);
-        store.release(id);
+        store.release(id, is.len);
         let (again, _) = append(&store, b"b", b"second");
         assert_eq!(again, id, "the id is used again at once");
         assert_eq!(&*store.read_now(pinned, Instant::now()).unwrap(), b"first");
@@ -221,7 +227,7 @@ mod tests {
         assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::StorageFull);
         assert_eq!((store.stats().records, store.stats().live_bytes), (1, 5));
         assert_eq!(read(&store, id, is).unwrap(), b"12345");
-        store.release(id);
+        store.release(id, is.len);
         append(&store, b"b", b"6789");
     }
 
@@ -229,8 +235,8 @@ mod tests {
     #[should_panic(expected = "released twice")]
     fn a_second_release_panics() {
         let store = MemoryStore::new(1, 1 << 20);
-        let (id, _) = append(&store, b"a", b"value");
-        store.release(id);
-        store.release(id);
+        let (id, is) = append(&store, b"a", b"value");
+        store.release(id, is.len);
+        store.release(id, is.len);
     }
 }

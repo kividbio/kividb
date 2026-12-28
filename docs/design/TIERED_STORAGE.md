@@ -667,8 +667,10 @@ pub trait SegmentStore: Send + Sync {
     /// No entry names the record from here on: deleted, overwritten,
     /// expired, flushed, promoted, or never installed. Called once per
     /// record. An entry rebuilt, renamed or moved still names it, and a
-    /// block let go of by its last holder never calls it.
-    fn release(&self, extent: ExtentId);
+    /// block let go of by its last holder never calls it. `len` is the
+    /// payload's length, as in `Expect`: the slot does not hold it, and the
+    /// module counts live bytes by segment without a read.
+    fn release(&self, extent: ExtentId, len: u32);
 
     /// Takes the capture turn once the previous capture's sweep is done.
     /// Releases mark their slots from here until `resolved`. The engine
@@ -707,7 +709,8 @@ pub trait SegmentStore: Send + Sync {
     /// Binds an id the loaded snapshot names to the location it names,
     /// without reading the record. Fails if that segment is not in the
     /// manifest or the location lies past the end the manifest gives it.
-    fn bind(&self, extent: ExtentId, at: Location) -> io::Result<()>;
+    /// `len`, which the snapshot has, is counted as in `release`.
+    fn bind(&self, extent: ExtentId, at: Location, len: u32) -> io::Result<()>;
 
     /// Every id of the snapshot is bound: the others are free, what the
     /// crash left behind is unlinked, and `append` is allowed from here on.

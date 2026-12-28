@@ -148,15 +148,23 @@ mod tests {
     #[test]
     fn a_replaced_waker_may_hold_the_completer() {
         struct Holds(#[allow(dead_code)] Completer<()>);
+        #[allow(clippy::manual_noop_waker)] // what matters is what it holds
         impl Wake for Holds {
             fn wake(self: Arc<Self>) {}
         }
         let (completer, mut completion) = completion::<()>();
         let holds = Waker::from(Arc::new(Holds(completer)));
-        assert!(Pin::new(&mut completion).poll(&mut Context::from_waker(&holds)).is_pending());
+        assert!(
+            Pin::new(&mut completion)
+                .poll(&mut Context::from_waker(&holds))
+                .is_pending()
+        );
         drop(holds);
         let _ = Pin::new(&mut completion).poll(&mut Context::from_waker(Waker::noop()));
-        assert_eq!(completion.wait().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            completion.wait().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]
