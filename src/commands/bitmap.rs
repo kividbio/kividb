@@ -690,6 +690,10 @@ fn cmd_bitop(ctx: &mut Ctx) -> Vec<u8> {
     };
 
     let result_len = result.len() as i64;
+    // A destination past its time expires; it is not deleted by this.
+    if result.is_empty() {
+        delete_key_if_expired(ctx.store, *ctx.selected_db, &dest_key);
+    }
     // Store result at dest key
     let dest_shard = store::get_shard(db, &dest_key);
     let mut map = write_lock!(dest_shard);
