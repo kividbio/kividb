@@ -2353,6 +2353,10 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
         let (value, expires_at_ms) = {
             let shard = crate::store::get_shard(&ctx.store[db], key);
             match crate::read_lock!(shard).get_expiring(key) {
+                // Read back first; the answer is not sent.
+                Some((crate::store::ValueRef::OnDisk(_), _)) => {
+                    return resp_simple("NOKEY");
+                }
                 Some((v, expires)) => (v.to_value(), expires.unwrap_or(0)),
                 None => continue,
             }
@@ -2793,6 +2797,10 @@ fn delete_moved<'a>(ctx: &Ctx, db: usize, moved: &[&'a Outgoing], held: bool) ->
             // drops a hash's fields whose time is up, which the
             // destination's copy drops too, at the same absolute time.
             map.remove_if(key, |value| {
+                // Gone to disk since it was sent: not compared, and kept.
+                if matches!(value, crate::store::ValueRef::OnDisk(_)) {
+                    return false;
+                }
                 let value = value.to_value();
                 expires_at_ms == item.expires_at_ms
                     && (crate::snapshot::dump_payload(&value).is_ok_and(|now| now == item.payload)

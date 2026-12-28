@@ -237,8 +237,56 @@ pub fn record_error_reply_stats(msg: &str) {
     // Direct atomic increment so `CONFIG RESETSTAT` does not fight thread-local error batches.
     TOTAL_ERROR_REPLIES.fetch_add(1, Ordering::Relaxed);
     let cat = error_category_from_message(msg);
+    if crate::store::promote::on() {
+        ERRORS_HERE.with_borrow_mut(|here| {
+            // More than any command makes: a thread that never clears them.
+            if here.len() < 1024 {
+                here.push(cat.clone());
+            }
+        });
+    }
     let mut g = ERROR_REPLY_BY_CATEGORY.lock();
     *g.entry(cat).or_insert(0) += 1;
+}
+
+thread_local! {
+    /// The errors this thread has counted since [`errors_from_here`], when
+    /// values may be on disk: a command that is dropped and run again made
+    /// none (`store::promote`).
+    static ERRORS_HERE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Remember the errors counted from here on, for [`take_back_errors`].
+pub fn errors_from_here() {
+    ERRORS_HERE.with_borrow_mut(Vec::clear);
+}
+
+/// The errors counted since [`errors_from_here`] were in answers that are
+/// not sent.
+pub fn take_back_errors() {
+    let mut g = ERROR_REPLY_BY_CATEGORY.lock();
+    for cat in ERRORS_HERE.take() {
+        // Not there after a `CONFIG RESETSTAT` meanwhile.
+        if let Some(n) = g.get_mut(&cat) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&cat);
+            }
+            // Never below nought: the total is reset before the categories.
+            let mut total = TOTAL_ERROR_REPLIES.load(Ordering::Relaxed);
+            while total > 0 {
+                match TOTAL_ERROR_REPLIES.compare_exchange_weak(
+                    total,
+                    total - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => total = now,
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -503,6 +551,21 @@ pub fn record_hit() {
 #[inline(always)]
 pub fn record_miss() {
     tl_bump!(TL_MISSES);
+}
+
+/// How many keys this thread's reads found, and did not.
+pub fn lookups_here() -> (u64, u64) {
+    (
+        TL_HITS.with(|mine| mine.0.load(Ordering::Relaxed)),
+        TL_MISSES.with(|mine| mine.0.load(Ordering::Relaxed)),
+    )
+}
+
+/// The counts of [`lookups_here`] as they were: what a command counted that
+/// is dropped, and run again.
+pub fn lookups_back_to((hits, misses): (u64, u64)) {
+    TL_HITS.with(|mine| mine.0.store(hits, Ordering::Relaxed));
+    TL_MISSES.with(|mine| mine.0.store(misses, Ordering::Relaxed));
 }
 
 /// One read of a key, as Redis's `lookupKeyRead` counts it: a hit when the

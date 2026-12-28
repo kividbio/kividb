@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 mod access;
 mod entry;
 mod on_disk;
+pub mod promote;
 mod shard_map;
 mod ttl_list;
 pub use access::AccessScope;

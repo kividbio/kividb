@@ -169,6 +169,19 @@ fn decimal(n: i64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[at..]
 }
 
+/// What a `SET` with a condition, or with `GET`, finds at its key. `NX` and
+/// `XX` ask only whether it is there: a value on disk stays there. Out of
+/// line, off the way of a plain `SET`.
+#[cold]
+#[inline(never)]
+fn there_before_set<'a>(map: &'a store::ShardMap, key: &[u8], value: bool) -> Option<ValueRef<'a>> {
+    if value {
+        map.get(key)
+    } else {
+        map.look(key).map(|(value, _)| value)
+    }
+}
+
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
 
@@ -313,7 +326,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // plain SET asks nothing of what is there: it is not looked up
             // before it is written over.
             let existing = if want_get || condition != Condition::None {
-                map.get(key)
+                let value = want_get || !matches!(condition, Condition::NX | Condition::XX);
+                there_before_set(&map, key, value)
             } else {
                 None
             };
@@ -734,7 +748,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let mut map = write_lock!(shard);
             // A key of another type is left as it is, with its time to live
             // and its LFU count (#221): looked at, not taken out and put back.
-            match map.remove_if(key, |value| matches!(value, ValueRef::String(_))) {
+            let is_string = |value: ValueRef<'_>| {
+                if let ValueRef::OnDisk(disk) = value {
+                    disk.want();
+                }
+                matches!(value, ValueRef::String(_))
+            };
+            match map.remove_if(key, is_string) {
                 store::Removal::Taken(taken) => {
                     drop(map);
                     let ValueRef::String(v) = taken.value() else {
@@ -1727,7 +1747,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // compare-and-delete exists to prevent.
             let shard = store::get_shard(&ctx.store[db_idx], key);
             let mut map = write_lock!(shard);
-            let should_delete = match map.get(key) {
+            // Without a condition the value is not needed: one on disk is
+            // not read.
+            let found = if cmd.len() == 2 {
+                map.look(key).map(|(value, _)| value)
+            } else {
+                map.get(key)
+            };
+            let should_delete = match found {
                 None => return Some(resp_integer(0)),
                 Some(_) if cmd.len() == 2 => true,
                 Some(ValueRef::String(stored)) => {

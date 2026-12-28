@@ -890,8 +890,7 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
             "notify-keyspace-events" => {
                 match crate::keyspace_events::parse_ks_flags_strict(value) {
                     Some(new_flags) => {
-                        crate::keyspace_events::KS_FLAGS
-                            .store(new_flags, std::sync::atomic::Ordering::Relaxed);
+                        crate::keyspace_events::set_classes(new_flags);
                         Some(resp_simple("OK"))
                     }
                     None => Some(resp_error(&format!(

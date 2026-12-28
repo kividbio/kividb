@@ -8085,6 +8085,26 @@ pub fn payload_may_hold_sketch(payload: &[u8]) -> bool {
     )
 }
 
+/// `value` as a record of the storage tier holds it (`tier`): as this server
+/// writes it, whole. A [`dump_payload`] of a sketch is in Redis's encoding,
+/// which leaves out what Redis does not have. No checksum: the record has one.
+pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    if serialize_value(value, &mut out).is_err() {
+        // A type without a compact encoding: a snapshot of the one key.
+        out.clear();
+        write_kdb_header(&mut out, 1)?;
+        write_kdb_entry(&mut out, DUMP_IMAGE_KEY, value.view())?;
+        write_kdb_db_end(&mut out)?;
+    }
+    Ok(out)
+}
+
+/// The value [`record_of`] wrote.
+pub fn value_of_record(record: &[u8]) -> Option<KiviDBValue> {
+    restore_kividb_payload(record)
+}
+
 pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreError> {
     if payload.len() < 10 {
         return Err(RestoreError::VersionOrChecksum);

@@ -363,7 +363,7 @@ fn publish(ctx: &Ctx, key: &[u8], cf: Cuckoo) -> Result<(), ()> {
     debug_assert!(!crate::sketch::room::asking());
     let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
     let mut map = write_lock!(shard);
-    if map.get(key).is_some() {
+    if map.contains_key(key) {
         return Err(());
     }
     map.insert(

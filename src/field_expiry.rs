@@ -195,8 +195,8 @@ pub fn track_key(store: &Store, db: usize, key: &(impl AsRef<[u8]> + ?Sized)) {
     };
     let earliest = crate::store::get_shard(db_ref, key)
         .read()
-        .get(key)
-        .and_then(earliest_of);
+        .look(key)
+        .and_then(|(value, _)| earliest_of(value));
     if let Some(at) = earliest {
         track(store, db, key, at);
     }

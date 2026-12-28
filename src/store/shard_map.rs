@@ -807,7 +807,7 @@ impl ShardMap {
         self.find_live(hash, key).map(|s| {
             let e = s.entry();
             used(e, hash, self.id());
-            e.value()
+            e.wanted()
         })
     }
 
@@ -818,7 +818,7 @@ impl ShardMap {
     pub fn peek(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Option<ValueRef<'_>> {
         let key = key.as_ref();
         self.find_live(self.hash_of(key), key)
-            .map(|s| s.entry().value())
+            .map(|s| s.entry().wanted())
     }
 
     /// `key`'s value, and when its time to live ends (milliseconds since
@@ -829,6 +829,20 @@ impl ShardMap {
         &self,
         key: &(impl AsRef<[u8]> + ?Sized),
     ) -> Option<(ValueRef<'_>, Option<u64>)> {
+        let key = key.as_ref();
+        let hash = self.hash_of(key);
+        self.find_live(hash, key).map(|s| {
+            let e = s.entry();
+            used(e, hash, self.id());
+            (e.wanted(), e.expires())
+        })
+    }
+
+    /// [`get_expiring`](Self::get_expiring) for a command that has no need of
+    /// the value itself, only of its type or of the time to live: one on
+    /// disk stays there.
+    #[inline]
+    pub fn look(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Option<(ValueRef<'_>, Option<u64>)> {
         let key = key.as_ref();
         let hash = self.hash_of(key);
         self.find_live(hash, key).map(|s| {
@@ -855,7 +869,7 @@ impl ShardMap {
                     return Lookup::Past;
                 }
                 used(e, hash, self.id());
-                Lookup::Live(e.value())
+                Lookup::Live(e.wanted())
             }
             None => Lookup::Absent,
         }
@@ -905,6 +919,19 @@ impl ShardMap {
             .map(|s| s.entry().access())
     }
 
+    /// Whether there is such a key, not past its time. Not a use of it.
+    pub fn is_there(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> bool {
+        let key = key.as_ref();
+        self.find_live(self.hash_of(key), key).is_some()
+    }
+
+    /// `key`'s value is needed: whether it is on disk, and then it is noted,
+    /// to be read back (`promote`). Not a use of the key.
+    pub fn want(&self, key: &[u8]) -> bool {
+        self.find_live(self.hash_of(key), key)
+            .is_some_and(|s| matches!(s.entry().wanted(), ValueRef::OnDisk(_)))
+    }
+
     /// Make `key`'s access word over with `next`, written only if that
     /// changes it. A read lock is enough: the word is atomic, and no part
     /// of the key or its value (see `entry`'s note on it). Nothing happens
@@ -944,6 +971,21 @@ impl ShardMap {
         let key = key.as_ref();
         self.find_live(self.hash_of(key), key)
             .is_some_and(|s| held.is(s.entry()))
+    }
+
+    /// Set `key` to a value that is on disk already, as
+    /// [`insert_expiring`](Self::insert_expiring) sets it to one in memory.
+    /// The key names the record from here on.
+    pub fn insert_on_disk(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        at: OnDisk,
+        expires: Option<u64>,
+    ) -> Option<Taken> {
+        self.put(key.as_ref(), Ttl::Set(expires), None, |key, expires| {
+            Entry::on_disk(key, at, expires)
+        })
+        .replaced()
     }
 
     /// The value `held` holds is on disk now, in the record `at` says: its
@@ -1247,7 +1289,7 @@ impl ShardMap {
     ) -> Result<(usize, Written), AppendRefused> {
         let hash = self.hash_of(key);
         let found = self.find_live(hash, key).map(|slot| slot.entry());
-        let old: &[u8] = match found.map(Entry::value) {
+        let old: &[u8] = match found.map(Entry::wanted) {
             Some(ValueRef::String(bytes)) => bytes.as_bytes(),
             Some(_) => return Err(AppendRefused::WrongType),
             None => &[],
@@ -1309,7 +1351,7 @@ impl ShardMap {
             .filter(|&end| end <= crate::shared_bytes::MAX_LEN)?;
         let hash = self.hash_of(key);
         let found = self.find_live(hash, key).map(|slot| slot.entry());
-        let old: &[u8] = match found.map(Entry::value) {
+        let old: &[u8] = match found.map(Entry::wanted) {
             Some(ValueRef::String(bytes)) => bytes.as_bytes(),
             Some(_) => return None,
             None => &[],
