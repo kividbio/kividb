@@ -1015,6 +1015,9 @@ impl ScriptWait {
 #[cold]
 fn needs_the_disk(cmd: &[&[u8]], db: usize, env: &ClientExecEnv) -> bool {
     let name = String::from_utf8_lossy(cmd[0]).to_ascii_uppercase();
+    if !crate::store::promote::needed_first(&env.store, db, &name, cmd) {
+        return false;
+    }
     // One its user may not run is refused when it is dispatched, and has
     // nothing read for it.
     let refused = env
@@ -1022,7 +1025,10 @@ fn needs_the_disk(cmd: &[&[u8]], db: usize, env: &ClientExecEnv) -> bool {
         .read()
         .get(&*env.authenticated_user)
         .is_some_and(|user| crate::acl::check_permission(user, &name, cmd).is_err());
-    !refused && crate::store::promote::needed_first(&env.store, db, &name, cmd)
+    if refused {
+        crate::store::promote::forget_met();
+    }
+    !refused
 }
 
 /// `INFO` counts of a script made by [`run_script`], once for the script

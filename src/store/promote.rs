@@ -192,7 +192,7 @@ pub fn needed_by_transaction(store: &Store, mut db: usize, queue: &[Vec<Vec<u8>>
     // from the values these keys have now, or from none of them.
     let mut from = Origins {
         dbs: (0..store.len()).collect(),
-        changed: Vec::new(),
+        changed: ahash::AHashMap::new(),
     };
     let mut any = false;
     for queued in queue {
@@ -224,7 +224,11 @@ pub fn needed_by_transaction(store: &Store, mut db: usize, queue: &[Vec<Vec<u8>>
             // for.
             "RENAMENX" if cmd.len() == 3 => {
                 let mut origin = from.of(db, cmd[2]);
-                origin.extend(from.of(db, cmd[1]));
+                for other in from.of(db, cmd[1]) {
+                    if !origin.contains(&other) && origin.len() < ORIGINS_MAX {
+                        origin.push(other);
+                    }
+                }
                 from.change(db, cmd[2], origin);
             }
             "DEL" | "UNLINK" | "MSET" => {
@@ -254,26 +258,27 @@ pub fn needed_by_transaction(store: &Store, mut db: usize, queue: &[Vec<Vec<u8>>
 /// by its database's place now.
 type Origin<'a> = Vec<(usize, &'a [u8])>;
 
+/// The most of them kept for one key. The value of one left out is read as the
+/// transaction runs, if it asks for it.
+const ORIGINS_MAX: usize = 4;
+
 /// See [`needed_by_transaction`].
 struct Origins<'a> {
     /// Which of the databases, by its place now, is at each place by then.
     dbs: Vec<usize>,
-    changed: Vec<(usize, &'a [u8], Origin<'a>)>,
+    /// By the database's place now, and the key.
+    changed: ahash::AHashMap<(usize, &'a [u8]), Origin<'a>>,
 }
 
 impl<'a> Origins<'a> {
     fn of(&self, db: usize, key: &'a [u8]) -> Origin<'a> {
         let at = self.dbs[db];
-        let changed = self.changed.iter().rev();
-        let mut changed = changed.filter(|(place, name, _)| *place == at && *name == key);
-        match changed.next() {
-            Some((_, _, origin)) => origin.clone(),
-            None => vec![(at, key)],
-        }
+        let changed = self.changed.get(&(at, key));
+        changed.cloned().unwrap_or_else(|| vec![(at, key)])
     }
 
     fn change(&mut self, db: usize, key: &'a [u8], origin: Origin<'a>) {
-        self.changed.push((self.dbs[db], key, origin));
+        self.changed.insert((self.dbs[db], key), origin);
     }
 }
 
@@ -517,8 +522,10 @@ impl Reads {
     /// not run (as one whose client leaves while it stands in line is not).
     /// Any other runs, as it would have on its arrival.
     pub fn for_command(mut self, cmd: &[&[u8]]) -> Self {
-        let options = cmd
+        // Past the group and the consumer, which may have any name.
+        let mut options = cmd
             .iter()
+            .skip(4)
             .take_while(|arg| !arg.eq_ignore_ascii_case(b"STREAMS"));
         self.takes = matches!(
             cmd[0].to_ascii_uppercase().as_slice(),
@@ -533,8 +540,7 @@ impl Reads {
                 | b"BRPOPLPUSH"
                 | b"BZMOVE"
         ) || cmd[0].eq_ignore_ascii_case(b"XREADGROUP")
-            // Past the group and the consumer, which may have any name.
-            && options.skip(4).any(|arg| arg.eq_ignore_ascii_case(b"BLOCK"));
+            && options.any(|arg| arg.eq_ignore_ascii_case(b"BLOCK"));
         self
     }
 

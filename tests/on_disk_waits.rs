@@ -620,6 +620,49 @@ fn a_transaction_that_renames_waits_before_it_starts() {
     }
 }
 
+/// However often a transaction may rename its keys, and however many it names,
+/// what it needs from disk is found at once.
+#[test]
+fn a_long_transaction_is_looked_through_quickly() {
+    for io in io_models() {
+        let (server, mut other) = Server::with(io, &["SET a hello"], "a");
+        let mut conn = server.conn();
+        conn.cmd("MULTI");
+        for i in 0..200 {
+            conn.cmd(["RENAMENX x y", "RENAMENX y x"][i % 2]);
+        }
+        for i in 0..5000 {
+            conn.send(&format!("SET k{i} v"));
+        }
+        for i in 0..5000 {
+            conn.send(&format!("GET n{i}"));
+        }
+        for _ in 0..10_000 {
+            conn.read();
+        }
+        let began = Instant::now();
+        assert!(conn.cmd("EXEC").starts_with("[-ERR no such key"), "{io}");
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(3), "{io}: {took:?}");
+        assert_eq!(other.cmd("DEBUG TIER READS"), "0", "{io}");
+    }
+}
+
+/// A group may have any name: a client that left has nothing delivered.
+#[test]
+fn a_group_read_that_blocks_delivers_nothing_to_a_client_that_left() {
+    for io in io_models() {
+        let setup = ["XADD a 1-1 f v", "XGROUP CREATE a streams 0"];
+        let (server, mut other) = Server::with(io, &setup, "a");
+        let mut conn = server.conn();
+        conn.send("XREADGROUP GROUP streams w BLOCK 0 STREAMS a >");
+        std::thread::sleep(Duration::from_millis(100));
+        drop(conn);
+        std::thread::sleep(SLOW);
+        assert!(other.cmd("XPENDING a streams").starts_with("[0 "), "{io}");
+    }
+}
+
 /// The transaction of a client killed while it waits does not run.
 #[test]
 fn a_transaction_whose_client_is_killed_does_not_run() {

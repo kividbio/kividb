@@ -2756,11 +2756,11 @@ fn feed_monitors(ctx: &Ctx, name: &str) {
 /// Why the values the connection's command waited for could not be read, if they
 /// could not (`BlockingSlot::fails`).
 fn failed_to_read(ctx: &mut Ctx) -> Option<std::io::Error> {
+    let failed = ctx.blocking.as_mut()?.failed.take()?;
     let nth = ctx
         .client_registry
         .activity(ctx.client_id)
         .map(|activity| activity.commands_run());
-    let failed = ctx.blocking.as_mut()?.failed.take()?;
     // Another's, which was refused before it got here.
     (Some(failed.0) == nth).then_some(failed.1)
 }
