@@ -298,10 +298,14 @@ With the tier on, reaching `maxmemory` demotes before it evicts.
   engine's, in its data directory, and is not counted.
 - When demotion stops: compaction frees what only the tier links; if files
   only snapshots link take space, a checkpoint is requested, since
-  publishing it removes the directory it supersedes and settles an unknown
-  outcome. With the AOF off none is requested, since it would change what
-  a restart returns; the policy below applies, and `INFO` and the log say
-  how much the last save holds. Files a full sync or backup holds go when it ends. If space is
+  installing it removes the directories it supersedes. Right after a
+  checkpoint its snapshot links every segment with a live record, so
+  compaction must be able to take those too, or nothing would be left to
+  reclaim: with the AOF on, it goes by the rounds of
+  [Reclaiming at the bound](#reclaiming-at-the-bound). With the AOF off no
+  checkpoint is requested, since it would change what a restart returns,
+  and compaction takes only what the tier alone links; the policy below
+  applies, and `INFO` and the log say how much the last save holds. Files a full sync or backup holds go when it ends. If space is
   still short after `tier-capture-disk-timeout`, the capture holding the
   most bytes that nothing else links is cancelled: a full sync is dropped,
   as one past its queue limit is today (`src/replication/mod.rs`), and the
@@ -351,6 +355,41 @@ append. The generation is work on every collection type's write paths, and
 each command that looks a key up more than once needs its handling of an
 `ON_DISK` entry checked; both come with collection demotion.
 
+### Reclaiming at the bound
+
+With the AOF on, a tier that has to get back under its bound works in
+rounds:
+
+1. Compaction copies live records out of the sparsest segments, those a
+   snapshot links included, and moves their slots. It fills as many output
+   segments as fit in the room there is: the bound (`maxdisk`, or what the
+   tier held at `started()` plus the reserve while it is above `maxdisk`)
+   less what the tier holds now, less a manifest. A victim may be emptied
+   part-way, and the rest of it in a later round.
+2. The engine takes a checkpoint whose cut comes after those moves, so that
+   its snapshot names the copies. A checkpoint already running does not
+   count. `stats()` says when a round waits for one.
+3. When that checkpoint is installed, the snapshots before it let go, and
+   the victims that are empty are unlinked. Their space is the room of the
+   next round.
+
+Until step 3 every victim's file stays, through the links of the snapshots
+that name it, so a crash at any point restarts from one of those, and the
+copies are among what `bound()` unlinks. If the checkpoint fails, nothing
+is removed and no further output is started until one succeeds.
+
+The first round may have room for one segment only, and may free no more
+than it wrote. The room grows as rounds go on, and using all of it matters:
+a checkpoint writes every key. In a model of 400 segments, each 60% live,
+going down to 240 takes 240 checkpoints with one output each and 11 when
+each round fills the room, with the same peak of 401 segments.
+
+Rounds stop when the tier is under the bound less the reserve, or when the
+dead records in the candidates add up to less than one segment; from there
+the policy decides, as above. A segment that a full sync or a backup links
+is not a candidate, since a checkpoint does not free it; those go by
+`tier-capture-disk-timeout`.
+
 ### Slabs
 
 Demoting a value frees its block, and blocks freed across many slabs do
@@ -396,11 +435,11 @@ move is decided from Linux RSS measurements, not ahead of them.
   A tier above `maxdisk` at that point demotes nothing until it is back
   under the bound less the reserve. With the AOF on, the engine requests a
   checkpoint first, since the files of the loaded snapshot go only when
-  that publishes. While the tier is above the bound, compaction takes only
-  files that nothing but the tier links, and has one output segment at a
-  time: it starts the next only when the files it emptied are gone. The
-  tier therefore never holds more than it did at `started()` plus the
-  reserve.
+  that is installed, and then reclaims in rounds
+  ([Reclaiming at the bound](#reclaiming-at-the-bound)). With the AOF off,
+  compaction takes only files that nothing but the tier links. In both
+  cases its output has to fit under what the tier held at `started()` plus
+  the reserve, so the tier never holds more than that.
 - **Crash consistency.** After a crash, the entries recovered from the
   snapshot and the AOF name only records that exist and were synced;
   records nothing names are reclaimed by segment compaction. A record's
@@ -409,7 +448,7 @@ move is decided from Linux RSS measurements, not ahead of them.
 - **Full sync.** The primary streams keys on disk from their records
   without promoting them; the replica demotes under its own limit.
   The replica keeps its last snapshot, and the files that one links, until
-  a checkpoint of the new dataset has published: if the primary goes away
+  a checkpoint of the new dataset is installed: if the primary goes away
   part-way, that snapshot is what a restart returns. For a time it can
   therefore hold two datasets on disk. The load follows the rules of a
   start: the engine calls `loading()` before it, demotion may pass
@@ -474,13 +513,30 @@ A checkpoint is published in this order:
 
 The engine installs the dump that names the directory after step 5. A crash
 before step 3 completes can lose links that were made, so a rename before
-it could publish a directory without them. If a rename succeeded and the
-sync after it failed, the outcome is unknown and a start may find either
-snapshot: both directories stay, with all their links, until a later
-snapshot is published or a start has loaded one of them. A later directory
-sync that succeeds does not settle it: Linux reports a failed writeback
-once, and a sync after that can succeed even if the rename never reached
-the disk.
+it could publish a directory without them.
+
+**A snapshot is removed only once a later checkpoint is installed:** its
+directory published in the five steps, and the dump that names it renamed
+into place with the engine's data directory synced, every step without an
+error. Until then every snapshot that a start might find stays, with all
+its links and the AOF that goes with it. A checkpoint that fails at any
+step removes nothing.
+
+- If a rename succeeded and the sync after it failed, the outcome is
+  unknown and a start may find either snapshot. A later directory sync that
+  succeeds does not settle it: Linux reports a failed writeback once, and a
+  sync after that can succeed even if the rename never reached the disk.
+- A start that loads one of two candidates does not settle it either. After
+  a crash of the process alone, a start reads the new dump from the page
+  cache, whether or not its rename has reached the disk. If power then
+  fails, the next start can find the dump before it. The tier can be on
+  another filesystem than the dump, with nothing that orders the two, so
+  removing the older directory in between could reach the disk first.
+
+A start that finds two candidates therefore keeps both. With the AOF on,
+the engine requests a checkpoint after `started()`, which settles it; with
+the AOF off the older one stays until the next save. `INFO` shows what it
+holds.
 
 ### When a record is synced
 
@@ -630,7 +686,13 @@ pub trait SegmentStore: Send + Sync {
     /// A checkpoint's capture published (in the five steps of
     /// Captures), failed or of unknown outcome; or a full sync, backup or
     /// cancelled capture ended, its directory removed.
+    /// Publishing removes no other snapshot: `installed` does.
     fn finish(&self, capture: Capture, outcome: Outcome);
+
+    /// The dump that names this published snapshot is renamed into place
+    /// and its directory synced, without an error: every snapshot directory
+    /// before it goes.
+    fn installed(&self, snapshot: SnapshotId);
 
     /// Opens a directory after a restart, given the manifest of the
     /// snapshot being loaded. Every segment the manifest lists must be
@@ -771,7 +833,8 @@ What the module guarantees:
   `read` past the queue's depth waits until `deadline` and then fails with
   `WouldBlock`.
 - **Segment compaction aims at `tier-compaction-target`** (default 2x live
-  bytes) for the files only the tier links, paced to
+  bytes) for the files only the tier links (at the bound it also takes
+  those a snapshot links: [Reclaiming at the bound](#reclaiming-at-the-bound)), paced to
   `tier-compaction-cycle-max` per cent of one core and a share of the I/O
   queue, and yields to reads. It is a target, not a bound: files that
   snapshots, full syncs and backups link stay until those let go, and
@@ -779,10 +842,10 @@ What the module guarantees:
 - **A snapshot is published** in five steps: its records synced, its
   segments linked (during resolution), its files and directory synced, the
   directory renamed into place, the parent directory synced
-  ([Captures](#captures)). If the rename succeeded and a sync after it
-  failed, the outcome is unknown: both directories stay, with all their
-  links, until a later snapshot is published or a start has loaded one of
-  them. Nothing else settles it.
+  ([Captures](#captures)). The directories before it stay, with all their
+  links, until the engine says that a later checkpoint is installed.
+  Neither a failed checkpoint nor a start that loaded one of them removes
+  any.
 - **After a crash**, `recover` with a manifest, then `bind` for each key on
   disk, returns a store in which every extent the snapshot names reads
   back exactly the record it named: the location is the snapshot's, the
@@ -798,7 +861,8 @@ What it needs from the engine: a directory, the configuration values named
 above, and calls in the order `append` → `durable` → (install locator),
 (drop locator) → `release` (once per record), `pin` at the lookup before
 a `read`, `capture` → (cut, freeze) → `resolve` for each id on disk →
-`resolved` → `read_captured` → `finish`, and after a restart `recover` →
+`resolved` → `read_captured` → `finish` → (install the dump) →
+`installed` for a checkpoint, and after a restart `recover` →
 `bind` → `bound` → (AOF replay) → `started`. Under root sync the order is `append` →
 (install locator), with `durable` awaited by the checkpoint before it
 completes; the module then also reports which records a failed sync
