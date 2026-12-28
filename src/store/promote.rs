@@ -188,49 +188,100 @@ fn want_all(store: &Store, db: usize, cmd: &[&[u8]], positions: &crate::keyspec:
 #[cold]
 pub fn needed_by_transaction(store: &Store, mut db: usize, queue: &[Vec<Vec<u8>>]) -> bool {
     forget_met();
-    let mut any = false;
-    // The keys that will have been renamed by then: to what, and from what.
-    let mut renamed: Vec<(usize, &[u8], &[u8])> = Vec::new();
-    let named_now = |renamed: &[(usize, &[u8], &[u8])], db: usize, key: &[u8]| {
-        let from = renamed
-            .iter()
-            .rev()
-            .find(|(at, to, _)| *at == db && *to == key);
-        from.map(|(_, _, from)| from.to_vec())
+    // Where the keys the queue changes will have their values from by then:
+    // from the values these keys have now, or from none of them.
+    let mut from = Origins {
+        dbs: (0..store.len()).collect(),
+        changed: Vec::new(),
     };
+    let mut any = false;
     for queued in queue {
         let cmd: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
         let Some(name) = cmd.first() else { continue };
         let name = String::from_utf8_lossy(name).to_ascii_uppercase();
-        if name == "SELECT" {
-            // One it refuses changes nothing.
-            if let Some(to) = cmd
-                .get(1)
-                .and_then(|to| std::str::from_utf8(to).ok()?.parse::<usize>().ok())
+        // A database named as the command itself reads it: one it refuses
+        // changes nothing.
+        let named = |at: usize| {
+            cmd.get(at)
+                .and_then(|arg| crate::commands::helpers::db_index_arg(arg, false))
+                .and_then(|to| usize::try_from(to).ok())
                 .filter(|to| *to < store.len())
-            {
-                db = to;
+        };
+        let positions = crate::keyspec::key_positions(&name, &cmd);
+        match name.as_str() {
+            "SELECT" if cmd.len() == 2 => db = named(1).unwrap_or(db),
+            "SWAPDB" if cmd.len() == 3 => {
+                if let (Some(a), Some(b)) = (named(1), named(2)) {
+                    from.dbs.swap(a, b);
+                }
             }
-        } else if matches!(name.as_str(), "RENAME" | "RENAMENX") && cmd.len() == 3 {
-            let from = renamed
-                .iter()
-                .rev()
-                .find(|(at, to, _)| *at == db && *to == cmd[1]);
-            let from = from.map_or(cmd[1], |(_, _, from)| *from);
-            renamed.push((db, cmd[2], from));
-        } else if !needs_no_value(&name) && !writes_whole(&name, &cmd) {
-            let positions = crate::keyspec::key_positions(&name, &cmd);
-            any |= want_all(store, db, &cmd, &positions);
-            for pos in positions.iter() {
-                if let Some(from) = named_now(&renamed, db, cmd[pos])
-                    && let Some(db) = store.get(db)
-                {
-                    any |= crate::read_lock!(get_shard(db, &from)).want(&from);
+            "RENAME" if cmd.len() == 3 => {
+                let origin = from.of(db, cmd[1]);
+                from.change(db, cmd[1], Vec::new());
+                from.change(db, cmd[2], origin);
+            }
+            // Whether it renames is not known here: either value may be asked
+            // for.
+            "RENAMENX" if cmd.len() == 3 => {
+                let mut origin = from.of(db, cmd[2]);
+                origin.extend(from.of(db, cmd[1]));
+                from.change(db, cmd[2], origin);
+            }
+            "DEL" | "UNLINK" | "MSET" => {
+                for pos in positions.iter() {
+                    from.change(db, cmd[pos], Vec::new());
+                }
+            }
+            _ if writes_whole(&name, &cmd) => {
+                if !is_conditional(&cmd) {
+                    from.change(db, cmd[1], Vec::new());
+                }
+            }
+            _ if needs_no_value(&name) => {}
+            _ => {
+                for pos in positions.iter() {
+                    for (at, key) in from.of(db, cmd[pos]) {
+                        any |= crate::read_lock!(get_shard(&store[at], key)).want(key);
+                    }
                 }
             }
         }
     }
     any
+}
+
+/// The keys whose values, as they are now, a key may have the value of: each
+/// by its database's place now.
+type Origin<'a> = Vec<(usize, &'a [u8])>;
+
+/// See [`needed_by_transaction`].
+struct Origins<'a> {
+    /// Which of the databases, by its place now, is at each place by then.
+    dbs: Vec<usize>,
+    changed: Vec<(usize, &'a [u8], Origin<'a>)>,
+}
+
+impl<'a> Origins<'a> {
+    fn of(&self, db: usize, key: &'a [u8]) -> Origin<'a> {
+        let at = self.dbs[db];
+        let changed = self.changed.iter().rev();
+        let mut changed = changed.filter(|(place, name, _)| *place == at && *name == key);
+        match changed.next() {
+            Some((_, _, origin)) => origin.clone(),
+            None => vec![(at, key)],
+        }
+    }
+
+    fn change(&mut self, db: usize, key: &'a [u8], origin: Origin<'a>) {
+        self.changed.push((self.dbs[db], key, origin));
+    }
+}
+
+/// Whether a `SET` depends on the key's being there.
+fn is_conditional(cmd: &[&[u8]]) -> bool {
+    cmd.iter()
+        .skip(3)
+        .any(|option| option.eq_ignore_ascii_case(b"NX") || option.eq_ignore_ascii_case(b"XX"))
 }
 
 thread_local! {
@@ -365,6 +416,9 @@ static READING: Mutex<BTreeMap<usize, Vec<oneshot::Sender<Outcome>>>> = Mutex::n
 struct Reading {
     at: usize,
     outcome: Outcome,
+    /// Whether the entry is still in [`READING`] for this read: once it is
+    /// taken out, the place may be another read's.
+    there: bool,
 }
 
 impl Reading {
@@ -377,6 +431,7 @@ impl Reading {
                 std::io::ErrorKind::BrokenPipe,
                 "the read was given up",
             ))),
+            there: true,
         }
     }
 
@@ -384,6 +439,7 @@ impl Reading {
     /// then no other entry can be there.
     fn ended<T>(mut self, outcome: Outcome, held: T) {
         self.outcome = outcome;
+        self.there = false;
         let waiting = READING.lock().remove(&self.at);
         drop(held);
         self.tell(waiting);
@@ -399,9 +455,11 @@ impl Reading {
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        // None, but for a read that was dropped before its end.
-        let waiting = READING.lock().remove(&self.at);
-        self.tell(waiting);
+        // A read that was dropped before its end.
+        if self.there {
+            let waiting = READING.lock().remove(&self.at);
+            self.tell(waiting);
+        }
     }
 }
 
@@ -458,9 +516,12 @@ impl Reads {
     /// there to have it: one whose client leaves while its values are read is
     /// not run (as one whose client leaves while it stands in line is not).
     /// Any other runs, as it would have on its arrival.
-    pub fn for_command(mut self, name: &[u8]) -> Self {
+    pub fn for_command(mut self, cmd: &[&[u8]]) -> Self {
+        let options = cmd
+            .iter()
+            .take_while(|arg| !arg.eq_ignore_ascii_case(b"STREAMS"));
         self.takes = matches!(
-            name.to_ascii_uppercase().as_slice(),
+            cmd[0].to_ascii_uppercase().as_slice(),
             b"BLPOP"
                 | b"BRPOP"
                 | b"BLMPOP"
@@ -471,8 +532,9 @@ impl Reads {
                 | b"BLMOVEM"
                 | b"BRPOPLPUSH"
                 | b"BZMOVE"
-                | b"XREADGROUP"
-        );
+        ) || cmd[0].eq_ignore_ascii_case(b"XREADGROUP")
+            // Past the group and the consumer, which may have any name.
+            && options.skip(4).any(|arg| arg.eq_ignore_ascii_case(b"BLOCK"));
         self
     }
 

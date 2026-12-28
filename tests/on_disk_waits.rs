@@ -373,6 +373,22 @@ fn a_transaction_reads_only_what_it_needs() {
         ];
         let replies: Vec<String> = lines.iter().map(|line| conn.cmd(line)).collect();
         assert_eq!(replies[5], "[OK 1 OK (nil)]", "{io}");
+        assert_eq!(conn.cmd("SELECT 0"), "OK");
+        // Nor one that an earlier command of it replaces, nor any if a key it
+        // watched has been written.
+        assert_eq!(other.cmd("SET b here"), "OK");
+        assert_eq!(other.cmd("DEBUG TIER DEMOTE a b"), "2");
+        for line in ["MULTI", "SET a newer", "GET a", "MSET b 1", "GET b"] {
+            conn.cmd(line);
+        }
+        assert_eq!(conn.cmd("EXEC"), "[OK newer OK 1]", "{io}");
+        assert_eq!(other.cmd("DEBUG TIER DEMOTE a"), "1");
+        for line in ["WATCH b", "MULTI", "GET a"] {
+            conn.cmd(line);
+        }
+        assert_eq!(other.cmd("SET b 2"), "OK");
+        assert_eq!(conn.cmd("EXEC"), "(nil)", "{io}");
+        assert_eq!(other.cmd("DEL a"), "1");
         assert_eq!(other.cmd("DEBUG TIER READS"), "0", "{io}");
         assert_eq!(other.cmd("DEBUG TIER RECORDS"), "0", "{io}");
     }
@@ -547,6 +563,13 @@ fn a_read_that_fails_is_everybodys_error() {
             assert_eq!(client.cmd("GET b"), "here", "{io}");
         }
         assert_eq!(other.cmd("DEBUG TIER READS"), "1", "{io}");
+        let stats = other.cmd("INFO commandstats");
+        let get = stats
+            .lines()
+            .find(|l| l.starts_with("cmdstat_get:"))
+            .unwrap();
+        assert!(get.starts_with("cmdstat_get:calls=10,"), "{io}: {get}");
+        assert!(get.contains("failed_calls=5"), "{io}: {get}");
         assert_eq!(other.cmd("GET a"), "hello", "{io}");
 
         assert_eq!(other.cmd("DEBUG TIER DEMOTE a"), "1");
@@ -577,16 +600,23 @@ fn a_transaction_that_renames_waits_before_it_starts() {
     for io in io_models() {
         let (server, mut other) = Server::with(io, &["SET a hello", "SET w here"], "a");
         let mut conn = server.conn();
-        for line in ["MULTI", "RENAME a b", "RENAME b c", "GET c"] {
+        for line in [
+            "MULTI",
+            "RENAME a b",
+            "RENAMENX b c",
+            "SWAPDB 0 1",
+            "SELECT 1",
+        ] {
             conn.cmd(line);
         }
+        conn.cmd("GET c");
         let began = Instant::now();
         conn.send("EXEC");
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(other.cmd("GET w"), "here", "{io}");
         let took = began.elapsed();
         assert!(took < SOON, "{io}: {took:?}");
-        assert_eq!(conn.read(), "[OK OK hello]", "{io}");
+        assert_eq!(conn.read(), "[OK 1 OK OK hello]", "{io}");
     }
 }
 

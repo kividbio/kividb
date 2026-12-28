@@ -132,11 +132,18 @@ impl SegmentStore for MemoryStore {
     fn read(&self, pinned: Pinned, _deadline: Instant) -> Completion<Buf> {
         let Pinned { record, expect } = pinned;
         let found = (record.key_hash, record.db, record.payload.len());
-        let left = self.failing.load(Ordering::Relaxed);
-        let fails = left > 0;
-        if fails {
-            self.failing.store(left - 1, Ordering::Relaxed);
+        let mut left = self.failing.load(Ordering::Relaxed);
+        while left > 0
+            && let Err(now) = self.failing.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+        {
+            left = now;
         }
+        let fails = left > 0;
         let answer = if fails {
             Err(io::Error::other("the read was to fail"))
         } else if found == (expect.key_hash, expect.db, expect.len as usize) {

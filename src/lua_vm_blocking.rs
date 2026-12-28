@@ -936,6 +936,10 @@ pub(crate) async fn run_lua_vm_blocking(
         Some(ScriptWait::Read(Err(e))) => {
             let reply = crate::commands::handler::not_read(&env.client_registry, env.client_id, e);
             *waited = None;
+            // One call, which failed, though it was not dispatched.
+            crate::stats::record_command_processed();
+            let name = String::from_utf8_lossy(cmd[0]).to_ascii_uppercase();
+            crate::cmdstats::record(&name, cmd, &reply, std::time::Duration::ZERO);
             return (reply, 0);
         }
         Some(_) => {}

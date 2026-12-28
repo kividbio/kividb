@@ -1837,6 +1837,10 @@ fn given_back(
     routed: &crate::cluster::routing::Routed,
     beside_others: bool,
 ) -> Vec<u8> {
+    if first != READ_BACK_FIRST {
+        // Answered.
+        return first;
+    }
     if routed.asking() {
         ctx.client_registry
             .update(ctx.client_id, |info| info.asking = true);
@@ -2749,6 +2753,18 @@ fn feed_monitors(ctx: &Ctx, name: &str) {
     }
 }
 
+/// Why the values the connection's command waited for could not be read, if they
+/// could not (`BlockingSlot::fails`).
+fn failed_to_read(ctx: &mut Ctx) -> Option<std::io::Error> {
+    let nth = ctx
+        .client_registry
+        .activity(ctx.client_id)
+        .map(|activity| activity.commands_run());
+    let failed = ctx.blocking.as_mut()?.failed.take()?;
+    // Another's, which was refused before it got here.
+    (Some(failed.0) == nth).then_some(failed.1)
+}
+
 /// Whether the connection's command is the one that waited for its values on
 /// disk (`BlockingSlot::runs_again`).
 fn waited_for_disk(ctx: &Ctx) -> bool {
@@ -2885,11 +2901,14 @@ impl KeyspaceWatch {
     #[cold]
     #[inline(never)]
     fn begin_tiered(
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         name: &str,
         writes_operation: bool,
         watch: &mut Option<KeyspaceWatch>,
     ) -> Option<Vec<u8>> {
+        if let Some(e) = failed_to_read(ctx) {
+            return Some(disk_error(&e));
+        }
         if crate::commands::blocking::client_gone(ctx) {
             // It only leaves the line it stood in: nothing is read for it.
             crate::store::promote::forget_met();

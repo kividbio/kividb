@@ -433,6 +433,9 @@ pub struct BlockingCtl {
     /// connection ([`BlockingSlot::runs_again`]): it was shown to `MONITOR`
     /// when it came.
     pub again: u64,
+    /// The values it waited for could not be read ([`BlockingSlot::fails`]):
+    /// its dispatch again answers so. With its number, as `again`.
+    pub failed: Option<Box<(u64, std::io::Error)>>,
     /// Set with `resume` when the client of the command being resumed went
     /// while it waited: see [`client_gone`]. Only read on a resume.
     pub gone: bool,
@@ -828,12 +831,11 @@ impl BlockingSlot {
         self.pending = Some((None, state, true));
     }
 
-    /// The command just sent back does not run again: it is answered an error.
-    /// If it was a resume, the place in line it holds goes, and passes the
-    /// turn on.
-    pub fn make_over(&mut self) {
-        self.pending = None;
-        self.resume_over();
+    /// [`Self::runs_again`], but what the command needs could not be read: the
+    /// next dispatch answers it with that, and is counted as any other.
+    pub fn fails(&mut self, nth: u64, e: std::io::Error) {
+        self.ctl.again = nth;
+        self.ctl.failed = Some(Box::new((nth, e)));
     }
 
     /// The client went before the dispatch that resumes its command, which a
@@ -996,7 +998,7 @@ pub fn hold_for_disk(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
         tags: None,
         offload: None,
         disk: Some(Box::new(
-            crate::store::promote::begin(ctx.store).for_command(ctx.cmd[0]),
+            crate::store::promote::begin(ctx.store).for_command(&ctx.cmd),
         )),
     });
     Some(crate::pause::HELD_IN_GATE.to_vec())

@@ -311,17 +311,27 @@ where
         )
         .await
         {
+            // As for a client that is woken in line: its end may be there too,
+            // and not have been the arm picked.
+            Some(Ok(()))
+                if !a_moment
+                    && gone_by_now(
+                        &mut *waiter.reader,
+                        ReadAhead {
+                            carried: &mut *waiter.carried,
+                            carried_from: waiter.carried_from,
+                            held_elsewhere: waiter.held_elsewhere,
+                        },
+                        waiter.activity,
+                        waiter.socket_fd,
+                    ) => {}
             Some(Ok(())) => {
                 slot.runs_again(waiter.activity.commands_run());
                 return Ok(());
             }
             Some(Err(e)) => {
-                slot.make_over();
-                return Err(crate::commands::handler::not_read(
-                    waiter.client_registry,
-                    waiter.client_id,
-                    &e,
-                ));
+                slot.fails(waiter.activity.commands_run(), e);
+                return Ok(());
             }
             None => {}
         }
@@ -3231,6 +3241,8 @@ where
                         dirty_flag.store(false, std::sync::atomic::Ordering::Release);
                         refusal
                     } else if look_on_disk
+                        // One whose watch has failed runs nothing.
+                        && !dirty_flag.load(std::sync::atomic::Ordering::Acquire)
                         && crate::store::promote::on()
                         && crate::store::promote::needed_by_transaction(
                             &store,
