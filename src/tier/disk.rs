@@ -1,0 +1,2114 @@
+//! The disk store: appends records to segments, syncs them, finds them by
+//! their ids and reads them back.
+//!
+//! The rules are in `docs/design/tiered-storage-disk-architecture.md` (2, 3,
+//! 5 and 7).
+
+use super::extent::{ExtentTable, Place};
+use super::format::{
+    SEGMENT_HEADER_LEN, SegmentHeader, decode_record, invalid, payload_range, record_len,
+};
+use super::identity::{NotMade, TierDir};
+use super::segment::{Batch, Segment, Segments, Synced};
+use super::sync::mpsc::{Receiver, Sender, channel};
+use super::sync::{Arc, Level, Mutex, Order};
+use super::{
+    Buf, Completer, Completion, Expect, ExtentId, Record, SegmentStore, TierStats, completion,
+};
+use crate::cpus::BuilderExt;
+use crate::loglevel::WARN;
+use std::fs::File;
+use std::io;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// The bytes of a segment. The longest record is one that fills it.
+    pub segment_len: u32,
+    /// The bytes written at a time. A longer record is written alone.
+    pub batch_len: u32,
+    /// Batches start and end at multiples of this, a power of two.
+    pub align: u32,
+    /// What the segments' files may take together. Each counts in full as
+    /// soon as it is made.
+    pub most_disk_bytes: u64,
+}
+
+impl Options {
+    /// The sizes are provisional.
+    pub fn new(most_disk_bytes: u64) -> Self {
+        Options {
+            segment_len: 64 << 20,
+            batch_len: 256 << 10,
+            align: 4096,
+            most_disk_bytes,
+        }
+    }
+}
+
+pub struct DiskStore {
+    records: Arc<Records>,
+    seed: u64,
+    /// Syncs what [`SegmentStore::durable`] is asked for, and answers.
+    syncer: Option<JoinHandle<()>>,
+    /// Unlinks and closes the files of segments that are empty, for the
+    /// releases that empty them: those hold a shard's lock.
+    remover: Option<JoinHandle<()>>,
+}
+
+impl DiskStore {
+    /// `may_grow` is asked, with no lock held, whether the table of ids may
+    /// allocate that many bytes more. Two appends can be told yes for the same
+    /// free memory: the answer reserves none.
+    ///
+    /// `InvalidInput` when no record would fit a segment.
+    pub fn new(
+        dir: TierDir,
+        options: Options,
+        may_grow: impl Fn(usize) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let seed = dir.seed();
+        let dir = std::sync::Arc::new(dir);
+        let unlink = {
+            let dir = dir.clone();
+            Box::new(move |number| dir.unlink_segment(number))
+        };
+        let region = options.align.max(SEGMENT_HEADER_LEN as u32);
+        let make = Box::new(move || dir.create_segment(region, options.align));
+        let (records, events) = Records::new(options, Box::new(may_grow), make, unlink)?;
+        let mut store = DiskStore {
+            records: Arc::new(records),
+            seed,
+            syncer: None,
+            remover: None,
+        };
+        let records = store.records.clone();
+        store.syncer = Some(spawn("kividb-tier-sync", move || {
+            records.sync_until_stopped(&events)
+        })?);
+        let records = store.records.clone();
+        let remover = spawn("kividb-tier", move || records.remove_until_stopped())?;
+        let _ = store.records.remover.set(remover.thread().clone());
+        store.remover = Some(remover);
+        Ok(store)
+    }
+
+    /// The longest payload that [`SegmentStore::append`] takes.
+    pub fn max_payload(&self) -> u32 {
+        self.records.max_payload
+    }
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn_released(run)
+}
+
+impl SegmentStore for DiskStore {
+    type Pinned = Pinned;
+
+    /// It may write a batch and make a segment, so the caller holds no lock.
+    fn append(&self, record: Record<'_>) -> io::Result<ExtentId> {
+        self.records.append(&record)
+    }
+
+    fn durable(&self, extents: &[ExtentId]) -> Completion<()> {
+        self.records.durable(extents)
+    }
+
+    fn record_hash(&self, key: &[u8]) -> u64 {
+        xxhash_rust::xxh3::xxh3_64_with_seed(key, self.seed)
+    }
+
+    fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
+        self.records.pin(extent, expect)
+    }
+
+    /// Always `Unsupported`: it may not wait for the disk here, and the threads
+    /// to read on come with step 2 of the design.
+    fn read(&self, _pinned: Pinned, _deadline: Instant) -> Completion<Buf> {
+        Completion::ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the tier has no reads yet that are answered later",
+        )))
+    }
+
+    /// Every read is admitted at once, so none ends for its deadline.
+    fn read_now(&self, pinned: Pinned, _deadline: Instant) -> io::Result<Buf> {
+        self.records.read_now(pinned)
+    }
+
+    fn release(&self, extent: ExtentId, len: u32) {
+        self.records.release(extent, len);
+    }
+
+    fn stats(&self) -> TierStats {
+        self.records.stats()
+    }
+}
+
+impl Drop for DiskStore {
+    /// No call is under way, so what is still awaited can be synced, and is
+    /// answered before this returns.
+    fn drop(&mut self) {
+        self.records.tell(Event::Stop);
+        if let Some(syncer) = self.syncer.take() {
+            let _ = syncer.join();
+        }
+        self.records.stopped.store(true, Relaxed);
+        self.records.wake_remover();
+        if let Some(remover) = self.remover.take() {
+            let _ = remover.join();
+        }
+    }
+}
+
+/// What the thread that syncs is told.
+enum Event {
+    Awaited(Awaited),
+    /// An append has written a batch, or failed to.
+    Written,
+    Stop,
+}
+
+/// Records whose sync somebody waits for.
+struct Awaited {
+    records: LastRecords,
+    completer: Completer<()>,
+}
+
+/// Of the records asked for, the last one in each segment. A segment is synced
+/// from its start, so that one is synced only when those before it are. The
+/// segments are held: nothing here goes by an id again.
+#[derive(Default)]
+struct LastRecords(Vec<(Arc<Segment>, u32)>);
+
+impl LastRecords {
+    fn add(&mut self, segment: Arc<Segment>, offset: u32) {
+        let known = self.0.iter_mut();
+        match known.into_iter().find(|(s, _)| Arc::ptr_eq(s, &segment)) {
+            Some((_, last)) => *last = offset.max(*last),
+            None => self.0.push((segment, offset)),
+        }
+    }
+
+    /// Whether all are synced, once that is known. One that never will be
+    /// settles it.
+    fn answer(&self) -> Option<io::Result<()>> {
+        let mut all = true;
+        for (segment, offset) in &self.0 {
+            match segment.synced(*offset) {
+                Synced::Yes => {}
+                Synced::Pending => all = false,
+                Synced::Never => return Some(segment.check()),
+            }
+        }
+        all.then_some(Ok(()))
+    }
+
+    fn any_in(&self, batch: &Batch) -> bool {
+        let range = batch.range();
+        let mut records = self.0.iter();
+        records.any(|(segment, at)| Arc::ptr_eq(segment, batch.segment()) && range.contains(at))
+    }
+}
+
+/// A record held where it is: its segment, which stays as long as this, and
+/// with it the file and the batches not written.
+pub struct Pinned {
+    /// `None` when the id had no record, against the rules.
+    at: Option<(Arc<Segment>, u32)>,
+    expect: Expect,
+}
+
+/// A record read whole, lent as its payload.
+struct Payload(Vec<u8>);
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        &self.0[payload_range(self.0.len())]
+    }
+}
+
+type MayGrow = Box<dyn Fn(usize) -> bool + Send + Sync>;
+type MakeSegment = Box<dyn Fn() -> Result<(SegmentHeader, File), NotMade> + Send + Sync>;
+type UnlinkSegment = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
+
+/// The store without its directory and its threads. Smaller in tests, as
+/// [`ExtentTable`] is.
+struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS: usize = 65_536> {
+    table: ExtentTable<GROUP, GROUPS, CHUNKS>,
+    segments: Segments,
+    /// Held while a record is copied, and not during I/O.
+    open: Mutex<Open>,
+    /// Held while a segment is made: one at a time, by whoever needs it first.
+    /// Taken before `removing`.
+    making: Mutex<()>,
+    /// Held while files are removed, so that whoever finds the disk full waits
+    /// for one that is about to go.
+    removing: Mutex<()>,
+    segment_len: u32,
+    batch_len: u32,
+    max_payload: u32,
+    most_files: u64,
+    may_grow: MayGrow,
+    make: MakeSegment,
+    unlink: UnlinkSegment,
+    /// To the thread that syncs, or nobody once that is gone.
+    events: Sender<Event>,
+    remover: OnceLock<Thread>,
+    stopped: AtomicBool,
+    reads: AtomicU64,
+}
+
+#[derive(Default)]
+struct Open {
+    /// Gives the next batches.
+    segment: Option<Arc<Segment>>,
+    /// Takes the next records.
+    batch: Option<Batch>,
+}
+
+impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP, GROUPS, CHUNKS> {
+    fn new(
+        options: Options,
+        may_grow: MayGrow,
+        make: MakeSegment,
+        unlink: UnlinkSegment,
+    ) -> io::Result<(Self, Receiver<Event>)> {
+        let header = SegmentHeader {
+            region: options.align.max(SEGMENT_HEADER_LEN as u32),
+            align: options.align,
+            number: 0,
+            tier_id: [0; 16],
+        };
+        let max_payload = header
+            .max_payload(options.segment_len)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let (sender, events) = channel();
+        let records = Records {
+            table: ExtentTable::new(),
+            segments: Segments::default(),
+            open: Mutex::default(),
+            making: Mutex::default(),
+            removing: Mutex::default(),
+            segment_len: options.segment_len,
+            batch_len: options.batch_len,
+            max_payload,
+            // Never more than have an index, or a file would be made for none.
+            most_files: (options.most_disk_bytes / u64::from(options.segment_len))
+                .min(u64::from(Place::MAX_SEGMENT) + 1),
+            may_grow,
+            make,
+            unlink,
+            events: sender,
+            remover: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            reads: AtomicU64::new(0),
+        };
+        Ok((records, events))
+    }
+
+    /// What it takes, in this order, so that an error leaves nothing behind:
+    /// room in a segment, an id, the bytes in the batch with the count of the
+    /// record, and the location in the id's slot. A batch that others have
+    /// used up meanwhile makes it begin again.
+    ///
+    /// Whoever finds the batch full writes it, so no more batches wait to be
+    /// written than there are appends under way. When that write fails the
+    /// append goes on in another segment: the records it is about were given
+    /// their ids, and are never synced.
+    fn append(&self, record: &Record<'_>) -> io::Result<ExtentId> {
+        let len = u32::try_from(record.payload.len())
+            .ok()
+            .filter(|&len| len <= self.max_payload)
+            .and_then(record_len)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        loop {
+            self.make_room(len)?;
+            let id = self.table.take(&self.may_grow)?;
+            let place = {
+                let _order = Order::enter(Level::Open);
+                let mut open = self.open.lock();
+                let Some(batch) = &mut open.batch else {
+                    continue;
+                };
+                let offset = batch.put(id.id(), record)?;
+                offset.map(|offset| batch.segment().place(offset))
+            };
+            if let Some(place) = place {
+                return Ok(id.place(place));
+            }
+        }
+    }
+
+    /// Leaves a batch open that has room for `len` bytes.
+    fn make_room(&self, len: u32) -> io::Result<()> {
+        if self.open_batch(len)? {
+            return Ok(());
+        }
+        let _one = self.making.lock();
+        let mut again = false;
+        while !self.open_batch(len)? {
+            if !self.may_add_a_file() {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            // The segment in use stays so until there is another: it may have
+            // room for shorter records.
+            match self.make_segment() {
+                Ok(segment) => self.use_segment(Some(segment)),
+                // The device is full, maybe of files that are empty.
+                Err(e) if e.kind() == io::ErrorKind::StorageFull && !again => {
+                    again = true;
+                    self.remove_unused();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn make_segment(&self) -> io::Result<Arc<Segment>> {
+        let (header, file) = (self.make)().map_err(|not_made| {
+            if let Some(header) = not_made.leftover {
+                self.segments.add_leftover(header);
+                self.wake_remover();
+            }
+            not_made.cause
+        })?;
+        self.segments.add(header, file, self.segment_len)
+    }
+
+    /// Whether there is a batch with room, opened now if the segment has it.
+    fn open_batch(&self, len: u32) -> io::Result<bool> {
+        let mut full = None;
+        let opened = {
+            let _order = Order::enter(Level::Open);
+            let mut open = self.open.lock();
+            if open.batch.as_ref().is_some_and(|batch| batch.has_room(len)) {
+                return Ok(true);
+            }
+            if let Some(mut batch) = open.batch.take() {
+                batch.close();
+                full = Some(batch);
+            }
+            let next = match &open.segment {
+                Some(segment) => Batch::new(segment, len, self.batch_len.max(len)),
+                None => Ok(None),
+            };
+            next.map(|batch| {
+                open.batch = batch;
+                open.batch.is_some()
+            })
+        };
+        self.write_full(full);
+        opened
+    }
+
+    /// Seals the segment in use, and goes on in `next`.
+    fn use_segment(&self, next: Option<Arc<Segment>>) {
+        let last = {
+            let _order = Order::enter(Level::Open);
+            let mut open = self.open.lock();
+            if let Some(segment) = &open.segment {
+                segment.seal();
+            }
+            open.segment = next;
+            open.batch.take().map(|mut batch| {
+                batch.close();
+                batch
+            })
+        };
+        self.write_full(last);
+        // Its records may all be gone already.
+        self.wake_remover();
+    }
+
+    /// Writes a batch that no append adds to any more, and says so to who may
+    /// wait for its records.
+    fn write_full(&self, batch: Option<Batch>) {
+        if let Some(batch) = batch {
+            write(batch);
+            self.tell(Event::Written);
+        }
+    }
+
+    /// Whether `most_files` leaves room for another, after what is empty went.
+    fn may_add_a_file(&self) -> bool {
+        let below = || (self.segments.files() as u64) < self.most_files;
+        below() || {
+            self.remove_unused();
+            below()
+        }
+    }
+
+    /// Removes what is empty, also the segment in use.
+    fn remove_unused(&self) {
+        let in_use = {
+            let _order = Order::enter(Level::Open);
+            self.open.lock().segment.clone()
+        };
+        if in_use.is_some_and(|segment| !segment.has_records()) {
+            self.use_segment(None);
+        }
+        self.remove_empty();
+    }
+
+    /// The record's segment, held, and its offset there. `None` when the id
+    /// names no record.
+    fn hold(&self, extent: ExtentId) -> Option<(Arc<Segment>, u32)> {
+        let held = self.table.locate(extent, |place| {
+            let segment = self.segments.get(place)?;
+            Some((segment, place.offset()))
+        });
+        held.flatten()
+    }
+
+    fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
+        let at = self.hold(extent);
+        debug_assert!(at.is_some(), "an entry names a record that was released");
+        Pinned { at, expect }
+    }
+
+    /// Never waits: what is not known yet, the thread that syncs answers.
+    fn durable(&self, extents: &[ExtentId]) -> Completion<()> {
+        let mut records = LastRecords::default();
+        for &extent in extents {
+            let Some((segment, offset)) = self.hold(extent) else {
+                debug_assert!(false, "a sync awaited for a record released");
+                return Completion::ready(Err(invalid("a sync awaited for a record released")));
+            };
+            records.add(segment, offset);
+        }
+        if let Some(answer) = records.answer() {
+            return Completion::ready(answer);
+        }
+        let (completer, completion) = completion();
+        self.tell(Event::Awaited(Awaited { records, completer }));
+        completion
+    }
+
+    /// With that thread gone the event is dropped, and with it a completer,
+    /// which gives an error.
+    fn tell(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Whatever came during one sync shares the next. Everything it can wait
+    /// for sends an event.
+    fn sync_until_stopped(&self, events: &Receiver<Event>) {
+        let mut awaited = Vec::new();
+        while let Ok(first) = events.recv() {
+            let mut stopped = false;
+            let mut next = Some(first);
+            while let Some(event) = next {
+                match event {
+                    Event::Awaited(more) => awaited.push(more),
+                    Event::Written => {}
+                    Event::Stop => stopped = true,
+                }
+                next = events.try_recv().ok();
+            }
+            self.sync_awaited(&mut awaited);
+            if stopped {
+                return;
+            }
+        }
+    }
+
+    /// Syncs what it can of what is awaited, and answers who waited for that.
+    /// The others, which it leaves, wait for a batch that an append writes.
+    fn sync_awaited(&self, awaited: &mut Vec<Awaited>) {
+        let open = {
+            let _order = Order::enter(Level::Open);
+            let mut open = self.open.lock();
+            let batch = open.batch.take_if(|batch| {
+                let mut awaited = awaited.iter();
+                awaited.any(|awaited| awaited.records.any_in(batch))
+            });
+            batch.map(|mut batch| {
+                batch.close();
+                batch
+            })
+        };
+        if let Some(batch) = open {
+            write(batch);
+        }
+        for (segment, offset) in awaited.iter().flat_map(|awaited| &awaited.records.0) {
+            if segment.awaits_sync(*offset)
+                && let Err(e) = segment.sync()
+            {
+                let number = segment.header().number;
+                crate::log_throttled!(60, WARN, "tier: a sync of segment {number} failed: {e}");
+            }
+        }
+        for Awaited { records, completer } in std::mem::take(awaited) {
+            match records.answer() {
+                None => awaited.push(Awaited { records, completer }),
+                Some(answer) => {
+                    // Before whoever waits releases the records: then nobody
+                    // holds the segments any more.
+                    drop(records);
+                    completer.complete(answer);
+                }
+            }
+        }
+    }
+
+    fn read_now(&self, pinned: Pinned) -> io::Result<Buf> {
+        self.reads.fetch_add(1, Relaxed);
+        let read = read(&pinned);
+        self.reads.fetch_sub(1, Relaxed);
+        read
+    }
+
+    fn release(&self, extent: ExtentId, len: u32) {
+        // Its segment has the record counted until `remove_record`.
+        let place = self.table.release(extent);
+        let Some(segment) = place.and_then(|place| self.segments.get(place)) else {
+            debug_assert!(false, "a record was released twice");
+            crate::log_throttled!(60, WARN, "tier: a record was released twice");
+            return;
+        };
+        let emptied = segment.remove_record(len);
+        drop(segment);
+        if emptied {
+            self.wake_remover();
+        }
+    }
+
+    fn stats(&self) -> TierStats {
+        let totals = self.segments.totals();
+        TierStats {
+            records: totals.records,
+            live_bytes: totals.live_bytes,
+            disk_bytes: totals.file_bytes,
+            table_bytes: self.table.bytes() as u64,
+            reads_in_flight: self.reads.load(Relaxed),
+        }
+    }
+
+    /// Allocates nothing and waits for nothing: a release calls it.
+    fn wake_remover(&self) {
+        if let Some(remover) = self.remover.get() {
+            remover.unpark();
+        }
+    }
+
+    /// Removes the files of segments that are empty, and of those that were
+    /// not made. `false` when one stays, since somebody holds it or since it
+    /// cannot be removed.
+    fn remove_empty(&self) -> bool {
+        let _one = self.removing.lock();
+        self.segments
+            .remove_empty(&self.unlink)
+            .unwrap_or_else(|e| {
+                crate::log_throttled!(60, WARN, "tier: a segment's file cannot be removed: {e}");
+                false
+            })
+    }
+
+    /// Whoever lets go of an empty segment last does not say so. While one
+    /// stays, this looks again after a delay that grows.
+    fn remove_until_stopped(&self) {
+        const SHORTEST: Duration = Duration::from_millis(10);
+        const LONGEST: Duration = Duration::from_secs(5);
+        let mut delay = SHORTEST;
+        while !self.stopped.load(Relaxed) {
+            if self.remove_empty() {
+                delay = SHORTEST;
+                std::thread::park();
+            } else {
+                std::thread::park_timeout(delay);
+                delay = (delay * 2).min(LONGEST);
+            }
+        }
+    }
+}
+
+/// The batch's segment keeps the error, for whoever asks whether its records
+/// are synced.
+fn write(batch: Batch) {
+    let number = batch.segment().header().number;
+    if let Err(e) = batch.write() {
+        crate::log_throttled!(60, WARN, "tier: a write to segment {number} failed: {e}");
+    }
+}
+
+fn read(pinned: &Pinned) -> io::Result<Buf> {
+    let Some((segment, offset)) = &pinned.at else {
+        return Err(invalid("an entry names a record that was released"));
+    };
+    let record = segment.read(*offset, pinned.expect.len)?;
+    decode_record(&record, segment.header().number, &pinned.expect)?;
+    Ok(Buf::new(Payload(record)))
+}
+
+#[cfg(all(test, not(kividb_loom)))]
+mod tests {
+    use super::*;
+    use crate::tier::identity::tests::{failing, failing_both, with_failing};
+    use crate::tier::memory::MemoryStore;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    use std::collections::BTreeMap;
+    use std::io::ErrorKind::{InvalidData, InvalidInput, OutOfMemory, StorageFull};
+    use std::os::unix::fs::FileExt;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Waker};
+
+    /// 15 blocks of 64 bytes to a segment after its header, 4 to a batch.
+    const SMALL: Options = Options {
+        segment_len: 1024,
+        batch_len: 256,
+        align: 64,
+        most_disk_bytes: 1 << 40,
+    };
+    const MAX: u32 = 1024 - 64 - 32;
+
+    fn at_most(segments: u64) -> Options {
+        Options {
+            most_disk_bytes: segments * 1024 + 1023,
+            ..SMALL
+        }
+    }
+
+    fn now() -> Instant {
+        Instant::now()
+    }
+
+    fn payload(key: u64, len: u32) -> Vec<u8> {
+        let mut rng = StdRng::seed_from_u64(key);
+        (0..len).map(|_| rng.r#gen()).collect()
+    }
+
+    fn record(key: u64, payload: &[u8]) -> Record<'_> {
+        Record {
+            key_hash: key,
+            db: key as u16 % 3,
+            kind: 1,
+            payload,
+        }
+    }
+
+    fn expect(key: u64, len: u32) -> Expect {
+        Expect {
+            key_hash: key,
+            db: key as u16 % 3,
+            len,
+        }
+    }
+
+    fn kind<T>(result: io::Result<T>) -> io::ErrorKind {
+        result.err().expect("an error").kind()
+    }
+
+    /// Few ids: 63 of them.
+    type Few = Records<4, 2, 8>;
+
+    /// Records in files of no directory. Nothing is synced or removed but by
+    /// the test.
+    struct Fake {
+        records: Few,
+        files: std::sync::Arc<parking_lot::Mutex<BTreeMap<u64, File>>>,
+        events: Receiver<Event>,
+        awaited: std::cell::RefCell<Vec<Awaited>>,
+    }
+
+    impl Fake {
+        fn new(options: Options) -> Self {
+            Fake::with(options, |_, file| file)
+        }
+
+        /// `change` gives the file to use for the segment with this number.
+        fn with(
+            options: Options,
+            change: impl Fn(u64, File) -> File + Send + Sync + 'static,
+        ) -> Self {
+            let files = std::sync::Arc::new(parking_lot::Mutex::new(BTreeMap::new()));
+            let (made, gone) = (files.clone(), files.clone());
+            let next = AtomicU64::new(0);
+            let make = move || {
+                let number = next.fetch_add(1, Relaxed);
+                let file = tempfile::tempfile()?;
+                file.set_len(64)?;
+                made.lock().insert(number, file.try_clone()?);
+                let header = SegmentHeader {
+                    region: 64,
+                    align: 64,
+                    number,
+                    tier_id: [7; 16],
+                };
+                Ok((header, change(number, file)))
+            };
+            let unlink = move |number| {
+                gone.lock().remove(&number).expect("it is unlinked once");
+                Ok(())
+            };
+            let records = Records::new(
+                options,
+                Box::new(|_| true),
+                Box::new(make),
+                Box::new(unlink),
+            );
+            let (records, events) = records.unwrap();
+            Fake {
+                records,
+                files,
+                events,
+                awaited: Default::default(),
+            }
+        }
+
+        fn append(&self, key: u64, len: u32) -> io::Result<ExtentId> {
+            self.records.append(&record(key, &payload(key, len)))
+        }
+
+        fn pin(&self, id: ExtentId, key: u64, len: u32) -> Pinned {
+            self.records.pin(id, expect(key, len))
+        }
+
+        fn check(&self, id: ExtentId, key: u64, len: u32) {
+            let read = self.records.read_now(self.pin(id, key, len)).unwrap();
+            assert_eq!(*read, payload(key, len));
+        }
+
+        /// What the thread that syncs does with what it was told by now.
+        fn sync(&self) {
+            let mut awaited = self.awaited.borrow_mut();
+            while let Ok(event) = self.events.try_recv() {
+                if let Event::Awaited(more) = event {
+                    awaited.push(more);
+                }
+            }
+            self.records.sync_awaited(&mut awaited);
+        }
+
+        /// Its answer after that, if there is one.
+        fn durable(&self, ids: &[ExtentId]) -> Option<io::Result<()>> {
+            let mut completion = self.records.durable(ids);
+            self.sync();
+            answer(&mut completion)
+        }
+
+        fn segment(&self, id: ExtentId) -> (Arc<Segment>, u32) {
+            self.records.hold(id).unwrap()
+        }
+
+        fn numbers(&self) -> Vec<u64> {
+            self.files.lock().keys().copied().collect()
+        }
+
+        /// The bytes of the files, as the system has them.
+        fn file_bytes(&self) -> u64 {
+            let files = self.files.lock();
+            files.values().map(|f| f.metadata().unwrap().len()).sum()
+        }
+
+        /// The batch that takes records, for the test to write.
+        fn take_batch(&self) -> Batch {
+            let mut batch = self.records.open.lock().batch.take().unwrap();
+            batch.close();
+            batch
+        }
+
+        /// Checks that nothing is left but what is on the way to being empty.
+        fn check_empty(&self) {
+            self.records.use_segment(None);
+            assert!(self.records.remove_empty());
+            assert!(self.numbers().is_empty());
+            let part = Few::new(
+                SMALL,
+                Box::new(|_| true),
+                Box::new(none),
+                Box::new(|_| Ok(())),
+            );
+            let (part, _) = part.unwrap();
+            drop(part.table.take(|_| true).unwrap());
+            let expected = TierStats {
+                table_bytes: part.table.bytes() as u64,
+                ..TierStats::default()
+            };
+            assert_eq!(self.records.stats(), expected);
+        }
+    }
+
+    fn none() -> Result<(SegmentHeader, File), NotMade> {
+        Err(io::Error::other("no segment").into())
+    }
+
+    /// Without waiting for it.
+    fn answer(completion: &mut Completion<()>) -> Option<io::Result<()>> {
+        let mut context = Context::from_waker(Waker::noop());
+        match Pin::new(completion).poll(&mut context) {
+            Poll::Ready(answer) => Some(answer),
+            Poll::Pending => None,
+        }
+    }
+
+    struct Tier {
+        path: tempfile::TempDir,
+        store: DiskStore,
+    }
+
+    impl Tier {
+        fn new(options: Options) -> Self {
+            let path = tempfile::tempdir().unwrap();
+            let dir = TierDir::create(path.path()).unwrap();
+            let store = DiskStore::new(dir, options, |_| true).unwrap();
+            Tier { path, store }
+        }
+
+        fn append(&self, key: u64, len: u32) -> io::Result<ExtentId> {
+            self.store.append(record(key, &payload(key, len)))
+        }
+
+        fn read(&self, id: ExtentId, key: u64, len: u32) -> io::Result<Vec<u8>> {
+            let pinned = self.store.pin(id, expect(key, len));
+            self.store.read_now(pinned, now()).map(|buf| buf.to_vec())
+        }
+
+        fn files(&self) -> Vec<String> {
+            let names = std::fs::read_dir(self.path.path()).unwrap();
+            let mut names: Vec<String> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != "identity")
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Waits for the thread that removes them.
+        fn wait_for_files(&self, expected: &[&str]) {
+            let until = now() + Duration::from_secs(20);
+            while self.files() != expected {
+                assert!(now() < until, "{:?}", self.files());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_reads_back_until_it_is_released() {
+        let tier = Tier::new(SMALL);
+        assert_eq!(tier.store.max_payload(), MAX);
+        let lens = [0, 1, 32, 200, 224, 225, 500, MAX, 0, MAX - 1, 31];
+        let mut kept = Vec::new();
+        for (key, len) in (1..).zip(lens) {
+            kept.push((tier.append(key, len).unwrap(), key, len));
+            for &(id, key, len) in &kept {
+                assert_eq!(tier.read(id, key, len).unwrap(), payload(key, len));
+            }
+            let stats = tier.store.stats();
+            let live: u64 = kept.iter().map(|&(_, _, len)| u64::from(len)).sum();
+            assert_eq!(stats.records, key);
+            assert_eq!(stats.live_bytes, live);
+            assert_eq!(stats.reads_in_flight, 0);
+        }
+        let files = tier.files();
+        assert!(files.len() > 3);
+        for (id, _, len) in kept {
+            tier.store.release(id, len);
+        }
+        let stats = tier.store.stats();
+        assert_eq!((stats.records, stats.live_bytes), (0, 0));
+        tier.wait_for_files(&[files.last().unwrap()]);
+    }
+
+    /// Nobody says that a pin was dropped.
+    #[test]
+    fn a_file_goes_once_no_pin_keeps_it() {
+        let tier = Tier::new(SMALL);
+        let ids = [1, 2].map(|key| tier.append(key, 700).unwrap());
+        let pinned = tier.store.pin(ids[0], expect(1, 700));
+        tier.store.release(ids[0], 700);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(tier.files(), ["seg-0.dat", "seg-1.dat"]);
+        let read = tier.store.read_now(pinned, now()).unwrap();
+        assert_eq!(*read, payload(1, 700));
+        tier.wait_for_files(&["seg-1.dat"]);
+    }
+
+    #[test]
+    fn a_store_that_is_dropped_lets_go_of_its_directory() {
+        let tier = Tier::new(SMALL);
+        tier.append(1, 10).unwrap();
+        let pinned = tier.store.pin(ExtentId(1), expect(1, 10));
+        let Tier { path, store } = tier;
+        drop(store);
+        let refused = TierDir::open(path.path()).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "not in use");
+        assert_eq!(
+            *read(&pinned).unwrap_err().to_string(),
+            *"a record is cut short"
+        );
+    }
+
+    #[test]
+    fn options_no_record_fits_are_refused() {
+        let options = |segment_len, align| Options {
+            segment_len,
+            align,
+            ..SMALL
+        };
+        for refused in [
+            options(95, 1),
+            options(127, 64),
+            options(1024, 0),
+            options(1024, 96),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = DiskStore::new(TierDir::create(dir.path()).unwrap(), refused, |_| true);
+            assert_eq!(kind(store), InvalidInput, "{refused:?}");
+        }
+        let smallest = Fake::new(options(128, 64));
+        smallest.check(smallest.append(1, 32).unwrap(), 1, 32);
+        let most = Fake::new(Options {
+            most_disk_bytes: u64::MAX,
+            ..options(128, 64)
+        });
+        assert_eq!(most.records.most_files, 0x7fff_ffff);
+    }
+
+    /// The layout, up to where one batch and one segment end and the next
+    /// begin.
+    #[test]
+    fn records_fill_batches_and_batches_segments() {
+        let fake = Fake::new(SMALL);
+        let range = || fake.records.open.lock().batch.as_ref().unwrap().range();
+        let mut kept = Vec::new();
+        // Of 64 bytes each: 4 to a batch, and 3 in the last of a segment.
+        for (key, batch) in (0..).zip([64, 320, 576, 832, 64]) {
+            for n in 0..if batch == 832 { 3 } else { 4 } {
+                let key = key * 4 + n;
+                kept.push((fake.append(key, 32).unwrap(), key));
+                assert_eq!(range(), batch..(batch + 256).min(1024));
+            }
+        }
+        assert_eq!(fake.numbers(), [0, 1]);
+        let mut bytes = Vec::new();
+        for file in fake.files.lock().values() {
+            let mut file_bytes = vec![0; file.metadata().unwrap().len() as usize];
+            file.read_exact_at(&mut file_bytes, 0).unwrap();
+            bytes.push(file_bytes);
+        }
+        assert_eq!((bytes[0].len(), bytes[1].len()), (1024, 64));
+        for (n, &(id, key)) in kept.iter().enumerate() {
+            fake.check(id, key, 32);
+            if let Some(found) = bytes[0].get(64 + n * 64..128 + n * 64) {
+                let found = decode_record(found, 0, &expect(key, 32)).unwrap();
+                assert_eq!(found, payload(key, 32));
+            }
+        }
+        // One that is not a whole number of blocks: zeros follow it, and the
+        // next batch begins at the block after.
+        drop(fake.take_batch().write());
+        fake.append(50, 33).unwrap();
+        assert_eq!(range(), 320..576);
+        fake.append(51, 225).unwrap();
+        assert_eq!(range(), 448..768, "one that is longer than a batch");
+        let mut found = [0; 128];
+        fake.files.lock()[&1]
+            .read_exact_at(&mut found, 320)
+            .unwrap();
+        decode_record(&found[..65], 1, &expect(50, 33)).unwrap();
+        assert_eq!(found[65..], [0; 63]);
+    }
+
+    #[test]
+    fn a_payload_too_long_is_refused_before_anything_is_taken() {
+        let refuse = |_| panic!("asked to grow");
+        let unlink = Box::new(|_| Ok(()));
+        let records = Few::new(SMALL, Box::new(refuse), Box::new(|| panic!()), unlink);
+        let (records, _events) = records.unwrap();
+        for len in [MAX + 1, 10 * MAX] {
+            let refused = records.append(&record(1, &payload(1, len)));
+            assert_eq!(kind(refused), InvalidInput);
+        }
+        assert!(records.open.lock().segment.is_none());
+    }
+
+    #[test]
+    fn a_full_disk_refuses_before_an_id_is_taken() {
+        let fake = Fake::new(at_most(2));
+        let [a, b] = [1, 2].map(|key| fake.append(key, 600).unwrap());
+        let before = fake.records.stats();
+        for _ in 0..3 {
+            assert_eq!(kind(fake.append(3, 600)), StorageFull);
+        }
+        let stats = fake.records.stats();
+        assert_eq!((stats.records, stats.table_bytes), (2, before.table_bytes));
+        assert_eq!(
+            fake.append(4, 100).unwrap(),
+            ExtentId(3),
+            "a shorter one fits"
+        );
+        fake.check(b, 2, 600);
+
+        // Room comes with a segment that is empty, not with a record released.
+        fake.records.release(b, 600);
+        assert_eq!(kind(fake.append(3, 600)), StorageFull);
+        fake.records.release(a, 600);
+        let c = fake.append(3, 600).unwrap();
+        assert_eq!(fake.numbers(), [1, 2]);
+        fake.records.release(ExtentId(3), 100);
+        // Also when that is the one in use.
+        fake.records.release(c, 600);
+        let d = fake.append(5, 800).unwrap();
+        assert_eq!(fake.numbers(), [3]);
+
+        // Not while a pin keeps it.
+        let pinned = fake.pin(d, 5, 800);
+        fake.records.release(d, 800);
+        fake.append(6, 800).unwrap();
+        assert_eq!(kind(fake.append(7, 800)), StorageFull);
+        assert_eq!(*fake.records.read_now(pinned).unwrap(), payload(5, 800));
+        fake.append(7, 800).unwrap();
+        assert_eq!(fake.numbers(), [4, 5]);
+    }
+
+    #[test]
+    fn an_append_with_no_id_leaves_nothing() {
+        let allowed = std::sync::Arc::new(AtomicBool::new(false));
+        let allow = allowed.clone();
+        let mut fake = Fake::new(SMALL);
+        fake.records.may_grow = Box::new(move |_| allow.load(Relaxed));
+        for _ in 0..3 {
+            assert_eq!(kind(fake.append(1, 10)), OutOfMemory);
+        }
+        assert_eq!(fake.records.stats().records, 0);
+        assert_eq!(fake.numbers(), [0], "a segment is made once");
+        allowed.store(true, Relaxed);
+        let ids: Vec<_> = (1..=63).map(|key| fake.append(key, 10).unwrap()).collect();
+        assert_eq!(kind(fake.append(99, 10)), OutOfMemory, "every id is in use");
+        for (key, id) in (1..).zip(ids) {
+            fake.check(id, key, 10);
+            fake.records.release(id, 10);
+        }
+        fake.check_empty();
+    }
+
+    #[test]
+    fn a_segment_that_cannot_be_made_fails_the_append_that_needs_it() {
+        let tier = Tier::new(SMALL);
+        let steps = [
+            "segment create",
+            "segment write",
+            "segment sync",
+            "segment rename",
+            "segment sync dir",
+        ];
+        for step in steps {
+            failing(step, || tier.append(1, 10));
+            assert!(tier.files().is_empty(), "{step}");
+            assert_eq!(tier.store.stats().records, 0, "{step}");
+        }
+        let id = tier.append(1, 700).unwrap();
+        for step in steps {
+            failing(step, || tier.append(2, 700));
+            assert_eq!(tier.files(), ["seg-5.dat"], "{step}");
+        }
+        assert_eq!(tier.append(3, 10).unwrap(), ExtentId(2), "it has room yet");
+        assert_eq!(tier.append(2, 700).unwrap(), ExtentId(3));
+        let all = [1, 2, 3].map(ExtentId);
+        tier.store.durable(&all).wait().unwrap();
+        assert_eq!(tier.read(id, 1, 700).unwrap(), payload(1, 700));
+        assert_eq!(tier.files(), ["seg-11.dat", "seg-5.dat"]);
+    }
+
+    /// The first segment's file refuses a write after `good` of them.
+    fn failing_after(good: u32, error: fn() -> File) -> Fake {
+        let fake = Fake::with(SMALL, move |number, file| match number {
+            0 if good == 0 => error(),
+            _ => file,
+        });
+        for key in 0..u64::from(good) {
+            fake.append(key, 224).unwrap();
+        }
+        fake
+    }
+
+    fn read_only() -> File {
+        File::open("/dev/null").unwrap()
+    }
+
+    #[test]
+    fn a_failed_write_fails_its_segment_and_the_appends_go_on() {
+        type Broken = (fn() -> File, io::ErrorKind);
+        let errors: &[Broken] = &[
+            (read_only, io::Error::from_raw_os_error(libc::EBADF).kind()),
+            #[cfg(target_os = "linux")]
+            (
+                || File::options().write(true).open("/dev/full").unwrap(),
+                StorageFull,
+            ),
+        ];
+        for &(file, error) in errors {
+            let fake = failing_after(0, file);
+            let lost = fake.append(1, 200).unwrap();
+            let segment = fake.records.open.lock().segment.clone().unwrap();
+            // This one finds the batch full, and its write fails.
+            let kept = fake.append(2, 200).unwrap();
+            assert_eq!(kind(segment.sync()), error);
+            assert_eq!(fake.numbers(), [0, 1]);
+            fake.check(kept, 2, 200);
+            let place = |id| fake.records.table.locate(id, |place| place).unwrap();
+            assert_eq!(segment.synced(place(lost).offset()), Synced::Never);
+            assert!(fake.records.read_now(fake.pin(lost, 1, 200)).is_err());
+
+            fake.records.release(lost, 200);
+            assert!(!fake.records.remove_empty(), "the test has it");
+            drop(segment);
+            assert!(fake.records.remove_empty());
+            assert_eq!(fake.numbers(), [1]);
+            fake.records.release(kept, 200);
+            fake.check_empty();
+        }
+    }
+
+    /// What was written before the failure stays, and so does its segment.
+    #[test]
+    fn a_failed_segment_gives_what_it_has() {
+        let fake = failing_after(2, read_only);
+        let segment = fake.records.open.lock().segment.clone().unwrap();
+        segment.sync().unwrap();
+        let batch = fake.take_batch();
+        batch
+            .write_with(|_, _, _| Err(io::Error::other("lost")))
+            .unwrap_err();
+        let next = fake.append(9, 224).unwrap();
+        assert_eq!(fake.numbers(), [0, 1]);
+        fake.check(ExtentId(1), 0, 224);
+        fake.check(next, 9, 224);
+        assert_eq!(segment.synced(64), Synced::Yes);
+        assert_eq!(segment.synced(320), Synced::Never);
+        assert_eq!(
+            kind(fake.records.read_now(fake.pin(ExtentId(2), 1, 224))),
+            InvalidData
+        );
+        drop(segment);
+        fake.records.release(ExtentId(2), 224);
+        fake.records.remove_empty();
+        assert_eq!(fake.numbers(), [0, 1], "it has a record");
+        fake.records.release(ExtentId(1), 224);
+        fake.records.release(next, 224);
+        fake.check_empty();
+    }
+
+    #[test]
+    fn a_damaged_record_is_an_error() {
+        let fake = Fake::new(SMALL);
+        let ids = [1, 2, 3].map(|key| fake.append(key, 40).unwrap());
+        fake.take_batch().write().unwrap();
+        let file = fake.files.lock()[&0].try_clone().unwrap();
+        let read = |id, expect| fake.records.read_now(fake.records.pin(id, expect));
+        let good = expect(2, 40);
+        assert_eq!(*read(ids[1], good).unwrap(), payload(2, 40));
+
+        // Any byte of it: its header, its payload and its checksum.
+        for at in 64 + 72..64 + 144 {
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, at).unwrap();
+            file.write_all_at(&[byte[0] ^ 0x10], at).unwrap();
+            assert_eq!(kind(read(ids[1], good)), InvalidData, "{at}");
+            file.write_all_at(&byte, at).unwrap();
+        }
+        fake.check(ids[0], 1, 40);
+        fake.check(ids[2], 3, 40);
+
+        // Another record than the entry says, in memory as in the file.
+        let in_memory = fake.append(2, 40).unwrap();
+        for id in [ids[1], in_memory] {
+            let Expect { key_hash, db, len } = good;
+            for wrong in [
+                Expect {
+                    key_hash: 3,
+                    ..good
+                },
+                Expect { db: db + 1, ..good },
+                Expect {
+                    len: len - 1,
+                    ..good
+                },
+                Expect {
+                    len: len + 1,
+                    ..good
+                },
+                Expect { len: 0, ..good },
+                Expect { len: MAX, ..good },
+                Expect {
+                    len: u32::MAX,
+                    key_hash,
+                    db,
+                },
+            ] {
+                assert_eq!(kind(read(id, wrong)), InvalidData, "{wrong:?}");
+            }
+            assert_eq!(*read(id, good).unwrap(), payload(2, 40));
+        }
+
+        // Whole, and of another segment.
+        let mut other = vec![0; 72];
+        file.read_exact_at(&mut other, 64 + 72).unwrap();
+        fake.records.use_segment(None);
+        let moved = fake.append(2, 40).unwrap();
+        fake.take_batch().write().unwrap();
+        fake.files.lock()[&1].write_all_at(&other, 64).unwrap();
+        assert_eq!(kind(read(moved, good)), InvalidData);
+
+        file.set_len(64 + 143).unwrap();
+        assert_eq!(kind(read(ids[1], good)), InvalidData, "cut short");
+        fake.check(ids[0], 1, 40);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_no_damaged_record() {
+        let fake = Fake::with(SMALL, |_, _| {
+            File::options().write(true).open("/dev/null").unwrap()
+        });
+        let id = fake.append(1, 100).unwrap();
+        fake.check(id, 1, 100);
+        fake.take_batch().write().unwrap();
+        let error = fake.records.read_now(fake.pin(id, 1, 100)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    /// Neither its release, nor its id or its segment's index given to others,
+    /// changes what a pin reads.
+    #[test]
+    fn a_pinned_record_stays() {
+        for written in [false, true] {
+            let fake = Fake::new(SMALL);
+            let id = fake.append(1, 700).unwrap();
+            if written {
+                fake.take_batch().write().unwrap();
+            }
+            let pins = [0; 3].map(|_| fake.pin(id, 1, 700));
+            fake.records.release(id, 700);
+            assert_eq!(fake.append(2, 700).unwrap(), id);
+            assert!(!fake.records.remove_empty(), "it is pinned");
+            assert_eq!(fake.numbers(), [0, 1]);
+            for pin in pins {
+                assert_eq!(*fake.records.read_now(pin).unwrap(), payload(1, 700));
+            }
+            fake.check(id, 2, 700);
+            assert!(fake.records.remove_empty());
+            assert_eq!(fake.numbers(), [1]);
+            fake.records.use_segment(None);
+            let next = fake.append(3, 700).unwrap();
+            let place = fake.records.table.locate(next, |place| place).unwrap();
+            assert_eq!(place.segment(), 0, "the index is used again");
+            fake.check(id, 2, 700);
+            fake.check(next, 3, 700);
+        }
+    }
+
+    #[test]
+    fn a_record_is_released_while_its_batch_is_written() {
+        let fake = Fake::new(SMALL);
+        let ids = [1, 2].map(|key| fake.append(key, 80).unwrap());
+        let batch = fake.take_batch();
+        fake.records.use_segment(None);
+        let pin = fake.pin(ids[0], 1, 80);
+        let write = |file: &File, bytes: &[u8], at| {
+            fake.check(ids[1], 2, 80);
+            for id in ids {
+                fake.records.release(id, 80);
+            }
+            assert_eq!(fake.append(3, 80).unwrap(), ids[0]);
+            assert!(!fake.records.remove_empty(), "it is being written");
+            file.write_all_at(bytes, at)
+        };
+        batch.write_with(write).unwrap();
+        assert_eq!(*fake.records.read_now(pin).unwrap(), payload(1, 80));
+        assert!(fake.records.remove_empty());
+        assert_eq!(fake.numbers(), [1]);
+        fake.check(ids[0], 3, 80);
+        fake.records.release(ids[0], 80);
+        fake.check_empty();
+    }
+
+    /// A batch cut short gives its last blocks to the next one. While both are
+    /// written, whichever ends first, each record is found in its own.
+    #[test]
+    fn batches_are_written_in_any_order() {
+        for first_ends_first in [true, false] {
+            let fake = Fake::new(SMALL);
+            let a = fake.append(1, 10).unwrap();
+            let first = fake.take_batch();
+            let b = fake.append(2, 10).unwrap();
+            let second = fake.take_batch();
+            assert_eq!((first.range(), second.range()), (64..128, 128..192));
+            let check = || {
+                fake.check(a, 1, 10);
+                fake.check(b, 2, 10);
+            };
+            check();
+            let [now, later] = match first_ends_first {
+                true => [first, second],
+                false => [second, first],
+            };
+            now.write().unwrap();
+            check();
+            later.write().unwrap();
+            check();
+            assert_eq!(fake.file_bytes(), fake.records.stats().disk_bytes);
+        }
+    }
+
+    /// Those that count are taken from the file, not from memory.
+    #[test]
+    fn a_request_is_answered_once_its_records_are_synced() {
+        let fake = Fake::new(SMALL);
+        assert!(fake.durable(&[]).unwrap().is_ok());
+        assert!(fake.events.try_recv().is_err(), "nothing was asked for");
+        let ids = [1, 2, 3].map(|key| fake.append(key, 32).unwrap());
+        let mut asked = fake.records.durable(&[ids[1], ids[0], ids[1]]);
+        assert!(answer(&mut asked).is_none(), "they are in the open batch");
+        fake.sync();
+        assert!(answer(&mut asked).unwrap().is_ok());
+        for (key, at) in (1..=3).zip([64, 128, 192]) {
+            let mut found = [0; 64];
+            fake.files.lock()[&0].read_exact_at(&mut found, at).unwrap();
+            decode_record(&found, 0, &expect(key, 32)).unwrap();
+        }
+
+        // Synced already, the third with the others: no sync, nothing told.
+        let later = fake.append(4, 32).unwrap();
+        for asked in [&ids[..], &ids[2..], &[ids[0]]] {
+            let again = answer(&mut fake.records.durable(asked));
+            assert!(again.unwrap().is_ok());
+        }
+        assert!(fake.events.try_recv().is_err());
+        let (segment, at) = fake.segment(later);
+        assert_eq!(segment.synced(at), Synced::Pending, "nobody asked for it");
+        assert_eq!(segment.synced_end(), 256);
+    }
+
+    #[test]
+    fn a_request_needs_every_segment_it_has_records_in() {
+        // The second one's file cannot be written.
+        let fake = Fake::with(SMALL, |number, file| match number {
+            1 => read_only(),
+            _ => file,
+        });
+        let ids = [0, 1, 2, 3].map(|key| fake.append(key, 700).unwrap());
+        let [a, lost, c, d] = ids;
+        assert!(fake.durable(&[a, c]).unwrap().is_ok());
+        for asked in [&ids[..], &[lost], &[d, lost], &[a, lost]] {
+            let error = fake.durable(asked).unwrap().unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        }
+        // Nothing of that is held against the others.
+        assert!(fake.durable(&[c, d, a]).unwrap().is_ok());
+        for (key, id) in (0..).zip(ids) {
+            if id != lost {
+                fake.check(id, key, 700);
+            }
+            fake.records.release(id, 700);
+        }
+        fake.check_empty();
+    }
+
+    /// Linux tells of a failed writeback once. The syncs after it succeed.
+    #[test]
+    fn a_record_that_a_failed_sync_left_is_never_synced() {
+        const SYNC: &str = "segment data sync";
+        let fake = Fake::new(SMALL);
+        let a = fake.append(1, 32).unwrap();
+        assert!(fake.durable(&[a]).unwrap().is_ok());
+        let b = fake.append(2, 32).unwrap();
+        let c = fake.append(3, 32).unwrap();
+        let mut both = [[b], [c]].map(|ids| fake.records.durable(&ids));
+        with_failing([SYNC; 2], || fake.sync());
+        for asked in &mut both {
+            let error = answer(asked).unwrap().unwrap_err();
+            assert_eq!(error.to_string(), SYNC);
+        }
+        for asked in [&[b][..], &[a, c], &[b, c, a]] {
+            assert!(fake.durable(asked).unwrap().is_err());
+        }
+        assert!(fake.durable(&[a]).unwrap().is_ok(), "synced before");
+        // The next ones are in another segment.
+        let d = fake.append(4, 32).unwrap();
+        assert!(fake.durable(&[d, a]).unwrap().is_ok());
+        assert!(fake.durable(&[d, b]).unwrap().is_err());
+        assert_eq!(fake.numbers(), [0, 1]);
+        fake.check(a, 1, 32);
+        for id in [b, c, a, d] {
+            fake.records.release(id, 32);
+        }
+        fake.check_empty();
+    }
+
+    /// Its own batch is written, and one before that is not.
+    #[test]
+    fn a_request_waits_for_the_writes_that_appends_have_under_way() {
+        for written in [true, false] {
+            let fake = Fake::new(SMALL);
+            let a = fake.append(1, 10).unwrap();
+            let first = fake.take_batch();
+            let b = fake.append(2, 10).unwrap();
+            let mut asked = [[a], [b]].map(|ids| fake.records.durable(&ids));
+            fake.sync();
+            assert!(asked.iter_mut().all(|asked| answer(asked).is_none()));
+            assert!(fake.records.open.lock().batch.is_none(), "it wrote that");
+            match written {
+                true => fake.records.write_full(Some(first)),
+                false => drop(first),
+            }
+            assert_eq!(fake.events.try_recv().is_ok(), written, "it is told");
+            fake.sync();
+            for asked in &mut asked {
+                assert_eq!(answer(asked).unwrap().is_ok(), written);
+            }
+            assert!(fake.awaited.borrow().is_empty());
+        }
+    }
+
+    /// Whoever asked lets go of all of them at once, also of one that is being
+    /// written.
+    #[test]
+    fn a_request_fails_as_soon_as_one_record_is_lost() {
+        let fake = Fake::with(SMALL, |number, file| match number {
+            0 => read_only(),
+            _ => file,
+        });
+        let lost = fake.append(1, 700).unwrap();
+        let kept = fake.append(2, 700).unwrap();
+        let writing = fake.take_batch();
+        let asked = answer(&mut fake.records.durable(&[kept, lost]));
+        assert!(asked.unwrap().is_err());
+        fake.records.release(lost, 700);
+        fake.records.release(kept, 700);
+        fake.records.use_segment(None);
+        assert!(!fake.records.remove_empty(), "it is being written");
+        writing.write().unwrap();
+        fake.check_empty();
+    }
+
+    #[test]
+    fn what_is_awaited_is_answered_when_the_store_stops() {
+        let tier = Tier::new(SMALL);
+        let ids: Vec<_> = (0..20).map(|key| tier.append(key, 200).unwrap()).collect();
+        let asked: Vec<_> = ids.iter().map(|&id| tier.store.durable(&[id])).collect();
+        let Tier { path, store } = tier;
+        drop(store);
+        for mut asked in asked {
+            assert!(answer(&mut asked).unwrap().is_ok());
+        }
+        let last = path.path().join("seg-6.dat");
+        let file = std::fs::read(last).unwrap();
+        decode_record(&file[64 + 256..][..232], 6, &expect(19, 200)).unwrap();
+
+        // With the thread gone too soon, nobody waits for good.
+        let mut fake = Fake::new(SMALL);
+        fake.events = channel().1;
+        let id = fake.append(1, 10).unwrap();
+        let asked = answer(&mut fake.records.durable(&[id]));
+        assert_eq!(kind(asked.unwrap()), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Answers against what the segments say, with syncs that fail at times.
+    /// `synced` compares where a record starts: that is enough only while no
+    /// record lies across the end of what is synced.
+    #[test]
+    fn a_record_is_synced_whole_and_an_answer_stays() {
+        for seed in 0..40 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let fake = Fake::new(SMALL);
+            let mut kept: Vec<(ExtentId, u64, u32, Option<bool>)> = Vec::new();
+            for key in 0..150 {
+                if kept.len() < 60 {
+                    let len = rng.gen_range(0..if key % 10 == 0 { MAX } else { 150 });
+                    kept.push((fake.append(key, len).unwrap(), key, len, None));
+                }
+                if rng.gen_bool(0.4) {
+                    let some: Vec<_> = (0..rng.gen_range(1..5))
+                        .map(|_| kept[rng.gen_range(0..kept.len())].0)
+                        .collect();
+                    let failing = if rng.gen_bool(0.1) {
+                        "segment data sync"
+                    } else {
+                        ""
+                    };
+                    let answer = with_failing([failing; 2], || fake.durable(&some)).unwrap();
+                    let all = some.iter().all(|&id| {
+                        let (segment, at) = fake.segment(id);
+                        segment.synced(at) == Synced::Yes
+                    });
+                    assert_eq!(answer.is_ok(), all, "seed {seed}, key {key}");
+                }
+                for (id, _, len, last) in &mut kept {
+                    let (segment, at) = fake.segment(*id);
+                    let end = at + record_len(*len).unwrap();
+                    let now = match segment.synced(at) {
+                        Synced::Yes => Some(true),
+                        Synced::Pending => None,
+                        Synced::Never => Some(false),
+                    };
+                    assert_eq!(now == Some(true), end <= segment.synced_end());
+                    assert!(last.is_none() || now == *last, "seed {seed}, key {key}");
+                    *last = now;
+                }
+                if rng.gen_bool(0.5) {
+                    let (id, key, len, last) = kept.swap_remove(rng.gen_range(0..kept.len()));
+                    if last == Some(true) {
+                        fake.check(id, key, len);
+                    }
+                    fake.records.release(id, len);
+                }
+            }
+            for (id, _, len, _) in kept {
+                fake.records.release(id, len);
+            }
+            fake.check_empty();
+        }
+    }
+
+    /// The file of a segment that was not made counts against the bound, until
+    /// it is gone.
+    #[test]
+    fn a_file_that_could_not_be_removed_counts() {
+        let kept = std::sync::Arc::new(AtomicBool::new(true));
+        let (keep, next) = (kept.clone(), AtomicU64::new(0));
+        let make = move || {
+            let number = next.fetch_add(1, Relaxed);
+            let header = SegmentHeader {
+                region: 64,
+                align: 64,
+                number,
+                tier_id: [7; 16],
+            };
+            match number {
+                0 | 1 => Err(NotMade {
+                    cause: io::Error::other("not made"),
+                    leftover: Some(header),
+                }),
+                _ => Ok((header, tempfile::tempfile()?)),
+            }
+        };
+        let unlink = move |_| match keep.load(Relaxed) {
+            true => Err(io::Error::other("not removed")),
+            false => Ok(()),
+        };
+        let records = Few::new(
+            at_most(2),
+            Box::new(|_| true),
+            Box::new(make),
+            Box::new(unlink),
+        );
+        let (records, _events) = records.unwrap();
+        let append = || records.append(&record(1, b"value"));
+        for files in 1..=2 {
+            assert_eq!(append().unwrap_err().to_string(), "not made");
+            assert_eq!(records.segments.files(), files);
+            assert_eq!(records.stats().disk_bytes, 64 * files as u64);
+        }
+        assert_eq!(kind(append()), StorageFull);
+        assert!(!records.remove_empty());
+        kept.store(false, Relaxed);
+        append().unwrap();
+        assert_eq!(records.segments.files(), 1);
+        assert_eq!(records.stats().disk_bytes, 64);
+
+        // The thread that removes files tries until it is gone.
+        let tier = Tier::new(SMALL);
+        failing_both(["segment sync dir", "segment unlink"], || {
+            tier.append(1, 10)
+        });
+        while tier.store.records.segments.files() > 0 {
+            std::thread::yield_now();
+        }
+        tier.wait_for_files(&[]);
+    }
+
+    /// The bound is far off: the device is what is full.
+    #[test]
+    fn a_full_device_gets_back_the_segment_in_use_once_that_is_empty() {
+        let files = std::sync::Arc::new(AtomicUsize::new(0));
+        let tries = std::sync::Arc::new(AtomicU64::new(0));
+        let (made, tried, removed) = (files.clone(), tries.clone(), files.clone());
+        let make = move || {
+            let header = SegmentHeader {
+                region: 64,
+                align: 64,
+                number: tried.fetch_add(1, Relaxed),
+                tier_id: [7; 16],
+            };
+            if made.load(Relaxed) == 1 {
+                return Err(io::Error::from(StorageFull).into());
+            }
+            made.store(1, Relaxed);
+            Ok((header, tempfile::tempfile()?))
+        };
+        let unlink = move |_| {
+            removed.store(0, Relaxed);
+            Ok(())
+        };
+        let records = Few::new(SMALL, Box::new(|_| true), Box::new(make), Box::new(unlink));
+        let (records, _events) = records.unwrap();
+        let append = |key| records.append(&record(key, &payload(key, 700)));
+        for round in 0..3 {
+            let before = tries.load(Relaxed);
+            let id = append(round).unwrap();
+            assert_eq!(kind(append(9)), StorageFull);
+            assert_eq!(kind(append(9)), StorageFull);
+            assert_eq!(tries.load(Relaxed) - before, if round == 0 { 5 } else { 6 });
+            let read = records.read_now(records.pin(id, expect(round, 700)));
+            assert_eq!(*read.unwrap(), payload(round, 700)[..]);
+            records.release(id, 700);
+        }
+        assert_eq!(records.segments.files(), 1);
+    }
+
+    /// Against the store that keeps its records in memory: the same payloads,
+    /// errors and figures, whatever is pinned, reused or written meanwhile.
+    #[test]
+    fn it_does_what_the_memory_store_does() {
+        for seed in 0..100 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (fake, memory) = (Fake::new(SMALL), MemoryStore::new(1, 1 << 30));
+            let mut kept: Vec<(ExtentId, ExtentId, u64, u32)> = Vec::new();
+            let mut pins = Vec::new();
+            for key in 0..400 {
+                let filling = if key / 100 % 2 == 0 { 0.6 } else { 0.3 };
+                if rng.gen_bool(filling) && kept.len() < 63 {
+                    let len = match rng.gen_range(0..10) {
+                        0 => 0,
+                        1 => MAX,
+                        2 | 3 => rng.gen_range(0..=MAX),
+                        _ => rng.gen_range(0..100),
+                    };
+                    let bytes = payload(key, len);
+                    let id = fake.records.append(&record(key, &bytes)).unwrap();
+                    let other = memory.append(record(key, &bytes)).unwrap();
+                    kept.push((id, other, key, len));
+                } else if !kept.is_empty() {
+                    let at = rng.gen_range(0..kept.len());
+                    let (id, other, key, len) = kept[at];
+                    let mut expect = expect(key, len);
+                    if rng.gen_bool(0.1) {
+                        expect.len = rng.gen_range(0..=MAX);
+                    }
+                    let both = (fake.records.pin(id, expect), memory.pin(other, expect));
+                    pins.push(both);
+                    if rng.gen_bool(0.6) {
+                        kept.swap_remove(at);
+                        fake.records.release(id, len);
+                        memory.release(other, len);
+                    }
+                }
+                while pins.len() > rng.gen_range(0..8) {
+                    let (pin, other) = pins.swap_remove(rng.gen_range(0..pins.len()));
+                    let found = fake.records.read_now(pin).map(|buf| buf.to_vec());
+                    let expected = memory.read_now(other, now()).map(|buf| buf.to_vec());
+                    let kinds = |result: io::Result<_>| result.map_err(|e| e.kind());
+                    assert_eq!(kinds(found), kinds(expected), "seed {seed}, key {key}");
+                }
+                if rng.gen_bool(0.2) {
+                    fake.records.remove_empty();
+                }
+                let (stats, expected) = (fake.records.stats(), memory.stats());
+                assert_eq!(
+                    (stats.records, stats.live_bytes),
+                    (expected.records, expected.live_bytes)
+                );
+                assert_eq!(
+                    stats.disk_bytes,
+                    fake.file_bytes(),
+                    "seed {seed}, key {key}"
+                );
+                assert_eq!(fake.records.segments.files(), fake.numbers().len());
+            }
+            pins.clear();
+            for (id, _, key, len) in kept {
+                fake.check(id, key, len);
+                fake.records.release(id, len);
+            }
+            fake.check_empty();
+        }
+    }
+
+    /// Threads append, pin, read and release, each its own records, on a disk
+    /// that is full at times. A pin is read after its record's release too.
+    #[test]
+    fn threads_share_a_store() {
+        const SEGMENTS: u64 = 8;
+        let options = Options {
+            segment_len: 16 << 10,
+            batch_len: 1 << 10,
+            align: 64,
+            most_disk_bytes: SEGMENTS * (16 << 10),
+        };
+        let tier = Tier::new(options);
+        let (full, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                while !done.load(Relaxed) {
+                    assert!(tier.store.records.segments.files() as u64 <= SEGMENTS);
+                    assert!(tier.store.stats().disk_bytes <= options.most_disk_bytes);
+                }
+            });
+            let workers: Vec<_> = (0..8u64)
+                .map(|thread| {
+                    let (tier, full) = (&tier, &full);
+                    scope.spawn(move || {
+                        let mut rng = StdRng::seed_from_u64(thread);
+                        let (mut kept, mut pins) = (Vec::new(), Vec::new());
+                        for step in 0..3000 {
+                            let keep = if step / 500 % 2 == 0 { 400 } else { 5 };
+                            if kept.len() < keep && rng.gen_bool(0.7) {
+                                let key = thread << 32 | step;
+                                let len = rng.gen_range(0..300);
+                                match tier.append(key, len) {
+                                    Ok(id) => kept.push((id, key, len)),
+                                    Err(e) => {
+                                        assert_eq!(e.kind(), StorageFull);
+                                        full.fetch_add(1, Relaxed);
+                                    }
+                                }
+                            }
+                            if kept.is_empty() {
+                                continue;
+                            }
+                            let at = rng.gen_range(0..kept.len());
+                            let (id, key, len) = kept[at];
+                            pins.push((tier.store.pin(id, expect(key, len)), key, len));
+                            if kept.len() >= keep || rng.gen_bool(0.3) {
+                                kept.swap_remove(at);
+                                tier.store.release(id, len);
+                            }
+                            if pins.len() > 3 {
+                                let (pin, key, len) = pins.swap_remove(rng.gen_range(0..4));
+                                let read = tier.store.read_now(pin, now()).unwrap();
+                                assert_eq!(*read, payload(key, len));
+                            }
+                        }
+                        for (id, _, len) in kept {
+                            tier.store.release(id, len);
+                        }
+                    })
+                })
+                .collect();
+            let ended: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            done.store(true, Relaxed);
+            watch.join().unwrap();
+            assert!(ended.iter().all(Result::is_ok));
+        });
+        assert!(full.into_inner() > 0, "the disk was full at times");
+        let stats = tier.store.stats();
+        assert_eq!((stats.records, stats.live_bytes), (0, 0));
+        tier.store.records.use_segment(None);
+        tier.wait_for_files(&[]);
+        assert_eq!(tier.store.stats().disk_bytes, 0);
+    }
+
+    /// What the engine calls with a shard locked waits for no append, though
+    /// that waits for the disk.
+    #[test]
+    fn a_pin_and_a_release_wait_for_no_append() {
+        let fake = Fake::new(SMALL);
+        let ids = [1, 2].map(|key| fake.append(key, 700).unwrap());
+        let _making = fake.records.making.lock();
+        let _removing = fake.records.removing.lock();
+        let _open = fake.records.open.lock();
+        for (id, key) in ids.into_iter().zip(1..) {
+            let pinned = fake.pin(id, key, 700);
+            fake.records.release(id, 700);
+            assert_eq!(*fake.records.read_now(pinned).unwrap(), payload(key, 700));
+        }
+        assert_eq!(fake.records.stats().records, 0);
+    }
+
+    #[test]
+    fn a_release_allocates_nothing() {
+        use crate::memory_use::peak_during;
+        let tier = Tier::new(SMALL);
+        let ids: Vec<_> = (0..40).map(|key| tier.append(key, 200).unwrap()).collect();
+        let (_, peak) = peak_during(|| ids.iter().for_each(|&id| tier.store.release(id, 200)));
+        // `None` on a thread with no counter of its own.
+        assert_eq!(peak.unwrap_or(0), 0);
+        assert_eq!(tier.store.stats().records, 0);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "for a record released"))]
+    fn a_request_for_no_record_is_an_error() {
+        let fake = Fake::new(SMALL);
+        let asked = answer(&mut fake.records.durable(&[ExtentId(5)]));
+        assert_eq!(kind(asked.unwrap()), InvalidData);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "released twice"))]
+    fn a_second_release_changes_nothing() {
+        let fake = Fake::new(SMALL);
+        let ids = [1, 2].map(|key| fake.append(key, 50).unwrap());
+        fake.records.release(ids[0], 50);
+        let before = fake.records.stats();
+        fake.records.release(ids[0], 50);
+        assert_eq!(fake.records.stats(), before);
+        fake.check(ids[1], 2, 50);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "a record that was released")
+    )]
+    fn a_pin_of_no_record_reads_an_error() {
+        let fake = Fake::new(SMALL);
+        let pinned = fake.pin(ExtentId(5), 1, 50);
+        assert_eq!(kind(fake.records.read_now(pinned)), InvalidData);
+    }
+}
+
+/// Appends, pins, reads and releases, in every order their threads can run in,
+/// with files that are written and read:
+///
+/// `RUSTFLAGS="--cfg kividb_loom" cargo test --release --lib tier::disk`
+#[cfg(all(test, kividb_loom))]
+mod loom_tests {
+    use super::*;
+    use loom::thread;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    const LEN: u32 = 32;
+
+    /// Three ids, and two files.
+    type Few = Records<4, 1, 1>;
+
+    /// Runs `run` with a store whose records are a batch each, and whose
+    /// segments have this many.
+    fn explore(
+        preemptions: Option<usize>,
+        records: u32,
+        run: impl Fn(Arc<Few>, Receiver<Event>) + Send + Sync + 'static,
+    ) {
+        // Written over in each run, by segments that have other numbers: a
+        // record of an earlier run is not taken for one of this.
+        let files = std::sync::Arc::new([(); 2].map(|()| tempfile::tempfile().unwrap()));
+        let numbers = std::sync::Arc::new(AtomicU64::new(0));
+        let options = Options {
+            segment_len: 64 * (records + 1),
+            batch_len: 64,
+            align: 64,
+            most_disk_bytes: 2 * 64 * u64::from(records + 1),
+        };
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = preemptions;
+        model.max_branches = 10_000;
+        model.check(move || {
+            let (files, numbers) = (files.clone(), numbers.clone());
+            let make = move || {
+                let number = numbers.fetch_add(1, Relaxed);
+                let header = SegmentHeader {
+                    region: 64,
+                    align: 64,
+                    number,
+                    tier_id: [0; 16],
+                };
+                Ok((header, files[number as usize % 2].try_clone()?))
+            };
+            let records = Few::new(
+                options,
+                Box::new(|_| true),
+                Box::new(make),
+                Box::new(|_| Ok(())),
+            );
+            let (records, events) = records.unwrap();
+            run(Arc::new(records), events);
+        });
+    }
+
+    fn append(records: &Few, key: u8) -> io::Result<ExtentId> {
+        records.append(&Record {
+            key_hash: key.into(),
+            db: 0,
+            kind: 0,
+            payload: &[key; LEN as usize],
+        })
+    }
+
+    fn pin(records: &Few, id: ExtentId, key: u8) -> Pinned {
+        let expect = Expect {
+            key_hash: key.into(),
+            db: 0,
+            len: LEN,
+        };
+        records.pin(id, expect)
+    }
+
+    fn check(records: &Few, pinned: Pinned, key: u8) {
+        assert_eq!(*records.read_now(pinned).unwrap(), [key; LEN as usize]);
+    }
+
+    /// As its batch goes from memory to the file.
+    #[test]
+    fn a_record_is_found_while_its_batch_is_written() {
+        explore(None, 2, |records, _events| {
+            let first = append(&records, 1).unwrap();
+            let writer = {
+                let records = records.clone();
+                thread::spawn(move || append(&records, 2).unwrap())
+            };
+            check(&records, pin(&records, first, 1), 1);
+            let second = writer.join().unwrap();
+            check(&records, pin(&records, first, 1), 1);
+            check(&records, pin(&records, second, 2), 2);
+        });
+    }
+
+    /// The id goes to another record, and the segment is empty, written and
+    /// looked at by who removes it, while the pin is read.
+    #[test]
+    fn a_pin_reads_its_record_whatever_becomes_of_the_id() {
+        explore(Some(3), 1, |records, _events| {
+            let id = append(&records, 1).unwrap();
+            let pinned = pin(&records, id, 1);
+            let other = {
+                let records = records.clone();
+                thread::spawn(move || {
+                    records.release(id, LEN);
+                    append(&records, 2).unwrap()
+                })
+            };
+            let remover = {
+                let records = records.clone();
+                thread::spawn(move || records.remove_empty())
+            };
+            check(&records, pinned, 1);
+            let next = other.join().unwrap();
+            remover.join().unwrap();
+            check(&records, pin(&records, next, 2), 2);
+            assert!(records.remove_empty());
+            assert_eq!(records.segments.files(), 1);
+        });
+    }
+
+    /// The last record goes while an append writes its batch: the segment is
+    /// removed after both, once.
+    #[test]
+    fn a_segment_goes_after_its_last_release_and_its_last_write() {
+        explore(Some(3), 1, |records, _events| {
+            let id = append(&records, 1).unwrap();
+            let writer = {
+                let records = records.clone();
+                thread::spawn(move || append(&records, 2).unwrap())
+            };
+            let remover = {
+                let records = records.clone();
+                thread::spawn(move || records.remove_empty())
+            };
+            records.release(id, LEN);
+            let kept = writer.join().unwrap();
+            remover.join().unwrap();
+            assert!(records.remove_empty());
+            assert_eq!(records.segments.files(), 1);
+            check(&records, pin(&records, kept, 2), 2);
+            assert_eq!(records.stats().records, 1);
+        });
+    }
+
+    /// Room for one more: one append has it, and the other leaves nothing.
+    #[test]
+    fn two_appends_do_not_share_the_last_room() {
+        explore(Some(3), 1, |records, _events| {
+            append(&records, 1).unwrap();
+            let other = {
+                let records = records.clone();
+                thread::spawn(move || append(&records, 2))
+            };
+            let mine = append(&records, 3);
+            let (id, key, error) = match (mine, other.join().unwrap()) {
+                (Ok(id), Err(e)) => (id, 3, e),
+                (Err(e), Ok(id)) => (id, 2, e),
+                both => panic!("{both:?}"),
+            };
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(records.segments.files(), 2);
+            check(&records, pin(&records, id, key), key);
+            assert_eq!(records.stats().records, 2);
+            records.release(ExtentId(1), LEN);
+            records.release(id, LEN);
+            append(&records, 4).unwrap();
+        });
+    }
+
+    /// Waits as the engine does. Loom finds it when nothing comes.
+    fn wait(mut completion: Completion<()>) -> io::Result<()> {
+        struct Unpark(thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(std::sync::Arc::new(Unpark(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(answer) = Pin::new(&mut completion).poll(&mut context) {
+                return answer;
+            }
+            thread::park();
+        }
+    }
+
+    /// The batch of the first record is written by the append that finds it
+    /// full or by the thread that syncs. In the first case nothing else tells
+    /// that thread: the append asks for nothing, or its request waits too.
+    #[test]
+    fn a_request_is_answered_whoever_writes_its_batch() {
+        for asks in [false, true] {
+            explore(Some(2), 2, move |records, events| {
+                let syncer = {
+                    let records = records.clone();
+                    thread::spawn(move || records.sync_until_stopped(&events))
+                };
+                let first = append(&records, 1).unwrap();
+                let other = {
+                    let records = records.clone();
+                    thread::spawn(move || {
+                        let second = append(&records, 2).unwrap();
+                        if asks {
+                            wait(records.durable(&[second])).unwrap();
+                            check_synced(&records, second);
+                        }
+                    })
+                };
+                wait(records.durable(&[first])).unwrap();
+                check_synced(&records, first);
+                other.join().unwrap();
+                records.tell(Event::Stop);
+                syncer.join().unwrap();
+            });
+        }
+    }
+
+    fn check_synced(records: &Few, id: ExtentId) {
+        let (segment, at) = records.hold(id).unwrap();
+        assert_eq!(segment.synced(at), Synced::Yes);
+    }
+
+    #[test]
+    fn a_request_is_answered_before_the_thread_stops() {
+        explore(None, 2, |records, events| {
+            let syncer = {
+                let records = records.clone();
+                thread::spawn(move || records.sync_until_stopped(&events))
+            };
+            let id = append(&records, 1).unwrap();
+            let asked = records.durable(&[id]);
+            records.tell(Event::Stop);
+            wait(asked).unwrap();
+            syncer.join().unwrap();
+            check_synced(&records, id);
+        });
+    }
+}
