@@ -575,6 +575,9 @@ fn goes_to_disk(kind: Kind) -> bool {
 /// The stand-in store, and all that follows from there being one.
 #[cfg(any(test, debug_assertions))]
 pub fn open_for_test() -> &'static crate::tier::Store {
+    if let Some(tier) = crate::tier::store() {
+        return tier;
+    }
     let tier = crate::tier::open(|| {
         crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX)
     });

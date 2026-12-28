@@ -126,6 +126,48 @@ fn info(conn: &mut Conn, name: &str) -> i64 {
     line.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
 }
 
+/// Until the round under way has ended, and with it what goes.
+fn rest(conn: &mut Conn) {
+    wait_until("the last round to end", || {
+        number(conn, "DEBUG TIER BUSY") == 0
+    });
+}
+
+/// Databases that change places and back while their keys' values go: each
+/// value is read back as it was written.
+#[test]
+fn values_go_while_databases_change_places() {
+    const KEYS: usize = 3000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        conn.cmd("SELECT 2");
+        for i in 0..KEYS {
+            conn.send(&format!("SET k{i} {}", value(i)));
+        }
+        for _ in 0..KEYS {
+            assert_eq!(conn.read(), "OK");
+        }
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        let until = Instant::now() + Duration::from_secs(20);
+        while number(&mut conn, "DEBUG TIER DEMOTED") < KEYS as i64 && Instant::now() < until {
+            for _ in 0..50 {
+                conn.send("SWAPDB 2 3");
+                conn.send("SWAPDB 2 3");
+            }
+            for _ in 0..100 {
+                assert_eq!(conn.read(), "OK");
+            }
+        }
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        rest(&mut conn);
+        assert!(number(&mut conn, "DEBUG TIER DEMOTED") > 500, "{io}");
+        for i in 0..KEYS {
+            assert_eq!(conn.cmd(&format!("GET k{i}")), value(i), "{io}");
+        }
+    }
+}
+
 /// Key `i`'s value: its own, and longer than what stays in memory.
 fn value(i: usize) -> String {
     format!("{i}:{}", "v".repeat(1000 + i % 100))
@@ -155,17 +197,13 @@ fn the_values_nobody_uses_go() {
         for i in 0..USED {
             assert_eq!(conn.cmd(&format!("GET k{i}")), value(i));
         }
-        let full = info(&mut conn, "used_memory:");
-        // Room for half of the values.
-        let keep = full - (KEYS as i64 / 2) * 1000;
-        assert_eq!(conn.cmd(&format!("DEBUG TIER KEEP {keep}")), "OK");
-        // What the stand-in holds is in memory too: by the values that went.
+        // Until most are on disk, and few of the keys looked at can still go.
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
         wait_until("values to go", || {
-            number(&mut conn, "DEBUG TIER DEMOTED") >= 5000
+            number(&mut conn, "DEBUG TIER DEMOTED") >= KEYS as i64 * 4 / 5
         });
         assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
-        // The round under way ends.
-        std::thread::sleep(Duration::from_millis(200));
+        rest(&mut conn);
 
         let before = number(&mut conn, "DEBUG TIER READS");
         for i in 0..USED {
@@ -326,7 +364,7 @@ fn a_value_that_goes_is_no_write() {
         let server = Server::start(io, &["--notify-keyspace-events", "KEA"]);
         let mut conn = server.conn();
         let mut hears = server.conn();
-        assert_eq!(conn.cmd(&format!("SET a {} PX 4000", value(1))), "OK");
+        assert_eq!(conn.cmd(&format!("SET a {} PX 8000", value(1))), "OK");
         assert_eq!(conn.cmd(&format!("SET b {}", value(2))), "OK");
         hears.cmd("PSUBSCRIBE __key*__:*");
         for line in ["WATCH a b", "MULTI", "STRLEN b"] {
@@ -336,12 +374,13 @@ fn a_value_that_goes_is_no_write() {
         let changes = info(&mut other, "rdb_changes_since_last_save:");
         assert_eq!(other.cmd("DEBUG TIER KEEP 0"), "OK");
         wait_until("both to go", || {
-            number(&mut other, "DEBUG TIER RECORDS") == 2
+            number(&mut other, "DEBUG TIER DEMOTED") == 2
         });
         assert_eq!(other.cmd("DEBUG TIER KEEP -1"), "OK");
+        rest(&mut other);
         assert_eq!(info(&mut other, "rdb_changes_since_last_save:"), changes);
         let left = number(&mut other, "PTTL a");
-        assert!(left > 0 && left <= 4000, "{io}: {left}");
+        assert!(left > 0 && left <= 8000, "{io}: {left}");
         assert_eq!(conn.cmd("EXEC"), format!("[{}]", value(2).len()), "{io}");
         wait_until("the first to expire", || {
             number(&mut other, "DEBUG TIER RECORDS") == 0

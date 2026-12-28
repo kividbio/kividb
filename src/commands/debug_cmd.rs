@@ -114,6 +114,7 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
             resp_simple("OK")
         }
         Some(b"DEMOTED") => resp_integer(crate::store::demote::demoted() as i64),
+        Some(b"BUSY") => resp_integer(crate::store::demote::busy() as i64),
         Some(b"LEFT") => resp_integer(crate::store::demote::left() as i64),
         // How many of the reads to come fail.
         Some(b"FAIL") if ctx.cmd.len() == 4 => {

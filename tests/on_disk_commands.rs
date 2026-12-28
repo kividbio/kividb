@@ -721,8 +721,15 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
                     (a - b).abs() <= 1
                 }
                 (Reply::Text(a), Reply::Text(b)) if command.starts_with("DEBUG OBJECT") => {
-                    let what = |text: &str| text.split(" lru:").next().map(str::to_string);
-                    what(a) == what(b) && !b.contains(" lru:0 ")
+                    // `lru:` and `lru_seconds_idle:`, and what comes before.
+                    let parts = |text: &str| {
+                        let (what, clocks) = text.split_once(" lru:").unwrap();
+                        let (at, idle) = clocks.split_once(" lru_seconds_idle:").unwrap();
+                        let number = |text: &str| text.parse::<i64>().unwrap();
+                        (what.to_string(), number(at), number(idle))
+                    };
+                    let ((what, at, idle), (what_b, at_b, idle_b)) = (parts(a), parts(b));
+                    what == what_b && (at - at_b).abs() <= 1 && (idle - idle_b).abs() <= 1
                 }
                 (a, b) => a == b,
             };

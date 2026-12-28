@@ -19,7 +19,7 @@ use super::{EntryRef, EntryView, Kind, Store, get_shard};
 use crate::tier::{ExtentId, Record, SegmentStore as _};
 use crate::types::KiviDBValue;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// How many values go in one round: they share a sync.
@@ -37,6 +37,8 @@ const REST: Duration = Duration::from_millis(100);
 /// Memory use above this has values go to disk; `usize::MAX`: none do.
 static KEEP: AtomicUsize = AtomicUsize::new(usize::MAX);
 static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+/// Whether a round may be under way.
+static BUSY: AtomicBool = AtomicBool::new(false);
 /// Values that went to disk since the server started, and those that were
 /// written and then stayed in memory.
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
@@ -53,10 +55,16 @@ pub fn left() -> u64 {
     LEFT.load(Ordering::Relaxed)
 }
 
+/// Whether a round may be under way: after [`keep`] has said that none is to
+/// begin, no value goes once this is false.
+pub fn busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
+
 /// Have the thread keep memory use at `bytes`, or do nothing (`usize::MAX`).
 /// The tier is open.
 pub fn keep(store: &Store, bytes: usize) {
-    KEEP.store(bytes, Ordering::Relaxed);
+    KEEP.store(bytes, Ordering::SeqCst);
     THREAD
         .get_or_init(|| {
             let store = store.clone();
@@ -67,7 +75,9 @@ pub fn keep(store: &Store, bytes: usize) {
 
 fn run(store: &Store) {
     loop {
-        let wait = if crate::memory_use::counted() <= KEEP.load(Ordering::Relaxed) {
+        // Before the mark is read, for `busy`.
+        BUSY.store(true, Ordering::SeqCst);
+        let wait = if crate::memory_use::counted() <= KEEP.load(Ordering::SeqCst) {
             LOOK
         } else {
             // A panic is one batch's: its values are in memory still.
@@ -77,12 +87,20 @@ fn run(store: &Store) {
                 Ok(_) => continue,
             }
         };
+        BUSY.store(false, Ordering::SeqCst);
         std::thread::park_timeout(wait);
     }
 }
 
 /// Whether the entry's value can go: asked with its shard locked.
 fn can_go(entry: &EntryView<'_>) -> bool {
+    // Past its time: it goes by its expiry.
+    if entry
+        .expires()
+        .is_some_and(crate::commands::helpers::is_past)
+    {
+        return false;
+    }
     match entry.value() {
         super::ValueRef::String(text) => text.len() >= MIN_SIZE,
         _ => false,
@@ -94,6 +112,8 @@ fn can_go(entry: &EntryView<'_>) -> bool {
 struct Written {
     extent: ExtentId,
     len: u32,
+    /// The identity of the database it was written for.
+    db: u16,
 }
 
 impl Drop for Written {
@@ -117,19 +137,28 @@ fn round(store: &Store) -> usize {
             continue;
         };
         drop(value);
+        let identity = identity_of(db);
         let record = Record {
             key_hash: tier.record_hash(held.key()),
-            db: identity_of(db),
+            db: identity,
             kind: Kind::String as u8,
             payload: &payload,
         };
-        // Full, or after a failed sync, or too long: nothing was kept.
-        let Ok(extent) = tier.append(record) else {
-            break;
+        let extent = match tier.append(record) {
+            Ok(extent) => extent,
+            // Too long: it stays, and the others go.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
+            // Full, or after a failed sync.
+            Err(_) => break,
         };
         bytes += payload.len();
         let len = payload.len() as u32;
-        written.push((db, held, Written { extent, len }));
+        let at = Written {
+            extent,
+            len,
+            db: identity,
+        };
+        written.push((db, held, at));
         if bytes >= BATCH_BYTES {
             break;
         }
@@ -174,10 +203,14 @@ fn swap(store: &Store, db: usize, held: EntryRef, at: Written) -> bool {
     let done = {
         let _command = crate::command_gate::enter();
         let _gate = crate::write_gate::enter();
-        let Some(_tag) = crate::tag_locks::try_hold_for_eviction(&key) else {
+        let tag = crate::tag_locks::try_hold_for_eviction(&key);
+        // `SWAPDB`, which is outside the gate now, may have moved the key since
+        // it was picked, and back since its record was written: that would name
+        // another database, and be refused when it is read.
+        if tag.is_none() || identity_of(db) != at.db {
             LEFT.fetch_add(1, Ordering::Relaxed);
             return false;
-        };
+        }
         let _order = crate::write_order::lock_keys(db, std::iter::once(&*key));
         crate::write_lock!(get_shard(&store[db], &key)).demote(held, named)
     };

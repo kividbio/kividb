@@ -951,12 +951,16 @@ fn choose(
 }
 
 /// Up to `n` of the least used keys whose entries `fits`, each with its
-/// database: for values to go to disk (`store::demote`). The best of several
-/// samples, as [`choose`] takes the best of one.
+/// database: for values to go to disk (`store::demote`). One goes for every
+/// [`samples`] found that fit, as eviction takes the best of a sample: with
+/// most values on disk already few of those sampled fit, and to take all that do
+/// would take the used ones with them. So more are sampled then, up to a
+/// point, and fewer go.
 ///
 /// By the policy's own measure if it has one of use, and otherwise by when each
 /// was last used: under `noeviction`, `volatile-ttl` and the random policies
-/// too, as a value that goes to disk is not gone, but is slower to use.
+/// too, as a value that goes to disk is not gone, but is slower to use. Under the
+/// LRM policies a key that is only read counts as unused, as it does there.
 pub fn coldest(
     store: &crate::store::Store,
     n: usize,
@@ -976,7 +980,11 @@ pub fn coldest(
         if weights.last().is_none_or(|&keys| keys == 0) {
             continue;
         }
-        for _ in 0..n {
+        // Four times what it takes when every key fits.
+        for _ in 0..n * 4 {
+            if spots.len() >= n * samples() {
+                break;
+            }
             let found = |shard, place, e: crate::store::EntryView<'_>| {
                 if fits(&e) {
                     spots.push(Spot {
@@ -995,7 +1003,7 @@ pub fn coldest(
     spots.sort_unstable_by_key(|spot| (spot.id, spot.db, spot.shard));
     spots.dedup_by_key(|spot| (spot.id, spot.db, spot.shard));
     spots.sort_by_key(|spot| std::cmp::Reverse(spot.unwanted));
-    spots.truncate(n);
+    spots.truncate(n.min(spots.len().div_ceil(samples())));
     let still = |spot: &Spot| {
         let map = store[spot.db][spot.shard].read();
         let entry = map.entry_at(spot.place).filter(|e| e.id() == spot.id);
