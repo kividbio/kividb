@@ -13,7 +13,18 @@
 //! tests.
 
 pub mod completion;
+#[cfg(all(test, not(kividb_loom)))]
+mod contract;
+#[cfg(unix)]
+pub mod disk;
+pub mod extent;
+pub mod format;
+#[cfg(unix)]
+pub mod identity;
 pub mod memory;
+#[cfg(unix)]
+pub mod segment;
+mod sync;
 
 pub use completion::{Completer, Completion, completion};
 
