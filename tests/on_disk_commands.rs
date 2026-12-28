@@ -612,7 +612,8 @@ fn sorted(reply: Reply) -> Reply {
 
 #[test]
 fn every_command_answers_as_it_does_with_its_keys_in_memory() {
-    let mut memory = Server::start(&[]);
+    // Keys' use is recorded where values go to disk, whatever the policy.
+    let mut memory = Server::start(&["--key-access-tracking", "yes"]);
     let mut disk = Server::start(&[]);
     let mut replica = Server::start(&["--replicaof", "127.0.0.1", &disk.port.to_string()]);
     assert_eq!(disk.line("SET linked 1"), Reply::Text("OK".into()));
@@ -715,6 +716,14 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
                 // `size`: what a key takes of memory, less with its value on
                 // disk.
                 (Reply::Int(a), Reply::Int(b)) if marks.contains(&"size") => *b > 0 && b <= a,
+                // When it was last used, by a clock of seconds.
+                (Reply::Int(a), Reply::Int(b)) if command.starts_with("OBJECT IDLETIME") => {
+                    (a - b).abs() <= 1
+                }
+                (Reply::Text(a), Reply::Text(b)) if command.starts_with("DEBUG OBJECT") => {
+                    let what = |text: &str| text.split(" lru:").next().map(str::to_string);
+                    what(a) == what(b) && !b.contains(" lru:0 ")
+                }
                 (a, b) => a == b,
             };
             if !same {

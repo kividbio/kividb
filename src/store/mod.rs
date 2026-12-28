@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod access;
+pub mod demote;
 mod entry;
 mod on_disk;
 pub mod promote;

@@ -572,15 +572,24 @@ fn goes_to_disk(kind: Kind) -> bool {
     )
 }
 
+/// The stand-in store, and all that follows from there being one.
+#[cfg(any(test, debug_assertions))]
+pub fn open_for_test() -> &'static crate::tier::Store {
+    let tier = crate::tier::open(|| {
+        crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX)
+    });
+    crate::keyspace_events::tier_is_on();
+    // Keys' use is recorded from now on, whatever the policy.
+    crate::eviction::set_policy(crate::eviction::policy());
+    tier
+}
+
 /// Put `key`'s value on disk: whether it went. For tests: nothing else
 /// writes to the key meanwhile, so that a collection has not changed since
 /// it was serialized.
 #[cfg(any(test, debug_assertions))]
 pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<bool> {
-    let tier = crate::tier::open(|| {
-        crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX)
-    });
-    crate::keyspace_events::tier_is_on();
+    let tier = open_for_test();
     let Some(held) = crate::read_lock!(get_shard(&store[db], key)).get_ref(key) else {
         return Ok(false);
     };
