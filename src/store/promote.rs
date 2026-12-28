@@ -473,8 +473,11 @@ impl Drop for Reading {
 /// all the same: other connections may wait for them.
 pub struct Reads {
     waits: Vec<oneshot::Receiver<Outcome>>,
-    /// See [`Reads::takes`].
+    /// See [`Reads::for_command`].
     pub takes: bool,
+    /// And for memory use to come under `maxmemory` (`demote::room`), until
+    /// then at most.
+    pub room: Option<tokio::time::Instant>,
 }
 
 /// Begin to read back what this thread's command met. Never waits. Each read
@@ -513,10 +516,28 @@ pub fn begin(store: &Store) -> Reads {
     Reads {
         waits,
         takes: false,
+        room: None,
+    }
+}
+
+/// Nothing to read, but room to wait for, until then at most.
+pub fn room_until(until: tokio::time::Instant) -> Reads {
+    Reads {
+        waits: Vec::new(),
+        takes: false,
+        room: Some(until),
     }
 }
 
 impl Reads {
+    /// Wait for room as well, if a write is to ([`Self::room`]).
+    pub fn and_room(mut self) -> Self {
+        if super::demote::may_make_room() {
+            self.room = Some(tokio::time::Instant::now() + super::demote::ROOM_WAIT);
+        }
+        self
+    }
+
     /// For a blocking command, which takes an element for a client that is
     /// there to have it: one whose client leaves while its values are read is
     /// not run (as one whose client leaves while it stands in line is not).
@@ -557,6 +578,9 @@ impl Reads {
             };
             outcome = outcome.and(ended);
         }
+        if let Some(until) = self.room {
+            super::demote::room(until).await;
+        }
         outcome
     }
 }
@@ -575,15 +599,16 @@ fn goes_to_disk(kind: Kind) -> bool {
 /// The stand-in store, and all that follows from there being one.
 #[cfg(any(test, debug_assertions))]
 pub fn open_for_test() -> &'static crate::tier::Store {
-    if let Some(tier) = crate::tier::store() {
-        return tier;
-    }
+    static OPENED: std::sync::Once = std::sync::Once::new();
     let tier = crate::tier::open(|| {
         crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX)
     });
-    crate::keyspace_events::tier_is_on();
-    // Keys' use is recorded from now on, whatever the policy.
-    crate::eviction::set_policy(crate::eviction::policy());
+    // Done before it returns to anyone.
+    OPENED.call_once(|| {
+        crate::keyspace_events::tier_is_on();
+        // Keys' use is recorded from now on, whatever the policy.
+        crate::eviction::set_policy(crate::eviction::policy());
+    });
     tier
 }
 

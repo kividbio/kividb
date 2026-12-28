@@ -299,6 +299,8 @@ where
         // A client that has gone must not take an element: for a blocking
         // command its end is its end, as while it stands in line.
         let a_moment = !slot.resuming() && !reads.takes;
+        // One that waits for room was not shown to `MONITOR` yet.
+        let shown = reads.room.is_none();
         let done = reads.done();
         match asleep_until(
             done,
@@ -326,7 +328,9 @@ where
                         waiter.socket_fd,
                     ) => {}
             Some(Ok(())) => {
-                slot.runs_again(waiter.activity.commands_run());
+                if shown {
+                    slot.runs_again(waiter.activity.commands_run());
+                }
                 return Ok(());
             }
             Some(Err(e)) => {
@@ -3244,17 +3248,21 @@ where
                         // One whose watch has failed runs nothing.
                         && !dirty_flag.load(std::sync::atomic::Ordering::Acquire)
                         && crate::store::promote::on()
-                        && crate::store::promote::needed_by_transaction(
+                        && (crate::store::promote::needed_by_transaction(
                             &store,
                             selected_db,
                             &tx.queue,
-                        )
+                        ) || crate::eviction::exec_waits_for_room(&repl_state, &tx.queue))
                     {
-                        // Its values on disk are read back while it holds
+                        // Its values on disk are read back, or room comes at
+                        // `maxmemory` as others go there, while it holds
                         // nothing, its connection asleep, and it is dispatched
                         // again, whole: as one that waits for scripts, below.
                         drop(_one_at_a_time);
-                        let reads = crate::store::promote::begin(&store);
+                        let mut reads = crate::store::promote::begin(&store);
+                        if crate::eviction::exec_waits_for_room(&repl_state, &tx.queue) {
+                            reads = reads.and_room();
+                        }
                         if std::mem::take(&mut aof_wait) {
                             crate::aof::written(&aof_tx).await;
                         }

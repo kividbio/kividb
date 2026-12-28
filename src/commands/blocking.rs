@@ -433,6 +433,9 @@ pub struct BlockingCtl {
     /// connection ([`BlockingSlot::runs_again`]): it was shown to `MONITOR`
     /// when it came.
     pub again: u64,
+    /// The command that waited for memory use to come under `maxmemory`, by its
+    /// number, and until when it may ([`hold_for_room`]).
+    pub room_until: Option<(u64, tokio::time::Instant)>,
     /// The values it waited for could not be read ([`BlockingSlot::fails`]):
     /// its dispatch again answers so. With its number, as `again`.
     pub failed: Option<Box<(u64, std::io::Error)>>,
@@ -983,10 +986,41 @@ pub fn hold_for_tags(ctx: &mut crate::commands::ctx::Ctx, busy: crate::tag_locks
 /// client has gone: it only leaves the line it stood in.
 #[cold]
 pub fn hold_for_disk(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
+    if client_gone(ctx) || !ctx.blocking.as_ref().is_some_and(|slot| slot.awaitable) {
+        return None;
+    }
+    let reads = crate::store::promote::begin(ctx.store).for_command(&ctx.cmd);
+    hold_for(ctx, reads)
+}
+
+/// [`hold_for_disk`] for a write that finds memory use over `maxmemory` while
+/// values go to disk (`store::demote`). `None` too once it has waited as long
+/// as it may, over however many dispatches.
+#[cold]
+pub fn hold_for_room(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
     if client_gone(ctx) {
         return None;
     }
+    let nth = ctx.client_registry.activity(ctx.client_id)?.commands_run();
     let slot = ctx.blocking.as_mut().filter(|slot| slot.awaitable)?;
+    let now = tokio::time::Instant::now();
+    let until = match slot.room_until {
+        Some((command, until)) if command == nth => until,
+        _ => now + crate::store::demote::ROOM_WAIT,
+    };
+    slot.room_until = Some((nth, until));
+    if now >= until {
+        return None;
+    }
+    let reads = crate::store::promote::room_until(until).for_command(&ctx.cmd);
+    hold_for(ctx, reads)
+}
+
+fn hold_for(
+    ctx: &mut crate::commands::ctx::Ctx,
+    reads: crate::store::promote::Reads,
+) -> Option<Vec<u8>> {
+    let slot = ctx.blocking.as_mut()?;
     // Over a wait the dropped run may have parked with.
     slot.parked = Some(BlockingWait {
         rxs: Vec::new(),
@@ -997,9 +1031,7 @@ pub fn hold_for_disk(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
         #[cfg(feature = "lua")]
         tags: None,
         offload: None,
-        disk: Some(Box::new(
-            crate::store::promote::begin(ctx.store).for_command(&ctx.cmd),
-        )),
+        disk: Some(Box::new(reads)),
     });
     Some(crate::pause::HELD_IN_GATE.to_vec())
 }

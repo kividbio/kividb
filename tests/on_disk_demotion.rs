@@ -390,3 +390,90 @@ fn a_value_that_goes_is_no_write() {
         assert!(hears.read().contains(":a expired]"), "{io}");
     }
 }
+
+/// Clients that write `keys` each, in the ways `line` says.
+fn fill(server: &Server, clients: usize, keys: usize, line: fn(usize, &str, &str) -> Vec<String>) {
+    std::thread::scope(|scope| {
+        for who in 0..clients {
+            let mut conn = server.conn();
+            scope.spawn(move || {
+                for i in 0..keys {
+                    let n = who * keys + i;
+                    let (key, value) = (format!("k{n}"), value(n));
+                    for line in line(n, &key, &value) {
+                        let reply = conn.cmd(&line);
+                        assert!(!reply.starts_with('-'), "{key}: {reply}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Far more is written than `maxmemory`: values go to disk to make room, no
+/// write is refused and no key is evicted, whatever writes, and each is read
+/// back as it was written.
+#[test]
+fn more_than_maxmemory_is_written() {
+    const EACH: usize = 6000;
+    for io in io_models() {
+        for policy in ["noeviction", "allkeys-lru"] {
+            let server = Server::start(io, &["--maxmemory-policy", policy]);
+            let mut conn = server.conn();
+            assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+            let limit = info(&mut conn, "used_memory:") + (12 << 20);
+            assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+            fill(&server, 4, EACH, |n, key, value| match n % 3 {
+                0 => vec![format!("SET {key} {value}")],
+                1 => vec!["MULTI".into(), format!("SET {key} {value}"), "EXEC".into()],
+                #[cfg(feature = "lua")]
+                _ => {
+                    let script = "return(redis.call('SET',KEYS[1],ARGV[1]))";
+                    vec![format!("EVAL {script} 1 {key} {value}")]
+                }
+                #[cfg(not(feature = "lua"))]
+                _ => vec![format!("APPEND {key} {value}")],
+            });
+            assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
+            assert_eq!(number(&mut conn, "DBSIZE"), 4 * EACH as i64, "{io}");
+            for n in 0..4 * EACH {
+                assert_eq!(conn.cmd(&format!("GET k{n}")), value(n), "{io}, {policy}");
+            }
+            assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
+        }
+    }
+}
+
+/// When nothing can go to disk, the policy has its way, at once: a write is
+/// refused, or keys are evicted.
+#[test]
+fn the_policy_decides_when_nothing_can_go() {
+    for io in io_models() {
+        for policy in ["noeviction", "allkeys-lru"] {
+            let server = Server::start(io, &["--maxmemory-policy", policy]);
+            let mut conn = server.conn();
+            assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+            let limit = info(&mut conn, "used_memory:") + (2 << 20);
+            assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+            let began = Instant::now();
+            let mut refused = 0;
+            for i in 0..60_000 {
+                conn.send(&format!("SET small{i} v"));
+                if i % 100 == 99 {
+                    for _ in 0..100 {
+                        refused += conn.read().starts_with("-OOM") as i64;
+                    }
+                }
+            }
+            let took = began.elapsed();
+            assert!(took < Duration::from_secs(20), "{io}, {policy}: {took:?}");
+            let evicted = info(&mut conn, "evicted_keys:");
+            match policy {
+                "noeviction" => assert!(refused > 100 && evicted == 0, "{io}: {refused}"),
+                _ => assert!(evicted > 100 && refused == 0, "{io}: {refused}, {evicted}"),
+            }
+            // Reads are answered all the same.
+            assert_eq!(conn.cmd("ECHO here"), "here");
+        }
+    }
+}

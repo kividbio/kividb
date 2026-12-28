@@ -34,9 +34,21 @@ const LOOK: Duration = Duration::from_millis(10);
 /// How long to wait after a round in which nothing could go.
 const REST: Duration = Duration::from_millis(100);
 
-/// Memory use above this has values go to disk; `usize::MAX`: none do.
+/// Memory use above this has values go to disk, below `maxmemory` too; none do
+/// for it at `usize::MAX`.
 static KEEP: AtomicUsize = AtomicUsize::new(usize::MAX);
 static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+/// The part of `maxmemory` that is kept free, so that a write finds room: one
+/// in so many.
+const AHEAD: usize = 16;
+/// How long a command at `maxmemory` waits for values to go, at most, before
+/// room is made as the policy says.
+pub const ROOM_WAIT: Duration = Duration::from_millis(500);
+
+/// Memory use is above the mark, and the last round moved nothing.
+static STUCK: AtomicBool = AtomicBool::new(false);
+/// A round has ended.
+static ROUND: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Whether a round may be under way.
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// Values that went to disk since the server started, and those that were
@@ -73,18 +85,62 @@ pub fn keep(store: &Store, bytes: usize) {
         .unpark();
 }
 
+/// What memory use is kept at: under `maxmemory` by [`AHEAD`], or at [`KEEP`].
+fn mark() -> usize {
+    let limit = match crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed) {
+        0 => usize::MAX,
+        limit => limit - limit / AHEAD,
+    };
+    limit.min(KEEP.load(Ordering::SeqCst))
+}
+
+/// Whether memory use is over `maxmemory` and values going to disk may bring it
+/// under: a write is to wait for that ([`room`]), and nothing is evicted.
+pub fn may_make_room() -> bool {
+    let limit = crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed);
+    super::promote::on()
+        && limit != 0
+        && crate::memory_use::over(limit)
+        && !STUCK.load(Ordering::Relaxed)
+}
+
+/// Done when there is room, when no value goes any more, or at `until`: the
+/// caller looks which.
+pub async fn room(until: tokio::time::Instant) {
+    if let Some(thread) = THREAD.get() {
+        thread.unpark();
+    }
+    while may_make_room() && tokio::time::Instant::now() < until {
+        // Memory use falls between rounds too, as others free it.
+        let look = until.min(tokio::time::Instant::now() + LOOK);
+        let _ = tokio::time::timeout_at(look, ROUND.notified()).await;
+    }
+}
+
 fn run(store: &Store) {
+    // The commands that began before values could be on disk do not know what
+    // to do with one: they end first.
+    drop(crate::command_gate::enter_alone());
     loop {
         // Before the mark is read, for `busy`.
         BUSY.store(true, Ordering::SeqCst);
-        let wait = if crate::memory_use::counted() <= KEEP.load(Ordering::SeqCst) {
+        let wait = if crate::memory_use::counted() <= mark() {
+            STUCK.store(false, Ordering::Relaxed);
             LOOK
         } else {
             // A panic is one batch's: its values are in memory still.
             let round = std::panic::AssertUnwindSafe(|| round(store));
             match std::panic::catch_unwind(round) {
-                Ok(0) | Err(_) => REST,
-                Ok(_) => continue,
+                Ok(0) | Err(_) => {
+                    STUCK.store(true, Ordering::Relaxed);
+                    ROUND.notify_waiters();
+                    REST
+                }
+                Ok(_) => {
+                    STUCK.store(false, Ordering::Relaxed);
+                    ROUND.notify_waiters();
+                    continue;
+                }
             }
         };
         BUSY.store(false, Ordering::SeqCst);

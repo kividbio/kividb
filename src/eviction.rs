@@ -865,6 +865,15 @@ fn blessed_overuse(limit: usize) -> usize {
     limit.saturating_add(limit / 4)
 }
 
+/// With values going to disk, a key whose value is there goes after every other:
+/// deleting it gives next to nothing back.
+fn unwanted_in_tier(e: &crate::store::EntryView<'_>, unwanted: Unwanted) -> Unwanted {
+    match e.value() {
+        crate::store::ValueRef::OnDisk(_) => 0,
+        _ => unwanted.saturating_add(1),
+    }
+}
+
 /// The key to delete next: the least wanted of a sample from each database
 /// in `dbs`, and of the keys kept from this thread's last choice. A key kept
 /// out of eviction (`BLESS`) is never one of them.
@@ -887,7 +896,12 @@ fn choose(
     // Under a random policy any key will do: one is enough, and nothing is
     // worth keeping. With keys kept out of eviction, the first of a sample
     // that is not, as Redis tries up to `maxmemory-samples` random keys.
-    let count = if random && !blessed { 1 } else { samples() };
+    let tiered = crate::store::promote::on();
+    let count = if random && !blessed && !tiered {
+        1
+    } else {
+        samples()
+    };
     let mut choice = Choice::new();
     if !random {
         let kept = KEPT_SPOTS.with(|k| k.take());
@@ -913,7 +927,10 @@ fn choose(
                 if blessed && e.blessed() {
                     continue;
                 }
-                let unwanted = unwanted(policy, e.access(), e.expires(), now, decay);
+                let mut unwanted = unwanted(policy, e.access(), e.expires(), now, decay);
+                if tiered {
+                    unwanted = unwanted_in_tier(&e, unwanted);
+                }
                 choice.offer(Spot { unwanted, ..*spot }, e.key());
             }
         }
@@ -931,7 +948,10 @@ fn choose(
                     passed_over = true;
                     return;
                 }
-                let unwanted = unwanted(policy, e.access(), e.expires(), now, decay);
+                let mut unwanted = unwanted(policy, e.access(), e.expires(), now, decay);
+                if tiered {
+                    unwanted = unwanted_in_tier(&e, unwanted);
+                }
                 let spot = Spot {
                     db,
                     shard,
@@ -980,9 +1000,11 @@ pub fn coldest(
         if weights.last().is_none_or(|&keys| keys == 0) {
             continue;
         }
-        // Four times what it takes when every key fits.
+        // For each database, so that those after it are looked at too. Four
+        // times what it takes when every key fits.
+        let enough = spots.len() + n * samples();
         for _ in 0..n * 4 {
-            if spots.len() >= n * samples() {
+            if spots.len() >= enough {
                 break;
             }
             let found = |shard, place, e: crate::store::EntryView<'_>| {
@@ -1531,6 +1553,23 @@ pub fn exec_starts(
         return exec_room_over_limit(queue, make);
     }
     Ok(ExecRoom(()))
+}
+
+/// Before an `EXEC` takes its gates: whether it is to wait for values to go to
+/// disk, being one that [`exec_starts`] would refuse if no room were made.
+pub fn exec_waits_for_room(
+    repl_state: &crate::replication::ReplState,
+    queue: &[Vec<Vec<u8>>],
+) -> bool {
+    crate::store::demote::may_make_room()
+        && !repl_state.is_slave()
+        && !crate::pause::expiry_deferred()
+        && queue.iter().any(|queued| {
+            let cmd: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
+            let name =
+                String::from_utf8_lossy(cmd.first().unwrap_or(&&b""[..])).to_ascii_uppercase();
+            denied_when_out_of_memory(&name, &cmd)
+        })
 }
 
 #[cold]

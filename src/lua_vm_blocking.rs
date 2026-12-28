@@ -944,9 +944,18 @@ pub(crate) async fn run_lua_vm_blocking(
         }
         Some(_) => {}
         None => {
-            if crate::store::promote::on() && needs_the_disk(cmd, sel, env) {
-                *waited = Some(ScriptWait::Disk(crate::store::promote::begin(&env.store)));
-                return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), 0);
+            if crate::store::promote::on() {
+                let reads = needs_the_disk(cmd, sel, env);
+                let room = may_write(cmd) && !env.repl_state.is_slave();
+                let room = room && crate::store::demote::may_make_room();
+                if reads || room {
+                    let mut waits = crate::store::promote::begin(&env.store);
+                    if room {
+                        waits = waits.and_room();
+                    }
+                    *waited = Some(ScriptWait::Disk(waits));
+                    return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), 0);
+                }
             }
         }
     }
@@ -1007,6 +1016,15 @@ impl ScriptWait {
             waits.release();
         }
     }
+}
+
+/// Whether a script command is one that may write: it waits for room at
+/// `maxmemory`, as a write does, before it runs.
+#[cfg(feature = "lua")]
+fn may_write(cmd: &[&[u8]]) -> bool {
+    [&b"EVAL"[..], b"EVALSHA", b"FCALL"]
+        .iter()
+        .any(|name| cmd[0].eq_ignore_ascii_case(name))
 }
 
 /// Whether the keys a script declares have values on disk, noted for

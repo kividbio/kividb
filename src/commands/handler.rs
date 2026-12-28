@@ -1851,6 +1851,39 @@ fn given_back(
     first
 }
 
+/// What values going to disk do for a command over `maxmemory`.
+enum InTier {
+    /// It waits for them, off its thread, and is dispatched again.
+    Waits(Vec<u8>),
+    /// It adds nothing, and the room is on its way: nothing is evicted.
+    Coming,
+    /// Nothing: room is made as without them.
+    None,
+}
+
+/// See [`InTier`]. One load when values do not go to disk.
+fn room_in_tier(
+    ctx: &mut Ctx,
+    needs_room: bool,
+    routed: &crate::cluster::routing::Routed,
+    beside_others: bool,
+) -> InTier {
+    if !crate::store::demote::may_make_room() {
+        return InTier::None;
+    }
+    if !needs_room {
+        crate::eviction::room_asked(true);
+        return InTier::Coming;
+    }
+    match crate::commands::blocking::hold_for_room(ctx) {
+        Some(held) => {
+            given_back(ctx, READ_BACK_FIRST.to_vec(), routed, beside_others);
+            InTier::Waits(held)
+        }
+        None => InTier::None,
+    }
+}
+
 /// Over `maxmemory`: room made for the command, by eviction in the order of
 /// writes if `in_order`, or its `OOM` refusal if it `needs_room` and none
 /// could be made. See `run_command`.
@@ -2421,8 +2454,14 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     // Redis: room was made before it (`eviction::exec_starts`).
     if over_limit && !crate::lazyfree::in_exec() {
         let in_order = ordered || (!gated && !ctx.apply_replication);
-        if let Some(refusal) = make_room_or_refuse(ctx, in_order, needs_room) {
-            return refusal;
+        match room_in_tier(ctx, needs_room, &routed, beside_others) {
+            InTier::Waits(held) => return held,
+            InTier::Coming => {}
+            InTier::None => {
+                if let Some(refusal) = make_room_or_refuse(ctx, in_order, needs_room) {
+                    return refusal;
+                }
+            }
         }
     }
 
