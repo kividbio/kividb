@@ -1945,15 +1945,29 @@ impl ClusterState {
     ///   (`routing::RouteDecision::ClusterDown`), and for as long.
     /// * This replica does not hold a copy of its master's dataset, whole up to
     ///   some moment: it is new, or came back without its own, or the copy is
-    ///   being replaced.
+    ///   being replaced, or its indexes are not filled from it yet.
     pub fn search_refusal(&self) -> Option<&'static str> {
-        if !self.enabled || (self.holds_its_shards_data() && !self.checking_its_slots()) {
+        if !self.enabled
+            || (self.holds_its_shards_data()
+                && !self.filling_its_indexes()
+                && !self.checking_its_slots())
+        {
             None
         } else if self.my_master_id().is_some() {
             Some("CLUSTERDOWN This replica does not hold its master's data yet")
         } else {
             Some("CLUSTERDOWN The cluster is down")
         }
+    }
+
+    /// Whether this replica fills its indexes from the dataset of a full sync:
+    /// it goes on doing so if the link to its master ends meanwhile.
+    fn filling_its_indexes(&self) -> bool {
+        self.my_master_id().is_some()
+            && self.hooks.get().is_some_and(|hooks| {
+                let repl_state = &hooks.replica_starter.repl_state;
+                repl_state.rebuilding_indexes.load(Ordering::SeqCst) > 0
+            })
     }
 
     /// See [`Self::search_refusal`].
@@ -1965,10 +1979,7 @@ impl ClusterState {
             return true;
         };
         let repl_state = &hooks.replica_starter.repl_state;
-        // Its indexes are a part of it: they are filled after a full sync, and go
-        // on being so if the link to the master ends meanwhile.
         !repl_state.dataset_replacing.load(Ordering::SeqCst)
-            && repl_state.rebuilding_indexes.load(Ordering::SeqCst) == 0
             && (self.follows_with_its_data.load(Ordering::Relaxed)
                 || repl_state.holds_dataset_of(node_id_str(&master)))
     }
@@ -3017,7 +3028,8 @@ impl ClusterState {
             return;
         }
         if shard_lost_slots {
-            // Tests: held here, before this node follows the new owner.
+            // Tests: held here, before this node follows the new owner. Not for
+            // long: a caller may hold `forgotten`, which the cluster's tick takes.
             crate::aof::failpoint("slots-claimed");
         }
         if yielded {

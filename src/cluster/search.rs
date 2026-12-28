@@ -184,9 +184,10 @@ pub fn in_served(served: &[u64], key: &(impl AsRef<[u8]> + ?Sized)) -> bool {
     served[slot / 64] & (1 << (slot % 64)) != 0
 }
 
-/// The slots a node served at one moment, and how many times it had become the
-/// owner of slots by then: the same before a part of a search is read and after it, the
-/// node served those slots, and held all their keys, throughout.
+/// The slots a node served at one moment, and how many times slots had come to
+/// it, or gone with it to a new master, by then: the same before a part of a
+/// search is read and after it, the node served those slots, and held all their
+/// keys, throughout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Served {
     /// One bit each.
