@@ -50,6 +50,9 @@ impl SegmentStore for MemoryStore {
     type Pinned = Pinned;
 
     fn append(&self, record: Record<'_>) -> io::Result<ExtentId> {
+        if u32::try_from(record.payload.len()).is_err() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut table = self.table.lock();
         let bytes = table.live_bytes + record.payload.len() as u64;
         if bytes > self.most_bytes {

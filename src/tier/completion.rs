@@ -91,14 +91,17 @@ impl<T> Future for Completion<T> {
     type Output = io::Result<T>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.0.lock();
-        if let Some(answer) = state.answer.take() {
-            return Poll::Ready(answer);
-        }
-        match &mut state.waker {
-            Some(waker) => waker.clone_from(context.waker()),
-            none => *none = Some(context.waker().clone()),
-        }
+        // A waker is anyone's code, and the last of one may hold the other
+        // end: it is cloned and dropped with the lock free.
+        let waker = context.waker().clone();
+        let replaced = {
+            let mut state = self.0.lock();
+            if let Some(answer) = state.answer.take() {
+                return Poll::Ready(answer);
+            }
+            state.waker.replace(waker)
+        };
+        drop(replaced);
         Poll::Pending
     }
 }
@@ -138,6 +141,22 @@ mod tests {
         tokio::task::yield_now().await;
         completer.complete(Ok("read"));
         assert_eq!(task.await.unwrap().unwrap(), "read");
+    }
+
+    /// Dropped by the second poll, a waker that holds the other end answers
+    /// from inside that poll.
+    #[test]
+    fn a_replaced_waker_may_hold_the_completer() {
+        struct Holds(#[allow(dead_code)] Completer<()>);
+        impl Wake for Holds {
+            fn wake(self: Arc<Self>) {}
+        }
+        let (completer, mut completion) = completion::<()>();
+        let holds = Waker::from(Arc::new(Holds(completer)));
+        assert!(Pin::new(&mut completion).poll(&mut Context::from_waker(&holds)).is_pending());
+        drop(holds);
+        let _ = Pin::new(&mut completion).poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(completion.wait().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

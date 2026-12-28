@@ -110,7 +110,8 @@ pub trait SegmentStore: Send + Sync {
     ///
     /// An error means that nothing was kept, and the value stays in memory:
     /// `StorageFull` when the disk has reached its bound, `OutOfMemory` when
-    /// no id can be given.
+    /// no id can be given, `InvalidInput` when the payload is longer than the
+    /// store keeps in one record, which is never more than `u32::MAX` bytes.
     fn append(&self, record: Record<'_>) -> io::Result<ExtentId>;
 
     /// Done when every record appended before this call is as durable as
