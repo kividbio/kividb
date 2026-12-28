@@ -166,8 +166,8 @@ impl Server {
         listening
     }
 
-    /// `keyspace_hits` and `keyspace_misses`.
-    fn lookups(&mut self) -> (i64, i64) {
+    /// `keyspace_hits`, `keyspace_misses` and `total_error_replies`.
+    fn counts(&mut self) -> [i64; 3] {
         let Reply::Text(stats) = self.line("INFO stats") else {
             panic!("INFO")
         };
@@ -175,7 +175,11 @@ impl Server {
             let line = stats.lines().find_map(|line| line.strip_prefix(name));
             line.unwrap().trim().parse::<i64>().unwrap()
         };
-        (of("keyspace_hits:"), of("keyspace_misses:"))
+        [
+            of("keyspace_hits:"),
+            of("keyspace_misses:"),
+            of("total_error_replies:"),
+        ]
     }
 
     /// Each key of databases 0 and 1: its type, time to live and value.
@@ -665,15 +669,15 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             let before = disk.int("DEBUG TIER PROMOTED");
             memory.events(&mut heard_memory);
             disk.events(&mut heard_disk);
-            let counted = (memory.lookups(), disk.lookups());
+            let counted = (memory.counts(), disk.counts());
             let mut wants = memory.line(command);
             let began = std::time::Instant::now();
             let mut gives = disk.line(command);
             let took = began.elapsed();
-            let since = |now: (i64, i64), then: (i64, i64)| (now.0 - then.0, now.1 - then.1);
+            let since = |now: [i64; 3], then: [i64; 3]| [0, 1, 2].map(|i| now[i] - then[i]);
             let looked = [
-                since(memory.lookups(), counted.0),
-                since(disk.lookups(), counted.1),
+                since(memory.counts(), counted.0),
+                since(disk.counts(), counted.1),
             ];
             let heard = [
                 memory.events(&mut heard_memory),
@@ -691,7 +695,7 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             }
             if looked[1] != looked[0] {
                 fault(format!(
-                    "counted {:?} lookups, not {:?}",
+                    "counted {:?} hits, misses and errors, not {:?}",
                     looked[1], looked[0]
                 ));
             }
@@ -705,11 +709,13 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             }
             let timed = marks.contains(&"t");
             let same = match (&wants, &gives) {
-                (Reply::Int(a), Reply::Int(b)) if timed => (a - b).abs() < 5000,
+                (Reply::Int(a), Reply::Int(b)) if timed && name.ends_with("TTL") => {
+                    (a - b).abs() < 5000
+                }
                 // `size`: what a key takes of memory, less with its value on
                 // disk.
                 (Reply::Int(a), Reply::Int(b)) if marks.contains(&"size") => *b > 0 && b <= a,
-                (a, b) => a == b || (timed && matches!(a, Reply::List(_))),
+                (a, b) => a == b,
             };
             if !same {
                 fault(format!("{gives:?}, not {wants:?}"));
@@ -721,14 +727,34 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             let datasets = [&mut memory, &mut disk, &mut replica].map(|server| {
                 let mut all = server.dataset();
                 if timed {
-                    // What is left of a time to live, or a stream's delivery
-                    // times: from now on each server.
-                    all.iter_mut().for_each(|(.., of)| {
-                        of[1] = Reply::Int((of[1] > Reply::Int(0)) as i64);
-                        if name.starts_with('X') || name.contains("EXPIRE") {
-                            of[2] = Reply::Nil;
-                        }
-                    });
+                    // A time that counts from now is another on each server:
+                    // compared by whether there is one.
+                    let set = |time: &Reply| Reply::Int((*time > Reply::Int(0)) as i64);
+                    for (_, key, of) in &mut all {
+                        of[1] = set(&of[1]);
+                        // A stream's delivery times, and the deadlines of
+                        // fields and members, are in the digest of the
+                        // value: what else there is of it is asked for.
+                        let asks: &[&str] = match name.as_bytes()[0] {
+                            b'X' => &["XLEN", "XPENDING"],
+                            b'H' => &["HLEN", "HPEXPIRETIME"],
+                            b'S' if name.contains("EXPIRE") => &["SMEMBERS", "SPEXPIRETIME"],
+                            _ => continue,
+                        };
+                        let answers = asks.iter().map(|ask| match *ask {
+                            "XPENDING" => server.cmd(&[ask, key, "g"]),
+                            "HPEXPIRETIME" => match server.cmd(&[ask, key, "FIELDS", "1", "f"]) {
+                                Reply::List(times) => set(&times[0]),
+                                other => other,
+                            },
+                            "SPEXPIRETIME" => match server.cmd(&[ask, key, "MEMBERS", "1", "x"]) {
+                                Reply::List(times) => set(&times[0]),
+                                other => other,
+                            },
+                            _ => sorted(server.cmd(&[ask, key])),
+                        });
+                        of[2] = Reply::List(answers.collect());
+                    }
                 }
                 all
             });

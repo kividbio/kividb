@@ -1111,12 +1111,16 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
             break disk_error(&e);
         }
         let lookups = crate::stats::lookups_here();
+        if tiered {
+            crate::stats::errors_from_here();
+        }
         let result = dispatch_command_handlers(ctx, name2)
             .unwrap_or_else(|| resp_error("ERR Unknown Redis command called from script"));
         if !(tiered && crate::store::promote::met()) {
             break result;
         }
         crate::stats::lookups_back_to(lookups);
+        crate::stats::take_back_errors();
         if let Err(e) = crate::store::promote::promote_met(ctx.store) {
             break disk_error(&e);
         }
@@ -1797,6 +1801,7 @@ fn disk_error(e: &std::io::Error) -> Vec<u8> {
 #[inline(never)]
 fn read_back_first(ctx: &Ctx, watch: &KeyspaceWatch) -> Vec<u8> {
     crate::stats::lookups_back_to(watch.lookups);
+    crate::stats::take_back_errors();
     if watch.replacing.is_some() {
         crate::keyspace_events::replay(ctx.pubsub, crate::keyspace_events::release());
     }
@@ -2845,6 +2850,7 @@ impl KeyspaceWatch {
             tiered: true,
             lookups: (0, 0),
         });
+        crate::stats::errors_from_here();
         *watch = Some(KeyspaceWatch {
             tiered: true,
             lookups: crate::stats::lookups_here(),

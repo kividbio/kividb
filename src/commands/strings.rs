@@ -169,6 +169,18 @@ fn decimal(n: i64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[at..]
 }
 
+/// What a `SET` with a condition, or with `GET`, finds at its key. `NX` and
+/// `XX` ask only whether it is there: a value on disk stays there. Out of
+/// line, off the way of a plain `SET`.
+#[inline(never)]
+fn there_before_set<'a>(map: &'a store::ShardMap, key: &[u8], value: bool) -> Option<ValueRef<'a>> {
+    if value {
+        map.get(key)
+    } else {
+        map.look(key).map(|(value, _)| value)
+    }
+}
+
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
 
@@ -312,12 +324,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Looked up once; what follows asks this, not the map again. A
             // plain SET asks nothing of what is there: it is not looked up
             // before it is written over.
-            // `NX` and `XX` ask only whether the key is there: a value on disk
-            // stays there.
-            let existing = if !want_get && matches!(condition, Condition::NX | Condition::XX) {
-                map.look(key).map(|(value, _)| value)
-            } else if want_get || condition != Condition::None {
-                map.get(key)
+            let existing = if want_get || condition != Condition::None {
+                let value = want_get || !matches!(condition, Condition::NX | Condition::XX);
+                there_before_set(&map, key, value)
             } else {
                 None
             };
