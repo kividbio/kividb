@@ -126,13 +126,20 @@ pub trait SegmentStore: Send + Sync {
     ///
     /// An error means that nothing was kept, and the value stays in memory:
     /// `StorageFull` when the disk has reached its bound, `OutOfMemory` when
-    /// no id can be given, `InvalidInput` when the payload is longer than the
+    /// no id can be given, `WouldBlock` for a while after a sync failed,
+    /// `InvalidInput` when the payload is longer than the
     /// store keeps in one record, which is never more than `u32::MAX` bytes.
     fn append(&self, record: Record<'_>) -> io::Result<ExtentId>;
 
-    /// Done when every record appended before this call is synced: only then
-    /// may an entry name it. An error says that some may not be.
-    fn durable(&self) -> Completion<()>;
+    /// Done when these records are synced: only then may an entry name them.
+    /// Each was appended, and is not released before this answers. Others
+    /// waiting at the time share the sync.
+    ///
+    /// An error says that some of them are not, and never will be: none of
+    /// them may be named, and each is released. It is the answer for a record
+    /// whose sync failed whenever it is asked for, and says nothing of any
+    /// other record.
+    fn durable(&self, extents: &[ExtentId]) -> Completion<()>;
 
     /// The hash that names a key in its record. It is the same after a
     /// restart, for the same store.

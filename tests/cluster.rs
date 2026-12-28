@@ -2525,19 +2525,26 @@ fn a_slot_move_killed_after_any_step_restarts_with_one_owner() {
             // makes as it starts may leave one) and when each slot came to
             // its owner (`nodes.conf.came-at`). Everything else, a temporary
             // file (`nodes.conf.came-at.tmp` among them) included, is
-            // refused.
-            let left: Vec<String> = std::fs::read_dir(&node.dir)
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with("nodes.conf."))
-                .collect();
-            let spare = |n: &String| n.starts_with("nodes.conf.spare-") && !n.ends_with(".tmp");
-            assert!(
-                left.iter().filter(|n| spare(n)).count() <= 2
-                    && left.iter().all(|n| spare(n) || n == "nodes.conf.came-at"),
-                "after {step}: {left:?}"
-            );
+            // refused, unless it soon goes: the node has removed what the
+            // kill left before it answers, and a save it makes after that
+            // has a temporary file of its own until it is done.
+            let unexpected = || -> Option<Vec<String>> {
+                let left: Vec<String> = std::fs::read_dir(&node.dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("nodes.conf."))
+                    .collect();
+                let spare = |n: &String| n.starts_with("nodes.conf.spare-") && !n.ends_with(".tmp");
+                let as_kept = left.iter().filter(|n| spare(n)).count() <= 2
+                    && left.iter().all(|n| spare(n) || n == "nodes.conf.came-at");
+                (!as_kept).then_some(left)
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            while let Some(left) = unexpected() {
+                assert!(Instant::now() < until, "after {step}: {left:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         wait_until(
             &format!("one owner of the slot after {step}"),

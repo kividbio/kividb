@@ -1,9 +1,9 @@
 //! A [`SegmentStore`] that keeps its records in memory: what the engine's
 //! tests run on. It is as strict as the interface allows, so that a caller
 //! that breaks a rule of it panics here: a record released twice, or with
-//! another length, or pinned after its release. Ids are used again at once,
-//! the last one released first, so that an id kept too long names another
-//! record.
+//! another length, or pinned or awaited after its release. Ids are used
+//! again at once, the last one released first, so that an id kept too long
+//! names another record.
 
 use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
 use parking_lot::Mutex;
@@ -80,7 +80,12 @@ impl SegmentStore for MemoryStore {
         Ok(ExtentId(id))
     }
 
-    fn durable(&self) -> Completion<()> {
+    fn durable(&self, extents: &[ExtentId]) -> Completion<()> {
+        let table = self.table.lock();
+        for extent in extents {
+            let record = table.slots.get(extent.0 as usize).and_then(Option::as_ref);
+            assert!(record.is_some(), "a sync awaited for a record released");
+        }
         Completion::ready(Ok(()))
     }
 
@@ -229,6 +234,17 @@ mod tests {
         assert_eq!(read(&store, id, is).unwrap(), b"12345");
         store.release(id, is.len);
         append(&store, b"b", b"6789");
+    }
+
+    #[test]
+    #[should_panic(expected = "for a record released")]
+    fn a_sync_awaited_for_a_released_record_panics() {
+        let store = MemoryStore::new(1, 1 << 20);
+        let (a, _) = append(&store, b"a", b"value");
+        let (b, is) = append(&store, b"b", b"value");
+        store.durable(&[a, b]).wait().unwrap();
+        store.release(b, is.len);
+        drop(store.durable(&[a, b]));
     }
 
     #[test]
