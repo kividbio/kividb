@@ -494,6 +494,33 @@ fn at_the_limit(io: &str, policy: &str, keys: usize, more: i64) -> (Server, Conn
     (server, conn)
 }
 
+/// Says stop when it goes, however that is.
+struct Stops<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Stops<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What gives memory back does not wait for room: with everything over the limit
+/// and values still going, keys are deleted at once.
+#[test]
+fn a_deletion_does_not_wait_for_room() {
+    for io in io_models() {
+        let (_server, mut conn) = at_the_limit(io, "noeviction", 30_000, 1 << 20);
+        let limit = info(&mut conn, "used_memory:") - (28 << 20);
+        assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+        let mut most = Duration::ZERO;
+        for i in 0..200 {
+            let began = Instant::now();
+            assert_eq!(conn.cmd(&format!("DEL k{i}")), "1", "{io}");
+            most = most.max(began.elapsed());
+        }
+        assert!(most < Duration::from_millis(300), "{io}: {most:?}");
+    }
+}
+
 /// A limit put below what is in use, and a sketch that takes most of what is
 /// left: values go to disk for them, and no key is evicted.
 #[test]
@@ -521,6 +548,7 @@ fn scripts_are_held_to_the_limit() {
         let before = info(&mut conn, "used_memory:");
         let stop = std::sync::atomic::AtomicBool::new(false);
         let refused: usize = std::thread::scope(|scope| {
+            let _stops = Stops(&stop);
             scope.spawn(|| {
                 let mut conn = server.conn();
                 let mut i = 0;
@@ -532,17 +560,19 @@ fn scripts_are_held_to_the_limit() {
             let writers: Vec<_> = (0..8)
                 .map(|who| {
                     let mut conn = server.conn();
-                    scope.spawn(move || {
+                    scope.spawn(move || -> usize {
                         let script = "EVAL return(redis.call('HSET',KEYS[1],'f',ARGV[1])) 1";
                         let big = "x".repeat(100_000);
-                        let one = |i: usize| conn.cmd(&format!("{script} h{who}:{i} {big}"));
-                        (0..60).map(one).filter(|r| r.starts_with('-')).count()
+                        let refused = |i: usize| {
+                            let reply = conn.cmd(&format!("{script} h{who}:{i} {big}"));
+                            assert!(reply == "1" || reply.contains("OOM"), "{reply}");
+                            (reply != "1") as usize
+                        };
+                        (0..60).map(refused).sum()
                     })
                 })
                 .collect();
-            let refused = writers.into_iter().map(|w| w.join().unwrap()).sum();
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            refused
+            writers.into_iter().map(|w| w.join().unwrap()).sum()
         });
         // 48 MB were asked for, and 4 are there.
         let more = info(&mut conn, "used_memory:") - before;
@@ -560,6 +590,7 @@ fn values_that_come_back_at_once_are_not_waited_for() {
         let (server, mut conn) = at_the_limit(io, "noeviction", 2000, 64 << 10);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let mut took: Vec<Duration> = std::thread::scope(|scope| {
+            let _stops = Stops(&stop);
             for who in 0..2 {
                 let (server, stop) = (&server, &stop);
                 scope.spawn(move || {
@@ -576,9 +607,7 @@ fn values_that_come_back_at_once_are_not_waited_for() {
                 conn.cmd(&format!("HSET h{i} f {}", "x".repeat(20_000)));
                 began.elapsed()
             };
-            let took = (0..400).map(write).collect();
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            took
+            (0..400).map(write).collect()
         });
         took.sort();
         let (half, most) = (took[200], took[399]);

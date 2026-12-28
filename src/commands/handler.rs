@@ -1869,6 +1869,7 @@ enum InTier {
 fn room_in_tier(
     ctx: &mut Ctx,
     needs_room: bool,
+    script: bool,
     routed: &crate::cluster::routing::Routed,
     beside_others: bool,
 ) -> InTier {
@@ -1880,7 +1881,7 @@ fn room_in_tier(
     // has no need of room. A script that may write has: it waited before it
     // started (`lua_vm_blocking::ScriptWait`), and its writes are refused if
     // none was made.
-    let writes = needs_room || crate::pause::queued_may_replicate(&ctx.cmd);
+    let writes = needs_room || (script && crate::pause::queued_may_replicate(&ctx.cmd));
     if !writes || !demote::short_of(0) {
         crate::eviction::room_asked(true);
         return InTier::Coming;
@@ -2471,7 +2472,7 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     // Redis: room was made before it (`eviction::exec_starts`).
     if over_limit && !crate::lazyfree::in_exec() {
         let in_order = ordered || (!gated && !ctx.apply_replication);
-        match room_in_tier(ctx, needs_room, &routed, beside_others) {
+        match room_in_tier(ctx, needs_room, script, &routed, beside_others) {
             InTier::Waits(held) => return held,
             InTier::Coming => {}
             InTier::None => {
