@@ -390,3 +390,263 @@ fn a_value_that_goes_is_no_write() {
         assert!(hears.read().contains(":a expired]"), "{io}");
     }
 }
+
+/// Clients that write `keys` each, in the ways `line` says.
+fn fill(server: &Server, clients: usize, keys: usize, line: fn(usize, &str, &str) -> Vec<String>) {
+    std::thread::scope(|scope| {
+        for who in 0..clients {
+            let mut conn = server.conn();
+            scope.spawn(move || {
+                for i in 0..keys {
+                    let n = who * keys + i;
+                    let (key, value) = (format!("k{n}"), value(n));
+                    for line in line(n, &key, &value) {
+                        let reply = conn.cmd(&line);
+                        assert!(!reply.starts_with('-'), "{key}: {reply}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Far more is written than `maxmemory`: values go to disk to make room, no
+/// write is refused and no key is evicted, whatever writes, and each is read
+/// back as it was written.
+#[test]
+fn more_than_maxmemory_is_written() {
+    const EACH: usize = 6000;
+    for io in io_models() {
+        for policy in ["noeviction", "allkeys-lru"] {
+            let server = Server::start(io, &["--maxmemory-policy", policy]);
+            let mut conn = server.conn();
+            assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+            let limit = info(&mut conn, "used_memory:") + (12 << 20);
+            assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+            fill(&server, 4, EACH, |n, key, value| match n % 3 {
+                0 => vec![format!("SET {key} {value}")],
+                1 => vec!["MULTI".into(), format!("SET {key} {value}"), "EXEC".into()],
+                #[cfg(feature = "lua")]
+                _ => {
+                    let script = "return(redis.call('SET',KEYS[1],ARGV[1]))";
+                    vec![format!("EVAL {script} 1 {key} {value}")]
+                }
+                #[cfg(not(feature = "lua"))]
+                _ => vec![format!("APPEND {key} {value}")],
+            });
+            assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
+            assert_eq!(number(&mut conn, "DBSIZE"), 4 * EACH as i64, "{io}");
+            for n in 0..4 * EACH {
+                assert_eq!(conn.cmd(&format!("GET k{n}")), value(n), "{io}, {policy}");
+            }
+            assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
+        }
+    }
+}
+
+/// When nothing can go to disk, the policy has its way, at once: a write is
+/// refused, or keys are evicted.
+#[test]
+fn the_policy_decides_when_nothing_can_go() {
+    for io in io_models() {
+        for policy in ["noeviction", "allkeys-lru"] {
+            let server = Server::start(io, &["--maxmemory-policy", policy]);
+            let mut conn = server.conn();
+            assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+            let limit = info(&mut conn, "used_memory:") + (2 << 20);
+            assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+            let began = Instant::now();
+            let mut refused = 0;
+            for i in 0..60_000 {
+                conn.send(&format!("SET small{i} v"));
+                if i % 100 == 99 {
+                    for _ in 0..100 {
+                        refused += conn.read().starts_with("-OOM") as i64;
+                    }
+                }
+            }
+            let took = began.elapsed();
+            assert!(took < Duration::from_secs(20), "{io}, {policy}: {took:?}");
+            let evicted = info(&mut conn, "evicted_keys:");
+            match policy {
+                "noeviction" => assert!(refused > 100 && evicted == 0, "{io}: {refused}"),
+                _ => assert!(evicted > 100 && refused == 0, "{io}: {refused}, {evicted}"),
+            }
+            // Reads are answered all the same.
+            assert_eq!(conn.cmd("ECHO here"), "here");
+        }
+    }
+}
+
+/// A server with `keys` text values of 1 KB, that may use `more` bytes besides.
+fn at_the_limit(io: &str, policy: &str, keys: usize, more: i64) -> (Server, Conn) {
+    let server = Server::start(io, &["--maxmemory-policy", policy]);
+    let mut conn = server.conn();
+    assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+    for i in 0..keys {
+        conn.send(&format!("SET k{i} {}", value(i)));
+    }
+    for _ in 0..keys {
+        assert_eq!(conn.read(), "OK");
+    }
+    let limit = info(&mut conn, "used_memory:") + more;
+    assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+    (server, conn)
+}
+
+/// Says stop when it goes, however that is.
+struct Stops<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Stops<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What gives memory back does not wait for room: with everything over the limit
+/// and values still going, keys are deleted at once.
+#[test]
+fn a_deletion_does_not_wait_for_room() {
+    for io in io_models() {
+        let (_server, mut conn) = at_the_limit(io, "noeviction", 30_000, 1 << 20);
+        let limit = info(&mut conn, "used_memory:") - (28 << 20);
+        assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+        let mut most = Duration::ZERO;
+        for i in 0..200 {
+            let began = Instant::now();
+            assert_eq!(conn.cmd(&format!("DEL k{i}")), "1", "{io}");
+            most = most.max(began.elapsed());
+        }
+        assert!(most < Duration::from_millis(300), "{io}: {most:?}");
+    }
+}
+
+/// A limit put below what is in use, and a sketch that takes most of what is
+/// left: values go to disk for them, and no key is evicted.
+#[test]
+fn room_is_made_on_disk_for_whatever_needs_it() {
+    for io in io_models() {
+        for policy in ["noeviction", "allkeys-lru"] {
+            let (_server, mut conn) = at_the_limit(io, policy, 20_000, -(10 << 20));
+            wait_until("values to go for the lower limit", || {
+                number(&mut conn, "DEBUG TIER DEMOTED") >= 9000
+            });
+            assert_eq!(conn.cmd("BF.RESERVE sketch 0.001 3000000"), "OK", "{io}");
+            assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
+            assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}, {policy}");
+        }
+    }
+}
+
+/// Scripts write what cannot go to disk, while a few values can: they are
+/// refused once there is no room, and do not go past the limit.
+#[cfg(feature = "lua")]
+#[test]
+fn scripts_are_held_to_the_limit() {
+    for io in io_models() {
+        let (server, mut conn) = at_the_limit(io, "noeviction", 500, 4 << 20);
+        let before = info(&mut conn, "used_memory:");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let refused: usize = std::thread::scope(|scope| {
+            let _stops = Stops(&stop);
+            scope.spawn(|| {
+                let mut conn = server.conn();
+                let mut i = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    conn.cmd(&format!("GET k{}", i % 500));
+                    i += 1;
+                }
+            });
+            let writers: Vec<_> = (0..8)
+                .map(|who| {
+                    let mut conn = server.conn();
+                    scope.spawn(move || -> usize {
+                        let script = "EVAL return(redis.call('HSET',KEYS[1],'f',ARGV[1])) 1";
+                        let big = "x".repeat(100_000);
+                        let refused = |i: usize| {
+                            let reply = conn.cmd(&format!("{script} h{who}:{i} {big}"));
+                            assert!(reply == "1" || reply.contains("OOM"), "{reply}");
+                            (reply != "1") as usize
+                        };
+                        (0..60).map(refused).sum()
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        // 48 MB were asked for, and 4 are there.
+        let more = info(&mut conn, "used_memory:") - before;
+        assert!(refused > 300, "{io}: {refused} refused");
+        assert!(more < 12 << 20, "{io}: {more} bytes more");
+    }
+}
+
+/// Memory is full of what cannot go, but for a few values that are read all the
+/// time, and so come back as fast as they go. Writes are not made to wait for
+/// them for long.
+#[test]
+fn values_that_come_back_at_once_are_not_waited_for() {
+    for io in io_models() {
+        let (server, mut conn) = at_the_limit(io, "noeviction", 2000, 64 << 10);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut took: Vec<Duration> = std::thread::scope(|scope| {
+            let _stops = Stops(&stop);
+            for who in 0..2 {
+                let (server, stop) = (&server, &stop);
+                scope.spawn(move || {
+                    let mut conn = server.conn();
+                    let mut i = who * 1000;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        conn.cmd(&format!("GET k{}", i % 2000));
+                        i += 1;
+                    }
+                });
+            }
+            let write = |i: usize| {
+                let began = Instant::now();
+                conn.cmd(&format!("HSET h{i} f {}", "x".repeat(20_000)));
+                began.elapsed()
+            };
+            (0..400).map(write).collect()
+        });
+        took.sort();
+        let (half, most) = (took[200], took[399]);
+        assert!(half < Duration::from_millis(20), "{io}: {half:?}");
+        assert!(most < Duration::from_millis(1500), "{io}: {most:?}");
+    }
+}
+
+/// Commands that name many keys, most of them on disk, and more between them
+/// than there is memory for: each is answered, with every value.
+#[test]
+fn commands_of_many_keys_are_answered_at_the_limit() {
+    const KEYS: usize = 20_000;
+    for io in io_models() {
+        let (server, mut conn) = at_the_limit(io, "noeviction", KEYS, -(16 << 20));
+        wait_until("values to go for the lower limit", || {
+            number(&mut conn, "DEBUG TIER DEMOTED") >= 14_000
+        });
+        for (clients, of, times) in [(16, 100, 20), (2, 6000, 2)] {
+            std::thread::scope(|scope| {
+                for who in 0..clients {
+                    let mut conn = server.conn();
+                    scope.spawn(move || {
+                        let mut seed = 0x1234_5678_9abc ^ ((who as u64 + 1) << 40);
+                        for _ in 0..times {
+                            let keys: Vec<usize> =
+                                (0..of).map(|_| next(&mut seed) % KEYS).collect();
+                            let names: Vec<String> = keys.iter().map(|i| format!("k{i}")).collect();
+                            let values: Vec<String> = keys.iter().map(|&i| value(i)).collect();
+                            let began = Instant::now();
+                            let reply = conn.cmd(&format!("MGET {}", names.join(" ")));
+                            assert_eq!(reply, format!("[{}]", values.join(" ")));
+                            let took = began.elapsed();
+                            assert!(took < Duration::from_secs(5), "{of} keys: {took:?}");
+                        }
+                    });
+                }
+            });
+        }
+        assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}");
+    }
+}

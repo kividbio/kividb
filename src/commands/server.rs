@@ -573,7 +573,11 @@ fn config_set_one(ctx: &mut Ctx, param: &str, value: &str, restoring: bool) -> V
                     // now, not at the next write.
                     // Not while writes are paused: eviction waits then
                     // (#424).
-                    if v != 0 && !crate::pause::expiry_deferred() {
+                    // Nor when values going to disk bring it under.
+                    if v != 0
+                        && !crate::pause::expiry_deferred()
+                        && !crate::store::demote::makes_room()
+                    {
                         // Off the runtime, as `SAVE` (#605): it may evict a
                         // great many keys.
                         crate::cluster::migration::off_the_runtime(|| {

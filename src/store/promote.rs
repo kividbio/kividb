@@ -385,7 +385,7 @@ fn install(
     held: EntryRef,
     db: usize,
     payload: std::io::Result<Buf>,
-) -> (std::io::Result<()>, Result<Taken, EntryRef>) {
+) -> (std::io::Result<Option<EntryRef>>, Result<Taken, EntryRef>) {
     let value = payload.and_then(|payload| {
         crate::snapshot::value_of_record(&payload).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "a record that is no value")
@@ -394,23 +394,46 @@ fn install(
     let key: Box<[u8]> = held.key().into();
     match value {
         Ok(value) => {
-            let done = crate::write_lock!(get_shard(&store[db], &key)).promote(held, value);
+            let mut map = crate::write_lock!(get_shard(&store[db], &key));
+            let done = map.promote(held, value);
+            let pin = done.as_ref().ok().and_then(|_| map.get_ref(&key));
+            drop(map);
             if done.is_ok() {
                 PROMOTED.fetch_add(1, Ordering::Relaxed);
             }
-            (Ok(()), done)
+            (Ok(pin), done)
         }
         Err(e) => {
             let there = store
                 .iter()
                 .any(|db| crate::read_lock!(get_shard(db, &key)).holds(&key, &held));
-            (if there { Err(e) } else { Ok(()) }, Err(held))
+            (if there { Err(e) } else { Ok(None) }, Err(held))
         }
     }
 }
 
 /// How a read ended, for each connection that waits for it.
-type Outcome = Result<(), Arc<std::io::Error>>;
+/// The key's entry, held: it does not go to disk again until the command that
+/// asked for it has run (`demote`: something else holds it). `None` if the key
+/// has another value by now.
+type Outcome = Result<Option<EntryRef>, Arc<std::io::Error>>;
+
+/// The values read back for a command, held until it has run. Without that the
+/// first of many could be on disk again by the time the last is back, and the
+/// command would never have them all.
+#[derive(Default)]
+pub struct Pins {
+    held: Vec<EntryRef>,
+    /// Whether it was looked for what the command needs from disk.
+    pub looked: bool,
+}
+
+impl Pins {
+    pub fn join(&mut self, other: Pins) {
+        self.held.extend(other.held);
+        self.looked |= other.looked;
+    }
+}
 
 /// The entries whose values are being read for connections, by where they are
 /// (each is held until its value is installed), and the connections that wait.
@@ -473,8 +496,13 @@ impl Drop for Reading {
 /// all the same: other connections may wait for them.
 pub struct Reads {
     waits: Vec<oneshot::Receiver<Outcome>>,
-    /// See [`Reads::takes`].
+    /// What was read back for the command before.
+    pub pins: Pins,
+    /// See [`Reads::for_command`].
     pub takes: bool,
+    /// And for so many bytes of room under `maxmemory` (`demote::room`), until
+    /// then at most.
+    pub room: Option<(usize, tokio::time::Instant)>,
 }
 
 /// Begin to read back what this thread's command met. Never waits. Each read
@@ -499,7 +527,7 @@ pub fn begin(store: &Store) -> Reads {
         let read = match Read::begin(store, held) {
             Ok(read) => read,
             Err(held) => {
-                reading.ended(Ok(()), held);
+                reading.ended(Ok(None), held);
                 continue;
             }
         };
@@ -512,11 +540,32 @@ pub fn begin(store: &Store) -> Reads {
     }
     Reads {
         waits,
+        pins: Pins {
+            held: Vec::new(),
+            looked: true,
+        },
         takes: false,
+        room: None,
+    }
+}
+
+/// Nothing to read, and nothing to wait for yet ([`Reads::and_room`]).
+pub fn nothing() -> Reads {
+    Reads {
+        waits: Vec::new(),
+        pins: Pins::default(),
+        takes: false,
+        room: None,
     }
 }
 
 impl Reads {
+    /// Wait for room as well.
+    pub fn and_room(mut self, wanted: usize, until: tokio::time::Instant) -> Self {
+        self.room = Some((wanted, until));
+        self
+    }
+
     /// For a blocking command, which takes an element for a client that is
     /// there to have it: one whose client leaves while its values are read is
     /// not run (as one whose client leaves while it stands in line is not).
@@ -545,17 +594,26 @@ impl Reads {
     }
 
     /// Every value is back, or its key has another. An error if one could not
-    /// be read: the command is not to run.
-    pub async fn done(self) -> std::io::Result<()> {
+    /// be read: the command is not to run. What it is to hold while it runs.
+    pub async fn done(self) -> std::io::Result<Pins> {
         // All are on their way already. The first error is the command's,
         // once the others are back.
-        let mut outcome = Ok(());
+        let mut outcome = Ok(self.pins);
+        let some = !self.waits.is_empty();
         for told in self.waits {
             let ended = match told.await {
                 Ok(ended) => ended.map_err(|e| std::io::Error::new(e.kind(), e.to_string())),
                 Err(_) => Err(std::io::ErrorKind::BrokenPipe.into()),
             };
-            outcome = outcome.and(ended);
+            outcome = outcome.and_then(|mut pins| {
+                pins.held.extend(ended?);
+                Ok(pins)
+            });
+        }
+        if let Some((wanted, until)) = self.room {
+            super::demote::room(wanted, until).await;
+        } else if some {
+            super::demote::room_after_reading().await;
         }
         outcome
     }
@@ -575,15 +633,16 @@ fn goes_to_disk(kind: Kind) -> bool {
 /// The stand-in store, and all that follows from there being one.
 #[cfg(any(test, debug_assertions))]
 pub fn open_for_test() -> &'static crate::tier::Store {
-    if let Some(tier) = crate::tier::store() {
-        return tier;
-    }
+    static OPENED: std::sync::Once = std::sync::Once::new();
     let tier = crate::tier::open(|| {
         crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX)
     });
-    crate::keyspace_events::tier_is_on();
-    // Keys' use is recorded from now on, whatever the policy.
-    crate::eviction::set_policy(crate::eviction::policy());
+    // Done before it returns to anyone.
+    OPENED.call_once(|| {
+        crate::keyspace_events::tier_is_on();
+        // Keys' use is recorded from now on, whatever the policy.
+        crate::eviction::set_policy(crate::eviction::policy());
+    });
     tier
 }
 

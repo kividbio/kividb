@@ -944,9 +944,17 @@ pub(crate) async fn run_lua_vm_blocking(
         }
         Some(_) => {}
         None => {
-            if crate::store::promote::on() && needs_the_disk(cmd, sel, env) {
-                *waited = Some(ScriptWait::Disk(crate::store::promote::begin(&env.store)));
-                return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), 0);
+            if crate::store::promote::on() {
+                let reads = needs_the_disk(cmd, sel, env);
+                let room = room_for(cmd, env);
+                if reads || room.is_some() {
+                    let mut waits = crate::store::promote::begin(&env.store);
+                    if let Some(until) = room {
+                        waits = waits.and_room(0, until);
+                    }
+                    *waited = Some(ScriptWait::Disk(waits));
+                    return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), 0);
+                }
             }
         }
     }
@@ -996,7 +1004,7 @@ pub(crate) enum ScriptWait {
     /// connection to wait once it runs, and may hold a worker thread.
     Disk(crate::store::promote::Reads),
     /// They are back, or could not be read.
-    Read(std::io::Result<()>),
+    Read(std::io::Result<crate::store::promote::Pins>),
 }
 
 #[cfg(feature = "lua")]
@@ -1007,6 +1015,22 @@ impl ScriptWait {
             waits.release();
         }
     }
+}
+
+/// Until when a script waits for room at `maxmemory` before it runs, if it is to:
+/// one that may write, as a write does.
+#[cfg(feature = "lua")]
+fn room_for(cmd: &[&[u8]], env: &ClientExecEnv) -> Option<tokio::time::Instant> {
+    if !crate::store::demote::makes_room()
+        || !crate::store::demote::short_of(0)
+        || env.repl_state.is_slave()
+        || crate::pause::expiry_deferred()
+        || !crate::pause::queued_may_replicate(cmd)
+    {
+        return None;
+    }
+    let activity = env.client_registry.activity(env.client_id)?;
+    crate::store::demote::deadline(&activity)
 }
 
 /// Whether the keys a script declares have values on disk, noted for

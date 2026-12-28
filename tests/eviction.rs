@@ -292,7 +292,10 @@ impl Server {
             .spawn()
             .expect("could not start kividb");
         let server = Server { port, dir, child };
-        assert_eq!(server.conn().cmd(&["PING"]).s(), "PONG");
+        // Its own answer: another test's server can be on the same port.
+        let info = server.conn().cmd(&["INFO", "server"]);
+        let of = format!("process_id:{}\r", server.child.id());
+        assert!(info.s().contains(&of), "port {port} is another server's");
         server
     }
 

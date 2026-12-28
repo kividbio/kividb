@@ -220,7 +220,38 @@ fn no_room(name: &str, cmd: &[&[u8]], repl_state: &crate::replication::ReplState
         && !crate::pause::expiry_deferred()
         && crate::commands::handler::check_memory_limit()
         && crate::eviction::policy() == crate::eviction::Policy::NoEviction
+        // Values going to disk make it: the `EXEC` waits for that.
+        && !crate::store::demote::makes_room()
         && crate::eviction::denied_when_out_of_memory(name, cmd)
+}
+
+/// What an `EXEC` waits for before it takes its gates, if for anything: its
+/// queue's values on disk, looked for once, and held from then on (`read`); and
+/// room at `maxmemory`, which those values may have taken.
+pub fn first(
+    store: &crate::store::Store,
+    db: usize,
+    queue: &[Vec<Vec<u8>>],
+    read: &mut Option<std::io::Result<crate::store::promote::Pins>>,
+    activity: &crate::client_registry::Activity,
+    repl_state: &crate::replication::ReplState,
+) -> Option<crate::store::promote::Reads> {
+    use crate::store::promote;
+    let looked = matches!(read, Some(Ok(pins)) if pins.looked);
+    let reads = (!looked && promote::needed_by_transaction(store, db, queue))
+        .then(|| promote::begin(store));
+    let room = crate::eviction::exec_waits_for_room(repl_state, queue)
+        .then(|| crate::store::demote::deadline(activity))
+        .flatten();
+    let mut reads = match (reads, room) {
+        (reads, Some(until)) => reads.unwrap_or_else(promote::nothing).and_room(0, until),
+        (Some(reads), None) => reads,
+        (None, None) => return None,
+    };
+    if let Some(Ok(pins)) = read.take() {
+        reads.pins.join(pins);
+    }
+    Some(reads)
 }
 
 /// The reply to an `EXEC` that cannot run its transaction: the server is

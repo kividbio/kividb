@@ -104,6 +104,8 @@ impl SegmentStore for MemoryStore {
             }
         };
         table.live_bytes = bytes;
+        // On disk, as far as `maxmemory` goes.
+        crate::memory_use::not_counted_add(record.payload.len());
         Ok(ExtentId(id))
     }
 
@@ -180,6 +182,7 @@ impl SegmentStore for MemoryStore {
             "a record was released with another length"
         );
         table.live_bytes -= record.payload.len() as u64;
+        crate::memory_use::counted_again(record.payload.len());
         table.free.push(extent.0);
     }
 

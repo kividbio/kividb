@@ -299,6 +299,8 @@ where
         // A client that has gone must not take an element: for a blocking
         // command its end is its end, as while it stands in line.
         let a_moment = !slot.resuming() && !reads.takes;
+        // One that waits for room was not shown to `MONITOR` yet.
+        let shown = reads.room.is_none();
         let done = reads.done();
         match asleep_until(
             done,
@@ -313,7 +315,7 @@ where
         {
             // As for a client that is woken in line: its end may be there too,
             // and not have been the arm picked.
-            Some(Ok(()))
+            Some(Ok(_))
                 if !a_moment
                     && gone_by_now(
                         &mut *waiter.reader,
@@ -325,8 +327,11 @@ where
                         waiter.activity,
                         waiter.socket_fd,
                     ) => {}
-            Some(Ok(())) => {
-                slot.runs_again(waiter.activity.commands_run());
+            Some(Ok(pins)) => {
+                slot.holds(pins);
+                if shown {
+                    slot.runs_again(waiter.activity.commands_run());
+                }
                 return Ok(());
             }
             Some(Err(e)) => {
@@ -2046,7 +2051,7 @@ where
         let mut exec_waits: Option<crate::tag_locks::ExecWaits> = None;
         // An `EXEC` that waited for values on disk its commands need, for its
         // dispatch again: whether they are back.
-        let mut exec_read: Option<std::io::Result<()>> = None;
+        let mut exec_read: Option<std::io::Result<crate::store::promote::Pins>> = None;
         // A script that runs alone sent back to wait for the scripts running
         // beside others: what it waits with, for its dispatch again
         // (`lua_vm_blocking::run_lua_vm_blocking`).
@@ -3175,11 +3180,11 @@ where
                     let waited = exec_waits.take();
                     // Whether it waited for its values on disk already: not
                     // twice. One that waited for scripts did so before.
-                    let read_back = exec_read.take();
+                    let mut read_back = exec_read.take();
                     #[cfg(feature = "lua")]
-                    let look_on_disk = read_back.is_none() && waited.is_none();
+                    let waited_before = waited.is_some();
                     #[cfg(not(feature = "lua"))]
-                    let look_on_disk = read_back.is_none();
+                    let waited_before = false;
                     // One watching transaction at a time, from its check to
                     // its last command. See `WATCHED_EXEC`.
                     let _one_at_a_time = if tx.active && !tx.watched_keys.is_empty() {
@@ -3240,21 +3245,24 @@ where
                         tx.reset();
                         dirty_flag.store(false, std::sync::atomic::Ordering::Release);
                         refusal
-                    } else if look_on_disk
+                    } else if !waited_before
                         // One whose watch has failed runs nothing.
                         && !dirty_flag.load(std::sync::atomic::Ordering::Acquire)
                         && crate::store::promote::on()
-                        && crate::store::promote::needed_by_transaction(
+                        && let Some(reads) = commands::transaction::first(
                             &store,
                             selected_db,
                             &tx.queue,
+                            &mut read_back,
+                            &activity,
+                            &repl_state,
                         )
                     {
-                        // Its values on disk are read back while it holds
+                        // Its values on disk are read back, or room comes at
+                        // `maxmemory` as others go there, while it holds
                         // nothing, its connection asleep, and it is dispatched
                         // again, whole: as one that waits for scripts, below.
                         drop(_one_at_a_time);
-                        let reads = crate::store::promote::begin(&store);
                         if std::mem::take(&mut aof_wait) {
                             crate::aof::written(&aof_tx).await;
                         }
