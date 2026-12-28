@@ -18,7 +18,23 @@ pub mod memory;
 pub use completion::{Completer, Completion, completion};
 
 use std::io;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+/// The store in use. In memory until the disk module is there.
+pub type Store = memory::MemoryStore;
+
+static STORE: OnceLock<Store> = OnceLock::new();
+
+/// The process's store, if values may go to disk.
+pub fn store() -> Option<&'static Store> {
+    STORE.get()
+}
+
+/// The process's store, `make` made if there is none yet.
+pub fn open(make: impl FnOnce() -> Store) -> &'static Store {
+    STORE.get_or_init(make)
+}
 
 /// A record's name while the server runs. It stays the same when compaction
 /// moves the record, and is given to another record once this one is
@@ -114,8 +130,8 @@ pub trait SegmentStore: Send + Sync {
     /// store keeps in one record, which is never more than `u32::MAX` bytes.
     fn append(&self, record: Record<'_>) -> io::Result<ExtentId>;
 
-    /// Done when every record appended before this call is as durable as
-    /// the configuration asks. An error says that some may not be.
+    /// Done when every record appended before this call is synced: only then
+    /// may an entry name it. An error says that some may not be.
     fn durable(&self) -> Completion<()>;
 
     /// The hash that names a key in its record. It is the same after a

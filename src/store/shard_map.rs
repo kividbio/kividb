@@ -49,6 +49,7 @@ use parking_lot::RwLock;
 use super::access;
 use super::entry::{Entry, Left, Relocation, Slot};
 pub use super::entry::{EntryRef, Taken};
+pub use super::on_disk::{DiskRef, Kind, OnDisk};
 use super::ttl_list::TtlList;
 use crate::shared_bytes::SharedBytes;
 use crate::types::{
@@ -151,10 +152,18 @@ pub enum ValueRef<'a> {
     Array(&'a Arc<RwLock<ArrayInner>>),
     Sketch(&'a Arc<RwLock<crate::sketch::Sketch>>),
     SetEx(&'a Arc<RwLock<crate::types::SetInner>>),
+    /// The value is on disk: what finds it. The one variant [`KiviDBValue`]
+    /// does not have.
+    OnDisk(DiskRef<'a>),
 }
 
+// Two words and a tag at most: every lookup returns one.
+const _: () = assert!(std::mem::size_of::<ValueRef>() <= 24);
+
 impl<'a> From<&'a KiviDBValue> for ValueRef<'a> {
-    #[inline]
+    // Always: one call for each lookup of a collection
+    // (`Entry::value_apart`), not two.
+    #[inline(always)]
     fn from(value: &'a KiviDBValue) -> Self {
         match value {
             KiviDBValue::String(v) => ValueRef::String(StrRef(Bytes::Shared(v))),
@@ -186,7 +195,8 @@ impl KiviDBValue {
 impl ValueRef<'_> {
     /// The value, to keep once the shard is let go of: another handle on
     /// the same string or collection (see [`KiviDBValue::deep_clone`] for a
-    /// copy that shares nothing).
+    /// copy that shares nothing). Not for a value on disk: there is nothing
+    /// here to have a handle on, and a caller tells one before it asks.
     pub fn to_value(self) -> KiviDBValue {
         match self {
             ValueRef::String(v) => KiviDBValue::String(v.to_shared()),
@@ -202,6 +212,9 @@ impl ValueRef<'_> {
             ValueRef::Array(v) => KiviDBValue::Array(Arc::clone(v)),
             ValueRef::Sketch(v) => KiviDBValue::Sketch(Arc::clone(v)),
             ValueRef::SetEx(v) => KiviDBValue::SetEx(Arc::clone(v)),
+            ValueRef::OnDisk(disk) => {
+                panic!("a value on disk taken for one in memory: {:?}", disk.at())
+            }
         }
     }
 
@@ -225,7 +238,9 @@ impl ValueRef<'_> {
             | ValueRef::Stream(_)
             | ValueRef::TimeSeries(_)
             | ValueRef::Array(_)
-            | ValueRef::Sketch(_) => false,
+            | ValueRef::Sketch(_)
+            // Not kept empty, so not demoted empty.
+            | ValueRef::OnDisk(_) => false,
         }
     }
 
@@ -245,6 +260,7 @@ impl ValueRef<'_> {
             ValueRef::Array(_) => "array",
             ValueRef::Sketch(sketch) => sketch.read().type_name(),
             ValueRef::SetEx(_) => "set",
+            ValueRef::OnDisk(disk) => disk.at().kind.type_name(),
         }
     }
 }
@@ -928,6 +944,73 @@ impl ShardMap {
         let key = key.as_ref();
         self.find_live(self.hash_of(key), key)
             .is_some_and(|s| held.is(s.entry()))
+    }
+
+    /// The value `held` holds is on disk now, in the record `at` says: its
+    /// key keeps only that. Gives back the key's old entry, best dropped once
+    /// the shard is unlocked.
+    ///
+    /// `held` back, and nothing changed, if the key has another entry since
+    /// it was taken, is past its time, or something besides the table and
+    /// `held` holds the entry: the record is then the caller's to release.
+    /// The hold may be the value's last, so it too is best dropped once the
+    /// shard is unlocked.
+    ///
+    /// The caller has seen to it that the record is synced, that the key is
+    /// no document of a search index, and, of a collection, whose value
+    /// changes with its entry staying the same, that it has not changed.
+    ///
+    /// Not a write, and not a use: the key keeps its time to live, its
+    /// access word and its mark against eviction.
+    pub fn demote(&mut self, held: EntryRef, at: OnDisk) -> Result<Taken, EntryRef> {
+        self.exchange(held, 2, |key, expires| Entry::on_disk(key, at, expires))
+    }
+
+    /// The value of `held`'s key, which is on disk, read back: the key has it
+    /// in memory again. Gives back the entry that named the record, whose
+    /// drop releases it. `held` back, and nothing changed, if the key has another
+    /// entry since it was taken, or is past its time. Not a write, and
+    /// not a use, as [`demote`](Self::demote).
+    ///
+    /// By the entry and not by its record's id: the key could have been
+    /// written, and demoted again to a record of the same id, since the read
+    /// began.
+    pub fn promote(&mut self, held: EntryRef, value: KiviDBValue) -> Result<Taken, EntryRef> {
+        debug_assert!(matches!(held.value(), ValueRef::OnDisk(_)));
+        self.exchange(held, u32::MAX, |key, expires| {
+            Entry::new(key, value, expires)
+        })
+    }
+
+    /// Put the entry `make` makes in the place of the one `held` holds, if
+    /// that is still its key's and has at most `holders` holds.
+    fn exchange(
+        &mut self,
+        held: EntryRef,
+        holders: u32,
+        make: impl FnOnce(&[u8], Option<u64>) -> Entry,
+    ) -> Result<Taken, EntryRef> {
+        let key = held.key();
+        let hash = self.hash_of(key);
+        self.settle(hash, key);
+        let Some(slot) = self
+            .table
+            .find_mut(hash, |s| s.may_be(hash) && held.is(s.entry()))
+        else {
+            return Err(held);
+        };
+        let old = slot.entry();
+        if expired(old) || old.holders() > holders {
+            return Err(held);
+        }
+        let new = make(key, old.expires());
+        new.goes_on_from(old);
+        *slot = Slot::new(new, slot.hash_part());
+        self.ttl.replaced(old, new);
+        // First, so that the entry the caller drops is held by it alone.
+        drop(held);
+        // SAFETY: the table's hold on the old entry goes to the caller.
+        Ok(unsafe { Taken::new(old) })
     }
 
     /// Put an entry under `key`, and say what became of what the key had,
@@ -1928,6 +2011,7 @@ impl ShardMap {
             BLESSED_KEYS.fetch_sub(index.len(), std::sync::atomic::Ordering::Relaxed);
         }
         for slot in self.table.drain().chain(self.old.drain()) {
+            slot.entry().release_record();
             // SAFETY: the table's hold, given up.
             unsafe { slot.entry().let_go() };
         }
@@ -2865,6 +2949,162 @@ mod tests {
                 "lasting:{i} was missed"
             );
         }
+    }
+
+    /// What a key is expected to hold, and until when.
+    type Model = std::collections::HashMap<Vec<u8>, (Vec<u8>, Option<u64>)>;
+
+    #[test]
+    fn values_that_go_to_disk_and_back_agree_with_a_model() {
+        use rand::{Rng as _, SeedableRng as _};
+
+        use crate::tier::memory::MemoryStore;
+        use crate::tier::{Expect, Record, SegmentStore, open};
+        const NEVER: u64 = 1 << 50;
+        // The one store of the process: no other test keeps records in it.
+        let store = open(|| MemoryStore::new(7, 1 << 32));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20261228);
+        let mut map = ShardMap::new();
+        let mut other = ShardMap::new();
+        let mut model = Model::new();
+        let on_disk = |map: &ShardMap| {
+            map.values()
+                .filter(|v| matches!(v, ValueRef::OnDisk(_)))
+                .count()
+        };
+        let read = |at: OnDisk, key: &[u8]| {
+            let (key_hash, db) = at.record_of.unwrap_or((store.record_hash(key), 0));
+            let expect = Expect {
+                key_hash,
+                db,
+                len: at.len,
+            };
+            let pinned = store.pin(at.extent, expect);
+            store
+                .read_now(pinned, std::time::Instant::now())
+                .unwrap()
+                .to_vec()
+        };
+        let (mut demoted, mut promoted, mut refused) = (0, 0, 0);
+        for step in 0..40_000 {
+            let key = format!("key{}", rng.gen_range(0..200)).into_bytes();
+            match rng.gen_range(0..100) {
+                0..=24 => {
+                    let mut value = format!("{step}:").into_bytes();
+                    value.resize(value.len() + rng.gen_range(0..6000), b'v');
+                    let expires = rng.gen_bool(0.5).then_some(NEVER + step);
+                    map.insert_str_expiring(&key, &value, expires);
+                    model.insert(key, (value, expires));
+                }
+                25..=34 => {
+                    assert_eq!(map.remove(&key).is_some(), model.remove(&key).is_some());
+                }
+                35..=44 => {
+                    let there = map.set_expires(&key, NEVER + step);
+                    assert_eq!(there, model.contains_key(&key));
+                    if let Some(kept) = model.get_mut(&key) {
+                        kept.1 = Some(NEVER + step);
+                    }
+                }
+                45..=49 => {
+                    map.persist(&key);
+                    if let Some(kept) = model.get_mut(&key) {
+                        kept.1 = None;
+                    }
+                }
+                50 if rng.gen_range(0..100) == 0 => {
+                    map.clear();
+                    model.clear();
+                    assert_eq!(on_disk(&map), 0);
+                }
+                50..=54 => {
+                    // To another database and back: the entry itself moves.
+                    if let Some(taken) = map.remove(&key) {
+                        assert!(matches!(other.put_back(taken), Ok(None)));
+                        let taken = other.remove(&key).unwrap();
+                        assert!(matches!(map.put_back(taken), Ok(None)));
+                    }
+                }
+                _ => {
+                    let Some(held) = map.get_ref(&key) else {
+                        continue;
+                    };
+                    // Now and then the key is written meanwhile, or held by a
+                    // snapshot.
+                    let meanwhile = rng.gen_range(0..10);
+                    match held.value() {
+                        ValueRef::OnDisk(disk) => {
+                            let value = read(disk.at(), &key);
+                            assert_eq!(value, model[&key].0);
+                            if meanwhile == 0 {
+                                map.insert_str_expiring(&key, b"new", None);
+                                model.insert(key.clone(), (b"new".to_vec(), None));
+                            }
+                            let value = KiviDBValue::String(SharedBytes::from(&value[..]));
+                            let old = map.promote(held, value);
+                            assert_eq!(old.is_ok(), meanwhile != 0);
+                            promoted += old.is_ok() as u32;
+                        }
+                        ValueRef::String(value) => {
+                            let value = value.to_vec();
+                            let key_hash = store.record_hash(&key);
+                            let extent = store
+                                .append(Record {
+                                    key_hash,
+                                    db: 0,
+                                    kind: Kind::String as u8,
+                                    payload: &value,
+                                })
+                                .unwrap();
+                            let at = OnDisk {
+                                extent,
+                                kind: Kind::String,
+                                len: value.len() as u32,
+                                record_of: None,
+                            };
+                            let snapshot = (meanwhile == 1).then(|| map.get_ref(&key));
+                            if meanwhile == 0 {
+                                map.insert_str_expiring(&key, b"new", None);
+                                model.insert(key.clone(), (b"new".to_vec(), None));
+                            }
+                            let access = map.access(&key);
+                            let old = map.demote(held, at);
+                            assert_eq!(old.is_ok(), meanwhile > 1);
+                            assert_eq!(map.access(&key), access);
+                            if old.is_ok() {
+                                demoted += 1;
+                                assert_eq!(map.get(&key).unwrap().type_name(), "string");
+                            } else {
+                                refused += 1;
+                                store.release(at.extent, at.len);
+                            }
+                            drop(snapshot);
+                        }
+                        _ => unreachable!("only strings here"),
+                    }
+                }
+            }
+            if step % 500 == 0 {
+                assert_eq!(map.len(), model.len());
+                for (key, (value, expires)) in &model {
+                    let (now, until) = map.peek_expiring(key).unwrap();
+                    assert_eq!(until, *expires);
+                    match now {
+                        ValueRef::OnDisk(disk) => assert_eq!(&read(disk.at(), key), value),
+                        ValueRef::String(now) => assert_eq!(&*now, &value[..]),
+                        _ => unreachable!("only strings here"),
+                    }
+                }
+                let timed = model.values().filter(|(_, e)| e.is_some()).count();
+                assert_eq!(map.ttl_len(), timed);
+            }
+        }
+        assert!(demoted > 1000 && promoted > 1000 && refused > 100);
+        // Every record is released with its key: `MemoryStore` panics at a
+        // second release, and holds none too many here.
+        assert_eq!(store.stats().records, on_disk(&map) as u64);
+        drop(map);
+        assert_eq!(store.stats().records, 0);
     }
 
     #[test]
