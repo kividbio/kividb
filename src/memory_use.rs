@@ -918,7 +918,8 @@ pub fn over(limit: usize) -> bool {
         }
         let now = counted();
         if now != recent {
-            RECENT.store(now, Ordering::Relaxed);
+            // Not over a sum another thread has put there meanwhile.
+            let _ = RECENT.compare_exchange(recent, now, Ordering::Relaxed, Ordering::Relaxed);
         }
         now
     } else {
