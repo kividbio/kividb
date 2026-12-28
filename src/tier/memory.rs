@@ -9,6 +9,7 @@ use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
 use parking_lot::Mutex;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 struct Kept {
@@ -29,6 +30,12 @@ pub struct MemoryStore {
     /// The bytes of payloads it takes: past them, an append finds it full.
     most_bytes: u64,
     table: Mutex<Table>,
+    /// How long a read takes, and how many there were: for tests of what waits
+    /// for one.
+    slow_ms: AtomicU64,
+    reads: AtomicU64,
+    /// How many of the reads to come fail.
+    failing: AtomicU64,
 }
 
 /// A record held: it can be read after its release.
@@ -43,7 +50,27 @@ impl MemoryStore {
             seed,
             most_bytes,
             table: Mutex::default(),
+            slow_ms: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            failing: AtomicU64::new(0),
         }
+    }
+}
+
+impl MemoryStore {
+    /// Have every read from now on take `ms`.
+    pub fn read_in(&self, ms: u64) {
+        self.slow_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Have the next `n` reads fail.
+    pub fn fail(&self, n: u64) {
+        self.failing.store(n, Ordering::Relaxed);
+    }
+
+    /// Reads asked for since the start.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
     }
 }
 
@@ -105,16 +132,39 @@ impl SegmentStore for MemoryStore {
     fn read(&self, pinned: Pinned, _deadline: Instant) -> Completion<Buf> {
         let Pinned { record, expect } = pinned;
         let found = (record.key_hash, record.db, record.payload.len());
-        Completion::ready(
-            if found == (expect.key_hash, expect.db, expect.len as usize) {
-                Ok(Buf::new(record.payload.clone()))
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the record is not the one its entry names",
-                ))
-            },
-        )
+        let mut left = self.failing.load(Ordering::Relaxed);
+        while left > 0
+            && let Err(now) = self.failing.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+        {
+            left = now;
+        }
+        let fails = left > 0;
+        let answer = if fails {
+            Err(io::Error::other("the read was to fail"))
+        } else if found == (expect.key_hash, expect.db, expect.len as usize) {
+            Ok(Buf::new(record.payload.clone()))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the record is not the one its entry names",
+            ))
+        };
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let ms = self.slow_ms.load(Ordering::Relaxed);
+        if ms == 0 {
+            return Completion::ready(answer);
+        }
+        let (completer, completion) = super::completion();
+        crate::cpus::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            completer.complete(answer);
+        });
+        completion
     }
 
     fn release(&self, extent: ExtentId, len: u32) {

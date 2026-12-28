@@ -482,7 +482,6 @@ fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// What [`asleep_until`] needs of a connection.
-#[cfg(feature = "lua")]
 struct Asleep<'a> {
     stream: &'a Rc<TcpStream>,
     write_guard: &'a Rc<tokio::sync::Mutex<()>>,
@@ -502,8 +501,11 @@ struct Asleep<'a> {
 /// as a blocking command's wait watches it (`PeerWatch`): a kill shuts the
 /// socket. `None` if it went: nothing is to run for it. See
 /// `server::asleep_until`.
-#[cfg(feature = "lua")]
-async fn asleep_until<F: std::future::Future>(until: F, at: Asleep<'_>) -> Option<F::Output> {
+async fn asleep_until<F: std::future::Future>(
+    until: F,
+    a_moment: bool,
+    at: Asleep<'_>,
+) -> Option<F::Output> {
     let flushed = if at.out_buf.is_empty() {
         true
     } else {
@@ -536,9 +538,26 @@ async fn asleep_until<F: std::future::Future>(until: F, at: Asleep<'_>) -> Optio
     if let Some(subs) = at.subscriptions {
         subs.flushed();
     }
-    tokio::select! {
-        done = until => Some(done),
-        () = at.watch.gone() => None,
+    tokio::pin!(until);
+    let mut gone = at.watch.gone();
+    let mut shut = false;
+    loop {
+        tokio::select! {
+            done = &mut until => return Some(done),
+            () = &mut gone, if !shut => {
+                // It has shut its sending side only: it is owed its replies.
+                if !a_moment || peer_has_hung_up(at.watch.fd) {
+                    return None;
+                }
+                shut = true;
+            }
+            // Killed, or reset, since.
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)), if shut => {
+                if peer_has_hung_up(at.watch.fd) {
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -682,10 +701,29 @@ where
 {
     asleep_until(
         crate::tag_locks::scripts_beside_done_then(waits.borrow()),
+        false,
         at,
     )
     .await?;
     Some(waits)
+}
+
+/// Wait, for a script sent back: see `server::script_waits_for`.
+#[cfg(feature = "lua")]
+async fn script_waits_for(
+    wait: crate::lua_vm_blocking::ScriptWait,
+    at: Asleep<'_>,
+) -> Option<crate::lua_vm_blocking::ScriptWait> {
+    use crate::lua_vm_blocking::ScriptWait;
+    match wait {
+        ScriptWait::Beside(waits) => exec_waits_for_scripts(waits, at)
+            .await
+            .map(ScriptWait::Beside),
+        ScriptWait::Disk(reads) => asleep_until(reads.done(), true, at)
+            .await
+            .map(ScriptWait::Read),
+        ScriptWait::Read(_) => Some(wait),
+    }
 }
 
 /// Check if a command name (raw bytes, any case) requires connection-level
@@ -732,6 +770,7 @@ async fn park_blocking_uring(
         slot.held_by_pause();
         let turns = asleep_until(
             crate::tag_locks::command_turns(&busy),
+            false,
             Asleep {
                 stream,
                 write_guard,
@@ -749,6 +788,52 @@ async fn park_blocking_uring(
         if let Some(turns) = turns {
             slot.hold_tag_turns(turns);
             return Ok(());
+        }
+        interrupted.gone = true;
+        if slot.resuming() {
+            slot.make_gone();
+            return Ok(());
+        }
+        slot.release_count();
+        return Err(Vec::new());
+    }
+    // A command whose values are on disk (`blocking::hold_for_disk`): see
+    // `server::park_blocking`.
+    if let Some(reads) = wait.take_disk() {
+        slot.held_by_pause();
+        // A client that has gone must not take an element: for a blocking
+        // command its end is its end, as while it stands in line.
+        let a_moment = !slot.resuming() && !reads.takes;
+        let done = asleep_until(
+            reads.done(),
+            a_moment,
+            Asleep {
+                stream,
+                write_guard,
+                out_buf: &mut *out_buf,
+                subscriptions,
+                watch,
+                carried: &mut *carried,
+                carried_from,
+                held_elsewhere,
+                activity,
+                limit,
+            },
+        )
+        .await;
+        match done {
+            // As for a client that is woken in line: its end may be there too,
+            // and not have been the arm picked.
+            Some(Ok(())) if !a_moment && peer_has_gone(watch.fd) => {}
+            Some(Ok(())) => {
+                slot.runs_again(activity.commands_run());
+                return Ok(());
+            }
+            Some(Err(e)) => {
+                slot.fails(activity.commands_run(), e);
+                return Ok(());
+            }
+            None => {}
         }
         interrupted.gone = true;
         if slot.resuming() {
@@ -2186,11 +2271,14 @@ pub async fn handle_client(
         // dispatch again (`exec_waits_for_scripts`).
         #[cfg(feature = "lua")]
         let mut exec_waits: Option<crate::tag_locks::ExecWaits> = None;
+        // An `EXEC` that waited for values on disk its commands need, for its
+        // dispatch again: whether they are back.
+        let mut exec_read: Option<std::io::Result<()>> = None;
         // A script that runs alone sent back to wait for the scripts running
         // beside others: what it waits with, for its dispatch again
         // (`lua_vm_blocking::run_lua_vm_blocking`).
         #[cfg(feature = "lua")]
-        let mut script_waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>> = None;
+        let mut script_waits: Option<crate::lua_vm_blocking::ScriptWait> = None;
         // What is due before the next command (`output_limits::REDISPATCH`,
         // `WATCH`). REDISPATCH: the next turn dispatches the command of this
         // one again: a parked command resumed, or a write a pause sent back
@@ -2555,7 +2643,7 @@ pub async fn handle_client(
                             out_buf.len() + carried.len() - carried_from + unpresented,
                             client_id,
                         );
-                        match Box::pin(exec_waits_for_scripts(
+                        match Box::pin(script_waits_for(
                             waits,
                             Asleep {
                                 stream: &stream,
@@ -3275,6 +3363,13 @@ pub async fn handle_client(
                     // held until it has run, or let go of if it does not.
                     #[cfg(feature = "lua")]
                     let waited = exec_waits.take();
+                    // Whether it waited for its values on disk already: not
+                    // twice. One that waited for scripts did so before.
+                    let read_back = exec_read.take();
+                    #[cfg(feature = "lua")]
+                    let look_on_disk = read_back.is_none() && waited.is_none();
+                    #[cfg(not(feature = "lua"))]
+                    let look_on_disk = read_back.is_none();
                     // One watching transaction at a time, from its check to
                     // its last command. See `WATCHED_EXEC`.
                     let _one_at_a_time = if tx.active && !tx.watched_keys.is_empty() {
@@ -3316,6 +3411,11 @@ pub async fn handle_client(
                             &tx.queue,
                             &mut routed,
                         )
+                        // A value it needs could not be read: none of it runs.
+                        .or_else(|| match &read_back {
+                            Some(Err(e)) => Some(commands::handler::disk_error(e)),
+                            _ => None,
+                        })
                     };
                     if !tx.active {
                         b"-ERR EXEC without MULTI\r\n".to_vec()
@@ -3330,6 +3430,58 @@ pub async fn handle_client(
                         tx.reset();
                         dirty_flag.store(false, std::sync::atomic::Ordering::Release);
                         refusal
+                    } else if look_on_disk
+                        // One whose watch has failed runs nothing.
+                        && !dirty_flag.load(std::sync::atomic::Ordering::Acquire)
+                        && crate::store::promote::on()
+                        && crate::store::promote::needed_by_transaction(
+                            &store,
+                            selected_db,
+                            &tx.queue,
+                        )
+                    {
+                        // Its values on disk are read back while it holds
+                        // nothing, its connection asleep, and it is dispatched
+                        // again, whole: as one that waits for scripts, below.
+                        drop(_one_at_a_time);
+                        let reads = crate::store::promote::begin(&store);
+                        if std::mem::take(&mut aof_wait) {
+                            crate::aof::written(&aof_tx).await;
+                        }
+                        let limit = crate::server::HardLimit::new(
+                            pubsub.limits(),
+                            subscriptions.is_some(),
+                            out_buf.len() + carried.len() - carried_from + unpresented,
+                            client_id,
+                        );
+                        match Box::pin(asleep_until(
+                            reads.done(),
+                            true,
+                            Asleep {
+                                stream: &stream,
+                                write_guard: &write_guard,
+                                out_buf: &mut out_buf,
+                                subscriptions: subscriptions.as_ref(),
+                                watch: &peer_watch,
+                                carried: &mut carried,
+                                carried_from,
+                                held_elsewhere: parse_buf.len() - (parse_offset + consumed),
+                                activity: &activity,
+                                limit,
+                            },
+                        ))
+                        .await
+                        {
+                            Some(done) => {
+                                exec_read = Some(done);
+                                due |= crate::output_limits::REDISPATCH;
+                                continue;
+                            }
+                            None => {
+                                quit_requested = true;
+                                break;
+                            }
+                        }
                     } else {
                         // From the check of the watched keys to the last queued
                         // command, the transaction is alone: no other command —
@@ -4407,7 +4559,7 @@ pub async fn handle_client(
                     out_buf.len() + carried.len() - carried_from + unpresented,
                     client_id,
                 );
-                match Box::pin(exec_waits_for_scripts(
+                match Box::pin(script_waits_for(
                     waits,
                     Asleep {
                         stream: &stream,

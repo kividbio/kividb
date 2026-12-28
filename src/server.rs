@@ -293,6 +293,56 @@ where
     if let Some(busy) = wait.take_tags() {
         return wait_for_tags(busy, slot, writer, combined, subscriptions, waiter, limit).await;
     }
+    // A command whose values are on disk (`blocking::hold_for_disk`).
+    if let Some(reads) = wait.take_disk() {
+        slot.held_by_pause();
+        // A client that has gone must not take an element: for a blocking
+        // command its end is its end, as while it stands in line.
+        let a_moment = !slot.resuming() && !reads.takes;
+        let done = reads.done();
+        match asleep_until(
+            done,
+            a_moment,
+            writer,
+            combined,
+            subscriptions,
+            waiter,
+            limit,
+        )
+        .await
+        {
+            // As for a client that is woken in line: its end may be there too,
+            // and not have been the arm picked.
+            Some(Ok(()))
+                if !a_moment
+                    && gone_by_now(
+                        &mut *waiter.reader,
+                        ReadAhead {
+                            carried: &mut *waiter.carried,
+                            carried_from: waiter.carried_from,
+                            held_elsewhere: waiter.held_elsewhere,
+                        },
+                        waiter.activity,
+                        waiter.socket_fd,
+                    ) => {}
+            Some(Ok(())) => {
+                slot.runs_again(waiter.activity.commands_run());
+                return Ok(());
+            }
+            Some(Err(e)) => {
+                slot.fails(waiter.activity.commands_run(), e);
+                return Ok(());
+            }
+            None => {}
+        }
+        waiter.interrupted.gone = true;
+        if slot.resuming() {
+            slot.make_gone();
+            return Ok(());
+        }
+        slot.release_count();
+        return Err(Vec::new());
+    }
     if slot.in_resume() && !wait.may_repark() {
         // A resumed handler parked again — it forgot its resume check. Reply
         // as if the wait timed out rather than looping forever.
@@ -554,7 +604,9 @@ where
     // back does.
     slot.held_by_pause();
     let turns = crate::tag_locks::command_turns(&busy);
-    if let Some(turns) = asleep_until(turns, writer, combined, subscriptions, waiter, limit).await {
+    if let Some(turns) =
+        asleep_until(turns, false, writer, combined, subscriptions, waiter, limit).await
+    {
         slot.hold_tag_turns(turns);
         return Ok(());
     }
@@ -575,9 +627,14 @@ where
 /// meanwhile, to be run after the command. `None` if the client went, was
 /// killed, or sent more than its query buffer may hold, meanwhile: nothing
 /// is to run for it.
-#[cfg(feature = "lua")]
+///
+/// `a_moment`: the command waits for this node's own work, not for others, and
+/// goes on as if it had not waited. A client that has shut its sending side
+/// is owed its replies, and what is more than its query buffer may hold stays
+/// on the socket meanwhile.
 async fn asleep_until<S, R, F>(
     until: F,
+    a_moment: bool,
     writer: &Arc<Mutex<tokio::io::WriteHalf<S>>>,
     combined: &mut Vec<u8>,
     subscriptions: Option<&crate::pubsub::Subscriptions>,
@@ -621,10 +678,12 @@ where
     }
     tokio::pin!(until);
     let mut temp = [0u8; 4096];
+    let mut reading = true;
     loop {
         tokio::select! {
             done = &mut until => return Some(done),
-            read = waiter.reader.read(&mut temp) => match read {
+            read = waiter.reader.read(&mut temp), if reading => match read {
+                Ok(0) if a_moment => reading = false,
                 Ok(n) if n > 0 => {
                     crate::stats::TOTAL_NET_INPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                     crate::stats::record_read();
@@ -636,7 +695,10 @@ where
                         waiter.carried_from,
                         waiter.activity,
                     ) {
-                        return None;
+                        if !a_moment {
+                            return None;
+                        }
+                        reading = false;
                     }
                 }
                 _ => return None,
@@ -666,8 +728,41 @@ where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
     let done = crate::tag_locks::scripts_beside_done_then(waits.borrow());
-    asleep_until(done, writer, combined, subscriptions, waiter, limit).await?;
+    asleep_until(done, false, writer, combined, subscriptions, waiter, limit).await?;
     Some(waits)
+}
+
+/// Wait, for a script sent back (`lua_vm_blocking::ScriptWait`), as
+/// [`exec_waits_for_scripts`] does for an `EXEC`: for the scripts running
+/// beside others, or for its keys' values on disk.
+#[cfg(feature = "lua")]
+async fn script_waits_for<S, R>(
+    wait: crate::lua_vm_blocking::ScriptWait,
+    writer: &Arc<Mutex<tokio::io::WriteHalf<S>>>,
+    combined: &mut Vec<u8>,
+    subscriptions: Option<&crate::pubsub::Subscriptions>,
+    waiter: &mut Waiter<'_, R>,
+    limit: HardLimit,
+) -> Option<crate::lua_vm_blocking::ScriptWait>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
+    use crate::lua_vm_blocking::ScriptWait;
+    match wait {
+        ScriptWait::Beside(waits) => {
+            exec_waits_for_scripts(waits, writer, combined, subscriptions, waiter, limit)
+                .await
+                .map(ScriptWait::Beside)
+        }
+        ScriptWait::Disk(reads) => {
+            let done = reads.done();
+            asleep_until(done, true, writer, combined, subscriptions, waiter, limit)
+                .await
+                .map(ScriptWait::Read)
+        }
+        ScriptWait::Read(_) => Some(wait),
+    }
 }
 
 /// What a wait, or a write that keeps reading, holds of a client's input:
@@ -1949,11 +2044,14 @@ where
         // dispatch again (`exec_waits_for_scripts`).
         #[cfg(feature = "lua")]
         let mut exec_waits: Option<crate::tag_locks::ExecWaits> = None;
+        // An `EXEC` that waited for values on disk its commands need, for its
+        // dispatch again: whether they are back.
+        let mut exec_read: Option<std::io::Result<()>> = None;
         // A script that runs alone sent back to wait for the scripts running
         // beside others: what it waits with, for its dispatch again
         // (`lua_vm_blocking::run_lua_vm_blocking`).
         #[cfg(feature = "lua")]
-        let mut script_waits: Option<std::sync::Arc<crate::tag_locks::ExecWaits>> = None;
+        let mut script_waits: Option<crate::lua_vm_blocking::ScriptWait> = None;
         // What is due before the next command (`output_limits::REDISPATCH`,
         // `WATCH`). REDISPATCH: the next turn dispatches the command of this
         // one again: a parked command resumed, or a write a pause sent back
@@ -2343,7 +2441,7 @@ where
                             combined.len() + carried.len() - carried_from + unpresented,
                             client_id,
                         );
-                        match Box::pin(exec_waits_for_scripts(
+                        match Box::pin(script_waits_for(
                             waits,
                             &writer,
                             &mut combined,
@@ -3075,6 +3173,13 @@ where
                     // held until it has run, or let go of if it does not.
                     #[cfg(feature = "lua")]
                     let waited = exec_waits.take();
+                    // Whether it waited for its values on disk already: not
+                    // twice. One that waited for scripts did so before.
+                    let read_back = exec_read.take();
+                    #[cfg(feature = "lua")]
+                    let look_on_disk = read_back.is_none() && waited.is_none();
+                    #[cfg(not(feature = "lua"))]
+                    let look_on_disk = read_back.is_none();
                     // One watching transaction at a time, from its check to
                     // its last command. See `WATCHED_EXEC`.
                     let _one_at_a_time = if tx.active && !tx.watched_keys.is_empty() {
@@ -3116,6 +3221,11 @@ where
                             &tx.queue,
                             &mut routed,
                         )
+                        // A value it needs could not be read: none of it runs.
+                        .or_else(|| match &read_back {
+                            Some(Err(e)) => Some(commands::handler::disk_error(e)),
+                            _ => None,
+                        })
                     };
                     if !tx.active {
                         b"-ERR EXEC without MULTI\r\n".to_vec()
@@ -3130,6 +3240,63 @@ where
                         tx.reset();
                         dirty_flag.store(false, std::sync::atomic::Ordering::Release);
                         refusal
+                    } else if look_on_disk
+                        // One whose watch has failed runs nothing.
+                        && !dirty_flag.load(std::sync::atomic::Ordering::Acquire)
+                        && crate::store::promote::on()
+                        && crate::store::promote::needed_by_transaction(
+                            &store,
+                            selected_db,
+                            &tx.queue,
+                        )
+                    {
+                        // Its values on disk are read back while it holds
+                        // nothing, its connection asleep, and it is dispatched
+                        // again, whole: as one that waits for scripts, below.
+                        drop(_one_at_a_time);
+                        let reads = crate::store::promote::begin(&store);
+                        if std::mem::take(&mut aof_wait) {
+                            crate::aof::written(&aof_tx).await;
+                        }
+                        let limit = HardLimit::new(
+                            pubsub.limits(),
+                            subscriptions.is_some(),
+                            combined.len() + carried.len() - carried_from + unpresented,
+                            client_id,
+                        );
+                        match Box::pin(asleep_until(
+                            reads.done(),
+                            true,
+                            &writer,
+                            &mut combined,
+                            subscriptions.as_ref(),
+                            &mut Waiter {
+                                reader: &mut reader,
+                                carried: &mut carried,
+                                carried_from,
+                                held_elsewhere: lengths.len - (parse_offset + consumed),
+                                kill_rx: &mut kill_rx,
+                                client_registry: &client_registry,
+                                client_id,
+                                interrupted: &mut interrupted,
+                                activity: &activity,
+                                socket_fd,
+                                repl_state: &repl_state,
+                            },
+                            limit,
+                        ))
+                        .await
+                        {
+                            Some(done) => {
+                                exec_read = Some(done);
+                                due |= crate::output_limits::REDISPATCH;
+                                continue 'commands;
+                            }
+                            None => {
+                                quit_requested = true;
+                                break 'commands;
+                            }
+                        }
                     } else {
                         // From the check of the watched keys to the last queued
                         // command, the transaction is alone: no other command —
@@ -4239,7 +4406,7 @@ where
                     combined.len() + carried.len() - carried_from + unpresented,
                     client_id,
                 );
-                match Box::pin(exec_waits_for_scripts(
+                match Box::pin(script_waits_for(
                     waits,
                     &writer,
                     &mut combined,
