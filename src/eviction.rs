@@ -1058,6 +1058,7 @@ fn freeing_at_least(value: crate::store::ValueRef<'_>) -> usize {
         V::TimeSeries(series) => series.read().samples.len() * 16,
         V::Array(array) => array.read().count() as usize * ELEMENT,
         V::Sketch(sketch) => sketch.read().memory_bytes(),
+        V::OnDisk(_) => 0,
     }
 }
 

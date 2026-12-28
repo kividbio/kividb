@@ -14,18 +14,26 @@
 //! 0   u32  holders (low 24 bits) | form (top 8)
 //! 4   u32  access word: when last used, or how often (`eviction::Access`)
 //! 8   u8   key length, or LONG_KEY: the length is a u32 after the header
-//! 9   u8   flags: HAS_TTL, BLESSED
-//! 10  u16  length of an inline string
+//! 9   u8   flags: HAS_TTL, BLESSED, OTHERS_RECORD
+//! 10  u16  length of an inline string, or of a record on disk
 //! 12  [u32 position, u64 expiry time]   only with a time to live
 //!     [u32 key length]   only for a long key
 //!     key bytes
-//!     an inline string's bytes, or, 8-aligned, a KiviDBValue kept whole
+//!     an inline string's bytes, or, 8-aligned, a KiviDBValue kept whole,
+//!     or where a value on disk is (below)
 //! ```
 //!
 //! A string short enough is kept inline: one block for key and value, and
 //! nothing else to visit. Anything else (a collection, or a string too long
 //! to be inline) is its `KiviDBValue`, kept whole in the block: its handle
 //! is borrowed in place, so a collection is reached as before.
+//!
+//! **On disk.** A value the storage tier keeps (`tier`) leaves an entry with
+//! what finds its record, unaligned: the record's extent id (u32), its length
+//! (u32) if that is 65,535 or more, which the header's u16 then says, and,
+//! with OTHERS_RECORD, the key hash (u64) and database (u16) the record was
+//! written for, when that is not this key (it was renamed or moved since).
+//! The form says the value's type and encoding, so that neither needs a read.
 //!
 //! **Time to live.** A key that has one keeps it in its entry: the time it
 //! expires at, in milliseconds since the Unix epoch, and where the entry is
@@ -76,8 +84,10 @@ use std::alloc::Layout;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
+use super::on_disk::{DiskRef, Kind, OnDisk};
 use super::shard_map::{StrRef, ValueRef};
 use crate::shared_bytes::SharedBytes;
+use crate::tier::{ExtentId, SegmentStore as _};
 use crate::types::KiviDBValue;
 use crate::value_slab;
 
@@ -109,6 +119,10 @@ const MAX_HOLDERS: u32 = 1 << 21;
 const INLINE: u32 = 1;
 /// A `KiviDBValue` kept whole after the key.
 const WHOLE: u32 = 2;
+/// A value on disk: this, and the record's [`Kind`] added to it. Every form
+/// from here up is one.
+const ON_DISK: u32 = 16;
+const _: () = assert!(ON_DISK + (Kind::ALL.len() as u32) <= 1 << (32 - FORM_SHIFT));
 
 /// The key has a time to live: its position and expiry time follow the
 /// header.
@@ -119,6 +133,9 @@ const HAS_TTL: u8 = 1;
 /// only hold, otherwise in a new entry ([`Entry::remade`]), so that a
 /// frozen snapshot reads the mark it captured.
 const BLESSED: u8 = 2;
+/// The value is on disk, in a record written for another key or database:
+/// which one follows the extent id.
+const OTHERS_RECORD: u8 = 4;
 /// What a time to live takes in an entry: the position, then the time.
 const TTL_ROOM: usize = 12;
 /// Where the position in the shard's list of keys with a time to live is.
@@ -169,6 +186,17 @@ fn inline_size(klen: usize, vlen: usize, ttl: bool) -> usize {
 #[inline]
 fn whole_size(klen: usize, ttl: bool) -> usize {
     whole_at(klen, ttl) + std::mem::size_of::<KiviDBValue>()
+}
+
+/// The header's length of a record on disk that is this long or longer: the
+/// length is the u32 after the extent id.
+const LONG_RECORD: u16 = u16::MAX;
+/// What says which key a record was written for: its hash, its database.
+const RECORD_OF: usize = 8 + 2;
+
+#[inline]
+fn on_disk_size(klen: usize, long: bool, others: bool, ttl: bool) -> usize {
+    key_at(klen, ttl) + klen + 4 + 4 * long as usize + RECORD_OF * others as usize
 }
 
 /// Whether a string of `vlen` bytes under a key of `klen` is kept inline.
@@ -275,6 +303,75 @@ impl Entry {
             );
         }
         Entry(at)
+    }
+
+    /// A new entry for a value that is on disk.
+    pub(super) fn on_disk(key: &[u8], at: OnDisk, expires: Option<u64>) -> Entry {
+        let klen = key.len();
+        let ttl = expires.is_some();
+        let long = at.len >= LONG_RECORD as u32;
+        let size = on_disk_size(klen, long, at.record_of.is_some(), ttl);
+        let vlen = at.len.min(LONG_RECORD as u32) as usize;
+        let block = Self::begin(key, size, ON_DISK + at.kind as u32, vlen, expires);
+        // SAFETY: the block has room for all of it after the key, and
+        // nothing else has the block yet.
+        unsafe {
+            let mut to = (block.as_ptr() as *mut u8).add(key_at(klen, ttl) + klen);
+            to.cast::<u32>().write_unaligned(at.extent.0);
+            to = to.add(4);
+            if long {
+                to.cast::<u32>().write_unaligned(at.len);
+                to = to.add(4);
+            }
+            if let Some((hash, db)) = at.record_of {
+                to.cast::<u64>().write_unaligned(hash);
+                to.add(8).cast::<u16>().write_unaligned(db);
+                let flags = std::ptr::addr_of_mut!((*block.as_ptr()).flags);
+                flags.write(flags.read() | OTHERS_RECORD);
+            }
+        }
+        Entry(block)
+    }
+
+    /// Where the value is, if it is on disk.
+    #[inline]
+    pub(super) fn disk(self) -> Option<OnDisk> {
+        (self.form() >= ON_DISK).then(|| self.disk_at())
+    }
+
+    /// [`disk`](Self::disk) of an entry whose value is there. Out of the way
+    /// of the lookups that find their value in memory.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn disk_at(self) -> OnDisk {
+        let form = self.form();
+        assert!(form >= ON_DISK, "an entry of form {form}");
+        let header = self.header();
+        // SAFETY: what `on_disk` wrote after the key, never written again.
+        unsafe {
+            let mut from = self.base().add(self.inline_at());
+            let extent = ExtentId(from.cast::<u32>().read_unaligned());
+            from = from.add(4);
+            let len = if header.vlen == LONG_RECORD {
+                let len = from.cast::<u32>().read_unaligned();
+                from = from.add(4);
+                len
+            } else {
+                header.vlen as u32
+            };
+            let record_of = (header.flags & OTHERS_RECORD != 0).then(|| {
+                (
+                    from.cast::<u64>().read_unaligned(),
+                    from.add(8).cast::<u16>().read_unaligned(),
+                )
+            });
+            OnDisk {
+                extent,
+                kind: Kind::ALL[(form - ON_DISK) as usize],
+                len,
+                record_of,
+            }
+        }
     }
 
     /// A block of `size`, its header, time to live and key written.
@@ -440,12 +537,25 @@ impl Entry {
             };
             ValueRef::String(StrRef::bytes(bytes))
         } else {
+            self.value_apart()
+        }
+    }
+
+    /// [`value`](Self::value) of an entry that is not [`INLINE`]. One call,
+    /// so that a lookup has one other way to its value: with two, the
+    /// compiler put an inline string through the stack, for some 7
+    /// instructions more in every `GET`.
+    #[inline(never)]
+    fn value_apart<'a>(self) -> ValueRef<'a> {
+        if self.form() == WHOLE {
             ValueRef::from(self.whole())
+        } else {
+            ValueRef::OnDisk(DiskRef::new(self))
         }
     }
 
     /// The `KiviDBValue` of a [`WHOLE`] entry.
-    #[inline]
+    #[inline(always)]
     fn whole<'a>(self) -> &'a KiviDBValue {
         debug_assert_eq!(self.form(), WHOLE);
         // SAFETY: a whole entry's value is at `whole_at`, aligned, and
@@ -512,6 +622,8 @@ impl Entry {
             ValueRef::String(bytes) if bytes.shared().is_none() => {
                 Self::string(self.key(), bytes.as_bytes(), expires)
             }
+            // The same record, whatever key it was written for.
+            ValueRef::OnDisk(disk) => Self::on_disk(self.key(), disk.at(), expires),
             // Another handle on the same value: a collection is not copied.
             other => Self::new(self.key(), other.to_value(), expires),
         };
@@ -764,8 +876,12 @@ impl Entry {
         let ttl = self.has_ttl();
         if self.form() == INLINE {
             inline_size(klen, self.header().vlen as usize, ttl)
-        } else {
+        } else if self.form() == WHOLE {
             whole_size(klen, ttl)
+        } else {
+            let header = self.header();
+            let others = header.flags & OTHERS_RECORD != 0;
+            on_disk_size(klen, header.vlen == LONG_RECORD, others, ttl)
         }
     }
 
@@ -815,6 +931,24 @@ impl Entry {
         }
         // SAFETY: the block came from `allocate(size)`.
         unsafe { deallocate(self.0.cast(), size) };
+    }
+
+    /// The key has gone, or has another value: if its value was on disk,
+    /// nothing names the record any more. Not called for an entry made anew
+    /// ([`Entry::remade`]), whose record the new one names, nor by a frozen
+    /// snapshot's hold: once for each record.
+    #[inline]
+    pub(super) fn release_record(self) {
+        #[cold]
+        #[inline(never)]
+        fn release(at: OnDisk) {
+            crate::tier::store()
+                .expect("a value on disk, and no store")
+                .release(at.extent, at.len);
+        }
+        if let Some(at) = self.disk() {
+            release(at);
+        }
     }
 
     /// Let go of the table's hold: [`Entry::release`], and if something
@@ -1146,6 +1280,7 @@ impl Taken {
 
 impl Drop for Taken {
     fn drop(&mut self) {
+        self.0.release_record();
         // SAFETY: the hold is this one's: the table's, given up.
         unsafe { self.0.let_go() };
     }
@@ -1356,6 +1491,65 @@ mod tests {
                     moved.release();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_entry_keeps_where_its_value_on_disk_is() {
+        for klen in [1, 16, 254, 255, 300] {
+            let key = vec![b'k'; klen];
+            for (n, kind) in Kind::ALL.into_iter().enumerate() {
+                assert_eq!(kind as usize, n);
+                for len in [0, 1, 65_534, 65_535, 65_536, u32::MAX] {
+                    for record_of in [None, Some((0x0123_4567_89ab_cdef, 15))] {
+                        for ttl in [None, Some(1_700_000_000_000)] {
+                            let at = OnDisk {
+                                extent: ExtentId(0xfedc_ba98),
+                                kind,
+                                len,
+                                record_of,
+                            };
+                            let entry = Entry::on_disk(&key, at, ttl);
+                            let size = 12
+                                + if ttl.is_some() { 12 } else { 0 }
+                                + if klen > 254 { 4 } else { 0 }
+                                + klen
+                                + 4
+                                + if len > 65_534 { 4 } else { 0 }
+                                + if record_of.is_some() { 10 } else { 0 };
+                            assert_eq!(entry.size(), size);
+                            assert_eq!(entry.key(), key);
+                            assert_eq!(entry.expires(), ttl);
+                            assert_eq!(entry.disk(), Some(at));
+                            assert!(!entry.blessed());
+                            assert_eq!(entry.inline_len(), None);
+                            assert!(!entry.fits_in_place(len as usize));
+                            assert!(matches!(entry.value(), ValueRef::OnDisk(v) if v.at() == at));
+                            // A new time to live leaves the rest as it was.
+                            // SAFETY: nobody else has the entry.
+                            unsafe { entry.set_blessed(true) };
+                            entry.set_access(77);
+                            for expires in [None, Some(5)] {
+                                let new = entry.remade(expires);
+                                assert_eq!(new.key(), key);
+                                assert_eq!(new.expires(), expires);
+                                assert_eq!(new.disk(), Some(at));
+                                assert_eq!((new.access(), new.blessed()), (77, true));
+                                // SAFETY: made here with one hold, used no more.
+                                unsafe { new.release() };
+                            }
+                            // SAFETY: as above.
+                            unsafe { entry.release() };
+                        }
+                    }
+                }
+            }
+        }
+        for value in [&b""[..], &[1; 5000]] {
+            let entry = Entry::string(b"key", value, None);
+            assert_eq!(entry.disk(), None);
+            // SAFETY: as above.
+            unsafe { entry.release() };
         }
     }
 

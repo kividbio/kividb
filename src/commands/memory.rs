@@ -121,6 +121,9 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
         // next appends too: memory it holds.
         ValueRef::String(b) => size_class(16 + key.len() + 2 + b.len() + 2) + b.spare(),
 
+        // Its record takes disk, not memory.
+        ValueRef::OnDisk(_) => entry(),
+
         // Chunks of packed elements are counted as allocated, room to spare
         // included.
         ValueRef::List(arc) if arc.read().is_packed() => {

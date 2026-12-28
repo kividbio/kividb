@@ -967,6 +967,9 @@ fn write_list(out: &mut impl Write, list: &ListValues) -> io::Result<()> {
 /// value's own encoding.
 pub fn write_kdb_value(w: &mut impl Write, value: crate::store::ValueRef<'_>) -> io::Result<()> {
     match value {
+        // Written from its record, by whoever can read that.
+        ValueRef::OnDisk(_) => return Err(io::Error::other("the value is on disk")),
+
         ValueRef::String(bytes) => {
             w.write_all(&[TAG_STRING])?;
             write_bytes(w, &bytes)?;

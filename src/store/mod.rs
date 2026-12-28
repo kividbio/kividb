@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod access;
 mod entry;
+mod on_disk;
 mod shard_map;
 mod ttl_list;
 pub use access::AccessScope;
 #[allow(unused_imports)] // Not every item is named outside the store yet.
 pub use shard_map::{
-    AppendRefused, EntryRef, EntryView, Leftover, Lookup, Relocated, Removal, SCAN_POSITIONS,
-    ShardMap, StrRef, Taken, ValueRef, Written, any_blessed,
+    AppendRefused, EntryRef, EntryView, Kind, Leftover, Lookup, OnDisk, Relocated, Removal,
+    SCAN_POSITIONS, ShardMap, StrRef, Taken, ValueRef, Written, any_blessed,
 };
 
 /// Which shard `key` is in, of `shards` (a power of two).

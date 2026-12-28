@@ -80,6 +80,8 @@ mod store;
 pub mod tag_locks;
 #[cfg(test)]
 mod test_hooks;
+#[allow(dead_code, unused_imports)] // The engine's side of it is being built.
+mod tier;
 pub mod tracking;
 pub mod types;
 mod update_check;
