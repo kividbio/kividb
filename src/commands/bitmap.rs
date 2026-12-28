@@ -693,8 +693,18 @@ fn cmd_bitop(ctx: &mut Ctx) -> Vec<u8> {
     // Store result at dest key
     let dest_shard = store::get_shard(db, &dest_key);
     let mut map = write_lock!(dest_shard);
-    map.insert_str(dest_key, result.as_slice());
+    // As Redis: an empty result is no key, and any other is a new value, without
+    // the time to live the destination had.
+    let had = if result.is_empty() {
+        map.remove(dest_key.as_slice())
+    } else {
+        map.insert_str_expiring(dest_key, result.as_slice(), None)
+    };
     drop(map);
+    // Nothing to delete: nothing was written, or is announced.
+    if result.is_empty() && had.is_none() {
+        ctx.skip_write_side_effects = true;
+    }
 
     resp_integer(result_len)
 }

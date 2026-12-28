@@ -104,6 +104,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`BITOP` replaces its destination as Redis does.** An empty result deletes the
+  destination, and any other is stored without the time to live it had.
 - **A time series compaction gets every sample of its buckets, whatever the
   series' `RETENTION`.** A bucket is aggregated before the series is trimmed,
   and a series with compaction rules holds each bucket that reaches into its
