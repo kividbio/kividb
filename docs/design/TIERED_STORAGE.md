@@ -1,6 +1,6 @@
 # Tiered storage: design
 
-Status: proposal for 1.4, open for review. Nothing here is implemented.
+Status: accepted for 1.4. Nothing here is implemented yet.
 
 Tiered storage lets a dataset be larger than memory: values that are rarely
 used live on a local NVMe disk, and the keys, and the values in use, stay in
