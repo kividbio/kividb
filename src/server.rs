@@ -755,10 +755,10 @@ where
 {
     use crate::lua_vm_blocking::ScriptWait;
     match wait {
-        ScriptWait::Beside(waits) => {
+        ScriptWait::Beside(waits, pins) => {
             exec_waits_for_scripts(waits, writer, combined, subscriptions, waiter, limit)
                 .await
-                .map(ScriptWait::Beside)
+                .map(|waits| ScriptWait::Beside(waits, pins))
         }
         ScriptWait::Disk(reads) => {
             let done = reads.done();
@@ -3395,6 +3395,8 @@ where
                                 {
                                     Some(waits) => {
                                         exec_waits = Some(waits);
+                                        // Held on, over this wait too.
+                                        exec_read = read_back;
                                         due |= crate::output_limits::REDISPATCH;
                                         continue 'commands;
                                     }

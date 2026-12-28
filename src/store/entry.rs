@@ -996,11 +996,25 @@ impl Entry {
     /// The caller has the table's hold, and does not use the entry again.
     #[inline]
     pub(super) unsafe fn let_go(self) {
-        if self.header().word.load(Ordering::Relaxed) & HOLDERS != 1 {
+        if self.held_by_others() {
             self.left_held(true);
         }
         // SAFETY: as the caller promises.
         unsafe { self.release() };
+    }
+
+    /// Whether anything holds the entry besides the table, which is letting go
+    /// of it, or moving it. Not what is kept of a value read back from disk (`clean`): that
+    /// goes with it, now.
+    #[inline]
+    fn held_by_others(self) -> bool {
+        #[cold]
+        #[inline(never)]
+        fn by_others(entry: Entry) -> bool {
+            super::clean::forget(entry);
+            entry.holders() != 1
+        }
+        self.header().word.load(Ordering::Relaxed) & HOLDERS != 1 && by_others(self)
     }
 
     /// The table is letting go of the entry while another holds it: count
@@ -1067,7 +1081,7 @@ impl Entry {
     pub(super) unsafe fn into_value(self, kept: bool) -> KiviDBValue {
         // Before the value has another handle: whether the entry is all
         // that has a string's bytes.
-        if self.header().word.load(Ordering::Relaxed) & HOLDERS != 1 {
+        if self.held_by_others() {
             self.left_held(!kept);
         }
         let value = self.value().to_value();
@@ -1094,7 +1108,9 @@ impl Entry {
         if !entry_moves && !bytes_move {
             return Relocation::Stays;
         }
-        if self.holders() != 1 {
+        // What is kept of a value read back goes: it would be in the way for as
+        // long as the value does not change.
+        if self.held_by_others() {
             return Relocation::Held;
         }
         if entry_moves {
@@ -1284,6 +1300,17 @@ impl Taken {
     /// Whether the key was kept out of eviction.
     pub fn blessed(&self) -> bool {
         self.0.blessed()
+    }
+
+    /// Whether the entry's block is in a slab compaction is emptying.
+    pub(super) fn is_evacuating(&self, regions: &[usize]) -> bool {
+        value_slab::class_of(self.0.size()).is_some()
+            && value_slab::is_evacuating(self.0.base(), regions)
+    }
+
+    /// Where the value is, if it is on disk.
+    pub(super) fn on_disk(&self) -> Option<OnDisk> {
+        self.0.disk()
     }
 
     /// Where the value is, if it is on disk: the record is the caller's, to

@@ -1072,6 +1072,7 @@ fn compact(store: &Store, quick: bool) -> Got {
         // moved yet.
         fault_point(Fault::AfterPlan);
         let regions = value_slab::regions_snapshot();
+        crate::store::clean::leave_slabs(&regions);
         let fresh_before = value_slab::fresh_slabs_taken_here();
         let calm = Calm::new(&fill, read_took);
         // Counted here, not read from `active_defrag_hits`, which a

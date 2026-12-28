@@ -13,6 +13,7 @@
 //! Text values only, so far: a collection changes with its entry staying the
 //! same, so that the swap could not tell.
 
+use super::clean::{self, Clean};
 use super::on_disk::OnDisk;
 use super::promote::identity_of;
 use super::{EntryRef, EntryView, Kind, Store, get_shard};
@@ -72,6 +73,14 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// written and then stayed in memory.
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
 static LEFT: AtomicU64 = AtomicU64::new(0);
+/// Of those that went, the ones that had not changed since they were read back,
+/// and were not written.
+static UNWRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// See [`UNWRITTEN`].
+pub fn unwritten() -> u64 {
+    UNWRITTEN.load(Ordering::Relaxed)
+}
 
 /// Values that went to disk since the server started.
 pub fn demoted() -> u64 {
@@ -234,7 +243,7 @@ impl Falling {
         if used < self.least || used <= limit().saturating_sub(wanted) || wanted != self.wanted {
             (self.least, self.at, self.wanted) = (used, now, wanted);
         }
-        let stuck = went.written == 0 || now.duration_since(self.at) >= FALLING;
+        let stuck = went.tried == 0 || now.duration_since(self.at) >= FALLING;
         if stuck {
             self.stuck_until = Some(now + self.stuck_for);
             self.stuck_for = (self.stuck_for * 2).min(STUCK_LONGEST);
@@ -264,7 +273,7 @@ fn run(store: &Store) {
         BUSY.store(false, Ordering::SeqCst);
         ROUND.notify_waiters();
         std::thread::park_timeout(match went {
-            Some(Round { written: 0, .. }) => REST,
+            Some(Round { tried: 0, .. }) => REST,
             // All in use: they are let go of soon.
             Some(Round { went: 0, .. }) => LOOK,
             Some(_) => continue,
@@ -305,11 +314,11 @@ impl Drop for Written {
     }
 }
 
-/// What became of a batch: how many values were written, and how many of them
+/// What became of a batch: how many values were to go, and how many of them
 /// went. The others are in use, or changed meanwhile.
 #[derive(Clone, Copy, Default)]
 struct Round {
-    written: usize,
+    tried: usize,
     went: usize,
 }
 
@@ -320,7 +329,13 @@ fn round(store: &Store) -> Round {
     };
     let mut written: Vec<(usize, EntryRef, Written)> = Vec::new();
     let mut bytes = 0;
+    let (mut tried, mut went) = (0, 0);
     for (db, held) in crate::eviction::coldest(store, BATCH, can_go) {
+        if let Some(clean) = clean::take(held.id()) {
+            tried += 1;
+            went += back(store, db, held, clean) as usize;
+            continue;
+        }
         let value: KiviDBValue = held.value().to_value();
         let Ok(payload) = crate::snapshot::record_of(&value) else {
             continue;
@@ -337,7 +352,12 @@ fn round(store: &Store) -> Round {
             Ok(extent) => extent,
             // Too long: it stays, and the others go.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
-            // Full, or after a failed sync.
+            // Full: the records of values in memory make room.
+            Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+                clean::shed(BATCH);
+                break;
+            }
+            // After a failed sync.
             Err(_) => break,
         };
         bytes += payload.len();
@@ -352,8 +372,13 @@ fn round(store: &Store) -> Round {
             break;
         }
     }
+    UNWRITTEN.fetch_add(went as u64, Ordering::Relaxed);
+    let done = |tried, went| {
+        DEMOTED.fetch_add(went as u64, Ordering::Relaxed);
+        Round { tried, went }
+    };
     if written.is_empty() {
-        return Round::default();
+        return done(tried, went);
     }
     let extents: Vec<ExtentId> = written.iter().map(|(_, _, at)| at.extent).collect();
     if let Err(e) = tier.durable(&extents).wait() {
@@ -362,20 +387,74 @@ fn round(store: &Store) -> Round {
             crate::loglevel::WARN,
             "Tiered storage: values could not be written to disk, and stay in memory: {e}"
         );
-        return Round::default();
+        return done(tried, went);
     }
-    let tried = written.len();
-    let mut went = 0;
+    tried += written.len();
     for (db, held, at) in written {
         if swap(store, db, held, at) {
             went += 1;
         }
     }
-    DEMOTED.fetch_add(went as u64, Ordering::Relaxed);
-    Round {
-        written: tried,
-        went,
+    done(tried, went)
+}
+
+/// What a value going to disk is ordered by, as a write of its key (see
+/// `helpers::expire_batch`): not in the middle of a transaction or a script, nor
+/// of a command that names the key, which may look at it more than once. `None`
+/// for a key whose hash tag a script holds: it is left.
+fn ordered<T>(db: usize, key: &[u8], swap: impl FnOnce() -> T) -> Option<T> {
+    let _command = crate::command_gate::enter();
+    let _gate = crate::write_gate::enter();
+    let _tag = crate::tag_locks::try_hold_for_eviction(key)?;
+    let _order = crate::write_order::lock_keys(db, std::iter::once(key));
+    Some(swap())
+}
+
+/// Have the value of `held`, unchanged since it was read back, go without being
+/// written (`clean`). Whether it did.
+fn back(store: &Store, db: usize, held: EntryRef, clean: Clean) -> bool {
+    let key: Box<[u8]> = held.key().into();
+    // What is let go of here goes with nothing locked.
+    let mut both = Some((held, clean));
+    let mut gone = None;
+    let mut elsewhere = false;
+    ordered(db, &key, || {
+        let mut map = crate::write_lock!(get_shard(&store[db], &key));
+        // Moved to another database since: its record says none.
+        elsewhere = both.as_ref().is_some_and(|(_, clean)| {
+            let at = clean.before.on_disk();
+            identity_of(db) != clean.db && at.is_some_and(|at| at.record_of.is_none())
+        });
+        if elsewhere {
+            return;
+        }
+        let Some((held, Clean { now, before, db })) = both.take() else {
+            return;
+        };
+        // For the entry to have the table's hold and `held` alone.
+        drop(now);
+        match map.back_to(held, before) {
+            Ok(value) => gone = Some(value),
+            Err((held, before)) => {
+                let now = held.clone();
+                both = Some((held, Clean { now, before, db }));
+            }
+        }
+    });
+    if gone.is_some() {
+        return true;
     }
+    LEFT.fetch_add(1, Ordering::Relaxed);
+    // In use, or its hash tag is: kept on, if the entry is its key's still.
+    if let Some((held, clean)) = both.take_if(|_| !elsewhere) {
+        let mut clean = Some(clean);
+        let map = crate::read_lock!(get_shard(&store[db], &key));
+        if map.holds(&key, &held) {
+            clean.take().into_iter().for_each(clean::keep);
+        }
+        drop(map);
+    }
+    false
 }
 
 /// Have the key of `held` name its record on disk, `at`, in place of its value,

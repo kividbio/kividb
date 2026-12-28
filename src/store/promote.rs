@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 thread_local! {
-    static MET: RefCell<Vec<EntryRef>> = const { RefCell::new(Vec::new()) };
+    /// By where each is: once, however often the command names its key. A hold
+    /// for each would be as many as a client cares to name.
+    static MET: RefCell<BTreeMap<usize, EntryRef>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Values read back into memory since the server started.
@@ -68,7 +70,9 @@ pub fn handed_over(at: OnDisk, from: (&[u8], usize), to: (&[u8], usize)) -> OnDi
 
 /// A lookup asked for this entry's value, which is on disk.
 pub(super) fn meet(entry: EntryRef) {
-    MET.with_borrow_mut(|met| met.push(entry));
+    MET.with_borrow_mut(|met| {
+        met.entry(entry.id()).or_insert(entry);
+    });
 }
 
 /// Whether values may be on disk. Commands ask the flag they test anyway
@@ -86,7 +90,7 @@ pub fn met() -> bool {
 /// What a look nobody asked about met on this thread, as a sweep's, is not the
 /// next command's.
 pub fn forget_met() {
-    MET.with_borrow_mut(Vec::clear);
+    MET.with_borrow_mut(BTreeMap::clear);
 }
 
 /// Before the command `name` runs, with its gates held: whether it is to have
@@ -325,14 +329,17 @@ pub fn promoted() -> u64 {
 /// command with no connection to wait (a script's, the replica's applier, a
 /// transaction's whose value went to disk after [`needed_by_transaction`]).
 /// Any other's are [`begin`]'s.
-pub fn promote_met(store: &Store) -> std::io::Result<()> {
-    for held in MET.take() {
+///
+/// What it gives is to be kept until the command has run.
+pub fn promote_met(store: &Store) -> std::io::Result<Pins> {
+    let mut pins = Pins::default();
+    for held in MET.take().into_values() {
         if let Ok(read) = Read::begin(store, held) {
             let payload = read.payload.wait();
-            install(store, read.held, read.db, payload).0?;
+            pins.hold(install(store, read.held, read.db, payload).0?);
         }
     }
-    Ok(())
+    Ok(pins)
 }
 
 /// A value being read back.
@@ -377,15 +384,18 @@ impl Read {
 
 /// Give a key its value back, if it still has the entry that was read for. How
 /// that ended for the commands that wait for it: a read that failed is no error
-/// if the key has another value by now, which is theirs. And the old entry, or
-/// the hold on one that is no longer its key's: to be let go of with no shard
-/// locked.
+/// if the key has another value by now, which is theirs. And the old entry, if
+/// it is not kept for the value to go again (`clean`), or the hold on one that is
+/// no longer its key's: to be let go of with no shard locked.
 fn install(
     store: &Store,
     held: EntryRef,
     db: usize,
     payload: std::io::Result<Buf>,
-) -> (std::io::Result<Option<EntryRef>>, Result<Taken, EntryRef>) {
+) -> (
+    std::io::Result<Option<EntryRef>>,
+    Option<Result<Taken, EntryRef>>,
+) {
     let value = payload.and_then(|payload| {
         crate::snapshot::value_of_record(&payload).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "a record that is no value")
@@ -394,20 +404,35 @@ fn install(
     let key: Box<[u8]> = held.key().into();
     match value {
         Ok(value) => {
+            let kept = matches!(&value, KiviDBValue::String(text)
+                if text.len() >= super::clean::MIN_SIZE);
             let mut map = crate::write_lock!(get_shard(&store[db], &key));
-            let done = map.promote(held, value);
-            let pin = done.as_ref().ok().and_then(|_| map.get_ref(&key));
+            let before = match map.promote(held, value) {
+                Ok(before) => before,
+                Err(held) => return (Ok(None), Some(Err(held))),
+            };
+            let pin = map.get_ref(&key);
+            let before = match &pin {
+                Some(now) if kept => {
+                    // The shard is locked, which `SWAPDB` would need.
+                    super::clean::keep(super::clean::Clean {
+                        now: now.clone(),
+                        before,
+                        db: identity_of(db),
+                    });
+                    None
+                }
+                _ => Some(Ok(before)),
+            };
             drop(map);
-            if done.is_ok() {
-                PROMOTED.fetch_add(1, Ordering::Relaxed);
-            }
-            (Ok(pin), done)
+            PROMOTED.fetch_add(1, Ordering::Relaxed);
+            (Ok(pin), before)
         }
         Err(e) => {
             let there = store
                 .iter()
                 .any(|db| crate::read_lock!(get_shard(db, &key)).holds(&key, &held));
-            (if there { Err(e) } else { Ok(None) }, Err(held))
+            (if there { Err(e) } else { Ok(None) }, Some(Err(held)))
         }
     }
 }
@@ -423,7 +448,8 @@ type Outcome = Result<Option<EntryRef>, Arc<std::io::Error>>;
 /// command would never have them all.
 #[derive(Default)]
 pub struct Pins {
-    held: Vec<EntryRef>,
+    /// By where each is, once.
+    held: BTreeMap<usize, EntryRef>,
     /// Whether it was looked for what the command needs from disk.
     pub looked: bool,
 }
@@ -432,6 +458,12 @@ impl Pins {
     pub fn join(&mut self, other: Pins) {
         self.held.extend(other.held);
         self.looked |= other.looked;
+    }
+
+    fn hold(&mut self, entry: Option<EntryRef>) {
+        if let Some(entry) = entry {
+            self.held.entry(entry.id()).or_insert(entry);
+        }
     }
 }
 
@@ -464,7 +496,9 @@ impl Reading {
     }
 
     /// `held` is let go of once its place is nobody's in [`READING`]: until
-    /// then no other entry can be there.
+    /// then no other entry can be there. (One kept by `clean` may go before. A
+    /// command that meets another in its place is told of this read, runs
+    /// again, and meets it again.)
     fn ended<T>(mut self, outcome: Outcome, held: T) {
         self.outcome = outcome;
         self.there = false;
@@ -510,7 +544,7 @@ pub struct Reads {
 /// its client, or end, and others wait for the same value.
 pub fn begin(store: &Store) -> Reads {
     let mut waits = Vec::new();
-    for held in MET.take() {
+    for held in MET.take().into_values() {
         let at = held.id();
         let (tell, told) = oneshot::channel();
         waits.push(told);
@@ -541,7 +575,7 @@ pub fn begin(store: &Store) -> Reads {
     Reads {
         waits,
         pins: Pins {
-            held: Vec::new(),
+            held: BTreeMap::new(),
             looked: true,
         },
         takes: false,
@@ -560,6 +594,21 @@ pub fn nothing() -> Reads {
 }
 
 impl Reads {
+    /// Hold what `cmd` names and is in memory, too: it could go while the rest
+    /// is read, and be what the command meets next. In `db`, as the command
+    /// would find it.
+    pub fn with_the_others(mut self, store: &Store, db: usize, cmd: &[&[u8]]) -> Self {
+        let (Some(shards), Some(name)) = (store.get(db), cmd.first()) else {
+            return self;
+        };
+        let name = String::from_utf8_lossy(name).to_ascii_uppercase();
+        for pos in crate::keyspec::key_positions(&name, cmd).iter() {
+            let held = crate::read_lock!(get_shard(shards, cmd[pos])).get_ref(cmd[pos]);
+            self.pins.hold(held.filter(|held| held.disk().is_none()));
+        }
+        self
+    }
+
     /// Wait for room as well.
     pub fn and_room(mut self, wanted: usize, until: tokio::time::Instant) -> Self {
         self.room = Some((wanted, until));
@@ -606,7 +655,7 @@ impl Reads {
                 Err(_) => Err(std::io::ErrorKind::BrokenPipe.into()),
             };
             outcome = outcome.and_then(|mut pins| {
-                pins.held.extend(ended?);
+                pins.hold(ended?);
                 Ok(pins)
             });
         }
@@ -659,6 +708,8 @@ pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<
     if held.disk().is_some() || !goes_to_disk(kind) {
         return Ok(false);
     }
+    // Written anew, whatever is kept of it.
+    drop(super::clean::take(held.id()));
     let value: KiviDBValue = held.value().to_value();
     let payload = crate::snapshot::record_of(&value)?;
     drop(value);
