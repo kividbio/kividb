@@ -10,6 +10,7 @@
 // keeps its records in memory and panics if one is released twice or never
 // written.
 #![cfg(debug_assertions)]
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 
@@ -49,6 +50,7 @@ impl Server {
             Command::new(env!("CARGO_BIN_EXE_kividb"))
                 .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
                 .args(["--enable-debug-command", "yes", "--save", ""])
+                .args(["--notify-keyspace-events", "EAmnoc"])
                 .args(more)
                 .current_dir(dir.path())
                 .stdout(Stdio::null())
@@ -128,6 +130,54 @@ impl Server {
         keys
     }
 
+    /// Another connection to the same server.
+    fn connect(port: u16) -> BufReader<TcpStream> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        BufReader::new(stream)
+    }
+
+    /// The events its commands announced, on `listening`, since the last call.
+    fn events(&mut self, listening: &mut BufReader<TcpStream>) -> Vec<Reply> {
+        self.line("PUBLISH __keyevent@0__:end end");
+        std::mem::swap(&mut self.conn, listening);
+        let mut events = Vec::new();
+        loop {
+            let Reply::List(message) = self.read(&["an event"]) else {
+                panic!("not an event")
+            };
+            if message[2] == Reply::Text("__keyevent@0__:end".into()) {
+                break;
+            }
+            events.push(Reply::List(message[2..].to_vec()));
+        }
+        std::mem::swap(&mut self.conn, listening);
+        events
+    }
+
+    /// A connection that hears every event of the server.
+    fn listen(&mut self) -> BufReader<TcpStream> {
+        let mut listening = Self::connect(self.port);
+        std::mem::swap(&mut self.conn, &mut listening);
+        self.line("PSUBSCRIBE __keyevent@*__:*");
+        std::mem::swap(&mut self.conn, &mut listening);
+        listening
+    }
+
+    /// `keyspace_hits` and `keyspace_misses`.
+    fn lookups(&mut self) -> (i64, i64) {
+        let Reply::Text(stats) = self.line("INFO stats") else {
+            panic!("INFO")
+        };
+        let of = |name: &str| {
+            let line = stats.lines().find_map(|line| line.strip_prefix(name));
+            line.unwrap().trim().parse::<i64>().unwrap()
+        };
+        (of("keyspace_hits:"), of("keyspace_misses:"))
+    }
+
     /// Each key of databases 0 and 1: its type, time to live and value.
     fn dataset(&mut self) -> Vec<(usize, String, [Reply; 3])> {
         let mut all = Vec::new();
@@ -152,8 +202,10 @@ const CASES: &str = "
 SET a hello | GET a
 SET a hello | SET a other
 SET a hello | SET a other GET
-SET a hello | SET a other XX KEEPTTL
-SET a hello | SET a other NX
+SET a hello | SET a other XX KEEPTTL | no
+SET a hello | SET a other NX | no
+SET a hello | SET a other XX GET
+SET a hello | SET a other IFEQ hello
 SET a hello | GETSET a other
 SET a hello | GETDEL a
 SET a hello | GETEX a PXAT 9999999999999
@@ -234,6 +286,8 @@ SET a hello | DBSIZE | no
 RPUSH a 3 1 2 | SORT a
 RPUSH a 3 1 2 ; SET w1 9 ; SET w2 8 ; SET w3 7 | SORT a BY w* GET w* GET #
 RPUSH a 3 1 2 ; SET b x | SORT a STORE b
+RPUSH a 3 1 2 ; SET w1 9 ; SET w2 8 ; SET w3 7 | SORT a BY w* GET w* STORE a
+RPUSH a 3 1 2 ; SET w1 9 ; SET w2 8 ; SET w3 7 ; SET b x | SORT a GET w* STORE b
 RPUSH a 3 1 2 | SORT_RO a DESC
 RPUSH a 1 2 3 | LPUSH a 0
 RPUSH a 1 2 3 | RPUSH a 4 5
@@ -371,7 +425,7 @@ XADD a 1-1 f v ; XADD a 2-1 f w | XLEN a
 XADD a 1-1 f v ; XADD a 2-1 f w | XRANGE a - +
 XADD a 1-1 f v ; XADD a 2-1 f w | XREVRANGE a + -
 XADD a 1-1 f v ; XADD a 2-1 f w | XREAD COUNT 5 STREAMS a 0
-XADD a 1-1 f v ; XADD a 2-1 f w | XREAD BLOCK 10 STREAMS a 1-1
+XADD a 1-1 f v ; XADD a 2-1 f w | XREAD BLOCK 3000 STREAMS a 1-1
 XADD a 1-1 f v ; XADD a 2-1 f w | XDEL a 1-1
 XADD a 1-1 f v ; XADD a 2-1 f w | XDELEX a IDS 1 1-1
 XADD a 1-1 f v ; XADD a 2-1 f w | XTRIM a MAXLEN 1
@@ -566,9 +620,14 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    let (mut heard_memory, mut heard_disk) = (memory.listen(), disk.listen());
     let mut wrong = Vec::new();
     let mut run = 0;
-    for case in CASES.lines().filter(|line| !line.is_empty()) {
+    let has_lua = cfg!(feature = "lua");
+    let cases = CASES
+        .lines()
+        .filter(|line| !line.is_empty() && (has_lua || !line.contains("EVAL")));
+    for case in cases {
         let mut parts = case.split(" | ");
         let setup: Vec<&str> = parts.next().unwrap().split(" ; ").collect();
         let command = parts.next().unwrap();
@@ -604,14 +663,43 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
                 assert_eq!(went, Reply::Int(goes), "{case}: {key}");
             }
             let before = disk.int("DEBUG TIER PROMOTED");
-            let (mut wants, mut gives) = (memory.line(command), disk.line(command));
+            memory.events(&mut heard_memory);
+            disk.events(&mut heard_disk);
+            let counted = (memory.lookups(), disk.lookups());
+            let mut wants = memory.line(command);
+            let began = std::time::Instant::now();
+            let mut gives = disk.line(command);
+            let took = began.elapsed();
+            let since = |now: (i64, i64), then: (i64, i64)| (now.0 - then.0, now.1 - then.1);
+            let looked = [
+                since(memory.lookups(), counted.0),
+                since(disk.lookups(), counted.1),
+            ];
+            let heard = [
+                memory.events(&mut heard_memory),
+                disk.events(&mut heard_disk),
+            ];
             let promoted = disk.int("DEBUG TIER PROMOTED") - before;
             run += 1;
             let mut fault = |what: String| wrong.push(format!("{command} ({going:?}): {what}"));
             if matches!(wants, Reply::Error(_)) != refused {
                 fault(format!("answers {wants:?} with its keys in memory"));
             }
+            // None of them waits: what it needs is there.
+            if took > Duration::from_millis(1500) {
+                fault(format!("took {took:?}"));
+            }
+            if looked[1] != looked[0] {
+                fault(format!(
+                    "counted {:?} lookups, not {:?}",
+                    looked[1], looked[0]
+                ));
+            }
             let name = command.split(' ').next().unwrap();
+            // Members come in no order from a set, and leave it so.
+            if heard[1] != heard[0] {
+                fault(format!("announced {:?}, not {:?}", heard[1], heard[0]));
+            }
             if UNORDERED.contains(&name) {
                 (wants, gives) = (sorted(wants), sorted(gives));
             }
@@ -763,4 +851,120 @@ fn a_transaction_reads_values_back_and_its_watch_holds() {
         ])
     );
     assert_eq!(server.int("DEBUG TIER RECORDS"), 0);
+}
+
+/// A command that is run again is shown once.
+#[test]
+fn monitor_shows_a_command_once() {
+    let mut server = Server::start(&[]);
+    server.line("SET a hello");
+    server.line("DEBUG TIER DEMOTE a");
+    let mut watching = Server::connect(server.port);
+    std::mem::swap(&mut server.conn, &mut watching);
+    server.line("MONITOR");
+    std::mem::swap(&mut server.conn, &mut watching);
+    server.line("GET a");
+    server.line("ECHO end");
+    let mut shown = 0;
+    loop {
+        let mut line = String::new();
+        watching.read_line(&mut line).unwrap();
+        shown += line.contains("\"GET\"") as i32;
+        if line.contains("\"ECHO\"") {
+            break;
+        }
+    }
+    assert_eq!(shown, 1);
+}
+
+/// Clients that wait for a key are served in the order they came, though the
+/// value that serves them comes from disk.
+#[test]
+fn waiting_clients_keep_their_order() {
+    let mut server = Server::start(&[]);
+    server.line("RPUSH a 1");
+    server.line("DEBUG TIER DEMOTE a");
+    let mut waiting: Vec<BufReader<TcpStream>> = Vec::new();
+    for n in 1..=3 {
+        let mut conn = Server::connect(server.port);
+        conn.get_mut().write_all(b"BLPOP b 0\r\n").unwrap();
+        for tries in 0.. {
+            let Reply::Text(info) = server.line("INFO clients") else {
+                panic!("INFO")
+            };
+            if info.contains(&format!("blocked_clients:{n}\r")) {
+                break;
+            }
+            assert!(tries < 200, "{info}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        waiting.push(conn);
+    }
+    server.line("RENAME a b");
+    std::mem::swap(&mut server.conn, &mut waiting[0]);
+    let first = server.read(&["BLPOP b 0"]);
+    std::mem::swap(&mut server.conn, &mut waiting[0]);
+    let text = |s: &str| Reply::Text(s.into());
+    assert_eq!(first, Reply::List(vec![text("b"), text("1")]));
+}
+
+/// A hash on disk that a rename or a move puts under an index's prefix is
+/// found by the index, and its replica has it.
+#[test]
+fn a_key_on_disk_renamed_into_an_index_is_found() {
+    let mut server = Server::start(&[]);
+    let mut replica = Server::start(&["--replicaof", "127.0.0.1", &server.port.to_string()]);
+    let made = server.line("FT.CREATE i ON HASH PREFIX 1 doc: SCHEMA t TEXT");
+    assert_eq!(made, Reply::Text("OK".into()));
+    for (n, line) in ["RENAME x doc:1", "RENAMENX x doc:2"].iter().enumerate() {
+        server.line("HSET x t hello");
+        assert_eq!(server.line("DEBUG TIER DEMOTE x"), Reply::Int(1));
+        let reply = server.line(line);
+        assert!(!matches!(reply, Reply::Error(_)), "{line}: {reply:?}");
+        let Reply::List(found) = server.line("FT.SEARCH i hello NOCONTENT") else {
+            panic!("FT.SEARCH")
+        };
+        assert_eq!(found[0], Reply::Int(n as i64 + 1), "{line}");
+    }
+    for tries in 0.. {
+        if replica.keys() == ["doc:1", "doc:2"] {
+            break;
+        }
+        assert!(tries < 300, "the replica has {:?}", replica.keys());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `SWAPDB` beside reads of values on disk: none finds a record of another
+/// database.
+#[test]
+fn reads_beside_swapdb_find_their_records() {
+    let mut server = Server::start(&[]);
+    for db in [1, 0] {
+        server.line(&format!("SELECT {db}"));
+        server.line(&format!("SET a in{db}"));
+    }
+    server.line("SET elsewhere 1");
+    server.line("DEBUG TIER DEMOTE elsewhere");
+    let port = server.port;
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut conn = Server::connect(port);
+            while std::time::Instant::now() < until {
+                conn.get_mut().write_all(b"SWAPDB 0 1\r\n").unwrap();
+                let mut line = String::new();
+                conn.read_line(&mut line).unwrap();
+                assert_eq!(line, "+OK\r\n");
+            }
+        });
+        let mut reads = 0;
+        while std::time::Instant::now() < until {
+            server.line("DEBUG TIER DEMOTE a");
+            let reply = server.line("GET a");
+            let fine = ["in0", "in1"].map(|s| Reply::Text(s.into()));
+            assert!(fine.contains(&reply), "{reply:?} after {reads} reads");
+            reads += 1;
+        }
+    });
 }

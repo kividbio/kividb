@@ -927,7 +927,7 @@ impl ShardMap {
 
     /// `key`'s value is needed: whether it is on disk, and then it is noted,
     /// to be read back (`promote`). Not a use of the key.
-    pub(super) fn want(&self, key: &[u8]) -> bool {
+    pub fn want(&self, key: &[u8]) -> bool {
         self.find_live(self.hash_of(key), key)
             .is_some_and(|s| matches!(s.entry().wanted(), ValueRef::OnDisk(_)))
     }

@@ -505,6 +505,21 @@ pub fn record_miss() {
     tl_bump!(TL_MISSES);
 }
 
+/// How many keys this thread's reads found, and did not.
+pub fn lookups_here() -> (u64, u64) {
+    (
+        TL_HITS.with(|mine| mine.0.load(Ordering::Relaxed)),
+        TL_MISSES.with(|mine| mine.0.load(Ordering::Relaxed)),
+    )
+}
+
+/// The counts of [`lookups_here`] as they were: what a command counted that
+/// is dropped, and run again.
+pub fn lookups_back_to((hits, misses): (u64, u64)) {
+    TL_HITS.with(|mine| mine.0.store(hits, Ordering::Relaxed));
+    TL_MISSES.with(|mine| mine.0.store(misses, Ordering::Relaxed));
+}
+
 /// One read of a key, as Redis's `lookupKeyRead` counts it: a hit when the
 /// key is there, whatever its type, a miss when it is not.
 #[inline(always)]

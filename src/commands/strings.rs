@@ -312,7 +312,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Looked up once; what follows asks this, not the map again. A
             // plain SET asks nothing of what is there: it is not looked up
             // before it is written over.
-            let existing = if want_get || condition != Condition::None {
+            // `NX` and `XX` ask only whether the key is there: a value on disk
+            // stays there.
+            let existing = if !want_get && matches!(condition, Condition::NX | Condition::XX) {
+                map.look(key).map(|(value, _)| value)
+            } else if want_get || condition != Condition::None {
                 map.get(key)
             } else {
                 None

@@ -446,6 +446,13 @@ fn sort_pattern_value(ctx: &Ctx, pat: &[u8], elem: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether `key`'s value is on disk and an index may want it under the name or
+/// in the database it is about to get: it is read back before anything
+/// changes, and the command runs again (`store::promote`).
+fn an_index_needs(ctx: &Ctx, db: usize, key: &[u8]) -> bool {
+    !ctx.index_store.none() && read_lock!(store::get_shard(&ctx.store[db], key)).want(key)
+}
+
 /// What `RENAME` took from one key, put under `dst` in the same database:
 /// the value, its time to live, and whether the key is kept out of eviction
 /// (`BLESS`), as in Redis; what `dst` had of them goes. A value on disk stays
@@ -1020,6 +1027,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 });
             }
 
+            if an_index_needs(ctx, db, &src) {
+                return Some(resp_null_bulk());
+            }
             // The number src's document has in each index, for dst's to
             // keep its place (`vector::renamed`).
             crate::vector::renaming(ctx.index_store, db, &src);
@@ -1062,6 +1072,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 }
             }
 
+            if an_index_needs(ctx, db, &src) {
+                return Some(resp_null_bulk());
+            }
             // Remove src, write dst; the number src's document has in each
             // index goes to dst's (`vector::renamed`).
             crate::vector::renaming(ctx.index_store, db, &src);
@@ -1291,6 +1304,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             {
                 return Some(resp_integer(0));
             }
+            if an_index_needs(ctx, src_db, &key) {
+                return Some(resp_null_bulk());
+            }
             let Some(taken) = write_lock!(src_shard).remove(&key) else {
                 return Some(resp_integer(0));
             };
@@ -1353,12 +1369,23 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let db1_ref = &ctx.store[db1];
             let db2_ref = &ctx.store[db2];
 
+            // With values on disk each pair stays locked until the databases'
+            // identities have changed places too: a read of one, which holds
+            // its shard, finds the two in step.
+            let tiered = store::promote::on();
+            let mut held = Vec::new();
             for (shard1, shard2) in db1_ref.iter().zip(db2_ref.iter()) {
                 let mut map1 = write_lock!(shard1);
                 let mut map2 = write_lock!(shard2);
                 std::mem::swap(&mut *map1, &mut *map2);
+                if tiered {
+                    held.push((map1, map2));
+                }
             }
-            store::promote::swap_identities(db1, db2);
+            if tiered {
+                store::promote::swap_identities(db1, db2);
+            }
+            drop(held);
 
             Some(resp_simple("OK"))
         }
@@ -1994,6 +2021,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 }
                 out
             };
+
+            // A value a pattern names is on disk: read back before anything is
+            // stored. This answer is not sent.
+            if store::promote::met() {
+                return Some(resp_null_bulk());
+            }
 
             // ── STORE → write result as List, return count ─────────────────────
             if let Some(ref dst) = store_dst {

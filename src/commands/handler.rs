@@ -176,7 +176,7 @@ fn replace_watch_end(ctx: &Ctx, watch: ReplaceWatch) {
         // Whether the key has another value now, and whether of another type.
         let replaced = {
             let map = crate::read_lock!(crate::store::get_shard(&ctx.store[db], key));
-            match map.get(key) {
+            match map.look(key).map(|(value, _)| value) {
                 Some(now) if !map.holds(key, &old) => {
                     Some(now.type_name() != old.value().type_name())
                 }
@@ -1110,11 +1110,13 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
         {
             break disk_error(&e);
         }
+        let lookups = crate::stats::lookups_here();
         let result = dispatch_command_handlers(ctx, name2)
             .unwrap_or_else(|| resp_error("ERR Unknown Redis command called from script"));
         if !(tiered && crate::store::promote::met()) {
             break result;
         }
+        crate::stats::lookups_back_to(lookups);
         if let Err(e) = crate::store::promote::promote_met(ctx.store) {
             break disk_error(&e);
         }
@@ -1757,7 +1759,7 @@ fn dispatched_again_after_waiting(
             if let Err(e) = crate::store::promote::promote_met(ctx.store) {
                 return disk_error(&e);
             }
-            reply = run_command(ctx, name, started);
+            reply = crate::store::promote::again(|| run_command(ctx, name, started));
             continue;
         }
         crate::command_gate::reopen_for_a_wait();
@@ -1794,6 +1796,7 @@ fn disk_error(e: &std::io::Error) -> Vec<u8> {
 #[cold]
 #[inline(never)]
 fn read_back_first(ctx: &Ctx, watch: &KeyspaceWatch) -> Vec<u8> {
+    crate::stats::lookups_back_to(watch.lookups);
     if watch.replacing.is_some() {
         crate::keyspace_events::replay(ctx.pubsub, crate::keyspace_events::release());
     }
@@ -2686,9 +2689,11 @@ fn gate_alone_or_walk(
 #[inline(never)]
 fn feed_monitors(ctx: &Ctx, name: &str) {
     // Nor when it is run again off its connection's thread: it was shown
-    // when it arrived (`deferred::run_elsewhere`).
+    // when it arrived (`deferred::run_elsewhere`). Nor once its values are
+    // read back from disk (`store::promote`).
     if !crate::commands::blocking::resuming(ctx)
         && !crate::deferred::running_elsewhere()
+        && !crate::store::promote::running_again()
         && !crate::commands::server::is_admin_command(name)
     {
         crate::monitor::feed(
@@ -2806,6 +2811,9 @@ struct KeyspaceWatch {
     replacing: Option<ReplaceWatch>,
     /// Values may be on disk: whether the command met one is asked after it.
     tiered: bool,
+    /// Then, what this thread's count of keys found and not found was before
+    /// the command: a run that is dropped is not counted.
+    lookups: (u64, u64),
 }
 
 impl KeyspaceWatch {
@@ -2835,9 +2843,11 @@ impl KeyspaceWatch {
             missed: Vec::new(),
             replacing: None,
             tiered: true,
+            lookups: (0, 0),
         });
         *watch = Some(KeyspaceWatch {
             tiered: true,
+            lookups: crate::stats::lookups_here(),
             ..begun
         });
         None
@@ -2870,6 +2880,7 @@ impl KeyspaceWatch {
                 missed,
                 replacing: None,
                 tiered: false,
+                lookups: (0, 0),
             });
         }
         let absent = if flags() & crate::keyspace_events::KS_NEW != 0 {
@@ -2893,6 +2904,7 @@ impl KeyspaceWatch {
             missed: Vec::new(),
             replacing,
             tiered: false,
+            lookups: (0, 0),
         })
     }
 
@@ -2904,6 +2916,7 @@ impl KeyspaceWatch {
             missed,
             replacing,
             tiered: _,
+            lookups: _,
         } = self;
         if let Some(watch) = replacing {
             replace_watch_end(ctx, watch);

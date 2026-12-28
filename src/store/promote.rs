@@ -85,8 +85,10 @@ pub fn met() -> bool {
 /// That a command changes nothing before it meets a value on disk holds for
 /// one that names a key: the first look at it tells. It does not for one that
 /// names several, which may have popped from the first by the time it looks
-/// at the second; so those have all they name read back before they start.
-/// All but the commands that need no value of the keys they name.
+/// at the second; nor for one that blocks, which waits when it finds nothing
+/// to serve, and holds its place among those that wait. So those have all they
+/// name read back before they start. All but the commands that need no value
+/// of the keys they name.
 pub fn needed_first(store: &Store, db: usize, name: &str, cmd: &[&[u8]]) -> bool {
     // What was met by a look nobody asked about, as a sweep's on this thread.
     MET.with_borrow_mut(Vec::clear);
@@ -108,7 +110,23 @@ pub fn needed_first(store: &Store, db: usize, name: &str, cmd: &[&[u8]]) -> bool
         return false;
     }
     let positions = crate::keyspec::key_positions(name, cmd);
-    if positions.iter().nth(1).is_none() {
+    let blocks = matches!(
+        name,
+        "BLPOP"
+            | "BRPOP"
+            | "BLMPOP"
+            | "BZPOPMIN"
+            | "BZPOPMAX"
+            | "BZMPOP"
+            | "BLMOVE"
+            | "BLMOVEM"
+            | "BRPOPLPUSH"
+            | "BZMOVE"
+            | "XREAD"
+            | "XREADGROUP"
+            | "TS.READ"
+    );
+    if positions.iter().nth(1).is_none() && !blocks {
         return false;
     }
     let Some(db) = store.get(db) else {
@@ -119,6 +137,29 @@ pub fn needed_first(store: &Store, db: usize, name: &str, cmd: &[&[u8]]) -> bool
         any |= crate::read_lock!(get_shard(db, cmd[pos])).want(cmd[pos]);
     }
     any
+}
+
+thread_local! {
+    static AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run a command again, its values read back.
+pub fn again<T>(run: impl FnOnce() -> T) -> T {
+    // Set again should `run` unwind.
+    struct Was(bool);
+    impl Drop for Was {
+        fn drop(&mut self) {
+            AGAIN.set(self.0);
+        }
+    }
+    let _was = Was(AGAIN.replace(true));
+    run()
+}
+
+/// Whether the command this thread runs is run again: it was shown to
+/// `MONITOR` when it came.
+pub fn running_again() -> bool {
+    AGAIN.get()
 }
 
 /// Values read back since the server started.
