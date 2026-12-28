@@ -98,6 +98,23 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
             }
             resp_integer(went)
         }
+        // How long a read takes from now on.
+        Some(b"SLOW") if ctx.cmd.len() == 4 => {
+            if let Some(store) = crate::tier::store() {
+                store.read_in(atoi(ctx.cmd[3]).max(0) as u64);
+            }
+            resp_simple("OK")
+        }
+        // How many of the reads to come fail.
+        Some(b"FAIL") if ctx.cmd.len() == 4 => {
+            if let Some(store) = crate::tier::store() {
+                store.fail(atoi(ctx.cmd[3]).max(0) as u64);
+            }
+            resp_simple("OK")
+        }
+        Some(b"READS") => {
+            resp_integer(crate::tier::store().map_or(0, |store| store.reads() as i64))
+        }
         Some(b"PROMOTED") => resp_integer(crate::store::promote::promoted() as i64),
         Some(b"RECORDS") => {
             resp_integer(crate::tier::store().map_or(0, |store| store.stats().records as i64))

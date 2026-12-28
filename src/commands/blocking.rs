@@ -87,6 +87,9 @@ pub struct BlockingWait {
     /// `BlockingCtl::freeing` by `BlockingSlot::take_parked`).
     /// Boxed: rare, and the wait is kept small.
     offload: Option<Box<crate::deferred::Offload>>,
+    /// Nor this: values the command needs, being read back from disk
+    /// ([`hold_for_disk`]). It is dispatched again once they are there.
+    disk: Option<Box<crate::store::promote::Reads>>,
 }
 
 /// Command state captured at park time and handed back verbatim on resume,
@@ -426,6 +429,10 @@ pub struct BlockingCtl {
     pub resume: Option<Delivery>,
     /// State the handler stashed at park time, returned to it on resume.
     pub state: Option<BlockState>,
+    /// The command that waited for values on disk, by its number on this
+    /// connection ([`BlockingSlot::runs_again`]): it was shown to `MONITOR`
+    /// when it came.
+    pub again: u64,
     /// Set with `resume` when the client of the command being resumed went
     /// while it waited: see [`client_gone`]. Only read on a resume.
     pub gone: bool,
@@ -785,6 +792,13 @@ impl BlockingSlot {
         self.ctl.tag_turns = Some(turns);
     }
 
+    /// The next dispatch is the command just sent back, the connection's
+    /// `nth`, run again with its values read back from disk
+    /// ([`hold_for_disk`]).
+    pub fn runs_again(&mut self, nth: u64) {
+        self.ctl.again = nth;
+    }
+
     /// Clear the resume flag after the guard has fired.
     pub fn clear_resume(&mut self) {
         self.in_resume = false;
@@ -812,6 +826,14 @@ impl BlockingSlot {
             self.looked.extend(ticket.take_looked());
         }
         self.pending = Some((None, state, true));
+    }
+
+    /// The command just sent back does not run again: it is answered an error.
+    /// If it was a resume, the place in line it holds goes, and passes the
+    /// turn on.
+    pub fn make_over(&mut self) {
+        self.pending = None;
+        self.resume_over();
     }
 
     /// The client went before the dispatch that resumes its command, which a
@@ -887,6 +909,7 @@ pub fn park_with_state(
                 #[cfg(feature = "lua")]
                 tags: None,
                 offload: None,
+                disk: None,
             });
             ParkOutcome::Parked
         }
@@ -918,6 +941,7 @@ pub fn hold_for_pause(ctx: &mut crate::commands::ctx::Ctx) -> Vec<u8> {
             #[cfg(feature = "lua")]
             tags: None,
             offload: None,
+            disk: None,
         });
     }
     crate::pause::HELD_IN_GATE.to_vec()
@@ -944,8 +968,38 @@ pub fn hold_for_tags(ctx: &mut crate::commands::ctx::Ctx, busy: crate::tag_locks
             held_by_pause: false,
             tags: Some(busy),
             offload: None,
+            disk: None,
         });
     }
+}
+
+/// The reply of a client's command that needs values that are on disk, and
+/// has changed nothing (`store::promote`): it does not run now. Its
+/// connection waits for them, asleep, while its thread serves others, and
+/// dispatches it again, as one that found a script on its hash tags
+/// ([`hold_for_tags`]). `None` for a dispatch that cannot park, or whose
+/// client has gone: it only leaves the line it stood in.
+#[cold]
+pub fn hold_for_disk(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
+    if client_gone(ctx) {
+        return None;
+    }
+    let slot = ctx.blocking.as_mut().filter(|slot| slot.awaitable)?;
+    // Over a wait the dropped run may have parked with.
+    slot.parked = Some(BlockingWait {
+        rxs: Vec::new(),
+        timeout: None,
+        state: None,
+        role_epoch: 0,
+        held_by_pause: false,
+        #[cfg(feature = "lua")]
+        tags: None,
+        offload: None,
+        disk: Some(Box::new(
+            crate::store::promote::begin(ctx.store).for_command(ctx.cmd[0]),
+        )),
+    });
+    Some(crate::pause::HELD_IN_GATE.to_vec())
 }
 
 thread_local! {
@@ -1273,7 +1327,13 @@ impl BlockingWait {
             #[cfg(feature = "lua")]
             tags: None,
             offload: Some(Box::new(offload)),
+            disk: None,
         }
+    }
+
+    /// The values a command needs, being read back ([`hold_for_disk`]).
+    pub fn take_disk(&mut self) -> Option<crate::store::promote::Reads> {
+        self.disk.take().map(|disk| *disk)
     }
 
     /// The work the command left for its connection ([`Self::offload`]).
@@ -1452,6 +1512,7 @@ mod tests {
                 #[cfg(feature = "lua")]
                 tags: None,
                 offload: None,
+                disk: None,
             }
             .wait(),
         )

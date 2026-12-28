@@ -555,7 +555,7 @@ XADD a 1-1 f v | XIDMPRECORD a p1 r1 1-1
 SET a hello | EVAL return(redis.call('GET',KEYS[1])) 1 a
 SET a hello | EVAL return(redis.call('GET','a')) 0
 SET a 1 ; SADD b x | EVAL redis.call('INCR',KEYS[1]);return(redis.call('SCARD',KEYS[2])) 2 a b
-SET a hello | EVAL return(redis.call('DEL',KEYS[1])) 1 a | no
+SET a hello | EVAL return(redis.call('DEL',KEYS[1])) 1 a |
 ";
 
 /// The commands that are not in [`CASES`], and why: a name, or the start of

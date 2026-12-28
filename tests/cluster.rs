@@ -16148,6 +16148,150 @@ fn slot_migration_refuses_what_it_cannot_do() {
     assert_eq!(nodes[0].cluster_info("cluster_state"), "ok");
 }
 
+/// `ASKING` holds for the command after it, though that one waits for its value
+/// on disk and is dispatched again.
+#[test]
+#[cfg(debug_assertions)]
+fn asking_lasts_until_a_value_is_back_from_disk() {
+    let (nodes, _) = form_cluster(3);
+    let (mut s, mut d) = (nodes[0].conn(), nodes[1].conn());
+    let (src, dst) = (nodes[0].id(), nodes[1].id());
+    let key = key_in(0..=100, "k");
+    let slot = slot_of(&key).to_string();
+    let importing = d.cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &src]);
+    assert!(importing.is_ok(), "{importing:?}");
+    let migrating = s.cmd(&["CLUSTER", "SETSLOT", &slot, "MIGRATING", &dst]);
+    assert!(migrating.is_ok(), "{migrating:?}");
+    assert!(d.cmd(&["ASKING"]).is_ok());
+    assert!(d.cmd(&["SET", &key, "v"]).is_ok());
+    let on_disk = |d: &mut Conn| {
+        assert_eq!(d.cmd(&["DEBUG", "TIER", "DEMOTE", &key]).int(), 1);
+        assert!(d.cmd(&["ASKING"]).is_ok());
+    };
+    on_disk(&mut d);
+    assert_eq!(d.cmd(&["GET", &key]).text(), "v");
+    on_disk(&mut d);
+    assert_eq!(d.cmd(&["APPEND", &key, "!"]).int(), 2);
+    on_disk(&mut d);
+    assert!(d.cmd(&["MULTI"]).is_ok());
+    d.cmd(&["GET", &key]);
+    assert_eq!(d.cmd(&["EXEC"]).array()[0].text(), "v!");
+    // For that one command only, answered or not.
+    let moved_now = |d: &mut Conn| {
+        let moved = d.cmd(&["GET", &key]);
+        assert!(
+            moved.err().is_some_and(|e| e.starts_with("MOVED")),
+            "{moved:?}"
+        );
+    };
+    moved_now(&mut d);
+    for command in [
+        vec!["GET", &key],
+        #[cfg(feature = "lua")]
+        vec!["EVAL", "return redis.call('GET',KEYS[1])", "1", &key],
+        #[cfg(not(feature = "lua"))]
+        vec!["GETRANGE", &key, "0", "-1"],
+    ] {
+        assert!(d.cmd(&["DEBUG", "TIER", "FAIL", "1"]).is_ok());
+        on_disk(&mut d);
+        let failed = d.cmd(&command);
+        assert!(
+            failed.err().is_some_and(|e| e.starts_with("IOERR")),
+            "{failed:?}"
+        );
+        moved_now(&mut d);
+        assert!(d.cmd(&["ASKING"]).is_ok());
+        assert_eq!(d.cmd(&command).text(), "v!");
+    }
+}
+
+/// Writes that reach the destination of an import while the values of their
+/// keys are on its disk: each waits there for its value, and is applied once,
+/// there and on the destination's replica.
+#[test]
+#[cfg(debug_assertions)]
+fn an_import_applies_writes_to_values_on_disk() {
+    let src = Node::start_with_env(&[], &[("KIVIDB_TEST_HANDOFF_DELAY_MS", "10000")]);
+    let (nodes, _) = form_cluster_of(vec![src, Node::start(&[]), Node::start(&[])]);
+    let replica = add_replica_with(&nodes, &nodes[1], &[], &[]);
+    let (mut s, mut d, mut r) = (nodes[0].conn(), nodes[1].conn(), replica.conn());
+    let tag = key_in(0..=100, "t");
+    let on = |line: &str| -> Vec<String> {
+        let words = line.split(' ');
+        words
+            .map(|w| w.replace('@', &format!("{{{tag}}}")))
+            .collect()
+    };
+    let run = |conn: &mut Conn, line: &str| {
+        let words = on(line);
+        conn.cmd(&words.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let made = [
+        "SET @s hello",
+        "RPUSH @l 1 2 3",
+        "RPUSH @m 4",
+        "SADD @from x y",
+        "SADD @to z",
+        "HSET @plain f v",
+        "SET @gone 1",
+    ];
+    for line in made {
+        let reply = run(&mut s, line);
+        assert!(!matches!(reply, Resp::Error(_)), "{line}: {reply:?}");
+    }
+    let index = "FT.CREATE idx ON HASH PREFIX 1 @doc SCHEMA f TAG";
+    let reply = run(&mut d, index);
+    assert!(reply.is_ok(), "{reply:?}");
+    let task_id = d
+        .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "100"])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_until("the keys to be there", Duration::from_secs(30), || {
+        nodes[1].conn().cmd(&["DBSIZE"]).int() == made.len() as i64
+    });
+    let went = run(&mut d, "DEBUG TIER DEMOTE @s @l @m @from @to @plain @gone");
+    assert_eq!(went.int(), made.len() as i64);
+    assert!(d.cmd(&["DEBUG", "TIER", "SLOW", "50"]).is_ok());
+
+    let writes = [
+        "APPEND @s !",
+        "LMOVE @l @m LEFT RIGHT",
+        "LPOP @l",
+        "SMOVE @from @to x",
+        "RENAME @plain @doc1",
+        "DEL @gone",
+        "RPUSH @l 9",
+    ];
+    for line in writes {
+        let reply = run(&mut s, line);
+        assert!(!matches!(reply, Resp::Error(_)), "{line}: {reply:?}");
+    }
+    wait_import_completed(&nodes[1], &task_id);
+
+    let sorted = |reply: Resp| {
+        let mut items: Vec<String> = reply.array().iter().map(Resp::text).collect();
+        items.sort();
+        items.join(" ")
+    };
+    assert_eq!(run(&mut d, "GET @s").text(), "hello!");
+    assert_eq!(sorted(run(&mut d, "LRANGE @l 0 -1")), "3 9");
+    assert_eq!(sorted(run(&mut d, "LRANGE @m 0 -1")), "1 4");
+    assert_eq!(sorted(run(&mut d, "SMEMBERS @from")), "y");
+    assert_eq!(sorted(run(&mut d, "SMEMBERS @to")), "x z");
+    assert_eq!(run(&mut d, "HGET @doc1 f").text(), "v");
+    assert_eq!(run(&mut d, "EXISTS @plain @gone").int(), 0);
+    assert!(d.cmd(&["DEBUG", "TIER", "PROMOTED"]).int() >= 5);
+    let digest = "DEBUG DIGEST-VALUE @s @l @m @from @to @doc1 @plain @gone";
+    let there = format!("{:?}", run(&mut d, digest));
+    wait_until(
+        "the replica to have the same",
+        Duration::from_secs(20),
+        || format!("{:?}", run(&mut r, digest)) == there,
+    );
+    // Sent on once: not also when it was sent back to wait for its value.
+    assert_eq!(calls_of(&replica, "rename"), 1);
+}
+
 /// Redis's reply to an atomic slot migration of a slot in a legacy one.
 const NOT_STABLE: &str = "all slot states must be STABLE to start a slot migration task.";
 

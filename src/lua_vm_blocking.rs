@@ -926,10 +926,30 @@ pub(crate) async fn run_lua_vm_blocking(
     env: &ClientExecEnv,
     aof_enabled: bool,
     client_resp: u8,
-    waited: &mut Option<std::sync::Arc<crate::tag_locks::ExecWaits>>,
+    waited: &mut Option<ScriptWait>,
 ) -> (Vec<u8>, u64) {
     let key = script_key(cmd);
     let sel = *selected_db;
+    match waited {
+        // It is not to wait for the disk twice: a value that has gone there
+        // since is read as it runs.
+        Some(ScriptWait::Read(Err(e))) => {
+            let reply = crate::commands::handler::not_read(&env.client_registry, env.client_id, e);
+            *waited = None;
+            return (reply, 0);
+        }
+        Some(_) => {}
+        None => {
+            if crate::store::promote::on() && needs_the_disk(cmd, sel, env) {
+                *waited = Some(ScriptWait::Disk(crate::store::promote::begin(&env.store)));
+                return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), 0);
+            }
+        }
+    }
+    let beside = match waited {
+        Some(ScriptWait::Beside(waits)) => Some(waits.clone()),
+        _ => None,
+    };
     // `ASKING` is used up by the dispatch that routes the command: one sent
     // back is given it again, as a command sent back to wait out a handoff
     // is (`handler::checked_in_gate`).
@@ -941,7 +961,7 @@ pub(crate) async fn run_lua_vm_blocking(
         aof_enabled,
         client_resp,
         key,
-        waited.clone(),
+        beside.clone(),
     )
     .await;
     if waits_for_scripts_beside(&resp) {
@@ -949,9 +969,10 @@ pub(crate) async fn run_lua_vm_blocking(
             env.client_registry
                 .update(env.client_id, |info| info.asking = true);
         }
-        let waits = waited.get_or_insert_with(crate::tag_locks::alone_waits);
+        let waits = beside.unwrap_or_else(crate::tag_locks::alone_waits);
         waits.rearm();
         waits.note_counted(counted);
+        *waited = Some(ScriptWait::Beside(waits));
         *selected_db = sel;
         return (resp, 0);
     }
@@ -959,6 +980,45 @@ pub(crate) async fn run_lua_vm_blocking(
     // go on.
     *waited = None;
     (resp, elapsed_us)
+}
+
+/// What a script sent back waits for ([`waits_for_scripts_beside`]), and what
+/// it waited for, for its dispatch again.
+#[cfg(feature = "lua")]
+pub(crate) enum ScriptWait {
+    /// The scripts running beside others, for one that runs alone.
+    Beside(std::sync::Arc<crate::tag_locks::ExecWaits>),
+    /// The values on disk of the keys it declares. A script has no
+    /// connection to wait once it runs, and may hold a worker thread.
+    Disk(crate::store::promote::Reads),
+    /// They are back, or could not be read.
+    Read(std::io::Result<()>),
+}
+
+#[cfg(feature = "lua")]
+impl ScriptWait {
+    /// It holds no script back meanwhile (`tag_locks::ExecWaits::release`).
+    pub(crate) fn release(&self) {
+        if let ScriptWait::Beside(waits) = self {
+            waits.release();
+        }
+    }
+}
+
+/// Whether the keys a script declares have values on disk, noted for
+/// `store::promote::begin`.
+#[cfg(feature = "lua")]
+#[cold]
+fn needs_the_disk(cmd: &[&[u8]], db: usize, env: &ClientExecEnv) -> bool {
+    let name = String::from_utf8_lossy(cmd[0]).to_ascii_uppercase();
+    // One its user may not run is refused when it is dispatched, and has
+    // nothing read for it.
+    let refused = env
+        .acl_store
+        .read()
+        .get(&*env.authenticated_user)
+        .is_some_and(|user| crate::acl::check_permission(user, &name, cmd).is_err());
+    !refused && crate::store::promote::needed_first(&env.store, db, &name, cmd)
 }
 
 /// `INFO` counts of a script made by [`run_script`], once for the script

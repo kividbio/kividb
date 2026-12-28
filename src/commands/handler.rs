@@ -1760,8 +1760,11 @@ fn dispatched_again_after_waiting(
 ) -> Vec<u8> {
     while sent_back_to_wait(&reply) {
         if reply == READ_BACK_FIRST {
+            if let Some(held) = crate::commands::blocking::hold_for_disk(ctx) {
+                return held;
+            }
             if let Err(e) = crate::store::promote::promote_met(ctx.store) {
-                return disk_error(&e);
+                return not_read(ctx.client_registry, ctx.client_id, &e);
             }
             reply = crate::store::promote::again(|| run_command(ctx, name, started));
             continue;
@@ -1787,11 +1790,25 @@ fn dispatched_again_after_waiting(
 /// The answer to a command whose value could not be read from disk. Never a
 /// nil: the key is there.
 #[cold]
-fn disk_error(e: &std::io::Error) -> Vec<u8> {
+pub(crate) fn disk_error(e: &std::io::Error) -> Vec<u8> {
     if e.kind() == std::io::ErrorKind::WouldBlock {
         return resp_error("TIERBUSY the disk did not take the read in time");
     }
     resp_error(&format!("IOERR a value could not be read from disk: {e}"))
+}
+
+/// [`disk_error`] for a client's command, which ends with it: the `ASKING` before
+/// it, given back for a dispatch that is not to come, is used up.
+#[cold]
+pub(crate) fn not_read(
+    registry: &crate::client_registry::ClientRegistry,
+    client_id: u64,
+    e: &std::io::Error,
+) -> Vec<u8> {
+    if registry.get_asking(client_id) {
+        registry.update(client_id, |info| info.asking = false);
+    }
+    disk_error(e)
 }
 
 /// The command asked for values on disk: nothing it began outlives it. The
@@ -1806,6 +1823,28 @@ fn read_back_first(ctx: &Ctx, watch: &KeyspaceWatch) -> Vec<u8> {
         crate::keyspace_events::replay(ctx.pubsub, crate::keyspace_events::release());
     }
     READ_BACK_FIRST.to_vec()
+}
+
+/// `first`, the answer of a command that is to run again once its values are
+/// back, with what this dispatch used up given back to the next, as
+/// [`checked_in_gate`] does: `ASKING`, and a script's leave to run beside
+/// others.
+#[cold]
+#[inline(never)]
+fn given_back(
+    ctx: &Ctx,
+    first: Vec<u8>,
+    routed: &crate::cluster::routing::Routed,
+    beside_others: bool,
+) -> Vec<u8> {
+    if routed.asking() {
+        ctx.client_registry
+            .update(ctx.client_id, |info| info.asking = true);
+    }
+    if beside_others {
+        crate::tag_locks::allow_next_script();
+    }
+    first
 }
 
 /// Over `maxmemory`: room made for the command, by eviction in the order of
@@ -2513,7 +2552,7 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
         } else if let Some(first) =
             KeyspaceWatch::begin_tiered(ctx, name, writes_operation, &mut keyspace_watch)
         {
-            return first;
+            return given_back(ctx, first, &routed, beside_others);
         }
     }
 
@@ -2574,7 +2613,8 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
 
     if let Some(watch) = keyspace_watch {
         if watch.tiered && crate::store::promote::met() {
-            return read_back_first(ctx, &watch);
+            let first = read_back_first(ctx, &watch);
+            return given_back(ctx, first, &routed, beside_others);
         }
         watch.end(ctx);
     }
@@ -2697,6 +2737,7 @@ fn feed_monitors(ctx: &Ctx, name: &str) {
     if !crate::commands::blocking::resuming(ctx)
         && !crate::deferred::running_elsewhere()
         && !crate::store::promote::running_again()
+        && !waited_for_disk(ctx)
         && !crate::commands::server::is_admin_command(name)
     {
         crate::monitor::feed(
@@ -2706,6 +2747,17 @@ fn feed_monitors(ctx: &Ctx, name: &str) {
             ctx.peer_addr,
         );
     }
+}
+
+/// Whether the connection's command is the one that waited for its values on
+/// disk (`BlockingSlot::runs_again`).
+fn waited_for_disk(ctx: &Ctx) -> bool {
+    let again = ctx.blocking.as_ref().map_or(0, |slot| slot.again);
+    again != 0
+        && ctx
+            .client_registry
+            .activity(ctx.client_id)
+            .is_some_and(|activity| activity.commands_run() == again)
 }
 
 /// With scripts locked by hash tag (`tag_locks`), for a client's command:
@@ -2838,7 +2890,10 @@ impl KeyspaceWatch {
         writes_operation: bool,
         watch: &mut Option<KeyspaceWatch>,
     ) -> Option<Vec<u8>> {
-        if crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name, &ctx.cmd) {
+        if crate::commands::blocking::client_gone(ctx) {
+            // It only leaves the line it stood in: nothing is read for it.
+            crate::store::promote::forget_met();
+        } else if crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name, &ctx.cmd) {
             return Some(READ_BACK_FIRST.to_vec());
         }
         let begun = Self::begin(ctx, name, writes_operation).unwrap_or(KeyspaceWatch {

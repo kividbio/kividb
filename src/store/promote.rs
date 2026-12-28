@@ -12,12 +12,16 @@
 //! that is read back, whatever key and database a command reached it by.
 
 use super::on_disk::OnDisk;
-use super::{EntryRef, Kind, Store, get_shard};
-use crate::tier::{Expect, Record, SegmentStore as _};
+use super::{EntryRef, Kind, Store, Taken, get_shard};
+use crate::tier::{Buf, Completion, Expect, Record, SegmentStore as _};
 use crate::types::KiviDBValue;
+use parking_lot::Mutex;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 thread_local! {
     static MET: RefCell<Vec<EntryRef>> = const { RefCell::new(Vec::new()) };
@@ -79,6 +83,12 @@ pub fn met() -> bool {
     MET.with_borrow(|met| !met.is_empty())
 }
 
+/// What a look nobody asked about met on this thread, as a sweep's, is not the
+/// next command's.
+pub fn forget_met() {
+    MET.with_borrow_mut(Vec::clear);
+}
+
 /// Before the command `name` runs, with its gates held: whether it is to have
 /// values read back first, noted as [`met`] ones are.
 ///
@@ -86,31 +96,17 @@ pub fn met() -> bool {
 /// one that names a key: the first look at it tells. It does not for one that
 /// names several, which may have popped from the first by the time it looks
 /// at the second; nor for one that blocks, which waits when it finds nothing
-/// to serve, and holds its place among those that wait. So those have all they
+/// to serve, and holds its place among those that wait; nor for a script,
+/// which has no connection to wait once it runs. So those have all they
 /// name read back before they start. All but the commands that need no value
 /// of the keys they name.
 pub fn needed_first(store: &Store, db: usize, name: &str, cmd: &[&[u8]]) -> bool {
-    // What was met by a look nobody asked about, as a sweep's on this thread.
-    MET.with_borrow_mut(Vec::clear);
-    if cmd.len() < 3
-        || matches!(
-            name,
-            "DEL"
-                | "UNLINK"
-                | "EXISTS"
-                | "TOUCH"
-                | "WATCH"
-                | "RENAME"
-                | "RENAMENX"
-                | "MSET"
-                | "MSETNX"
-                | "MSETEX"
-        )
-    {
+    forget_met();
+    if cmd.len() < 3 || needs_no_value(name) {
         return false;
     }
     let positions = crate::keyspec::key_positions(name, cmd);
-    let blocks = matches!(
+    let all_first = matches!(
         name,
         "BLPOP"
             | "BRPOP"
@@ -125,16 +121,114 @@ pub fn needed_first(store: &Store, db: usize, name: &str, cmd: &[&[u8]]) -> bool
             | "XREAD"
             | "XREADGROUP"
             | "TS.READ"
+            | "EVAL"
+            | "EVALSHA"
+            | "EVAL_RO"
+            | "EVALSHA_RO"
+            | "FCALL"
+            | "FCALL_RO"
     );
-    if positions.iter().nth(1).is_none() && !blocks {
+    if positions.iter().nth(1).is_none() && !all_first {
         return false;
     }
+    want_all(store, db, cmd, &positions)
+}
+
+/// Whether the command needs no value of the keys it names, though it may
+/// name several.
+fn needs_no_value(name: &str) -> bool {
+    matches!(
+        name,
+        "DEL"
+            | "UNLINK"
+            | "EXISTS"
+            | "TOUCH"
+            | "WATCH"
+            | "RENAME"
+            | "RENAMENX"
+            | "MSET"
+            | "MSETNX"
+            | "MSETEX"
+    )
+}
+
+/// Whether the command gives its key a value whatever it had, and does not
+/// ask what that was.
+fn writes_whole(name: &str, cmd: &[&[u8]]) -> bool {
+    match name {
+        "SETEX" | "PSETEX" => true,
+        // `GET`, and the conditions on the value (`IFEQ` and those like it).
+        "SET" => !cmd.iter().skip(3).any(|option| {
+            option.eq_ignore_ascii_case(b"GET")
+                || option
+                    .get(..2)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(b"IF"))
+        }),
+        _ => false,
+    }
+}
+
+/// Note the values on disk of the keys at `positions`: whether there are any.
+fn want_all(store: &Store, db: usize, cmd: &[&[u8]], positions: &crate::keyspec::Keys) -> bool {
     let Some(db) = store.get(db) else {
         return false;
     };
     let mut any = false;
     for pos in positions.iter() {
         any |= crate::read_lock!(get_shard(db, cmd[pos])).want(cmd[pos]);
+    }
+    any
+}
+
+/// Before an `EXEC` runs, holding nothing yet: whether the commands queued
+/// name keys whose values are on disk, noted as [`met`] ones are. The
+/// transaction runs alone, so what it waits for, everybody does: its
+/// connection has them read back before it starts. A value that goes to disk
+/// after that is read as it runs.
+#[cold]
+pub fn needed_by_transaction(store: &Store, mut db: usize, queue: &[Vec<Vec<u8>>]) -> bool {
+    forget_met();
+    let mut any = false;
+    // The keys that will have been renamed by then: to what, and from what.
+    let mut renamed: Vec<(usize, &[u8], &[u8])> = Vec::new();
+    let named_now = |renamed: &[(usize, &[u8], &[u8])], db: usize, key: &[u8]| {
+        let from = renamed
+            .iter()
+            .rev()
+            .find(|(at, to, _)| *at == db && *to == key);
+        from.map(|(_, _, from)| from.to_vec())
+    };
+    for queued in queue {
+        let cmd: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
+        let Some(name) = cmd.first() else { continue };
+        let name = String::from_utf8_lossy(name).to_ascii_uppercase();
+        if name == "SELECT" {
+            // One it refuses changes nothing.
+            if let Some(to) = cmd
+                .get(1)
+                .and_then(|to| std::str::from_utf8(to).ok()?.parse::<usize>().ok())
+                .filter(|to| *to < store.len())
+            {
+                db = to;
+            }
+        } else if matches!(name.as_str(), "RENAME" | "RENAMENX") && cmd.len() == 3 {
+            let from = renamed
+                .iter()
+                .rev()
+                .find(|(at, to, _)| *at == db && *to == cmd[1]);
+            let from = from.map_or(cmd[1], |(_, _, from)| *from);
+            renamed.push((db, cmd[2], from));
+        } else if !needs_no_value(&name) && !writes_whole(&name, &cmd) {
+            let positions = crate::keyspec::key_positions(&name, &cmd);
+            any |= want_all(store, db, &cmd, &positions);
+            for pos in positions.iter() {
+                if let Some(from) = named_now(&renamed, db, cmd[pos])
+                    && let Some(db) = store.get(db)
+                {
+                    any |= crate::read_lock!(get_shard(db, &from)).want(&from);
+                }
+            }
+        }
     }
     any
 }
@@ -171,51 +265,232 @@ pub fn promoted() -> u64 {
 /// deleted meanwhile is left as it is. An error is one read's: the keys whose
 /// values were read before it have them.
 ///
-/// Called with no shard locked. Waits for the disk on this thread.
+/// Called with no shard locked. Waits for the disk on this thread: for a
+/// command with no connection to wait (a script's, the replica's applier, a
+/// transaction's whose value went to disk after [`needed_by_transaction`]).
+/// Any other's are [`begin`]'s.
 pub fn promote_met(store: &Store) -> std::io::Result<()> {
-    let met = MET.take();
-    for held in met {
-        promote(store, held)?;
+    for held in MET.take() {
+        if let Ok(read) = Read::begin(store, held) {
+            let payload = read.payload.wait();
+            install(store, read.held, read.db, payload).0?;
+        }
     }
     Ok(())
 }
 
-fn promote(store: &Store, held: EntryRef) -> std::io::Result<()> {
-    let Some(at) = held.disk() else {
-        return Ok(());
-    };
-    let key: Box<[u8]> = held.key().into();
-    let tier = crate::tier::store().expect("a value on disk, and no store");
-    // Pinned with its shard locked: the record is there for as long as the
-    // entry is its key's.
-    let found = (0..store.len()).find_map(|db| {
-        let map = crate::read_lock!(get_shard(&store[db], &key));
-        map.holds(&key, &held).then(|| {
-            let (key_hash, db_identity) = at
-                .record_of
-                .unwrap_or_else(|| (tier.record_hash(&key), identity_of(db)));
-            let expect = Expect {
-                key_hash,
-                db: db_identity,
-                len: at.len,
-            };
-            (db, tier.pin(at.extent, expect))
+/// A value being read back.
+struct Read {
+    held: EntryRef,
+    db: usize,
+    payload: Completion<Buf>,
+}
+
+impl Read {
+    /// Begin to read the value of `held`; or `held` back, if its key has another
+    /// by now.
+    fn begin(store: &Store, held: EntryRef) -> Result<Read, EntryRef> {
+        let Some(at) = held.disk() else {
+            return Err(held);
+        };
+        let key = held.key();
+        let tier = crate::tier::store().expect("a value on disk, and no store");
+        // Pinned with its shard locked: the record is there for as long as the
+        // entry is its key's.
+        let found = (0..store.len()).find_map(|db| {
+            let map = crate::read_lock!(get_shard(&store[db], key));
+            map.holds(key, &held).then(|| {
+                let (key_hash, db_identity) = at
+                    .record_of
+                    .unwrap_or_else(|| (tier.record_hash(key), identity_of(db)));
+                let expect = Expect {
+                    key_hash,
+                    db: db_identity,
+                    len: at.len,
+                };
+                (db, tier.pin(at.extent, expect))
+            })
+        });
+        let Some((db, pinned)) = found else {
+            return Err(held);
+        };
+        let payload = tier.read(pinned, Instant::now() + READ_TIMEOUT);
+        Ok(Read { held, db, payload })
+    }
+}
+
+/// Give a key its value back, if it still has the entry that was read for. How
+/// that ended for the commands that wait for it: a read that failed is no error
+/// if the key has another value by now, which is theirs. And the old entry, or
+/// the hold on one that is no longer its key's: to be let go of with no shard
+/// locked.
+fn install(
+    store: &Store,
+    held: EntryRef,
+    db: usize,
+    payload: std::io::Result<Buf>,
+) -> (std::io::Result<()>, Result<Taken, EntryRef>) {
+    let value = payload.and_then(|payload| {
+        crate::snapshot::value_of_record(&payload).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "a record that is no value")
         })
     });
-    let Some((db, pinned)) = found else {
-        return Ok(());
-    };
-    let payload = tier.read_now(pinned, Instant::now() + READ_TIMEOUT)?;
-    let value = crate::snapshot::value_of_record(&payload).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "a record that is no value")
-    })?;
-    let done = crate::write_lock!(get_shard(&store[db], &key)).promote(held, value);
-    // The old entry, or the hold on one that is no longer its key's: let go
-    // of with the shard unlocked.
-    if done.is_ok() {
-        PROMOTED.fetch_add(1, Ordering::Relaxed);
+    let key: Box<[u8]> = held.key().into();
+    match value {
+        Ok(value) => {
+            let done = crate::write_lock!(get_shard(&store[db], &key)).promote(held, value);
+            if done.is_ok() {
+                PROMOTED.fetch_add(1, Ordering::Relaxed);
+            }
+            (Ok(()), done)
+        }
+        Err(e) => {
+            let there = store
+                .iter()
+                .any(|db| crate::read_lock!(get_shard(db, &key)).holds(&key, &held));
+            (if there { Err(e) } else { Ok(()) }, Err(held))
+        }
     }
-    Ok(())
+}
+
+/// How a read ended, for each connection that waits for it.
+type Outcome = Result<(), Arc<std::io::Error>>;
+
+/// The entries whose values are being read for connections, by where they are
+/// (each is held until its value is installed), and the connections that wait.
+static READING: Mutex<BTreeMap<usize, Vec<oneshot::Sender<Outcome>>>> = Mutex::new(BTreeMap::new());
+
+/// Takes an entry out of [`READING`] when its read is over, however it ended,
+/// and tells those that wait for it.
+struct Reading {
+    at: usize,
+    outcome: Outcome,
+}
+
+impl Reading {
+    fn new(at: usize) -> Self {
+        Reading {
+            at,
+            // Of a read that was dropped before its end: never "run again",
+            // which could go on for good.
+            outcome: Err(Arc::new(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the read was given up",
+            ))),
+        }
+    }
+
+    /// `held` is let go of once its place is nobody's in [`READING`]: until
+    /// then no other entry can be there.
+    fn ended<T>(mut self, outcome: Outcome, held: T) {
+        self.outcome = outcome;
+        let waiting = READING.lock().remove(&self.at);
+        drop(held);
+        self.tell(waiting);
+    }
+
+    /// With the table free: telling them may run them.
+    fn tell(&self, waiting: Option<Vec<oneshot::Sender<Outcome>>>) {
+        for tell in waiting.into_iter().flatten() {
+            let _ = tell.send(self.outcome.clone());
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // None, but for a read that was dropped before its end.
+        let waiting = READING.lock().remove(&self.at);
+        self.tell(waiting);
+    }
+}
+
+/// The values a command met, on their way: its connection waits for them
+/// ([`Reads::done`]) while its thread serves others. Dropped, they are read
+/// all the same: other connections may wait for them.
+pub struct Reads {
+    waits: Vec<oneshot::Receiver<Outcome>>,
+    /// See [`Reads::takes`].
+    pub takes: bool,
+}
+
+/// Begin to read back what this thread's command met. Never waits. Each read
+/// is a task of its own, whoever asked first: a connection may be held up by
+/// its client, or end, and others wait for the same value.
+pub fn begin(store: &Store) -> Reads {
+    let mut waits = Vec::new();
+    for held in MET.take() {
+        let at = held.id();
+        let (tell, told) = oneshot::channel();
+        waits.push(told);
+        match READING.lock().entry(at) {
+            std::collections::btree_map::Entry::Occupied(mut others) => {
+                others.get_mut().push(tell);
+                continue;
+            }
+            std::collections::btree_map::Entry::Vacant(place) => {
+                place.insert(vec![tell]);
+            }
+        }
+        let reading = Reading::new(at);
+        let read = match Read::begin(store, held) {
+            Ok(read) => read,
+            Err(held) => {
+                reading.ended(Ok(()), held);
+                continue;
+            }
+        };
+        let store = store.clone();
+        tokio::spawn(async move {
+            let Read { held, db, payload } = read;
+            let (installed, held) = install(&store, held, db, payload.await);
+            reading.ended(installed.map_err(Arc::new), held);
+        });
+    }
+    Reads {
+        waits,
+        takes: false,
+    }
+}
+
+impl Reads {
+    /// For a blocking command, which takes an element for a client that is
+    /// there to have it: one whose client leaves while its values are read is
+    /// not run (as one whose client leaves while it stands in line is not).
+    /// Any other runs, as it would have on its arrival.
+    pub fn for_command(mut self, name: &[u8]) -> Self {
+        self.takes = matches!(
+            name.to_ascii_uppercase().as_slice(),
+            b"BLPOP"
+                | b"BRPOP"
+                | b"BLMPOP"
+                | b"BZPOPMIN"
+                | b"BZPOPMAX"
+                | b"BZMPOP"
+                | b"BLMOVE"
+                | b"BLMOVEM"
+                | b"BRPOPLPUSH"
+                | b"BZMOVE"
+                | b"XREADGROUP"
+        );
+        self
+    }
+
+    /// Every value is back, or its key has another. An error if one could not
+    /// be read: the command is not to run.
+    pub async fn done(self) -> std::io::Result<()> {
+        // All are on their way already. The first error is the command's,
+        // once the others are back.
+        let mut outcome = Ok(());
+        for told in self.waits {
+            let ended = match told.await {
+                Ok(ended) => ended.map_err(|e| std::io::Error::new(e.kind(), e.to_string())),
+                Err(_) => Err(std::io::ErrorKind::BrokenPipe.into()),
+            };
+            outcome = outcome.and(ended);
+        }
+        outcome
+    }
 }
 
 /// Whether a value of this kind can go to disk. Not a time series, which

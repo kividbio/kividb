@@ -1224,6 +1224,11 @@ impl EntryRef {
         self.0.disk()
     }
 
+    /// The entry, as a number: no other has it while this holds it.
+    pub fn id(&self) -> usize {
+        self.0.base() as usize
+    }
+
     /// Whether `entry` is this one.
     pub(super) fn is(&self, entry: Entry) -> bool {
         self.0 == entry

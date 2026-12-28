@@ -2139,6 +2139,15 @@ fn syncslots_apply(ctx: &mut Ctx, task_id: &str) -> Vec<u8> {
         return resp_error("ERR the command's keys are not in the importing slots");
     }
 
+    // Values on disk it needs are read back first: `CLUSTER` itself is sent
+    // back to have them read, and runs again (`store::promote`). What it
+    // answers now is dropped.
+    let tiered = crate::store::promote::on();
+    let sent_back = || resp_error("ERR values on disk are read back first");
+    if tiered && crate::store::promote::needed_first(ctx.store, *ctx.selected_db, &name, &inner) {
+        return sent_back();
+    }
+
     let saved_cmd = std::mem::replace(&mut ctx.cmd, inner);
     let saved_bypass = std::mem::replace(&mut ctx.bypass_cluster_check, true);
     let result = {
@@ -2154,8 +2163,13 @@ fn syncslots_apply(ctx: &mut Ctx, task_id: &str) -> Vec<u8> {
         );
         let result = crate::commands::handler::dispatch_command_handlers(ctx, &name)
             .unwrap_or_else(|| resp_error("ERR unknown command"));
-        crate::commands::handler::apply_write_side_effects(ctx, &name, &result);
-        result
+        if tiered && crate::store::promote::met() {
+            // It has changed nothing, and nothing of it goes anywhere.
+            sent_back()
+        } else {
+            crate::commands::handler::apply_write_side_effects(ctx, &name, &result);
+            result
+        }
     };
     ctx.cmd = saved_cmd;
     ctx.bypass_cluster_check = saved_bypass;
