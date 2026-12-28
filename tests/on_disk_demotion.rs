@@ -1,0 +1,392 @@
+// tests/on_disk_demotion.rs
+//
+// Values that go to disk by themselves while memory is short
+// (`store::demote`): the least used go, no value is ever other than what was
+// written, and nobody is told. `DEBUG TIER KEEP` (debug builds only) says how
+// much memory to stay under.
+#![cfg(debug_assertions)]
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Server {
+    child: Child,
+    port: u16,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Conn(BufReader<TcpStream>);
+
+impl Conn {
+    fn send(&mut self, line: &str) {
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let mut out = format!("*{}\r\n", args.len());
+        for arg in args {
+            out += &format!("${}\r\n{arg}\r\n", arg.len());
+        }
+        self.0.get_mut().write_all(out.as_bytes()).unwrap();
+    }
+
+    /// The next reply, on one line: a list as `[a b]`.
+    fn read(&mut self) -> String {
+        let mut line = String::new();
+        assert!(self.0.read_line(&mut line).unwrap() > 0, "closed");
+        let (kind, rest) = line.trim_end().split_at(1);
+        match kind {
+            "$" if rest == "-1" => "(nil)".into(),
+            "$" => {
+                let mut bytes = vec![0; rest.parse::<usize>().unwrap() + 2];
+                self.0.read_exact(&mut bytes).unwrap();
+                bytes.truncate(bytes.len() - 2);
+                String::from_utf8(bytes).unwrap()
+            }
+            "*" if rest == "-1" => "(nil)".into(),
+            "*" => {
+                let n = rest.parse::<usize>().unwrap();
+                let items: Vec<String> = (0..n).map(|_| self.read()).collect();
+                format!("[{}]", items.join(" "))
+            }
+            _ => line.trim_end().trim_start_matches(['+', ':']).into(),
+        }
+    }
+
+    fn cmd(&mut self, line: &str) -> String {
+        self.send(line);
+        self.read()
+    }
+}
+
+impl Server {
+    fn start(io: &str, extra: &[&str]) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, port) = common::start_verified(|port| {
+            Command::new(env!("CARGO_BIN_EXE_kividb"))
+                .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+                .args(["--enable-debug-command", "yes", "--threads", "3"])
+                .args(["--io-model", io])
+                .args(extra)
+                .current_dir(dir.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        });
+        Server {
+            child,
+            port,
+            _dir: dir,
+        }
+    }
+
+    fn conn(&self) -> Conn {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        Conn(BufReader::new(stream))
+    }
+}
+
+fn io_models() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["uring", "tokio"]
+    } else {
+        &["tokio"]
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < until, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn number(conn: &mut Conn, line: &str) -> i64 {
+    let reply = conn.cmd(line);
+    reply.parse().unwrap_or_else(|_| panic!("{line}: {reply}"))
+}
+
+fn info(conn: &mut Conn, name: &str) -> i64 {
+    let all = conn.cmd("INFO all");
+    let line = all.lines().find_map(|line| line.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+}
+
+/// Until the round under way has ended, and with it what goes.
+fn rest(conn: &mut Conn) {
+    wait_until("the last round to end", || {
+        number(conn, "DEBUG TIER BUSY") == 0
+    });
+}
+
+/// Databases that change places and back while their keys' values go: each
+/// value is read back as it was written.
+#[test]
+fn values_go_while_databases_change_places() {
+    const KEYS: usize = 3000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        conn.cmd("SELECT 2");
+        for i in 0..KEYS {
+            conn.send(&format!("SET k{i} {}", value(i)));
+        }
+        for _ in 0..KEYS {
+            assert_eq!(conn.read(), "OK");
+        }
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        let until = Instant::now() + Duration::from_secs(20);
+        while number(&mut conn, "DEBUG TIER DEMOTED") < KEYS as i64 && Instant::now() < until {
+            for _ in 0..50 {
+                conn.send("SWAPDB 2 3");
+                conn.send("SWAPDB 2 3");
+            }
+            for _ in 0..100 {
+                assert_eq!(conn.read(), "OK");
+            }
+        }
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        rest(&mut conn);
+        assert!(number(&mut conn, "DEBUG TIER DEMOTED") > 500, "{io}");
+        for i in 0..KEYS {
+            assert_eq!(conn.cmd(&format!("GET k{i}")), value(i), "{io}");
+        }
+    }
+}
+
+/// Key `i`'s value: its own, and longer than what stays in memory.
+fn value(i: usize) -> String {
+    format!("{i}:{}", "v".repeat(1000 + i % 100))
+}
+
+/// With more in memory than is to be kept, values go until there is not: those
+/// that were not used, and not those that are.
+#[test]
+fn the_values_nobody_uses_go() {
+    const KEYS: usize = 20_000;
+    const USED: usize = 1000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        // Their use is recorded from here on.
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for i in 0..KEYS {
+            conn.send(&format!("SET k{i} {}", value(i)));
+        }
+        for _ in 0..KEYS {
+            assert_eq!(conn.read(), "OK");
+        }
+        conn.cmd("SET small v");
+        conn.cmd("RPUSH list a b c");
+        // Their clock counts seconds.
+        std::thread::sleep(Duration::from_millis(2100));
+        for i in 0..USED {
+            assert_eq!(conn.cmd(&format!("GET k{i}")), value(i));
+        }
+        // Until most are on disk, and few of the keys looked at can still go.
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        wait_until("values to go", || {
+            number(&mut conn, "DEBUG TIER DEMOTED") >= KEYS as i64 * 4 / 5
+        });
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        rest(&mut conn);
+
+        let before = number(&mut conn, "DEBUG TIER READS");
+        for i in 0..USED {
+            assert_eq!(conn.cmd(&format!("GET k{i}")), value(i));
+        }
+        let read = number(&mut conn, "DEBUG TIER READS") - before;
+        assert!(read <= USED as i64 / 20, "{io}: {read} of the used went");
+        for i in 0..KEYS {
+            conn.send(&format!("GET k{i}"));
+        }
+        for i in 0..KEYS {
+            assert_eq!(conn.read(), value(i), "{io}");
+        }
+        assert_eq!(conn.cmd("GET small"), "v");
+        assert_eq!(conn.cmd("LRANGE list 0 -1"), "[a b c]");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 0, "{io}");
+    }
+}
+
+/// A random number, the same each run for the same `seed`.
+fn next(seed: &mut u64) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed >> 11) as usize
+}
+
+/// One client, on keys of its own: what it is answered is what the values it
+/// wrote say, while they go to disk and come back under it.
+fn write_and_check(conn: &mut Conn, who: usize, until: Instant) -> usize {
+    const KEYS: usize = 40;
+    let mut held: Vec<Option<String>> = vec![None; KEYS];
+    let mut seed = 0x9e37_79b9_7f4a_7c15 ^ ((who as u64 + 1) << 32);
+    let mut steps = 0;
+    let shown = |value: &Option<String>| value.clone().unwrap_or("(nil)".into());
+    while Instant::now() < until {
+        steps += 1;
+        let (a, b) = (next(&mut seed) % KEYS, next(&mut seed) % KEYS);
+        let (ka, kb) = (format!("c{who}:{a}"), format!("c{who}:{b}"));
+        let new = format!("{steps}-{}", "x".repeat(64 + next(&mut seed) % 900));
+        match next(&mut seed) % 12 {
+            0 | 1 => {
+                assert_eq!(conn.cmd(&format!("SET {ka} {new}")), "OK");
+                held[a] = Some(new);
+            }
+            2 => {
+                let old = conn.cmd(&format!("SET {ka} {new} GET"));
+                assert_eq!(old, shown(&held[a]), "{ka}");
+                held[a] = Some(new);
+            }
+            3 => {
+                let text = held[a].get_or_insert_default();
+                text.push_str("tail");
+                let len = conn.cmd(&format!("APPEND {ka} tail"));
+                assert_eq!(len, text.len().to_string(), "{ka}");
+            }
+            4 => {
+                let there = held[a].take().is_some() as i64;
+                let name = ["DEL", "UNLINK"][steps % 2];
+                assert_eq!(number(conn, &format!("{name} {ka}")), there, "{ka}");
+            }
+            5 if a != b && held[a].is_some() => {
+                assert_eq!(conn.cmd(&format!("RENAME {ka} {kb}")), "OK");
+                held[b] = held[a].take();
+            }
+            6 => {
+                let want = format!("[{} {}]", shown(&held[a]), shown(&held[b]));
+                assert_eq!(conn.cmd(&format!("MGET {ka} {kb}")), want);
+            }
+            7 => {
+                conn.cmd("MULTI");
+                conn.cmd(&format!("GET {ka}"));
+                conn.cmd(&format!("SET {kb} {new}"));
+                conn.cmd(&format!("STRLEN {ka}"));
+                let was = shown(&held[a]);
+                held[b] = Some(new);
+                let len = held[a].as_ref().map_or(0, String::len);
+                assert_eq!(conn.cmd("EXEC"), format!("[{was} OK {len}]"), "{ka}");
+            }
+            #[cfg(feature = "lua")]
+            8 => {
+                let script = "EVAL redis.call('APPEND',KEYS[1],'s');\
+                              return(redis.call('GET',KEYS[1])) 1";
+                held[a].get_or_insert_default().push('s');
+                assert_eq!(conn.cmd(&format!("{script} {ka}")), shown(&held[a]));
+            }
+            9 => {
+                let old = conn.cmd(&format!("GETDEL {ka}"));
+                assert_eq!(old, shown(&held[a]), "{ka}");
+                held[a] = None;
+            }
+            10 if held[a].is_some() => {
+                // `COPY`, and its source as it was.
+                let copied = (a != b) as i64;
+                if copied == 1 {
+                    let line = format!("COPY {ka} {kb} REPLACE");
+                    assert_eq!(number(conn, &line), 1, "{ka}");
+                    held[b] = held[a].clone();
+                }
+            }
+            _ => assert_eq!(conn.cmd(&format!("GET {ka}")), shown(&held[a]), "{ka}"),
+        }
+    }
+    for (i, value) in held.iter().enumerate() {
+        assert_eq!(conn.cmd(&format!("GET c{who}:{i}")), shown(value));
+        conn.cmd(&format!("DEL c{who}:{i}"));
+    }
+    steps
+}
+
+/// Every value goes as soon as it can, under clients that write them. A replica
+/// and the log have what the master has.
+#[test]
+fn values_go_under_writers_and_none_is_other_than_written() {
+    for io in io_models() {
+        let server = Server::start(io, &["--appendonly", "yes"]);
+        let replica = Server::start(io, &[]);
+        let mut conn = server.conn();
+        let mut copy = replica.conn();
+        let line = format!("REPLICAOF 127.0.0.1 {}", server.port);
+        assert_eq!(copy.cmd(&line), "OK");
+        wait_until("the replica to be in step", || {
+            copy.cmd("INFO replication")
+                .contains("master_link_status:up")
+        });
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        let until = Instant::now() + Duration::from_secs(8);
+        let steps: usize = std::thread::scope(|scope| {
+            let clients: Vec<_> = (0..6)
+                .map(|who| {
+                    let mut conn = server.conn();
+                    scope.spawn(move || write_and_check(&mut conn, who, until))
+                })
+                .collect();
+            clients.into_iter().map(|c| c.join().unwrap()).sum()
+        });
+        let went = number(&mut conn, "DEBUG TIER DEMOTED");
+        let back = number(&mut conn, "DEBUG TIER PROMOTED");
+        assert!(went > 500 && back > 200, "{io}: {steps}, {went}, {back}");
+        // Every key is gone, and its record with it.
+        assert_eq!(conn.cmd("DBSIZE"), "0");
+        wait_until("the records to go", || {
+            number(&mut conn, "DEBUG TIER RECORDS") == 0
+        });
+        conn.cmd("SET last v");
+        wait_until("the replica to have the last", || {
+            copy.cmd("GET last") == "v"
+        });
+        assert_eq!(copy.cmd("DBSIZE"), "1", "{io}");
+    }
+}
+
+/// A value that goes is no write: a watch holds, nothing is announced, the
+/// time to live stays, and a key past its time goes with its record.
+#[test]
+fn a_value_that_goes_is_no_write() {
+    for io in io_models() {
+        let server = Server::start(io, &["--notify-keyspace-events", "KEA"]);
+        let mut conn = server.conn();
+        let mut hears = server.conn();
+        assert_eq!(conn.cmd(&format!("SET a {} PX 8000", value(1))), "OK");
+        assert_eq!(conn.cmd(&format!("SET b {}", value(2))), "OK");
+        hears.cmd("PSUBSCRIBE __key*__:*");
+        for line in ["WATCH a b", "MULTI", "STRLEN b"] {
+            conn.cmd(line);
+        }
+        let mut other = server.conn();
+        let changes = info(&mut other, "rdb_changes_since_last_save:");
+        assert_eq!(other.cmd("DEBUG TIER KEEP 0"), "OK");
+        wait_until("both to go", || {
+            number(&mut other, "DEBUG TIER DEMOTED") == 2
+        });
+        assert_eq!(other.cmd("DEBUG TIER KEEP -1"), "OK");
+        rest(&mut other);
+        assert_eq!(info(&mut other, "rdb_changes_since_last_save:"), changes);
+        let left = number(&mut other, "PTTL a");
+        assert!(left > 0 && left <= 8000, "{io}: {left}");
+        assert_eq!(conn.cmd("EXEC"), format!("[{}]", value(2).len()), "{io}");
+        wait_until("the first to expire", || {
+            number(&mut other, "DEBUG TIER RECORDS") == 0
+        });
+        assert_eq!(other.cmd("EXISTS a b"), "1", "{io}");
+        // The first thing heard of is the expiry.
+        assert!(hears.read().contains(":a expired]"), "{io}");
+    }
+}

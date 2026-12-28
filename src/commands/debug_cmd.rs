@@ -105,6 +105,17 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
             }
             resp_simple("OK")
         }
+        // Have values go to disk by themselves while memory use is above so
+        // many bytes: `0` for all of them, `-1` for none.
+        Some(b"KEEP") if ctx.cmd.len() == 4 => {
+            crate::store::promote::open_for_test();
+            let bytes = usize::try_from(atoi(ctx.cmd[3])).unwrap_or(usize::MAX);
+            crate::store::demote::keep(ctx.store, bytes);
+            resp_simple("OK")
+        }
+        Some(b"DEMOTED") => resp_integer(crate::store::demote::demoted() as i64),
+        Some(b"BUSY") => resp_integer(crate::store::demote::busy() as i64),
+        Some(b"LEFT") => resp_integer(crate::store::demote::left() as i64),
         // How many of the reads to come fail.
         Some(b"FAIL") if ctx.cmd.len() == 4 => {
             if let Some(store) = crate::tier::store() {

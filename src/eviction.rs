@@ -176,7 +176,8 @@ fn track() -> Track {
 /// and says that "LRU and LFU data will take some time to adjust".
 pub fn set_policy(policy: Policy) {
     POLICY.store(policy as u8, Ordering::Relaxed);
-    let recording = policy.records_use() || key_access_tracking();
+    // With values on disk too: which go there goes by their use.
+    let recording = policy.records_use() || key_access_tracking() || crate::store::promote::on();
     let track = if !recording {
         Track::Off
     } else if policy.is_lfu() {
@@ -947,6 +948,70 @@ fn choose(
         None if passed_over => Chosen::OnlyBlessed,
         None => Chosen::Nothing,
     }
+}
+
+/// Up to `n` of the least used keys whose entries `fits`, each with its
+/// database: for values to go to disk (`store::demote`). One goes for every
+/// [`samples`] found that fit, as eviction takes the best of a sample: with
+/// most values on disk already few of those sampled fit, and to take all that do
+/// would take the used ones with them. So more are sampled then, up to a
+/// point, and fewer go.
+///
+/// By the policy's own measure if it has one of use, and otherwise by when each
+/// was last used: under `noeviction`, `volatile-ttl` and the random policies
+/// too, as a value that goes to disk is not gone, but is slower to use. Under the
+/// LRM policies a key that is only read counts as unused, as it does there.
+pub fn coldest(
+    store: &crate::store::Store,
+    n: usize,
+    fits: impl Fn(&crate::store::EntryView<'_>) -> bool,
+) -> Vec<(usize, crate::store::EntryRef)> {
+    let policy = match policy() {
+        Policy::AllKeysLfu | Policy::VolatileLfu => Policy::AllKeysLfu,
+        Policy::AllKeysLrm | Policy::VolatileLrm => Policy::AllKeysLrm,
+        _ => Policy::AllKeysLru,
+    };
+    let (now, decay) = (clock(), lfu_decay_time());
+    let mut rng = rand::thread_rng();
+    let mut spots: Vec<Spot> = Vec::new();
+    let mut weights = Vec::new();
+    for (db, shards) in store.iter().enumerate() {
+        crate::store::shard_weights(shards, false, &mut weights);
+        if weights.last().is_none_or(|&keys| keys == 0) {
+            continue;
+        }
+        // Four times what it takes when every key fits.
+        for _ in 0..n * 4 {
+            if spots.len() >= n * samples() {
+                break;
+            }
+            let found = |shard, place, e: crate::store::EntryView<'_>| {
+                if fits(&e) {
+                    spots.push(Spot {
+                        db,
+                        shard,
+                        place,
+                        id: e.id(),
+                        unwanted: unwanted(policy, e.access(), e.expires(), now, decay),
+                    });
+                }
+            };
+            sample_db(shards, false, samples(), &weights, &mut rng, found);
+        }
+    }
+    // Each once: a key may have been sampled more than once.
+    spots.sort_unstable_by_key(|spot| (spot.id, spot.db, spot.shard));
+    spots.dedup_by_key(|spot| (spot.id, spot.db, spot.shard));
+    spots.sort_by_key(|spot| std::cmp::Reverse(spot.unwanted));
+    spots.truncate(n.min(spots.len().div_ceil(samples())));
+    let still = |spot: &Spot| {
+        let map = store[spot.db][spot.shard].read();
+        let entry = map.entry_at(spot.place).filter(|e| e.id() == spot.id);
+        // Another entry may have come to its place since.
+        let entry = entry.filter(|e| fits(e))?;
+        Some((spot.db, entry.hold()))
+    };
+    spots.iter().filter_map(still).collect()
 }
 
 /// The databases worth sampling, as a thread last found them: those with

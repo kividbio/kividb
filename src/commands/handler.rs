@@ -2299,12 +2299,16 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     // hash before it brings the indexes up to date with it, and a sweep could
     // otherwise reach the hash in between, and be written over (#376). Only
     // the order, too: it takes the gate as it did, and never alone for a
-    // flush. Not while the AOF is replayed: nothing else writes then.
+    // flush. Not while the AOF is replayed: nothing else writes then. And with
+    // values on disk, against the thread that puts them there
+    // (`store::demote`).
     let ordered = gated && !ctx.apply_replication;
     let keys_ordered = ordered
         || (gated
             && !crate::expiry::replaying()
-            && (crate::field_expiry::any_watched() || tracks_field_ttls(name)));
+            && (crate::field_expiry::any_watched()
+                || tracks_field_ttls(name)
+                || crate::store::promote::on()));
 
     // Every command runs inside the command gate; a script — read-only or
     // not — and a flush that has to be ordered take it alone. So does

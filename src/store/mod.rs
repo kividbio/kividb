@@ -7,6 +7,9 @@ use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod access;
+// Only `DEBUG TIER` starts it, in debug builds.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub mod demote;
 mod entry;
 mod on_disk;
 pub mod promote;
