@@ -477,3 +477,112 @@ fn the_policy_decides_when_nothing_can_go() {
         }
     }
 }
+
+/// A server with `keys` text values of 1 KB, that may use `more` bytes besides.
+fn at_the_limit(io: &str, policy: &str, keys: usize, more: i64) -> (Server, Conn) {
+    let server = Server::start(io, &["--maxmemory-policy", policy]);
+    let mut conn = server.conn();
+    assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+    for i in 0..keys {
+        conn.send(&format!("SET k{i} {}", value(i)));
+    }
+    for _ in 0..keys {
+        assert_eq!(conn.read(), "OK");
+    }
+    let limit = info(&mut conn, "used_memory:") + more;
+    assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+    (server, conn)
+}
+
+/// A limit put below what is in use, and a sketch that takes most of what is
+/// left: values go to disk for them, and no key is evicted.
+#[test]
+fn room_is_made_on_disk_for_whatever_needs_it() {
+    for io in io_models() {
+        for policy in ["noeviction", "allkeys-lru"] {
+            let (_server, mut conn) = at_the_limit(io, policy, 20_000, -(10 << 20));
+            wait_until("values to go for the lower limit", || {
+                number(&mut conn, "DEBUG TIER DEMOTED") >= 9000
+            });
+            assert_eq!(conn.cmd("BF.RESERVE sketch 0.001 3000000"), "OK", "{io}");
+            assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
+            assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}, {policy}");
+        }
+    }
+}
+
+/// Scripts write what cannot go to disk, while a few values can: they are
+/// refused once there is no room, and do not go past the limit.
+#[cfg(feature = "lua")]
+#[test]
+fn scripts_are_held_to_the_limit() {
+    for io in io_models() {
+        let (server, mut conn) = at_the_limit(io, "noeviction", 500, 4 << 20);
+        let before = info(&mut conn, "used_memory:");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let refused: usize = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut conn = server.conn();
+                let mut i = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    conn.cmd(&format!("GET k{}", i % 500));
+                    i += 1;
+                }
+            });
+            let writers: Vec<_> = (0..8)
+                .map(|who| {
+                    let mut conn = server.conn();
+                    scope.spawn(move || {
+                        let script = "EVAL return(redis.call('HSET',KEYS[1],'f',ARGV[1])) 1";
+                        let big = "x".repeat(100_000);
+                        let one = |i: usize| conn.cmd(&format!("{script} h{who}:{i} {big}"));
+                        (0..60).map(one).filter(|r| r.starts_with('-')).count()
+                    })
+                })
+                .collect();
+            let refused = writers.into_iter().map(|w| w.join().unwrap()).sum();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            refused
+        });
+        // 48 MB were asked for, and 4 are there.
+        let more = info(&mut conn, "used_memory:") - before;
+        assert!(refused > 300, "{io}: {refused} refused");
+        assert!(more < 12 << 20, "{io}: {more} bytes more");
+    }
+}
+
+/// Memory is full of what cannot go, but for a few values that are read all the
+/// time, and so come back as fast as they go. Writes are not made to wait for
+/// them for long.
+#[test]
+fn values_that_come_back_at_once_are_not_waited_for() {
+    for io in io_models() {
+        let (server, mut conn) = at_the_limit(io, "noeviction", 2000, 64 << 10);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut took: Vec<Duration> = std::thread::scope(|scope| {
+            for who in 0..2 {
+                let (server, stop) = (&server, &stop);
+                scope.spawn(move || {
+                    let mut conn = server.conn();
+                    let mut i = who * 1000;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        conn.cmd(&format!("GET k{}", i % 2000));
+                        i += 1;
+                    }
+                });
+            }
+            let write = |i: usize| {
+                let began = Instant::now();
+                conn.cmd(&format!("HSET h{i} f {}", "x".repeat(20_000)));
+                began.elapsed()
+            };
+            let took = (0..400).map(write).collect();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            took
+        });
+        took.sort();
+        let (half, most) = (took[200], took[399]);
+        assert!(half < Duration::from_millis(20), "{io}: {half:?}");
+        assert!(most < Duration::from_millis(1500), "{io}: {most:?}");
+    }
+}

@@ -3371,9 +3371,9 @@ pub async fn handle_client(
                     // twice. One that waited for scripts did so before.
                     let read_back = exec_read.take();
                     #[cfg(feature = "lua")]
-                    let look_on_disk = read_back.is_none() && waited.is_none();
+                    let waited_before = waited.is_some();
                     #[cfg(not(feature = "lua"))]
-                    let look_on_disk = read_back.is_none();
+                    let waited_before = false;
                     // One watching transaction at a time, from its check to
                     // its last command. See `WATCHED_EXEC`.
                     let _one_at_a_time = if tx.active && !tx.watched_keys.is_empty() {
@@ -3434,25 +3434,24 @@ pub async fn handle_client(
                         tx.reset();
                         dirty_flag.store(false, std::sync::atomic::Ordering::Release);
                         refusal
-                    } else if look_on_disk
+                    } else if !waited_before
                         // One whose watch has failed runs nothing.
                         && !dirty_flag.load(std::sync::atomic::Ordering::Acquire)
                         && crate::store::promote::on()
-                        && (crate::store::promote::needed_by_transaction(
+                        && let Some(reads) = commands::transaction::first(
                             &store,
                             selected_db,
                             &tx.queue,
-                        ) || crate::eviction::exec_waits_for_room(&repl_state, &tx.queue))
+                            read_back.is_some(),
+                            &activity,
+                            &repl_state,
+                        )
                     {
                         // Its values on disk are read back, or room comes at
                         // `maxmemory` as others go there, while it holds
                         // nothing, its connection asleep, and it is dispatched
                         // again, whole: as one that waits for scripts, below.
                         drop(_one_at_a_time);
-                        let mut reads = crate::store::promote::begin(&store);
-                        if crate::eviction::exec_waits_for_room(&repl_state, &tx.queue) {
-                            reads = reads.and_room();
-                        }
                         if std::mem::take(&mut aof_wait) {
                             crate::aof::written(&aof_tx).await;
                         }

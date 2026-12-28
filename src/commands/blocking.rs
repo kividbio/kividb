@@ -433,9 +433,6 @@ pub struct BlockingCtl {
     /// connection ([`BlockingSlot::runs_again`]): it was shown to `MONITOR`
     /// when it came.
     pub again: u64,
-    /// The command that waited for memory use to come under `maxmemory`, by its
-    /// number, and until when it may ([`hold_for_room`]).
-    pub room_until: Option<(u64, tokio::time::Instant)>,
     /// The values it waited for could not be read ([`BlockingSlot::fails`]):
     /// its dispatch again answers so. With its number, as `again`.
     pub failed: Option<Box<(u64, std::io::Error)>>,
@@ -993,26 +990,19 @@ pub fn hold_for_disk(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
     hold_for(ctx, reads)
 }
 
-/// [`hold_for_disk`] for a write that finds memory use over `maxmemory` while
-/// values go to disk (`store::demote`). `None` too once it has waited as long
-/// as it may, over however many dispatches.
+/// [`hold_for_disk`] for a command that needs `wanted` bytes of room, or none if
+/// it only finds memory use over `maxmemory`, while values go to disk
+/// (`store::demote`). `None` too once it has waited as long as it may.
 #[cold]
-pub fn hold_for_room(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
-    if client_gone(ctx) {
+pub fn hold_for_room(ctx: &mut crate::commands::ctx::Ctx, wanted: usize) -> Option<Vec<u8>> {
+    if client_gone(ctx) || !ctx.blocking.as_ref().is_some_and(|slot| slot.awaitable) {
         return None;
     }
-    let nth = ctx.client_registry.activity(ctx.client_id)?.commands_run();
-    let slot = ctx.blocking.as_mut().filter(|slot| slot.awaitable)?;
-    let now = tokio::time::Instant::now();
-    let until = match slot.room_until {
-        Some((command, until)) if command == nth => until,
-        _ => now + crate::store::demote::ROOM_WAIT,
-    };
-    slot.room_until = Some((nth, until));
-    if now >= until {
-        return None;
-    }
-    let reads = crate::store::promote::room_until(until).for_command(&ctx.cmd);
+    let activity = ctx.client_registry.activity(ctx.client_id)?;
+    let until = crate::store::demote::deadline(&activity)?;
+    let reads = crate::store::promote::nothing()
+        .for_command(&ctx.cmd)
+        .and_room(wanted, until);
     hold_for(ctx, reads)
 }
 

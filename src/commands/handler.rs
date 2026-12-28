@@ -215,7 +215,11 @@ pub fn make_room_for_exec(ctx: &mut Ctx) -> bool {
     let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
     // Logged and counted only if the `EXEC` is refused for it
     // (`eviction::exec_starts`): one of reads runs all the same.
-    limit == 0 || crate::eviction::make_room(ctx, limit, true)
+    // Room came as values went to disk, which it waited for before its gates,
+    // and others took a little of it since.
+    limit == 0
+        || crate::store::demote::makes_room() && crate::store::demote::close()
+        || crate::eviction::make_room(ctx, limit, true)
 }
 
 /// Whether the running script's writes are refused for memory: it started
@@ -1868,20 +1872,28 @@ fn room_in_tier(
     routed: &crate::cluster::routing::Routed,
     beside_others: bool,
 ) -> InTier {
-    if !crate::store::demote::may_make_room() {
+    use crate::store::demote;
+    if !demote::makes_room() {
         return InTier::None;
     }
-    if !needs_room {
+    // Memory use may be under the limit by now; and a command that adds nothing
+    // has no need of room. A script that may write has: it waited before it
+    // started (`lua_vm_blocking::ScriptWait`), and its writes are refused if
+    // none was made.
+    let writes = needs_room || crate::pause::queued_may_replicate(&ctx.cmd);
+    if !writes || !demote::short_of(0) {
         crate::eviction::room_asked(true);
         return InTier::Coming;
     }
-    match crate::commands::blocking::hold_for_room(ctx) {
-        Some(held) => {
-            given_back(ctx, READ_BACK_FIRST.to_vec(), routed, beside_others);
-            InTier::Waits(held)
-        }
-        None => InTier::None,
+    if let Some(held) = crate::commands::blocking::hold_for_room(ctx, 0) {
+        given_back(ctx, READ_BACK_FIRST.to_vec(), routed, beside_others);
+        return InTier::Waits(held);
     }
+    if demote::close() {
+        crate::eviction::room_asked(true);
+        return InTier::Coming;
+    }
+    InTier::None
 }
 
 /// Over `maxmemory`: room made for the command, by eviction in the order of
@@ -2034,6 +2046,11 @@ fn room_before_dispatch(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     let wanted_usize = usize::try_from(wanted).unwrap_or(usize::MAX);
     if wanted_usize > limit.saturating_sub(crate::commands::memory::startup_used()) {
         return Some(sketch_oom());
+    }
+    if crate::store::demote::makes_room()
+        && let Some(held) = crate::commands::blocking::hold_for_room(ctx, wanted_usize)
+    {
+        return Some(held);
     }
     make_room_in_steps(ctx, wanted_usize)
 }

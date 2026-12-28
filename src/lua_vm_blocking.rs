@@ -946,12 +946,11 @@ pub(crate) async fn run_lua_vm_blocking(
         None => {
             if crate::store::promote::on() {
                 let reads = needs_the_disk(cmd, sel, env);
-                let room = may_write(cmd) && !env.repl_state.is_slave();
-                let room = room && crate::store::demote::may_make_room();
-                if reads || room {
+                let room = room_for(cmd, env);
+                if reads || room.is_some() {
                     let mut waits = crate::store::promote::begin(&env.store);
-                    if room {
-                        waits = waits.and_room();
+                    if let Some(until) = room {
+                        waits = waits.and_room(0, until);
                     }
                     *waited = Some(ScriptWait::Disk(waits));
                     return (WAITS_FOR_SCRIPTS_BESIDE.to_vec(), 0);
@@ -1018,13 +1017,20 @@ impl ScriptWait {
     }
 }
 
-/// Whether a script command is one that may write: it waits for room at
-/// `maxmemory`, as a write does, before it runs.
+/// Until when a script waits for room at `maxmemory` before it runs, if it is to:
+/// one that may write, as a write does.
 #[cfg(feature = "lua")]
-fn may_write(cmd: &[&[u8]]) -> bool {
-    [&b"EVAL"[..], b"EVALSHA", b"FCALL"]
-        .iter()
-        .any(|name| cmd[0].eq_ignore_ascii_case(name))
+fn room_for(cmd: &[&[u8]], env: &ClientExecEnv) -> Option<tokio::time::Instant> {
+    if !crate::store::demote::makes_room()
+        || !crate::store::demote::short_of(0)
+        || env.repl_state.is_slave()
+        || crate::pause::expiry_deferred()
+        || !crate::pause::queued_may_replicate(cmd)
+    {
+        return None;
+    }
+    let activity = env.client_registry.activity(env.client_id)?;
+    crate::store::demote::deadline(&activity)
 }
 
 /// Whether the keys a script declares have values on disk, noted for

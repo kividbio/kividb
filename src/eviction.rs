@@ -1561,7 +1561,8 @@ pub fn exec_waits_for_room(
     repl_state: &crate::replication::ReplState,
     queue: &[Vec<Vec<u8>>],
 ) -> bool {
-    crate::store::demote::may_make_room()
+    crate::store::demote::makes_room()
+        && crate::store::demote::short_of(0)
         && !repl_state.is_slave()
         && !crate::pause::expiry_deferred()
         && queue.iter().any(|queued| {

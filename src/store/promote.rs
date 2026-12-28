@@ -475,9 +475,9 @@ pub struct Reads {
     waits: Vec<oneshot::Receiver<Outcome>>,
     /// See [`Reads::for_command`].
     pub takes: bool,
-    /// And for memory use to come under `maxmemory` (`demote::room`), until
+    /// And for so many bytes of room under `maxmemory` (`demote::room`), until
     /// then at most.
-    pub room: Option<tokio::time::Instant>,
+    pub room: Option<(usize, tokio::time::Instant)>,
 }
 
 /// Begin to read back what this thread's command met. Never waits. Each read
@@ -509,7 +509,9 @@ pub fn begin(store: &Store) -> Reads {
         let store = store.clone();
         tokio::spawn(async move {
             let Read { held, db, payload } = read;
-            let (installed, held) = install(&store, held, db, payload.await);
+            let payload = payload.await;
+            super::demote::room_to_read().await;
+            let (installed, held) = install(&store, held, db, payload);
             reading.ended(installed.map_err(Arc::new), held);
         });
     }
@@ -520,21 +522,19 @@ pub fn begin(store: &Store) -> Reads {
     }
 }
 
-/// Nothing to read, but room to wait for, until then at most.
-pub fn room_until(until: tokio::time::Instant) -> Reads {
+/// Nothing to read, and nothing to wait for yet ([`Reads::and_room`]).
+pub fn nothing() -> Reads {
     Reads {
         waits: Vec::new(),
         takes: false,
-        room: Some(until),
+        room: None,
     }
 }
 
 impl Reads {
-    /// Wait for room as well, if a write is to ([`Self::room`]).
-    pub fn and_room(mut self) -> Self {
-        if super::demote::may_make_room() {
-            self.room = Some(tokio::time::Instant::now() + super::demote::ROOM_WAIT);
-        }
+    /// Wait for room as well.
+    pub fn and_room(mut self, wanted: usize, until: tokio::time::Instant) -> Self {
+        self.room = Some((wanted, until));
         self
     }
 
@@ -578,8 +578,8 @@ impl Reads {
             };
             outcome = outcome.and(ended);
         }
-        if let Some(until) = self.room {
-            super::demote::room(until).await;
+        if let Some((wanted, until)) = self.room {
+            super::demote::room(wanted, until).await;
         }
         outcome
     }
