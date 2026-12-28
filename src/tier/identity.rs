@@ -42,7 +42,8 @@ struct Numbers {
 
 impl TierDir {
     /// Makes a tier in a directory that exists and holds none. Whoever made
-    /// the directory has synced the one it is in. `AlreadyExists` when
+    /// the directory has synced the one it is in, and lets no other user into
+    /// it: one who can open it can take its lock. `AlreadyExists` when
     /// there is an identity file, damaged or not: nothing here replaces one.
     /// After any other error, a start may find the new tier or none.
     pub fn create(path: &Path) -> io::Result<Self> {
@@ -295,7 +296,8 @@ impl Locked {
     }
 
     fn open(&self, name: &str, flags: OFlags) -> io::Result<File> {
-        let mode = Mode::from_raw_mode(0o666);
+        // Segments hold values, which are for no other user.
+        let mode = Mode::from_raw_mode(0o600);
         let flags = flags | OFlags::CLOEXEC;
         Ok(retry_on_intr(|| openat(&self.0, name, flags, mode))?.into())
     }
@@ -431,6 +433,7 @@ pub(super) mod tests {
         AlreadyExists, InvalidData, InvalidInput, NotADirectory, NotFound, Other, Unsupported,
         WouldBlock,
     };
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
@@ -609,6 +612,37 @@ pub(super) mod tests {
         let nowhere = dir.path().join("none");
         assert_eq!(refused(TierDir::create(&nowhere)).kind(), NotFound);
         assert_eq!(refused(TierDir::open(&nowhere)).kind(), NotFound);
+    }
+
+    /// The umask takes nothing away here. It is the whole process's, so this
+    /// has one of its own.
+    #[test]
+    fn its_files_are_for_no_other_user() {
+        const CHILD: &str = "KIVIDB_TIER_MODES_TEST_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            // SAFETY: umask has no preconditions.
+            unsafe { libc::umask(0) };
+            let tier = TierDir::create(dir.as_ref()).unwrap();
+            // The first number raises the limit, with a new identity file.
+            tier.create_segment(64, 64).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tier::identity::tests::its_files_are_for_no_other_user",
+                "--exact",
+            ])
+            .env(CHILD, dir.path())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(child.success());
+        assert_eq!(names(&dir), ["identity", "seg-0.dat"]);
+        for name in names(&dir) {
+            let file = fs::metadata(dir.path().join(&name)).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600, "{name}");
+        }
     }
 
     #[test]

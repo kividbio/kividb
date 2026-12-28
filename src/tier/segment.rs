@@ -57,8 +57,8 @@ struct State {
     ahead: Vec<Range<u32>>,
     /// The batches that are not written, with what they hold.
     unwritten: Vec<(Range<u32>, Arc<Bytes>)>,
-    /// How long the file is, at most: a write that failed may have made it
-    /// shorter than this.
+    /// How long the file is, or more when the system did not say how far a
+    /// write that failed came.
     file_len: u32,
     /// Every byte before this is synced. It is the end of a batch, or of the
     /// header.
@@ -246,6 +246,11 @@ impl Segment {
     fn is_empty(&self) -> bool {
         self.state(|state| state.sealed && state.records == 0)
     }
+
+    fn file_len(&self) -> io::Result<u32> {
+        let file = step("segment length", || self.file.metadata())?;
+        u32::try_from(file.len()).map_err(io::Error::other)
+    }
 }
 
 /// A range of a segment that is one writer's, for records and the zeros after
@@ -409,6 +414,12 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         let written = self.written.take();
+        let file_len = match &written {
+            Some(Ok(())) => self.range.end,
+            // It may have written a part.
+            Some(Err(_)) => self.segment.file_len().unwrap_or(self.range.end),
+            None => 0,
+        };
         self.segment.state(|state| {
             // Under one lock with the rest: a read that does not find it in
             // memory finds it in the file.
@@ -418,9 +429,8 @@ impl Drop for Batch {
             if self.range.is_empty() {
                 return;
             }
-            if written.is_some() {
-                state.file_len = state.file_len.max(self.range.end);
-            }
+            // Other writes may have made it longer since it was asked for.
+            state.file_len = state.file_len.max(file_len);
             let written =
                 written.unwrap_or_else(|| Err(io::Error::other("a batch was not written")));
             if let Err(e) = written {
@@ -574,6 +584,7 @@ mod tests {
     use crate::tier::ExtentId;
     use crate::tier::extent::ExtentTable;
     use crate::tier::identity::TierDir;
+    use crate::tier::identity::tests::with_failing;
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
@@ -845,6 +856,66 @@ mod tests {
             assert!(segment.sync_with(never_run).is_err());
             assert!(Batch::new(&segment, 1, 1).unwrap().is_none());
         }
+    }
+
+    /// Writes the first `len` bytes of a batch, and then fails.
+    fn write_part(batch: Batch, len: u32) {
+        let part = |file: &File, bytes: &[u8], at| {
+            file.write_all_at(&bytes[..len as usize], at)?;
+            lost()
+        };
+        assert_eq!(batch.write_with(part).unwrap_err().to_string(), "lost");
+    }
+
+    fn file_len(segment: &Segment) -> u64 {
+        segment.file.metadata().unwrap().len()
+    }
+
+    #[test]
+    fn a_failed_write_counts_as_far_as_it_came() {
+        for len in [0, 1, 100, 2 * BLOCK] {
+            let tier = Tier::new();
+            let segment = tier.add(6);
+            write_part(batch(&segment, 2), len);
+            assert_eq!(file_len(&segment), u64::from(BLOCK + len));
+            assert_eq!(tier.segments.totals().file_bytes, file_len(&segment));
+        }
+    }
+
+    /// Whichever of them ends first, and wherever in the file it is.
+    #[test]
+    fn a_failed_write_counts_with_those_that_run_meanwhile() {
+        for (failing, other) in [(0, 1), (1, 0)] {
+            for other_ends_first in [false, true] {
+                let tier = Tier::new();
+                let segment = tier.add(6);
+                let mut batches = [(); 2].map(|()| Some(batch(&segment, 2)));
+                let failing = batches[failing].take().unwrap();
+                let other = batches[other].take().unwrap();
+                if other_ends_first {
+                    write(other);
+                    write_part(failing, 1);
+                } else {
+                    let during = |file: &File, bytes: &[u8], at| {
+                        write_part(failing, 1);
+                        file.write_all_at(bytes, at)
+                    };
+                    other.write_with(during).unwrap();
+                }
+                assert_eq!(tier.segments.totals().file_bytes, file_len(&segment));
+            }
+        }
+    }
+
+    /// Then the whole batch counts, and the error is still that of the write.
+    #[test]
+    fn a_failed_write_whose_length_is_not_known() {
+        let tier = Tier::new();
+        let segment = tier.add(6);
+        let failing = batch(&segment, 2);
+        with_failing(["segment length"; 2], || write_part(failing, 1));
+        assert_eq!(segment.check().unwrap_err().to_string(), "lost");
+        assert_eq!(tier.segments.totals().file_bytes, u64::from(3 * BLOCK));
     }
 
     /// Each record is as durable as its own segment made it, whatever became
@@ -1184,6 +1255,10 @@ mod loom_tests {
     fn add(segments: &Segments, blocks: u32) -> Arc<Segment> {
         static FILE: OnceLock<File> = OnceLock::new();
         let file = FILE.get_or_init(|| tempfile::tempfile().unwrap());
+        add_file(segments, file.try_clone().unwrap(), blocks)
+    }
+
+    fn add_file(segments: &Segments, file: File, blocks: u32) -> Arc<Segment> {
         let header = SegmentHeader {
             region: BLOCK,
             align: BLOCK,
@@ -1191,9 +1266,7 @@ mod loom_tests {
             tier_id: [0; 16],
         };
         let len = BLOCK * (blocks + 1);
-        segments
-            .add(header, file.try_clone().unwrap(), len)
-            .unwrap()
+        segments.add(header, file, len).unwrap()
     }
 
     fn batch(segment: &Arc<Segment>) -> Batch {
@@ -1321,6 +1394,31 @@ mod loom_tests {
             );
             assert_eq!(last == Synced::Yes, synced);
             assert_eq!(segment.synced(2 * BLOCK), Synced::Never);
+        });
+    }
+
+    /// The length found after a write that failed is an old one when the other
+    /// write ends before it is counted.
+    #[test]
+    fn a_failed_write_does_not_undo_what_another_counts() {
+        explore(|| {
+            let segments = Segments::default();
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(BLOCK.into()).unwrap();
+            let segment = add_file(&segments, file, 2);
+            let (failing, other) = (batch(&segment), batch(&segment));
+            let writer = thread::spawn(move || {
+                // Refused once the first failed.
+                let _ = other.write_with(|file, bytes, at| file.write_all_at(bytes, at));
+            });
+            let part = |file: &File, bytes: &[u8], at| {
+                file.write_all_at(&bytes[..1], at)?;
+                Err(io::ErrorKind::StorageFull.into())
+            };
+            assert!(failing.write_with(part).is_err());
+            writer.join().unwrap();
+            let len = segment.file.metadata().unwrap().len();
+            assert_eq!(segments.totals().file_bytes, len);
         });
     }
 

@@ -73,6 +73,7 @@ Recovery uses the engine's snapshot, which names each record by its exact locati
 
 **Directories (Proposed).**
 - The tier has its own directory, separate from the engine's `dir`, and one writer process. It opens only under an exclusive OS lock, not a PID file (Accepted). The configuration name is Pending (engine).
+- The module creates its files with mode 0600, since segments hold values. Whoever makes the tier's directory keeps other users out of it (mode 0700, for example): one who can open it sees the names and sizes of the files, and can take the lock, which keeps the tier from opening. The module does not check the directory's mode.
 - The tier's **identity file** holds the tier id, the record-hash seed (§3.2) and the segment-number limit (below) (Accepted). The id is a random 16-byte UUID (Proposed).
 - **Capture directories** (one per checkpoint, full sync or backup) live inside the tier directory, because hard links cannot cross filesystems. A snapshot's directory also holds its manifest.
 

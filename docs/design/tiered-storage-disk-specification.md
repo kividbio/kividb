@@ -620,7 +620,7 @@ Pipelined group sync, into reused segments (Accepted, #1255). The contract is in
 1. `append` gives the record its id and location and puts it in the current batch (§2.4).
 2. The module writes the batch, also while a sync of an earlier one runs (Accepted).
 3. The sync owner starts a round. It takes the batches whose writes have returned, and syncs every segment they are in (Proposed).
-4. Once all of the round's syncs have succeeded, the `durable()` calls whose records are now all synced complete. A batch whose write had not returned when the round began waits for a later one, and so does a call that waits for that batch.
+4. When the round's syncs have returned, each `durable()` call whose records are now all synced completes, also when the sync of another segment failed. A batch whose write had not returned when the round began waits for a later one, and so does a call that waits for that batch.
 5. The engine installs the entry if the value has not changed, or releases the record (design §3.3).
 
 A record with a segment of its own is written and synced outside the rounds, and is installed on the same condition (step 3, design §4.1).

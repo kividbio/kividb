@@ -3,6 +3,7 @@
 use super::memory::MemoryStore;
 use super::{Expect, ExtentId, Record, SegmentStore};
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 /// Makes each a test of the store in memory and of the one on disk. Both take
@@ -154,14 +155,21 @@ fn a_request_is_answered_for_the_records_it_names(store: &impl SegmentStore) {
 
 /// As the engine does it: append, durable, a while as an entry, release.
 fn threads_demote_and_read(store: &impl SegmentStore) {
+    let appended = &AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for thread in 0..6 {
             scope.spawn(move || {
                 for step in 0..60 {
                     let payload = [thread * 40 + step % 40; 90];
-                    let records = [(); 2].map(|()| append(store, thread, &payload));
-                    // Full at times, which is no error of the records there are.
-                    let records: Vec<_> = records.into_iter().flatten().collect();
+                    let mut records = Vec::new();
+                    for _ in 0..2 {
+                        match append(store, thread, &payload) {
+                            Ok(record) => records.push(record),
+                            // Full at times, which is no error of the records there are.
+                            Err(e) => assert_eq!(e.kind(), io::ErrorKind::StorageFull),
+                        }
+                    }
+                    appended.fetch_add(records.len(), Relaxed);
                     let ids: Vec<_> = records.iter().map(|&(id, _)| id).collect();
                     store.durable(&ids).wait().unwrap();
                     for &(id, is) in &records {
@@ -172,5 +180,6 @@ fn threads_demote_and_read(store: &impl SegmentStore) {
             });
         }
     });
+    assert_ne!(appended.load(Relaxed), 0);
     assert_eq!(held(store), (0, 0));
 }
