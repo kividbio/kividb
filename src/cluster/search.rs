@@ -184,9 +184,10 @@ pub fn in_served(served: &[u64], key: &(impl AsRef<[u8]> + ?Sized)) -> bool {
     served[slot / 64] & (1 << (slot % 64)) != 0
 }
 
-/// The slots a node served at one moment, and how many times it had become the
-/// owner of slots by then: the same before a part of a search is read and after it, the
-/// node served those slots, and held all their keys, throughout.
+/// The slots a node served at one moment, and how many times slots had come to
+/// it, or gone with it to a new master, by then: the same before a part of a
+/// search is read and after it, the node served those slots, and held all their
+/// keys, throughout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Served {
     /// One bit each.
@@ -1343,6 +1344,8 @@ fn done(
 /// ([`ask_again`]), and the error is a placeholder its caller returns, which no
 /// client is sent.
 pub fn fan_out(ctx: &mut Ctx, before: Served) -> Result<Vec<Reply>, String> {
+    // Tests: held here, once this node's part is read.
+    crate::aof::failpoint("search-part-read");
     let after = Served::now(ctx.cluster);
     let moved = ctx.cluster.slots.moved();
     let mut parts = vec![Some(Around {

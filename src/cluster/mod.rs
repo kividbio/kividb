@@ -80,14 +80,16 @@ impl SlotTable {
         }
     }
 
-    /// This node, or the master it replicates, has become the owner of slots.
+    /// This node, or the master it replicates, has become the owner of slots; or
+    /// that master has given some up, and this node is about to follow their
+    /// new owner: for a moment it serves none of them, and then all again.
     /// Said with the table locked, as [`Self::note_moved`] is.
     fn note_gain(&self) {
         self.gains.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// How many times this node, or the master it replicates, has become the
-    /// owner of slots: none has between two reads that find the same count.
+    /// How many times [`Self::note_gain`] was said: between two reads that find
+    /// the same count, no slot this node served went and came back.
     /// An import that begins, or `SETSLOT IMPORTING`, changes no owner and
     /// is not counted.
     pub(crate) fn gains(&self) -> u64 {
@@ -1943,15 +1945,29 @@ impl ClusterState {
     ///   (`routing::RouteDecision::ClusterDown`), and for as long.
     /// * This replica does not hold a copy of its master's dataset, whole up to
     ///   some moment: it is new, or came back without its own, or the copy is
-    ///   being replaced.
+    ///   being replaced, or its indexes are not filled from it yet.
     pub fn search_refusal(&self) -> Option<&'static str> {
-        if !self.enabled || (self.holds_its_shards_data() && !self.checking_its_slots()) {
+        if !self.enabled
+            || (self.holds_its_shards_data()
+                && !self.filling_its_indexes()
+                && !self.checking_its_slots())
+        {
             None
         } else if self.my_master_id().is_some() {
             Some("CLUSTERDOWN This replica does not hold its master's data yet")
         } else {
             Some("CLUSTERDOWN The cluster is down")
         }
+    }
+
+    /// Whether this replica fills its indexes from the dataset of a full sync:
+    /// it goes on doing so if the link to its master ends meanwhile.
+    fn filling_its_indexes(&self) -> bool {
+        self.my_master_id().is_some()
+            && self.hooks.get().is_some_and(|hooks| {
+                let repl_state = &hooks.replica_starter.repl_state;
+                repl_state.rebuilding_indexes.load(Ordering::SeqCst) > 0
+            })
     }
 
     /// See [`Self::search_refusal`].
@@ -2990,6 +3006,8 @@ impl ClusterState {
             if !gains.is_empty() {
                 self.followed_imports.note_gains(owner_id, &gains);
                 self.slots.note_gain();
+            } else if shard_lost_slots {
+                self.slots.note_gain();
             }
             left = moved.len();
             self.slots.note_moved(moved);
@@ -3008,6 +3026,11 @@ impl ClusterState {
         }
         if !changed {
             return;
+        }
+        if shard_lost_slots {
+            // Tests: held here, before this node follows the new owner. Not for
+            // long: a caller may hold `forgotten`, which the cluster's tick takes.
+            crate::aof::failpoint("slots-claimed");
         }
         if yielded {
             self.yielded_to.lock().insert(owner_id);
