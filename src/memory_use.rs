@@ -930,7 +930,9 @@ pub fn over(limit: usize) -> bool {
 /// Whether a thread whose counters were `then` when it last took the sum, and
 /// are `own` now, is to take it again: all the threads together must not go
 /// further than half of `margin` unseen, which is how far below the limit
-/// memory is called near it. Never more than a megabyte a thread.
+/// memory is called near it. A thread can have moved by twice its share since
+/// the sum remembered, which another thread may have taken with this one that
+/// far below where it was. Never more than a megabyte a thread.
 #[inline(always)]
 fn moved_enough(own: (isize, isize), then: (isize, isize), margin: usize) -> bool {
     let moved = own
@@ -940,7 +942,7 @@ fn moved_enough(own: (isize, isize), then: (isize, isize), margin: usize) -> boo
         .saturating_add(own.1.wrapping_sub(then.1).unsigned_abs());
     // Most commands move nothing much: told without the division.
     moved >= 4096
-        && moved >= (margin / (2 * THREADS.load(Ordering::Relaxed).max(1))).clamp(4096, 1 << 20)
+        && moved >= (margin / (4 * THREADS.load(Ordering::Relaxed).max(1))).clamp(4096, 1 << 20)
 }
 
 /// Whether the sum has not been taken for a millisecond, by any thread that
@@ -995,7 +997,8 @@ mod tests {
                 .last()
                 .unwrap_or(0) as usize;
             // Below 4 KiB a thread never sums for what it moved.
-            assert!(most.max(4096) * threads <= (margin / 2).max(4096 * threads));
+            // Twice, for a sum another thread took in between.
+            assert!(2 * most * threads <= (margin / 2).max(2 * 4096 * threads));
             assert!(moved_enough((1 << 20, 0), (0, 0), margin), "{margin}");
             // Freed, or put in flight, counts as much.
             assert!(moved_enough((0, 0), (1 << 20, 0), margin));
@@ -1014,8 +1017,8 @@ mod tests {
         assert!(!over(limit));
         let held = std::thread::spawn(|| vec![1u8; 64 << 20]).join().unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let there = counted();
-        while RECENT.load(Ordering::Relaxed) + (8 << 20) < there {
+        // Counted anew each time: other tests may run beside this one.
+        while RECENT.load(Ordering::Relaxed) + (8 << 20) < counted() {
             assert!(std::time::Instant::now() < until, "never seen");
             assert!(!over(limit));
         }
