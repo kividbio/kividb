@@ -504,8 +504,11 @@ directories of full syncs and backups are removed when they end, and at
 start.
 
 A checkpoint is published in this order:
-1. every record it names is synced (`durable`), with the tier directory's
-   entries for their segments;
+1. every record it names is synced, with the tier directory's entries for
+   their segments. Both are so already: no entry names a record before its
+   sync, and a record counts as synced only once its segment's directory
+   entry is. The checkpoint waits for no sync of an append, and one that
+   fails does not touch it;
 2. its segments are linked into its directory (during resolution);
 3. its files and its directory are synced, so that the links are durable;
 4. the directory is renamed into place;
@@ -548,10 +551,12 @@ a sync of the one before it runs, into segments that were written once and
 are reused.
 
 **When a sync fails,** the demotions waiting for it fail: their records are
-released and their keys stay in memory. Demotion and compaction stop, and the
-module retries on a new segment, with a growing delay; both resume when a
-sync there succeeds. No checkpoint, and no key already on disk, depends on
-it.
+released and their keys stay in memory. Demotion and compaction stop:
+`append` refuses until a delay has passed, then takes records into a new
+segment, whose first sync is the retry. Success ends the stop, and failure
+doubles the delay. No checkpoint, and no key already on disk, depends on the
+failed sync. Nothing past the failed segment's synced end is ever named, so
+compaction can empty that segment as any other, reading up to that end.
 
 The other method measured was root sync (proposals A and B of #1225,
 together): the swap comes as soon as the record is in the segment, and the
@@ -617,9 +622,10 @@ pub trait SegmentStore: Send + Sync {
     /// Appends a record. Returns once it is in the current segment's buffer.
     fn append(&self, record: Record<'_>) -> io::Result<ExtentId>;
 
-    /// Completes when every record appended before the call is synced.
-    /// Batched across callers.
-    fn durable(&self) -> Completion<io::Result<()>>;
+    /// Completes when these records are synced, batched across callers. An
+    /// error means that some of them never will be: none may be named, and
+    /// each is released. It says nothing of other records.
+    fn durable(&self, extents: &[ExtentId]) -> Completion<io::Result<()>>;
 
     /// The record hash of a key, with the tier's seed.
     fn record_hash(&self, key: &[u8]) -> u64;
