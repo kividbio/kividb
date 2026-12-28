@@ -274,8 +274,8 @@ With the tier on, reaching `maxmemory` demotes before it evicts.
 - The eviction sampler (`src/eviction.rs`) picks candidates as it does
   today. With `tier-enabled yes` a candidate is demoted: its value is
   serialized (the `DUMP` encoding of the type, without the footer) and
-  appended to a segment; when the record is as durable as the contract
-  asks ([When a record is synced](#when-a-record-is-synced)), the entry is swapped for an `ON_DISK` one under the shard's
+  appended to a segment; when the record is synced
+  ([When a record is synced](#when-a-record-is-synced)), the entry is swapped for an `ON_DISK` one under the shard's
   write lock, if the value has not changed meanwhile (same block, same
   holders rule as active defrag: a value something else holds is left for
   the next round).
@@ -540,79 +540,54 @@ holds.
 
 ### When a record is synced
 
-Two contracts were measured here. Which one 1.4 takes is open (see
-[Open points](#open-points)).
+**Before its key gives up the value.** The demoter appends, waits for
+`durable()` (one sync serves every caller waiting at that moment), and only
+then swaps the entry. A key on disk never depends on bytes that are not
+synced. This is pipelined group sync: the module writes the next batch while
+a sync of the one before it runs, into segments that were written once and
+are reused.
 
-- **Group sync.** The demoter appends, waits for `durable()` (one sync
-  serves every caller waiting at that moment), and only then swaps the
-  entry. A key on disk never depends on bytes that are not synced. When
-  the sync fails, the demotions waiting for it fail: their records are
-  released and their keys stay in memory. Demotion and compaction stop,
-  and the module retries on a new segment, with a growing delay; both
-  resume when a sync there succeeds.
-- **Root sync** (proposals A and B of #1225, together).
-  *A:* the demoter swaps as soon as the record is in the segment. Records
-  are synced in the background, and at the latest by the next checkpoint,
-  which does not complete until every record its locators name is synced.
-  *B:* the engine's checkpoint is the only durable map from keys to
-  records. The module keeps no durable index of its own; it rebuilds its
-  extent table from the locations the checkpoint names.
+**When a sync fails,** the demotions waiting for it fail: their records are
+released and their keys stay in memory. Demotion and compaction stop, and the
+module retries on a new segment, with a growing delay; both resume when a
+sync there succeeds. No checkpoint, and no key already on disk, depends on
+it.
 
-Why root sync holds after a crash: a restart loads the last completed
-checkpoint and replays the AOF written after it. Every record that
-checkpoint names was synced before it completed. A value demoted after
-that checkpoint was either in the checkpoint (in full, or as a record it
-names) or written since, and then the AOF has the command. No restart
-therefore reads a record appended after the last completed checkpoint.
-With the AOF off a restart returns the last save, as it does today.
+The other method measured was root sync (proposals A and B of #1225,
+together): the swap comes as soon as the record is in the segment, and the
+next checkpoint syncs what it names. It leaves values whose only copies are
+the AOF and bytes not yet synced, needs a flush bound, and needs a rule for
+rereading and rewriting records after a failed sync. Its part B stands under
+either method: the engine's checkpoint is the only durable map from keys to
+records, and the module keeps no durable index of its own.
 
-Measured on an Azure L8s_v3 (8 vCPU, local NVMe, ext4 `noatime`), with
-the harness of #1225, closed loop, 16 producers, appends a second, median
-of three runs:
+Appends a second, as a multiple of root sync's, on an Azure L8s_v3 (local
+NVMe without a volatile write cache), direct I/O, reused segments, batches of
+at most 64, median of 5 pairs, with the harness of #1247:
 
-| I/O | Record | Sync per append | Group sync | Root sync | Root sync, 64 MiB flush bound |
-|---|---|---:|---:|---:|---:|
-| direct | 1 KiB | 10,533 | 75,468 | 162,114 | 160,496 |
-| direct | 4 KiB | 10,060 | 73,285 | 121,824 | 120,360 |
-| buffered | 1 KiB | 8,414 | 76,295 | 252,460 | 243,640 |
-| buffered | 4 KiB | 7,327 | 59,299 | 190,714 | 182,069 |
+| Record | Appends outstanding | ext4 | XFS |
+|---|---|---:|---:|
+| 1 KiB | 16 | 1.30 | 1.17 |
+| 1 KiB | 64 | 1.40 | 1.39 |
+| 1 KiB | 128 | 1.54 | 1.51 |
+| 4 KiB | 16 | 1.14 | 1.13 |
+| 4 KiB | 64 | 1.55 | 1.56 |
+| 4 KiB | 128 | 1.13 | 1.15 |
+| 1 KiB | 16 and 128 in turn | 1.42 | 1.42 |
 
-Several rows varied by 12 to 26 % between runs, so the ratios are good to
-one digit: root sync appends 1.7 to 2.2 times what group sync does with
-direct I/O, and writes about half the device bytes per payload byte (1.07
-to 1.17 against 1.55 to 2.9). For reference, on the same machine size
-Garnet's `SET` to a dataset larger than memory ran at 306,000 a second;
-the workloads differ. The crash model of the same harness found no
-violation for either contract in about 3.5 million crash states.
+In three of these the pairs reach 1.0 or below (4 KiB at 16 on both, 4 KiB
+at 128 on ext4). At the most, 772,000 records of 1 KiB a second were synced,
+and the 99th percentile until a record is synced was 0.13 to 0.90 ms, against
+61 to 809 ms.
 
-What root sync brings with it:
-
-- **A flush bound from the start.** With a root every second and no
-  bound, 185 to 513 MiB of appended records are not yet synced at
-  saturation (direct I/O). A background flush every 64 MiB
-  (`tier-flush-bytes`) holds that at 64 to 100 MiB for 1 to 5 % of the
-  throughput.
-- **Direct I/O for segments.** Buffered appends leave hundreds of MiB to
-  the checkpoint's own sync: its 99th percentile is 216 to 538 ms
-  buffered without the bound, and about 1 ms with direct I/O.
-- **A rule for a sync that fails.** The checkpoint that needed it fails,
-  and nothing else does: the previous checkpoint and its AOF stay the
-  recovery base, the AOF keeps growing, and `INFO persistence` and the log
-  report it the way a failed checkpoint is reported today. The store
-  stops demoting, compacting and retiring segments. The module reports
-  the records the failed sync covered; the engine reads each one, and
-  what reads back and passes its checksum it appends again to a new
-  segment and syncs. In the measurement, waiting for a later sync of the
-  same data instead never completed another checkpoint once little
-  promotion headroom was left, and appending again completed one on the
-  first round. A record that does not read back makes its key answer an
-  error that names the condition, never an empty or another value, and
-  the key is not deleted; its value comes back from the last checkpoint
-  and the AOF (a restart does that; doing it for single keys on a live
-  server is step 4 work). With the AOF off the last saved value is what
-  comes back, as today. Demotion and compaction resume once every record
-  the failed sync covered has been appended again and synced, or released,
-  and a checkpoint has published.
+- **Reused segments are part of the choice.** With segments that are new or
+  grow, a sync also writes the file's metadata, and group sync was slower
+  than root sync in earlier runs: 0.69 to 0.78 of it on XFS.
+- **A mode that waits when nothing is queued** (adaptive group sync) was
+  0.97 to 1.01 times the better of plain and pipelined, and is left out.
+- **A drive with a volatile write cache** is not measured yet. A sync costs a
+  flush there, so demotion may be slower; what a key on disk depends on is
+  the same.
 
 ## The disk module
 
@@ -642,8 +617,8 @@ pub trait SegmentStore: Send + Sync {
     /// Appends a record. Returns once it is in the current segment's buffer.
     fn append(&self, record: Record<'_>) -> io::Result<ExtentId>;
 
-    /// Completes when every record appended before the call is as durable
-    /// as `tier-fsync` asks. Batched across callers.
+    /// Completes when every record appended before the call is synced.
+    /// Batched across callers.
     fn durable(&self) -> Completion<io::Result<()>>;
 
     /// The record hash of a key, with the tier's seed.
@@ -869,10 +844,7 @@ above, and calls in the order `append` → `durable` → (install locator),
 a `read`, `capture` → (cut, freeze) → `resolve` for each id on disk →
 `resolved` → `read_captured` → `finish` → (install the dump) →
 `installed` for a checkpoint, and after a restart `recover` →
-`bind` → `bound` → (AOF replay) → `started`. Under root sync the order is `append` →
-(install locator), with `durable` awaited by the checkpoint before it
-completes; the module then also reports which records a failed sync
-covered.
+`bind` → `bound` → (AOF replay) → `started`.
 
 ## Order of work
 
@@ -889,10 +861,6 @@ Linux NVMe; the hot-path check runs on every one.
 
 ## Open points
 
-- Group sync or root sync ([When a record is synced](#when-a-record-is-synced)):
-  the maintainer's decision. It waits on two measurements: reused segments
-  with few appends outstanding, and a drive with a volatile write cache.
-  Under either, the module keeps no durable index of its own.
 - Which types 1.4 demotes: strings first, with collections once their
   write generation exists (see [Demotion and `maxmemory`](#demotion-and-maxmemory)),
   or all of them in 1.4.
