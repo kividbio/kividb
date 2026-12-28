@@ -1,0 +1,155 @@
+//! Tiered storage: where the records of values on disk are kept.
+//!
+//! [`SegmentStore`] is what the engine asks of the disk module, as the
+//! design has it (`docs/design/TIERED_STORAGE.md`, "The disk module").
+//! Neither side knows more of the other: the module sees records and their
+//! ids, never keys' meaning, commands or locks, and the engine never sees a
+//! file. Nothing uses it yet.
+//!
+//! The calls here are those that keep, read and release records. The ones
+//! for captures and restarts come with the snapshots that need them.
+//!
+//! [`memory::MemoryStore`] keeps its records in memory, for the engine's
+//! tests.
+
+pub mod completion;
+pub mod memory;
+
+pub use completion::{Completer, Completion, completion};
+
+use std::io;
+use std::time::Instant;
+
+/// A record's name while the server runs. It stays the same when compaction
+/// moves the record, and is given to another record once this one is
+/// released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExtentId(pub u32);
+
+/// A record, as it is given to [`SegmentStore::append`].
+#[derive(Clone, Copy, Debug)]
+pub struct Record<'a> {
+    /// [`SegmentStore::record_hash`] of the key it is written for.
+    pub key_hash: u64,
+    /// That key's database, by the identity `SWAPDB` moves with its keys.
+    pub db: u16,
+    /// The value's type and encoding. The module keeps it and does not read
+    /// it.
+    pub kind: u8,
+    pub payload: &'a [u8],
+}
+
+/// What an entry says of its record. A read that finds anything else is an
+/// error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expect {
+    pub key_hash: u64,
+    pub db: u16,
+    /// The payload's length.
+    pub len: u32,
+}
+
+/// A record's payload, in memory the store lends: a buffer of its pool goes
+/// back when this is dropped.
+pub struct Buf(Box<dyn AsRef<[u8]> + Send>);
+
+impl Buf {
+    pub fn new(bytes: impl AsRef<[u8]> + Send + 'static) -> Self {
+        Buf(Box::new(bytes))
+    }
+}
+
+impl std::ops::Deref for Buf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+}
+
+impl std::fmt::Debug for Buf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Buf({} bytes)", self.len())
+    }
+}
+
+/// What a store holds, for `INFO`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TierStats {
+    /// Records an entry may name, and the bytes of their payloads.
+    pub records: u64,
+    pub live_bytes: u64,
+    /// The bytes of the store's files, each file once.
+    pub disk_bytes: u64,
+    /// The memory of the table that finds a record by its id.
+    pub table_bytes: u64,
+    /// Reads admitted and not yet done.
+    pub reads_in_flight: u64,
+}
+
+/// The disk module, as the engine sees it.
+///
+/// For each record the calls come in this order: [`append`], [`durable`],
+/// the entry is made to name it, the entry goes, [`release`]. A read is
+/// [`pin`] with the key's shard locked, then [`read`] or [`read_now`] with
+/// it unlocked.
+///
+/// [`append`]: SegmentStore::append
+/// [`durable`]: SegmentStore::durable
+/// [`release`]: SegmentStore::release
+/// [`pin`]: SegmentStore::pin
+/// [`read`]: SegmentStore::read
+/// [`read_now`]: SegmentStore::read_now
+pub trait SegmentStore: Send + Sync {
+    /// A record held where it is, with what it is expected to be. Dropping
+    /// it lets go.
+    type Pinned: Send;
+
+    /// Takes a record, and names it. Returns once its bytes are copied: the
+    /// payload is free to change after that.
+    ///
+    /// An error means that nothing was kept, and the value stays in memory:
+    /// `StorageFull` when the disk has reached its bound, `OutOfMemory` when
+    /// no id can be given, `InvalidInput` when the payload is longer than the
+    /// store keeps in one record, which is never more than `u32::MAX` bytes.
+    fn append(&self, record: Record<'_>) -> io::Result<ExtentId>;
+
+    /// Done when every record appended before this call is as durable as
+    /// the configuration asks. An error says that some may not be.
+    fn durable(&self) -> Completion<()>;
+
+    /// The hash that names a key in its record. It is the same after a
+    /// restart, for the same store.
+    fn record_hash(&self, key: &[u8]) -> u64;
+
+    /// Holds a record where it is now. Called with the shard of its entry
+    /// locked, so it never waits for the disk, and `extent` is one that is
+    /// not released. Once it returns, the read needs neither the entry nor
+    /// the id: both may go, and the id may name another record.
+    fn pin(&self, extent: ExtentId, expect: Expect) -> Self::Pinned;
+
+    /// Reads a record, and checks it against what was expected. Never waits:
+    /// a read past what the store admits at once has until `deadline` to be
+    /// admitted.
+    ///
+    /// Gives the payload that was appended, or an error: `InvalidData` when
+    /// the record is damaged or another one, `WouldBlock` when it was not
+    /// admitted in time.
+    fn read(&self, pinned: Self::Pinned, deadline: Instant) -> Completion<Buf>;
+
+    /// [`read`](SegmentStore::read), waiting for it: for the callers with no
+    /// connection to park.
+    fn read_now(&self, pinned: Self::Pinned, deadline: Instant) -> io::Result<Buf> {
+        self.read(pinned, deadline).wait()
+    }
+
+    /// No entry names the record any more, or none ever did. Called once for
+    /// each record. It never waits for the disk and cannot fail: a deletion
+    /// calls it with its shard locked.
+    ///
+    /// `len` is the payload's length, as in [`Expect`]: the store counts the
+    /// bytes that go without reading the record or keeping its length.
+    fn release(&self, extent: ExtentId, len: u32);
+
+    fn stats(&self) -> TierStats;
+}
