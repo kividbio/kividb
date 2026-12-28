@@ -409,49 +409,47 @@ fn ordered<T>(db: usize, key: &[u8], swap: impl FnOnce() -> T) -> Option<T> {
 /// written (`clean`). Whether it did.
 fn back(store: &Store, db: usize, held: EntryRef, clean: Clean) -> bool {
     let key: Box<[u8]> = held.key().into();
-    let Clean {
-        now,
-        before,
-        db: written_for,
-    } = clean;
     // What is let go of here goes with nothing locked.
+    let mut both = Some((held, clean));
     let mut gone = None;
-    let mut kept_not = None;
-    let went = ordered(db, &key, || {
+    let mut elsewhere = false;
+    ordered(db, &key, || {
         let mut map = crate::write_lock!(get_shard(&store[db], &key));
+        // Moved to another database since: its record says none.
+        elsewhere = both.as_ref().is_some_and(|(_, clean)| {
+            let at = clean.before.on_disk();
+            identity_of(db) != clean.db && at.is_some_and(|at| at.record_of.is_none())
+        });
+        if elsewhere {
+            return;
+        }
+        let Some((held, Clean { now, before, db })) = both.take() else {
+            return;
+        };
         // For the entry to have the table's hold and `held` alone.
         drop(now);
-        // Moved to another database since: its record says none.
-        let elsewhere = identity_of(db) != written_for;
-        if elsewhere && before.on_disk().is_some_and(|at| at.record_of.is_none()) {
-            kept_not = Some((held, before));
-            return false;
-        }
         match map.back_to(held, before) {
-            Ok(value) => {
-                gone = Some(value);
-                true
-            }
-            // In use: kept on, if it is its key's still.
-            Err((held, before)) if map.holds(&key, &held) => {
-                clean::keep(Clean {
-                    now: held,
-                    before,
-                    db: written_for,
-                });
-                false
-            }
-            Err(others) => {
-                kept_not = Some(others);
-                false
+            Ok(value) => gone = Some(value),
+            Err((held, before)) => {
+                let now = held.clone();
+                both = Some((held, Clean { now, before, db }));
             }
         }
     });
-    let went = went == Some(true);
-    if !went {
-        LEFT.fetch_add(1, Ordering::Relaxed);
+    if gone.is_some() {
+        return true;
     }
-    went
+    LEFT.fetch_add(1, Ordering::Relaxed);
+    // In use, or its hash tag is: kept on, if the entry is its key's still.
+    if let Some((held, clean)) = both.take_if(|_| !elsewhere) {
+        let mut clean = Some(clean);
+        let map = crate::read_lock!(get_shard(&store[db], &key));
+        if map.holds(&key, &held) {
+            clean.take().into_iter().for_each(clean::keep);
+        }
+        drop(map);
+    }
+    false
 }
 
 /// Have the key of `held` name its record on disk, `at`, in place of its value,

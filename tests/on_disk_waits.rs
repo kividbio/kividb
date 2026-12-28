@@ -681,3 +681,23 @@ fn a_transaction_whose_client_is_killed_does_not_run() {
         assert_eq!(other.cmd("GET a"), "hello", "{io}");
     }
 }
+
+/// A command that names one key millions of times holds its value once.
+#[test]
+fn a_key_named_millions_of_times_is_held_once() {
+    const TIMES: usize = 2_100_000;
+    for io in io_models() {
+        let setup = ["SET a v", "SET b w", "SET c x"];
+        let (server, mut other) = Server::with(io, &setup, "b c");
+        assert_eq!(other.cmd("DEBUG TIER SLOW 0"), "OK");
+        // In memory, and on disk.
+        for (key, value) in [("a", "v"), ("c", "x")] {
+            let mut conn = server.conn();
+            conn.send(&format!("MGET b {}", format!("{key} ").repeat(TIMES)));
+            let reply = conn.read();
+            assert_eq!(reply.len(), 3 + 2 * TIMES, "{io}: {key}");
+            assert!(reply.starts_with(&format!("[w {value} {value}")), "{io}");
+        }
+        assert_eq!(other.cmd("GET a"), "v", "{io}");
+    }
+}

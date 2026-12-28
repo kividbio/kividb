@@ -1768,15 +1768,17 @@ fn dispatched_again_after_waiting(
     started: std::time::Instant,
     mut reply: Vec<u8>,
 ) -> Vec<u8> {
+    // What was read back for it in place, until it has run.
+    let mut pins = crate::store::promote::Pins::default();
     while sent_back_to_wait(&reply) {
         if reply == READ_BACK_FIRST {
             if let Some(held) = crate::commands::blocking::hold_for_disk(ctx) {
                 return held;
             }
-            let _pins = match crate::store::promote::promote_met(ctx.store) {
-                Ok(read) => read,
+            match crate::store::promote::promote_met(ctx.store) {
+                Ok(read) => pins.join(read),
                 Err(e) => return not_read(ctx.client_registry, ctx.client_id, &e),
-            };
+            }
             reply = crate::store::promote::again(|| run_command(ctx, name, started));
             continue;
         }

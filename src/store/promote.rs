@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 thread_local! {
-    static MET: RefCell<Vec<EntryRef>> = const { RefCell::new(Vec::new()) };
+    /// By where each is: once, however often the command names its key. A hold
+    /// for each would be as many as a client cares to name.
+    static MET: RefCell<BTreeMap<usize, EntryRef>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Values read back into memory since the server started.
@@ -68,7 +70,9 @@ pub fn handed_over(at: OnDisk, from: (&[u8], usize), to: (&[u8], usize)) -> OnDi
 
 /// A lookup asked for this entry's value, which is on disk.
 pub(super) fn meet(entry: EntryRef) {
-    MET.with_borrow_mut(|met| met.push(entry));
+    MET.with_borrow_mut(|met| {
+        met.entry(entry.id()).or_insert(entry);
+    });
 }
 
 /// Whether values may be on disk. Commands ask the flag they test anyway
@@ -86,7 +90,7 @@ pub fn met() -> bool {
 /// What a look nobody asked about met on this thread, as a sweep's, is not the
 /// next command's.
 pub fn forget_met() {
-    MET.with_borrow_mut(Vec::clear);
+    MET.with_borrow_mut(BTreeMap::clear);
 }
 
 /// Before the command `name` runs, with its gates held: whether it is to have
@@ -329,11 +333,10 @@ pub fn promoted() -> u64 {
 /// What it gives is to be kept until the command has run.
 pub fn promote_met(store: &Store) -> std::io::Result<Pins> {
     let mut pins = Pins::default();
-    for held in MET.take() {
+    for held in MET.take().into_values() {
         if let Ok(read) = Read::begin(store, held) {
             let payload = read.payload.wait();
-            pins.held
-                .extend(install(store, read.held, read.db, payload).0?);
+            pins.hold(install(store, read.held, read.db, payload).0?);
         }
     }
     Ok(pins)
@@ -444,7 +447,8 @@ type Outcome = Result<Option<EntryRef>, Arc<std::io::Error>>;
 /// command would never have them all.
 #[derive(Default)]
 pub struct Pins {
-    held: Vec<EntryRef>,
+    /// By where each is, once.
+    held: BTreeMap<usize, EntryRef>,
     /// Whether it was looked for what the command needs from disk.
     pub looked: bool,
 }
@@ -453,6 +457,12 @@ impl Pins {
     pub fn join(&mut self, other: Pins) {
         self.held.extend(other.held);
         self.looked |= other.looked;
+    }
+
+    fn hold(&mut self, entry: Option<EntryRef>) {
+        if let Some(entry) = entry {
+            self.held.entry(entry.id()).or_insert(entry);
+        }
     }
 }
 
@@ -531,7 +541,7 @@ pub struct Reads {
 /// its client, or end, and others wait for the same value.
 pub fn begin(store: &Store) -> Reads {
     let mut waits = Vec::new();
-    for held in MET.take() {
+    for held in MET.take().into_values() {
         let at = held.id();
         let (tell, told) = oneshot::channel();
         waits.push(told);
@@ -562,7 +572,7 @@ pub fn begin(store: &Store) -> Reads {
     Reads {
         waits,
         pins: Pins {
-            held: Vec::new(),
+            held: BTreeMap::new(),
             looked: true,
         },
         takes: false,
@@ -591,9 +601,7 @@ impl Reads {
         let name = String::from_utf8_lossy(name).to_ascii_uppercase();
         for pos in crate::keyspec::key_positions(&name, cmd).iter() {
             let held = crate::read_lock!(get_shard(shards, cmd[pos])).get_ref(cmd[pos]);
-            self.pins
-                .held
-                .extend(held.filter(|held| held.disk().is_none()));
+            self.pins.hold(held.filter(|held| held.disk().is_none()));
         }
         self
     }
@@ -644,7 +652,7 @@ impl Reads {
                 Err(_) => Err(std::io::ErrorKind::BrokenPipe.into()),
             };
             outcome = outcome.and_then(|mut pins| {
-                pins.held.extend(ended?);
+                pins.hold(ended?);
                 Ok(pins)
             });
         }

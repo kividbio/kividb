@@ -47,8 +47,12 @@ fn part(id: usize) -> &'static Mutex<AHashMap<usize, Clean>> {
 /// lets go of the entry before it is here.
 pub(super) fn keep(clean: Clean) {
     let id = clean.now.id();
-    if part(id).lock().insert(id, clean).is_none() {
-        COUNT.fetch_add(1, Ordering::Relaxed);
+    // First, so that it is never less than there are: at none, `forget` does
+    // not look.
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    let was = part(id).lock().insert(id, clean);
+    if was.is_some() {
+        COUNT.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
