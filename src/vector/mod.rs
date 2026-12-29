@@ -1921,7 +1921,7 @@ pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), S
         for shard in db.iter() {
             let map = shard.read();
             let past = |key: &[u8]| {
-                let found = map.look(key).and_then(|(_, expires)| expires);
+                let found = map.expires(key);
                 found.is_some_and(crate::commands::helpers::is_past)
             };
             for (key, value) in map.iter() {

@@ -545,6 +545,10 @@ pub fn sweep(store: &Store, index_store: &IndexStore) -> bool {
         }
         if there == 0 {
             there = bring_back(store, left, now);
+            // A pause may have begun while it waited for the disk.
+            if policy(store) != Policy::Expire {
+                break;
+            }
         }
         let ((db, key), rest) = left.split_first().expect("not empty");
         (left, there) = (rest, there - 1);

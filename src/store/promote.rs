@@ -382,6 +382,8 @@ pub fn read_back(db: &super::Db, at: usize, key: &[u8]) -> std::io::Result<()> {
 const AT_ONCE: usize = 16 << 20;
 /// How many values it reads at once.
 const READS_AT_ONCE: usize = 64;
+/// How many keys it looks at, most of which may be in memory.
+const LOOKED_AT_ONCE: usize = 1024;
 
 /// Read back the values on disk of the first of `keys`, each with its database, all
 /// at once, waiting for them here: for the sweep of fields (`field_expiry`), and
@@ -395,7 +397,7 @@ pub fn read_all_back(
     let mut reads = Vec::new();
     let (mut looked, mut bytes) = (0, 0);
     for (db, key) in keys {
-        if reads.len() == READS_AT_ONCE || bytes >= AT_ONCE {
+        if reads.len() == READS_AT_ONCE || bytes >= AT_ONCE || looked == LOOKED_AT_ONCE {
             break;
         }
         let held = store
