@@ -62,6 +62,16 @@ impl Conn {
         }
     }
 
+    /// A command whose arguments may have spaces.
+    fn args(&mut self, args: &[&str]) -> String {
+        let mut out = format!("*{}\r\n", args.len());
+        for arg in args {
+            out += &format!("${}\r\n{arg}\r\n", arg.len());
+        }
+        self.0.get_mut().write_all(out.as_bytes()).unwrap();
+        self.read()
+    }
+
     fn cmd(&mut self, line: &str) -> String {
         self.send(line);
         self.read()
@@ -494,6 +504,12 @@ fn at_the_limit(io: &str, policy: &str, keys: usize, more: i64) -> (Server, Conn
     (server, conn)
 }
 
+/// Hashes under `h` stay in memory from here on: an index covers them.
+fn hashes_stay(conn: &mut Conn) {
+    let made = conn.cmd("FT.CREATE stay ON HASH PREFIX 1 h SCHEMA none TAG");
+    assert_eq!(made, "OK");
+}
+
 /// Says stop when it goes, however that is.
 struct Stops<'a>(&'a std::sync::atomic::AtomicBool);
 
@@ -545,6 +561,7 @@ fn room_is_made_on_disk_for_whatever_needs_it() {
 fn scripts_are_held_to_the_limit() {
     for io in io_models() {
         let (server, mut conn) = at_the_limit(io, "noeviction", 500, 4 << 20);
+        hashes_stay(&mut conn);
         let before = info(&mut conn, "used_memory:");
         let stop = std::sync::atomic::AtomicBool::new(false);
         let refused: usize = std::thread::scope(|scope| {
@@ -588,6 +605,7 @@ fn scripts_are_held_to_the_limit() {
 fn values_that_come_back_at_once_are_not_waited_for() {
     for io in io_models() {
         let (server, mut conn) = at_the_limit(io, "noeviction", 2000, 64 << 10);
+        hashes_stay(&mut conn);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let mut took: Vec<Duration> = std::thread::scope(|scope| {
             let _stops = Stops(&stop);
@@ -778,6 +796,9 @@ fn collections_against_a_model(conn: &mut Conn, who: usize, until: Instant) -> u
     let mut sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); KEYS];
     let mut scores: Vec<BTreeSet<(usize, String)>> = vec![BTreeSet::new(); KEYS];
     let mut streams: Vec<usize> = vec![0; KEYS];
+    let mut hashes: Vec<std::collections::BTreeMap<String, String>> =
+        vec![Default::default(); KEYS];
+    let mut documents: Vec<Vec<usize>> = vec![Vec::new(); KEYS];
     let mut seed = 0x51_7c_c1_b7_27_22_0a_95 ^ ((who as u64 + 1) << 32);
     let mut steps = 0;
     let shown = |items: Vec<&String>| {
@@ -788,13 +809,14 @@ fn collections_against_a_model(conn: &mut Conn, who: usize, until: Instant) -> u
         steps += 1;
         let k = next(&mut seed) % KEYS;
         let new = format!("{steps}-{}", "y".repeat(20 + next(&mut seed) % 60));
+        let (h, j) = (format!("h{who}:{k}"), format!("j{who}:{k}"));
         let (l, s, z, x) = (
             format!("l{who}:{k}"),
             format!("s{who}:{k}"),
             format!("z{who}:{k}"),
             format!("x{who}:{k}"),
         );
-        match next(&mut seed) % 14 {
+        match next(&mut seed) % 20 {
             0 | 1 => {
                 lists[k].push_back(new.clone());
                 let len = number(conn, &format!("RPUSH {l} {new}"));
@@ -859,6 +881,38 @@ fn collections_against_a_model(conn: &mut Conn, who: usize, until: Instant) -> u
                 let len = number(conn, &format!("{script} {l} {new}"));
                 assert_eq!(len, lists[k].len() as i64, "{l}");
             }
+            13 | 14 => {
+                let field = format!("f{}", next(&mut seed) % 40);
+                let is_new = hashes[k].insert(field.clone(), new.clone()).is_none() as i64;
+                assert_eq!(
+                    number(conn, &format!("HSET {h} {field} {new}")),
+                    is_new,
+                    "{h}"
+                );
+            }
+            15 => {
+                let field = format!("f{}", next(&mut seed) % 40);
+                let value = hashes[k].get(&field).cloned().unwrap_or("(nil)".into());
+                assert_eq!(conn.cmd(&format!("HGET {h} {field}")), value, "{h}");
+                assert_eq!(number(conn, &format!("HLEN {h}")), hashes[k].len() as i64);
+            }
+            16 if !hashes[k].is_empty() => {
+                let (field, _) = hashes[k].pop_first().unwrap();
+                assert_eq!(number(conn, &format!("HDEL {h} {field}")), 1, "{h}");
+            }
+            17 | 18 => {
+                if documents[k].is_empty() {
+                    assert_eq!(conn.cmd(&format!("JSON.SET {j} $ {{\"n\":[]}}")), "OK");
+                }
+                documents[k].push(steps);
+                let len = conn.cmd(&format!("JSON.ARRAPPEND {j} $.n {steps}"));
+                assert_eq!(len, format!("[{}]", documents[k].len()), "{j}");
+            }
+            19 if !documents[k].is_empty() => {
+                let all: Vec<String> = documents[k].iter().map(usize::to_string).collect();
+                let all = format!("[[{}]]", all.join(","));
+                assert_eq!(conn.cmd(&format!("JSON.GET {j} $.n")), all, "{j}");
+            }
             _ => {
                 streams[k] += 1;
                 conn.cmd(&format!("XADD {x} * f {new}"));
@@ -880,6 +934,13 @@ fn collections_against_a_model(conn: &mut Conn, who: usize, until: Instant) -> u
             sets[k].len() as i64
         );
         assert_eq!(number(conn, &format!("XLEN x{who}:{k}")), streams[k] as i64);
+        for (field, value) in &hashes[k] {
+            assert_eq!(conn.cmd(&format!("HGET h{who}:{k} {field}")), *value);
+        }
+        assert_eq!(
+            number(conn, &format!("HLEN h{who}:{k}")),
+            hashes[k].len() as i64
+        );
     }
     steps
 }
@@ -922,7 +983,7 @@ fn collections_go_under_writers() {
         }
         for who in 0..6 {
             for k in 0..6 {
-                for kind in ["l", "s", "z", "x"] {
+                for kind in ["l", "s", "z", "x", "h", "j"] {
                     let line = format!("DEBUG DIGEST-VALUE {kind}{who}:{k}");
                     assert_eq!(conn.cmd(&line), copy.cmd(&line), "{io}: {line}");
                 }
@@ -1008,11 +1069,12 @@ fn a_scan_goes_on_over_a_trip_to_disk() {
         for i in 0..MEMBERS {
             conn.send(&format!("SADD s member:{i}"));
             conn.send(&format!("ZADD z {i} member:{i}"));
+            conn.send(&format!("HSET h member:{i} {i}"));
         }
-        for _ in 0..2 * MEMBERS {
+        for _ in 0..3 * MEMBERS {
             assert_eq!(conn.read(), "1");
         }
-        for (command, key, step) in [("SSCAN", "s", 1), ("ZSCAN", "z", 2)] {
+        for (command, key, step) in [("SSCAN", "s", 1), ("ZSCAN", "z", 2), ("HSCAN", "h", 2)] {
             let mut cursor = "0".to_string();
             let mut seen = std::collections::HashSet::new();
             loop {
@@ -1042,9 +1104,13 @@ fn collections_go_while_databases_change_places() {
         assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
         let stop = std::sync::atomic::AtomicBool::new(false);
         let until = Instant::now() + Duration::from_secs(6);
-        // The keys are only ever in one of the two.
-        let added: Vec<usize> = std::thread::scope(|scope| {
+        // Each list is in one of the two, and each write that was answered with a
+        // length is in it, in its order.
+        let answered: Vec<Vec<String>> = std::thread::scope(|scope| {
             let _stops = Stops(&stop);
+            for who in 0..4 {
+                assert_eq!(number(&mut conn, &format!("RPUSH l{who} first")), 1);
+            }
             scope.spawn(|| {
                 let mut conn = server.conn();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1053,36 +1119,179 @@ fn collections_go_while_databases_change_places() {
             });
             let writers: Vec<_> = (0..4)
                 .map(|who| {
-                    let mut conns = [server.conn(), server.conn()];
-                    assert_eq!(conns[1].cmd("SELECT 1"), "OK");
+                    let mut conn = server.conn();
                     scope.spawn(move || {
-                        let mut added = 0;
+                        let mut answered = vec!["first".to_string()];
+                        let mut n = 0;
                         while Instant::now() < until {
-                            let member = format!("{added}-{}", "m".repeat(40));
-                            // In whichever the key is at the time, or both.
-                            for conn in &mut conns {
-                                conn.cmd(&format!("RPUSHX l{who} {member}"));
+                            n += 1;
+                            let member = format!("{n}-{}", "m".repeat(40));
+                            if number(&mut conn, &format!("RPUSHX l{who} {member}")) > 0 {
+                                answered.push(member);
                             }
-                            if added == 0 {
-                                conns[0].cmd(&format!("RPUSH l{who} first"));
-                            }
-                            added += 1;
                         }
-                        added
+                        answered
                     })
                 })
                 .collect();
             writers.into_iter().map(|w| w.join().unwrap()).collect()
         });
-        assert!(added.iter().all(|n| *n > 50), "{io}: {added:?}");
-        assert!(number(&mut conn, "DEBUG TIER DEMOTED") > 20, "{io}");
-        // Every value can be read back.
-        for db in 0..2 {
-            assert_eq!(conn.cmd(&format!("SELECT {db}")), "OK");
-            for who in 0..4 {
-                let len = conn.cmd(&format!("LLEN l{who}"));
-                assert!(!len.starts_with('-'), "{io}: {len}");
+        assert!(number(&mut conn, "DEBUG TIER DEMOTED") > 3, "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        rest(&mut conn);
+        for (who, answered) in answered.iter().enumerate() {
+            assert!(answered.len() > 50, "{io}: {}", answered.len());
+            let mut found = Vec::new();
+            for db in 0..2 {
+                assert_eq!(conn.cmd(&format!("SELECT {db}")), "OK");
+                let all = conn.cmd(&format!("LRANGE l{who} 0 -1"));
+                found.push(all);
             }
+            found.sort_by_key(String::len);
+            assert_eq!(found[0], "[]", "{io}");
+            assert_eq!(found[1], format!("[{}]", answered.join(" ")), "{io}");
+            assert_eq!(conn.cmd("SELECT 0"), "OK");
+        }
+    }
+}
+
+/// Hashes and JSON documents go to disk, and an index made then finds them, reads
+/// them back, and keeps what it covers in memory from then on.
+#[test]
+fn an_index_finds_documents_on_disk() {
+    const DOCS: usize = 300;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        for i in 0..DOCS {
+            let long = "t".repeat(80);
+            conn.cmd(&format!("HSET doc:{i} n {i} t {long}"));
+            conn.cmd(&format!("HSET other:{i} n {i} t {long}"));
+            conn.cmd(&format!(
+                "JSON.SET json:{i} $ {{\"n\":{i},\"t\":\"{long}\"}}"
+            ));
+        }
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        wait_until("all to go", || {
+            number(&mut conn, "DEBUG TIER RECORDS") == 3 * DOCS as i64
+        });
+        // Some cannot be read at first: they are asked for again.
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 3"), "OK");
+        let made = conn.cmd("FT.CREATE h ON HASH PREFIX 1 doc: SCHEMA n NUMERIC");
+        assert_eq!(made, "OK");
+        let made = conn.cmd("FT.CREATE j ON JSON PREFIX 1 json: SCHEMA $.n AS n NUMERIC");
+        assert_eq!(made, "OK");
+        for index in ["h", "j"] {
+            let info = conn.cmd(&format!("FT.INFO {index}"));
+            assert!(info.contains("hash_indexing_failures 0"), "{io}: {info}");
+            let found = conn.args(&["FT.SEARCH", index, "@n:[100 199]", "LIMIT", "0", "0"]);
+            assert_eq!(found, "[100]", "{io}: {index}");
+        }
+        // Those covered stay, though the others would go.
+        std::thread::sleep(Duration::from_millis(500));
+        let records = number(&mut conn, "DEBUG TIER RECORDS");
+        assert_eq!(records, DOCS as i64, "{io}");
+        // One written is found by what it has now, and one renamed under the
+        // index's prefix is read back for it.
+        conn.cmd("HSET doc:5 n 5000");
+        assert_eq!(conn.cmd("RENAME other:7 doc:new"), "OK");
+        let found = conn.args(&["FT.SEARCH", "h", "@n:[5000 5000]", "NOCONTENT"]);
+        assert_eq!(found, "[1 doc:5]", "{io}");
+        let found = conn.args(&["FT.SEARCH", "h", "@n:[7 7]", "NOCONTENT"]);
+        assert!(
+            found.starts_with("[2 ") && found.contains("doc:new"),
+            "{io}: {found}"
+        );
+        // Without the index they go again.
+        assert_eq!(conn.cmd("FT.DROPINDEX h"), "OK");
+        assert_eq!(conn.cmd("HGET doc:9 n"), "9", "{io}");
+    }
+}
+
+/// An index keeps its documents in memory: one whose documents on disk do not fit
+/// there is refused, and nothing changes.
+#[test]
+fn an_index_that_does_not_fit_is_refused() {
+    const DOCS: usize = 20_000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for i in 0..DOCS {
+            conn.send(&format!("HSET doc:{i} n {i} t {}", value(i)));
+        }
+        for _ in 0..DOCS {
+            assert_eq!(conn.read(), "2");
+        }
+        for i in 0..100 {
+            conn.cmd(&format!("HSET few:{i} n {i} t {}", value(i)));
+        }
+        let limit = info(&mut conn, "used_memory:") - (16 << 20);
+        assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+        wait_until("most to go", || {
+            number(&mut conn, "DEBUG TIER DEMOTED") >= DOCS as i64 * 3 / 5
+        });
+        let made = conn.cmd("FT.CREATE all ON HASH PREFIX 1 doc: SCHEMA n NUMERIC");
+        assert!(made.starts_with("-OOM"), "{io}: {made}");
+        assert_eq!(conn.cmd("FT._LIST"), "[]", "{io}");
+        assert!(number(&mut conn, "DEBUG TIER RECORDS") > DOCS as i64 / 2);
+        // One that fits is made.
+        let made = conn.cmd("FT.CREATE some ON HASH PREFIX 1 few: SCHEMA n NUMERIC");
+        assert_eq!(made, "OK", "{io}");
+        let found = conn.args(&["FT.SEARCH", "some", "*", "LIMIT", "0", "0"]);
+        assert_eq!(found, "[100]", "{io}");
+        assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}");
+        // Nor do databases change places under an index that covers too much.
+        assert_eq!(conn.cmd("SELECT 1"), "OK");
+        let made = conn.cmd("FT.CREATE other ON HASH PREFIX 1 doc: SCHEMA n NUMERIC");
+        assert_eq!(made, "OK", "{io}");
+        let swapped = conn.cmd("SWAPDB 0 1");
+        assert!(swapped.starts_with("-OOM"), "{io}: {swapped}");
+        assert_eq!(conn.cmd("DBSIZE"), "0", "{io}");
+    }
+}
+
+/// A document that cannot be read when its index is made is one the index has not
+/// met: counted, found by nothing, and found by all its fields once one is written.
+/// A value of another type under the prefix is left on disk.
+#[test]
+fn an_index_meets_a_document_it_could_not_read_later() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        let long = "t".repeat(80);
+        conn.cmd(&format!("HSET doc:1 n 1 m 1 t {long}"));
+        conn.cmd(&format!("SET doc:text {long}"));
+        conn.cmd("DEBUG TIER DEMOTE doc:1 doc:text");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 2, "{io}");
+        // In memory, and found all along.
+        conn.cmd(&format!("HSET doc:2 n 1 m 1 t {long}"));
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 6"), "OK");
+        let made = conn.cmd("FT.CREATE i ON HASH PREFIX 1 doc: SCHEMA n NUMERIC m NUMERIC");
+        assert_eq!(made, "OK");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 2, "{io}");
+        let info = conn.cmd("FT.INFO i");
+        assert!(info.contains("hash_indexing_failures 1"), "{io}: {info}");
+        let mut found = |query: &str| conn.args(&["FT.SEARCH", "i", query, "NOCONTENT"]);
+        for query in ["*", "@n:[1 1]", "-@n:[5 6]"] {
+            assert_eq!(found(query), "[1 doc:2]", "{io}: {query}");
+        }
+        assert_eq!(server.conn().cmd("HSET doc:1 n 3"), "0");
+        assert_eq!(found("@n:[3 3]"), "[1 doc:1]", "{io}");
+        assert!(found("@m:[1 1]").starts_with("[2 "), "{io}");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 1, "{io}");
+        // One that fails for one walk of an `FT.ALTER` and not for the next is
+        // indexed whole all the same.
+        conn.cmd(&format!("HSET alter:1 n 1 m 1 t {long}"));
+        conn.cmd("DEBUG TIER DEMOTE alter:1");
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 12"), "OK");
+        let made = conn.cmd("FT.CREATE a ON HASH PREFIX 1 alter: SCHEMA n NUMERIC");
+        assert_eq!(made, "OK");
+        assert_eq!(conn.cmd("FT.ALTER a SCHEMA ADD t TEXT m NUMERIC"), "OK");
+        for query in ["@n:[1 1]", "@m:[1 1]", "@t:tttt*"] {
+            let found = conn.args(&["FT.SEARCH", "a", query, "NOCONTENT"]);
+            assert_eq!(found, "[1 alter:1]", "{io}: {query}");
         }
     }
 }

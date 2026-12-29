@@ -344,6 +344,40 @@ pub fn promote_met(store: &Store) -> std::io::Result<Pins> {
     Ok(pins)
 }
 
+/// Read `key`'s value back, if it is on disk, waiting for it here: for a walk over
+/// the documents of a search index, which holds the key's order. `db` is the
+/// database at place `at`.
+pub fn read_back(db: &super::Db, at: usize, key: &[u8]) -> std::io::Result<()> {
+    let shard = get_shard(db, key);
+    let found = {
+        let map = crate::read_lock!(shard);
+        map.get_ref(key).and_then(|held| {
+            let disk = held.disk()?;
+            let tier = crate::tier::store()?;
+            let of = disk.record_of;
+            let (key_hash, db) = of.unwrap_or_else(|| (tier.record_hash(key), identity_of(at)));
+            let expect = Expect {
+                key_hash,
+                db,
+                len: disk.len,
+            };
+            Some((held, tier.pin(disk.extent, expect), tier))
+        })
+    };
+    let Some((held, pinned, tier)) = found else {
+        return Ok(());
+    };
+    let payload = tier.read_now(pinned, Instant::now() + READ_TIMEOUT)?;
+    let value = crate::snapshot::value_of_record(&payload).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "a record that is no value")
+    })?;
+    let before = crate::write_lock!(shard).promote(held, value);
+    if before.is_ok() {
+        PROMOTED.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 /// A value being read back.
 struct Read {
     held: EntryRef,
@@ -572,16 +606,17 @@ pub fn begin(store: &Store) -> Reads {
         tokio::spawn(async move {
             let Read { held, db, payload } = read;
             let payload = payload.await;
-            let put = move || {
-                let (installed, held) = install(&store, held, db, payload);
-                reading.ended(installed.map_err(Arc::new), held);
-            };
+            let put = move || install(&store, held, db, payload);
             // A large value takes a while to build: not on a thread that serves
-            // connections.
-            if long {
-                let _ = crate::cpus::spawn_blocking(put).await;
+            // connections. `reading` stays here, and tells those that wait
+            // however this ends.
+            let put = if long {
+                crate::cpus::spawn_blocking(put).await
             } else {
-                put();
+                Ok(put())
+            };
+            if let Ok((installed, held)) = put {
+                reading.ended(installed.map_err(Arc::new), held);
             }
         });
     }

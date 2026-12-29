@@ -1041,7 +1041,7 @@ fn room_for(cmd: &[&[u8]], env: &ClientExecEnv) -> Option<tokio::time::Instant> 
         return None;
     }
     let activity = env.client_registry.activity(env.client_id)?;
-    crate::store::demote::deadline(&activity)
+    crate::store::demote::deadline(&activity, 0)
 }
 
 /// Whether the keys a script declares have values on disk, noted for

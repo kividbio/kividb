@@ -584,6 +584,15 @@ fn create(ctx: &mut Ctx) -> Result<(), String> {
     def.name = name.clone();
     def.skipped_scan = skip_initial_scan;
     let given = crate::cluster::ddl::given(ctx);
+    // One at a time from here to the end of its walk, which brings back documents
+    // that the next one counts. Not a script's that holds its keys' order: the walk
+    // of the one before may be waiting for that.
+    static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let waits = crate::store::promote::on() && !crate::write_order::holds_stripes();
+    let _one = waits.then(|| ONE.lock());
+    if !skip_initial_scan && !ctx.apply_replication && !ctx.index_store.read().contains_key(&name) {
+        crate::vector::documents_fit(&[(&ctx.store[def.db_index], &def)])?;
+    }
     {
         let mut store = ctx.index_store.write_to_add()?;
         if store.contains_key(&name) {

@@ -12,9 +12,9 @@
 //!
 //! A collection changes with its entry staying the same, so that the entry cannot
 //! tell: its writers do (`write_order::writes`). It is watched from before it is
-//! serialized until the swap. Not hashes and JSON documents, so far, which
-//! search indexes read, nor time series, vector sets, and hashes and sets with
-//! deadlines of their own.
+//! serialized until the swap. Hashes and JSON documents that a search index covers
+//! stay ([`is_document`]). Nor do time series and vector sets go, so far, nor
+//! hashes and sets with deadlines of their own.
 
 use super::clean::{self, Clean};
 use super::on_disk::OnDisk;
@@ -36,7 +36,7 @@ const MIN_SIZE: usize = 64;
 /// The longest text that goes: shorter than a segment of the store. (A longer one
 /// is to have a segment of its own.)
 const LARGEST_TEXT: usize = 32 << 20;
-/// The largest collection that goes, by the memory it takes. It is serialized and
+/// The largest collection that goes, about. It is serialized and
 /// read back whole, a write to it waiting for the first.
 const LARGEST: usize = 8 << 20;
 /// How often memory use is looked at while there is room.
@@ -166,9 +166,18 @@ pub fn close() -> bool {
 
 /// Until when the connection's running command may wait for room, or `None` if
 /// it has waited so long: one time for all its dispatches.
-pub fn deadline(activity: &crate::client_registry::Activity) -> Option<tokio::time::Instant> {
-    let until = activity.room_until(|| tokio::time::Instant::now() + ROOM_WAIT);
-    (tokio::time::Instant::now() < until).then_some(until)
+///
+/// `None` sooner for one that wants no more than the limit (`wanted` 0): close to
+/// it, once it has waited for [`FALLING`].
+pub fn deadline(
+    activity: &crate::client_registry::Activity,
+    wanted: usize,
+) -> Option<tokio::time::Instant> {
+    let now = tokio::time::Instant::now();
+    let until = activity.room_until(|| now + ROOM_WAIT);
+    let waited = now + ROOM_WAIT - until;
+    let goes_on = wanted == 0 && close() && waited >= FALLING;
+    (now < until && !goes_on).then_some(until)
 }
 
 /// Done when there is room for `wanted` bytes, when values going to disk make
@@ -320,6 +329,8 @@ fn can_go(entry: &EntryView<'_>) -> bool {
         | super::ValueRef::SortedSet(_)
         | super::ValueRef::Stream(_)
         | super::ValueRef::Array(_)
+        | super::ValueRef::Hash(_)
+        | super::ValueRef::Json(_)
         | super::ValueRef::Sketch(_) => true,
         // There already.
         super::ValueRef::OnDisk(_) => false,
@@ -328,26 +339,63 @@ fn can_go(entry: &EntryView<'_>) -> bool {
     }
 }
 
-/// About how much memory a collection takes, without going through it: 0 if that
-/// is not known, as for a sketch, whose size is bounded when it is made.
-fn about(value: &KiviDBValue) -> usize {
-    match value {
+/// Whether a collection's record is longer than [`LARGEST`], about: counted as far
+/// as that, before anything is serialized. A sketch's size is bounded when it is
+/// made.
+fn too_large(value: &KiviDBValue) -> bool {
+    /// Counts what each part takes, and stops once it is too much.
+    fn sum(parts: impl Iterator<Item = usize>) -> usize {
+        let mut sum = 0;
+        for part in parts {
+            sum += part + 8;
+            if sum > LARGEST {
+                break;
+            }
+        }
+        sum
+    }
+    let size = match value {
         KiviDBValue::List(list) => {
             let list = list.read();
-            list.packed_bytes().unwrap_or_else(|| {
-                let some = list.iter().take(16).map(|item| item.len()).sum::<usize>();
-                (some / 16.min(list.len().max(1)) + 16) * list.len()
-            })
+            let packed = list.packed_bytes();
+            packed.unwrap_or_else(|| sum(list.iter().map(|item| item.len())))
         }
         KiviDBValue::Set(set) => set.read().allocation_size(),
         KiviDBValue::SortedSet(set) => {
             let set = set.read();
             set.packed_bytes().unwrap_or_else(|| set.allocation_size())
         }
-        KiviDBValue::Stream(stream) => stream.read().entries.heap_bytes(),
-        KiviDBValue::Array(array) => array.read().entries.len() * 32,
+        KiviDBValue::Hash(hash) => hash.read().allocation_size(),
+        KiviDBValue::Json(json) => crate::commands::json::allocated_heap(&json.read()),
+        KiviDBValue::Stream(stream) => {
+            let stream = stream.read();
+            let groups = stream.groups.iter().flat_map(|(name, group)| {
+                let names = group.consumers.keys().map(|name| name.as_bytes().len());
+                let pending = group.pel.len().saturating_mul(64);
+                names.chain([name.as_bytes().len(), pending])
+            });
+            stream.entries.heap_bytes() + sum(groups)
+        }
+        KiviDBValue::Array(array) => sum(array.read().entries.values().map(|item| item.len())),
         _ => 0,
-    }
+    };
+    size > LARGEST
+}
+
+/// Whether a search index covers `key`, whose value is a hash or a JSON document:
+/// it reads the fields of what it finds, which stays in memory for it.
+fn is_document(store: &Store, db: usize, key: &[u8], kind: Kind) -> bool {
+    let on = match kind {
+        Kind::Hash => crate::vector::IndexOn::Hash,
+        Kind::Json => crate::vector::IndexOn::Json,
+        _ => return false,
+    };
+    crate::vector::indexes_of(crate::vector::store_id(store), db).is_some_and(|indexes| {
+        let indexes = indexes.read();
+        indexes
+            .values()
+            .any(|index| index.db_index == db && index.on == on && index.covers(key))
+    })
 }
 
 /// A record written for a value, until its entry names it: released if it never
@@ -437,6 +485,10 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         }
         let kind = Kind::of(held.value());
         let mut identity = identity_of(db);
+        if is_document(store, db, held.key(), kind) {
+            passed.ids.insert(held.id());
+            continue;
+        }
         if kind != Kind::String {
             // One of each group in a round: to watch another would forget what
             // was written to the first.
@@ -458,7 +510,7 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         // A handle on a collection, not a copy: serialized as it is, a write
         // waiting meanwhile.
         let value: KiviDBValue = held.value().to_value();
-        if about(&value) > LARGEST {
+        if too_large(&value) {
             passed.ids.insert(held.id());
             continue;
         }
@@ -466,7 +518,8 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
             continue;
         };
         drop(value);
-        if payload.len() < MIN_SIZE {
+        // Or longer than it looked: a document's text may be, with its escapes.
+        if payload.len() < MIN_SIZE || (kind != Kind::String && payload.len() > 2 * LARGEST) {
             passed.ids.insert(held.id());
             continue;
         }
@@ -620,8 +673,12 @@ fn swap(store: &Store, db: usize, held: EntryRef, at: Written) -> bool {
             return false;
         }
         let _order = crate::write_order::lock_keys(db, std::iter::once(&*key));
-        // Written since it was serialized.
-        if at.kind != Kind::String && crate::write_order::written(&key) {
+        // Written since it was serialized. Or an index covers it by now: that is
+        // there before its walk takes this order (`vector::walk_documents`), so
+        // either it is seen here, or the walk finds the value on disk.
+        if (at.kind != Kind::String && crate::write_order::written(&key))
+            || is_document(store, db, &key, at.kind)
+        {
             LEFT.fetch_add(1, Ordering::Relaxed);
             return false;
         }
