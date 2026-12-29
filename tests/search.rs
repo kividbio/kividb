@@ -7861,3 +7861,50 @@ fn a_field_written_twice_in_a_command_is_found_by_its_last_value() {
     let got = search_with_vector(&mut c, "twice", range, &[1.0, 1.0], &["NOCONTENT"]);
     assert_eq!(got.arr()[0].i(), 3);
 }
+
+/// A value of another length written over a vector takes the document out of the
+/// vector field's index, and of no other's.
+#[test]
+fn a_value_that_is_no_vector_takes_the_place_of_one() {
+    let mut c = conn();
+    for kind in ["FLAT", "HNSW"] {
+        let (index, prefix) = (format!("novec{kind}"), format!("novec{kind}:"));
+        let made = c.cmd(&[
+            "FT.CREATE",
+            &index,
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            &prefix,
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+            "v",
+            "VECTOR",
+            kind,
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+        ]);
+        assert!(made.ok(), "{made:?}");
+        let (one, two) = (format!("{prefix}1"), format!("{prefix}2"));
+        for key in [&one, &two] {
+            hset_vector(&mut c, key, &[("n", "1")], "v", &[1.0, 1.0]);
+        }
+        let knn = "*=>[KNN 5 @v $q AS d]";
+        let found =
+            |c: &mut Conn| search_with_vector(c, &index, knn, &[1.0, 1.0], &["NOCONTENT"]).id_set();
+        assert_eq!(found(&mut c), [one.as_str(), two.as_str()], "{kind}");
+        assert_eq!(c.cmd(&["HSET", &one, "v", "short"]).i(), 0);
+        assert_eq!(found(&mut c), [two.as_str()], "{kind}");
+        let all = c.cmd(&["FT.SEARCH", &index, "@n:[1 1]", "NOCONTENT"]);
+        assert_eq!(all.arr()[0].i(), 2, "{kind}");
+        hset_vector(&mut c, &one, &[], "v", &[1.0, 1.0]);
+        assert_eq!(found(&mut c), [one.as_str(), two.as_str()], "{kind}");
+    }
+}

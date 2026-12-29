@@ -3818,14 +3818,12 @@ fn index_fields(
             let Some(live) = def.indexes.get(&f.name) else {
                 continue;
             };
-            let blob = fields
-                .iter()
-                .find(|(n, _)| n == &f.name)
-                .map(|(_, b)| &**b)
-                .filter(|b| data_type.fits(b, dim));
+            let given = fields.iter().find(|(n, _)| n == &f.name);
+            let blob = given.map(|(_, b)| &**b).filter(|b| data_type.fits(b, dim));
             let Some(blob) = blob else {
-                // The document holds no vector there (any more).
-                if whole {
+                // The document holds no vector there (any more): not the field,
+                // or a value of another length, which is none.
+                if whole || given.is_some() {
                     unindex_vector(live, key);
                 }
                 continue;
