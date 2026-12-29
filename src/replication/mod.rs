@@ -6229,10 +6229,11 @@ pub struct ReplicaRegistration {
 pub fn begin_full_sync(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
-    repl_state: &ReplState,
+    repl_state: &Arc<ReplState>,
     hub_tx: &HubTx,
     registration: ReplicaRegistration,
 ) -> std::io::Result<FullSync> {
+    let replica_id = registration.replica_id;
     // A replica of 1.2 or earlier does not read a compressed snapshot: it is
     // sent the plain image (#879).
     let announced = registration.kdb_blocks;
@@ -6285,9 +6286,19 @@ pub fn begin_full_sync(
     drop(cut);
     let held = started.elapsed();
 
-    // Laid out, and compressed, with writes going on again.
+    // Laid out, and compressed, with writes going on again. No further once the
+    // replica is let go of, as when it has come back on another link: that one
+    // has an image of its own made.
+    let frozen = frozen.while_wanted({
+        let repl_state = Arc::clone(repl_state);
+        move || repl_state.replica(replica_id).is_some()
+    });
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-    let (mut payload, not_counted) = frozen.into_image_as(compressed)?;
+    let (mut payload, not_counted) = frozen.into_image_as(compressed).inspect_err(|e| {
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            log_info!("Replication: Replica {replica_id} has left: its full sync is given up");
+        }
+    })?;
     #[cfg(debug_assertions)]
     crate::snapshot::blocks::test_damage_full_sync(&mut payload);
     log_info!(
