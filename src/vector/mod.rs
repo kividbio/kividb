@@ -823,6 +823,9 @@ pub struct Refusals {
     failures: std::sync::atomic::AtomicU64,
     /// The last failure's error and key.
     last: parking_lot::Mutex<Option<(String, String)>>,
+    /// Whether the walk that made the index left a document out that it could not
+    /// read ([`Refusals::unread`]).
+    unread: std::sync::atomic::AtomicBool,
 }
 
 impl Refusals {
@@ -895,6 +898,15 @@ impl Refusals {
         *self.last.lock() = Some((why, key.to_string()));
     }
 
+    /// The document at `key` could not be read from disk when the index was made,
+    /// for `why`: a failure, and one the index has not met until its next write
+    /// ([`IndexDef::lacks`]).
+    fn unread(&self, key: &str, why: String) {
+        self.unread
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.fail(key, why);
+    }
+
     /// The document at `key` is indexed, or gone: no longer left out.
     pub fn admit(&self, key: &str) {
         if self.is_empty() {
@@ -965,14 +977,25 @@ impl IndexDef {
         })
     }
 
+    /// Whether there may be documents the index has not met ([`IndexDef::lacks`]).
+    #[inline]
+    pub fn may_lack(&self) -> bool {
+        self.skipped_scan
+            || self
+                .refusals
+                .unread
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Whether the document at `key` is one the index has not met: there
-    /// before an `FT.CREATE ... SKIPINITIALSCAN`, and not written since. No
+    /// before an `FT.CREATE ... SKIPINITIALSCAN`, or not to be read from disk
+    /// when the index was made, and not written since. No
     /// query finds it, and its first write indexes the whole of it. A
     /// document whose write is queued counts as not met until the queue is
     /// applied ([`postings::PostingsLock::read`] applies it).
     #[inline]
     pub fn lacks(&self, key: &str) -> bool {
-        self.skipped_scan
+        self.may_lack()
             && if self.gives_ids() {
                 self.postings.peek().id(key).is_none()
             } else {
@@ -1852,32 +1875,46 @@ pub fn walk_documents(
     }
 }
 
-/// Whether the documents of `db` that `def` covers fit in memory under
-/// `maxmemory`: an index keeps those it covers there, and its walk reads back
-/// what is on disk. The error of the command that would have it do so. Asked by
-/// a client's command only: a replica and a replay do as was done.
-pub fn documents_fit(db: &crate::store::Db, def: &IndexDef) -> Result<(), String> {
+/// Whether an index on `on` holds values of this kind.
+fn holds(on: &IndexOn, kind: crate::store::Kind) -> bool {
+    match on {
+        IndexOn::Hash => kind == crate::store::Kind::Hash,
+        IndexOn::Json => kind == crate::store::Kind::Json,
+    }
+}
+
+/// Whether the documents on disk that `indexes` cover, each in the database it is
+/// given with, fit in memory under `maxmemory`: an index keeps those it covers
+/// there, and its walk reads them back. The error of the command that would have
+/// it do so. Asked by a client's command only: a replica and a replay do as was
+/// done.
+pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), String> {
     let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
     if limit == 0 || !crate::store::promote::on() {
         return Ok(());
     }
-    let on_disk = |shard: &crate::store::Shard| {
-        let map = shard.read();
-        let covered = map.iter().filter(|(key, _)| def.covers(key.as_ref()));
-        let sizes = covered.filter_map(|(_, value)| match value {
-            crate::store::ValueRef::OnDisk(disk) => {
-                let at = disk.at();
-                let its = match def.on {
-                    IndexOn::Hash => at.kind == crate::store::Kind::Hash,
-                    IndexOn::Json => at.kind == crate::store::Kind::Json,
-                };
-                its.then_some(at.len as usize)
+    let mut records = 0;
+    for (n, (db, _)) in indexes.iter().enumerate() {
+        let same = |other: &crate::store::Db| std::ptr::eq(other, *db);
+        // Each database once, for all its indexes: a document two of them cover
+        // is one.
+        if indexes[..n].iter().any(|(before, _)| same(before)) {
+            continue;
+        }
+        let its = indexes.iter().filter(|(other, _)| same(other));
+        let its: Vec<&IndexDef> = its.map(|(_, def)| *def).collect();
+        for shard in db.iter() {
+            for (key, value) in shard.read().iter() {
+                if let crate::store::ValueRef::OnDisk(disk) = value {
+                    let at = disk.at();
+                    let covers = |def: &&IndexDef| holds(&def.on, at.kind) && def.covers(key);
+                    if its.iter().any(covers) {
+                        records += at.len as usize;
+                    }
+                }
             }
-            _ => None,
-        });
-        sizes.sum::<usize>()
-    };
-    let records: usize = db.iter().map(on_disk).sum();
+        }
+    }
     // In memory a document takes about half as much again.
     let needed = records + records / 2;
     if records == 0 || crate::memory_use::counted().saturating_add(needed) <= limit {
@@ -1895,6 +1932,37 @@ const READS_AGAIN: u32 = 5;
 
 /// [`walk_documents`]'s walk.
 fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, DocFields<'_>)) {
+    let mut unread: Vec<crate::store::Key> = Vec::new();
+    // Whether it was looked at: not if it could not be read from disk.
+    let mut look_at = |key: &crate::store::Key| -> std::io::Result<()> {
+        let shard = crate::store::get_shard(db, key);
+        let _order = crate::write_order::lock_key_for_walk(def.db_index, key);
+        // It stays in memory from here on: the index is there already, which
+        // covers it (`store::demote`).
+        if crate::store::promote::on() {
+            let on_disk = match shard.read().look(key) {
+                Some((crate::store::ValueRef::OnDisk(disk), _)) => Some(disk.at().kind),
+                _ => None,
+            };
+            match on_disk {
+                Some(kind) if holds(&def.on, kind) => {
+                    crate::store::promote::read_back(db, def.db_index, key)?;
+                }
+                // No document: it stays there.
+                Some(_) => return Ok(()),
+                None => {}
+            }
+        }
+        let map = shard.read();
+        let inner = map
+            .peek(key)
+            .and_then(|value| doc_fields(&def.on, &def.fields, value));
+        if let Some(inner) = inner {
+            crate::aof::failpoint("index-walk-read");
+            visit(&crate::key_bytes::text_of(key), inner);
+        }
+        Ok(())
+    };
     for shard in db.iter() {
         // The keys themselves, for their order and for reading them; the
         // visit is given the document's name (`key_bytes::text_of`).
@@ -1904,41 +1972,30 @@ fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, 
             .filter(|key| def.covers(key))
             .map(crate::store::Key::new)
             .collect();
-        // Each with how often it could not be read from disk: tried again after
-        // the others, and a while.
-        let mut keys: std::collections::VecDeque<_> =
-            keys.into_iter().map(|key| (key, 0)).collect();
-        while let Some((key, tried)) = keys.pop_front() {
-            if tried > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(20 << tried));
+        for key in keys {
+            if look_at(&key).is_err() {
+                unread.push(key);
             }
-            let _order = crate::write_order::lock_key_for_walk(def.db_index, &key);
-            // It stays in memory from here on: the index is there already, which
-            // covers it (`store::demote`).
-            if crate::store::promote::on()
-                && let Err(e) = crate::store::promote::read_back(db, def.db_index, &key)
-            {
-                if tried < READS_AGAIN {
-                    keys.push_back((key, tried + 1));
-                    continue;
-                }
+        }
+    }
+    // Again, all of them after a while, a few times.
+    for tried in 1..=READS_AGAIN {
+        if unread.is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20 << tried));
+        unread.retain(|key| match look_at(key) {
+            Ok(()) => false,
+            Err(e) if tried == READS_AGAIN => {
                 // Left out, and `FT.INFO` says so.
                 let why = format!("the document could not be read from disk: {e}");
-                let name = crate::key_bytes::text_of(&key);
+                let name = crate::key_bytes::text_of(key);
                 crate::log_warn!("Search index {}: {name}: {why}", def.name);
-                def.refusals.refuse(&name, why);
-                continue;
+                def.refusals.unread(&name, why);
+                false
             }
-            let map = shard.read();
-            let Some(inner) = map
-                .peek(&key)
-                .and_then(|value| doc_fields(&def.on, &def.fields, value))
-            else {
-                continue;
-            };
-            crate::aof::failpoint("index-walk-read");
-            visit(&crate::key_bytes::text_of(&key), inner);
-        }
+            Err(_) => true,
+        });
     }
 }
 

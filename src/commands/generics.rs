@@ -1368,15 +1368,17 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             if store::promote::on() && !ctx.apply_replication {
                 // The lock is let go before the shards are read.
                 let indexes: Vec<_> = ctx.index_store.read().values().cloned().collect();
-                for def in indexes {
-                    let other = match def.db_index {
-                        db if db == db1 => db2,
-                        db if db == db2 => db1,
-                        _ => continue,
-                    };
-                    if let Err(e) = crate::vector::documents_fit(&ctx.store[other], &def) {
-                        return Some(resp_error(&e));
-                    }
+                let covers = |def: &crate::vector::IndexDef| match def.db_index {
+                    db if db == db1 => Some(db2),
+                    db if db == db2 => Some(db1),
+                    _ => None,
+                };
+                let after: Vec<_> = indexes
+                    .iter()
+                    .filter_map(|def| Some((&ctx.store[covers(def)?], def)))
+                    .collect();
+                if let Err(e) = crate::vector::documents_fit(&after) {
+                    return Some(resp_error(&e));
                 }
             }
 

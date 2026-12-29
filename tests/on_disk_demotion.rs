@@ -1250,3 +1250,36 @@ fn an_index_that_does_not_fit_is_refused() {
         assert_eq!(conn.cmd("DBSIZE"), "0", "{io}");
     }
 }
+
+/// A document that cannot be read when its index is made is one the index has not
+/// met: counted, found by nothing, and found by all its fields once one is written.
+/// A value of another type under the prefix is left on disk.
+#[test]
+fn an_index_meets_a_document_it_could_not_read_later() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        let long = "t".repeat(80);
+        conn.cmd(&format!("HSET doc:1 n 1 m 1 t {long}"));
+        conn.cmd(&format!("SET doc:text {long}"));
+        conn.cmd("DEBUG TIER DEMOTE doc:1 doc:text");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 2, "{io}");
+        // In memory, and found all along.
+        conn.cmd(&format!("HSET doc:2 n 1 m 1 t {long}"));
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 6"), "OK");
+        let made = conn.cmd("FT.CREATE i ON HASH PREFIX 1 doc: SCHEMA n NUMERIC m NUMERIC");
+        assert_eq!(made, "OK");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 2, "{io}");
+        let info = conn.cmd("FT.INFO i");
+        assert!(info.contains("hash_indexing_failures 1"), "{io}: {info}");
+        let mut found = |query: &str| conn.args(&["FT.SEARCH", "i", query, "NOCONTENT"]);
+        for query in ["*", "@n:[1 1]", "-@n:[5 6]"] {
+            assert_eq!(found(query), "[1 doc:2]", "{io}: {query}");
+        }
+        assert_eq!(server.conn().cmd("HSET doc:1 n 3"), "0");
+        assert_eq!(found("@n:[3 3]"), "[1 doc:1]", "{io}");
+        assert!(found("@m:[1 1]").starts_with("[2 "), "{io}");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 1, "{io}");
+    }
+}
