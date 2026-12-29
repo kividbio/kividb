@@ -371,3 +371,32 @@ fn a_busy_disk_makes_a_snapshot_slow() {
         assert_eq!(dataset(&mut copy), dataset(&mut conn), "{io}");
     }
 }
+
+/// A replica that comes back while its copy is being made gets another one, and the
+/// first is given up: not both in memory, for as long as the disk is busy.
+#[test]
+fn a_copy_for_a_replica_that_left_is_given_up() {
+    for io in io_models() {
+        let server = Server::start(io, &["--logfile", "log"]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        let given_up = || {
+            let log = std::fs::read_to_string(server.dir.path().join("log")).unwrap_or_default();
+            log.matches("its full sync is given up").count()
+        };
+        assert_eq!(conn.cmd("DEBUG TIER REFUSE 1000000000"), "OK");
+        let replica = Server::start(io, &[]);
+        let mut copy = replica.conn();
+        let line = format!("REPLICAOF 127.0.0.1 {}", server.port);
+        assert_eq!(copy.cmd(&line), "OK");
+        wait_until("the first full sync", || info(&mut conn, "sync_full:") == 1);
+        assert_eq!(copy.cmd("REPLICAOF NO ONE"), "OK");
+        assert_eq!(copy.cmd(&line), "OK");
+        wait_until("the first to be given up", || given_up() == 1);
+        assert_eq!(info(&mut conn, "sync_full:"), 2, "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER REFUSE 0"), "OK");
+        in_step(&mut copy);
+        assert_eq!(given_up(), 1, "{io}");
+        assert_eq!(dataset(&mut copy), dataset(&mut conn), "{io}");
+    }
+}

@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -431,8 +431,13 @@ impl Captured {
     }
 
     /// The record that `read` reads. One the disk had no time for is asked for
-    /// again: a busy disk makes a snapshot slow, and does not fail it.
-    pub fn wait(&self, mut read: Completion<Buf>) -> std::io::Result<Buf> {
+    /// again: a busy disk makes a snapshot slow, and does not fail it. Not once
+    /// `wanted` is an error, which is the answer then.
+    pub fn wait(
+        &self,
+        mut read: Completion<Buf>,
+        wanted: impl Fn() -> std::io::Result<()>,
+    ) -> std::io::Result<Buf> {
         let began = Instant::now();
         let mut pause = CAPTURE_PAUSE;
         loop {
@@ -443,6 +448,7 @@ impl Captured {
                 answer => return answer,
             }
             std::thread::sleep(pause);
+            wanted()?;
             pause = (pause * 2).min(Duration::from_secs(1));
             read = self.read();
         }
@@ -718,9 +724,19 @@ pub fn begin(store: &Store) -> Reads {
         let store = store.clone();
         tokio::spawn(async move {
             let places = Arc::new(Semaphore::new(COMMAND_READS));
+            let failed = Arc::new(AtomicBool::new(false));
             for (held, tell) in asked {
-                let Ok(place) = places.clone().acquire_owned().await else {
+                let Ok(permit) = places.clone().acquire_owned().await else {
                     return;
+                };
+                // One that failed is the command's answer, and comes before
+                // these in what it waits for.
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let place = Place {
+                    _permit: permit,
+                    failed: Arc::clone(&failed),
                 };
                 // Those of a connection that was closed are not begun.
                 if !tell.is_closed() {
@@ -740,16 +756,18 @@ pub fn begin(store: &Store) -> Reads {
     }
 }
 
+/// One of the reads a command may have under way at once.
+struct Place {
+    _permit: OwnedSemaphorePermit,
+    /// Whether one of the command's reads failed.
+    failed: Arc<AtomicBool>,
+}
+
 /// Begin to read back the value of `held`, and tell `tell` when it is there. Each
 /// read is a task of its own, whoever asked first: a connection may be held up by
 /// its client, or end, and others wait for the same value. `place` is let go of
 /// once it is over.
-fn begin_one(
-    store: &Store,
-    held: EntryRef,
-    tell: oneshot::Sender<Outcome>,
-    place: Option<OwnedSemaphorePermit>,
-) {
+fn begin_one(store: &Store, held: EntryRef, tell: oneshot::Sender<Outcome>, place: Option<Place>) {
     let at = held.id();
     match READING.lock().entry(at) {
         std::collections::btree_map::Entry::Occupied(mut others) => {
@@ -771,7 +789,6 @@ fn begin_one(
     let store = store.clone();
     let long = read.held.disk().is_some_and(|at| at.len > LONG);
     tokio::spawn(async move {
-        let _place = place;
         let Read { held, db, payload } = read;
         let payload = payload.await;
         let put = move || install(&store, held, db, payload);
@@ -784,6 +801,9 @@ fn begin_one(
             Ok(put())
         };
         if let Ok((installed, held)) = put {
+            if let (Err(_), Some(place)) = (&installed, &place) {
+                place.failed.store(true, Ordering::Relaxed);
+            }
             reading.ended(installed.map_err(Arc::new), held);
         }
     });
