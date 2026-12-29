@@ -1547,3 +1547,56 @@ fn keys_expire_while_a_field_waits_for_the_disk() {
         });
     }
 }
+
+/// A time series goes to disk unless it is linked to others: one that has a
+/// compaction, or is one, stays, and gets every bucket. One renamed on disk is
+/// found by its labels under its new name, and what its retention trimmed stays
+/// trimmed.
+#[test]
+fn time_series_go_but_those_linked() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for key in ["from", "to", "alone", "short"] {
+            let made = conn.cmd(&format!("TS.CREATE {key} LABELS kind {key}"));
+            assert_eq!(made, "OK");
+        }
+        assert_eq!(conn.cmd("TS.ALTER short RETENTION 10"), "OK");
+        assert_eq!(conn.cmd("TS.CREATERULE from to AGGREGATION sum 10"), "OK");
+        for at in 1..=100 {
+            for key in ["from", "alone", "short"] {
+                assert_eq!(number(&mut conn, &format!("TS.ADD {key} {at} 1")), at);
+            }
+        }
+        // Not when it is asked for, nor on its own.
+        assert_eq!(number(&mut conn, "DEBUG TIER DEMOTE from to"), 0, "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        wait_until("those alone to go", || {
+            number(&mut conn, "DEBUG TIER RECORDS") == 2
+        });
+        for at in 101..=200 {
+            assert_eq!(number(&mut conn, &format!("TS.ADD from {at} 1")), at);
+        }
+        let buckets = conn.cmd("TS.RANGE to 20 +");
+        assert_eq!(buckets.matches(" 10]").count(), 18, "{io}: {buckets}");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 2, "{io}");
+        assert_eq!(conn.cmd("RENAME alone other"), "OK");
+        let found = conn.cmd("TS.QUERYINDEX kind=alone");
+        assert_eq!(found, "[other]", "{io}");
+        assert!(conn.cmd("TS.GET other").starts_with("[100 "), "{io}");
+        // Linked once it is on disk: read back, and it stays.
+        assert_eq!(conn.cmd("TS.CREATE sums"), "OK");
+        assert_eq!(
+            conn.cmd("TS.CREATERULE other sums AGGREGATION sum 10"),
+            "OK"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 1, "{io}");
+        for at in 101..=111 {
+            assert_eq!(number(&mut conn, &format!("TS.ADD other {at} 1")), at);
+        }
+        assert!(conn.cmd("TS.GET sums").starts_with("[100 10"), "{io}");
+        assert_eq!(conn.cmd("TS.RANGE short 0 90"), "[]", "{io}");
+    }
+}

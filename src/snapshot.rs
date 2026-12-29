@@ -8098,6 +8098,14 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
             write_active(&mut out, &stream)?;
         }
     }
+    if let KiviDBValue::TimeSeries(series) = value {
+        let trimmed_to = series.read().trimmed_to;
+        if trimmed_to != 0 {
+            // Not in a snapshot either.
+            out.push(RECORD_WITH_TRIMMED);
+            out.extend_from_slice(&trimmed_to.to_le_bytes());
+        }
+    }
     let seed = match value {
         KiviDBValue::Set(set) => set.read().table().map(|table| table.seed()),
         KiviDBValue::SortedSet(set) => set.read().table().map(|table| table.seed()),
@@ -8127,6 +8135,9 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
 /// it goes on where it was.
 const RECORD_WITH_SEED: u8 = 0xF6;
 
+/// A record that begins with a time series' `trimmed_to` (u64).
+const RECORD_WITH_TRIMMED: u8 = 0xF4;
+
 /// A record that begins with when the consumers of a stream's groups were last
 /// handed entries ([`write_active`]): a byte no value begins with.
 const RECORD_WITH_ACTIVE: u8 = 0xF5;
@@ -8151,6 +8162,14 @@ fn write_active(w: &mut impl Write, stream: &StreamInner) -> io::Result<()> {
 /// since is there still: its removal is `field_expiry`'s, which says it went.
 pub fn value_of_record(record: &[u8]) -> Option<KiviDBValue> {
     let _kept = crate::expiry::hold_of(false, true);
+    if let Some(rest) = record.strip_prefix(&[RECORD_WITH_TRIMMED]) {
+        let (trimmed_to, rest) = rest.split_first_chunk::<8>()?;
+        let value = restore_kividb_payload(rest)?;
+        if let KiviDBValue::TimeSeries(series) = &value {
+            series.write().trimmed_to = u64::from_le_bytes(*trimmed_to);
+        }
+        return Some(value);
+    }
     if let Some(rest) = record.strip_prefix(&[RECORD_WITH_SEED]) {
         let (seed, rest) = rest.split_first_chunk::<32>()?;
         let part = |i: usize| u64::from_le_bytes(seed[i * 8..][..8].try_into().unwrap());
@@ -13239,5 +13258,34 @@ mod spill_tests {
             freeze(&store, None, true, Some(&spill), true).and_then(FrozenDataset::into_payload);
         assert!(image.is_err());
         assert_eq!(listing(dir.path()), 0);
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// All there is of a time series comes back from its record, what its
+    /// retention trimmed as well.
+    #[test]
+    fn a_series_comes_back_whole() {
+        let mut ts = TsInner::new();
+        ts.retention = 10;
+        ts.duplicate_policy = crate::types::DuplicatePolicy::Sum;
+        ts.ignore_max_time_diff = 3;
+        ts.ignore_max_val_diff = 0.5;
+        ts.labels.insert("k".into(), "v".into());
+        for at in 1..=30 {
+            ts.add_sample(at, at as f64 / 3.0).unwrap();
+        }
+        assert_eq!(ts.trimmed_to, 21);
+        let before = format!("{ts:?}");
+        let value = KiviDBValue::TimeSeries(Arc::new(parking_lot::RwLock::new(ts)));
+        let record = record_of(&value).unwrap();
+        let Some(KiviDBValue::TimeSeries(back)) = value_of_record(&record) else {
+            panic!("no series");
+        };
+        assert_eq!(format!("{:?}", back.read()), before);
     }
 }

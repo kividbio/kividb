@@ -762,10 +762,14 @@ impl Reads {
     }
 }
 
-/// Whether a value of this kind can go to disk. Not a time series, which
-/// other keys may feed or be fed by, nor a vector set.
-fn goes_to_disk(kind: Kind) -> bool {
-    !matches!(kind, Kind::TimeSeries | Kind::VectorSet)
+/// Whether a value can go to disk. Not a vector set, nor a time series that
+/// others feed or are fed by ([`super::demote::is_linked`]).
+fn goes_to_disk(value: super::ValueRef<'_>) -> bool {
+    match value {
+        super::ValueRef::VectorSet(_) => false,
+        super::ValueRef::TimeSeries(series) => !super::demote::is_linked(&series.read()),
+        _ => true,
+    }
 }
 
 /// The stand-in store, and all that follows from there being one.
@@ -794,7 +798,7 @@ pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<
         return Ok(false);
     };
     let kind = Kind::of(held.value());
-    if held.disk().is_some() || !goes_to_disk(kind) {
+    if held.disk().is_some() || !goes_to_disk(held.value()) {
         return Ok(false);
     }
     // Written anew, whatever is kept of it.
