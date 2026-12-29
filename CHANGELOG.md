@@ -104,6 +104,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`SHUTDOWN NOW` ends a busy server with the Tokio I/O model** as soon as it has
+  saved, with every worker thread serving clients.
 - **A search index holds the last value of a field that one command names more
   than once.** After `HSET k n 77 n 52` the hash has `52`, and so do its indexes, for
   every field type (`HMSET` alike). An index made by an earlier release takes the

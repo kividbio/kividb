@@ -2524,17 +2524,25 @@ async fn async_main_tokio(
                 // connections already open keep running, and a write one made
                 // after the snapshot's cut was acknowledged and then lost.
                 let ended = crate::cpus::spawn_blocking(move || {
-                    crate::shutdown::Final {
+                    let ended = crate::shutdown::Final {
                         store: &store_c,
                         index_store: &index_c,
                         repl_state: &repl_c,
                         hub_tx: &hub_c,
                     }
-                    .run(m, by_command)
+                    .run(m, by_command);
+                    // From here, not from the task that waits for this: every
+                    // worker may be at the command gate, which stays closed,
+                    // with none left to run that task.
+                    if matches!(ended, crate::shutdown::Ended::Exit) {
+                        unsafe { libc::_exit(0) }
+                    }
+                    ended
                 })
                 .await;
                 match ended {
-                    Ok(crate::shutdown::Ended::Exit) => unsafe { libc::_exit(0) },
+                    // Not reached: that thread has ended the process.
+                    Ok(crate::shutdown::Ended::Exit) => {}
                     // Aborted, or failed at a client's request: undone, and
                     // the server runs on.
                     Ok(crate::shutdown::Ended::KeepRunning) => attempting.store(false, Relaxed),
