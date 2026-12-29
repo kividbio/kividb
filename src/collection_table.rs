@@ -1000,8 +1000,9 @@ const ARRAY_SLACK: usize = 64 - 8;
 
 impl Array {
     fn layout(bits: u8) -> Layout {
-        let bytes = std::mem::size_of::<Group>()
+        let bytes = 1usize
             .checked_shl(u32::from(bits))
+            .and_then(|groups| groups.checked_mul(std::mem::size_of::<Group>()))
             .expect("a group array fits in memory");
         let (bytes, align) = if bytes <= crate::value_slab::CHUNK_MAX_BLOCK {
             (bytes, 64)
@@ -5866,7 +5867,10 @@ mod tests {
     #[test]
     fn lengths_over_the_limit_are_refused_before_allocating() {
         assert_eq!(check_len(MAX_LEN), Ok(()));
-        assert_eq!(check_len(MAX_LEN + 1), Err(TooLong));
+        // There is no longer one where a length has 32 bits.
+        if let Some(over) = MAX_LEN.checked_add(1) {
+            assert_eq!(check_len(over), Err(TooLong));
+        }
         TEST_MAX_LEN.with(|limit| limit.set(100));
         let (blocks0, ..) = live();
         let mut hash = HashT::with_capacity_and_seed(0, 31);
