@@ -1919,11 +1919,16 @@ pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), S
         let its = indexes.iter().filter(|(other, _)| same(other));
         let its: Vec<&IndexDef> = its.map(|(_, def)| *def).collect();
         for shard in db.iter() {
-            for (key, value) in shard.read().iter() {
+            let map = shard.read();
+            let past = |key: &[u8]| {
+                let found = map.look(key).and_then(|(_, expires)| expires);
+                found.is_some_and(crate::commands::helpers::is_past)
+            };
+            for (key, value) in map.iter() {
                 if let crate::store::ValueRef::OnDisk(disk) = value {
                     let at = disk.at();
                     let covers = |def: &&IndexDef| holds(&def.on, at.kind) && def.covers(key);
-                    if its.iter().any(covers) {
+                    if its.iter().any(covers) && !past(key) {
                         // A hash takes about half as much again as its record.
                         needed += match at.kind {
                             crate::store::Kind::Json => at.in_memory as usize,
@@ -1934,6 +1939,8 @@ pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), S
             }
         }
     }
+    // And again: what came back meanwhile may have been counted by neither.
+    let used = used.max(crate::memory_use::counted());
     if needed == 0 || used.saturating_add(needed) <= limit {
         return Ok(());
     }
@@ -3393,7 +3400,7 @@ pub fn reindex_json_key(
     let value = crate::store::get_shard(db_ref, key)
         .read()
         .get(key)
-        .map(ValueRef::to_value);
+        .and_then(ValueRef::in_memory);
     if let Some(crate::types::KiviDBValue::Json(doc)) = value {
         maybe_index_json(index_store, db, key, &doc.read());
     }
@@ -3455,10 +3462,15 @@ pub fn reindex_key_naming(
     let Some(db_ref) = store.get(db) else {
         return;
     };
-    let value = crate::store::get_shard(db_ref, key)
-        .read()
-        .get(key)
-        .map(ValueRef::to_value);
+    let value = {
+        let map = crate::store::get_shard(db_ref, key).read();
+        match map.look(key) {
+            // An index was made that covers it, and its walk is on the way: it
+            // reads the value back and indexes it.
+            Some((ValueRef::OnDisk(_), _)) => return,
+            found => found.map(|(value, _)| value.to_value()),
+        }
+    };
     for (name, def) in indexes.iter() {
         if is_alias(name, def) || def.db_index != db || !def.covers(key) {
             continue;
@@ -3538,7 +3550,7 @@ fn read_hash_fields(
     let value = crate::store::get_shard(db_ref, key)
         .read()
         .get(key)
-        .map(ValueRef::to_value)?;
+        .and_then(ValueRef::in_memory)?;
     match value {
         crate::types::KiviDBValue::Hash(hash) => Some(
             hash.read()

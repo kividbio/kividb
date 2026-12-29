@@ -499,13 +499,18 @@ fn after_expiry(store: &Store, db: usize, key: &[u8], expired: &Expired) {
 
 /// Expire the fields that are due, in every hash of `store` that is being
 /// watched.
-pub fn sweep(store: &Store, index_store: &IndexStore) {
+///
+/// With values on disk it stops after [`SWEEP`], to look again at what is due:
+/// true if it left some.
+pub fn sweep(store: &Store, index_store: &IndexStore) -> bool {
+    let began = std::time::Instant::now();
+    let tiered = crate::store::promote::on();
     let id = store_id(store);
     let now = field_now();
     let due: Vec<(usize, crate::store::Key)> = {
         let watched = WATCHED.lock();
         let Some(watched) = watched.as_ref() else {
-            return;
+            return false;
         };
         watched
             .iter()
@@ -514,7 +519,7 @@ pub fn sweep(store: &Store, index_store: &IndexStore) {
             .collect()
     };
     if due.is_empty() {
-        return;
+        return false;
     }
     let target = crate::expiry::of(store);
     if target
@@ -522,18 +527,22 @@ pub fn sweep(store: &Store, index_store: &IndexStore) {
         .is_some_and(crate::expiry::Target::on_replica_fields)
     {
         settle_on_replica(store, id, due, now);
-        return;
+        return false;
     }
     let told = target.as_ref().filter(|target| target.observed());
 
     let mut left = &due[..];
     // How many of `left` were read back, if they were on disk.
-    let mut there = if crate::store::promote::on() {
-        0
-    } else {
-        due.len()
-    };
+    let mut there = if tiered { 0 } else { due.len() };
     while !left.is_empty() {
+        // Not past the beginning of a pause, a load or a shutdown.
+        if policy(store) != Policy::Expire {
+            break;
+        }
+        if tiered && began.elapsed() > SWEEP {
+            crate::store::promote::forget_met();
+            return true;
+        }
         if there == 0 {
             there = bring_back(store, left, now);
         }
@@ -584,6 +593,44 @@ pub fn sweep(store: &Store, index_store: &IndexStore) {
         after_expiry(store, db, key, &expired);
     }
     crate::store::promote::forget_met();
+    false
+}
+
+/// How long one [`sweep`] goes on with values on disk.
+const SWEEP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The expiry thread's [`sweep`], ten times a second. Where values go to disk, a
+/// thread of its own does it from the first time on: it waits for reads, and keys
+/// go on expiring meanwhile.
+pub fn sweep_in_turn(store: &Store, index_store: &IndexStore) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ELSEWHERE: AtomicBool = AtomicBool::new(false);
+    if ELSEWHERE.load(Ordering::Relaxed) {
+        return;
+    }
+    if crate::store::promote::on() {
+        let (store, index_store) = (store.clone(), index_store.clone());
+        use crate::cpus::BuilderExt as _;
+        let started = std::thread::Builder::new()
+            .name("kividb-fields".into())
+            .spawn_released(move || sweep_on(&store, &index_store));
+        if started.is_ok() {
+            ELSEWHERE.store(true, Ordering::Relaxed);
+            return;
+        }
+    }
+    sweep(store, index_store);
+}
+
+fn sweep_on(store: &Store, index_store: &IndexStore) {
+    loop {
+        // A panic is one sweep's: what it did not come to is watched still.
+        let one =
+            std::panic::AssertUnwindSafe(|| crate::expiry::active() && sweep(store, index_store));
+        if !std::panic::catch_unwind(one).unwrap_or(false) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
 }
 
 /// Have the first of `due` in memory, those of them that are on disk: how many of
@@ -637,9 +684,15 @@ fn settle_on_replica(
 /// What a replica does at a partial resync with a master that sends the
 /// deletion of every field it expires, for the fields none will send one
 /// of (`ReplState::field_expiry_sweep_owed`).
-pub fn expire_fields_due_before(store: &Store, index_store: &IndexStore, before: u64) -> usize {
+///
+/// And whether that was all of them: not if one on disk could not be read.
+pub fn expire_fields_due_before(
+    store: &Store,
+    index_store: &IndexStore,
+    before: u64,
+) -> (usize, bool) {
     let cutoff: FieldDeadline = before;
-    let mut removed = 0;
+    let (mut removed, mut all) = (0, true);
     for (db, db_ref) in store.iter().enumerate() {
         for shard in db_ref.iter() {
             let keys: Vec<crate::store::Key> = shard
@@ -666,7 +719,12 @@ pub fn expire_fields_due_before(store: &Store, index_store: &IndexStore, before:
                 if crate::store::promote::on()
                     && let Err(e) = crate::store::promote::read_back(db_ref, db, &key)
                 {
-                    crate::log_warn!("Tiered storage: fields that are due stay: {e}");
+                    crate::log_throttled!(
+                        60,
+                        crate::loglevel::WARN,
+                        "Tiered storage: fields that are due stay for now: {e}"
+                    );
+                    all = false;
                     continue;
                 }
                 let (expired, _) = expire_ordered(store, index_store, db, &key, cutoff, None);
@@ -676,7 +734,7 @@ pub fn expire_fields_due_before(store: &Store, index_store: &IndexStore, before:
             }
         }
     }
-    removed
+    (removed, all)
 }
 
 /// What the sweep of `key`, which began at `now`, leaves of its watch: kept

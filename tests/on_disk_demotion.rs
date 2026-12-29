@@ -1463,3 +1463,87 @@ fn an_index_counts_what_documents_take_in_memory() {
         assert_eq!(made, "OK", "{io}");
     }
 }
+
+/// An index that has begun to cover hashes on disk, and has not come to them all,
+/// when the time comes that one of their fields was due at first: they are left to
+/// its walk, and what is due elsewhere goes on expiring.
+#[test]
+fn fields_are_due_while_an_index_is_made() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let (mut conn, mut other) = (server.conn(), server.conn());
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        let set = Instant::now();
+        let keys: Vec<String> = (0..200).map(|i| format!("doc:{i}")).collect();
+        for key in &keys {
+            conn.cmd(&format!("HSET {key} n 1 goes 1 t {}", value(1)));
+            // The first is what is watched for still, once there is the second.
+            conn.cmd(&format!("HPEXPIRE {key} 3000 FIELDS 1 goes"));
+            conn.cmd(&format!("HPEXPIRE {key} 900000 FIELDS 1 goes"));
+        }
+        let went = number(&mut conn, &format!("DEBUG TIER DEMOTE {}", keys.join(" ")));
+        assert_eq!(went, 200, "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 20"), "OK");
+        assert!(
+            set.elapsed() < Duration::from_millis(2500),
+            "too slow a machine"
+        );
+        std::thread::sleep(Duration::from_millis(2500) - set.elapsed());
+        conn.send("FT.CREATE i ON HASH PREFIX 1 doc: SCHEMA n NUMERIC");
+        while set.elapsed() < Duration::from_millis(4000) {
+            other.args(&["FT.SEARCH", "i", "@n:[1 1]", "LIMIT", "0", "5"]);
+            other.args(&["FT.SEARCH", "i", "-@n:[2 2]", "LIMIT", "0", "5"]);
+        }
+        assert_eq!(conn.read(), "OK", "{io}");
+        conn.cmd("HSET last a 1 b 1");
+        conn.cmd("HPEXPIRE last 200 FIELDS 1 a");
+        wait_until("a field to go", || {
+            info(&mut other, "expired_subkeys:") == 1
+        });
+        let found = conn.args(&["FT.SEARCH", "i", "@n:[1 1]", "LIMIT", "0", "0"]);
+        assert_eq!(found, "[200]", "{io}");
+        assert_eq!(conn.cmd("HLEN doc:7"), "3", "{io}");
+    }
+}
+
+/// Keys go on expiring while a field that is due waits for the disk, and nothing
+/// that is due comes back while writes are paused.
+#[test]
+fn keys_expire_while_a_field_waits_for_the_disk() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        conn.cmd(&format!("HSET h goes 1 t {}", value(1)));
+        conn.cmd("HPEXPIRE h 1000 FIELDS 1 goes");
+        assert_eq!(number(&mut conn, "DEBUG TIER DEMOTE h"), 1);
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 4000"), "OK");
+        std::thread::sleep(Duration::from_millis(1500));
+        for i in 0..100 {
+            conn.cmd(&format!("SET k{i} v PX 100"));
+        }
+        let began = Instant::now();
+        wait_until("the keys to go", || number(&mut conn, "DBSIZE") == 1);
+        assert!(began.elapsed() < Duration::from_secs(2), "{io}");
+        assert_eq!(info(&mut conn, "expired_subkeys:"), 0, "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 0"), "OK");
+        wait_until("the field to go", || {
+            info(&mut conn, "expired_subkeys:") == 1
+        });
+
+        for i in 0..200 {
+            conn.cmd(&format!("HSET h{i} goes 1 t {}", value(1)));
+            conn.cmd(&format!("HPEXPIRE h{i} 1000 FIELDS 1 goes"));
+            conn.cmd(&format!("DEBUG TIER DEMOTE h{i}"));
+        }
+        assert_eq!(conn.cmd("CLIENT PAUSE 3000 WRITE"), "OK");
+        let gone = info(&mut conn, "expired_subkeys:");
+        let records = number(&mut conn, "DEBUG TIER RECORDS");
+        std::thread::sleep(Duration::from_millis(1800));
+        assert_eq!(info(&mut conn, "expired_subkeys:"), gone, "{io}");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), records, "{io}");
+        wait_until("those due to go", || {
+            info(&mut conn, "expired_subkeys:") == 201
+        });
+    }
+}

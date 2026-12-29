@@ -218,6 +218,12 @@ impl ValueRef<'_> {
         }
     }
 
+    /// [`Self::to_value`] of a value in memory, `None` of one on disk: for what
+    /// looks at a key that no command named, and does without.
+    pub fn in_memory(self) -> Option<KiviDBValue> {
+        (!matches!(self, ValueRef::OnDisk(_))).then(|| self.to_value())
+    }
+
     /// [`KiviDBValue::deep_clone`] of the value.
     pub fn deep_clone(self) -> KiviDBValue {
         self.to_value().deep_clone()

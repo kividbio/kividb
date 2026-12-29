@@ -456,7 +456,10 @@ struct Round {
 /// Only their serialization tells, for a collection. Being the least used, they
 /// would be picked each time, before those that can.
 struct Passed {
-    ids: std::collections::HashSet<usize>,
+    /// Each until when, if that is before all of them are looked at again.
+    ids: std::collections::HashMap<usize, Option<Instant>>,
+    /// How many were noted.
+    noted: usize,
     since: Instant,
 }
 
@@ -472,8 +475,24 @@ impl Passed {
     fn new() -> Self {
         Passed {
             ids: Default::default(),
+            noted: 0,
             since: Instant::now(),
         }
+    }
+
+    fn pass(&mut self, id: usize) {
+        self.noted += 1;
+        self.ids.insert(id, None);
+    }
+
+    fn pass_for(&mut self, id: usize, time: Duration) {
+        self.noted += 1;
+        self.ids.insert(id, Some(Instant::now() + time));
+    }
+
+    fn over(&self, id: usize) -> bool {
+        let found = self.ids.get(&id);
+        found.is_some_and(|until| until.is_none_or(|until| Instant::now() < until))
     }
 }
 
@@ -483,9 +502,9 @@ fn round(store: &Store, passed: &mut Passed) -> Round {
         *passed = Passed::new();
     }
     for _ in 0..PICKS {
-        let before = passed.ids.len();
+        let before = passed.noted;
         let round = batch(store, passed);
-        if round.tried != 0 || passed.ids.len() == before {
+        if round.tried != 0 || passed.noted == before {
             return round;
         }
     }
@@ -500,7 +519,7 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
     let Some(tier) = crate::tier::store() else {
         return Round::default();
     };
-    let fits = |entry: &EntryView<'_>| can_go(entry) && !passed.ids.contains(&entry.id());
+    let fits = |entry: &EntryView<'_>| can_go(entry) && !passed.over(entry.id());
     let mut written: Vec<(usize, EntryRef, Written)> = Vec::new();
     let mut bytes = 0;
     let (mut tried, mut went) = (0, 0);
@@ -514,7 +533,7 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         let kind = Kind::of(held.value());
         let mut identity = identity_of(db);
         if is_document(store, db, held.key(), kind) {
-            passed.ids.insert(held.id());
+            passed.pass(held.id());
             continue;
         }
         if kind != Kind::String {
@@ -537,9 +556,10 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         }
         // It would be back at once.
         let due = crate::field_expiry::earliest_of(held.value());
-        let soon = crate::types::field_now() + DUE_SOON.as_millis() as u64;
-        if due.is_some_and(|due| due <= soon) {
-            passed.ids.insert(held.id());
+        let now = crate::types::field_now();
+        let left = due.map(|due| Duration::from_millis(due.saturating_sub(now)));
+        if let Some(left) = left.filter(|left| *left <= DUE_SOON) {
+            passed.pass_for(held.id(), left + Duration::from_secs(1));
             continue;
         }
         // A handle on a collection, not a copy: serialized as it is, a write
@@ -547,7 +567,7 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         let value: KiviDBValue = held.value().to_value();
         let in_memory = document_size(&value);
         if too_large(&value, in_memory) {
-            passed.ids.insert(held.id());
+            passed.pass(held.id());
             continue;
         }
         let Ok(payload) = crate::snapshot::record_of(&value) else {
@@ -556,7 +576,7 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         drop(value);
         // Or longer than it looked: a document's text may be, with its escapes.
         if payload.len() < MIN_SIZE || (kind != Kind::String && payload.len() > 2 * LARGEST) {
-            passed.ids.insert(held.id());
+            passed.pass(held.id());
             continue;
         }
         let record = Record {
@@ -569,7 +589,7 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
             Ok(extent) => extent,
             // Too long: it stays, and the others go.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                passed.ids.insert(held.id());
+                passed.pass(held.id());
                 continue;
             }
             // Full: the records of values in memory make room.
