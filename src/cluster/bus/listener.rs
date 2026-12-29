@@ -1732,6 +1732,57 @@ mod tests {
         assert!(cs.nodes.read().contains_key(&gone));
     }
 
+    /// A heartbeat can pass the ban check just before FORGET and be merged
+    /// beside it, be it the node's own or another's gossip about it. The node
+    /// must stay gone.
+    #[test]
+    fn forget_is_not_undone_by_a_heartbeat_in_flight() {
+        use std::time::{Duration, Instant};
+        for by_gossip in [false, true] {
+            let cs = ClusterState::new_enabled(None, 15000);
+            let other = member(&cs, None, 1, &[]);
+            let gone = member(&cs, None, 1, &[(0, 99)]);
+            let in_flight = if by_gossip {
+                let about_gone = gossip_of(gone, "10.0.0.7", 7001, NodeFlags::MASTER);
+                ping(other, NodeFlags::MASTER, vec![about_gone])
+            } else {
+                heartbeat(gone, NodeFlags::MASTER, None, 1, &[(0, 99)])
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            let wait_for = |reached: &dyn Fn() -> bool, what: &str| {
+                while !reached() {
+                    assert!(Instant::now() < until, "timed out: {what}");
+                    std::thread::yield_now();
+                }
+            };
+
+            std::thread::scope(|scope| {
+                // A heartbeat takes this between its ban check and its merge.
+                let held = cs.vote_claims_peers.write();
+                scope.spawn(|| process_message(&cs, in_flight, peer()));
+                wait_for(
+                    &|| cs.forgotten.try_write().is_none(),
+                    "the heartbeat to read the bans",
+                );
+                let forget = scope.spawn(|| cs.forget_node(gone));
+                // A reader is turned away once a writer waits.
+                wait_for(
+                    &|| cs.forgotten.try_read().is_none(),
+                    "FORGET to wait for the heartbeat",
+                );
+                drop(held);
+                assert!(forget.join().unwrap());
+            });
+
+            assert!(cs.is_forgotten(&gone));
+            assert!(
+                !cs.nodes.read().contains_key(&gone),
+                "back in the table, by gossip: {by_gossip}"
+            );
+            assert_eq!(cs.slot_owner(50), None);
+        }
+    }
+
     /// A heartbeat can pass the membership check just before RESET HARD and
     /// reach the merge step just after it. The old cluster must stay gone.
     #[test]

@@ -3433,6 +3433,9 @@ impl ClusterState {
     /// Without the ban a forgotten node was back within a second: the next
     /// gossip section mentioning it, or its own next PING, re-added it.
     pub fn forget_node(&self, id: NodeId) -> bool {
+        // As in `soft_reset`: a heartbeat past its ban check is merged before
+        // the node is removed, and cannot put it back after.
+        let mut forgotten = self.forgotten.write();
         let removed = {
             let mut nodes = self.nodes.write();
             let removed = nodes.remove(&id).is_some();
@@ -3447,7 +3450,7 @@ impl ClusterState {
             removed
         };
         if removed {
-            self.forgotten.write().insert(id, now_ms() + FORGET_BAN_MS);
+            forgotten.insert(id, now_ms() + FORGET_BAN_MS);
             self.clear_failure_reports(id);
             // Nothing of it to relay, nor a collision with it to settle.
             self.own_claims.write().remove(&id);
