@@ -1175,11 +1175,15 @@ fn an_index_finds_documents_on_disk() {
         wait_until("all to go", || {
             number(&mut conn, "DEBUG TIER RECORDS") == 3 * DOCS as i64
         });
+        // Some cannot be read at first: they are asked for again.
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 3"), "OK");
         let made = conn.cmd("FT.CREATE h ON HASH PREFIX 1 doc: SCHEMA n NUMERIC");
         assert_eq!(made, "OK");
         let made = conn.cmd("FT.CREATE j ON JSON PREFIX 1 json: SCHEMA $.n AS n NUMERIC");
         assert_eq!(made, "OK");
         for index in ["h", "j"] {
+            let info = conn.cmd(&format!("FT.INFO {index}"));
+            assert!(info.contains("hash_indexing_failures 0"), "{io}: {info}");
             let found = conn.args(&["FT.SEARCH", index, "@n:[100 199]", "LIMIT", "0", "0"]);
             assert_eq!(found, "[100]", "{io}: {index}");
         }

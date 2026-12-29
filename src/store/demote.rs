@@ -518,7 +518,8 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
             continue;
         };
         drop(value);
-        if payload.len() < MIN_SIZE {
+        // Or longer than it looked: a document's text may be, with its escapes.
+        if payload.len() < MIN_SIZE || (kind != Kind::String && payload.len() > 2 * LARGEST) {
             passed.ids.insert(held.id());
             continue;
         }
