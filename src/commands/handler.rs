@@ -3130,8 +3130,9 @@ fn announce_command_events(ctx: &Ctx, name: &str, result: &[u8]) {
         return;
     }
     // A BITFIELD that changed no field and grew nothing wrote nothing, and
-    // Redis 8 announces nothing for it.
-    if name == "BITFIELD" && ctx.skip_write_side_effects {
+    // Redis 8 announces nothing for it. Nor for a BITOP whose result is empty
+    // and whose destination was not there.
+    if matches!(name, "BITFIELD" | "BITOP") && ctx.skip_write_side_effects {
         return;
     }
     for event in crate::keyspace_events::command_events(name, &ctx.cmd, result) {
