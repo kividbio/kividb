@@ -701,3 +701,74 @@ fn a_key_named_millions_of_times_is_held_once() {
         assert_eq!(other.cmd("GET a"), "v", "{io}");
     }
 }
+
+/// A command that names a great many keys has 256 reads under way at once and no
+/// more, gets every value, and begins no others once its client is killed.
+#[test]
+fn a_command_of_many_keys_reads_a_part_at_a_time() {
+    const KEYS: usize = 1500;
+    for io in io_models() {
+        let server = Server::start(io);
+        let (mut conn, mut other) = (server.conn(), server.conn());
+        let keys: Vec<String> = (0..KEYS).map(|i| format!("key:{i}")).collect();
+        let keys = keys.join(" ");
+        for i in 0..KEYS {
+            conn.send(&format!("SET key:{i} value:{i}"));
+        }
+        for _ in 0..KEYS {
+            assert_eq!(conn.read(), "OK");
+        }
+        let values: Vec<String> = (0..KEYS).map(|i| format!("value:{i}")).collect();
+        let values = format!("[{}]", values.join(" "));
+
+        let went = conn.cmd(&format!("DEBUG TIER DEMOTE {keys}"));
+        assert_eq!(went, KEYS.to_string(), "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 100"), "OK");
+        conn.send(&format!("MGET {keys}"));
+        std::thread::sleep(Duration::from_millis(50));
+        // Another's, beside them.
+        let began = Instant::now();
+        assert_eq!(other.cmd("GET key:1499"), "value:1499", "{io}");
+        assert!(began.elapsed() < SOON, "{io}: {:?}", began.elapsed());
+        assert_eq!(conn.read(), values, "{io}");
+        let most: usize = conn.cmd("DEBUG TIER MOST").parse().unwrap();
+        assert!((250..=257).contains(&most), "{io}: {most}");
+        let read: usize = conn.cmd("DEBUG TIER READS").parse().unwrap();
+        assert_eq!(read, KEYS, "{io}: each once");
+
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 0"), "OK");
+        let went = conn.cmd(&format!("DEBUG TIER DEMOTE {keys}"));
+        assert_eq!(went, KEYS.to_string(), "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 300"), "OK");
+        let id = conn.cmd("CLIENT ID");
+        conn.send(&format!("MGET {keys}"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(other.cmd(&format!("CLIENT KILL ID {id}")), "1", "{io}");
+        std::thread::sleep(Duration::from_millis(1500));
+        let read: usize = other.cmd("DEBUG TIER READS").parse().unwrap();
+        assert!((KEYS + 250..=KEYS + 512).contains(&read), "{io}: {read}");
+        assert_eq!(other.cmd("DEBUG TIER SLOW 0"), "OK");
+        assert_eq!(other.cmd(&format!("MGET {keys}")), values, "{io}");
+    }
+}
+
+/// One of the reads of such a command that is refused is the command's error, and
+/// the next has them all.
+#[test]
+fn a_command_of_many_keys_says_that_the_disk_is_busy() {
+    for io in io_models() {
+        let server = Server::start(io);
+        let mut conn = server.conn();
+        let keys: Vec<String> = (0..600).map(|i| format!("key:{i}")).collect();
+        let keys = keys.join(" ");
+        for i in 0..600 {
+            assert_eq!(conn.cmd(&format!("SET key:{i} v")), "OK");
+        }
+        assert_eq!(conn.cmd(&format!("DEBUG TIER DEMOTE {keys}")), "600");
+        assert_eq!(conn.cmd("DEBUG TIER REFUSE 1"), "OK");
+        let busy = conn.cmd(&format!("MGET {keys}"));
+        assert!(busy.starts_with("-TIERBUSY"), "{io}: {busy}");
+        assert_eq!(conn.cmd(&format!("MGET {keys}")).len(), 1201, "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER RECORDS"), "0", "{io}");
+    }
+}

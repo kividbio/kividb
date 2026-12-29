@@ -166,6 +166,15 @@ pub fn close() -> bool {
     crate::memory_use::counted() <= limit.saturating_add(limit / OVER)
 }
 
+/// [`close`] for a command that waited and was let go on: twice as far. Between
+/// the two, others write, and what goes to disk takes memory on its way there (a
+/// round's records, the buffers of the store). Keys would be evicted for that,
+/// though room is being made.
+pub fn still_close() -> bool {
+    let limit = limit();
+    crate::memory_use::counted() <= limit.saturating_add(limit / OVER * 2)
+}
+
 /// Until when the connection's running command may wait for room, or `None` if
 /// it has waited so long: one time for all its dispatches.
 ///

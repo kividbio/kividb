@@ -349,3 +349,25 @@ fn a_snapshot_that_cannot_read_a_value_fails() {
         assert!(std::fs::read(&dump).unwrap() != before, "{io}");
     }
 }
+
+/// A read that the disk has no time for is asked for again: the snapshot, and the
+/// copy a replica gets, are whole.
+#[test]
+fn a_busy_disk_makes_a_snapshot_slow() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        assert_eq!(conn.cmd("DEBUG TIER REFUSE 25"), "OK");
+        assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER REFUSE 25"), "OK");
+        let replica = Server::start(io, &[]);
+        let mut copy = replica.conn();
+        let line = format!("REPLICAOF 127.0.0.1 {}", server.port);
+        assert_eq!(copy.cmd(&line), "OK");
+        in_step(&mut copy);
+        // None is left to refuse.
+        assert_eq!(server.conn().cmd("GET large").len(), 3 << 20, "{io}");
+        assert_eq!(dataset(&mut copy), dataset(&mut conn), "{io}");
+    }
+}

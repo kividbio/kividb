@@ -7724,16 +7724,18 @@ fn write_from_disk(
             let Some(next) = left.next() else { break };
             let len = next.on_disk_len();
             bytes += len;
-            reading.push_back((len, next.read()));
+            let record = next.read();
+            reading.push_back((len, next, record));
         }
         not_counted.set(bytes);
-        let Some((len, (entry, record))) = reading.pop_front() else {
+        let Some((len, captured, record)) = reading.pop_front() else {
             return Ok(());
         };
+        let entry = captured.entry();
         let unread = |e: io::Error| {
             io::Error::new(e.kind(), format!("a value on disk could not be read: {e}"))
         };
-        let record = record.wait().map_err(unread)?;
+        let record = captured.wait(record).map_err(unread)?;
         if let Some(value) = as_saved(&record) {
             write_key(out, entry.key())?;
             write_blessed(out, entry.blessed())?;

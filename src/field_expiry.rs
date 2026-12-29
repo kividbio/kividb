@@ -659,6 +659,10 @@ fn bring_back(
     }
     let (looked, reads, failed) = promote::read_all_back(store, due, now);
     *read = reads != 0;
+    // One the disk had no time for is read by a sweep to come.
+    let failed = failed
+        .into_iter()
+        .filter(|e| e.kind() != std::io::ErrorKind::WouldBlock);
     for e in failed {
         crate::log_throttled!(
             60,
@@ -735,11 +739,14 @@ pub fn expire_fields_due_before(
                 if crate::store::promote::on()
                     && let Err(e) = crate::store::promote::read_back(db_ref, db, &key)
                 {
-                    crate::log_throttled!(
-                        60,
-                        crate::loglevel::WARN,
-                        "Tiered storage: fields that are due stay for now: {e}"
-                    );
+                    // One the disk had no time for is asked for again.
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        crate::log_throttled!(
+                            60,
+                            crate::loglevel::WARN,
+                            "Tiered storage: fields that are due stay for now: {e}"
+                        );
+                    }
                     all = false;
                     continue;
                 }

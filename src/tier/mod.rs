@@ -129,8 +129,9 @@ pub struct TierStats {
 /// [`read_now`]: SegmentStore::read_now
 pub trait SegmentStore: Send + Sync {
     /// A record held where it is, with what it is expected to be. Dropping
-    /// it lets go.
-    type Pinned: Send;
+    /// it lets go. A clone holds the record too: for who has to read it again
+    /// when a read was refused, after the record was released.
+    type Pinned: Clone + Send;
 
     /// Takes a record, and names it. Returns once its bytes are copied: the
     /// payload is free to change after that.
