@@ -2652,6 +2652,16 @@ impl ReplState {
         let _ = hub_tx.send(HubMsg::Resume { offset });
     }
 
+    /// Carry on from a point a save left beside the dump just loaded
+    /// ([`load_saved_master_point`]): the dataset is `saved_id`'s stream up
+    /// to `offset`. The stream goes on under a new id from `offset`, with
+    /// `saved_id` kept as the second, up to `offset`, as a promoted replica
+    /// keeps the stream it followed: a replica stopped at that point (or
+    /// before it, within the backlog) is continued, and one that holds more
+    /// of `saved_id`'s stream than the dump does is sent the dataset. The
+    /// dump and its point can be the one a later start loads again (no AOF,
+    /// a restored copy), and a stream started from it under the old id
+    /// would number other writes with the same offsets.
     pub fn resume_saved_stream(&self, saved_id: String, offset: u64, hub_tx: &HubTx) {
         let repl_id = generate_repl_id();
         log_info!("Replication: The stream {saved_id} goes on as {repl_id} from offset {offset}");

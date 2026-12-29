@@ -7633,3 +7633,95 @@ fn no_aof_master_point_rejects_mismatched_dir_dump_and_ahead_replica() {
         upstream.kill();
     }
 }
+
+/// Keys, fields and members whose time ran out while a master without the AOF was
+/// down go once its stream is live, not before: a replica that stayed up and is
+/// continued is told of each, and has what is written to them after.
+fn what_expired_while_a_master_was_down_goes_on_its_replicas_too(io_model: &str) {
+    let mut master = Server::start(&["--io-model", io_model]);
+    let port = master.port.to_string();
+    let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port, "--io-model", io_model]);
+    let mut m = master.conn();
+    for i in 0..300 {
+        let (key, hash) = (format!("n{i}"), format!("h{i}"));
+        m.cmd(&["SET", &key, "5", "PX", "1500"]);
+        m.cmd(&["HSET", &hash, "n", "5", "stays", "1"]);
+        m.cmd(&["HPEXPIRE", &hash, "1500", "FIELDS", "1", "n"]);
+    }
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+    drop((m, r));
+    master.shutdown();
+    std::thread::sleep(Duration::from_millis(1600));
+    // Held for long enough for a sweep before the stream goes on.
+    master.env = vec![("KIVIDB_TEST_FAILPOINTS".into(), "master-resuming".into())];
+    let held = master.dir.join("failpoint.master-resuming.1");
+    let release = std::thread::spawn(move || {
+        wait_until("the start to be held", || held.exists());
+        std::thread::sleep(Duration::from_millis(700));
+        std::fs::remove_file(held).unwrap();
+    });
+    master.restart_master(&mut [&mut replica]);
+    release.join().unwrap();
+    let mut m = master.conn();
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    for i in 0..300 {
+        assert_eq!(m.cmd(&["INCR", &format!("n{i}")]).i(), 1);
+        assert_eq!(m.cmd(&["HINCRBY", &format!("h{i}"), "n", "1"]).i(), 1);
+    }
+    assert_same_dataset(&mut m, &mut r);
+    assert_eq!(r.cmd(&["GET", "n7"]).s(), "1", "{io_model}");
+    assert_eq!(r.cmd(&["HGET", "h7", "n"]).s(), "1", "{io_model}");
+    assert_eq!(m.stat("sync_full"), 0, "{io_model}: {}", replica.log());
+}
+
+#[test]
+fn what_expired_while_a_master_was_down_goes_on_its_replicas_too_on_tokio() {
+    what_expired_while_a_master_was_down_goes_on_its_replicas_too("tokio");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_expired_while_a_master_was_down_goes_on_its_replicas_too_on_io_uring() {
+    what_expired_while_a_master_was_down_goes_on_its_replicas_too("uring");
+}
+
+/// The point of a shutdown's save goes with its dump: once a rewrite has put
+/// another in its place, a start does not go on from it, however alike the two are.
+#[test]
+fn a_rewrite_takes_the_point_of_the_dump_it_replaces() {
+    let mut master = Server::start(&[]);
+    let port = master.port.to_string();
+    let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+    let mut m = master.conn();
+    m.cmd(&["SET", "big", &"x".repeat(1 << 20)]);
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+    drop((m, r));
+    replica.shutdown();
+    master.shutdown();
+    let point = master.dir.join("dump.kdb.repl");
+    assert!(point.exists());
+    master
+        .args
+        .extend(["--appendonly", "yes"].map(String::from));
+    master.restart_master(&mut [&mut replica]);
+    let mut m = master.conn();
+    // The same length, and the same beginning and end.
+    m.cmd(&["SETRANGE", "big", "500000", "CHANGED"]);
+    m.cmd(&["BGREWRITEAOF"]);
+    wait_until("the rewrite", || {
+        m.info("persistence", "aof_last_rewrite_time_ms") != "-1"
+    });
+    assert!(!point.exists());
+    drop(m);
+    master.kill();
+    master.restart_master(&mut [&mut replica]);
+    replica.restart();
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+}
