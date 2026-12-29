@@ -9,6 +9,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Configurable Pub/Sub subscriber backpressure (`pubsub-backpressure disconnect|drop`, #1118).**
+  `disconnect` (the default) preserves Redis's behavior of closing a slow subscriber once its
+  queue hits `client-output-buffer-limit pubsub` (hard limit or soft limit past
+  `soft_seconds`). `drop` keeps the subscriber connected and discards whole published messages
+  (`message`, `pmessage`, `smessage`) at the same limits instead, while still delivering
+  subscription replies, `PING`, and RESP3 tracking invalidations. Dropped messages are
+  excluded from `PUBLISH`'s delivery count and exposed in `INFO stats`
+  (`pubsub_dropped_messages`, cleared by `CONFIG RESETSTAT`) and `CLIENT LIST` / `CLIENT INFO`
+  (`pubsub-dropped`). Changeable at runtime with `CONFIG SET`.
 - **A GitHub Action, in this repository.** `uses: kividbio/kividb@<ref>` starts
   KiviDB in a Docker container on a Linux runner and waits until it answers, for
   testing against KiviDB in CI (port 6379 by default). At a release tag it starts that
