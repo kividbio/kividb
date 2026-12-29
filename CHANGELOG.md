@@ -124,6 +124,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Time series are found by their labels after a restart, whenever they were made.**
+  `TS.QUERYINDEX`, `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE` and `TS.QUERYLABELS` find
+  the series of the snapshot beside those made since.
 - **`SHUTDOWN NOW` ends a busy server with the Tokio I/O model** as soon as it has
   saved, with every worker thread serving clients.
 - **A search index holds the last value of a field that one command names more
