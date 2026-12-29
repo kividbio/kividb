@@ -170,6 +170,11 @@ impl<P> Reads<P> {
     /// To be called whenever a place or bytes are given back, or the first
     /// read that waits is gone. None goes before one that came earlier, though
     /// it would fit: a long record would wait for as long as short ones come.
+    ///
+    /// Deadlines are not looked at: a read past its own that gets a place before
+    /// [`expire`] fails it is read. A value a moment late is better than none.
+    ///
+    /// [`expire`]: Reads::expire
     fn admit_waiting(&self, queue: &mut Queue<P>) {
         while let Some(first) = queue.waiting.first_entry() {
             let bytes = queue.bytes + first.get().request.bytes;

@@ -341,11 +341,11 @@ Foreground capacity is reserved, and the other lanes keep enough progress to avo
 
 ### 6.4 Ownership and cancellation guarantees
 
-An operation owns its aligned buffer and charge, admission permit, segment pin, file handle, completion delivery and returned value. It is **terminal** once it can no longer touch memory or files: either it was dequeued before submission, or the backend has its completion and has delivered or discarded it.
+An operation owns its aligned buffer and charge, admission permit, segment pin, file handle, completion delivery and returned value. It is **terminal** once it can no longer touch memory or files: either it was dequeued before submission, or the backend has its completion.
 
 **Guarantees.**
 - **Resources stay until terminal.** The buffer, charge, permit, pin and file handle stay with the operation until it is terminal. Dropping a ticket never releases a submitted operation's resources. An unsubmitted operation releases them when it is dequeued.
-- **Delivery has one owner,** the ticket, and each result is delivered or discarded exactly once. On delivery, the payload and its charge move into the `ReadResult`, and everything else is released.
+- **Delivery has one owner,** the ticket, and each result is delivered or discarded exactly once. The payload and its charge move into the `ReadResult`. The permit, which covers the read's bytes, and the pin are released before the result is delivered: another read can be admitted before anyone looks at this one's result.
 - **The resources travel with the operation.** With a worker-ring adapter, the permit and pin travel inside the buffer object handed to tokio-uring, so an abandoned operation keeps them until tokio-uring drops the buffer after completion. With module threads, the module's operation record keeps them until the completion arrives. Abandoned buffers stay charged and reported. Guards release on whatever thread drops them, thread-safely and without blocking.
 - **Abandon-only cancellation.** A submitted operation can only be abandoned. A stalled device keeps abandoned operations and their resources until the kernel completes them; the budget bounds how many, and stats show them. A deadline bounds how long a read waits to be admitted, not how long an admitted one takes or its resources stay held.
 - **Appends.** A demotion that gives up never installs, and releases its id under the never-installed rule (§5). A failed write's range is never reused; its segment is sealed and reclaimed like any other once nothing names it.

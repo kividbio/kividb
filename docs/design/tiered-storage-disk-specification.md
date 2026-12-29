@@ -316,7 +316,7 @@ The guarantees are in design §6.4. This section gives each resource and each ca
 | Resource | Acquired | Owned while in flight by | Released when |
 | --- | --- | --- | --- |
 | Aligned buffer and its memory charge | At admission, before submission | The operation's retained data: inside tokio-uring for a worker-ring adapter, the module's operation record for module threads, the pool job for the positional backend | On delivery, the value bytes and their charge move into the `ReadResult` and the rest is freed. On abandonment, when the backend discards the terminal operation |
-| Admission permit | At admission | The operation's retained data | Terminal state |
+| Admission permit, with the read's bytes | At admission | The operation's retained data | Terminal state, before the result is delivered |
 | Segment pin | Taken by `pin` at the lookup, under the slot's lock | The operation | Terminal state. The segment is not reclaimed while it is held |
 | File handle | From the segment handle table | The operation (with a worker-ring adapter, a tokio-uring read keeps its descriptor until completion) | Terminal state. Space counts as reclaimed only after the last handle closes |
 | Completion delivery | At admission | The ticket (single owner) | The ticket takes the result, or is dropped. If dropped, the backend discards the result exactly once |
@@ -332,7 +332,7 @@ The guarantees are in design §6.4. This section gives each resource and each ca
 | Refused, since too many wait already | Never waits. It drops its pin and fails with `WouldBlock` before the call returns, and is counted (design §6.3) |
 | Admitted, not submitted | Marked skipped. The backend dequeues it without submitting, which makes it terminal, and releases its resources then. No disk reservation if none was made yet |
 | Submitted | Abandon delivery only. Every resource stays with the operation until it is terminal |
-| Completed, not delivered | The single owner discards the result and returns resources. No double completion |
+| Completed, not delivered | Its permit and pin are released already. The single owner discards the result. No double completion |
 | Delivered | The caller owns the result and its charge until it is dropped or explicitly transferred |
 
 ## 6. Crash cases and recovery detail
@@ -518,7 +518,7 @@ A file with several holders is shown under the first in that list (Proposed). Th
 
 **Spill files.** They are the engine's, in its data directory: 12 bytes a key on disk for every capture. They are not counted against `maxdisk`, which bounds the tier directory (Accepted). Their memory is bounded by the spill writer's queue, and a spill write that fails, a full disk included, fails the capture.
 
-**Memory (Accepted).** Everything the module allocates is counted by the global allocator and so against `maxmemory`. `INFO` shows the extent table's size. The table has no cap of its own: it grows only in `append`, which can refuse. Batches and read buffers are counted, and nothing refuses them. There is at most one open batch, and one closed batch for each append that is writing one and for the thread that syncs; a batch is as long as the batch size, or as its one record when that is longer. A read has one buffer of its record's length once a thread reads it, `read_now` included, and the bytes admitted at once bound them until the reads are answered. The pool of design §6.3 is not there yet.
+**Memory (Accepted).** Everything the module allocates is counted by the global allocator and so against `maxmemory`. `INFO` shows the extent table's size. The table has no cap of its own: it grows only in `append`, which can refuse. Batches and read buffers are counted, and nothing refuses them. There is at most one open batch, and one closed batch for each append that is writing one and for the thread that syncs; a batch is as long as the batch size, or as its one record when that is longer. A read has one buffer of its record's length once a thread reads it, `read_now` included. The bytes admitted at once bound these buffers until their I/O is done. A read gives its bytes back then, before it is answered: answers that nobody has looked at yet, or that a caller keeps, come on top, and count against `maxmemory` like the rest. The pool of design §6.3 is not there yet.
 
 ## 9. Correctness invariants and test matrix
 

@@ -12,10 +12,11 @@
 //! process each. The machine has to be idle.
 //!
 //! What is read is not in the page cache: the files are dropped from it once
-//! they are written, and a page is asked for once at most. `device_kib_per_read`
-//! says what came from the device: where it is well below the records' size, the
-//! run measured the cache. A run ends early when every page was asked for
-//! (`seconds`): then more `gib` are needed.
+//! they are written, and a page is asked for once at most. For that, the
+//! records right after one that is read are passed over: of long ones, every
+//! second is read. `device_kib_per_read` says what came from the device: where
+//! it is well below the records' size, the run measured the cache. A run ends
+//! early when every record was asked for (`seconds`): then more `gib` are needed.
 //!
 //! - `threads`, `admitted`, `budget_mib`, `waiting`: the store's limits. A
 //!   record can be nearly as long as a segment (`segment_mib`), and the budget
@@ -25,9 +26,9 @@
 //!   (`read_now`).
 //! - `snapshots`: tasks that read without a pause, with 60 s to be admitted.
 //! - `sizes`, `snapshot_sizes`: of the payloads, as `1024:90,65536:10` for nine
-//!   in ten of 1 KiB.
+//!   in ten of 1 KiB. Each has to fit in a segment.
 //! - `direct=1`: `threads` threads that read from the files with nothing in
-//!   between: what the device gives.
+//!   between, all of one size: what the device gives.
 #![allow(clippy::disallowed_methods)]
 
 #[cfg(not(target_os = "linux"))]
@@ -210,6 +211,10 @@ mod bench {
             Sizes(sizes.split(',').map(one).collect())
         }
 
+        fn longest(&self) -> u32 {
+            self.0.iter().map(|&(size, _)| size).max().unwrap()
+        }
+
         fn pick(&self, rng: &mut StdRng) -> u32 {
             let mut at = rng.gen_range(0..self.0.iter().map(|(_, share)| share).sum::<u32>());
             for &(size, share) in &self.0 {
@@ -242,14 +247,13 @@ mod bench {
         }
     }
 
-    fn fill(store: &DiskStore, sizes: &str, bytes: u64, rng: &mut StdRng) -> Records {
-        let sizes = Sizes::of(sizes);
+    fn fill(store: &DiskStore, sizes: &Sizes, bytes: u64, rng: &mut StdRng) -> Records {
         let mut noise = vec![0u8; 2 * store.max_payload() as usize];
         rng.fill_bytes(&mut noise);
         let (mut all, mut ids) = (Vec::new(), Vec::new());
-        let (mut written, mut page) = (0u64, u64::MAX);
+        let (mut written, mut next) = (0u64, 0);
         while written < bytes {
-            let len = sizes.pick(rng).min(store.max_payload());
+            let len = sizes.pick(rng);
             let from = rng.gen_range(0..noise.len() - len as usize);
             let key_hash = rng.next_u64();
             let id = store
@@ -261,13 +265,16 @@ mod bench {
                 })
                 .unwrap();
             ids.push(id);
-            // Of the records in one page, the first is read.
-            let its = written / u64::from(PAGE);
-            if its != page || len >= PAGE {
+            let end = written + u64::from(len) + 32;
+            // A page or more lies between those that are read, wherever they
+            // are: what the store adds between records only parts them further.
+            // The record's own length does not count, or long ones would be read
+            // more often than `sizes` says.
+            if written >= next {
                 all.push((id, len, key_hash));
-                page = its;
+                next = end + u64::from(PAGE);
             }
-            written += u64::from(len) + 32;
+            written = end;
             if ids.len() == 4096 {
                 store.durable(&ids).wait().unwrap();
                 ids.clear();
@@ -414,6 +421,8 @@ mod bench {
     }
 
     pub fn run(run: &Run) {
+        let (sizes, snapshot_sizes) = (Sizes::of(&run.sizes), Sizes::of(&run.snapshot_sizes));
+        assert!(!run.direct || sizes.0.len() == 1, "direct=1 takes one size");
         let dir = run
             .dir
             .join(format!("tier-read-bench-{}", std::process::id()));
@@ -426,15 +435,27 @@ mod bench {
         options.reads.waiting = run.waiting;
         let store = DiskStore::new(TierDir::create(&dir).unwrap(), options, |_| true);
         let store = Arc::new(store.unwrap());
+        let (longest, most) = (
+            sizes.longest().max(snapshot_sizes.longest()),
+            store.max_payload(),
+        );
+        if longest > most {
+            drop(store);
+            std::fs::remove_dir_all(&dir).unwrap();
+            panic!(
+                "a payload of {longest} bytes does not fit: with segment_mib={}, {most} is the most",
+                run.segment_mib
+            );
+        }
         let mut rng = StdRng::seed_from_u64(7);
         let bytes = (run.gib * f64::from(1 << 30)) as u64 / if run.snapshots > 0 { 2 } else { 1 };
-        let records = Arc::new(fill(&store, &run.sizes, bytes, &mut rng));
+        let records = Arc::new(fill(&store, &sizes, bytes, &mut rng));
         let others = Arc::new(match run.snapshots {
             0 => Records {
                 all: Vec::new(),
                 next: AtomicUsize::new(0),
             },
-            _ => fill(&store, &run.snapshot_sizes, bytes, &mut rng),
+            _ => fill(&store, &snapshot_sizes, bytes, &mut rng),
         });
         let files = files(&dir);
         for (file, _) in &files {
@@ -456,7 +477,7 @@ mod bench {
         let mut threads = 0;
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            let len = Sizes::of(&run.sizes).0[0].0;
+            let len = sizes.0[0].0;
             let (files, next) = (&files, &next);
             let direct: Vec<_> = (0..if run.direct { run.threads } else { 0 })
                 .map(|_| scope.spawn(move || read_directly(files, len, next, until)))
@@ -517,5 +538,105 @@ mod bench {
         );
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `cargo test --example tier_read_bench`
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::{HashMap, HashSet};
+
+        /// Of each record in the files, by the hash of its key: the pages that
+        /// it lies in.
+        fn pages(dir: &Path) -> HashMap<u64, Vec<(usize, usize)>> {
+            const PAGE: usize = super::PAGE as usize;
+            let mut pages = HashMap::new();
+            for (n, entry) in std::fs::read_dir(dir).unwrap().enumerate() {
+                let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+                let mut at = PAGE;
+                while let Some(header) = bytes.get(at..at + 28) {
+                    // Zeros end a batch.
+                    if header[..4] != *b"KVR2" {
+                        at = (at + 1).next_multiple_of(PAGE);
+                        continue;
+                    }
+                    let key_hash = u64::from_le_bytes(header[12..20].try_into().unwrap());
+                    let len = u32::from_le_bytes(header[24..28].try_into().unwrap());
+                    let end = at + len as usize + 32;
+                    let its = (at / PAGE..=(end - 1) / PAGE).map(|page| (n, page));
+                    pages.insert(key_hash, its.collect());
+                    at = end;
+                }
+            }
+            pages
+        }
+
+        #[test]
+        fn records_that_are_read_share_no_page_and_have_the_sizes_asked_for() {
+            for (mib, asked) in [
+                (8, "1024"),
+                (8, "3000"),
+                (8, "4064"),
+                (32, "65536"),
+                (32, "1048576"),
+                (64, "256:50,1024:30,16384:15,262144:5"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("tier");
+                std::fs::create_dir(&path).unwrap();
+                let mut options = Options::new(u64::MAX);
+                options.segment_len = 5 << 20;
+                let store =
+                    DiskStore::new(TierDir::create(&path).unwrap(), options, |_| true).unwrap();
+                let sizes = Sizes::of(asked);
+                let records = fill(&store, &sizes, mib << 20, &mut StdRng::seed_from_u64(7));
+                let pages = pages(&path);
+                let mut seen = HashSet::new();
+                for (_, _, key_hash) in &records.all {
+                    for page in &pages[key_hash] {
+                        assert!(seen.insert(page), "{asked}: {page:?} is asked for twice");
+                    }
+                }
+                let shares: u32 = sizes.0.iter().map(|(_, share)| share).sum();
+                for (size, share) in sizes.0 {
+                    let read = records
+                        .all
+                        .iter()
+                        .filter(|(_, len, _)| *len == size)
+                        .count();
+                    let (got, share) = (
+                        read as f64 / records.all.len() as f64,
+                        f64::from(share) / f64::from(shares),
+                    );
+                    assert!((got - share).abs() < 0.03, "{asked}: {got} are of {size}");
+                }
+            }
+        }
+
+        fn run_with(settings: &str) -> Result<(), String> {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args: Vec<_> = settings.split(' ').map(String::from).collect();
+            args.push(format!("dir={}", dir.path().display()));
+            let run = std::panic::catch_unwind(|| run(&Run::of(&args)));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "it is removed");
+            run.map_err(|e| *e.downcast::<String>().unwrap())
+        }
+
+        #[test]
+        fn sizes_that_do_not_fit_are_refused() {
+            const MOST: u32 = (1 << 20) - 4096 - 32;
+            let small = "gib=0.01 seconds=0.1 segment_mib=1 threads=2";
+            for name in ["sizes", "snapshot_sizes"] {
+                let with = |sizes: &str| {
+                    run_with(&format!("{small} commands=1 snapshots=1 {name}={sizes}"))
+                };
+                with(&MOST.to_string()).unwrap();
+                with(&format!("1024:9,{MOST}:1")).unwrap();
+                for refused in [format!("{}", MOST + 1), format!("1024:9,{}:1", MOST + 1)] {
+                    let error = with(&refused).unwrap_err();
+                    assert!(error.contains(&format!("{} bytes", MOST + 1)), "{error}");
+                }
+            }
+        }
     }
 }
