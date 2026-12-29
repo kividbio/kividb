@@ -552,6 +552,35 @@ HSET a z 1 ; HIMPORT PREPARE u f g | HIMPORT SET a u 1 2
 XADD a 1-1 f v | XCFGSET a MAX-ENTRIES 5
 XADD a 1-1 f v ; XGROUP CREATE a g 0 ; XREADGROUP GROUP g c STREAMS a > | XNACK a g FAIL IDS 1 1-1 | t
 XADD a 1-1 f v | XIDMPRECORD a p1 r1 1-1
+TS.CREATE a RETENTION 1000 DUPLICATE_POLICY max LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ADD a 1500 9
+TS.CREATE a RETENTION 1000 DUPLICATE_POLICY max LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ADD a 900 3
+TS.CREATE a RETENTION 1000 DUPLICATE_POLICY max LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ADD a 2500 9
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ALTER a RETENTION 50 LABELS k w
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | ! TS.CREATE a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.INCRBY a 4 TIMESTAMP 901
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.DECRBY a 4 TIMESTAMP 900
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.DEL a 2 900
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.GET a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.INFO a | size
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MADD a 950 1 b 950 2
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MGET WITHLABELS FILTER k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MGET FILTER x!=q k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MRANGE - + FILTER k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MREVRANGE - + WITHLABELS FILTER x=b
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.NRANGE 2 a b - +
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.NREVRANGE 2 a b - +
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.QUERYINDEX k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.QUERYLABELS VALUES x FILTER k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.RANGE a - + AGGREGATION avg 10
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.REVRANGE a - +
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.READ a 0
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.CREATERULE a b AGGREGATION sum 10
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | RENAME a c
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | COPY a c
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | MOVE a 1
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | DEL a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TYPE a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | DUMP a
 SET a hello | EVAL return(redis.call('GET',KEYS[1])) 1 a
 SET a hello | EVAL return(redis.call('GET','a')) 0
 SET a 1 ; SADD b x | EVAL redis.call('INCR',KEYS[1]);return(redis.call('SCARD',KEYS[2])) 2 a b
@@ -561,7 +590,7 @@ SET a hello | EVAL return(redis.call('DEL',KEYS[1])) 1 a |
 /// The commands that are not in [`CASES`], and why: a name, or the start of
 /// one before a `*`.
 const NOT_HERE: &[(&str, &str)] = &[
-    ("TS.*", "time series do not go to disk"),
+    ("TS.DELETERULE", "a series with rules does not go to disk"),
     ("V*", "vector sets do not go to disk"),
     ("FT.*", "an indexed document does not go to disk"),
     (
@@ -597,6 +626,7 @@ const UNORDERED: &[&str] = &[
     "ZRANDMEMBER",
     "KEYS",
     "SCAN",
+    "TS.MGET",
 ];
 
 fn sorted(reply: Reply) -> Reply {

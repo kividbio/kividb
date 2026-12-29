@@ -15,7 +15,8 @@
 //! serialized until the swap. Hashes and JSON documents that a search index covers
 //! stay ([`is_document`]). A hash or a set with deadlines of its own leaves the
 //! first of them in its entry, and comes back when that is due (`field_expiry`).
-//! Time series and vector sets do not go, so far.
+//! A time series that others feed or are fed by stays ([`is_linked`]), as vector
+//! sets do.
 
 use super::clean::{self, Clean};
 use super::on_disk::OnDisk;
@@ -334,6 +335,7 @@ fn can_go(entry: &EntryView<'_>) -> bool {
         | super::ValueRef::HashEx(_)
         | super::ValueRef::SetEx(_)
         | super::ValueRef::Json(_)
+        | super::ValueRef::TimeSeries(_)
         | super::ValueRef::Sketch(_) => true,
         // There already.
         super::ValueRef::OnDisk(_) => false,
@@ -387,10 +389,17 @@ fn too_large(value: &KiviDBValue, document: u32) -> bool {
             });
             stream.entries.heap_bytes() + sum(groups)
         }
+        KiviDBValue::TimeSeries(series) => series.read().samples.len().saturating_mul(16),
         KiviDBValue::Array(array) => sum(array.read().entries.values().map(|item| item.len())),
         _ => document as usize,
     };
     size > LARGEST
+}
+
+/// Whether the series has compactions, or is one: a sample written to the source
+/// is one written to them, which the command that writes it does not name.
+pub(super) fn is_linked(series: &crate::types::TsInner) -> bool {
+    !series.rules.is_empty() || series.source.is_some()
 }
 
 /// [`OnDisk::in_memory`] of a JSON document, 0 of anything else.
@@ -566,7 +575,9 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         // waiting meanwhile.
         let value: KiviDBValue = held.value().to_value();
         let in_memory = document_size(&value);
-        if too_large(&value, in_memory) {
+        // Linking it is a write of it: it is watched from here on.
+        let linked = matches!(&value, KiviDBValue::TimeSeries(series) if is_linked(&series.read()));
+        if linked || too_large(&value, in_memory) {
             passed.pass(held.id());
             continue;
         }
