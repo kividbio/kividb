@@ -145,6 +145,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
+- **`CLUSTER FORGET` is not undone by a heartbeat taken in at the same moment.**
+  The node's own heartbeat, or another node's gossip about it, could put it back
+  in the table just after it was removed, and it stayed there.
 - **Time series are found by their labels after a restart, whenever they were made.**
   `TS.QUERYINDEX`, `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE` and `TS.QUERYLABELS` find
   the series of the snapshot beside those made since.
