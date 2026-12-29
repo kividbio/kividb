@@ -1109,10 +1109,8 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
         None => {
             scanned = true;
-            if def.may_lack() {
-                // The writes queued so far applied: see `IndexDef::lacks`.
-                drop(def.postings.read());
-            }
+            // The writes queued so far applied: see `IndexDef::lacks`.
+            drop(def.postings.read());
             crate::commands::search::scan_docs(db_ref, deadline, |key, value| {
                 // A document the index left out (a GEO field holding no
                 // point), or has not met, is not one of its rows.
@@ -1542,10 +1540,8 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // Scan all shards of the index's database and collect distinct tag values.
     let mut distinct: ahash::AHashSet<String> = ahash::AHashSet::new();
     let db_ref = &ctx.store[def.db_index];
-    if def.may_lack() {
-        // The writes queued so far applied: see `IndexDef::lacks`.
-        drop(def.postings.read());
-    }
+    // The writes queued so far applied: see `IndexDef::lacks`.
+    drop(def.postings.read());
 
     for shard in db_ref.iter() {
         let map = shard.read();

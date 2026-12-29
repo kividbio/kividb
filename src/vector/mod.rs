@@ -823,9 +823,11 @@ pub struct Refusals {
     failures: std::sync::atomic::AtomicU64,
     /// The last failure's error and key.
     last: parking_lot::Mutex<Option<(String, String)>>,
-    /// Whether the walk that made the index left a document out that it could not
-    /// read ([`Refusals::unread`]).
-    unread: std::sync::atomic::AtomicBool,
+    /// Whether a walk of the index has met a document it could not read from disk,
+    /// if only for a while: there may be some the index lacks.
+    any_unread: std::sync::atomic::AtomicBool,
+    /// Those it could not read at all ([`Refusals::unread`]).
+    unread: parking_lot::Mutex<ahash::AHashSet<String>>,
 }
 
 impl Refusals {
@@ -902,9 +904,14 @@ impl Refusals {
     /// for `why`: a failure, and one the index has not met until its next write
     /// ([`IndexDef::lacks`]).
     fn unread(&self, key: &str, why: String) {
-        self.unread
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.unread.lock().insert(key.to_string());
         self.fail(key, why);
+    }
+
+    /// Whether the document at `key` was [`Refusals::unread`], which it is no
+    /// longer.
+    fn read_at_last(&self, key: &str) -> bool {
+        self.any_unread.load(std::sync::atomic::Ordering::Acquire) && self.unread.lock().remove(key)
     }
 
     /// The document at `key` is indexed, or gone: no longer left out.
@@ -983,7 +990,7 @@ impl IndexDef {
         self.skipped_scan
             || self
                 .refusals
-                .unread
+                .any_unread
                 .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -1752,18 +1759,22 @@ pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[Str
 /// the same index with the fields an `FT.ALTER` added.
 pub fn index_unmet(db: &crate::store::Db, before: &IndexDef, def: &IndexDef) {
     walk_documents(db, def, |key, inner| {
-        if !before.lacks(key) {
-            return;
+        if before.lacks(key) {
+            index_whole(def, key, &inner);
         }
-        let fields: Vec<(String, Arc<[u8]>)> = inner
-            .iter()
-            .filter_map(|(name, value)| {
-                let name = std::str::from_utf8(name).ok()?;
-                Some((name.to_owned(), Arc::from(&*value)))
-            })
-            .collect();
-        index_fields(def, key, &fields, Write::Whole, &[]);
     });
+}
+
+/// Index the document at `key`, all of it.
+fn index_whole(def: &IndexDef, key: &str, inner: &DocFields<'_>) {
+    let fields: Vec<(String, Arc<[u8]>)> = inner
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = std::str::from_utf8(name).ok()?;
+            Some((name.to_owned(), Arc::from(&*value)))
+        })
+        .collect();
+    index_fields(def, key, &fields, Write::Whole, &[]);
 }
 
 /// Start keeping postings for TAG and NUMERIC fields added to an index
@@ -1893,6 +1904,8 @@ pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), S
     if limit == 0 || !crate::store::promote::on() {
         return Ok(());
     }
+    // First: what goes to disk meanwhile is counted twice, not left out.
+    let used = crate::memory_use::counted();
     let mut records = 0;
     for (n, (db, _)) in indexes.iter().enumerate() {
         let same = |other: &crate::store::Db| std::ptr::eq(other, *db);
@@ -1917,7 +1930,7 @@ pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), S
     }
     // In memory a document takes about half as much again.
     let needed = records + records / 2;
-    if records == 0 || crate::memory_use::counted().saturating_add(needed) <= limit {
+    if records == 0 || used.saturating_add(needed) <= limit {
         return Ok(());
     }
     Err(format!(
@@ -1946,7 +1959,14 @@ fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, 
             };
             match on_disk {
                 Some(kind) if holds(&def.on, kind) => {
-                    crate::store::promote::read_back(db, def.db_index, key)?;
+                    let read = crate::store::promote::read_back(db, def.db_index, key);
+                    if read.is_err() {
+                        // Before the key's order is let go of: a write of some of
+                        // its fields is to index the whole of it.
+                        let any = &def.refusals.any_unread;
+                        any.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    read?;
                 }
                 // No document: it stays there.
                 Some(_) => return Ok(()),
@@ -1954,12 +1974,21 @@ fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, 
             }
         }
         let map = shard.read();
-        let inner = map
-            .peek(key)
-            .and_then(|value| doc_fields(&def.on, &def.fields, value));
-        if let Some(inner) = inner {
+        let read = || {
+            let value = map.peek(key)?;
+            doc_fields(&def.on, &def.fields, value)
+        };
+        if let Some(inner) = read() {
             crate::aof::failpoint("index-walk-read");
-            visit(&crate::key_bytes::text_of(key), inner);
+            let name = crate::key_bytes::text_of(key);
+            visit(&name, inner);
+            // One that a walk before this could not read: `visit` may index some
+            // of its fields only.
+            if def.refusals.read_at_last(&name)
+                && let Some(inner) = read()
+            {
+                index_whole(def, &name, &inner);
+            }
         }
         Ok(())
     };

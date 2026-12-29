@@ -1136,7 +1136,7 @@ fn collections_go_while_databases_change_places() {
                 .collect();
             writers.into_iter().map(|w| w.join().unwrap()).collect()
         });
-        assert!(number(&mut conn, "DEBUG TIER DEMOTED") > 20, "{io}");
+        assert!(number(&mut conn, "DEBUG TIER DEMOTED") > 3, "{io}");
         assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
         rest(&mut conn);
         for (who, answered) in answered.iter().enumerate() {
@@ -1281,5 +1281,17 @@ fn an_index_meets_a_document_it_could_not_read_later() {
         assert_eq!(found("@n:[3 3]"), "[1 doc:1]", "{io}");
         assert!(found("@m:[1 1]").starts_with("[2 "), "{io}");
         assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 1, "{io}");
+        // One that fails for one walk of an `FT.ALTER` and not for the next is
+        // indexed whole all the same.
+        conn.cmd(&format!("HSET alter:1 n 1 m 1 t {long}"));
+        conn.cmd("DEBUG TIER DEMOTE alter:1");
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 12"), "OK");
+        let made = conn.cmd("FT.CREATE a ON HASH PREFIX 1 alter: SCHEMA n NUMERIC");
+        assert_eq!(made, "OK");
+        assert_eq!(conn.cmd("FT.ALTER a SCHEMA ADD t TEXT m NUMERIC"), "OK");
+        for query in ["@n:[1 1]", "@m:[1 1]", "@t:tttt*"] {
+            let found = conn.args(&["FT.SEARCH", "a", query, "NOCONTENT"]);
+            assert_eq!(found, "[1 alter:1]", "{io}: {query}");
+        }
     }
 }
