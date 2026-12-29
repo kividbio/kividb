@@ -28,6 +28,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is set per server, in the file, on the command line or with
   `CONFIG SET`, and written by `CONFIG REWRITE`. The sparse encoding follows
   Valkey's `hyperloglog.c` (BSD-3-Clause, see NOTICE).
+- **A master without the AOF keeps its replicas on `+CONTINUE` across a
+  clean `SHUTDOWN SAVE` (part of #1004).** On a clean `SHUTDOWN SAVE`
+  without the AOF, a master records its replication ID and offset beside
+  `dump.kdb` (`kividb-resync 2`), and on restart resumes under a fresh
+  replication ID with the saved ID kept as `master_replid2` up to the saved
+  offset while removing the resync file durably before opening the listener.
+  After an unclean restart, with a `dump.kdb` that is not the one the point
+  was saved for to the last byte, or with `replicaof` set, there is no such
+  point to go on from, and a replica ahead of the saved offset is sent the
+  dataset; a replica that proves by its digest that it holds the same dataset
+  is continued all the same.
 - **Configurable Pub/Sub subscriber backpressure (`pubsub-backpressure disconnect|drop`, #1118).**
   `disconnect` (the default) preserves Redis's behavior of closing a slow subscriber once its
   queue hits `client-output-buffer-limit pubsub` (hard limit or soft limit past
@@ -132,6 +143,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`SHUTDOWN NOW` ends a busy server with the Tokio I/O model** as soon as it has
+  saved, with every worker thread serving clients.
 - **A search index holds the last value of a field that one command names more
   than once.** After `HSET k n 77 n 52` the hash has `52`, and so do its indexes, for
   every field type (`HMSET` alike). An index made by an earlier release takes the

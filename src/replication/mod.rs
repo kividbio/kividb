@@ -2826,11 +2826,31 @@ pub fn consume_saved_point() {
     }
 }
 const RESYNC_MAGIC: &str = "kividb-resync 1";
+/// Magic for a master resync point written by a clean `SHUTDOWN SAVE` without
+/// an AOF. Older releases only accept [`RESYNC_MAGIC`], so they ignore this
+/// file on a downgrade rather than reusing it without removing it.
+const RESYNC_NO_AOF_MAGIC: &str = "kividb-resync 2";
 
 /// A dump's length, and a hash of its first and last 64 KiB: enough to tell
 /// whether a dump is the one a resync point or a clean-exit marker was
 /// written for.
 pub type DumpFingerprint = (u64, u64);
+
+/// A hash of the whole of the file at `path`. A dump's fingerprint is the same
+/// for two that differ in the middle only, a value of the same length written over;
+/// a point is gone on from only with every byte of its dump there.
+fn whole_hash(path: &str) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hasher.digest()),
+            n => hasher.update(&buf[..n]),
+        }
+    }
+}
 
 /// How much of each end of a dump its fingerprint hashes.
 const FINGERPRINT_EDGE: usize = 64 * 1024;
@@ -2974,6 +2994,7 @@ pub fn save_dataset(
         index_store,
         repl_state,
         Some(&repl_state.apply_lock),
+        false,
     )
 }
 
@@ -2981,13 +3002,15 @@ pub fn save_dataset(
 /// lock, to take while the dataset is captured, or `None` when the caller
 /// holds it. The applier is then between commands at the capture, and the
 /// point read there is the point of the dataset captured; it goes on
-/// applying, past that point, while the dataset is written.
+/// applying, past that point, while the dataset is written. `clean_shutdown`: the
+/// save is a shutdown's, after which nothing is written.
 fn save_dataset_with(
     turn: &crate::aof::CheckpointTurn,
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
     applier: Option<&parking_lot::Mutex<()>>,
+    clean_shutdown: bool,
 ) -> std::io::Result<()> {
     // First, so that a save that fails half-way cannot leave an old point
     // beside a new dump.
@@ -2998,7 +3021,8 @@ fn save_dataset_with(
     // master with its stream live, where that stream stands.
     let mut point: Option<ResyncPoint> = None;
     let mut master_point: Option<(String, u64)> = None;
-    if crate::aof::AOF_ENABLED.load(Ordering::Relaxed) {
+    let aof_on = crate::aof::AOF_ENABLED.load(Ordering::Relaxed);
+    if aof_on {
         crate::aof::checkpoint_noting(turn, store, index_store, applier, &mut || {
             if repl_state.is_slave() {
                 point = repl_state.resync_point.lock().clone();
@@ -3014,6 +3038,11 @@ fn save_dataset_with(
         // writes held, then written while they go on. It was copied a shard
         // at a time, so a transaction, a script or an MSET whose keys were
         // in two shards could be saved half applied (#148).
+        //
+        // Only a clean `SHUTDOWN SAVE` may save a master's resync point when
+        // the AOF is off: a `BGSAVE` or `SAVE` may be followed by more writes
+        // and a crash, and without an AOF those writes would be lost while
+        // `exact_dump` would still be true on restart.
         let frozen = {
             // Before the cut, and only for it: see `checkpoint_noting`.
             let applying = applier.map(|lock| lock.lock());
@@ -3023,6 +3052,11 @@ fn save_dataset_with(
             let cut = crate::write_gate::cut();
             if repl_state.is_slave() {
                 point = repl_state.resync_point.lock().clone();
+            } else if clean_shutdown && repl_state.feeds_hub() {
+                master_point = Some((
+                    repl_state.repl_id(),
+                    repl_state.repl_offset.load(Ordering::Relaxed),
+                ));
             }
             crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref())
         }?;
@@ -3054,17 +3088,46 @@ fn save_dataset_with(
 
     // Best effort: without the file, the next start does a full resync.
     let saved = match (point, master_point) {
-        (Some(point), _) => Some((point.repl_id, point.offset, point.db, "replica")),
-        (None, Some((repl_id, offset))) if offset > 0 => Some((repl_id, offset, 0, "master")),
+        (Some(point), _) => Some((
+            RESYNC_MAGIC,
+            point.repl_id,
+            point.offset,
+            point.db,
+            "replica",
+        )),
+        (None, Some((repl_id, offset))) if offset > 0 => Some((
+            if aof_on {
+                RESYNC_MAGIC
+            } else {
+                RESYNC_NO_AOF_MAGIC
+            },
+            repl_id,
+            offset,
+            0,
+            "master",
+        )),
         _ => None,
     };
-    if let Some((repl_id, offset, db, role)) = saved
+    if let Some((magic, repl_id, offset, db, role)) = saved
         && let Ok((len, hash)) = dump_fingerprint("dump.kdb")
+        && let Ok(whole) = whole_hash("dump.kdb")
     {
-        let text = format!("{RESYNC_MAGIC}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n");
+        // Older releases read the first seven lines.
+        let text = format!("{magic}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n{whole}\n");
         let tmp = format!("{RESYNC_PATH}.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, RESYNC_PATH);
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, RESYNC_PATH)?;
+            if magic == RESYNC_NO_AOF_MAGIC {
+                std::fs::File::open(".")?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
     crate::stats::RDB_SAVES.fetch_add(1, Ordering::Relaxed);
@@ -3096,16 +3159,26 @@ pub fn load_saved_resync_point(loaded: DumpFingerprint) -> Option<ResyncPoint> {
 /// dump this process loaded: its replication id and offset. Same caveat as
 /// [`load_saved_resync_point`].
 pub fn load_saved_master_point(loaded: DumpFingerprint) -> Option<(String, u64)> {
-    saved_point(RESYNC_PATH, loaded, true).map(|point| (point.repl_id, point.offset))
+    saved_point_with(RESYNC_PATH, loaded, true, true).map(|point| (point.repl_id, point.offset))
 }
 
 /// The point saved at `path` by a master (`master`) or a replica (a file
 /// without the role is a replica's, from before masters saved theirs), if
 /// it was saved for the dump whose fingerprint is `loaded`.
 fn saved_point(path: &str, loaded: DumpFingerprint, master: bool) -> Option<ResyncPoint> {
+    saved_point_with(path, loaded, master, false)
+}
+
+fn saved_point_with(
+    path: &str,
+    loaded: DumpFingerprint,
+    master: bool,
+    accept_no_aof: bool,
+) -> Option<ResyncPoint> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
-    if lines.next()? != RESYNC_MAGIC {
+    let magic = lines.next()?;
+    if magic != RESYNC_MAGIC && !(accept_no_aof && magic == RESYNC_NO_AOF_MAGIC) {
         return None;
     }
     let repl_id = lines.next()?.to_string();
@@ -3120,6 +3193,19 @@ fn saved_point(path: &str, loaded: DumpFingerprint, master: bool) -> Option<Resy
         log_info!(
             "Replication: {path} was saved for another dump than the one loaded — \
              not continuing from it"
+        );
+        return None;
+    }
+    // Not there in a point an older release saved, which had none without an AOF.
+    let whole: Option<u64> = match lines.next() {
+        Some(line) => Some(line.parse().ok()?),
+        None if magic == RESYNC_NO_AOF_MAGIC => return None,
+        None => None,
+    };
+    let dump = path.strip_suffix(".repl").unwrap_or(path);
+    if whole.is_some_and(|whole| !whole_hash(dump).is_ok_and(|now| now == whole)) {
+        log_info!(
+            "Replication: {path} was saved for a dump that differs from the one there —              not continuing from it"
         );
         return None;
     }
@@ -3207,6 +3293,52 @@ mod dump_fingerprint_tests {
         assert!(saved_point(point, (len, hash), false).is_none());
         let saved = saved_point(point, (len, hash), true).unwrap();
         assert_eq!((saved.repl_id, saved.offset), (repl_id, 4242));
+    }
+
+    #[test]
+    fn no_aof_master_point_is_rejected_by_saved_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let point = dir.path().join("dump.kdb.repl");
+        let point_str = point.to_str().unwrap();
+        let repl_id = "b".repeat(40);
+        let dump = dir.path().join("dump.kdb");
+        std::fs::write(&dump, vec![7u8; 300_000]).unwrap();
+        let fp = dump_fingerprint(dump.to_str().unwrap()).unwrap();
+        let whole = whole_hash(dump.to_str().unwrap()).unwrap();
+
+        std::fs::write(
+            &point,
+            format!(
+                "{RESYNC_NO_AOF_MAGIC}\n{repl_id}\n200\n0\n{}\n{}\nmaster\n{whole}\n",
+                fp.0, fp.1
+            ),
+        )
+        .unwrap();
+        assert!(saved_point(point_str, fp, true).is_none());
+        assert!(saved_point(point_str, fp, false).is_none());
+        let loaded = saved_point_with(point_str, fp, true, true).unwrap();
+        assert_eq!((loaded.repl_id, loaded.offset), (repl_id, 200));
+
+        // A dump that differs in one byte in the middle, where its fingerprint does
+        // not look.
+        let mut other = vec![7u8; 300_000];
+        other[150_000] = 8;
+        std::fs::write(&dump, other).unwrap();
+        assert_eq!(dump_fingerprint(dump.to_str().unwrap()).unwrap(), fp);
+        assert!(saved_point_with(point_str, fp, true, true).is_none());
+    }
+
+    /// The stream before a restart is continued up to the saved offset, and not a
+    /// byte further.
+    #[test]
+    fn a_saved_stream_is_continued_up_to_its_point() {
+        let state = ReplState::new_master();
+        let saved = "c".repeat(40);
+        *state.repl_id2.write() = Some((saved.clone(), 501));
+        assert!(state.continues_stream(&saved, 500));
+        assert!(state.continues_stream(&saved, 501));
+        assert!(!state.continues_stream(&saved, 502));
+        assert!(!state.continues_stream(&"d".repeat(40), 1));
     }
 }
 
@@ -6497,7 +6629,7 @@ pub fn save_dataset_held(
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
 ) -> std::io::Result<()> {
-    save_dataset_with(&hold.turn, store, index_store, repl_state, None)
+    save_dataset_with(&hold.turn, store, index_store, repl_state, None, true)
 }
 
 /// What a shutdown logs when [`dataset_for_final_save`] says no.

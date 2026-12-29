@@ -7200,3 +7200,528 @@ fn a_replica_serves_its_clients_while_it_saves() {
         }
     }
 }
+
+fn assert_same_digests(master: &mut Conn, replica: &mut Conn, keys: &[(String, V, V, V)]) {
+    for (key, _, _, _) in keys {
+        assert_eq!(
+            digest_of(master, key),
+            digest_of(replica, key),
+            "digest mismatch for key {key}"
+        );
+    }
+}
+
+fn no_aof_cleanly_restarted_master_continues_its_replicas(io_model: &str) {
+    let mut master = Server::start(&["--io-model", io_model]);
+    let port = master.port.to_string();
+    let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port, "--io-model", io_model]);
+    let mut m = master.conn();
+    let mut r = replica.conn();
+    write_batch(&mut m, 0, 60);
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+    let replid = m.info("replication", "master_replid");
+    drop((m, r));
+
+    // First clean SHUTDOWN SAVE: master writes dump.kdb.repl (no-aof).
+    replica.shutdown();
+    master.shutdown();
+    assert!(
+        master.dir.join("dump.kdb.repl").exists(),
+        "{io_model}: master SHUTDOWN SAVE without AOF should write dump.kdb.repl"
+    );
+
+    // Master restarts: consumes dump.kdb.repl durably before opening listener,
+    // keeps the saved ID as master_replid2 under a fresh master_replid, and
+    // continues its replica without a full sync.
+    master.restart_master(&mut [&mut replica]);
+    assert!(
+        !master.dir.join("dump.kdb.repl").exists(),
+        "{io_model}: master startup should invalidate dump.kdb.repl"
+    );
+    let mut m = master.conn();
+    let replid_after_first = m.info("replication", "master_replid");
+    assert_ne!(replid_after_first, replid, "{io_model}");
+    assert_eq!(
+        m.info("replication", "master_replid2"),
+        replid,
+        "{io_model}"
+    );
+    write_batch(&mut m, 1, 20);
+    replica.restart();
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+    assert_eq!(m.stat("sync_full"), 0, "{io_model}: {}", replica.log());
+    assert_eq!(m.stat("sync_partial_ok"), 1, "{io_model}");
+    let keys = every_key(&mut m);
+    assert_same_digests(&mut m, &mut r, &keys);
+    drop((m, r));
+
+    // Second clean restart in a row must still continue with +CONTINUE.
+    replica.shutdown();
+    master.shutdown();
+    assert!(master.dir.join("dump.kdb.repl").exists());
+    master.restart_master(&mut [&mut replica]);
+    assert!(!master.dir.join("dump.kdb.repl").exists());
+    let mut m = master.conn();
+    let replid_after_second = m.info("replication", "master_replid");
+    assert_ne!(replid_after_second, replid_after_first, "{io_model}");
+    assert_eq!(
+        m.info("replication", "master_replid2"),
+        replid_after_first,
+        "{io_model}"
+    );
+    write_batch(&mut m, 2, 20);
+    replica.restart();
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+    assert_eq!(m.stat("sync_full"), 0, "{io_model}: {}", replica.log());
+    assert_eq!(m.stat("sync_partial_ok"), 1, "{io_model}");
+    let keys = every_key(&mut m);
+    assert_same_digests(&mut m, &mut r, &keys);
+}
+
+#[test]
+fn no_aof_cleanly_restarted_master_continues_its_replicas_on_tokio() {
+    no_aof_cleanly_restarted_master_continues_its_replicas("tokio");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_aof_cleanly_restarted_master_continues_its_replicas_on_io_uring() {
+    no_aof_cleanly_restarted_master_continues_its_replicas("uring");
+}
+
+#[test]
+fn no_aof_unsafe_master_restarts_always_force_full_sync() {
+    // 1. kill -9 without a preceding clean shutdown.
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&[
+            "--replicaof",
+            "127.0.0.1",
+            &port,
+            "--replica-full-sync-guard",
+            "off",
+        ]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 30);
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        let replid = m.info("replication", "master_replid");
+        drop((m, r));
+
+        master.kill();
+        master.restart_master(&mut [&mut replica]);
+        let mut m = master.conn();
+        assert_ne!(m.info("replication", "master_replid"), replid);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        assert_eq!(m.stat("sync_full"), 1);
+    }
+
+    // 2. Clean SHUTDOWN SAVE, restart, additional writes, then kill -9.
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 30);
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        let replid = m.info("replication", "master_replid");
+        drop((m, r));
+
+        replica.shutdown();
+        master.shutdown();
+        master.restart_master(&mut [&mut replica]);
+        assert!(!master.dir.join("dump.kdb.repl").exists());
+        let mut m = master.conn();
+        let replid2 = m.info("replication", "master_replid");
+        assert_ne!(replid2, replid);
+        assert_eq!(m.info("replication", "master_replid2"), replid);
+        replica.restart();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        write_batch(&mut m, 1, 20);
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        drop((m, r));
+
+        master.kill();
+        master.restart_master(&mut [&mut replica]);
+        let mut m = master.conn();
+        assert_ne!(m.info("replication", "master_replid"), replid2);
+        assert_ne!(m.info("replication", "master_replid"), replid);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        assert_eq!(m.stat("sync_full"), 1);
+    }
+
+    // 3. BGSAVE followed by writes and kill -9 must not continue.
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 30);
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        let replid = m.info("replication", "master_replid");
+        assert!(m.cmd(&["BGSAVE"]).s().contains("Background"));
+        wait_until("BGSAVE to finish", || {
+            m.info("persistence", "rdb_bgsave_in_progress") == "0"
+                && m.info("persistence", "rdb_changes_since_last_save") == "0"
+        });
+        assert!(!master.dir.join("dump.kdb.repl").exists());
+
+        write_batch(&mut m, 2, 20);
+        wait_link_up(&mut r);
+        drop((m, r));
+
+        master.kill();
+        master.restart_master(&mut [&mut replica]);
+        let mut m = master.conn();
+        assert_ne!(m.info("replication", "master_replid"), replid);
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        assert_eq!(m.stat("sync_full"), 1);
+    }
+}
+
+#[test]
+fn no_aof_master_point_rejects_mismatched_dir_dump_and_ahead_replica() {
+    // 1. Restart with a different --dir forces full sync.
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&[
+            "--replicaof",
+            "127.0.0.1",
+            &port,
+            "--replica-full-sync-guard",
+            "off",
+        ]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 20);
+        wait_link_up(&mut r);
+        let replid = m.info("replication", "master_replid");
+        drop((m, r));
+
+        replica.shutdown();
+        master.shutdown();
+        let old_dir = master.dir.clone();
+        master.dir = tempfile::tempdir().unwrap().keep();
+        let _ = std::fs::remove_dir_all(old_dir);
+        master.restart_master(&mut [&mut replica]);
+
+        let mut m = master.conn();
+        assert_ne!(m.info("replication", "master_replid"), replid);
+        replica.restart();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        assert_eq!(m.stat("sync_full"), 1);
+    }
+
+    // 2. Dump copied from another node (fingerprint mismatch) forces full sync.
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 20);
+        wait_link_up(&mut r);
+        let replid = m.info("replication", "master_replid");
+        drop((m, r));
+
+        let mut other = Server::start(&[]);
+        let mut o = other.conn();
+        write_batch(&mut o, 9, 40);
+        drop(o);
+        other.shutdown();
+
+        replica.shutdown();
+        master.shutdown();
+        std::fs::copy(other.dir.join("dump.kdb"), master.dir.join("dump.kdb")).unwrap();
+        master.restart_master(&mut [&mut replica]);
+
+        let mut m = master.conn();
+        assert_ne!(m.info("replication", "master_replid"), replid);
+        replica.restart();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        assert_eq!(m.stat("sync_full"), 1);
+    }
+
+    // 3. Resync file replaced without replacing the dump forces full sync.
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 20);
+        wait_link_up(&mut r);
+        let replid = m.info("replication", "master_replid");
+        drop((m, r));
+
+        replica.shutdown();
+        master.shutdown();
+        let fake_id = "c".repeat(40);
+        std::fs::write(
+            master.dir.join("dump.kdb.repl"),
+            format!("kividb-resync 2\n{fake_id}\n999\n0\n1\n2\nmaster\n"),
+        )
+        .unwrap();
+        master.restart_master(&mut [&mut replica]);
+
+        let mut m = master.conn();
+        let new_id = m.info("replication", "master_replid");
+        assert_ne!(new_id, replid);
+        assert_ne!(new_id, fake_id);
+        assert_eq!(m.info("replication", "master_repl_offset"), "0");
+        write_batch(&mut m, 1, 5);
+        replica.restart();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+    }
+
+    // 4. A replica whose offset is ahead of the restarted master's point gets a full sync.
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 20);
+        wait_link_up(&mut r);
+        drop((m, r));
+
+        // Save an older clean snapshot + resync point (at offset N).
+        master.shutdown();
+        let saved_dump = std::fs::read(master.dir.join("dump.kdb")).unwrap();
+        let saved_repl = std::fs::read(master.dir.join("dump.kdb.repl")).unwrap();
+        master.restart_master(&mut [&mut replica]);
+
+        // Advance both master and replica past N.
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 1, 40);
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        drop((m, r));
+
+        // Restore the older snapshot + resync pair on master; replica is now ahead of N.
+        replica.shutdown();
+        master.kill();
+        std::fs::write(master.dir.join("dump.kdb"), &saved_dump).unwrap();
+        std::fs::write(master.dir.join("dump.kdb.repl"), &saved_repl).unwrap();
+        master.restart_master(&mut [&mut replica]);
+
+        let mut m = master.conn();
+        replica.restart();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        assert_eq!(m.stat("sync_full"), 1);
+    }
+
+    // 4b. Replica ahead of the restored master point, and the restarted master
+    // first writes past the replica's offset before the replica reconnects: a
+    // full sync all the same. (That the old stream is continued up to the saved
+    // offset only, `replication`'s own tests say.)
+    {
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 20);
+        wait_link_up(&mut r);
+        drop((m, r));
+
+        // Save an older clean snapshot + resync point (at offset N).
+        master.shutdown();
+        let saved_dump = std::fs::read(master.dir.join("dump.kdb")).unwrap();
+        let saved_repl = std::fs::read(master.dir.join("dump.kdb.repl")).unwrap();
+        master.restart_master(&mut [&mut replica]);
+
+        // Advance both master and replica past N.
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 1, 40);
+        wait_link_up(&mut r);
+        let replica_offset: u64 = r.info("replication", "slave_repl_offset").parse().unwrap();
+        assert_same_dataset(&mut m, &mut r);
+        drop((m, r));
+
+        // Restore the older snapshot + resync pair on master; write past
+        // replica_offset before the replica reconnects.
+        replica.shutdown();
+        master.kill();
+        std::fs::write(master.dir.join("dump.kdb"), &saved_dump).unwrap();
+        std::fs::write(master.dir.join("dump.kdb.repl"), &saved_repl).unwrap();
+        master.restart_master(&mut [&mut replica]);
+
+        let mut m = master.conn();
+        write_batch(&mut m, 2, 120);
+        let master_offset: u64 = m.info("replication", "master_repl_offset").parse().unwrap();
+        assert!(master_offset > replica_offset);
+        replica.restart();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        assert_eq!(m.stat("sync_full"), 1);
+    }
+
+    // 5. Starting with replicaof set invalidates any no-aof master point.
+    {
+        let mut upstream = Server::start(&[]);
+        let mut u = upstream.conn();
+        write_batch(&mut u, 5, 10);
+        drop(u);
+        let mut master = Server::start(&[]);
+        let port = master.port.to_string();
+        let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+        let mut m = master.conn();
+        let mut r = replica.conn();
+        write_batch(&mut m, 0, 20);
+        wait_link_up(&mut r);
+        let replid = m.info("replication", "master_replid");
+        drop((m, r));
+
+        replica.shutdown();
+        master.shutdown();
+        assert!(master.dir.join("dump.kdb.repl").exists());
+
+        // Start `master` with --replicaof set: it must sync as a slave rather
+        // than resume the saved master point.
+        let upstream_port = upstream.port.to_string();
+        let saved_args = master.args.clone();
+        master.args = vec!["--replicaof".into(), "127.0.0.1".into(), upstream_port];
+        master.restart();
+        {
+            let mut m = master.conn();
+            wait_link_up(&mut m);
+            assert_eq!(m.info("replication", "role"), "slave");
+        }
+        master.shutdown();
+
+        // When restarted as a master afterwards, it must not keep the old master ID.
+        master.args = saved_args;
+        master.restart_master(&mut [&mut replica]);
+        let mut m = master.conn();
+        assert_ne!(m.info("replication", "master_replid"), replid);
+        replica.restart();
+        let mut r = replica.conn();
+        wait_link_up(&mut r);
+        assert_same_dataset(&mut m, &mut r);
+        upstream.kill();
+    }
+}
+
+/// Keys, fields and members whose time ran out while a master without the AOF was
+/// down go once its stream is live, not before: a replica that stayed up and is
+/// continued is told of each, and has what is written to them after.
+fn what_expired_while_a_master_was_down_goes_on_its_replicas_too(io_model: &str) {
+    let mut master = Server::start(&["--io-model", io_model]);
+    let port = master.port.to_string();
+    let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port, "--io-model", io_model]);
+    let mut m = master.conn();
+    for i in 0..300 {
+        let (key, hash) = (format!("n{i}"), format!("h{i}"));
+        m.cmd(&["SET", &key, "5", "PX", "1500"]);
+        m.cmd(&["HSET", &hash, "n", "5", "stays", "1"]);
+        m.cmd(&["HPEXPIRE", &hash, "1500", "FIELDS", "1", "n"]);
+    }
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+    drop((m, r));
+    master.shutdown();
+    std::thread::sleep(Duration::from_millis(1600));
+    // Held for long enough for a sweep before the stream goes on.
+    master.env = vec![("KIVIDB_TEST_FAILPOINTS".into(), "master-resuming".into())];
+    let held = master.dir.join("failpoint.master-resuming.1");
+    let release = std::thread::spawn(move || {
+        wait_until("the start to be held", || held.exists());
+        std::thread::sleep(Duration::from_millis(700));
+        std::fs::remove_file(held).unwrap();
+    });
+    master.restart_master(&mut [&mut replica]);
+    release.join().unwrap();
+    let mut m = master.conn();
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    for i in 0..300 {
+        assert_eq!(m.cmd(&["INCR", &format!("n{i}")]).i(), 1);
+        assert_eq!(m.cmd(&["HINCRBY", &format!("h{i}"), "n", "1"]).i(), 1);
+    }
+    assert_same_dataset(&mut m, &mut r);
+    assert_eq!(r.cmd(&["GET", "n7"]).s(), "1", "{io_model}");
+    assert_eq!(r.cmd(&["HGET", "h7", "n"]).s(), "1", "{io_model}");
+    assert_eq!(m.stat("sync_full"), 0, "{io_model}: {}", replica.log());
+}
+
+#[test]
+fn what_expired_while_a_master_was_down_goes_on_its_replicas_too_on_tokio() {
+    what_expired_while_a_master_was_down_goes_on_its_replicas_too("tokio");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_expired_while_a_master_was_down_goes_on_its_replicas_too_on_io_uring() {
+    what_expired_while_a_master_was_down_goes_on_its_replicas_too("uring");
+}
+
+/// The point of a shutdown's save goes with its dump: once a rewrite has put
+/// another in its place, a start does not go on from it, however alike the two are.
+#[test]
+fn a_rewrite_takes_the_point_of_the_dump_it_replaces() {
+    let mut master = Server::start(&[]);
+    let port = master.port.to_string();
+    let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
+    let mut m = master.conn();
+    m.cmd(&["SET", "big", &"x".repeat(1 << 20)]);
+    let mut r = replica.conn();
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+    drop((m, r));
+    replica.shutdown();
+    master.shutdown();
+    let point = master.dir.join("dump.kdb.repl");
+    assert!(point.exists());
+    master
+        .args
+        .extend(["--appendonly", "yes"].map(String::from));
+    master.restart_master(&mut [&mut replica]);
+    let mut m = master.conn();
+    // The same length, and the same beginning and end.
+    m.cmd(&["SETRANGE", "big", "500000", "CHANGED"]);
+    m.cmd(&["BGREWRITEAOF"]);
+    wait_until("the rewrite", || {
+        m.info("persistence", "aof_last_rewrite_time_ms") != "-1"
+    });
+    assert!(!point.exists());
+    drop(m);
+    master.kill();
+    master.restart_master(&mut [&mut replica]);
+    replica.restart();
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    wait_link_up(&mut r);
+    assert_same_dataset(&mut m, &mut r);
+}

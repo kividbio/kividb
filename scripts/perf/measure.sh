@@ -569,7 +569,7 @@ if [ "${WORKLOADS:-}" = hll ]; then
       SERVER_EXTRA="--hll-write-format redis" SETUP="CONFIG SET hll-write-format redis-sparse" \
         N=${op#*:} PIPEFILE="/tmp/hll-sparse/${op%%:*}" DSIZE=100 one "$tag" "${op%%:*}-S"
     done
-  done | tee /out/raw.txt
+  done | tee "$OUTDIR/raw.txt"
   echo done
   exit 0
 fi

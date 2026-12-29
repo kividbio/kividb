@@ -2527,14 +2527,34 @@ fn sparse_writers_racing_lose_nothing() {
 
 #[test]
 fn sparse_writers_racing_with_the_aof_on_lose_nothing() {
+    /// Stops the server however the test ends.
+    struct Stops(std::process::Child);
+    impl Drop for Stops {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_str().unwrap().to_string();
     let port = free_port();
-    start_server_with(port, move |config| {
-        config.aof = true;
-        config.dir = path;
-    });
+    // A process of its own: a server in the test's keeps its log in the
+    // test's directory.
+    let _server = Stops(
+        std::process::Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .current_dir(dir.path())
+            .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+            .args(["--threads", "2", "--appendonly", "yes"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut c = Conn::connect(port);
+    let on = c.cmds(&["CONFIG", "GET", "appendonly"]);
+    assert_eq!(on.as_array()[1].as_bulk(), b"yes");
     race_on_sparse_keys(port);
+    let logged = std::fs::metadata(dir.path().join("appendonly.aof")).unwrap();
+    assert!(logged.len() > 100_000, "{} bytes logged", logged.len());
 }
 
 #[test]

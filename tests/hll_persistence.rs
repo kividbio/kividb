@@ -181,7 +181,8 @@ fn old_bin(release: &str) -> PathBuf {
     let var = format!("KIVIDB_{}_BIN", release.replace('.', "_"));
     let bin = std::env::var(&var)
         .unwrap_or_else(|_| panic!("{var} must name a KiviDB {release} release binary"));
-    let bin = PathBuf::from(bin);
+    // Absolute, as the server is started in its own directory.
+    let bin = std::fs::canonicalize(&bin).unwrap_or_else(|e| panic!("{var}={bin}: {e}"));
     let out = Command::new(&bin)
         .arg("--version")
         .output()

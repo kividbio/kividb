@@ -691,7 +691,9 @@ when that is the file it loaded and nothing was replayed on top of it.
 * A replica that restarts so asks its master to continue from that point
   (a partial resync).
 * A master that stopped cleanly and restarts so resumes from its saved
-  offset. It takes a new replication ID, and keeps the saved one as
+  offset. Without the AOF only the final save of a shutdown (`SHUTDOWN SAVE`,
+  or a signal that saves) leaves that point: writes may follow a `SAVE` or a
+  `BGSAVE`, and nothing would tell a restart of them. It takes a new replication ID, and keeps the saved one as
   `master_replid2` up to the saved offset: a replica stopped at that point
   continues, and one further along is sent the dataset. Without the AOF the
   saved point is removed at startup, so that a start after a crash does not

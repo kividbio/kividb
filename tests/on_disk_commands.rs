@@ -626,7 +626,6 @@ const UNORDERED: &[&str] = &[
     "ZRANDMEMBER",
     "KEYS",
     "SCAN",
-    "TS.MGET",
 ];
 
 fn sorted(reply: Reply) -> Reply {
@@ -735,6 +734,14 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             }
             if UNORDERED.contains(&name) {
                 (wants, gives) = (sorted(wants), sorted(gives));
+            }
+            // The series come in no order; what is said of each does.
+            if name == "TS.MGET" {
+                for reply in [&mut wants, &mut gives] {
+                    if let Reply::List(series) = reply {
+                        series.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    }
+                }
             }
             let timed = marks.contains(&"t");
             let same = match (&wants, &gives) {
