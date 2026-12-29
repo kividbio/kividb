@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.3.2] - unreleased
 
+See [docs/releases/v1.3.2.md](docs/releases/v1.3.2.md) for what to do when upgrading.
+
 ### Fixed
 
 - **A server that starts again after a crash has everything its append-only file
