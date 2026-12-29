@@ -135,6 +135,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # FreeBSD's port builds for i386 (#1280): with every feature, as it does.
+      - name: Builds for 32 bits
+        run: |
+          rustup target add i686-unknown-linux-gnu
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-multilib g++-multilib
+          cargo check --target i686-unknown-linux-gnu --features lua,tls
+
       # Keys are bytes: a command's key argument must not go through
       # `from_utf8` or `to_str` on its way to the store (#510). What is
       # legitimate today is in scripts/key_utf8_allowlist.txt; the step

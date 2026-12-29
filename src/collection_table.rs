@@ -16,7 +16,7 @@
 //! u32 vlen` when `LONG`, then `[u32 list position][u64 deadline]` when
 //! `TTL`, then the field and the value. A set entry is `[len:7|LONG:1]`,
 //! `u32 len` when `LONG`, then the member. A set member of at most seven
-//! bytes is no block at all: it lives in the slot, tagged by its low bit
+//! bytes (three on a 32-bit machine) is no block at all: it lives in the slot, tagged by its low bit
 //! (a block's address is a multiple of 8). A field, value or member is at
 //! most [`MAX_LEN`] bytes; a longer one is refused with [`TooLong`] before
 //! anything is allocated.
@@ -1350,11 +1350,12 @@ unsafe fn field_of<'a>(entry: *const u8) -> &'a [u8] {
     }
 }
 
-/// Members of up to this many bytes live in their slot.
-pub const INLINE_MEMBER: usize = 7;
+/// Members of up to this many bytes live in their slot, which is a pointer's
+/// size: 7, and 3 where a pointer has 32 bits.
+pub const INLINE_MEMBER: usize = std::mem::size_of::<*mut u8>() - 1;
 
 /// A member of at most [`INLINE_MEMBER`] bytes as its slot: low bit 1, its
-/// length at bits 1..4, its bytes at bits 8..64. No provenance: it is no
+/// length at bits 1..4, its bytes from bit 8 on. No provenance: it is no
 /// pointer. Two members are equal exactly when their encodings are.
 #[inline]
 fn inline_member(member: &[u8]) -> Option<*mut u8> {
@@ -4535,7 +4536,7 @@ mod tests {
     #[test]
     fn pack7_is_a_copy() {
         let src = [0x01u8, 0x80, 0xff, 0x7f, 0x00, 0x42, 0x99];
-        for len in 0..=7 {
+        for len in 0..=INLINE_MEMBER {
             let mut bytes = [0u8; 8];
             bytes[..len].copy_from_slice(&src[..len]);
             assert_eq!(pack7(&src[..len]), u64::from_le_bytes(bytes), "{len}");
