@@ -32,6 +32,8 @@ thread_local! {
 /// Values read back into memory since the server started.
 static PROMOTED: AtomicU64 = AtomicU64::new(0);
 
+/// A record longer than this is decoded on a thread of its own.
+const LONG: u32 = 256 << 10;
 /// How long a read may wait to be admitted.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -566,10 +568,21 @@ pub fn begin(store: &Store) -> Reads {
             }
         };
         let store = store.clone();
+        let long = read.held.disk().is_some_and(|at| at.len > LONG);
         tokio::spawn(async move {
             let Read { held, db, payload } = read;
-            let (installed, held) = install(&store, held, db, payload.await);
-            reading.ended(installed.map_err(Arc::new), held);
+            let payload = payload.await;
+            let put = move || {
+                let (installed, held) = install(&store, held, db, payload);
+                reading.ended(installed.map_err(Arc::new), held);
+            };
+            // A large value takes a while to build: not on a thread that serves
+            // connections.
+            if long {
+                let _ = crate::cpus::spawn_blocking(put).await;
+            } else {
+                put();
+            }
         });
     }
     Reads {

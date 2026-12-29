@@ -10,8 +10,11 @@
 //! It is not a write to the dataset: nobody is told of it, and it goes to no
 //! log and no replica.
 //!
-//! Text values only, so far: a collection changes with its entry staying the
-//! same, so that the swap could not tell.
+//! A collection changes with its entry staying the same, so that the entry cannot
+//! tell: its writers do (`write_order::writes`). It is watched from before it is
+//! serialized until the swap. Not hashes and JSON documents, so far, which
+//! search indexes read, nor time series, vector sets, and hashes and sets with
+//! deadlines of their own.
 
 use super::clean::{self, Clean};
 use super::on_disk::OnDisk;
@@ -30,6 +33,12 @@ const BATCH: usize = 64;
 const BATCH_BYTES: usize = 4 << 20;
 /// A value smaller than this stays: its entry on disk would take as much.
 const MIN_SIZE: usize = 64;
+/// The longest text that goes: shorter than a segment of the store. (A longer one
+/// is to have a segment of its own.)
+const LARGEST_TEXT: usize = 32 << 20;
+/// The largest collection that goes, by the memory it takes. It is serialized and
+/// read back whole, a write to it waiting for the first.
+const LARGEST: usize = 8 << 20;
 /// How often memory use is looked at while there is room.
 const LOOK: Duration = Duration::from_millis(10);
 /// How long to wait after a round in which nothing could go.
@@ -183,7 +192,11 @@ pub async fn room(wanted: usize, until: tokio::time::Instant) {
     if let Some(thread) = THREAD.get() {
         thread.unpark();
     }
+    let began = Instant::now();
     while makes_room() && short_of(wanted) && tokio::time::Instant::now() < until {
+        if wanted == 0 && close() && began.elapsed() >= FALLING {
+            return;
+        }
         // Memory use falls between rounds too, as others free it.
         let look = until.min(tokio::time::Instant::now() + LOOK);
         let _ = tokio::time::timeout_at(look, ROUND.notified()).await;
@@ -236,6 +249,11 @@ impl Falling {
         if self.stuck_until.is_some_and(|until| now < until) {
             return;
         }
+        if went.passed {
+            // Not known yet.
+            self.at = now;
+            return;
+        }
         if self.stuck_until.take().is_some() {
             (self.least, self.at) = (usize::MAX, now);
         }
@@ -243,7 +261,9 @@ impl Falling {
         if used < self.least || used <= limit().saturating_sub(wanted) || wanted != self.wanted {
             (self.least, self.at, self.wanted) = (used, now, wanted);
         }
-        let stuck = went.tried == 0 || now.duration_since(self.at) >= FALLING;
+        // Close to the limit, those that waited so long go on (`room`): there it
+        // is no sign of anything that it stays where it is.
+        let stuck = went.tried == 0 || (now.duration_since(self.at) >= FALLING && !close());
         if stuck {
             self.stuck_until = Some(now + self.stuck_for);
             self.stuck_for = (self.stuck_for * 2).min(STUCK_LONGEST);
@@ -260,19 +280,21 @@ fn run(store: &Store) {
     // to do with one: they end first.
     drop(crate::command_gate::enter_alone());
     let mut falling = Falling::new();
+    let mut passed = Passed::new();
     loop {
         // Before the mark is read, for `busy`.
         BUSY.store(true, Ordering::SeqCst);
         let mut went = None;
         if crate::memory_use::counted() > mark() {
             // A panic is one batch's: its values are in memory still.
-            let round = std::panic::AssertUnwindSafe(|| round(store));
+            let round = std::panic::AssertUnwindSafe(|| round(store, &mut passed));
             went = Some(std::panic::catch_unwind(round).unwrap_or_default());
         }
         falling.note(went);
         BUSY.store(false, Ordering::SeqCst);
         ROUND.notify_waiters();
         std::thread::park_timeout(match went {
+            Some(Round { passed: true, .. }) => continue,
             Some(Round { tried: 0, .. }) => REST,
             // All in use: they are let go of soon.
             Some(Round { went: 0, .. }) => LOOK,
@@ -292,8 +314,39 @@ fn can_go(entry: &EntryView<'_>) -> bool {
         return false;
     }
     match entry.value() {
-        super::ValueRef::String(text) => text.len() >= MIN_SIZE,
+        super::ValueRef::String(text) => (MIN_SIZE..=LARGEST_TEXT).contains(&text.len()),
+        super::ValueRef::List(_)
+        | super::ValueRef::Set(_)
+        | super::ValueRef::SortedSet(_)
+        | super::ValueRef::Stream(_)
+        | super::ValueRef::Array(_)
+        | super::ValueRef::Sketch(_) => true,
+        // There already.
+        super::ValueRef::OnDisk(_) => false,
+        // See the module.
         _ => false,
+    }
+}
+
+/// About how much memory a collection takes, without going through it: 0 if that
+/// is not known, as for a sketch, whose size is bounded when it is made.
+fn about(value: &KiviDBValue) -> usize {
+    match value {
+        KiviDBValue::List(list) => {
+            let list = list.read();
+            list.packed_bytes().unwrap_or_else(|| {
+                let some = list.iter().take(16).map(|item| item.len()).sum::<usize>();
+                (some / 16.min(list.len().max(1)) + 16) * list.len()
+            })
+        }
+        KiviDBValue::Set(set) => set.read().allocation_size(),
+        KiviDBValue::SortedSet(set) => {
+            let set = set.read();
+            set.packed_bytes().unwrap_or_else(|| set.allocation_size())
+        }
+        KiviDBValue::Stream(stream) => stream.read().entries.heap_bytes(),
+        KiviDBValue::Array(array) => array.read().entries.len() * 32,
+        _ => 0,
     }
 }
 
@@ -301,6 +354,7 @@ fn can_go(entry: &EntryView<'_>) -> bool {
 /// does.
 struct Written {
     extent: ExtentId,
+    kind: Kind,
     len: u32,
     /// The identity of the database it was written for.
     db: u16,
@@ -320,38 +374,115 @@ impl Drop for Written {
 struct Round {
     tried: usize,
     went: usize,
+    /// All it picked was passed over, for the first time.
+    passed: bool,
+}
+
+/// Values that were picked and cannot go: too small, or too long for the store.
+/// Only their serialization tells, for a collection. Being the least used, they
+/// would be picked each time, before those that can.
+struct Passed {
+    ids: std::collections::HashSet<usize>,
+    since: Instant,
+}
+
+/// For how long they are passed over: they may have grown, and an entry made
+/// since may be where one was.
+const PASSED: Duration = Duration::from_secs(60);
+/// How many batches of nothing else a round goes through.
+const PICKS: usize = 64;
+
+impl Passed {
+    fn new() -> Self {
+        Passed {
+            ids: Default::default(),
+            since: Instant::now(),
+        }
+    }
 }
 
 /// One batch to disk.
-fn round(store: &Store) -> Round {
+fn round(store: &Store, passed: &mut Passed) -> Round {
+    if passed.since.elapsed() > PASSED {
+        *passed = Passed::new();
+    }
+    for _ in 0..PICKS {
+        let before = passed.ids.len();
+        let round = batch(store, passed);
+        if round.tried != 0 || passed.ids.len() == before {
+            return round;
+        }
+    }
+    // There may be others behind them.
+    Round {
+        passed: true,
+        ..Round::default()
+    }
+}
+
+fn batch(store: &Store, passed: &mut Passed) -> Round {
     let Some(tier) = crate::tier::store() else {
         return Round::default();
     };
+    let fits = |entry: &EntryView<'_>| can_go(entry) && !passed.ids.contains(&entry.id());
     let mut written: Vec<(usize, EntryRef, Written)> = Vec::new();
     let mut bytes = 0;
     let (mut tried, mut went) = (0, 0);
-    for (db, held) in crate::eviction::coldest(store, BATCH, can_go) {
+    let mut watched = std::collections::HashSet::new();
+    for (db, held) in crate::eviction::coldest(store, BATCH, fits) {
         if let Some(clean) = clean::take(held.id()) {
             tried += 1;
             went += back(store, db, held, clean) as usize;
             continue;
         }
+        let kind = Kind::of(held.value());
+        let mut identity = identity_of(db);
+        if kind != Kind::String {
+            // One of each group in a round: to watch another would forget what
+            // was written to the first.
+            if !watched.insert(crate::write_order::write_group(held.key())) {
+                continue;
+            }
+            // In the database it was picked in, or not at all: the order of a
+            // key is that of its database, and in another a write may be under
+            // way that this did not wait for. Which that is says the identity,
+            // read here, as `SWAPDB` does not run beside this.
+            let watch = || {
+                crate::write_order::watch_writes(held.key());
+                identity = identity_of(db);
+            };
+            if ordered(db, held.key(), watch).is_none() {
+                continue;
+            }
+        }
+        // A handle on a collection, not a copy: serialized as it is, a write
+        // waiting meanwhile.
         let value: KiviDBValue = held.value().to_value();
+        if about(&value) > LARGEST {
+            passed.ids.insert(held.id());
+            continue;
+        }
         let Ok(payload) = crate::snapshot::record_of(&value) else {
             continue;
         };
         drop(value);
-        let identity = identity_of(db);
+        if payload.len() < MIN_SIZE {
+            passed.ids.insert(held.id());
+            continue;
+        }
         let record = Record {
             key_hash: tier.record_hash(held.key()),
             db: identity,
-            kind: Kind::String as u8,
+            kind: kind as u8,
             payload: &payload,
         };
         let extent = match tier.append(record) {
             Ok(extent) => extent,
             // Too long: it stays, and the others go.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                passed.ids.insert(held.id());
+                continue;
+            }
             // Full: the records of values in memory make room.
             Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
                 clean::shed(BATCH);
@@ -364,6 +495,7 @@ fn round(store: &Store) -> Round {
         let len = payload.len() as u32;
         let at = Written {
             extent,
+            kind,
             len,
             db: identity,
         };
@@ -375,7 +507,11 @@ fn round(store: &Store) -> Round {
     UNWRITTEN.fetch_add(went as u64, Ordering::Relaxed);
     let done = |tried, went| {
         DEMOTED.fetch_add(went as u64, Ordering::Relaxed);
-        Round { tried, went }
+        Round {
+            tried,
+            went,
+            passed: false,
+        }
     };
     if written.is_empty() {
         return done(tried, went);
@@ -468,7 +604,7 @@ fn swap(store: &Store, db: usize, held: EntryRef, at: Written) -> bool {
     let key: Box<[u8]> = held.key().into();
     let named = OnDisk {
         extent: at.extent,
-        kind: Kind::String,
+        kind: at.kind,
         len: at.len,
         record_of: None,
     };
@@ -484,6 +620,11 @@ fn swap(store: &Store, db: usize, held: EntryRef, at: Written) -> bool {
             return false;
         }
         let _order = crate::write_order::lock_keys(db, std::iter::once(&*key));
+        // Written since it was serialized.
+        if at.kind != Kind::String && crate::write_order::written(&key) {
+            LEFT.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         crate::write_lock!(get_shard(&store[db], &key)).demote(held, named)
     };
     // The value, or the hold on it, goes here, with nothing locked.

@@ -8090,9 +8090,29 @@ pub fn payload_may_hold_sketch(payload: &[u8]) -> bool {
 /// which leaves out what Redis does not have. No checksum: the record has one.
 pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    if let KiviDBValue::Stream(stream) = value {
+        let stream = stream.read();
+        if stream.groups.values().any(|group| !group.active.is_empty()) {
+            // Not in a snapshot, as it is not kept over a restart.
+            out.push(RECORD_WITH_ACTIVE);
+            write_active(&mut out, &stream)?;
+        }
+    }
+    let seed = match value {
+        KiviDBValue::Set(set) => set.read().table().map(|table| table.seed()),
+        KiviDBValue::SortedSet(set) => set.read().table().map(|table| table.seed()),
+        _ => None,
+    };
+    if let Some(seed) = seed {
+        out.push(RECORD_WITH_SEED);
+        seed.0
+            .iter()
+            .for_each(|part| out.extend_from_slice(&part.to_le_bytes()));
+    }
+    let start = out.len();
     if serialize_value(value, &mut out).is_err() {
         // A type without a compact encoding: a snapshot of the one key.
-        out.clear();
+        out.truncate(start);
         write_kdb_header(&mut out, 1)?;
         write_kdb_entry(&mut out, DUMP_IMAGE_KEY, value.view())?;
         write_kdb_db_end(&mut out)?;
@@ -8100,9 +8120,72 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A record that begins with what a set's table hashes with, four u64: a scan of
+/// it goes on where it was.
+const RECORD_WITH_SEED: u8 = 0xF6;
+
+/// A record that begins with when the consumers of a stream's groups were last
+/// handed entries ([`write_active`]): a byte no value begins with.
+const RECORD_WITH_ACTIVE: u8 = 0xF5;
+
+/// `ConsumerGroup::active` of each group that has any: how many groups, and for
+/// each its name, how many consumers, and their names and times.
+fn write_active(w: &mut impl Write, stream: &StreamInner) -> io::Result<()> {
+    let groups = || stream.groups.iter().filter(|(_, g)| !g.active.is_empty());
+    w.write_all(&(groups().count() as u32).to_le_bytes())?;
+    for (name, group) in groups() {
+        write_bytes(w, name.as_bytes())?;
+        w.write_all(&(group.active.len() as u32).to_le_bytes())?;
+        for (consumer, at) in &group.active {
+            write_bytes(w, consumer.as_bytes())?;
+            w.write_all(&at.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
 /// The value [`record_of`] wrote.
 pub fn value_of_record(record: &[u8]) -> Option<KiviDBValue> {
-    restore_kividb_payload(record)
+    if let Some(rest) = record.strip_prefix(&[RECORD_WITH_SEED]) {
+        let (seed, rest) = rest.split_first_chunk::<32>()?;
+        let part = |i: usize| u64::from_le_bytes(seed[i * 8..][..8].try_into().unwrap());
+        let seed = crate::collection_table::Seed([0, 1, 2, 3].map(part));
+        return crate::collection_table::seeded(seed, || restore_kividb_payload(rest));
+    }
+    let Some(mut rest) = record.strip_prefix(&[RECORD_WITH_ACTIVE]) else {
+        return restore_kividb_payload(record);
+    };
+    fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (taken, left) = rest.split_at_checked(n)?;
+        *rest = left;
+        Some(taken)
+    }
+    let number = |rest: &mut &[u8]| {
+        let bytes = take(rest, 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)
+    };
+    let mut active = Vec::new();
+    for _ in 0..number(&mut rest)? {
+        let len = number(&mut rest)?;
+        let group = take(&mut rest, len)?;
+        for _ in 0..number(&mut rest)? {
+            let len = number(&mut rest)?;
+            let consumer = take(&mut rest, len)?;
+            let at = u64::from_le_bytes(take(&mut rest, 8)?.try_into().ok()?);
+            active.push((group, consumer, at));
+        }
+    }
+    let value = restore_kividb_payload(rest)?;
+    if let KiviDBValue::Stream(stream) = &value {
+        let mut stream = stream.write();
+        for (group, consumer, at) in active {
+            let name = crate::types::StreamName::from(group);
+            let group = stream.groups.get_mut(&name)?;
+            let consumer = crate::types::StreamName::from(consumer);
+            group.active.insert(consumer, at);
+        }
+    }
+    Some(value)
 }
 
 pub fn restore_payload_checked(payload: &[u8]) -> Result<KiviDBValue, RestoreError> {

@@ -51,6 +51,7 @@
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A power of two. Large enough that unrelated keys rarely share a stripe,
 /// and small enough that the table (8 bytes a stripe) stays in the
@@ -270,6 +271,42 @@ pub fn lock_keys_in<'a>(keys: impl Iterator<Item = (usize, &'a [u8])>) -> OrderG
     let mut guard = OrderGuard::holding_none(true);
     guard._stripes = Stripes::Whole(stripes.into_iter().map(|i| STRIPE[i].write()).collect());
     guard
+}
+
+/// For the thread that puts values on disk (`store::demote`): whether a key may
+/// have been written since it asked. A collection changes with its entry staying
+/// the same, so only its writers can tell. A flag for each of so many groups of
+/// keys: by the key alone and not its database, which `SWAPDB` may change
+/// meanwhile. Another key of the group has the same flag, and the value is then
+/// left for later.
+static WRITTEN: [AtomicBool; WRITTEN_FLAGS] = [const { AtomicBool::new(false) }; WRITTEN_FLAGS];
+const WRITTEN_FLAGS: usize = 4096;
+
+/// Which group `key` is in.
+pub fn write_group(key: &[u8]) -> usize {
+    xxhash_rust::xxh3::xxh3_64(key) as usize & (WRITTEN_FLAGS - 1)
+}
+
+fn written_flag(key: &[u8]) -> &'static AtomicBool {
+    &WRITTEN[write_group(key)]
+}
+
+/// A write to `key` is about to be made, with the key's order held, or the
+/// command gate alone. Said only when values may be on disk.
+pub fn writes(key: &[u8]) {
+    written_flag(key).store(true, Ordering::Relaxed);
+}
+
+/// Begin to watch `key`, with its order held whole: [`written`] tells of the
+/// writes from here on.
+pub fn watch_writes(key: &[u8]) {
+    written_flag(key).store(false, Ordering::Relaxed);
+}
+
+/// Whether `key` may have been written since [`watch_writes`], with its order held
+/// whole: a write that has begun has ended.
+pub fn written(key: &[u8]) -> bool {
+    written_flag(key).load(Ordering::Relaxed)
 }
 
 /// Mark this thread as ordered without taking any stripe — for a write that
