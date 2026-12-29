@@ -4,7 +4,7 @@ use super::memory::MemoryStore;
 use super::{Expect, ExtentId, Record, SegmentStore};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Makes each a test of the store in memory and of the one on disk. Both take
 /// 2 KiB of payloads, and not much more.
@@ -21,6 +21,7 @@ macro_rules! both {
         mod disk {
             use crate::tier::disk::{DiskStore, Options};
             use crate::tier::identity::TierDir;
+            use crate::tier::reads::ReadLimits;
 
             $(#[test]
             fn $name() {
@@ -31,6 +32,12 @@ macro_rules! both {
                     batch_len: 256,
                     align: 64,
                     most_disk_bytes: 4096,
+                    reads: ReadLimits {
+                        threads: 8,
+                        admitted: 8,
+                        bytes: 2048,
+                        waiting: 100,
+                    },
                 };
                 super::$name(&DiskStore::new(dir, options, |_| true).unwrap());
             })*
@@ -44,6 +51,8 @@ both! {
     another_record_than_expected_is_an_error
     what_is_refused_leaves_nothing
     a_request_is_answered_for_the_records_it_names
+    reads_begun_together_are_each_answered
+    a_read_that_nobody_waits_for_ends
     threads_demote_and_read
 }
 
@@ -151,6 +160,43 @@ fn a_request_is_answered_for_the_records_it_names(store: &impl SegmentStore) {
     assert_eq!(read(store, ids[2], records[2].1).unwrap(), [3; 600]);
     store.release(ids[0], 600);
     store.release(ids[2], 600);
+}
+
+/// As many as a snapshot and a sweep have on the way, each with the time it
+/// gives them.
+fn reads_begun_together_are_each_answered(store: &impl SegmentStore) {
+    let records = [1, 2, 3].map(|key| (key, append(store, key, &[key; 600]).unwrap()));
+    let mut reads = Vec::new();
+    for n in 0..96 {
+        let (key, (id, is)) = records[n % 3];
+        let seconds = if n < 32 { 60 } else { 5 };
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        reads.push((key, store.read(store.pin(id, is), deadline)));
+    }
+    for (_, (id, is)) in records {
+        store.release(id, is.len);
+    }
+    for (key, read) in reads.into_iter().rev() {
+        assert_eq!(*read.wait().unwrap(), [key; 600]);
+    }
+    let stats = store.stats();
+    assert_eq!((held(store), stats.reads_in_flight), ((0, 0), 0));
+    assert_eq!(stats.reads_refused, 0);
+}
+
+fn a_read_that_nobody_waits_for_ends(store: &impl SegmentStore) {
+    let (id, is) = append(store, 1, &[1; 900]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for _ in 0..50 {
+        drop(store.read(store.pin(id, is), deadline));
+    }
+    let last = store.read(store.pin(id, is), deadline);
+    store.release(id, is.len);
+    assert_eq!(*last.wait().unwrap(), [1; 900]);
+    while store.stats().reads_in_flight > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
 }
 
 /// As the engine does it: append, durable, a while as an entry, release.

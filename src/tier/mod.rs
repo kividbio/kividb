@@ -22,6 +22,7 @@ pub mod format;
 #[cfg(unix)]
 pub mod identity;
 pub mod memory;
+pub mod reads;
 #[cfg(unix)]
 pub mod segment;
 mod sync;
@@ -112,6 +113,9 @@ pub struct TierStats {
     pub table_bytes: u64,
     /// Reads admitted and not yet done.
     pub reads_in_flight: u64,
+    /// Reads refused at once, since the store was opened, because as many
+    /// waited already as may. Not those whose deadline passed.
+    pub reads_refused: u64,
 }
 
 /// The disk module, as the engine sees it.
@@ -169,7 +173,7 @@ pub trait SegmentStore: Send + Sync {
     ///
     /// Gives the payload that was appended, or an error: `InvalidData` when
     /// the record is damaged or another one, `WouldBlock` when it was not
-    /// admitted in time.
+    /// admitted in time, or at once when too many wait already.
     fn read(&self, pinned: Self::Pinned, deadline: Instant) -> Completion<Buf>;
 
     /// [`read`](SegmentStore::read), waiting for it: for the callers with no

@@ -1,6 +1,6 @@
 # Durable disk storage for tiered values (v1.4)
 
-**Status:** accepted for 1.4, aligned with the engine design in `docs/design/TIERED_STORAGE.md` (#1214, #1255 and #1258, at `fa000f88`). Step 1 (§12) is in `src/tier/`, and the engine does not use it yet. The rest is not implemented. In step 1, I/O is buffered (§6.1), a value too long for a segment is refused (§4.1), the file of an empty segment is unlinked and never reused (§2), `append` goes on in a new segment at once after a failed sync (§7.3), and the disk bound keeps no reserve (§10.6).\
+**Status:** accepted for 1.4, aligned with the engine design in `docs/design/TIERED_STORAGE.md` (#1214, #1255 and #1258, at `fa000f88`). Step 1 (§12) is in `src/tier/`, and so is the asynchronous `read` of step 2, with positional reads on threads of the module's own. The engine does not use them yet. The rest is not implemented: `read` has one queue and one budget for all callers, without the lanes and the buffer pool of §6.3, and a worker-ring adapter is still to be measured against it (§6.2). So far, I/O is buffered (§6.1), a value too long for a segment is refused (§4.1), the file of an empty segment is unlinked and never reused (§2), `append` goes on in a new segment at once after a failed sync (§7.3), and the disk bound keeps no reserve (§10.6).\
 **Author:** Parikalp Bhardwaj\
 **Scope:** the disk module (`src/tier/`) and its contract with the KiviDB engine.\
 **Companion:** [tiered-storage-disk-specification.md](tiered-storage-disk-specification.md) has the exact formats, state machines, crash cases, ownership and test tables, the benchmark method, and the engine behaviour this design relies on. The two files must agree. This one is enough to review the architecture and the interface.
@@ -192,7 +192,7 @@ The trait in the engine design ("The disk module") is the interface. In summary:
 
 **Parking (Accepted).** The engine parks a command that meets a value on disk and runs it again once its keys are resident, on both I/O models. It does not hold the gate across the read. What the disk interface provides for it:
 1. `read` never blocks its caller, and completes through a waker, on the module's threads or on the worker's ring (Pending, §6.2);
-2. bounded pending work: past `tier-io-depth` a read waits for room until its deadline, then fails with `WouldBlock`, which the engine answers as `-TIERBUSY`;
+2. bounded pending work: past `tier-io-depth` a read waits for room until its deadline, then fails with `WouldBlock`, or at once when too many wait already (§6.3). The engine answers both as `-TIERBUSY`;
 3. with a worker-ring adapter, worker-local tickets, created and completed on the owning worker, and not `Send`;
 4. no shard lock or slot lock held while waiting;
 5. per-connection reply order kept by the engine (the module does not order completions across reads).
@@ -202,8 +202,8 @@ The trait in the engine design ("The disk module") is the interface. In summary:
 | Context | What happens to a key on disk |
 | --- | --- |
 | A command of its own | Parked, the key promoted, the command run again |
-| `MULTI`/`EXEC`, scripts with declared keys, functions | Keys promoted first, with the connection parked, and pinned in memory until the end. `RENAME`, `RENAMENX` and `MOVE` leave their source on disk unless a later command names the destination; a value still met on disk is read in place, bounded and counted (§3.1) |
-| A script that reaches an undeclared key | `read_now` in place, under the gate it holds alone, bounded by `tier-read-timeout` and counted (`tier_reads_in_script`). `tier-undeclared-key-reads no` makes the script fail instead |
+| `MULTI`/`EXEC`, scripts with declared keys, functions | Keys promoted first, with the connection parked, and pinned in memory until the end. `RENAME`, `RENAMENX` and `MOVE` leave their source on disk unless a later command names the destination; a value still met on disk is read in place, as below, and counted (§3.1) |
+| A script that reaches an undeclared key | `read_now` in place, under the gate it holds alone, admitted within `tier-read-timeout` (§6.3) and counted (`tier_reads_in_script`). `tier-undeclared-key-reads no` makes the script fail instead |
 | Blocking commands | The key is promoted, then the command blocks or is served |
 | Replica apply and AOF replay | One applier, which promotes in place with `read_now`. A write that replaces a value does not read |
 
@@ -212,11 +212,11 @@ Promotions of one key by several commands share one read (engine).
 **Disk-side constraints (Proposed).**
 - No disk wait under a shard lock or a slot lock, ever.
 - `read_now` runs only where the engine design uses it, never on a ring worker's own ring, and with no shard lock held.
-- A read that a deadline or a refusal ends releases its pin and buffer only when it is terminal (§6.4).
+- A read that its deadline or a refusal ends was never admitted: it has no buffer, and its pin is released before it is answered. An admitted read keeps its pin and buffer until it is terminal (§6.4).
 
 **Errors.** A read returns the bytes appended or an error.
 - `InvalidData`: a torn or damaged record, a bad checksum, or a record identity that does not match. The engine answers `-IOERR`; a key that exists is never reported as absent.
-- `WouldBlock`: no room in the queue before the deadline (`-TIERBUSY`).
+- `WouldBlock`: not admitted before the deadline, or refused at once because too many reads wait already (`-TIERBUSY`).
 - `append` refuses with `OutOfMemory` (no id can be had), `StorageFull` (the reserve or the device), `WouldBlock` (for a while after a failed sync, §7.3) or `InvalidInput` (a payload longer than the module keeps in one record: until step 3 one that does not fit in a segment, then one past the limit of §4.1).
 - `Io`, with a diagnostic cause; `UnsupportedFormat`; `ShuttingDown`.
 - Corruption is not retryable. A failed append leaves the value in memory. The engine chooses the replies and the policy.
@@ -322,10 +322,12 @@ Neither backend's tests prove Linux direct-I/O performance.
 ### 6.3 Admission, lanes and memory
 
 **Admission.**
-- Reads go through a bounded queue, `tier-io-depth` (Accepted). Past its depth a read waits for room, without blocking its caller, until its deadline, and then fails with `WouldBlock`. A waiting read holds only its pin. The waiting reads are commands the engine has parked, which connection limits and pipeline depth cap (Accepted).
+- Reads go through a bounded queue, `tier-io-depth` (Accepted). Past its depth a read waits for room, without blocking its caller, until its deadline, and then fails with `WouldBlock`. A waiting read holds only its pin.
+- The module bounds the reads that wait (Accepted). Connection limits and pipeline depth do not: one command can start a read for each key it names. At most 16,384 wait, a constant to be tuned once there are measurements on NVMe. One more is refused: it fails with `WouldBlock` at once, whatever its deadline, and its pin is released before the call returns. `stats()` counts these refusals, and not the reads whose deadline passed, so that `INFO` can show that the limit was too low.
+- The engine is to bound what one caller starts (agreed, engine side, not part of the module): at most 256 reads at a time for a command, 32 for a snapshot and 64 for the sweep of expired fields. The last two try again after `WouldBlock`.
 - Before submission, admission reserves an operation slot, the real aligned buffer capacity, a queue or completion entry and lane resources. Buffers come from a fixed pool, and admission charges allocation capacity, not logical length.
 - Oversized requests fail at once. A record with a segment of its own is not refused for its length alone (§4.1). No one waits for more resources while holding partial reservations that block progress.
-- One absolute deadline covers a read and its retries; no layer renews it. No read coalescing in the module at first: the engine shares one read among promotions of the same key.
+- A deadline is absolute, and for admission only: once a read is admitted, nothing bounds how long the disk takes over it. The module does not try a read again or renew its deadline. No read coalescing in the module at first: the engine shares one read among promotions of the same key.
 - A string reply served from a record counts against the client's output buffer limit before its read is admitted (engine).
 
 **Lanes.**
@@ -339,13 +341,13 @@ Foreground capacity is reserved, and the other lanes keep enough progress to avo
 
 ### 6.4 Ownership and cancellation guarantees
 
-An operation owns its aligned buffer and charge, admission permit, segment pin, file handle, completion delivery and returned value. It is **terminal** once it can no longer touch memory or files: either it was dequeued before submission, or the backend has its completion and has delivered or discarded it.
+An operation owns its aligned buffer and charge, admission permit, segment pin, file handle, completion delivery and returned value. It is **terminal** once it can no longer touch memory or files: either it was dequeued before submission, or the backend has its completion.
 
 **Guarantees.**
 - **Resources stay until terminal.** The buffer, charge, permit, pin and file handle stay with the operation until it is terminal. Dropping a ticket never releases a submitted operation's resources. An unsubmitted operation releases them when it is dequeued.
-- **Delivery has one owner,** the ticket, and each result is delivered or discarded exactly once. On delivery, the payload and its charge move into the `ReadResult`, and everything else is released.
+- **Delivery has one owner,** the ticket, and each result is delivered or discarded exactly once. The payload and its charge move into the `ReadResult`. The permit, which covers the read's bytes, and the pin are released before the result is delivered: another read can be admitted before anyone looks at this one's result.
 - **The resources travel with the operation.** With a worker-ring adapter, the permit and pin travel inside the buffer object handed to tokio-uring, so an abandoned operation keeps them until tokio-uring drops the buffer after completion. With module threads, the module's operation record keeps them until the completion arrives. Abandoned buffers stay charged and reported. Guards release on whatever thread drops them, thread-safely and without blocking.
-- **Abandon-only cancellation.** A submitted operation can only be abandoned. A stalled device keeps abandoned operations and their resources until the kernel completes them; the budget bounds how many, and stats show them. Deadlines bound how long a client waits, not how long resources stay held.
+- **Abandon-only cancellation.** A submitted operation can only be abandoned. A stalled device keeps abandoned operations and their resources until the kernel completes them; the budget bounds how many, and stats show them. A deadline bounds how long a read waits to be admitted, not how long an admitted one takes or its resources stay held.
 - **Appends.** A demotion that gives up never installs, and releases its id under the never-installed rule (§5). A failed write's range is never reused; its segment is sealed and reclaimed like any other once nothing names it.
 - **No synchronous I/O on a ring worker.**
 
@@ -750,6 +752,7 @@ The engine design is accepted for 1.4 (#1214), with the commit method decided in
 | Unknown files refuse the start and are never deleted; `lost+found` is allowed at the tier directory's root | §8.2 | Engine design |
 | Module-thread reads are built first in step 2, and a worker-ring adapter is measured against them | §6.2, §12 | Review |
 | Parking and re-runs; contexts that cannot park read in place, bounded and counted; a bounded read queue | §3.3, §6.3 | Engine design |
+| At most 16,384 reads wait to be admitted, until there are measurements on NVMe. One more fails with `WouldBlock` at once, releases its pin and is counted in `stats()` | §6.3 | Review (#1263) |
 | Module memory counted in `maxmemory` with its own `INFO` lines; `SAVE` off the worker; the 3-instruction bar; the store opens only under its lock | §6.3, §10.2, §11, §2 | Engine review of this design |
 
 ### 13.3 Disk-side proposals

@@ -9,6 +9,7 @@ use super::format::{
     SEGMENT_HEADER_LEN, SegmentHeader, decode_record, invalid, payload_range, record_len,
 };
 use super::identity::{NotMade, TierDir};
+use super::reads::{ReadLimits, Reads};
 use super::segment::{Batch, Segment, Segments, Synced};
 use super::sync::mpsc::{Receiver, Sender, channel};
 use super::sync::{Arc, Level, Mutex, Order};
@@ -20,7 +21,7 @@ use crate::loglevel::WARN;
 use std::fs::File;
 use std::io;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,12 @@ pub struct Options {
     /// What the segments' files may take together. Each counts in full as
     /// soon as it is made.
     pub most_disk_bytes: u64,
+    pub reads: ReadLimits,
 }
+
+/// To be tuned once there are measurements on NVMe. `TierStats::reads_refused`
+/// says when it was too low.
+const MOST_WAITING: usize = 16 << 10;
 
 impl Options {
     /// The sizes are provisional.
@@ -45,6 +51,12 @@ impl Options {
             batch_len: 256 << 10,
             align: 4096,
             most_disk_bytes,
+            reads: ReadLimits {
+                threads: 64,
+                admitted: 64,
+                bytes: 64 << 20,
+                waiting: MOST_WAITING,
+            },
         }
     }
 }
@@ -52,6 +64,9 @@ impl Options {
 pub struct DiskStore {
     records: Arc<Records>,
     seed: u64,
+    reads: Arc<Reads<Pinned>>,
+    /// Those that read, and the one that fails reads at their deadlines.
+    readers: Vec<JoinHandle<()>>,
     /// Syncs what [`SegmentStore::durable`] is asked for, and answers.
     syncer: Option<JoinHandle<()>>,
     /// Unlinks and closes the files of segments that are empty, for the
@@ -64,11 +79,23 @@ impl DiskStore {
     /// allocate that many bytes more. Two appends can be told yes for the same
     /// free memory: the answer reserves none.
     ///
-    /// `InvalidInput` when no record would fit a segment.
+    /// `InvalidInput` when no record would fit a segment, or the longest that
+    /// does could not be read.
     pub fn new(
         dir: TierDir,
         options: Options,
         may_grow: impl Fn(usize) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start(dir, options, may_grow, spawn)
+    }
+
+    /// When a thread cannot be started, those that were are stopped and joined
+    /// before this returns: `store` is dropped.
+    fn start(
+        dir: TierDir,
+        options: Options,
+        may_grow: impl Fn(usize) -> bool + Send + Sync + 'static,
+        spawn: impl Fn(&str, Run) -> io::Result<JoinHandle<()>>,
     ) -> io::Result<Self> {
         let seed = dir.seed();
         let dir = std::sync::Arc::new(dir);
@@ -79,20 +106,36 @@ impl DiskStore {
         let region = options.align.max(SEGMENT_HEADER_LEN as u32);
         let make = Box::new(move || dir.create_segment(region, options.align));
         let (records, events) = Records::new(options, Box::new(may_grow), make, unlink)?;
+        let longest = record_len(records.max_payload).ok_or(io::ErrorKind::InvalidInput)?;
+        let reads = Reads::new(options.reads, longest)?;
         let mut store = DiskStore {
             records: Arc::new(records),
             seed,
+            reads: Arc::new(reads),
+            readers: Vec::new(),
             syncer: None,
             remover: None,
         };
         let records = store.records.clone();
-        store.syncer = Some(spawn("kividb-tier-sync", move || {
-            records.sync_until_stopped(&events)
-        })?);
+        let run = move || records.sync_until_stopped(&events);
+        store.syncer = Some(spawn("kividb-tier-sync", Box::new(run))?);
         let records = store.records.clone();
-        let remover = spawn("kividb-tier", move || records.remove_until_stopped())?;
+        let run = move || records.remove_until_stopped();
+        let remover = spawn("kividb-tier", Box::new(run))?;
         let _ = store.records.remover.set(remover.thread().clone());
         store.remover = Some(remover);
+        for _ in 0..options.reads.threads {
+            let reads = store.reads.clone();
+            let run = move || reads.read_until_stopped(read);
+            store
+                .readers
+                .push(spawn("kividb-tier-read", Box::new(run))?);
+        }
+        let reads = store.reads.clone();
+        let run = move || reads.expire_until_stopped();
+        store
+            .readers
+            .push(spawn("kividb-tier-wait", Box::new(run))?);
         Ok(store)
     }
 
@@ -102,7 +145,9 @@ impl DiskStore {
     }
 }
 
-fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+type Run = Box<dyn FnOnce() + Send>;
+
+fn spawn(name: &str, run: Run) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn_released(run)
@@ -128,18 +173,13 @@ impl SegmentStore for DiskStore {
         self.records.pin(extent, expect)
     }
 
-    /// Always `Unsupported`: it may not wait for the disk here, and the threads
-    /// to read on come with step 2 of the design.
-    fn read(&self, _pinned: Pinned, _deadline: Instant) -> Completion<Buf> {
-        Completion::ready(Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the tier has no reads yet that are answered later",
-        )))
-    }
-
-    /// Every read is admitted at once, so none ends for its deadline.
-    fn read_now(&self, pinned: Pinned, _deadline: Instant) -> io::Result<Buf> {
-        self.records.read_now(pinned)
+    fn read(&self, pinned: Pinned, deadline: Instant) -> Completion<Buf> {
+        match pinned.record_len() {
+            Some(bytes) if pinned.expect.len <= self.records.max_payload => {
+                self.reads.read(pinned, bytes, deadline)
+            }
+            _ => Completion::ready(Err(invalid("no record is as long as that"))),
+        }
     }
 
     fn release(&self, extent: ExtentId, len: u32) {
@@ -147,14 +187,24 @@ impl SegmentStore for DiskStore {
     }
 
     fn stats(&self) -> TierStats {
-        self.records.stats()
+        let (reads_in_flight, reads_refused) = self.reads.counts();
+        TierStats {
+            reads_in_flight,
+            reads_refused,
+            ..self.records.stats()
+        }
     }
 }
 
 impl Drop for DiskStore {
     /// No call is under way, so what is still awaited can be synced, and is
-    /// answered before this returns.
+    /// answered before this returns. It waits for the reads and the syncs that
+    /// have begun, for as long as the disk takes over them.
     fn drop(&mut self) {
+        self.reads.stop();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
         self.records.tell(Event::Stop);
         if let Some(syncer) = self.syncer.take() {
             let _ = syncer.join();
@@ -226,6 +276,13 @@ pub struct Pinned {
     expect: Expect,
 }
 
+impl Pinned {
+    /// What a read of it allocates for the record, header included.
+    fn record_len(&self) -> Option<u32> {
+        record_len(self.expect.len)
+    }
+}
+
 /// A record read whole, lent as its payload.
 struct Payload(Vec<u8>);
 
@@ -263,7 +320,6 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     events: Sender<Event>,
     remover: OnceLock<Thread>,
     stopped: AtomicBool,
-    reads: AtomicU64,
 }
 
 #[derive(Default)]
@@ -309,7 +365,6 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             events: sender,
             remover: OnceLock::new(),
             stopped: AtomicBool::new(false),
-            reads: AtomicU64::new(0),
         };
         Ok((records, events))
     }
@@ -560,11 +615,9 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         }
     }
 
+    #[cfg(test)]
     fn read_now(&self, pinned: Pinned) -> io::Result<Buf> {
-        self.reads.fetch_add(1, Relaxed);
-        let read = read(&pinned);
-        self.reads.fetch_sub(1, Relaxed);
-        read
+        read(&pinned)
     }
 
     fn release(&self, extent: ExtentId, len: u32) {
@@ -589,7 +642,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             live_bytes: totals.live_bytes,
             disk_bytes: totals.file_bytes,
             table_bytes: self.table.bytes() as u64,
-            reads_in_flight: self.reads.load(Relaxed),
+            ..TierStats::default()
         }
     }
 
@@ -660,7 +713,7 @@ mod tests {
     use std::io::ErrorKind::{InvalidData, InvalidInput, OutOfMemory, StorageFull};
     use std::os::unix::fs::FileExt;
     use std::pin::Pin;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::task::{Context, Poll, Waker};
 
     /// 15 blocks of 64 bytes to a segment after its header, 4 to a batch.
@@ -669,6 +722,12 @@ mod tests {
         batch_len: 256,
         align: 64,
         most_disk_bytes: 1 << 40,
+        reads: ReadLimits {
+            threads: 8,
+            admitted: 8,
+            bytes: 32 << 10,
+            waiting: 1000,
+        },
     };
     const MAX: u32 = 1024 - 64 - 32;
 
@@ -844,7 +903,7 @@ mod tests {
     }
 
     /// Without waiting for it.
-    fn answer(completion: &mut Completion<()>) -> Option<io::Result<()>> {
+    fn answer<T>(completion: &mut Completion<T>) -> Option<io::Result<T>> {
         let mut context = Context::from_waker(Waker::noop());
         match Pin::new(completion).poll(&mut context) {
             Poll::Ready(answer) => Some(answer),
@@ -863,6 +922,27 @@ mod tests {
             let dir = TierDir::create(path.path()).unwrap();
             let store = DiskStore::new(dir, options, |_| true).unwrap();
             Tier { path, store }
+        }
+
+        /// Reads nothing until the sender is dropped.
+        fn stuck(options: Options) -> (Self, Sender<()>) {
+            let path = tempfile::tempdir().unwrap();
+            let dir = TierDir::create(path.path()).unwrap();
+            let (stuck, end) = channel();
+            let end = Arc::new(Mutex::new(end));
+            let start = |name: &str, run: Run| {
+                if name != "kividb-tier-read" {
+                    return spawn(name, run);
+                }
+                let end = end.clone();
+                let run = move || {
+                    let _ = end.lock().recv();
+                    run();
+                };
+                spawn(name, Box::new(run))
+            };
+            let store = DiskStore::start(dir, options, |_| true, start).unwrap();
+            (Tier { path, store }, stuck)
         }
 
         fn append(&self, key: u64, len: u32) -> io::Result<ExtentId> {
@@ -1744,8 +1824,8 @@ mod tests {
         let options = Options {
             segment_len: 16 << 10,
             batch_len: 1 << 10,
-            align: 64,
             most_disk_bytes: SEGMENTS * (16 << 10),
+            ..SMALL
         };
         let tier = Tier::new(options);
         let (full, done) = (AtomicUsize::new(0), AtomicBool::new(false));
@@ -1828,6 +1908,307 @@ mod tests {
     }
 
     #[test]
+    fn limits_too_low_for_the_longest_record_are_refused() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let store = |at: usize, bytes| {
+            let reads = ReadLimits {
+                bytes,
+                ..SMALL.reads
+            };
+            let options = Options { reads, ..SMALL };
+            DiskStore::new(TierDir::create(dirs[at].path())?, options, |_| true)
+        };
+        assert_eq!(kind(store(0, u64::from(MAX) + 31)), InvalidInput);
+        let store = store(1, u64::from(MAX) + 32).unwrap();
+        let id = store.append(record(1, &payload(1, MAX))).unwrap();
+        let read = store.read_now(store.pin(id, expect(1, MAX)), now());
+        assert_eq!(*read.unwrap(), payload(1, MAX));
+        for longer in [MAX + 1, u32::MAX] {
+            let read = store.read_now(store.pin(id, expect(1, longer)), now());
+            assert_eq!(kind(read), InvalidData);
+        }
+    }
+
+    /// Whichever thread is refused, the others have ended when the error is
+    /// returned, and have let go of the directory.
+    #[test]
+    fn a_thread_that_cannot_start_leaves_none_behind() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let path = tempfile::tempdir().unwrap();
+        drop(TierDir::create(path.path()).unwrap());
+        let all = 2 + SMALL.reads.threads + 1;
+        for refused in 0..=all {
+            let (asked, running) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+            let start = |name: &str, run: Run| {
+                let started = asked.fetch_add(1, SeqCst);
+                if started == refused {
+                    return Err(io::Error::other("refused"));
+                }
+                running.fetch_add(1, SeqCst);
+                let running = running.clone();
+                let run = move || {
+                    run();
+                    // For a thread that nobody joins to be seen: the later it was
+                    // started, the longer it outlives those that are joined.
+                    std::thread::sleep(Duration::from_millis(10 + 5 * started as u64));
+                    running.fetch_sub(1, SeqCst);
+                };
+                spawn(name, Box::new(run))
+            };
+            let dir = TierDir::open(path.path()).unwrap();
+            let store = DiskStore::start(dir, SMALL, |_| true, start);
+            if refused < all {
+                assert_eq!(store.err().unwrap().to_string(), "refused");
+                assert_eq!(asked.into_inner(), refused + 1);
+            } else {
+                assert_eq!(running.load(SeqCst), all);
+                drop(store.unwrap());
+            }
+            assert_eq!(running.load(SeqCst), 0, "{refused}");
+        }
+    }
+
+    /// All are of one segment. Its file goes once the reads that were accepted
+    /// are done, though the answers of the refused are still held.
+    #[test]
+    fn a_refused_read_does_not_keep_its_segment() {
+        use crate::memory_use::peak_during;
+        let reads = ReadLimits {
+            threads: 1,
+            admitted: 1,
+            waiting: 3,
+            ..SMALL.reads
+        };
+        let (tier, stuck) = Tier::stuck(Options { reads, ..SMALL });
+        let [id, _] = [1, 2].map(|key| tier.append(key, 700).unwrap());
+        let pin = || tier.store.pin(id, expect(1, 700));
+        let ask = || tier.store.read(pin(), now() + Duration::from_secs(60));
+        let (segment, _) = tier.store.records.hold(id).unwrap();
+        let before = Arc::strong_count(&segment);
+        let accepted = [(); 4].map(|()| ask());
+        let mut refused = Vec::new();
+        for n in 1..=100 {
+            refused.push(ask());
+            assert_eq!(Arc::strong_count(&segment), before + accepted.len());
+            let stats = tier.store.stats();
+            assert_eq!((stats.reads_in_flight, stats.reads_refused), (1, n));
+        }
+        let (_, peak) = peak_during(|| (0..1000).for_each(|_| drop(ask())));
+        assert!(peak.unwrap_or(0) < 700, "no record, and nothing adds up");
+        let in_place = tier.store.read_now(pin(), now() + Duration::from_secs(60));
+        assert_eq!(kind(in_place), io::ErrorKind::WouldBlock);
+        assert_eq!(Arc::strong_count(&segment), before + accepted.len());
+
+        drop(segment);
+        tier.store.release(id, 700);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(tier.files(), ["seg-0.dat", "seg-1.dat"]);
+        drop(stuck);
+        for read in accepted {
+            assert_eq!(*read.wait().unwrap(), payload(1, 700));
+        }
+        tier.wait_for_files(&["seg-1.dat"]);
+        for read in &mut refused {
+            let error = answer(read).expect("it is answered").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+        let stats = tier.store.stats();
+        assert_eq!((stats.reads_in_flight, stats.reads_refused), (0, 1101));
+    }
+
+    /// What a read may take at once is counted by the length of its record.
+    #[test]
+    fn a_read_allocates_no_more_than_is_counted_for_it() {
+        use crate::memory_use::peak_during;
+        let fake = Fake::new(Options {
+            segment_len: 1 << 20,
+            batch_len: 1 << 20,
+            ..SMALL
+        });
+        let ids = [0, 1000, 500_000].map(|len| (fake.append(1, len).unwrap(), len));
+        for written in [false, true] {
+            if written {
+                fake.take_batch().write().unwrap();
+            }
+            for (id, len) in ids {
+                let pinned = fake.pin(id, 1, len);
+                let (buf, peak) = peak_during(|| read(&pinned).unwrap());
+                assert_eq!(*buf, payload(1, len));
+                // `None` on a thread with no counter of its own.
+                if let Some(peak) = peak {
+                    let counted = pinned.record_len().unwrap() as isize;
+                    let boxed = size_of::<Payload>() as isize;
+                    assert!((counted..=counted + boxed).contains(&peak), "{peak}");
+                }
+            }
+        }
+    }
+
+    /// A snapshot holds one for each key on disk, for as long as it takes.
+    #[test]
+    fn a_pin_takes_no_more_than_its_size() {
+        use crate::memory_use::peak_during;
+        assert!(size_of::<Pinned>() <= 32);
+        let tier = Tier::new(SMALL);
+        let ids = [1, 2, 3].map(|key| (tier.append(key, 700).unwrap(), key));
+        let mut pins = Vec::with_capacity(3000);
+        let (_, peak) = peak_during(|| {
+            for _ in 0..1000 {
+                pins.extend(ids.map(|(id, key)| tier.store.pin(id, expect(key, 700))));
+            }
+        });
+        assert_eq!(peak.unwrap_or(0), 0);
+        assert_eq!(tier.store.stats().reads_in_flight, 0);
+        for (id, _) in ids {
+            tier.store.release(id, 700);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(tier.files().len(), 3);
+        drop(pins);
+        tier.wait_for_files(&["seg-2.dat"]);
+    }
+
+    #[test]
+    fn a_damaged_record_harms_no_other_read() {
+        let tier = Tier::new(SMALL);
+        let ids = [1, 2, 3].map(|key| (key, tier.append(key, 100).unwrap()));
+        tier.store.durable(&ids.map(|(_, id)| id)).wait().unwrap();
+        let file = File::options()
+            .write(true)
+            .open(tier.path.path().join("seg-0.dat"))
+            .unwrap();
+        let (_, second) = tier.store.records.hold(ids[1].1).unwrap();
+        file.write_all_at(b"damage", u64::from(second) + 60)
+            .unwrap();
+        let reads = ids.map(|(key, id)| {
+            let pinned = tier.store.pin(id, expect(key, 100));
+            (key, tier.store.read(pinned, now() + Duration::from_secs(5)))
+        });
+        for (key, read) in reads {
+            match key {
+                2 => assert_eq!(kind(read.wait()), InvalidData),
+                _ => assert_eq!(*read.wait().unwrap(), payload(key, 100)),
+            }
+        }
+        assert_eq!(tier.store.stats().reads_in_flight, 0);
+    }
+
+    /// A snapshot pins every record, and reads 32 at a time with a minute to
+    /// be admitted. Meanwhile the records are released, their ids name others,
+    /// and commands and a sweep of 64 values read beside it.
+    #[test]
+    fn a_snapshot_reads_what_it_pinned_beside_commands() {
+        const RECORDS: u64 = 300;
+        let limits = ReadLimits {
+            threads: 6,
+            admitted: 4,
+            bytes: 4096,
+            ..SMALL.reads
+        };
+        let tier = Tier::new(Options {
+            segment_len: 4096,
+            reads: limits,
+            ..SMALL
+        });
+        let len = |key: u64| (key * 37 % 900) as u32;
+        let ids: Vec<_> = (0..RECORDS)
+            .map(|key| tier.append(key, len(key)).unwrap())
+            .collect();
+        let mut pins: Vec<_> = (0..)
+            .zip(&ids)
+            .map(|(key, &id)| (key, tier.store.pin(id, expect(key, len(key)))))
+            .collect();
+        for (key, &id) in (0..).zip(&ids) {
+            tier.store.release(id, len(key));
+        }
+        let held = tier.files();
+        let done = AtomicBool::new(false);
+        let (reused, most) = (AtomicUsize::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Relaxed) {
+                    most.fetch_max(tier.store.stats().reads_in_flight, Relaxed);
+                }
+            });
+            let others = [(1, 100), (1, 100), (1, 100), (64, 4)].map(|(together, rounds)| {
+                let (tier, ids, reused) = (&tier, &ids, &reused);
+                scope.spawn(move || {
+                    for round in 0..rounds {
+                        let kept: Vec<_> = (0..together)
+                            .map(|n| (RECORDS + round * together + n, 200))
+                            .map(|(key, len)| (tier.append(key, len).unwrap(), key, len))
+                            .collect();
+                        let reads = kept.iter().map(|&(id, key, len)| {
+                            let pinned = tier.store.pin(id, expect(key, len));
+                            tier.store.read(pinned, now() + Duration::from_secs(5))
+                        });
+                        let reads: Vec<_> = reads.collect();
+                        for (read, (id, key, len)) in reads.into_iter().zip(kept) {
+                            tier.store.release(id, len);
+                            assert_eq!(*read.wait().unwrap(), payload(key, len));
+                            reused.fetch_add(ids.contains(&id).into(), Relaxed);
+                        }
+                    }
+                })
+            });
+            // A failed check ends the thread that looks on as well.
+            struct Done<'a>(&'a AtomicBool);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Relaxed);
+                }
+            }
+            let _done = Done(&done);
+            assert!(held.iter().all(|file| tier.files().contains(file)));
+            while !pins.is_empty() {
+                let some = pins.split_off(pins.len().saturating_sub(32));
+                let reads = some.into_iter().map(|(key, pinned)| {
+                    let read = tier.store.read(pinned, now() + Duration::from_secs(60));
+                    (key, read)
+                });
+                for (key, read) in reads.collect::<Vec<_>>() {
+                    assert_eq!(*read.wait().unwrap(), payload(key, len(key)));
+                }
+            }
+            for other in others {
+                other.join().unwrap();
+            }
+        });
+        assert_ne!(
+            reused.into_inner(),
+            0,
+            "else this shows less than it should"
+        );
+        assert!((1..=4).contains(&most.into_inner()));
+        let stats = tier.store.stats();
+        assert_eq!((stats.records, stats.reads_in_flight), (0, 0));
+        tier.store.records.use_segment(None);
+        tier.wait_for_files(&[]);
+    }
+
+    #[test]
+    fn every_read_is_answered_when_the_store_stops() {
+        let reads = ReadLimits {
+            threads: 1,
+            admitted: 1,
+            ..SMALL.reads
+        };
+        let Tier { path: _path, store } = Tier::new(Options { reads, ..SMALL });
+        let id = store.append(record(1, &payload(1, 700))).unwrap();
+        let mut asked: Vec<_> = (0..500)
+            .map(|_| store.pin(id, expect(1, 700)))
+            .map(|pinned| store.read(pinned, now() + Duration::from_secs(60)))
+            .collect();
+        drop(store);
+        for asked in &mut asked {
+            match answer(asked).expect("it is answered") {
+                Ok(read) => assert_eq!(*read, payload(1, 700)),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
+            }
+        }
+    }
+
+    #[test]
     fn a_release_allocates_nothing() {
         use crate::memory_use::peak_during;
         let tier = Tier::new(SMALL);
@@ -1875,10 +2256,11 @@ mod tests {
 ///
 /// `RUSTFLAGS="--cfg kividb_loom" cargo test --release --lib tier::disk`
 #[cfg(all(test, kividb_loom))]
-mod loom_tests {
+pub(super) mod loom_tests {
     use super::*;
     use loom::thread;
     use std::pin::Pin;
+    use std::sync::atomic::AtomicU64;
     use std::task::{Context, Poll, Wake, Waker};
 
     const LEN: u32 = 32;
@@ -1901,7 +2283,7 @@ mod loom_tests {
             segment_len: 64 * (records + 1),
             batch_len: 64,
             align: 64,
-            most_disk_bytes: 2 * 64 * u64::from(records + 1),
+            ..Options::new(2 * 64 * u64::from(records + 1))
         };
         let mut model = loom::model::Builder::new();
         model.preemption_bound = preemptions;
@@ -2044,7 +2426,7 @@ mod loom_tests {
     }
 
     /// Waits as the engine does. Loom finds it when nothing comes.
-    fn wait(mut completion: Completion<()>) -> io::Result<()> {
+    pub fn wait<T>(mut completion: Completion<T>) -> io::Result<T> {
         struct Unpark(thread::Thread);
         impl Wake for Unpark {
             fn wake(self: std::sync::Arc<Self>) {
