@@ -22,7 +22,7 @@ for example:
 
 ```
 HTTP/1.1 302 Found
-Location: https://github.com/kividbio/kividb/releases/tag/v1.3.1
+Location: https://github.com/kividbio/kividb/releases/tag/v1.3.2
 ```
 
 KiviDB reads the tag from the `Location` header and does not follow the
@@ -46,7 +46,7 @@ Only when the newest release is newer than the running build:
 ```
   +--------------------------------------------------------------------------+
   | A new KiviDB release is available: 1.3.1 (you are running 1.3.0).        |
-  | Download it from https://github.com/kividbio/kividb/releases/tag/v1.3.1 |
+  | Download it from https://github.com/kividbio/kividb/releases/tag/v1.3.2 |
   +--------------------------------------------------------------------------+
 ```
 
