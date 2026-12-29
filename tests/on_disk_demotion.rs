@@ -935,3 +935,64 @@ fn collections_go_under_writers() {
         });
     }
 }
+
+/// The least used keys are too small to go: those that can are found past them.
+#[test]
+fn small_collections_are_passed_over() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for i in 0..3000 {
+            conn.send(&format!("SADD small{i} v"));
+        }
+        for _ in 0..3000 {
+            assert_eq!(conn.read(), "1");
+        }
+        // Used later, by a clock of seconds.
+        std::thread::sleep(Duration::from_millis(2100));
+        for i in 0..20 {
+            assert_eq!(conn.cmd(&format!("SET big{i} {}", value(i))), "OK");
+        }
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        let began = Instant::now();
+        wait_until("the large ones to go", || {
+            number(&mut conn, "DEBUG TIER DEMOTED") == 20
+        });
+        assert!(began.elapsed() < Duration::from_secs(8), "{io}");
+        assert_eq!(number(&mut conn, "SCARD small7"), 1);
+    }
+}
+
+/// When a consumer was last handed an entry is as it was, once its stream has
+/// been to disk.
+#[test]
+fn a_stream_keeps_when_its_consumers_were_active() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        for i in 1..=20 {
+            conn.cmd(&format!("XADD s {i}-1 field value-{i}"));
+        }
+        assert_eq!(conn.cmd("XGROUP CREATE s g 0"), "OK");
+        conn.cmd("XREADGROUP GROUP g reads COUNT 3 STREAMS s >");
+        conn.cmd("XGROUP CREATECONSUMER s g idle");
+        let inactive = |conn: &mut Conn| {
+            let all = conn.cmd("XINFO CONSUMERS s g");
+            let mut times: Vec<i64> = all
+                .split("inactive ")
+                .skip(1)
+                .map(|rest| rest.split([' ', ']']).next().unwrap().parse().unwrap())
+                .collect();
+            times.sort();
+            times
+        };
+        let before = inactive(&mut conn);
+        assert!(before[0] == -1 && before[1] >= 0, "{io}: {before:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(conn.cmd("DEBUG TIER DEMOTE s"), "1");
+        let after = inactive(&mut conn);
+        assert!(after[0] == -1 && after[1] >= 300, "{io}: {after:?}");
+        assert_eq!(conn.cmd("DEBUG TIER PROMOTED"), "1", "{io}");
+    }
+}

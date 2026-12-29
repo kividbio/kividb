@@ -263,13 +263,14 @@ fn run(store: &Store) {
     // to do with one: they end first.
     drop(crate::command_gate::enter_alone());
     let mut falling = Falling::new();
+    let mut passed = Passed::new();
     loop {
         // Before the mark is read, for `busy`.
         BUSY.store(true, Ordering::SeqCst);
         let mut went = None;
         if crate::memory_use::counted() > mark() {
             // A panic is one batch's: its values are in memory still.
-            let round = std::panic::AssertUnwindSafe(|| round(store));
+            let round = std::panic::AssertUnwindSafe(|| round(store, &mut passed));
             went = Some(std::panic::catch_unwind(round).unwrap_or_default());
         }
         falling.note(went);
@@ -335,16 +336,54 @@ struct Round {
     went: usize,
 }
 
+/// Values that were picked and cannot go: too small, or too long for the store.
+/// Only their serialization tells, for a collection. Being the least used, they
+/// would be picked each time, before those that can.
+struct Passed {
+    ids: std::collections::HashSet<usize>,
+    since: Instant,
+}
+
+/// For how long they are passed over: they may have grown, and an entry made
+/// since may be where one was.
+const PASSED: Duration = Duration::from_secs(10);
+/// How many batches of nothing else a round goes through.
+const PICKS: usize = 64;
+
+impl Passed {
+    fn new() -> Self {
+        Passed {
+            ids: Default::default(),
+            since: Instant::now(),
+        }
+    }
+}
+
 /// One batch to disk.
-fn round(store: &Store) -> Round {
+fn round(store: &Store, passed: &mut Passed) -> Round {
+    if passed.since.elapsed() > PASSED {
+        *passed = Passed::new();
+    }
+    for _ in 0..PICKS {
+        let before = passed.ids.len();
+        let round = batch(store, passed);
+        if round.tried != 0 || passed.ids.len() == before {
+            return round;
+        }
+    }
+    Round::default()
+}
+
+fn batch(store: &Store, passed: &mut Passed) -> Round {
     let Some(tier) = crate::tier::store() else {
         return Round::default();
     };
+    let fits = |entry: &EntryView<'_>| can_go(entry) && !passed.ids.contains(&entry.id());
     let mut written: Vec<(usize, EntryRef, Written)> = Vec::new();
     let mut bytes = 0;
     let (mut tried, mut went) = (0, 0);
     let mut watched = std::collections::HashSet::new();
-    for (db, held) in crate::eviction::coldest(store, BATCH, can_go) {
+    for (db, held) in crate::eviction::coldest(store, BATCH, fits) {
         if let Some(clean) = clean::take(held.id()) {
             tried += 1;
             went += back(store, db, held, clean) as usize;
@@ -370,6 +409,7 @@ fn round(store: &Store) -> Round {
         };
         drop(value);
         if payload.len() < MIN_SIZE {
+            passed.ids.insert(held.id());
             continue;
         }
         let identity = identity_of(db);
@@ -382,7 +422,10 @@ fn round(store: &Store) -> Round {
         let extent = match tier.append(record) {
             Ok(extent) => extent,
             // Too long: it stays, and the others go.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                passed.ids.insert(held.id());
+                continue;
+            }
             // Full: the records of values in memory make room.
             Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
                 clean::shed(BATCH);
