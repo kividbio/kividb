@@ -300,7 +300,7 @@ How each context behaves today (§1.3, §1.4), what the engine design does with 
 | --- | --- | --- | --- |
 | Client command, io_uring worker | Can wait on its connection; deferred offload available | Parked, promoted, run again | `read`, completed on the module's threads or the worker's ring (Pending, design §6.2) |
 | Client command, Tokio (including TLS) | Can wait; deferred re-runs not available | Parked, promoted, run again | `read` through the positional backend |
-| Lua scripts and functions | Cannot wait. Many take the command gate alone. Keys may be found at run time | Declared keys promoted first and pinned. Undeclared keys read in place, bounded by `tier-read-timeout` and counted, or refused with `tier-undeclared-key-reads no` | `read` before the script; `read_now` for undeclared keys |
+| Lua scripts and functions | Cannot wait. Many take the command gate alone. Keys may be found at run time | Declared keys promoted first and pinned. Undeclared keys read in place, admitted within `tier-read-timeout` and counted, or refused with `tier-undeclared-key-reads no` | `read` before the script; `read_now` for undeclared keys |
 | MULTI/EXEC | Cannot wait. Takes the command gate alone, and holds the write gate for the whole transaction | Keys promoted first and pinned. `RENAME`, `RENAMENX` and `MOVE` leave their source on disk (key-spec flag) unless a later command names the destination; a value still met on disk is read in place, bounded and counted | `read` before `EXEC`; `read_now` for values still met |
 | Multi-key writes (RENAME, COPY, BITOP and others; not MSET/MSETNX) | Take the command gate alone | `RENAME`, `RENAMENX` and `MOVE`: entry changes only, no I/O. `COPY` and the rest promote first, like any command that wants a value | Nothing for entry changes; `read` for promotions |
 | Replica application | Cannot wait; same gate rules as clients | Promotes in place. A write that replaces a value does not read | `read_now` |
@@ -329,6 +329,7 @@ The guarantees are in design §6.4. This section gives each resource and each ca
 | State | Cancellation behaviour |
 | --- | --- |
 | Waiting for admission | Holds its pin and nothing else. At its deadline it fails with `WouldBlock` and drops the pin |
+| Refused, since too many wait already | Never waits. It drops its pin and fails with `WouldBlock` before the call returns, and is counted (design §6.3) |
 | Admitted, not submitted | Marked skipped. The backend dequeues it without submitting, which makes it terminal, and releases its resources then. No disk reservation if none was made yet |
 | Submitted | Abandon delivery only. Every resource stays with the operation until it is terminal |
 | Completed, not delivered | The single owner discards the result and returns resources. No double completion |
@@ -517,7 +518,7 @@ A file with several holders is shown under the first in that list (Proposed). Th
 
 **Spill files.** They are the engine's, in its data directory: 12 bytes a key on disk for every capture. They are not counted against `maxdisk`, which bounds the tier directory (Accepted). Their memory is bounded by the spill writer's queue, and a spill write that fails, a full disk included, fails the capture.
 
-**Memory (Accepted).** Everything the module allocates is counted by the global allocator and so against `maxmemory`. `INFO` shows the extent table's size. The table has no cap of its own: it grows only in `append`, which can refuse. Batches and read buffers are counted, and nothing refuses them. There is at most one open batch, and one closed batch for each append that is writing one and for the thread that syncs; a batch is as long as the batch size, or as its one record when that is longer. `read_now` has one buffer of a record's length for each call; step 2's pool bounds the others (design §6.3).
+**Memory (Accepted).** Everything the module allocates is counted by the global allocator and so against `maxmemory`. `INFO` shows the extent table's size. The table has no cap of its own: it grows only in `append`, which can refuse. Batches and read buffers are counted, and nothing refuses them. There is at most one open batch, and one closed batch for each append that is writing one and for the thread that syncs; a batch is as long as the batch size, or as its one record when that is longer. A read has one buffer of its record's length once a thread reads it, `read_now` included, and the bytes admitted at once bound them until the reads are answered. The pool of design §6.3 is not there yet.
 
 ## 9. Correctness invariants and test matrix
 

@@ -247,8 +247,8 @@ A promotion is a disk read, and no worker thread waits for one.
   that a transaction still meets, through `SORT ... BY` for one, is read
   in place, as for an undeclared key of a script, below.
 - **A script that reaches an undeclared key on disk.** It holds the gate
-  alone and has no connection to park. The read is done in place, bounded
-  by `tier-read-timeout`, and counted (`tier_reads_in_script` in `INFO`);
+  alone and has no connection to park. The read is done in place, admitted
+  within `tier-read-timeout`, and counted (`tier_reads_in_script` in `INFO`);
   the documentation says to declare keys. A new setting,
   `tier-undeclared-key-reads no`, makes such a script fail with an error
   instead.
@@ -833,7 +833,7 @@ What the module guarantees:
   that end, not by the file's length: a reused file is longer.
 - **Bounded memory and bounded queues.** Buffers come from a fixed pool;
   `read` past the queue's depth waits until `deadline` and then fails with
-  `WouldBlock`.
+  `WouldBlock`. When too many wait already, it fails so at once.
 - **Segment compaction aims at `tier-compaction-target`** (default 2x live
   bytes) for the files only the tier links (at the bound it also takes
   those a snapshot links: [Reclaiming at the bound](#reclaiming-at-the-bound)), paced to

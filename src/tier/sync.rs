@@ -1,18 +1,19 @@
 //! The locks and atomics of the disk store, or Loom's in its model tests.
 
 #[cfg(not(all(test, kividb_loom)))]
-pub use parking_lot::{Mutex, RwLock};
+pub use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 #[cfg(not(all(test, kividb_loom)))]
 pub use std::sync::{Arc, atomic::AtomicU64, mpsc};
 
 #[cfg(all(test, kividb_loom))]
-pub use loom::sync::{Arc, atomic::AtomicU64, mpsc};
+pub use loom::sync::{Arc, Condvar, MutexGuard, atomic::AtomicU64, mpsc};
 #[cfg(all(test, kividb_loom))]
 pub use model::{Mutex, RwLock};
 
 use std::cell::Cell;
 use std::fs::File;
 use std::io;
+use std::time::Instant;
 
 /// Loom's locks, called as `parking_lot`'s are.
 #[cfg(all(test, kividb_loom))]
@@ -49,6 +50,29 @@ mod model {
     }
 }
 
+/// Waits to be notified, and no longer than `until`. Loom knows no time: in
+/// its models only a notification ends the wait.
+pub fn wait_until<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    until: Option<Instant>,
+) -> MutexGuard<'a, T> {
+    #[cfg(all(test, kividb_loom))]
+    return {
+        let _ = until;
+        condvar.wait(guard).unwrap()
+    };
+    #[cfg(not(all(test, kividb_loom)))]
+    {
+        let mut guard = guard;
+        match until {
+            Some(until) => drop(condvar.wait_until(&mut guard, until)),
+            None => condvar.wait(&mut guard),
+        }
+        guard
+    }
+}
+
 /// The locks of the disk store that are not held during I/O, in the only
 /// order a thread takes them. The engine's shard lock comes before them all,
 /// but for `Open`, which is not taken with that held.
@@ -64,6 +88,9 @@ pub enum Level {
     Index,
     /// What a segment's state is behind.
     Segment,
+    /// The reads that wait, and those that are admitted. Taken with no other
+    /// held, and none is taken with it.
+    Reads,
 }
 
 #[cfg(not(all(test, kividb_loom)))]
