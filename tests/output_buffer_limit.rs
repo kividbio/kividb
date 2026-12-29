@@ -1563,7 +1563,6 @@ fn a_reply_the_client_turned_off_does_not_count() {
 
 // ── Replicas ──────────────────────────────────────────────────────────────────
 
-#[cfg(target_os = "linux")]
 fn info_number(server: &Server, name: &str) -> u64 {
     server.info_field(name).parse().unwrap()
 }

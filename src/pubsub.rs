@@ -161,8 +161,7 @@ impl Subscriber {
                     return Offer::Overflow;
                 }
                 BackpressurePolicy::Drop => {
-                    let pending = self.pending.fetch_sub(weight, Ordering::Relaxed) - weight;
-                    self.note_pending(pending);
+                    self.no_longer_pending(weight);
                     self.note_dropped();
                     return Offer::Dropped;
                 }
@@ -182,6 +181,18 @@ impl Subscriber {
         match self.queue.send(delivery) {
             Ok(()) => Offer::Queued,
             Err(_) => Offer::Refused,
+        }
+    }
+
+    /// `weight` was taken by the forwarder, or is dropped: under the soft limit
+    /// without it, its seconds begin anew. Whichever of the two comes last sees
+    /// that, so both look.
+    fn no_longer_pending(&self, weight: usize) {
+        let pending = self.pending.fetch_sub(weight, Ordering::Relaxed) - weight;
+        self.note_pending(pending);
+        let soft = self.limits.get(Class::PubSub).soft;
+        if soft == 0 || (pending as u64) < soft {
+            self.over_soft_since.store(0, Ordering::Relaxed);
         }
     }
 
@@ -1011,12 +1022,7 @@ impl Outbox {
                 Err(_) => break,
             }
         }
-        let pending = self.me.pending.fetch_sub(weight, Ordering::Relaxed) - weight;
-        self.me.note_pending(pending);
-        let soft = self.me.limits.get(Class::PubSub).soft;
-        if soft == 0 || (pending as u64) < soft {
-            self.me.over_soft_since.store(0, Ordering::Relaxed);
-        }
+        self.me.no_longer_pending(weight);
         // The reply to a SUBSCRIBE goes first: see `Subscriber::hold`. What
         // was taken above was published before whatever a later SUBSCRIBE
         // brings, so one wait covers the batch.
@@ -1605,6 +1611,35 @@ mod tests {
         assert!(!subs.me.closed.load(Ordering::Relaxed));
         assert_eq!(subs.me.pending.load(Ordering::Relaxed), pending_before_drop);
         assert!(crate::stats::PUBSUB_DROPPED_MESSAGES.load(Ordering::Relaxed) > before_global);
+    }
+
+    /// The forwarder takes the last queued message while another is being dropped:
+    /// it still counts the one dropped, so it is the drop that finds the queue
+    /// empty, and the next message is queued.
+    #[test]
+    fn a_drop_that_empties_the_queue_begins_the_soft_limit_anew() {
+        let mut limits = Limits::default();
+        limits.set(
+            Class::PubSub,
+            crate::output_limits::Limit {
+                hard: 0,
+                soft: 200,
+                soft_seconds: 1,
+            },
+        );
+        let hub = PubSubHub::with_limits_and_backpressure(&limits, BackpressurePolicy::Drop);
+        let (mut subs, _outbox) = subscriber(&hub, 1);
+        subs.handle(&[b"SUBSCRIBE", b"c"], 2);
+        subs.flushed();
+        let me = &subs.me;
+        // One queued, one being offered, and over the limit for long.
+        me.pending.store(500, Ordering::Relaxed);
+        me.over_soft_since.store(100, Ordering::Relaxed);
+        me.no_longer_pending(250);
+        assert_ne!(me.over_soft_since.load(Ordering::Relaxed), 0);
+        me.no_longer_pending(250);
+        assert_eq!(me.over_soft_since.load(Ordering::Relaxed), 0);
+        assert_eq!(hub.publish("c", Arc::from(vec![b'x'; 300])), 1);
     }
 
     #[test]
