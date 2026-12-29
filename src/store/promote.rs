@@ -793,13 +793,28 @@ pub fn open_for_test() -> &'static crate::tier::Store {
 /// it was serialized.
 #[cfg(any(test, debug_assertions))]
 pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<bool> {
+    // A value that was just read back is held for a moment longer than the reply
+    // of the command it was read for, and does not go while it is.
+    let until = Instant::now() + Duration::from_millis(500);
+    loop {
+        match demote_once(store, db, key)? {
+            Some(gone) => return Ok(gone),
+            None if Instant::now() > until => return Ok(false),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// `None` if the key was written meanwhile, or something else holds its value.
+#[cfg(any(test, debug_assertions))]
+fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<bool>> {
     let tier = open_for_test();
     let Some(held) = crate::read_lock!(get_shard(&store[db], key)).get_ref(key) else {
-        return Ok(false);
+        return Ok(Some(false));
     };
     let kind = Kind::of(held.value());
     if held.disk().is_some() || !goes_to_disk(held.value()) {
-        return Ok(false);
+        return Ok(Some(false));
     }
     // Written anew, whatever is kept of it.
     drop(super::clean::take(held.id()));
@@ -827,5 +842,5 @@ pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<
     if done.is_err() {
         tier.release(extent, len);
     }
-    Ok(done.is_ok())
+    Ok(done.is_ok().then_some(true))
 }
