@@ -3413,6 +3413,33 @@ fn read_hash_fields(
     }
 }
 
+/// The fields a write gave, each with the last value it gave it, which is the one
+/// the hash has (`HSET k f 1 f 2`): if it named one more than once, else `None`.
+fn last_of_each(fields: &[(String, Arc<[u8]>)]) -> Option<Vec<(String, Arc<[u8]>)>> {
+    let again = if fields.len() <= 16 {
+        let mut pairs = fields.iter().enumerate();
+        pairs.any(|(n, (name, _))| fields[..n].iter().any(|(before, _)| before == name))
+    } else {
+        let mut seen = ahash::AHashSet::with_capacity(fields.len());
+        fields.iter().any(|(name, _)| !seen.insert(name.as_str()))
+    };
+    if !again {
+        return None;
+    }
+    let mut at: AHashMap<&str, usize> = AHashMap::with_capacity(fields.len());
+    let mut out: Vec<(String, Arc<[u8]>)> = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        match at.get(name.as_str()) {
+            Some(&n) => out[n].1 = Arc::clone(value),
+            None => {
+                at.insert(name, out.len());
+                out.push((name.clone(), Arc::clone(value)));
+            }
+        }
+    }
+    Some(out)
+}
+
 fn maybe_index_in(
     index_store: &IndexStore,
     db_store: Option<&crate::store::Store>,
@@ -3435,6 +3462,7 @@ fn maybe_index_in(
     let key_text = crate::key_bytes::text_of(key);
     let mut full_fields: Option<Vec<(String, Arc<[u8]>)>> = None;
     let mut full_loaded = false;
+    let last = std::cell::OnceCell::new();
 
     for (name, def) in store.iter() {
         if is_alias(name, def)
@@ -3444,6 +3472,10 @@ fn maybe_index_in(
         {
             continue;
         }
+        let fields = last
+            .get_or_init(|| last_of_each(fields))
+            .as_deref()
+            .unwrap_or(fields);
         // Some fields of a document the index has not met: all of them are
         // indexed, not only those written.
         if how == Write::Fields
@@ -3786,14 +3818,12 @@ fn index_fields(
             let Some(live) = def.indexes.get(&f.name) else {
                 continue;
             };
-            let blob = fields
-                .iter()
-                .find(|(n, _)| n == &f.name)
-                .map(|(_, b)| &**b)
-                .filter(|b| data_type.fits(b, dim));
+            let given = fields.iter().find(|(n, _)| n == &f.name);
+            let blob = given.map(|(_, b)| &**b).filter(|b| data_type.fits(b, dim));
             let Some(blob) = blob else {
-                // The document holds no vector there (any more).
-                if whole {
+                // The document holds no vector there (any more): not the field,
+                // or a value of another length, which is none.
+                if whole || given.is_some() {
                     unindex_vector(live, key);
                 }
                 continue;
