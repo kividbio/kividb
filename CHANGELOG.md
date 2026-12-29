@@ -9,6 +9,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`hll-write-format redis-sparse` keeps small HyperLogLogs sparse, as
+  Redis does.** A new value, or a Redis sparse one, stays in Redis's sparse
+  encoding until a write would take it past `hll-sparse-max-bytes` (default
+  3000) or a register past 32, then turns dense for good: for the same
+  commands, the bytes Redis 8.10 writes. `PFMERGE` of sparse values into a
+  sparse or missing destination keeps it sparse the same way; any dense
+  input gives a dense result. A single-key `PFCOUNT` counts a sparse value
+  without expanding it and stores the count in it, on that node only, as
+  for a dense value. A HyperLogLog of 100 elements takes 334 bytes of
+  `used_memory` rather than 12,546 (Redis 8.10.3: 512); writes to sparse
+  values cost more, most for large batches to large values (see
+  [PERFORMANCE.md](docs/PERFORMANCE.md#memory-of-small-hyperloglogs)).
+  The default stays `legacy`, and `legacy` and `redis` write what they
+  wrote: on those, a sparse value from elsewhere keeps its bytes until a
+  `PFADD` changes a register or a `PFMERGE` writes to it, and is then
+  written dense. `hll-sparse-max-bytes`
+  is set per server, in the file, on the command line or with
+  `CONFIG SET`, and written by `CONFIG REWRITE`. The sparse encoding follows
+  Valkey's `hyperloglog.c` (BSD-3-Clause, see NOTICE).
 - **A master without the AOF keeps its replicas on `+CONTINUE` across a
   clean `SHUTDOWN SAVE` (part of #1004).** On a clean `SHUTDOWN SAVE`
   without the AOF, a master records its replication ID and offset beside
@@ -124,6 +143,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Time series are found by their labels after a restart, whenever they were made.**
+  `TS.QUERYINDEX`, `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE` and `TS.QUERYLABELS` find
+  the series of the snapshot beside those made since.
 - **`SHUTDOWN NOW` ends a busy server with the Tokio I/O model** as soon as it has
   saved, with every worker thread serving clients.
 - **A search index holds the last value of a field that one command names more
@@ -173,6 +195,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`hll-sparse-max-bytes` is checked as Redis checks it.** A value Redis refuses
+  (`-1`, `abc`, `1.5`, more than 9223372036854775807) in the config file or
+  on the command line now stops the server at startup, naming the line, and
+  `CONFIG SET` refuses it. Check the value before upgrading.
+
+- **Switch to `hll-write-format redis-sparse` only once every node runs
+  this release.** Releases from 1.2.0 read sparse HyperLogLogs but write one
+  dense when a write changes it, 1.1 cannot read them, and 1.2 and 1.3
+  refuse `redis-sparse`. Upgrade with the setting as it is, replicas first,
+  then switch every node in the order
+  [PERSISTENCE.md](docs/PERSISTENCE.md#hyperloglogs-and-hll-write-format)
+  gives, which keeps a crash in the middle from replaying earlier writes
+  under the new setting. To go back to 1.2 or 1.3, switch every node to
+  `redis` the same way first.
 - **A search across a cluster covers a handover.** A search that runs while a
   master hands its slots to its replica is run again, and counts the documents of
   those slots once. A replica answers searches after a full sync once its indexes

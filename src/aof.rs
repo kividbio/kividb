@@ -5570,6 +5570,9 @@ pub fn recover_local(
         }
     }
 
+    // The commands of a log put their series in the index of labels; a snapshot
+    // does not hold it, so those of the dump are put in here.
+    crate::store::rebuild_ts_label_index(store, ts_index);
     recovery
 }
 
