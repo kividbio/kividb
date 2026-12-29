@@ -175,11 +175,12 @@ pub fn watched_keys(store: &Store, db: usize) -> Vec<crate::store::Key> {
 }
 
 /// The earliest deadline of a hash field or set member of `value`, if it is
-/// a hash or a set with such deadlines.
+/// a hash or a set with such deadlines. Of one on disk, without reading it.
 pub fn earliest_of(value: ValueRef<'_>) -> Option<FieldDeadline> {
     match value {
         ValueRef::HashEx(hash) => hash.read().expiries.values().min().copied(),
         ValueRef::SetEx(set) => set.read().earliest(),
+        ValueRef::OnDisk(disk) => disk.at().due,
         _ => None,
     }
 }
@@ -316,6 +317,14 @@ fn expire_ordered(
     let marks = crate::vector::has_index_of(index_store, db);
     let (fields, next, taken) = {
         let mut map = crate::store::get_shard(db_ref, key).write();
+        // Not due after all, or it could not be read, or went again since: later.
+        if let Some((ValueRef::OnDisk(disk), _)) = map.look(key) {
+            let later = |due| match field_due(due, now) {
+                true => now.saturating_add(1_000),
+                false => due,
+            };
+            return (Expired::default(), disk.at().due.map(later));
+        }
         let hash = match map.get(key) {
             Some(ValueRef::HashEx(hash)) => std::sync::Arc::clone(hash),
             Some(ValueRef::SetEx(set)) => {
@@ -332,6 +341,10 @@ fn expire_ordered(
             .filter(|(_, at)| field_due(**at, now))
             .map(|(field, _)| field.clone())
             .collect();
+        if !fields.is_empty() {
+            // For a copy of it that is going to disk.
+            crate::write_order::writes(key);
+        }
         for field in &fields {
             inner.evict_field(&field[..]);
         }
@@ -424,6 +437,9 @@ fn expire_set_ordered(
         }
         let mut inner = set.write();
         let members = inner.due_members(now);
+        if !members.is_empty() {
+            crate::write_order::writes(key);
+        }
         for member in &members {
             inner.remove(member);
         }
@@ -510,7 +526,20 @@ pub fn sweep(store: &Store, index_store: &IndexStore) {
     }
     let told = target.as_ref().filter(|target| target.observed());
 
-    for (db, key) in due {
+    let mut left = &due[..];
+    // How many of `left` were read back, if they were on disk.
+    let mut there = if crate::store::promote::on() {
+        0
+    } else {
+        due.len()
+    };
+    while !left.is_empty() {
+        if there == 0 {
+            there = bring_back(store, left, now);
+        }
+        let ((db, key), rest) = left.split_first().expect("not empty");
+        (left, there) = (rest, there - 1);
+        let db = *db;
         // In the order a command takes them: the command gate, the write
         // gate, the key's tag, the key's order (see `helpers::expire_batch`).
         let command = crate::command_gate::enter();
@@ -535,26 +564,51 @@ pub fn sweep(store: &Store, index_store: &IndexStore) {
         if crate::expiry::loading() || (ordered.is_some() && crate::pause::expiry_deferred()) {
             continue;
         }
-        let (expired, next) = expire_ordered(store, index_store, db, &key, now, told);
+        let (expired, next) = expire_ordered(store, index_store, db, key, now, told);
         // Nothing found to expire: a reindex all the same, under the order,
         // as the watch is settled below and queries stop trying the hash
         // themselves (see `watched_keys`).
         if expired.fields == 0 {
-            crate::vector::reindex_key(index_store, store, db, &key, crate::vector::Write::Refresh);
+            crate::vector::reindex_key(index_store, store, db, key, crate::vector::Write::Refresh);
         }
         #[cfg(test)]
         crate::test_hooks::at("sweep: watch");
         // Under the order too: an `HPEXPIRE` beside this tracks its field
         // onto the watch, which must not then be dropped.
-        settle_watch(id, db, &key, next, now);
+        settle_watch(id, db, key, next, now);
         drop(unobserved);
         drop(ordered);
         drop(tags);
         drop(gate);
         drop(command);
-        after_expiry(store, db, &key, &expired);
+        after_expiry(store, db, key, &expired);
     }
+    crate::store::promote::forget_met();
 }
+
+/// Have the first of `due` in memory, those of them that are on disk: how many of
+/// `due` that is. One that cannot be read is left for later.
+fn bring_back(store: &Store, due: &[(usize, crate::store::Key)], now: FieldDeadline) -> usize {
+    use crate::store::{demote, promote};
+    // Those before went to where there was no room for them.
+    let until = std::time::Instant::now() + ROOM_WAIT;
+    while demote::makes_room() && !demote::close() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (looked, failed) = promote::read_all_back(store, due, now);
+    for e in failed {
+        crate::log_throttled!(
+            60,
+            crate::loglevel::WARN,
+            "Tiered storage: fields that are due stay for now, their value could not be read: {e}"
+        );
+    }
+    looked
+}
+
+/// How long the sweep waits for memory use to come down before it has more values
+/// read back.
+const ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A replica that waits for its master's `HDEL`s: the watch of each hash in
 /// `due` kept while it has a deadline, looked at again a second from now
@@ -570,8 +624,8 @@ fn settle_on_replica(
         let next = store.get(db).and_then(|db_ref| {
             crate::store::get_shard(db_ref, &key)
                 .read()
-                .get(&key)
-                .and_then(earliest_of)
+                .look(&key)
+                .and_then(|(value, _)| earliest_of(value))
         });
         settle_watch(id, db, &key, next.map(|at| at.max(again)), now);
     }
@@ -598,12 +652,23 @@ pub fn expire_fields_due_before(store: &Store, index_store: &IndexStore, before:
                     ValueRef::SetEx(set) if set.read().has_due(cutoff) => {
                         Some(crate::store::Key::new(key))
                     }
+                    ValueRef::OnDisk(disk)
+                        if disk.at().due.is_some_and(|due| field_due(due, cutoff)) =>
+                    {
+                        Some(crate::store::Key::new(key))
+                    }
                     _ => None,
                 })
                 .collect();
             for key in keys {
                 let _command = crate::command_gate::enter();
                 let _order = crate::write_order::lock_keys(db, std::iter::once(key.as_bytes()));
+                if crate::store::promote::on()
+                    && let Err(e) = crate::store::promote::read_back(db_ref, db, &key)
+                {
+                    crate::log_warn!("Tiered storage: fields that are due stay: {e}");
+                    continue;
+                }
                 let (expired, _) = expire_ordered(store, index_store, db, &key, cutoff, None);
                 removed += expired.fields;
                 drop(_order);

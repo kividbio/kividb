@@ -8102,6 +8102,8 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
         KiviDBValue::Set(set) => set.read().table().map(|table| table.seed()),
         KiviDBValue::SortedSet(set) => set.read().table().map(|table| table.seed()),
         KiviDBValue::Hash(hash) => hash.read().table().map(|table| table.seed()),
+        KiviDBValue::SetEx(set) => set.read().members.table().map(|table| table.seed()),
+        KiviDBValue::HashEx(hash) => hash.read().fields.table().map(|table| table.seed()),
         _ => None,
     };
     if let Some(seed) = seed {
@@ -8145,8 +8147,10 @@ fn write_active(w: &mut impl Write, stream: &StreamInner) -> io::Result<()> {
     Ok(())
 }
 
-/// The value [`record_of`] wrote.
+/// The value [`record_of`] wrote. A field or a member whose deadline has passed
+/// since is there still: its removal is `field_expiry`'s, which says it went.
 pub fn value_of_record(record: &[u8]) -> Option<KiviDBValue> {
+    let _kept = crate::expiry::hold_of(false, true);
     if let Some(rest) = record.strip_prefix(&[RECORD_WITH_SEED]) {
         let (seed, rest) = rest.split_first_chunk::<32>()?;
         let part = |i: usize| u64::from_le_bytes(seed[i * 8..][..8].try_into().unwrap());

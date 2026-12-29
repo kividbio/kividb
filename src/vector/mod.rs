@@ -1889,7 +1889,9 @@ pub fn walk_documents(
 /// Whether an index on `on` holds values of this kind.
 fn holds(on: &IndexOn, kind: crate::store::Kind) -> bool {
     match on {
-        IndexOn::Hash => kind == crate::store::Kind::Hash,
+        IndexOn::Hash => {
+            matches!(kind, crate::store::Kind::Hash | crate::store::Kind::HashEx)
+        }
         IndexOn::Json => kind == crate::store::Kind::Json,
     }
 }
@@ -1906,7 +1908,7 @@ pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), S
     }
     // First: what goes to disk meanwhile is counted twice, not left out.
     let used = crate::memory_use::counted();
-    let mut records = 0;
+    let mut needed = 0;
     for (n, (db, _)) in indexes.iter().enumerate() {
         let same = |other: &crate::store::Db| std::ptr::eq(other, *db);
         // Each database once, for all its indexes: a document two of them cover
@@ -1922,15 +1924,17 @@ pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), S
                     let at = disk.at();
                     let covers = |def: &&IndexDef| holds(&def.on, at.kind) && def.covers(key);
                     if its.iter().any(covers) {
-                        records += at.len as usize;
+                        // A hash takes about half as much again as its record.
+                        needed += match at.kind {
+                            crate::store::Kind::Json => at.in_memory as usize,
+                            _ => at.len as usize / 2 * 3,
+                        };
                     }
                 }
             }
         }
     }
-    // In memory a document takes about half as much again.
-    let needed = records + records / 2;
-    if records == 0 || used.saturating_add(needed) <= limit {
+    if needed == 0 || used.saturating_add(needed) <= limit {
         return Ok(());
     }
     Err(format!(
