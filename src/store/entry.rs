@@ -33,7 +33,9 @@
 //! (u32) if that is 65,535 or more, which the header's u16 then says, and,
 //! with OTHERS_RECORD, the key hash (u64) and database (u16) the record was
 //! written for, when that is not this key (it was renamed or moved since).
-//! The form says the value's type and encoding, so that neither needs a read.
+//! Of a hash or a set with deadlines of its own, the first of them (u64, 0 for
+//! none) comes last; of a JSON document, what it takes in memory (u32). The form
+//! says the value's type and encoding, so that neither needs a read.
 //!
 //! **Time to live.** A key that has one keeps it in its entry: the time it
 //! expires at, in milliseconds since the Unix epoch, and where the entry is
@@ -195,8 +197,9 @@ const LONG_RECORD: u16 = u16::MAX;
 const RECORD_OF: usize = 8 + 2;
 
 #[inline]
-fn on_disk_size(klen: usize, long: bool, others: bool, ttl: bool) -> usize {
-    key_at(klen, ttl) + klen + 4 + 4 * long as usize + RECORD_OF * others as usize
+fn on_disk_size(klen: usize, long: bool, others: bool, kind: Kind, ttl: bool) -> usize {
+    let after = 4 + 4 * long as usize + RECORD_OF * others as usize + kind.own_bytes();
+    key_at(klen, ttl) + klen + after
 }
 
 /// Whether a string of `vlen` bytes under a key of `klen` is kept inline.
@@ -310,7 +313,7 @@ impl Entry {
         let klen = key.len();
         let ttl = expires.is_some();
         let long = at.len >= LONG_RECORD as u32;
-        let size = on_disk_size(klen, long, at.record_of.is_some(), ttl);
+        let size = on_disk_size(klen, long, at.record_of.is_some(), at.kind, ttl);
         let vlen = at.len.min(LONG_RECORD as u32) as usize;
         let block = Self::begin(key, size, ON_DISK + at.kind as u32, vlen, expires);
         // SAFETY: the block has room for all of it after the key, and
@@ -326,8 +329,14 @@ impl Entry {
             if let Some((hash, db)) = at.record_of {
                 to.cast::<u64>().write_unaligned(hash);
                 to.add(8).cast::<u16>().write_unaligned(db);
+                to = to.add(RECORD_OF);
                 let flags = std::ptr::addr_of_mut!((*block.as_ptr()).flags);
                 flags.write(flags.read() | OTHERS_RECORD);
+            }
+            if at.kind.has_deadlines() {
+                to.cast::<u64>().write_unaligned(at.due.unwrap_or(0));
+            } else if at.kind == Kind::Json {
+                to.cast::<u32>().write_unaligned(at.in_memory);
             }
         }
         Entry(block)
@@ -360,16 +369,29 @@ impl Entry {
                 header.vlen as u32
             };
             let record_of = (header.flags & OTHERS_RECORD != 0).then(|| {
-                (
+                let of = (
                     from.cast::<u64>().read_unaligned(),
                     from.add(8).cast::<u16>().read_unaligned(),
-                )
+                );
+                from = from.add(RECORD_OF);
+                of
             });
+            let kind = Kind::ALL[(form - ON_DISK) as usize];
+            let due = kind
+                .has_deadlines()
+                .then(|| from.cast::<u64>().read_unaligned())
+                .filter(|due| *due != 0);
+            let in_memory = match kind {
+                Kind::Json => from.cast::<u32>().read_unaligned(),
+                _ => 0,
+            };
             OnDisk {
                 extent,
-                kind: Kind::ALL[(form - ON_DISK) as usize],
+                kind,
                 len,
                 record_of,
+                due,
+                in_memory,
             }
         }
     }
@@ -913,7 +935,8 @@ impl Entry {
         } else {
             let header = self.header();
             let others = header.flags & OTHERS_RECORD != 0;
-            on_disk_size(klen, header.vlen == LONG_RECORD, others, ttl)
+            let kind = Kind::ALL[(self.form() - ON_DISK) as usize];
+            on_disk_size(klen, header.vlen == LONG_RECORD, others, kind, ttl)
         }
     }
 
@@ -1609,6 +1632,9 @@ mod tests {
                                 kind,
                                 len,
                                 record_of,
+                                // With a time to live and without.
+                                due: ttl.filter(|_| kind.has_deadlines()),
+                                in_memory: if kind == Kind::Json { 0x89ab_cdef } else { 0 },
                             };
                             let entry = Entry::on_disk(&key, at, ttl);
                             let size = 12
@@ -1617,7 +1643,12 @@ mod tests {
                                 + klen
                                 + 4
                                 + if len > 65_534 { 4 } else { 0 }
-                                + if record_of.is_some() { 10 } else { 0 };
+                                + if record_of.is_some() { 10 } else { 0 }
+                                + match kind {
+                                    Kind::HashEx | Kind::SetEx => 8,
+                                    Kind::Json => 4,
+                                    _ => 0,
+                                };
                             assert_eq!(entry.size(), size);
                             assert_eq!(entry.key(), key);
                             assert_eq!(entry.expires(), ttl);

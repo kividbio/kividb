@@ -1963,7 +1963,7 @@ pub(crate) fn field_hidden(
     let value = crate::store::get_shard(db, &*key)
         .read()
         .get(&*key)
-        .map(ValueRef::to_value);
+        .and_then(ValueRef::in_memory);
     let Some(KiviDBValue::HashEx(hash)) = value else {
         return false;
     };
@@ -1992,7 +1992,8 @@ pub(crate) fn with_doc<R>(
         if expires.is_some_and(crate::commands::helpers::is_past) {
             return None;
         }
-        value.to_value()
+        // On disk, for an index whose walk has not come to it: it has not met it.
+        value.in_memory()?
     };
     match (&def.on, &value) {
         (IndexOn::Hash, KiviDBValue::Hash(hash)) => Some(f(&hash.read(), None)),
@@ -4080,7 +4081,7 @@ mod tests {
         // Now the sweep, with the query holding the postings.
         let (s, i) = (Arc::clone(&store), Arc::clone(&index_store));
         crate::test_hooks::set("plan: postings read", move || {
-            crate::field_expiry::sweep(&s, &i)
+            crate::field_expiry::sweep(&s, &i);
         });
         let plan = plan_in(
             &store,

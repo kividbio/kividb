@@ -1126,16 +1126,24 @@ async fn run_replication_session(
                 .saturating_sub(uptime.saturating_add(1).saturating_mul(1000));
             let store = Arc::clone(store);
             let index_store = Arc::clone(index_store);
-            let removed = crate::cpus::spawn_blocking(move || {
+            let (removed, all) = crate::cpus::spawn_blocking(move || {
                 crate::field_expiry::expire_fields_due_before(&store, &index_store, before)
             })
             .await
-            .unwrap_or(0);
+            .unwrap_or((0, false));
             if removed > 0 {
                 log_info!(
                     "Replication: Removed {removed} hash fields whose deadline passed before \
                      the master started, which no master would have sent the deletion of"
                 );
+            }
+            // Not a write of the stream before all of them are gone: one of such a
+            // field would find it there, and its master's did not. Again when the
+            // link is, from where it was.
+            if !all {
+                return Err(SessionError::Link(
+                    "fields past their deadline could not be read from disk to be removed".into(),
+                ));
             }
             repl_state
                 .field_expiry_sweep_owed

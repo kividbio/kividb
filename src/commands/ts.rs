@@ -572,7 +572,12 @@ pub(super) fn keys_matching_filters(
             for shard in db.iter() {
                 let map = read_lock!(shard);
                 for (k, v) in map.iter() {
-                    if matches!(v, ValueRef::TimeSeries(_)) {
+                    let series = match v {
+                        ValueRef::TimeSeries(_) => true,
+                        ValueRef::OnDisk(disk) => disk.at().kind == store::Kind::TimeSeries,
+                        _ => false,
+                    };
+                    if series {
                         all.push(crate::key_bytes::text_of(k).into_owned());
                     }
                 }

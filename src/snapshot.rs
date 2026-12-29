@@ -7194,6 +7194,7 @@ struct FrozenPart {
     encoded: EncodedPart,
     sketches: Vec<(Key, crate::sketch::Sketch)>,
     timed: Vec<(Key, u64)>,
+    on_disk: Vec<store::promote::Captured>,
     counted: crate::memory_use::NotCounted,
     series_links: SeriesLinks,
 }
@@ -7204,10 +7205,12 @@ fn part_bytes(
     strings: &Vec<store::EntryRef>,
     sketches: &Vec<(Key, crate::sketch::Sketch)>,
     timed: &Vec<(Key, u64)>,
+    on_disk: &Vec<store::promote::Captured>,
 ) -> usize {
     strings.capacity() * std::mem::size_of::<store::EntryRef>()
         + sketches.capacity() * std::mem::size_of::<(Key, crate::sketch::Sketch)>()
         + timed.capacity() * std::mem::size_of::<(Key, u64)>()
+        + on_disk.capacity() * std::mem::size_of::<store::promote::Captured>()
 }
 
 #[derive(Default)]
@@ -7225,6 +7228,9 @@ struct FrozenDb {
     /// The non-string keys with a time to live, and when it ends (Unix
     /// milliseconds), likewise.
     timed: Vec<Vec<(Key, u64)>>,
+    /// The keys whose values are on disk, whatever their types, likewise: read
+    /// and written once writes go on again.
+    on_disk: Vec<Vec<store::promote::Captured>>,
 }
 
 /// Capture the dataset. The caller is expected to hold the write gate
@@ -7346,7 +7352,7 @@ fn freeze_with_threads(
     let failed = std::sync::atomic::AtomicBool::new(false);
     // Read with writes held, before any series is captured.
     let mut series_links = SeriesLinks::for_image();
-    for db in store.iter() {
+    for (at, db) in store.iter().enumerate() {
         let shards: Vec<_> = db.iter().collect();
         let keys: usize = shards.iter().map(|shard| read_lock!(shard).len()).sum();
         // Only a cut makes this count stable. Keep the database (and its
@@ -7380,6 +7386,7 @@ fn freeze_with_threads(
                     scope.spawn_released(move || {
                         let started = std::time::Instant::now();
                         let captured = capture_slot(
+                            at,
                             run,
                             out,
                             failed,
@@ -7428,6 +7435,7 @@ fn freeze_with_threads(
             frozen.encoded.push(part.encoded);
             frozen.sketches.push(part.sketches);
             frozen.timed.push(part.timed);
+            frozen.on_disk.push(part.on_disk);
         }
         if let Some(spill) = spill
             && !pending.is_empty()
@@ -7530,6 +7538,7 @@ impl ShardShare {
 /// A slot leaves the scan just once, even when it takes a second run.
 /// The two runs reuse one spill stream but keep separate output positions.
 fn capture_slot(
+    db: usize,
     run: &[&store::Shard],
     out: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
@@ -7538,9 +7547,10 @@ fn capture_slot(
 ) -> io::Result<(FrozenPart, Option<FrozenPart>)> {
     let ((scanning, _), (spill, slot, stream)) = match (team, out) {
         (Some(team), Some(out)) => (team, out),
-        (_, out) => return capture_run(run, out, failed, None, None).map(|part| (part, None)),
+        (_, out) => return capture_run(db, run, out, failed, None, None).map(|part| (part, None)),
     };
     let mut part = capture_run(
+        db,
         run,
         Some((spill, slot, stream)),
         failed,
@@ -7561,6 +7571,7 @@ fn capture_slot(
         let tail = ranges.take_suffix(slot);
         if !tail.is_empty() {
             let suffix = capture_run(
+                db,
                 &shards[tail],
                 Some((spill, slot, stream)),
                 failed,
@@ -7573,9 +7584,11 @@ fn capture_slot(
     Ok((part, None))
 }
 
-/// One capture thread's run of shards: [`freeze`]'s, with writes held.
+/// One capture thread's run of shards of the database at place `db`: [`freeze`]'s,
+/// with writes held.
 /// It stops at the next shard once another thread has failed (`failed`).
 fn capture_run(
+    db: usize,
     run: &[&store::Shard],
     spill: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
@@ -7595,6 +7608,7 @@ fn capture_run(
     let mut encoded = SpillingBuf::new(spill);
     let mut sketches = Vec::new();
     let mut timed = Vec::new();
+    let mut on_disk = Vec::new();
     let mut counted = crate::memory_use::NotCounted::default();
     let mut series_links = SeriesLinks::default();
     for shard in run {
@@ -7611,12 +7625,17 @@ fn capture_run(
         strings.reserve(map.len());
         // The strings' holds are all of a shard's keys at most: counted
         // here, not for each key.
-        counted.set(part_bytes(&strings, &sketches, &timed));
+        counted.set(part_bytes(&strings, &sketches, &timed, &on_disk));
         for entry in map.entries() {
             match entry.value() {
                 // Eight bytes and a count: no copy of the key, nor of the
                 // bytes, nor of its time to live.
                 ValueRef::String(_) => strings.push(entry.hold()),
+                // Nor does it wait for the disk.
+                ValueRef::OnDisk(_) => {
+                    on_disk.push(store::promote::Captured::new(&entry, db));
+                    counted.set(part_bytes(&strings, &sketches, &timed, &on_disk));
+                }
                 // A sketch kept out of eviction is written as the values
                 // below are, with its mark.
                 ValueRef::Sketch(sketch) if !entry.blessed() => {
@@ -7625,7 +7644,7 @@ fn capture_run(
                     if let Some(at) = entry.expires() {
                         timed.push((Key::from(entry.key()), at));
                     }
-                    counted.set(part_bytes(&strings, &sketches, &timed));
+                    counted.set(part_bytes(&strings, &sketches, &timed, &on_disk));
                 }
                 other => {
                     if split && let ValueRef::SortedSet(zset) = other {
@@ -7660,7 +7679,7 @@ fn capture_run(
                     }
                     if let Some(at) = entry.expires() {
                         timed.push((Key::from(entry.key()), at));
-                        counted.set(part_bytes(&strings, &sketches, &timed));
+                        counted.set(part_bytes(&strings, &sketches, &timed, &on_disk));
                     }
                 }
             }
@@ -7674,9 +7693,64 @@ fn capture_run(
         encoded,
         sketches,
         timed,
+        on_disk,
         counted,
         series_links,
     })
+}
+
+/// How many records a snapshot reads from disk at once, and about how many bytes.
+const RECORDS_AT_ONCE: usize = 32;
+const RECORD_BYTES_AT_ONCE: usize = 8 << 20;
+
+/// Write the keys of `part`, whose values are on disk, as entries of the image:
+/// as if they were in memory. `timed` is told of each that has a time to live.
+///
+/// A record is read once, and what it cannot give fails the snapshot: one without
+/// the key would say that it is not there.
+fn write_from_disk(
+    out: &mut impl Write,
+    part: Vec<store::promote::Captured>,
+    mut timed: impl FnMut(&[u8], u64),
+) -> io::Result<()> {
+    let mut left = part.into_iter();
+    let mut reading = VecDeque::new();
+    let mut bytes = 0;
+    // The records in memory meanwhile are the snapshot's, as the rest of it is:
+    // not counted against `maxmemory`.
+    let mut not_counted = crate::memory_use::NotCounted::default();
+    loop {
+        while reading.len() < RECORDS_AT_ONCE && bytes < RECORD_BYTES_AT_ONCE {
+            let Some(next) = left.next() else { break };
+            let len = next.on_disk_len();
+            bytes += len;
+            reading.push_back((len, next.read()));
+        }
+        not_counted.set(bytes);
+        let Some((len, (entry, record))) = reading.pop_front() else {
+            return Ok(());
+        };
+        let unread = |e: io::Error| {
+            io::Error::new(e.kind(), format!("a value on disk could not be read: {e}"))
+        };
+        let record = record.wait().map_err(unread)?;
+        if let Some(value) = as_saved(&record) {
+            write_key(out, entry.key())?;
+            write_blessed(out, entry.blessed())?;
+            out.write_all(value)?;
+        } else {
+            let value = value_of_record(&record)
+                .ok_or_else(|| unread(io::Error::new(io::ErrorKind::InvalidData, "no value")))?;
+            // Linked to no other series: those stay in memory.
+            let mut links = SeriesLinks::default();
+            let (key, blessed) = (entry.key(), entry.blessed());
+            write_kdb_entry_noting(out, key, value.view(), blessed, &mut links)?;
+        }
+        if let Some(at) = entry.expires() {
+            timed(entry.key(), at);
+        }
+        bytes -= len;
+    }
 }
 
 /// The bytes of a string [`freeze`] held.
@@ -7732,9 +7806,16 @@ impl FrozenDataset {
             .flat_map(|db| db.sketches.iter().flatten())
             .map(|(key, sketch)| 4 + key.len() as u64 + 1 + sketch.kdb_len())
             .sum();
+        let on_disk_bytes: usize = self
+            .dbs
+            .iter()
+            .flat_map(|db| db.on_disk.iter().flatten())
+            .map(|value| value.entry().key().len() + value.on_disk_len() + 9)
+            .sum();
         // Asked for, not assumed: the image of a large dataset may not be
         // had, and then the full sync or backup fails, not the process.
         let want = (16 + strings_bytes + encoded_bytes + self.index_section.len())
+            .saturating_add(on_disk_bytes)
             .saturating_add(4 * self.dbs.len())
             .saturating_add(usize::try_from(sketch_bytes).unwrap_or(usize::MAX))
             .saturating_add(self.series_links.section().map_or(0, |magic| magic.len()));
@@ -7840,6 +7921,18 @@ impl FrozenDataset {
                     }
                 }
                 // The holds' vector is freed here: no longer counted.
+                self.not_counted.release(held);
+            }
+            for part in std::mem::take(&mut db.on_disk) {
+                let held = part.capacity() * std::mem::size_of::<store::promote::Captured>();
+                write_from_disk(out, part, |key, at| {
+                    timed.push((Key::from(key), at));
+                    let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
+                    if now != timed_counted {
+                        self.not_counted.add(now - timed_counted);
+                        timed_counted = now;
+                    }
+                })?;
                 self.not_counted.release(held);
             }
             timed_strings.push(timed);
@@ -8098,10 +8191,20 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
             write_active(&mut out, &stream)?;
         }
     }
+    if let KiviDBValue::TimeSeries(series) = value {
+        let trimmed_to = series.read().trimmed_to;
+        if trimmed_to != 0 {
+            // Not in a snapshot either.
+            out.push(RECORD_WITH_TRIMMED);
+            out.extend_from_slice(&trimmed_to.to_le_bytes());
+        }
+    }
     let seed = match value {
         KiviDBValue::Set(set) => set.read().table().map(|table| table.seed()),
         KiviDBValue::SortedSet(set) => set.read().table().map(|table| table.seed()),
         KiviDBValue::Hash(hash) => hash.read().table().map(|table| table.seed()),
+        KiviDBValue::SetEx(set) => set.read().members.table().map(|table| table.seed()),
+        KiviDBValue::HashEx(hash) => hash.read().fields.table().map(|table| table.seed()),
         _ => None,
     };
     if let Some(seed) = seed {
@@ -8125,6 +8228,9 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
 /// it goes on where it was.
 const RECORD_WITH_SEED: u8 = 0xF6;
 
+/// A record that begins with a time series' `trimmed_to` (u64).
+const RECORD_WITH_TRIMMED: u8 = 0xF4;
+
 /// A record that begins with when the consumers of a stream's groups were last
 /// handed entries ([`write_active`]): a byte no value begins with.
 const RECORD_WITH_ACTIVE: u8 = 0xF5;
@@ -8145,8 +8251,28 @@ fn write_active(w: &mut impl Write, stream: &StreamInner) -> io::Result<()> {
     Ok(())
 }
 
-/// The value [`record_of`] wrote.
+/// The value in a record of [`record_of`] as an entry of a snapshot has it, if it
+/// is there so: `None` if it has to be decoded.
+fn as_saved(record: &[u8]) -> Option<&[u8]> {
+    match record.first()? {
+        &RECORD_WITH_SEED => as_saved(record.get(1 + 32..)?),
+        &RECORD_WITH_ACTIVE | &RECORD_WITH_TRIMMED => None,
+        _ => (!record.starts_with(KDB_MAGIC)).then_some(record),
+    }
+}
+
+/// The value [`record_of`] wrote. A field or a member whose deadline has passed
+/// since is there still: its removal is `field_expiry`'s, which says it went.
 pub fn value_of_record(record: &[u8]) -> Option<KiviDBValue> {
+    let _kept = crate::expiry::hold_of(false, true);
+    if let Some(rest) = record.strip_prefix(&[RECORD_WITH_TRIMMED]) {
+        let (trimmed_to, rest) = rest.split_first_chunk::<8>()?;
+        let value = restore_kividb_payload(rest)?;
+        if let KiviDBValue::TimeSeries(series) = &value {
+            series.write().trimmed_to = u64::from_le_bytes(*trimmed_to);
+        }
+        return Some(value);
+    }
     if let Some(rest) = record.strip_prefix(&[RECORD_WITH_SEED]) {
         let (seed, rest) = rest.split_first_chunk::<32>()?;
         let part = |i: usize| u64::from_le_bytes(seed[i * 8..][..8].try_into().unwrap());
@@ -12178,6 +12304,7 @@ mod spill_tests {
                     &shards[mid..]
                 };
                 let (_, suffix) = capture_slot(
+                    0,
                     run,
                     Some((&config, slot, &mut stream)),
                     &failed,
@@ -12459,6 +12586,7 @@ mod spill_tests {
                 let scanning = std::sync::atomic::AtomicUsize::new(scanners);
                 let mut stream = SpillStream::default();
                 let (mut part, suffix) = capture_slot(
+                    0,
                     &run,
                     Some((&config, 0, &mut stream)),
                     &AtomicBool::new(false),
@@ -12974,6 +13102,7 @@ mod spill_tests {
         let scanning = std::sync::atomic::AtomicUsize::new(1);
         let mut streams = [SpillStream::default(), SpillStream::default()];
         let (mut part, _) = capture_slot(
+            0,
             &[&store[0][shard]],
             Some((&config, 0, &mut streams[0])),
             &failed,
@@ -13053,6 +13182,7 @@ mod spill_tests {
             let scanning = std::sync::atomic::AtomicUsize::new(scanners);
             let mut streams: Vec<_> = (0..slots).map(|_| SpillStream::default()).collect();
             let (mut part, _) = capture_slot(
+                0,
                 &run,
                 Some((&config, 0, &mut streams[0])),
                 &failed,
@@ -13235,5 +13365,34 @@ mod spill_tests {
             freeze(&store, None, true, Some(&spill), true).and_then(FrozenDataset::into_payload);
         assert!(image.is_err());
         assert_eq!(listing(dir.path()), 0);
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// All there is of a time series comes back from its record, what its
+    /// retention trimmed as well.
+    #[test]
+    fn a_series_comes_back_whole() {
+        let mut ts = TsInner::new();
+        ts.retention = 10;
+        ts.duplicate_policy = crate::types::DuplicatePolicy::Sum;
+        ts.ignore_max_time_diff = 3;
+        ts.ignore_max_val_diff = 0.5;
+        ts.labels.insert("k".into(), "v".into());
+        for at in 1..=30 {
+            ts.add_sample(at, at as f64 / 3.0).unwrap();
+        }
+        assert_eq!(ts.trimmed_to, 21);
+        let before = format!("{ts:?}");
+        let value = KiviDBValue::TimeSeries(Arc::new(parking_lot::RwLock::new(ts)));
+        let record = record_of(&value).unwrap();
+        let Some(KiviDBValue::TimeSeries(back)) = value_of_record(&record) else {
+            panic!("no series");
+        };
+        assert_eq!(format!("{:?}", back.read()), before);
     }
 }

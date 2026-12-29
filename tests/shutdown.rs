@@ -1263,3 +1263,48 @@ fn shutdown_nosave_ends_a_busy_script() {
         assert!(status.success(), "{model}: {status}");
     }
 }
+
+/// A shutdown that waits for nothing, with every worker busy with clients: the
+/// process ends once it has saved.
+#[test]
+fn shutdown_now_ends_a_busy_server() {
+    let models: &[&str] = if cfg!(target_os = "linux") {
+        &["tokio", "uring"]
+    } else {
+        &["tokio"]
+    };
+    for model in models {
+        for _ in 0..4 {
+            let port = free_port();
+            let mut server = Command::new(kividb_bin())
+                .current_dir(tempfile::tempdir().unwrap().keep())
+                .args(["--port", &port.to_string(), "--threads", "2"])
+                .args(["--io-model", model])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            assert!(wait_for_server(port, Duration::from_secs(10)));
+            let writers: Vec<_> = (0..12)
+                .map(|_| {
+                    let conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    conn.set_read_timeout(Some(Duration::from_secs(20)))
+                        .unwrap();
+                    let mut conn = std::io::BufReader::new(conn);
+                    thread::spawn(move || while resp_cmd(&mut conn, &["INCR", "n"]).is_ok() {})
+                })
+                .collect();
+            thread::sleep(Duration::from_millis(200));
+            let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            conn.write_all(&encode(&["SHUTDOWN", "NOW", "SAVE"]))
+                .unwrap();
+            let ended = wait_for_exit(&mut server, Duration::from_secs(10));
+            let _ = server.kill();
+            let _ = server.wait();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            assert!(ended, "{model}: still running");
+        }
+    }
+}

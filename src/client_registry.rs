@@ -90,6 +90,9 @@ pub struct Activity {
     /// frame buffers, #851): memory the client holds, not output waiting,
     /// so it is in `tot-mem` and `mem_clients_normal` and not in `omem`.
     pubsub_kept: AtomicU64,
+    /// Published messages discarded for this subscriber in
+    /// `pubsub-backpressure drop` mode: `CLIENT LIST`'s `pubsub-dropped`.
+    pubsub_dropped: AtomicU64,
     /// The connection is the source's of a slot import under way here. See
     /// [`Activity::set_import_source`].
     import_source: std::sync::atomic::AtomicBool,
@@ -424,6 +427,16 @@ impl Activity {
     /// See [`Activity::pubsub_kept`].
     pub fn set_pubsub_kept(&self, bytes: usize) {
         self.pubsub_kept.store(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Record one published message dropped for this subscriber.
+    pub fn add_pubsub_dropped(&self) {
+        self.pubsub_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Published messages dropped for this subscriber.
+    pub fn pubsub_dropped(&self) -> u64 {
+        self.pubsub_dropped.load(Ordering::Relaxed)
     }
 
     /// What the connection holds besides its query buffer: its output and
@@ -836,7 +849,7 @@ impl ClientInfo {
             rbs=0 rbp=0 obl=0 oll=0 omem={} omem-shared=0 omem-unshared=0 tot-mem={} events=r cmd={} \
             user={} redir={} resp={} lib-name={} lib-ver={} io-thread=0 tot-net-in={} \
             tot-net-out={} tot-cmds={} read-events={} avg-pipeline-len-sum={} \
-            avg-pipeline-len-cnt={}\n",
+            avg-pipeline-len-cnt={} pubsub-dropped={}\n",
             self.id,
             self.addr,
             self.laddr,
@@ -871,6 +884,7 @@ impl ClientInfo {
             self.activity.io(IO_READS),
             self.activity.io(IO_PIPE_SUM),
             self.activity.io(IO_PIPE_CNT),
+            self.activity.pubsub_dropped(),
         )
     }
 }
@@ -1850,5 +1864,19 @@ mod tests {
             .store(read_at + 20, Ordering::Relaxed);
         assert_eq!(activity.idle_seconds_at(read_at + 20), 0);
         assert_eq!(activity.idle_seconds_at(read_at + 23), 3);
+    }
+
+    #[test]
+    fn pubsub_dropped_is_shown_in_client_list_line() {
+        let (info, _killed) = ClientInfo::new(1, "127.0.0.1:1234".into());
+        assert_eq!(info.activity.pubsub_dropped(), 0);
+        info.activity.add_pubsub_dropped();
+        info.activity.add_pubsub_dropped();
+        assert_eq!(info.activity.pubsub_dropped(), 2);
+        let line = info.to_list_line();
+        assert!(
+            line.contains("pubsub-dropped=2\n"),
+            "unexpected CLIENT LIST output: {line}"
+        );
     }
 }

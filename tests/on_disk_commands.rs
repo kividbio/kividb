@@ -343,12 +343,12 @@ HSET a f 1 g 2 | HEXPIREAT a 9999999999 FIELDS 1 f
 HSET a f 1 g 2 | HPEXPIREAT a 9999999999999 FIELDS 1 f
 HSET a f 1 g 2 | HEXPIRE a 100000000 FIELDS 1 f | t
 HSET a f 1 g 2 | HPEXPIRE a 100000000000 FIELDS 1 f | t
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPERSIST a FIELDS 1 f | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HEXPIRETIME a FIELDS 2 f g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPEXPIRETIME a FIELDS 2 f g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HTTL a FIELDS 1 g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPTTL a FIELDS 1 g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HGETALL a | stays
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPERSIST a FIELDS 1 f
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HEXPIRETIME a FIELDS 2 f g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPEXPIRETIME a FIELDS 2 f g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HTTL a FIELDS 1 g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPTTL a FIELDS 1 g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HGETALL a
 SADD a 1 2 3 | SADD a 4
 SADD a x y z | SREM a x
 SADD a x | SREM a x
@@ -374,11 +374,11 @@ SADD a x y z | SEXPIREAT a 9999999999 MEMBERS 1 x
 SADD a x y z | SPEXPIREAT a 9999999999999 MEMBERS 1 x
 SADD a x y z | SEXPIRE a 100000000 MEMBERS 1 x | t
 SADD a x y z | SPEXPIRE a 100000000000 MEMBERS 1 x | t
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPERSIST a MEMBERS 1 x | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SEXPIRETIME a MEMBERS 1 x | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPEXPIRETIME a MEMBERS 1 x | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | STTL a MEMBERS 1 y | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPTTL a MEMBERS 1 y | stays
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPERSIST a MEMBERS 1 x
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SEXPIRETIME a MEMBERS 1 x
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPEXPIRETIME a MEMBERS 1 x
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | STTL a MEMBERS 1 y
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPTTL a MEMBERS 1 y
 ZADD a 1 x 2 y 3 z | ZADD a 5 x 6 w
 ZADD a 1 x 2 y 3 z | ZREM a x
 ZADD a 1 x 2 y 3 z | ZINCRBY a 5 x
@@ -552,6 +552,35 @@ HSET a z 1 ; HIMPORT PREPARE u f g | HIMPORT SET a u 1 2
 XADD a 1-1 f v | XCFGSET a MAX-ENTRIES 5
 XADD a 1-1 f v ; XGROUP CREATE a g 0 ; XREADGROUP GROUP g c STREAMS a > | XNACK a g FAIL IDS 1 1-1 | t
 XADD a 1-1 f v | XIDMPRECORD a p1 r1 1-1
+TS.CREATE a RETENTION 1000 DUPLICATE_POLICY max LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ADD a 1500 9
+TS.CREATE a RETENTION 1000 DUPLICATE_POLICY max LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ADD a 900 3
+TS.CREATE a RETENTION 1000 DUPLICATE_POLICY max LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ADD a 2500 9
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.ALTER a RETENTION 50 LABELS k w
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | ! TS.CREATE a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.INCRBY a 4 TIMESTAMP 901
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.DECRBY a 4 TIMESTAMP 900
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.DEL a 2 900
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.GET a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.INFO a | size
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MADD a 950 1 b 950 2
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MGET WITHLABELS FILTER k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MGET FILTER x!=q k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MRANGE - + FILTER k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.MREVRANGE - + WITHLABELS FILTER x=b
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.NRANGE 2 a b - +
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.NREVRANGE 2 a b - +
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.QUERYINDEX k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.QUERYLABELS VALUES x FILTER k=v
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.RANGE a - + AGGREGATION avg 10
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.REVRANGE a - +
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TS.READ a 0
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 ; TS.CREATE b LABELS k v x b ; TS.MADD b 3 1 b 4 2 | TS.CREATERULE a b AGGREGATION sum 10
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | RENAME a c
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | COPY a c
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | MOVE a 1
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | DEL a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | TYPE a
+TS.CREATE a LABELS k v x a ; TS.MADD a 1 5 a 2 6 a 900 7 | DUMP a
 SET a hello | EVAL return(redis.call('GET',KEYS[1])) 1 a
 SET a hello | EVAL return(redis.call('GET','a')) 0
 SET a 1 ; SADD b x | EVAL redis.call('INCR',KEYS[1]);return(redis.call('SCARD',KEYS[2])) 2 a b
@@ -561,7 +590,7 @@ SET a hello | EVAL return(redis.call('DEL',KEYS[1])) 1 a |
 /// The commands that are not in [`CASES`], and why: a name, or the start of
 /// one before a `*`.
 const NOT_HERE: &[(&str, &str)] = &[
-    ("TS.*", "time series do not go to disk"),
+    ("TS.DELETERULE", "a series with rules does not go to disk"),
     ("V*", "vector sets do not go to disk"),
     ("FT.*", "an indexed document does not go to disk"),
     (
@@ -663,9 +692,7 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             };
             for key in &going {
                 let went = disk.cmd(&["DEBUG", "TIER", "DEMOTE", key]);
-                // `stays`: a value with deadlines of its own.
-                let goes = !marks.contains(&"stays") as i64;
-                assert_eq!(went, Reply::Int(goes), "{case}: {key}");
+                assert_eq!(went, Reply::Int(1), "{case}: {key}");
             }
             let before = disk.int("DEBUG TIER PROMOTED");
             memory.events(&mut heard_memory);
@@ -707,6 +734,14 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             }
             if UNORDERED.contains(&name) {
                 (wants, gives) = (sorted(wants), sorted(gives));
+            }
+            // The series come in no order; what is said of each does.
+            if name == "TS.MGET" {
+                for reply in [&mut wants, &mut gives] {
+                    if let Reply::List(series) = reply {
+                        series.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    }
+                }
             }
             let timed = marks.contains(&"t");
             let same = match (&wants, &gives) {
@@ -969,10 +1004,13 @@ fn a_key_on_disk_renamed_into_an_index_is_found() {
         assert_eq!(found[0], Reply::Int(n as i64 + 1), "{line}");
     }
     for tries in 0.. {
-        if replica.keys() == ["doc:1", "doc:2"] {
+        // An error while it loads the first sync.
+        let keys = sorted(replica.line("KEYS *"));
+        let both = ["doc:1", "doc:2"].map(|key| Reply::Text(key.into()));
+        if keys == Reply::List(both.into()) {
             break;
         }
-        assert!(tries < 300, "the replica has {:?}", replica.keys());
+        assert!(tries < 300, "the replica has {keys:?}");
         std::thread::sleep(Duration::from_millis(100));
     }
 }

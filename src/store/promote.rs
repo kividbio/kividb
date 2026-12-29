@@ -378,6 +378,99 @@ pub fn read_back(db: &super::Db, at: usize, key: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A key whose value is on disk, as a snapshot captured it: its entry, and its
+/// record held where it is. It is read once writes go on again, whatever became of
+/// the key.
+pub struct Captured {
+    held: EntryRef,
+    pinned: <crate::tier::Store as crate::tier::SegmentStore>::Pinned,
+}
+
+/// How long a snapshot's read may wait to be admitted: the clients' come first.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl Captured {
+    /// Of `entry`, a key of the database at place `db`, whose shard is locked and
+    /// whose value is on disk.
+    pub fn new(entry: &super::EntryView<'_>, db: usize) -> Captured {
+        let held = entry.hold();
+        let tier = crate::tier::store().expect("a value on disk, and no store");
+        let at = held.disk().expect("a value on disk");
+        let (key_hash, db) = at
+            .record_of
+            .unwrap_or_else(|| (tier.record_hash(held.key()), identity_of(db)));
+        let expect = Expect {
+            key_hash,
+            db,
+            len: at.len,
+        };
+        let pinned = tier.pin(at.extent, expect);
+        Captured { held, pinned }
+    }
+
+    /// The key, and what its value takes on disk.
+    pub fn entry(&self) -> &EntryRef {
+        &self.held
+    }
+
+    pub fn on_disk_len(&self) -> usize {
+        self.held.disk().map_or(0, |at| at.len as usize)
+    }
+
+    /// Begin to read the record.
+    pub fn read(self) -> (EntryRef, Completion<Buf>) {
+        let tier = crate::tier::store().expect("a value on disk, and no store");
+        let payload = tier.read(self.pinned, Instant::now() + CAPTURE_TIMEOUT);
+        (self.held, payload)
+    }
+}
+
+/// How much [`read_all_back`] has in memory at once, about.
+const AT_ONCE: usize = 16 << 20;
+/// How many values it reads at once.
+const READS_AT_ONCE: usize = 64;
+/// How many keys it looks at, most of which may be in memory.
+const LOOKED_AT_ONCE: usize = 1024;
+
+/// Read back the values on disk of the first of `keys`, each with its database, all
+/// at once, waiting for them here: for the sweep of fields (`field_expiry`), and
+/// only those with one that is due at `now`. How many
+/// of the keys it looked at, one at least, how many it read, and why some could not
+/// be.
+pub fn read_all_back(
+    store: &Store,
+    keys: &[(usize, super::Key)],
+    now: crate::types::FieldDeadline,
+) -> (usize, usize, Vec<std::io::Error>) {
+    let mut reads = Vec::new();
+    let (mut looked, mut bytes) = (0, 0);
+    for (db, key) in keys {
+        if reads.len() == READS_AT_ONCE || bytes >= AT_ONCE || looked == LOOKED_AT_ONCE {
+            break;
+        }
+        let held = store
+            .get(*db)
+            .and_then(|db| crate::read_lock!(get_shard(db, key)).get_ref(key));
+        if let Some(held) = held
+            && let Some(at) = held.disk()
+            && at.due.is_some_and(|due| crate::types::field_due(due, now))
+            && let Ok(read) = Read::begin(store, held)
+        {
+            bytes += at.len as usize;
+            reads.push(read);
+        }
+        looked += 1;
+    }
+    let (mut failed, begun) = (Vec::new(), reads.len());
+    for read in reads {
+        let payload = read.payload.wait();
+        if let Err(e) = install(store, read.held, read.db, payload).0 {
+            failed.push(e);
+        }
+    }
+    (looked, begun, failed)
+}
+
 /// A value being read back.
 struct Read {
     held: EntryRef,
@@ -716,15 +809,14 @@ impl Reads {
     }
 }
 
-/// Whether a value of this kind can go to disk. Not a time series, which
-/// other keys may feed or be fed by, nor a vector set. Nor a hash or a set
-/// with deadlines of its own: the sweep that keeps them (`field_expiry`)
-/// looks at the value.
-fn goes_to_disk(kind: Kind) -> bool {
-    !matches!(
-        kind,
-        Kind::TimeSeries | Kind::VectorSet | Kind::HashEx | Kind::SetEx
-    )
+/// Whether a value can go to disk. Not a vector set, nor a time series that
+/// others feed or are fed by ([`super::demote::is_linked`]).
+fn goes_to_disk(value: super::ValueRef<'_>) -> bool {
+    match value {
+        super::ValueRef::VectorSet(_) => false,
+        super::ValueRef::TimeSeries(series) => !super::demote::is_linked(&series.read()),
+        _ => true,
+    }
 }
 
 /// The stand-in store, and all that follows from there being one.
@@ -748,17 +840,33 @@ pub fn open_for_test() -> &'static crate::tier::Store {
 /// it was serialized.
 #[cfg(any(test, debug_assertions))]
 pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<bool> {
+    // A value that was just read back is held for a moment longer than the reply
+    // of the command it was read for, and does not go while it is.
+    let until = Instant::now() + Duration::from_millis(500);
+    loop {
+        match demote_once(store, db, key)? {
+            Some(gone) => return Ok(gone),
+            None if Instant::now() > until => return Ok(false),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// `None` if the key was written meanwhile, or something else holds its value.
+#[cfg(any(test, debug_assertions))]
+fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<bool>> {
     let tier = open_for_test();
     let Some(held) = crate::read_lock!(get_shard(&store[db], key)).get_ref(key) else {
-        return Ok(false);
+        return Ok(Some(false));
     };
     let kind = Kind::of(held.value());
-    if held.disk().is_some() || !goes_to_disk(kind) {
-        return Ok(false);
+    if held.disk().is_some() || !goes_to_disk(held.value()) {
+        return Ok(Some(false));
     }
     // Written anew, whatever is kept of it.
     drop(super::clean::take(held.id()));
     let value: KiviDBValue = held.value().to_value();
+    let in_memory = super::demote::document_size(&value);
     let payload = crate::snapshot::record_of(&value)?;
     drop(value);
     let extent = tier.append(Record {
@@ -774,10 +882,12 @@ pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<
         kind,
         len,
         record_of: None,
+        due: crate::field_expiry::earliest_of(held.value()),
+        in_memory,
     };
     let done = crate::write_lock!(get_shard(&store[db], key)).demote(held, at);
     if done.is_err() {
         tier.release(extent, len);
     }
-    Ok(done.is_ok())
+    Ok(done.is_ok().then_some(true))
 }
